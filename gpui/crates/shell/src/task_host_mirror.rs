@@ -156,6 +156,9 @@ pub(super) async fn receive<T>(
 }
 
 pub(super) fn startup_failure(cause: &str) -> Option<String> {
+    if cause == gitterm_core::remote::client::TASK_HANDOFF_WAITING_FOR_DESKTOP {
+        return Some(cause.to_owned());
+    }
     (!cause.is_empty()).then(|| format!("Agent task tools could not start: {cause}. Chats opened before this failure need a restart."))
 }
 

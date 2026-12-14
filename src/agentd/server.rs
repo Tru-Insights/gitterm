@@ -230,7 +230,7 @@ impl GitTermAgentService {
         self.task_status.read().unwrap().owner.clone()
     }
 
-    fn try_task_host(&self, agent_root: &Path) -> Result<(), String> {
+    fn try_task_host(&self, agent_root: &Path) -> Result<bool, String> {
         let root = self
             .workspace_config_root()
             .map_err(|error| error.to_string())?;
@@ -249,20 +249,25 @@ impl GitTermAgentService {
                 };
             }
             Err(error) => {
+                use super::task_host::TaskHostStartError;
                 let mut state = self.task_status.write().unwrap();
                 let message = error.to_string();
                 if state.error != message {
                     eprintln!("[agent] task ownership unavailable: {message}");
                     state.error = message;
                 }
-                let cause = match error {
-                    super::task_host::TaskHostStartError::McpStartup(cause) => cause,
-                    super::task_host::TaskHostStartError::Ownership(_) => String::new(),
+                let cause = match &error {
+                    TaskHostStartError::McpStartup(cause) => cause.clone(),
+                    TaskHostStartError::LockBusy { desktop: true, .. } => {
+                        gitterm_core::remote::client::TASK_HANDOFF_WAITING_FOR_DESKTOP.into()
+                    }
+                    _ => String::new(),
                 };
                 local.set_task_host_error(cause);
+                return Ok(matches!(error, TaskHostStartError::LockBusy { .. }));
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn retry_task_host(
@@ -280,10 +285,14 @@ impl GitTermAgentService {
             let service = self.clone();
             let root = agent_root.clone();
             // Finish an in-flight handoff before shutdown can release its owner.
-            tokio::task::spawn_blocking(move || service.try_task_host(&root))
+            let lock_busy = tokio::task::spawn_blocking(move || service.try_task_host(&root))
                 .await
                 .map_err(|error| format!("retry task handoff: {error}"))??;
-            backoff = (backoff * 2).min(std::time::Duration::from_secs(15));
+            backoff = if lock_busy {
+                std::time::Duration::from_secs(1)
+            } else {
+                (backoff * 2).min(std::time::Duration::from_secs(15))
+            };
         }
         Ok(())
     }

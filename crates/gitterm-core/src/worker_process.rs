@@ -28,7 +28,7 @@ pub fn capture_identity(pid: u32) -> Result<LaunchIdentity, String> {
 
 /// Checks restart evidence without accepting an inspection error as an exit.
 pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String> {
-    if identity.pid <= 1
+    if identity.pid == 0
         || identity.pid > i32::MAX as u32
         || identity
             .birth
@@ -40,11 +40,16 @@ pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String
             identity.pid
         ));
     }
+    #[cfg(target_os = "macos")]
+    if let Some(matches) = macos::recorded_launch_matches(identity.pid, &identity.birth)? {
+        return Ok(identity.pid > 1 && matches);
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(process) = SystemProcesses.current(identity.pid)? {
-        return Ok(process.birth == identity.birth);
+        return Ok(identity.pid > 1 && process.birth == identity.birth);
     }
     #[cfg(unix)]
-    {
+    if identity.pid > 1 {
         // Agent worker children start a new process group. A surviving group
         // can keep working in the checkout after its original leader exits.
         if unsafe { libc::killpg(identity.pid as i32, 0) } == 0 {

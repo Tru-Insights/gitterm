@@ -100,7 +100,22 @@ impl TaskStore {
             }
             Err(error) => return Err(TaskStoreError::new("read", path, error.to_string())),
         };
-        let document: TaskStoreDocument = serde_json::from_slice(&bytes)
+        Self::decode_document(path, &bytes)
+    }
+
+    /// Validate the same bytes that will be committed by the task-store handoff.
+    #[cfg(feature = "agent-host")]
+    pub fn from_handoff_bytes(
+        source: &Path,
+        destination: &Path,
+        bytes: &[u8],
+    ) -> Result<Self, TaskStoreError> {
+        let document = Self::decode_document(source, bytes)?;
+        Ok(Self::from_document(destination.into(), document))
+    }
+
+    fn decode_document(path: &Path, bytes: &[u8]) -> Result<TaskStoreDocument, TaskStoreError> {
+        let document: TaskStoreDocument = serde_json::from_slice(bytes)
             .map_err(|error| TaskStoreError::new("decode", path, error.to_string()))?;
         validate_document(&document)
             .map_err(|detail| TaskStoreError::new("validate", path, detail))?;
@@ -766,6 +781,21 @@ impl TaskStore {
             }
         }
         task.updated_at = timestamp.to_string();
+        if current == TaskLifecycle::Queued && target == TaskLifecycle::Ready {
+            for delegation in &mut candidate.delegations {
+                if delegation
+                    .status
+                    .can_transition_to(&DelegationStatus::Cancelled)
+                    && matches!(&delegation.child, DelegationChild::TaskSession {
+                        task_id: child, task_session_id: None, ..
+                    } if child == task_id)
+                {
+                    delegation.status = DelegationStatus::Cancelled;
+                    delegation.worker_recovery_required = false;
+                    delegation.updated_at = timestamp.to_string();
+                }
+            }
+        }
         if current == TaskLifecycle::Queued && target == TaskLifecycle::Failed {
             let message = task
                 .last_error

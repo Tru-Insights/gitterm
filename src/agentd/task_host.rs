@@ -36,6 +36,7 @@ const CRASH_MARKER: &str = ".task-host-running";
 #[derive(Debug)]
 pub enum TaskHostStartError {
     Ownership(String),
+    LockBusy { message: String, desktop: bool },
     McpStartup(String),
 }
 
@@ -49,6 +50,7 @@ impl std::fmt::Display for TaskHostStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ownership(error) | Self::McpStartup(error) => f.write_str(error),
+            Self::LockBusy { message, .. } => f.write_str(message),
         }
     }
 }
@@ -78,41 +80,43 @@ impl AgentTaskHost {
         sessions: Arc<SessionManager>,
         local: &Arc<LocalHost>,
     ) -> Result<Arc<Self>, TaskHostStartError> {
-        let lock = TaskLeases::acquire(root, agent_root)?;
-        let config =
-            super::config::AgentConfigFile::load_from_path(&agent_root.join("config.json"))
-                .map_err(TaskHostStartError::McpStartup)?
-                .unwrap_or_default();
-        let (task, browser) = config
-            .mcp_addresses()
-            .map_err(TaskHostStartError::McpStartup)?;
-        #[cfg(test)]
-        let binds = if config.task_mcp_bind_addr.is_none() && config.browser_mcp_bind_addr.is_none()
-        {
-            (
-                gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
-                gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
-            )
-        } else {
-            (
+        let prepare_listeners = || {
+            let config =
+                super::config::AgentConfigFile::load_from_path(&agent_root.join("config.json"))
+                    .map_err(TaskHostStartError::McpStartup)?
+                    .unwrap_or_default();
+            let (task, browser) = config
+                .mcp_addresses()
+                .map_err(TaskHostStartError::McpStartup)?;
+            #[cfg(test)]
+            let binds =
+                if config.task_mcp_bind_addr.is_none() && config.browser_mcp_bind_addr.is_none() {
+                    (
+                        gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+                        gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+                    )
+                } else {
+                    (
+                        gitterm_core::loopback::ListenerBind::Addr(task),
+                        gitterm_core::loopback::ListenerBind::Addr(browser),
+                    )
+                };
+            #[cfg(not(test))]
+            let binds = (
                 gitterm_core::loopback::ListenerBind::Addr(task),
                 gitterm_core::loopback::ListenerBind::Addr(browser),
-            )
+            );
+            let bind = |kind, address: gitterm_core::loopback::ListenerBind| {
+                address.bind().map_err(|e| {
+                    TaskHostStartError::McpStartup(format!(
+                        "bind agent {kind} MCP {address:?}: {e}"
+                    ))
+                })
+            };
+            Ok((bind("task", binds.0)?, bind("browser", binds.1)?))
         };
-        #[cfg(not(test))]
-        let binds = (
-            gitterm_core::loopback::ListenerBind::Addr(task),
-            gitterm_core::loopback::ListenerBind::Addr(browser),
-        );
-        let bind = |kind, address: gitterm_core::loopback::ListenerBind| {
-            address.bind().map_err(|e| {
-                TaskHostStartError::McpStartup(format!("bind agent {kind} MCP {address:?}: {e}"))
-            })
-        };
-        let task_listener = bind("task", binds.0)?;
-        let browser_listener = bind("browser", binds.1)?;
-        let mut store = lock.open(|store| refuse_live_launches(store, false))?;
-        refuse_live_launches(&store, true)?;
+        let (lock, mut store, (task_listener, browser_listener)) =
+            TaskLeases::open(root, agent_root, prepare_listeners, refuse_live_launches)?;
         let task_store_path = store.path().to_path_buf();
         let wire_store_path = task_store_path
             .to_str()
@@ -239,6 +243,7 @@ impl AgentTaskHost {
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
             let mut runs = super::task_executor::Runs::default();
             let mut publishes = super::task_panel::Publishes::default();
+            let mut cleanups = super::task_panel::Cleanups::default();
             loop {
                 tokio::select! {
                     envelope = input.recv() => {
@@ -246,7 +251,7 @@ impl AgentTaskHost {
                         let mut exec = executor.lock().await;
                         super::task_executor::dispatch(&mut exec, envelope, &inputs, &mut runs).await;
                     }
-                    Some((action, reply)) = action_rx.recv() => {
+                    Some((action, conversation, reply)) = action_rx.recv() => {
                         let mut exec = executor.lock().await;
                         use super::protocol::v6::host_action_request::Action;
                         match action.action {
@@ -254,8 +259,9 @@ impl AgentTaskHost {
                             Some(Action::CleanupTaskWorktree(ref cleanup)) if publishes.busy(&cleanup.task_id) => {
                                 let _ = reply.send(Err("Wait for this task's publish to finish before cleaning up its worktree".into()));
                             }
+                            Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply),
                             _ => {
-                                let result = super::task_executor::action(&mut exec, action, &inputs, &mut runs).await;
+                                let result = super::task_executor::action(&mut exec, action, conversation, &inputs, &mut runs).await;
                                 let _ = reply.send(result);
                             }
                         }
@@ -271,6 +277,10 @@ impl AgentTaskHost {
                     Some(event) = publishes.next() => {
                         let mut exec = executor.lock().await;
                         publishes.finish(&mut exec, event);
+                    }
+                    Some(event) = cleanups.next() => {
+                        let mut exec = executor.lock().await;
+                        cleanups.finish(&mut exec, event, false);
                     }
                     _ = tick.tick() => {
                         let mut exec = executor.lock().await;
@@ -291,11 +301,25 @@ impl AgentTaskHost {
             // Also covers an owner dropped without the explicit clean barrier:
             // detached runtime drains accepted IO and reaps before unlocking.
             executor.lock().await.stop_effects();
-            runs.shutdown().await;
-            while let Some(event) = publishes.next().await {
-                let mut exec = executor.lock().await;
-                publishes.finish(&mut exec, event);
-            }
+            let drain_publishes = async {
+                let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Some(event) = publishes.next().await {
+                        let mut exec = executor.lock().await;
+                        publishes.finish(&mut exec, event);
+                    }
+                })
+                .await;
+                if drained.is_err() {
+                    publishes.stop_waiting();
+                }
+            };
+            let drain_cleanups = async {
+                while let Some(event) = cleanups.next().await {
+                    let mut exec = executor.lock().await;
+                    cleanups.finish(&mut exec, event, true);
+                }
+            };
+            tokio::join!(runs.shutdown(), drain_publishes, drain_cleanups);
             if let Err(error) = executor.lock().await.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
                 std::mem::forget(lock);
@@ -448,9 +472,31 @@ impl AgentTaskHost {
                 .map_err(|e| format!("PR action worker: {e}"))?;
         }
 
+        let conversation =
+            if let Some(super::protocol::v6::host_action_request::Action::ResumeTaskWorker(
+                action,
+            )) = &request.action
+            {
+                let home = dirs::home_dir().ok_or("worker resume requires a home directory")?;
+                let id = action.conversation_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let index = gitterm_core::find::shared_local_index(&home).refresh()?;
+                    Ok::<_, String>(index.entries.iter().find(|entry| entry.id == id).map(
+                        |entry| gitterm_core::task_commands::TaskConversationFact {
+                            chat_id: entry.id.clone(),
+                            cwd: entry.cwd.clone(),
+                            remote: false,
+                        },
+                    ))
+                })
+                .await
+                .map_err(|error| format!("Join task conversation lookup: {error}"))??
+            } else {
+                None
+            };
         let (reply, result) = tokio::sync::oneshot::channel();
         self.actions
-            .send((request, reply))
+            .send((request, conversation, reply))
             .map_err(|_| "task host stopped")?;
         result.await.map_err(|_| "task host stopped")?
     }

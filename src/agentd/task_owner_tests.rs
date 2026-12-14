@@ -288,7 +288,14 @@ async fn tru150_refuses_live_identity_without_mcp_warning_before_backup_or_resto
         let Some(task_host_event::Message::ReplayDone(replay)) = event.message else {
             panic!("expected refusal replay")
         };
-        assert!(replay.task_host_error.is_empty());
+        assert_eq!(
+            replay.task_host_error,
+            if busy {
+                gitterm_core::remote::client::TASK_HANDOFF_WAITING_FOR_DESKTOP
+            } else {
+                ""
+            }
+        );
         assert_eq!(
             before,
             std::fs::read(root.path().join("tasks.json")).unwrap()
