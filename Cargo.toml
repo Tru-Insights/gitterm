@@ -2,8 +2,8 @@
 name = "gitterm-v6"
 version = "6.0.0"
 edition = "2021"
-default-run = "gitterm-v6"
-description = "A Git status viewer with integrated terminal, built with Iced"
+default-run = "gitterm-v6-agent"
+description = "GitTerm agent and legacy desktop compatibility"
 
 [workspace]
 members = ["crates/gitterm-core", "crates/gitterm-browser", "crates/gitterm-mobile"]
@@ -86,16 +86,6 @@ objc2 = "0.5"
 default = ["stt"]
 stt = ["gitterm-core/stt"]
 excalidraw = ["gitterm-core/excalidraw"]
-
-[package.metadata.bundle]
-name = "GitTerm V6"
-identifier = "com.cree8.gitterm.v6"
-icon = ["assets/icon.icns"]
-version = "6.0.0"
-short_description = "GitTerm V6 development environment"
-copyright = "Copyright 2025 Cree8"
-category = "Developer Tool"
-osx_minimum_system_version = "13.0"
 
 [dev-dependencies]
 tempfile = "3"
