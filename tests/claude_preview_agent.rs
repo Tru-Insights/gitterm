@@ -140,8 +140,15 @@ fn read_trace(dir: &Path, agent_pid: u32, names: &[&str]) {
     assert!(events.next().is_none(), "{trace}");
 }
 
+#[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn preview_agent_owns_probes_launch_and_parent_shutdown() {
+    exercise(PreviewFixture::new(true), true).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn preview_agent_starts_claude_in_its_in_memory_workspace() {
     exercise(PreviewFixture::new(true), true).await;
 }
 
@@ -194,6 +201,15 @@ async fn exercise(fixture: PreviewFixture, signed_in: bool) {
     assert!(endpoint
         .token_file
         .starts_with(fixture.preview.canonicalize().unwrap()));
+    let workspace_document = endpoint
+        .token_file
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("desktop")
+        .join(gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE);
+    assert!(!workspace_document.exists());
     let token = fs::read_to_string(endpoint.token_file).unwrap();
     let mut client = GitTermAgentClient::connect(format!("http://{}", endpoint.addr))
         .await
@@ -228,7 +244,15 @@ async fn exercise(fixture: PreviewFixture, signed_in: bool) {
         .await
         .unwrap()
         .into_inner();
-    assert!(stream.message().await.unwrap().unwrap().opened.is_some());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), stream.message())
+            .await
+            .expect("Preview chat opening timed out")
+            .expect("Preview workspace did not admit its chat")
+            .expect("Preview chat stream closed")
+            .opened
+            .is_some()
+    );
     assert!(!fixture.provider.join("trace").exists());
     commands
         .send(ClaudeChatClientMessage {
@@ -283,5 +307,6 @@ async fn exercise(fixture: PreviewFixture, signed_in: bool) {
             .unwrap()
             .ends_with("provider reaped\n"));
     }
+    assert!(!workspace_document.exists());
     fixture.assert_isolated();
 }

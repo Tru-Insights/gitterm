@@ -152,6 +152,12 @@ impl GitTermAgentService {
         self
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_catalog_fixture(mut self, catalog: CatalogService) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
     #[allow(clippy::result_large_err)]
     fn workspace_config_root(&self) -> Result<&Path, Status> {
         match &self.workspace_config_root {
@@ -1018,17 +1024,6 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<HandshakeRequest>,
     ) -> Result<Response<HandshakeResponse>, Status> {
-        #[cfg(target_os = "macos")]
-        let desktop_pid = request
-            .remote_addr()
-            .filter(|address| address.ip().is_loopback())
-            .and_then(|_| {
-                request
-                    .metadata()
-                    .get(gitterm_core::remote::catalog::LOCAL_DESKTOP_PID)
-            })
-            .and_then(|pid| pid.to_str().ok())
-            .and_then(|pid| pid.parse().ok());
         let request = request.into_inner();
         if request.protocol_version > PROTOCOL_VERSION {
             return Err(Status::failed_precondition(format!(
@@ -1067,7 +1062,7 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         if let Some(catalog) = &self.catalog {
             capabilities.push(gitterm_core::remote::catalog::CAPABILITY.into());
-            capabilities.extend(catalog.source_notices(desktop_pid).await);
+            capabilities.extend(catalog.source_notices().await);
         }
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
@@ -3126,7 +3121,7 @@ pub async fn serve_at(
     }
     #[cfg(target_os = "macos")]
     if let Some(catalog) = &service.catalog {
-        for notice in catalog.source_notices(None).await {
+        for notice in catalog.source_notices().await {
             eprintln!("[workspace catalog] {notice}");
         }
     }

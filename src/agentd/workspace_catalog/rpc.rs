@@ -74,54 +74,31 @@ const LEGACY_WRITER_REFRESH: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct LegacyWriters {
-    holders: Vec<(u32, Option<i64>)>,
-    desktops: HashMap<u32, i64>,
+    holders: Vec<(u32, i64)>,
 }
 
 impl LegacyWriters {
-    fn refresh(state: &Mutex<Self>, source: &Path) {
-        use gitterm_core::worker_process::macos::{info, recorded_launch_info};
-
-        let desktops = state.lock().unwrap().desktops.clone();
-        let gone: Vec<_> = desktops
-            .into_iter()
-            .filter(|&(pid, start)| match recorded_launch_info(pid) {
-                Ok(process) => process.is_none_or(|process| process.start_us != start),
-                Err(error) => {
-                    eprintln!("[workspace catalog] recheck desktop process: {error}");
-                    false
-                }
-            })
-            .collect();
-        let holders = crate::iced_retirement::legacy_writer_pids(source).map(|pids| {
-            pids.into_iter()
-                .filter_map(|pid| match info(pid) {
-                    Ok(process) => process.map(|process| (pid, Some(process.start_us))),
+    async fn refresh(state: Arc<Mutex<Self>>, source: &Path) -> Result<(), String> {
+        let pids = crate::iced_retirement::legacy_writer_pids(source).await?;
+        if pids.is_empty() {
+            state.lock().unwrap().holders.clear();
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || {
+            let holders = pids
+                .into_iter()
+                .filter_map(|pid| match crate::iced_retirement::iced_writer_start(pid) {
+                    Ok(start) => start.map(|start| (pid, start)),
                     Err(error) => {
                         eprintln!("[workspace catalog] inspect historical lock holder: {error}");
-                        Some((pid, None))
+                        None
                     }
                 })
-                .collect()
-        });
-        let mut state = state.lock().unwrap();
-        for (pid, start) in gone {
-            if state.desktops.get(&pid) == Some(&start) {
-                state.desktops.remove(&pid);
-            }
-        }
-        match holders {
-            Ok(holders) => state.holders = holders,
-            Err(error) => eprintln!("[workspace catalog] {error}"),
-        }
-    }
-
-    fn unidentified_holders(&self) -> Vec<(u32, Option<i64>)> {
-        self.holders
-            .iter()
-            .filter(|(pid, start)| start.is_none_or(|start| self.desktops.get(pid) != Some(&start)))
-            .copied()
-            .collect()
+                .collect();
+            state.lock().unwrap().holders = holders;
+        })
+        .await
+        .map_err(|error| format!("inspect historical lock holders: {error}"))
     }
 }
 
@@ -153,23 +130,10 @@ impl CatalogService {
         }
         let writer = Arc::new(CatalogWriter::start(paths.agent.clone()).await?);
         let legacy_writers = Arc::new(Mutex::new(LegacyWriters::default()));
-        if let Ok(snapshot) = writer.snapshot() {
-            let state = legacy_writers.clone();
-            tokio::task::spawn_blocking(move || {
-                LegacyWriters::refresh(&state, &snapshot.activation.source);
-            })
-            .await
-            .map_err(|error| {
-                CatalogError::Io(format!("inspect legacy workspace writer: {error}"))
-            })?;
-        }
         let monitor = Arc::downgrade(&legacy_writers);
         let monitored_writer = Arc::downgrade(&writer);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval_at(
-                tokio::time::Instant::now() + LEGACY_WRITER_REFRESH,
-                LEGACY_WRITER_REFRESH,
-            );
+            let mut tick = tokio::time::interval(LEGACY_WRITER_REFRESH);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
@@ -183,10 +147,7 @@ impl CatalogService {
                     continue;
                 };
                 drop(writer);
-                if let Err(error) = tokio::task::spawn_blocking(move || {
-                    LegacyWriters::refresh(&state, &snapshot.activation.source);
-                })
-                .await
+                if let Err(error) = LegacyWriters::refresh(state, &snapshot.activation.source).await
                 {
                     eprintln!("[workspace catalog] refresh historical lock holders: {error}");
                 }
@@ -291,48 +252,29 @@ impl CatalogService {
         Ok(())
     }
 
-    pub async fn source_notices(&self, desktop_pid: Option<u32>) -> Vec<String> {
+    pub async fn source_notices(&self) -> Vec<String> {
         use gitterm_core::remote::catalog::{LEGACY_WRITER_PRESENT, SOURCE_CHANGED};
-        use gitterm_core::worker_process::macos::info;
-        let snapshot = self.writer.snapshot().ok();
-        if snapshot.is_none() && desktop_pid.is_none() {
-            return vec![];
-        }
+        let Ok(snapshot) = self.writer.snapshot() else {
+            return Vec::new();
+        };
         let writers = self.legacy_writers.clone();
         tokio::task::spawn_blocking(move || {
-            let desktop = desktop_pid
-                .filter(|pid| (1..=i32::MAX as u32).contains(pid))
-                .and_then(|pid| match info(pid) {
-                    Ok(process) => process,
-                    Err(error) => {
-                        eprintln!("[workspace catalog] inspect local desktop: {error}");
-                        None
-                    }
-                });
-            let holders = {
-                let mut writers = writers.lock().unwrap();
-                if let Some(process) = desktop {
-                    writers.desktops.insert(process.pid, process.start_us);
-                }
-                writers.unidentified_holders()
-            };
+            let holders = writers.lock().unwrap().holders.clone();
             let mut notices = Vec::new();
-            if let Some(snapshot) = snapshot {
-                if super::import::source_changed(&snapshot.activation) {
-                    notices.push(SOURCE_CHANGED.into());
-                }
-                // Only the timer inventories the lock. A cached holder may
-                // have exited since that scan, especially during a relaunch.
-                if holders.into_iter().any(|(pid, start)| match info(pid) {
-                    Ok(process) => process
-                        .is_some_and(|process| start.is_none_or(|start| process.start_us == start)),
+            if super::import::source_changed(&snapshot.activation) {
+                notices.push(SOURCE_CHANGED.into());
+            }
+            // A scanned holder can exit before the next handshake.
+            if holders.into_iter().any(|(pid, start)| {
+                match crate::iced_retirement::iced_writer_start(pid) {
+                    Ok(current) => current == Some(start),
                     Err(error) => {
                         eprintln!("[workspace catalog] recheck historical lock holder: {error}");
-                        true
+                        false
                     }
-                }) {
-                    notices.push(LEGACY_WRITER_PRESENT.into());
                 }
+            }) {
+                notices.push(LEGACY_WRITER_PRESENT.into());
             }
             notices
         })

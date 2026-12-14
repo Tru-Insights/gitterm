@@ -125,16 +125,49 @@ pub fn acquire_for_catalog(
         .map_err(|reason| format!("Workspace catalog activation is blocked. {reason}."))
 }
 
-/// Inspect the cooperating legacy writer without creating or locking any file.
-pub(crate) fn legacy_writer_pids(root: &Path) -> Result<Vec<u32>, String> {
-    let path = root.join(state_lock::LOCK_FILE);
-    if !path
-        .try_exists()
-        .map_err(|error| format!("inspect legacy state lock: {error}"))?
-    {
+/// Inventory only when an exclusive Iced lifetime lease blocks a shared probe.
+pub(crate) async fn legacy_writer_pids(root: &Path) -> Result<Vec<u32>, String> {
+    let lifetime = root.join(ICED_LIFETIME_LOCK);
+    let held = tokio::task::spawn_blocking(move || iced_lifetime_held(&lifetime))
+        .await
+        .map_err(|error| format!("inspect Iced lifetime lock: {error}"))??;
+    if !held {
         return Ok(Vec::new());
     }
-    System.holders(&path)
+    let path = root.join(state_lock::LOCK_FILE);
+    let mut command = tokio::process::Command::new("/usr/sbin/lsof");
+    command
+        .args(["-Fp", "--"])
+        .arg(&path)
+        .stdin(std::process::Stdio::null());
+    let output = timed_lsof(command, Duration::from_secs(3)).await?;
+    let mut holders = lock_holders(&path, output)?;
+    holders.retain(|&pid| pid != std::process::id());
+    Ok(holders)
+}
+
+fn iced_lifetime_held(path: &Path) -> Result<bool, String> {
+    let file = match state_lock::checked_state_file(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("open Iced lifetime lock: {error}")),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(error)) => Err(format!("probe Iced lifetime lock: {error}")),
+    }
+}
+
+async fn timed_lsof(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let output = command.kill_on_drop(true).output();
+    tokio::time::timeout(timeout, output)
+        .await
+        .map_err(|_| format!("lsof inventory timed out after {timeout:?}"))?
+        .map_err(|error| format!("run lsof inventory: {error}"))
 }
 
 #[cfg(test)]
@@ -237,10 +270,7 @@ impl Process {
     }
 
     fn is_iced(&self) -> bool {
-        matches!(
-            self.name(),
-            Some("gitterm-v6" | "gitterm-v6-bin" | "GitTerm V6")
-        )
+        is_iced_executable(&self.executable)
     }
 
     fn is_agent_or_gpui(&self) -> bool {
@@ -250,6 +280,27 @@ impl Process {
     fn is_gpui(&self) -> bool {
         self.name() == Some("gitterm-gpui")
     }
+}
+
+fn is_iced_executable(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(std::ffi::OsStr::to_str),
+        Some("gitterm-v6" | "gitterm-v6-bin" | "GitTerm V6")
+    )
+}
+
+pub(crate) fn iced_writer_start(pid: u32) -> Result<Option<i64>, String> {
+    if !(2..=i32::MAX as u32).contains(&pid) {
+        return Ok(None);
+    }
+    let Some(before) = macos::recorded_launch_info(pid)? else {
+        return Ok(None);
+    };
+    let executable = process_executable(pid);
+    if macos::recorded_launch_info(pid)?.is_none_or(|after| after.start_us != before.start_us) {
+        return Ok(None);
+    }
+    Ok(is_iced_executable(&executable?).then_some(before.start_us))
 }
 
 #[derive(Clone, Debug)]
@@ -978,10 +1029,19 @@ impl Inventory for System {
     }
 
     fn listeners(&self) -> Result<Vec<Listener>, String> {
-        parse_listeners(&command_output(
-            "/usr/sbin/netstat",
-            &["-anv", "-p", "tcp"],
-        )?)
+        let netstat = command_output("/usr/sbin/netstat", &["-anv", "-p", "tcp"])?;
+        listener_inventory(&netstat, || {
+            let output = Command::new("/usr/sbin/lsof")
+                .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
+                .output()
+                .map_err(|error| format!("run lsof TCP inventory: {error}"))?;
+            if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
+                return Err(format!("lsof TCP inventory failed ({})", output.status));
+            }
+            let rows = std::str::from_utf8(&output.stdout)
+                .map_err(|error| format!("decode lsof TCP inventory: {error}"))?;
+            parse_lsof_listeners(rows)
+        })
     }
 
     fn holders(&self, path: &Path) -> Result<Vec<u32>, String> {
@@ -990,28 +1050,32 @@ impl Inventory for System {
             .arg(path)
             .output()
             .map_err(|error| format!("inventory owners of {}: {error}", path.display()))?;
-        // lsof exits 1 when the file exists but has no open descriptors.
-        if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
-            return Err(format!(
-                "could not inventory owners of {} ({})",
-                path.display(),
-                output.status
-            ));
-        }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.starts_with('f'))
-            .map(|line| {
-                line.strip_prefix('p')
-                    .and_then(|pid| pid.parse().ok())
-                    .ok_or_else(|| format!("unrecognized owner inventory for {}", path.display()))
-            })
-            .collect()
+        lock_holders(path, output)
     }
 
     fn request_quit(&self, process: &Process, owner: Owner) -> Result<(), String> {
         native_quit(process, owner)
     }
+}
+
+fn lock_holders(path: &Path, output: std::process::Output) -> Result<Vec<u32>, String> {
+    // lsof exits 1 when the file exists but has no open descriptors.
+    if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(format!(
+            "could not inventory owners of {} ({})",
+            path.display(),
+            output.status
+        ));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.starts_with('f'))
+        .map(|line| {
+            line.strip_prefix('p')
+                .and_then(|pid| pid.parse().ok())
+                .ok_or_else(|| format!("unrecognized owner inventory for {}", path.display()))
+        })
+        .collect()
 }
 
 fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
@@ -1051,6 +1115,55 @@ fn parse_process(line: &str) -> Option<Process> {
     })
 }
 
+fn listener_inventory(
+    netstat: &str,
+    fallback: impl FnOnce() -> Result<Vec<Listener>, String>,
+) -> Result<Vec<Listener>, String> {
+    let result = parse_listeners(netstat);
+    if let Err(error) = &result {
+        let prefix: Vec<_> = netstat
+            .lines()
+            .take(2)
+            .map(|line| match line {
+                "Active Internet connections (including servers)" => line,
+                line if line.starts_with("Proto Recv-Q Send-Q") && line.len() <= 256 => line,
+                _ => "<redacted>",
+            })
+            .collect();
+        eprintln!(
+            "[Iced retirement] {error}; netstat bytes={} first lines={prefix:?}",
+            netstat.len()
+        );
+        // macOS can return an empty TCP PCB view to netstat even when the
+        // calling agent itself owns listeners. lsof inventories descriptors.
+        if netstat.is_empty() {
+            return fallback();
+        }
+    }
+    result
+}
+
+fn parse_lsof_listeners(rows: &str) -> Result<Vec<Listener>, String> {
+    let mut pid = None;
+    let mut listeners = Vec::new();
+    let invalid = || "unrecognized lsof TCP listener inventory".to_string();
+    for line in rows.lines() {
+        if let Some(owner) = line.strip_prefix('p') {
+            pid = Some(owner.parse().map_err(|_| invalid())?);
+        } else if let Some(endpoint) = line.strip_prefix('n') {
+            let (_, port) = endpoint.rsplit_once(':').ok_or_else(invalid)?;
+            listeners.push(Listener {
+                pid: pid.ok_or_else(invalid)?,
+                port: port.parse().map_err(|_| invalid())?,
+                endpoint: endpoint.into(),
+            });
+        } else if !line.starts_with('f') {
+            return Err(invalid());
+        }
+    }
+    Ok(listeners)
+}
+
 fn parse_listeners(netstat: &str) -> Result<Vec<Listener>, String> {
     let mut lines = netstat.lines();
     let Some(header) = lines.find(|line| line.starts_with("Proto ")) else {
@@ -1084,25 +1197,34 @@ fn parse_listeners(netstat: &str) -> Result<Vec<Listener>, String> {
         .collect()
 }
 
-fn native_quit(process: &Process, owner: Owner) -> Result<(), String> {
-    use objc2::{class, msg_send, msg_send_id, rc::autoreleasepool, runtime::AnyObject};
+fn process_executable(pid: u32) -> Result<PathBuf, String> {
     use std::{ffi::CStr, os::unix::ffi::OsStrExt};
-
-    #[link(name = "AppKit", kind = "framework")]
-    unsafe extern "C" {}
 
     // SAFETY: a writable PROC_PIDPATHINFO_MAXSIZE buffer is supplied. Only
     // use the result after checking success and the terminating NUL.
     let mut buffer = [0u8; 4096];
-    let pid = i32::try_from(owner.pid).map_err(|error| error.to_string())?;
-    if unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) } <= 0 {
+    let raw_pid = i32::try_from(pid).map_err(|error| error.to_string())?;
+    if unsafe { libc::proc_pidpath(raw_pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) } <= 0
+    {
         return Err(format!(
-            "verify legacy desktop executable: {}",
+            "verify legacy desktop executable for PID {pid}: {}",
             io::Error::last_os_error()
         ));
     }
     let actual = CStr::from_bytes_until_nul(&buffer).map_err(|error| error.to_string())?;
-    let actual = Path::new(std::ffi::OsStr::from_bytes(actual.to_bytes()));
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(
+        actual.to_bytes(),
+    )))
+}
+
+fn native_quit(process: &Process, owner: Owner) -> Result<(), String> {
+    use objc2::{class, msg_send, msg_send_id, rc::autoreleasepool, runtime::AnyObject};
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    let pid = i32::try_from(owner.pid).map_err(|error| error.to_string())?;
+    let actual = process_executable(owner.pid)?;
     if !(process.is_iced() || process.is_gpui())
         || fs::canonicalize(actual)
             .ok()
@@ -1812,6 +1934,47 @@ mod tests {
         assert_eq!(process.pid, 222);
         assert_eq!(process.parent, 1);
         assert!(!process.is_iced());
+    }
+
+    #[test]
+    fn empty_gate_mac_netstat_uses_descriptor_inventory() {
+        // The macOS 27.2.1 agent received status 0 and zero stdout/stderr bytes.
+        let observed_netstat = "";
+        let listeners = listener_inventory(observed_netstat, || {
+            parse_lsof_listeners("p333\nf15\nn127.0.0.1:35030\nf17\nn[::1]:35031\n")
+        })
+        .unwrap();
+        assert_eq!(listeners.len(), 2);
+        assert_eq!((listeners[0].port, listeners[0].pid), (35_030, 333));
+        assert_eq!((listeners[1].port, listeners[1].pid), (35_031, 333));
+        assert!(listener_inventory(observed_netstat, || Err("lsof unavailable".into())).is_err());
+        assert!(listener_inventory("truncated", || panic!("unexpected fallback")).is_err());
+    }
+
+    #[tokio::test]
+    async fn lsof_timeout_kills_the_probe_process() {
+        let temporary = tempfile::tempdir().unwrap();
+        let pid_file = temporary.path().join("pid");
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"printf '%s' "$$" > "$1"; exec /bin/sleep 60"#,
+                "fixture",
+            ])
+            .arg(&pid_file);
+        let error = timed_lsof(command, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        let pid = fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while macos::recorded_launch_info(pid).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed-out inventory is still running");
     }
 
     #[test]

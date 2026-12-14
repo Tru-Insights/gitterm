@@ -590,97 +590,157 @@ async fn shared_desktop_cannot_close_a_host_workspace() {
     assert_eq!(response.rows[0].state, "closed");
 }
 
-async fn start_notice_service(root: &Path) -> CatalogService {
-    let activation = activation(root);
-    initialize(root, activation.clone(), fixture()).unwrap();
-    CatalogService::start(
-        ImportPaths {
-            source: activation.source,
-            agent: root.to_owned(),
-            legacy_live_record: root.join("unused-record"),
-            backups: root.join("unused-backups"),
-        },
-        Arc::new("owner".into()),
-        Arc::new("shared".into()),
-        None,
-    )
-    .await
-    .unwrap()
+fn notice_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    initialize(&root, activation(&root), fixture()).unwrap();
+    (temporary, root)
 }
 
-async fn warns_about_legacy_writer(service: &CatalogService, desktop: Option<u32>) -> bool {
-    service
-        .source_notices(desktop)
+async fn start_notice_service(root: &Path) -> CatalogService {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match CatalogService::start(
+            ImportPaths {
+                source: activation(root).source,
+                agent: root.to_owned(),
+                legacy_live_record: root.join("unused-record"),
+                backups: root.join("unused-backups"),
+            },
+            Arc::new("owner".into()),
+            Arc::new("shared".into()),
+            None,
+        )
         .await
-        .contains(&gitterm_core::remote::catalog::LEGACY_WRITER_PRESENT.to_owned())
+        {
+            Ok(service) => return service,
+            Err(CatalogError::Busy) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("start notice fixture: {error:?}"),
+        }
+    }
+}
+
+async fn remote_viewer_warns_about_legacy_writer(service: &CatalogService) -> bool {
+    use crate::agentd::server::GitTermAgentService;
+    use gitterm_core::remote::protocol::v6::{
+        git_term_agent_server::GitTermAgent, HandshakeRequest,
+    };
+
+    GitTermAgentService::new("fixture".into())
+        .with_catalog_fixture(service.clone())
+        .handshake(Request::new(HandshakeRequest::default()))
+        .await
+        .unwrap()
+        .into_inner()
+        .capabilities
+        .iter()
+        .any(|capability| capability == gitterm_core::remote::catalog::LEGACY_WRITER_PRESENT)
+}
+
+fn start_desktop(root: &Path, executable: &str) -> tokio::process::Child {
+    use std::{fs, process::Stdio};
+
+    let source = activation(root).source;
+    fs::create_dir_all(&source).unwrap();
+    let desktop = fs::File::create(source.join(gitterm_core::state_lock::LOCK_FILE)).unwrap();
+    desktop.try_lock().unwrap();
+    let program = root.join(executable);
+    fs::copy("/bin/cat", &program).unwrap();
+    // macOS will kill a relocated copy with the original platform signature.
+    let signing = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(
+        signing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signing.stderr)
+    );
+    // The child receives the open file description and keeps the kernel lock.
+    tokio::process::Command::new(program)
+        .stdin(Stdio::piped())
+        .stdout(desktop)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
 }
 
 #[tokio::test]
-async fn local_desktop_reidentifies_after_agent_restart_and_remote_viewers_share_the_exemption() {
-    use std::process::{Command, Stdio};
-
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().canonicalize().unwrap();
-    let _desktop = gitterm_core::state_lock::StateLock::acquire(&activation(&root).source).unwrap();
+async fn agent_lock_descriptor_does_not_trigger_legacy_writer_notice() {
+    let (_temporary, root) = notice_fixture();
+    let source = activation(&root).source;
+    let _agent_descriptor = gitterm_core::state_lock::StateLock::acquire(&source).unwrap();
+    let _probe_trigger = crate::iced_retirement::lock_iced_lifetime(&source).unwrap();
     let service = start_notice_service(&root).await;
 
-    let mut previous_desktop = Command::new("/bin/cat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
+    assert!(crate::iced_retirement::legacy_writer_pids(&source)
+        .await
+        .unwrap()
+        .is_empty());
+    LegacyWriters::refresh(service.legacy_writers.clone(), &source)
+        .await
         .unwrap();
-    let pid = previous_desktop.id();
-    let start = gitterm_core::worker_process::macos::info(pid)
-        .unwrap()
-        .unwrap()
-        .start_us;
-    service
-        .legacy_writers
-        .lock()
-        .unwrap()
-        .holders
-        .push((pid, Some(start)));
-    drop(previous_desktop.stdin.take());
-    assert!(previous_desktop.wait().unwrap().success());
+    assert!(service.legacy_writers.lock().unwrap().holders.is_empty());
+    assert!(!remote_viewer_warns_about_legacy_writer(&service).await);
+}
 
-    assert!(warns_about_legacy_writer(&service, None).await);
-    assert!(!warns_about_legacy_writer(&service, Some(std::process::id())).await);
-    assert!(!warns_about_legacy_writer(&service, None).await);
+#[tokio::test]
+async fn remote_viewer_handshakes_first_after_agent_restart_with_gpui_still_open() {
+    let (_temporary, root) = notice_fixture();
+    let mut gpui = start_desktop(&root, "gitterm-gpui");
+    let source = activation(&root).source;
+    // Force an inventory during the test, even though GPUI alone never
+    // contends on the dedicated Iced lifetime lock.
+    let _probe_trigger = crate::iced_retirement::lock_iced_lifetime(&source).unwrap();
+    let old_agent = start_notice_service(&root).await;
+    assert!(!remote_viewer_warns_about_legacy_writer(&old_agent).await);
+    drop(old_agent);
+    let service = start_notice_service(&root).await;
+
+    assert!(crate::iced_retirement::legacy_writer_pids(&source)
+        .await
+        .unwrap()
+        .contains(&gpui.id().unwrap()));
+    LegacyWriters::refresh(service.legacy_writers.clone(), &source)
+        .await
+        .unwrap();
+    assert!(service.legacy_writers.lock().unwrap().holders.is_empty());
+    assert!(!remote_viewer_warns_about_legacy_writer(&service).await);
+    drop(gpui.stdin.take());
+    assert!(gpui.wait().await.unwrap().success());
 }
 
 #[tokio::test]
 async fn the_periodic_refresh_finds_a_late_legacy_writer_and_clears_a_gone_holder() {
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().canonicalize().unwrap();
+    let (_temporary, root) = notice_fixture();
     let service = start_notice_service(&root).await;
     let source = activation(&root).source;
+
+    let mut iced = start_desktop(&root, "gitterm-v6");
+    assert!(crate::iced_retirement::legacy_writer_pids(&source)
+        .await
+        .unwrap()
+        .is_empty());
+    let lifetime = crate::iced_retirement::lock_iced_lifetime(&source).unwrap();
     tokio::time::pause();
     tokio::task::yield_now().await;
-    assert!(service.legacy_writers.lock().unwrap().holders.is_empty());
-
-    let iced = gitterm_core::state_lock::StateLock::acquire(&source).unwrap();
-    assert!(service.legacy_writers.lock().unwrap().holders.is_empty());
     tokio::time::advance(LEGACY_WRITER_REFRESH).await;
     tokio::time::resume();
     tokio::time::timeout(Duration::from_secs(8), async {
-        while !warns_about_legacy_writer(&service, None).await {
+        while !remote_viewer_warns_about_legacy_writer(&service).await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
 
-    drop(iced);
-    tokio::time::pause();
-    tokio::time::advance(LEGACY_WRITER_REFRESH).await;
-    tokio::time::resume();
-    tokio::time::timeout(Duration::from_secs(8), async {
-        while warns_about_legacy_writer(&service, None).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    drop(iced.stdin.take());
+    assert!(iced.wait().await.unwrap().success());
+    drop(lifetime);
+    assert!(!remote_viewer_warns_about_legacy_writer(&service).await);
 }
 
 #[tokio::test]

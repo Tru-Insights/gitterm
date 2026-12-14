@@ -1,8 +1,11 @@
+#[cfg(target_os = "macos")]
 use gitterm_core::remote::catalog::HostWorkspace;
 use serde_json::Value;
 
+#[cfg(target_os = "macos")]
 use super::{CatalogError, Result, Snapshot};
 
+#[cfg(target_os = "macos")]
 pub(super) fn row(value: &Value) -> Result<HostWorkspace> {
     let string = |key: &str| {
         value[key]
@@ -40,6 +43,7 @@ pub(super) fn visible(row: &Value) -> bool {
         && (row["location"].is_null() || row["location"]["kind"].as_str() == Some("local"))
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn rows(snapshot: &Snapshot) -> Result<Vec<HostWorkspace>> {
     snapshot
         .document

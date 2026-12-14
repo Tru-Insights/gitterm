@@ -209,6 +209,8 @@ impl AgentTaskHost {
         } else {
             prs
         };
+        #[cfg(not(target_os = "macos"))]
+        let prs = watch_legacy_workspaces(prs, root);
         let prs = Arc::new(prs);
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
@@ -630,6 +632,24 @@ impl AgentTaskHost {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn watch_legacy_workspaces(
+    prs: gitterm_core::work::pr_watch::LivePrs,
+    root: &Path,
+) -> gitterm_core::work::pr_watch::LivePrs {
+    use gitterm_core::workspace_config::WorkspacesFile;
+
+    let path = root.join(gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE);
+    prs.with_catalog_source(move || {
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("Read workspaces {}: {error}", path.display()))?;
+        let mut file: WorkspacesFile = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Read workspaces {}: {error}", path.display()))?;
+        file.normalize_repos();
+        Ok(Arc::new(file))
+    })
+}
+
 impl Drop for AgentTaskHost {
     fn drop(&mut self) {
         self.commands.close();
@@ -986,6 +1006,33 @@ fn activity_count<'a>(
     live_workers(workers)
         + runs as u64
         + delegations.filter(|status| !status.is_final()).count() as u64
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn legacy_pr_watch_reads_current_workspaces_for_workers_and_older_chats() {
+    use gitterm_core::work::pr_watch::LivePrs;
+
+    let root = tempfile::tempdir().unwrap();
+    let services = Arc::new(ServiceContext::production(root.path(), "legacy-pr-test").unwrap());
+    let watch = watch_legacy_workspaces(
+        LivePrs::new(
+            services,
+            Some(root.path().into()),
+            Arc::new(|| Err("PR client not supplied by test".into())),
+        ),
+        root.path(),
+    );
+    let path = root
+        .path()
+        .join(gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE);
+    assert!(watch
+        .poll_worker_jobs()
+        .unwrap_err()
+        .contains("workspaces.json"));
+    std::fs::write(path, r#"{"active_workspace":0,"workspaces":[]}"#).unwrap();
+    watch.poll_worker_jobs().unwrap();
+    assert_eq!(watch.index_older_chats(HashSet::new()).unwrap().scanned, 0);
 }
 
 #[cfg(all(test, unix))]

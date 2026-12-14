@@ -1981,45 +1981,45 @@ pub(crate) fn save_live_workspace_for(
     keep_running: bool,
 ) -> Result<LiveWorkspaceSaved, String> {
     use gitterm_core::{park, workspace_config::ParkedInfo};
-    if store.uses_agent_catalog() {
-        if let LiveWorkspaceAction::Create { name, start, home } = &action {
-            use gitterm_core::remote::catalog::Mutation;
+    if store.uses_agent_catalog()
+        && let LiveWorkspaceAction::Create { name, start, home } = &action
+    {
+        use gitterm_core::remote::catalog::Mutation;
 
-            let before = store.committed_workspaces().wait()?;
-            let initial_tab = serde_json::to_value(crate::chat::resume::tab(
-                Path::new(""),
-                crate::sessions::fresh_target().session_uid,
-                None,
-            ))
-            .map_err(|error| format!("Prepare workspace chat: {error}"))?;
-            let path = |path: &Path| {
-                path.to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("Workspace path must be UTF-8: {}", path.display()))
-            };
-            let (order, (receipt, saved)) = store
-                .catalog_action(Mutation::CreateWorkspace {
-                    parent: path(&home.join("Work"))?,
-                    name: name.clone(),
-                    color: next_workspace_color(&before),
-                    repos: start
-                        .repos
-                        .iter()
-                        .map(|repo| path(repo))
-                        .collect::<Result<Vec<_>, _>>()?,
-                    decisions_repo: start.decisions_repo.as_deref().map(path).transpose()?,
-                    initial_tab: Some(initial_tab),
-                })
-                .wait_ordered()?;
-            let index = saved
-                .workspaces
-                .iter()
-                .position(|row| row.workspace_uid.as_deref() == Some(&receipt.workspace_uid))
-                .ok_or("Created workspace is missing from the acknowledged host catalog")?;
-            let mut result = LiveWorkspaceSaved::from_document(&saved, index);
-            result.order = Some(order);
-            return Ok(result);
-        }
+        let before = store.committed_workspaces().wait()?;
+        let initial_tab = serde_json::to_value(crate::chat::resume::tab(
+            Path::new(""),
+            crate::sessions::fresh_target().session_uid,
+            None,
+        ))
+        .map_err(|error| format!("Prepare workspace chat: {error}"))?;
+        let path = |path: &Path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("Workspace path must be UTF-8: {}", path.display()))
+        };
+        let (order, (receipt, saved)) = store
+            .catalog_action(Mutation::CreateWorkspace {
+                parent: path(&home.join("Work"))?,
+                name: name.clone(),
+                color: next_workspace_color(&before),
+                repos: start
+                    .repos
+                    .iter()
+                    .map(|repo| path(repo))
+                    .collect::<Result<Vec<_>, _>>()?,
+                decisions_repo: start.decisions_repo.as_deref().map(path).transpose()?,
+                initial_tab: Some(initial_tab),
+            })
+            .wait_ordered()?;
+        let index = saved
+            .workspaces
+            .iter()
+            .position(|row| row.workspace_uid.as_deref() == Some(&receipt.workspace_uid))
+            .ok_or("Created workspace is missing from the acknowledged host catalog")?;
+        let mut result = LiveWorkspaceSaved::from_document(&saved, index);
+        result.order = Some(order);
+        return Ok(result);
     }
     let created = if let LiveWorkspaceAction::Create { name, home, .. } = &action {
         Some(

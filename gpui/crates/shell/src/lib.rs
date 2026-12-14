@@ -6836,14 +6836,10 @@ fn open_shell(
     cx.set_global(barrier);
     cx.set_global(app_shutdown);
     preview.release_on_quit(cx);
-    if live_services.is_some() {
+    if let Some(services) = &live_services {
         let connect = connect_form::LiveConnectRoot::with_source(
             host_lock.clone(),
-            live_services
-                .as_ref()
-                .expect("Live services")
-                .state_root()
-                .to_path_buf(),
+            services.state_root().to_path_buf(),
         );
         let draining = connect.clone();
         cx.global::<lifetime::Barrier>()

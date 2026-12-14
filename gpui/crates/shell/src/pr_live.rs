@@ -785,7 +785,7 @@ impl LivePrs {
         let all = &document.workspaces;
         #[cfg(not(test))]
         if let Some(home) = dirs::home_dir()
-            && self.scan_workers(&store, &all, &home, chrono::Utc::now())
+            && self.scan_workers(&store, all, &home, chrono::Utc::now())
         {
             self.wake();
         }
