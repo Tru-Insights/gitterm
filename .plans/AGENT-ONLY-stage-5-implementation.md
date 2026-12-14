@@ -35,23 +35,29 @@ wait outside the task executor. The stop returns a shutdown refusal if the
 guard and PTY cannot finish within eight seconds. The executor services
 reports and other task actions during that wait. Orderly `serve` shutdown
 interrupts all guards before joining them against one eight-second deadline.
-Normal worker exit drains the session too. A descendant
-that calls `setsid` can leave the session and is outside this guarantee.
+Normal worker exit drains the session and sweeps detached descendants.
 
 Put the provider in its own foreground process group within the guard's
-session. A group-wide SIGKILL that includes the guard would also kill the
-receipt writer. The guard uses its own session membership and its owned,
-unreaped child as signal authority. After drain, atomically
-write one exit receipt under the private agent root, tied to the launch's
-attempt and process identity. It records exit and drain, plus the reason when
-known. A provider spawn or guard control failure records a typed failure.
-A drain failure receipt records the outcome and still requires independent
-process proof before checkout release. Consume receipts after committing the
-matching exit or recovery. Startup sweeps files that no unresolved guarded
-row owns and uses zero-signal probes only. If a receipt is missing, the
-fallback records interruption at startup and guard failure during live
-reconciliation. The guard exits with its worker and
-accepts no connections from a later `serve`.
+session. Signals to detached workers use individual PIDs with matching birth
+times. Before admitting the provider, atomically write a private receipt with
+the guard identity and a fresh environment marker. Update the receipt when the
+tracked group set changes, pruning groups with no live member and recording a
+leader's birth when available. The final write records the exit disposition
+and whether the guard could verify drain. Recovery independently checks
+surviving groups, the marker and the checkout when the guard is killed before
+that write. Consume the receipt after committing the matching exit or recovery.
+Startup sweeps files that no unresolved guarded row owns and uses zero-signal
+probes only. A newer guarded row with no receipt requires independent proof
+before checkout reuse.
+
+On macOS, a drain or recovery sweep checks same-user processes with
+`KERN_PROCARGS2` for the attempt marker. The checkout sweep uses
+`PROC_PIDVNODEPATHINFO` to keep the row fenced when a live process has its
+working directory in the checkout. The owner sees that process's PID and
+command with **Release folder**. Its cwd supplies fence evidence only. A
+process whose environment is unavailable or cleared can still escape if it
+changes directory out of the checkout. Jobs started through `launchctl` or
+`open` can also escape attribution. [Darwin process-arguments implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c)
 
 Fold the launch link and guard's native identity (PID and birth, with PID
 equal to SID) into the existing launch commit before acknowledging or
@@ -69,8 +75,8 @@ Use the latest task, session and delegation associations available after 1(b).
 
 | Evidence | Action |
 | --- | --- |
-| Matching durable receipt proves drain | Apply it to that attempt. Preserve an accepted final report. Otherwise commit the interruption or the known stop or timeout. Release that attempt's checkout reservation. |
-| Recorded leader PID has a different birth time, or is absent and the launch scope is proven empty | For a legacy group use `killpg(pid, 0)`. On `EPERM`, inspect group membership and require no live process owned by the agent's user. For a guarded launch use the recorded SID and require no surviving groups in the session. Commit **Interrupted** if there is no accepted final report, and release the reservation. |
+| Matching durable receipt proves drain | Apply it after checking for surviving tracked groups, the marker and checkout occupants. Preserve an accepted final report. Otherwise commit the interruption or the known stop or timeout and release the reservation. |
+| Recorded leader PID has a different birth time, or is absent and the launch scope is proven empty | For a legacy group use `killpg(pid, 0)`. On `EPERM`, inspect group membership and require no live process owned by the agent's user. Check the recorded SID for surviving session members and use any persisted group and marker data for a guarded launch. Commit **Interrupted** if there is no accepted final report, and release the reservation when the checkout is clear. |
 | Live same-birth leader, or absent leader with a group that may still be live | Keep a per-checkout recovery fence. The startup pass sends no signals. A current guard can finish its drain and supply proof. For a live legacy worker, retry after verified exit. |
 | Verified unstarted queue ticket | Keep the FIFO position and cancellation rules. |
 | A saved launch with unavailable process inspection, a previously active row without a launch identity, or a sessionless row without a verified queued ticket | Keep the affected reservation and show **Recovery required** with the reason and **Release folder**. Import and startup continue for other rows. |
@@ -113,7 +119,9 @@ actor, time and reason. Close any unresolved matching delegation as
 Interrupted and clear only that reservation in the same commit. Preserve
 accepted reports, directory, branch, diff, transcript and history. Repeats
 after success have no further effect. Reject stale targets, known live
-workers, verified queued launches, remote callers and paired phones.
+workers, verified queued launches, remote callers and paired phones. On macOS
+the release also rejects a live checkout occupant and identifies it by PID
+and command.
 Attestation confers no process signal authority.
 
 ## Final reports and Resume
@@ -138,8 +146,9 @@ supported by the existing route. `src/agentd/task_executor.rs:396` handles
 `ResumeTaskWorker` through `resume_worker` in
 `crates/gitterm-core/src/task_host/exec/launch.rs:485`. It validates the
 worktree and conversation, checks for a missing Claude transcript or a live
-duplicate, builds the provider resume command from the recorded conversation
-(`task_host/restore.rs:216`), and spawns through the agent terminal owner.
+duplicate, and spawns through the agent terminal owner. Ordinary Resume uses
+the v6 conversation command (`task_host/restore.rs:216`). Interrupted Resume
+uses the saved launch command and passes the continuation prompt.
 The prior spike exercised chats. Verify this worker path in the restart
 test. Wire Interrupted through it with a new attempt and a related delegation
 round that keeps the original parent routing. Give the resumed worker a new
@@ -229,6 +238,12 @@ transcript reads at 70 panes or 10,000 events.
   parse, scan, probe, backup and commit time, peak memory, and bytes/fsyncs and
   duration for each existing commit edge. Keep full-file I/O on the agent's
   background path and process probes proportional to active/fenced rows.
+  On macOS, 32 samples over 1,204 processes averaged 4.17 ms for the periodic
+  guard scan, 55.11 ms for a drain scan that checked every same-user process
+  for the marker, and 10.62 ms for the checkout sweep. The periodic scan runs
+  in the guard once per second per live worker, with writes only when tracking
+  changes. The marker sweep runs during drain and recovery. The cwd sweep
+  runs at release and on pending recovery checks, outside the UI.
   At 70 panes and a 10,000-event chat, recovery adds no per-event transcript
   scan, all-pane notify or hidden-view work. Check the affected task row,
   worker view and parent card, and the standing

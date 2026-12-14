@@ -2531,7 +2531,7 @@ pub(crate) fn overview_view(
     for (index, fence) in task.worker_recovery_fences.iter().enumerate() {
         details = details.child(value_row(
             "RECOVERY REQUIRED",
-            fence.reason.summary().into(),
+            fence.reason.summary().into_owned().into(),
         ));
         if can_attest
             && fence.reason.owner_release_allowed()
@@ -2549,11 +2549,13 @@ pub(crate) fn overview_view(
                 recovery_fence_json: fence_json,
                 attested_safe: true,
             };
-            let reason = fence.reason;
+            let reason = fence.reason.clone();
             let panel = panel.clone();
             details = details.child(
                 ghost(format!("task-release-folder-{index}"), "Release folder").on_click(
-                    move |_, window, cx| release_folder(&panel, action.clone(), reason, window, cx),
+                    move |_, window, cx| {
+                        release_folder(&panel, action.clone(), reason.clone(), window, cx)
+                    },
                 ),
             );
         }

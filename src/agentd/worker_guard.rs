@@ -14,7 +14,7 @@ use std::{
 };
 
 use gitterm_core::{
-    tasks::{WorkerExitDisposition, WorkerExitReceipt},
+    tasks::{WorkerExitDisposition, WorkerExitReceipt, WorkerProcessTracking},
     worker_process::capture_identity,
 };
 
@@ -29,8 +29,10 @@ const GO: u8 = b'g';
 pub const ENTRY: &str = "--internal-worker-guard";
 
 mod processes;
-pub(super) use processes::session_has_live_members;
-use processes::TrackedGroups;
+#[cfg(target_os = "macos")]
+pub(super) use processes::checkout_process;
+pub(super) use processes::{marker_has_live_members, session_has_live_members};
+use processes::{Snapshot, TrackedGroups, MARKER_ENV};
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -60,27 +62,92 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     if unsafe { libc::getsid(0) } != identity.pid as libc::pid_t {
         return Err("worker guard is not the PTY session leader".into());
     }
-    let mut tracked = TrackedGroups::new(identity.pid as libc::pid_t);
-    let (disposition, code) = guard_provider(parent, program, args, &mut tracked);
-    write_receipt(
-        &receipt_path,
-        &WorkerExitReceipt {
+    let mut guard = Guard {
+        tracked: TrackedGroups::new(identity.pid as libc::pid_t),
+        path: receipt_path,
+        receipt: WorkerExitReceipt {
             session_id: session,
             leader: identity,
-            disposition,
-            code,
-            tracking_failed: tracked.tracking_failed,
-            groups: Some(tracked.into_groups()),
+            // Until the final write, recovery must prove drain independently.
+            disposition: WorkerExitDisposition::DrainFailed,
+            code: None,
+            tracking_failed: false,
+            groups: None,
+            tracking: Some(WorkerProcessTracking {
+                marker: uuid::Uuid::new_v4().to_string(),
+                groups: Default::default(),
+            }),
+            checkout_busy: false,
         },
-    )?;
+    };
+    // Recovery needs the marker even if SIGKILL arrives before the first scan.
+    write_receipt(&guard.path, &guard.receipt)?;
+    let (disposition, code) = guard_provider(parent, program, args, &mut guard);
+    guard.receipt.disposition = disposition;
+    guard.receipt.code = code;
+    #[cfg(target_os = "macos")]
+    {
+        guard.receipt.checkout_busy = match std::env::current_dir()
+            .and_then(|checkout| checkout_process(&checkout, Some(guard.receipt.leader.pid)))
+        {
+            Ok(process) => process.is_some(),
+            Err(error) => {
+                log(format_args!(
+                    "[worker guard] check worker checkout: {error}"
+                ));
+                true
+            }
+        };
+    }
+    guard.receipt.tracking_failed = guard.tracked.tracking_failed;
+    guard.receipt.tracking.as_mut().unwrap().groups = guard.tracked.groups;
+    write_receipt(&guard.path, &guard.receipt)?;
     Ok(code.unwrap_or(1))
+}
+
+struct Guard {
+    path: PathBuf,
+    receipt: WorkerExitReceipt,
+    tracked: TrackedGroups,
+}
+
+impl Guard {
+    fn marker(&self) -> &str {
+        &self.receipt.tracking.as_ref().unwrap().marker
+    }
+
+    fn scan(&mut self, provider: libc::pid_t, draining: bool) -> io::Result<Snapshot> {
+        let marker = draining.then(|| self.receipt.tracking.as_ref().unwrap().marker.as_str());
+        let result = self.tracked.scan(provider, marker);
+        let tracking = self.receipt.tracking.as_mut().unwrap();
+        if tracking.groups != self.tracked.groups
+            || self.receipt.tracking_failed != self.tracked.tracking_failed
+        {
+            let mut changed = self.receipt.clone();
+            changed.tracking_failed = self.tracked.tracking_failed;
+            changed
+                .tracking
+                .as_mut()
+                .unwrap()
+                .groups
+                .clone_from(&self.tracked.groups);
+            match write_receipt(&self.path, &changed) {
+                Ok(()) => self.receipt = changed,
+                Err(error) => {
+                    self.tracked.tracking_failed = true;
+                    log(format_args!("[worker guard] {error}"));
+                }
+            }
+        }
+        result
+    }
 }
 
 fn guard_provider(
     parent: libc::pid_t,
     program: String,
     args: impl Iterator<Item = String>,
-    tracked: &mut TrackedGroups,
+    guard: &mut Guard,
 ) -> (WorkerExitDisposition, Option<i32>) {
     use WorkerExitDisposition::{
         DrainFailed, Exited, GuardFailed, Interrupted, LaunchFailed, Stopped,
@@ -88,7 +155,7 @@ fn guard_provider(
     let mut input = io::stdin().lock();
     let admission = install_handlers().and_then(|()| command(&mut input, parent, -1));
     let mut provider = match admission {
-        Ok(Control::Go) => match spawn_provider(program, args) {
+        Ok(Control::Go) => match spawn_provider(program, args, guard.marker()) {
             Ok(provider) => provider,
             Err(error) => {
                 log(format_args!(
@@ -105,23 +172,23 @@ fn guard_provider(
             return (GuardFailed, Some(1));
         }
     };
-    let (disposition, commanded_stop) = match run_provider(&mut input, parent, &provider, tracked) {
+    let (disposition, commanded_stop) = match run_provider(&mut input, parent, &provider, guard) {
         Ok(outcome) => outcome,
         Err(error) => {
             log(format_args!("[worker guard] {error}"));
             (GuardFailed, false)
         }
     };
-    match drain(&mut provider, tracked) {
+    match drain(&mut provider, guard) {
         Ok(code)
-            if !tracked.tracking_failed
+            if !guard.tracked.tracking_failed
                 && matches!(disposition, Exited | Stopped)
                 && !commanded_stop
                 && unsafe { libc::getppid() } != parent =>
         {
             (Interrupted, code)
         }
-        Ok(code) if tracked.tracking_failed => (DrainFailed, code),
+        Ok(code) if guard.tracked.tracking_failed => (DrainFailed, code),
         Ok(code) => (disposition, code),
         Err(error) => {
             log(format_args!("[worker guard] drain worker session: {error}"));
@@ -238,7 +305,11 @@ fn command(
     }
 }
 
-fn spawn_provider(program: String, args: impl Iterator<Item = String>) -> io::Result<Child> {
+fn spawn_provider(
+    program: String,
+    args: impl Iterator<Item = String>,
+    marker: &str,
+) -> io::Result<Child> {
     // The guard uses stdin for control. Its stdout is the read/write PTY slave.
     let fd = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
     if fd == -1 {
@@ -246,7 +317,10 @@ fn spawn_provider(program: String, args: impl Iterator<Item = String>) -> io::Re
     }
     let slave = unsafe { File::from_raw_fd(fd) };
     let mut child = Command::new(program);
-    child.args(args).stdin(Stdio::from(slave));
+    child
+        .args(args)
+        .env(MARKER_ENV, marker)
+        .stdin(Stdio::from(slave));
     // SAFETY: only signal/setpgid/terminal ioctls, all without allocation
     // or locks, run in the forked child. Ignore TTOU until foreground handoff.
     unsafe {
@@ -269,7 +343,7 @@ fn run_provider(
     input: &mut io::StdinLock<'_>,
     parent: libc::pid_t,
     provider: &Child,
-    tracked: &mut TrackedGroups,
+    guard: &mut Guard,
 ) -> Result<(WorkerExitDisposition, bool), String> {
     let mut next_scan = Instant::now();
     loop {
@@ -282,8 +356,8 @@ fn run_provider(
             return Ok((WorkerExitDisposition::Exited, false));
         }
         if Instant::now() >= next_scan {
-            let had_failed = tracked.tracking_failed;
-            if let Err(error) = tracked.scan(provider.id() as libc::pid_t, false) {
+            let had_failed = guard.tracked.tracking_failed;
+            if let Err(error) = guard.scan(provider.id() as libc::pid_t, false) {
                 if !had_failed {
                     log(format_args!(
                         "[worker guard] inspect worker descendants: {error}"
@@ -303,44 +377,48 @@ fn run_provider(
     }
 }
 
-fn drain(provider: &mut Child, tracked: &mut TrackedGroups) -> io::Result<Option<i32>> {
-    let guard = std::process::id() as libc::pid_t;
+fn drain(provider: &mut Child, guard: &mut Guard) -> io::Result<Option<i32>> {
     let provider_pid = provider.id() as libc::pid_t;
     let force_at = Instant::now() + GRACE;
     let deadline = force_at + DRAIN_DEADLINE;
     let mut code = None;
     let mut next_scan = Instant::now();
+    let mut was_clear = false;
     loop {
         // Enumerate immediately on drain, then sweep once per second so a
         // process that forks during TERM or KILL cannot leave a known group live.
         if Instant::now() >= next_scan {
-            match tracked.scan(provider_pid, true) {
-                Ok(snapshot) => {
-                    if snapshot.clear && code.is_some() {
-                        match tracked.groups_drained() {
-                            Ok(true) => return Ok(code),
-                            Ok(false) => (),
-                            Err(error) => log(format_args!("[worker guard] {error}")),
-                        }
+            match guard.scan(provider_pid, true) {
+                Ok(snapshot) if snapshot.clear && code.is_some() => {
+                    if was_clear {
+                        return Ok(code);
                     }
+                    // A fork can cross the first enumeration as its parent exits.
+                    was_clear = true;
+                    next_scan = Instant::now() + EXIT_POLL;
+                }
+                Ok(snapshot) => {
+                    was_clear = false;
                     let signal = if Instant::now() >= force_at {
                         libc::SIGKILL
                     } else {
                         libc::SIGTERM
                     };
-                    if let Err(error) = snapshot.signal(guard, signal) {
+                    if let Err(error) = snapshot.signal(guard.tracked.guard, signal) {
                         log(format_args!(
                             "[worker guard] signal worker descendants: {error}"
                         ));
                     }
+                    next_scan = Instant::now() + SCAN_INTERVAL;
                 }
                 Err(error) => {
+                    was_clear = false;
                     log(format_args!(
                         "[worker guard] inspect draining worker descendants: {error}"
                     ));
+                    next_scan = Instant::now() + SCAN_INTERVAL;
                 }
             }
-            next_scan = Instant::now() + SCAN_INTERVAL;
         }
         if code.is_none() {
             if let Some(status) = provider.try_wait()? {

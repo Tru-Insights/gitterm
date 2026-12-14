@@ -1,9 +1,19 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
 };
 
 type Pid = libc::pid_t;
+
+pub(super) const MARKER_ENV: &str = "GITTERM_V6_WORKER_ATTEMPT";
+
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(in crate::agentd) use macos::checkout_process;
+#[cfg(target_os = "macos")]
+use macos::Environment;
 
 #[derive(Clone, Copy)]
 struct Process {
@@ -16,9 +26,9 @@ struct Process {
 }
 
 pub(super) struct TrackedGroups {
-    guard: Pid,
+    pub(super) guard: Pid,
     seen: HashMap<Pid, Option<u64>>,
-    groups: BTreeSet<u32>,
+    pub(super) groups: BTreeMap<u32, Option<u64>>,
     pub(super) tracking_failed: bool,
 }
 
@@ -27,58 +37,58 @@ impl TrackedGroups {
         Self {
             guard,
             seen: HashMap::new(),
-            groups: BTreeSet::new(),
+            groups: BTreeMap::new(),
             tracking_failed: false,
         }
     }
 
-    pub(super) fn into_groups(self) -> Vec<u32> {
-        self.groups.into_iter().collect()
+    pub(super) fn scan(&mut self, provider: Pid, marker: Option<&str>) -> io::Result<Snapshot> {
+        let result = (|| {
+            let processes = snapshot()?;
+            let marked = match marker {
+                Some(marker) => marked_processes(&processes, marker)?,
+                None => HashSet::new(),
+            };
+            let owned = self.track(&processes, &marked);
+            reap_orphans(&processes, self.guard, provider);
+            Ok(owned)
+        })();
+        self.tracking_failed |= result.is_err();
+        result
     }
 
-    pub(super) fn groups_drained(&self) -> Result<bool, String> {
-        for &group in &self.groups {
-            if group != self.guard as u32
-                && gitterm_core::worker_process::recorded_group_is_live(group)?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    pub(super) fn scan(&mut self, provider: Pid, draining: bool) -> io::Result<Snapshot> {
-        match snapshot() {
-            Ok(processes) => {
-                let owned = self.track(&processes, draining);
-                reap_orphans(&processes, self.guard, provider);
-                Ok(owned)
-            }
-            Err(error) => {
-                self.tracking_failed = true;
-                Err(error)
-            }
-        }
-    }
-
-    fn track(&mut self, processes: &[Process], draining: bool) -> Snapshot {
+    fn track(&mut self, processes: &[Process], marked: &HashSet<Pid>) -> Snapshot {
         let mut children = HashMap::<_, Vec<_>>::new();
+        let mut live_groups = HashSet::new();
+        let mut leaders = HashMap::new();
         let mut queue = Vec::new();
         for process in processes {
             if process.pid == self.guard {
                 continue;
+            }
+            if process.live {
+                live_groups.insert(process.group);
+            }
+            if process.pid == process.group {
+                leaders.insert(process.group, process.birth);
             }
             if process.birth.is_none() && self.seen.get(&process.pid).is_some_and(Option::is_some) {
                 self.tracking_failed = true;
             }
             if process.parent == self.guard
                 || process.session == self.guard
+                || marked.contains(&process.pid)
                 || (process.birth.is_some() && self.seen.get(&process.pid) == Some(&process.birth))
             {
                 queue.push(process);
             }
             children.entry(process.parent).or_default().push(process);
         }
+        self.groups.retain(|&group, birth| {
+            let leader = leaders.get(&(group as Pid)).copied().flatten();
+            live_groups.contains(&(group as Pid))
+                && !matches!((*birth, leader), (Some(old), Some(now)) if old != now)
+        });
         let mut seen = HashMap::new();
         let mut owned = Vec::new();
         while let Some(process) = queue.pop() {
@@ -87,8 +97,11 @@ impl TrackedGroups {
             }
             if process.live {
                 owned.push(*process);
-                if process.group > 1 {
-                    self.groups.insert(process.group as u32);
+                if process.group > 1 && process.group != self.guard {
+                    let birth = self.groups.entry(process.group as u32).or_default();
+                    if birth.is_none() {
+                        *birth = leaders.get(&process.group).copied().flatten();
+                    }
                 }
             }
             if let Some(birth) = process.birth {
@@ -104,14 +117,7 @@ impl TrackedGroups {
             }
         }
         self.seen = seen;
-        let clear = draining
-            && owned.is_empty()
-            && !processes.iter().any(|process| {
-                // The guard itself is the only member allowed to survive its drain.
-                process.pid != self.guard
-                    && process.live
-                    && self.groups.contains(&(process.group as u32))
-            });
+        let clear = owned.is_empty() && self.groups.is_empty();
         Snapshot { owned, clear }
     }
 }
@@ -144,11 +150,16 @@ impl Snapshot {
             // A surviving member witnesses the group's identity even after
             // its leader exits. Never signal on a remembered group ID alone.
             if !process_info(process.pid)?.is_some_and(|current| {
-                current.live && current.birth == process.birth && current.group == process.group
+                current.live
+                    && current.birth == process.birth
+                    && current.group == process.group
+                    && current.session == process.session
             }) {
                 continue;
             }
-            let result = if process.group == guard || process.group <= 1 {
+            // A detached process could share a group with unrelated processes.
+            let result = if process.session != guard || process.group == guard || process.group <= 1
+            {
                 unsafe { libc::kill(process.pid, signal) }
             } else {
                 signalled.insert(process.group);
@@ -164,6 +175,68 @@ impl Snapshot {
             }
         }
         Ok(())
+    }
+}
+
+pub(in crate::agentd) fn marker_has_live_members(marker: &str) -> io::Result<bool> {
+    Ok(!marked_processes(&snapshot()?, marker)?.is_empty())
+}
+
+fn marked_processes(processes: &[Process], marker: &str) -> io::Result<HashSet<Pid>> {
+    let mut env = Environment::new(marker)?;
+    let mut marked = HashSet::new();
+    for process in processes {
+        if !process.live || !env.contains_marker(process.pid)? {
+            continue;
+        }
+        if let Some(now) = process_info(process.pid)?.filter(|now| now.live) {
+            if now.birth.is_none() {
+                return Err(io::Error::other(format!(
+                    "cannot verify birth of marked worker PID {}",
+                    process.pid
+                )));
+            }
+            if now.birth == process.birth {
+                marked.insert(process.pid);
+            }
+        }
+    }
+    Ok(marked)
+}
+
+#[cfg(target_os = "linux")]
+struct Environment(String);
+
+#[cfg(target_os = "linux")]
+impl Environment {
+    fn new(marker: &str) -> io::Result<Self> {
+        Ok(Self(format!("{MARKER_ENV}={marker}")))
+    }
+
+    fn contains_marker(&mut self, pid: Pid) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let path = format!("/proc/{pid}/environ");
+        let read_env = || -> io::Result<Option<Vec<u8>>> {
+            if std::fs::metadata(&path)?.uid() != unsafe { libc::geteuid() } {
+                return Ok(None);
+            }
+            std::fs::read(path).map(Some)
+        };
+        match read_env() {
+            Ok(None) => Ok(false),
+            Ok(Some(env)) => Ok(env
+                .split(|&byte| byte == 0)
+                .any(|entry| entry == self.0.as_bytes())),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOENT | libc::ESRCH | libc::EPERM | libc::EACCES)
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -252,20 +325,25 @@ mod tests {
             live: true,
         };
         let mut tracked = TrackedGroups::new(guard);
-        assert_eq!(tracked.track(&[child, provider], false).owned.len(), 2);
+        let marked = HashSet::new();
+        assert_eq!(tracked.track(&[child, provider], &marked).owned.len(), 2);
+        assert_eq!(
+            tracked.groups,
+            BTreeMap::from([(20, Some(1)), (30, Some(2))])
+        );
         let orphan = Process { parent: 1, ..child };
-        let snapshot = tracked.track(&[orphan], true);
+        let snapshot = tracked.track(&[orphan], &marked);
         assert_eq!(snapshot.owned[0].pid, child.pid);
         assert!(!snapshot.clear);
+        assert_eq!(tracked.groups, BTreeMap::from([(30, Some(2))]));
         let reused = Process {
             birth: Some(3),
             ..orphan
         };
-        let snapshot = tracked.track(&[reused], true);
+        let snapshot = tracked.track(&[reused], &marked);
         assert!(snapshot.owned.is_empty());
-        assert!(!snapshot.clear);
-        assert!(tracked.track(&[], true).clear);
-        assert_eq!(tracked.into_groups(), vec![20, 30]);
+        assert!(snapshot.clear);
+        assert!(tracked.groups.is_empty());
     }
 
     #[test]
@@ -273,10 +351,16 @@ mod tests {
         let pid = std::process::id();
         let expected = gitterm_core::worker_process::capture_identity(pid).unwrap();
         let mut tracked = TrackedGroups::new(pid as Pid);
-        let start = Instant::now();
+        let mut steady = std::time::Duration::ZERO;
+        let mut drain = std::time::Duration::ZERO;
         let mut count = 0;
+        let marker = uuid::Uuid::new_v4().to_string();
+        let unmarked = HashSet::new();
         for _ in 0..32 {
+            let start = Instant::now();
             let processes = snapshot().unwrap();
+            tracked.track(&processes, &unmarked);
+            steady += start.elapsed();
             count = processes.len();
             let current = processes
                 .iter()
@@ -284,12 +368,30 @@ mod tests {
                 .unwrap();
             assert_eq!(current.birth.unwrap().to_string(), expected.birth);
             assert!(current.live);
-            tracked.track(&processes, false);
+            let start = Instant::now();
+            let processes = snapshot().unwrap();
+            let marked = marked_processes(&processes, &marker).unwrap();
+            assert!(marked.is_empty());
+            tracked.track(&processes, &marked);
+            drain += start.elapsed();
         }
         eprintln!(
-            "worker scan ({count} processes): {:?} average over 32 scans",
-            start.elapsed() / 32
+            "worker scan ({count} processes), 32 samples: steady {:?}, drain with marker {:?}",
+            steady / 32,
+            drain / 32,
         );
+        #[cfg(target_os = "macos")]
+        {
+            let folder = tempfile::tempdir().unwrap();
+            let start = Instant::now();
+            for _ in 0..32 {
+                assert!(checkout_process(folder.path(), None).unwrap().is_none());
+            }
+            eprintln!(
+                "worker cwd sweep ({count} processes), 32 samples: {:?}",
+                start.elapsed() / 32
+            );
+        }
     }
 }
 

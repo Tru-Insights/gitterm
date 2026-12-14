@@ -434,34 +434,40 @@ pub struct WorkerRecoveryFence {
     pub reason: WorkerRecoveryReason,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerRecoveryReason {
     LiveWorker,
     TrackedGroupsLive,
+    CheckoutInUse { pid: u32, command: String },
     InspectionUnavailable,
     MissingIdentity,
     MissingSession,
 }
 
 impl WorkerRecoveryReason {
-    pub fn summary(self) -> &'static str {
+    pub fn summary(&self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::LiveWorker => "The recorded worker or its process group may still be live",
             Self::TrackedGroupsLive => "A tracked worker process group is still live",
+            Self::CheckoutInUse { pid, command } => {
+                return format!("Process {pid} ({command}) is using this folder").into();
+            }
             Self::InspectionUnavailable => "The owning agent could not verify process exit",
             Self::MissingIdentity => "The worker has no recorded launch identity",
             Self::MissingSession => "The task has no verified worker session or pending launch",
         }
+        .into()
     }
 
-    pub fn owner_release_allowed(self) -> bool {
+    pub fn owner_release_allowed(&self) -> bool {
         matches!(
             self,
             Self::TrackedGroupsLive
                 | Self::InspectionUnavailable
                 | Self::MissingIdentity
                 | Self::MissingSession
+                | Self::CheckoutInUse { .. }
         )
     }
 }
@@ -495,12 +501,29 @@ pub struct WorkerExitReceipt {
     pub groups: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tracking_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking: Option<WorkerProcessTracking>,
+    /// A fresh cwd check must run before committing the exit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkout_busy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerProcessTracking {
+    pub marker: String,
+    /// Group ID to leader birth, if the leader was observable.
+    pub groups: std::collections::BTreeMap<u32, Option<u64>>,
 }
 
 impl WorkerExitReceipt {
+    pub fn has_group_tracking(&self) -> bool {
+        self.tracking.is_some() || self.groups.is_some()
+    }
+
     pub fn matches(&self, session: &TaskSessionRecord) -> bool {
         session.worker.as_ref().is_some_and(|worker| {
-            worker.guarded && (!worker.tracks_groups || self.groups.is_some())
+            worker.guarded && (!worker.tracks_groups || self.has_group_tracking())
         }) && session.task_session_id == self.session_id
             && session.launch_identity.as_ref() == Some(&self.leader)
     }

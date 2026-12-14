@@ -35,27 +35,52 @@ if argument("--output-format") == "stream-json":
     sys.exit(0)
 
 conversation = argument("--resume") or argument("--session-id")
+stage = "resume" if argument("--resume") is not None else "launch"
+checkout = os.getcwd()
+kind = os.path.basename(checkout)
+escaped = kind == "checkout"
+detach_between_scans = escaped and stage == "launch" and os.path.exists(os.path.join(root, "fast-orphan"))
+provider = os.getpid()
+if detach_between_scans:
+    receipts = os.path.join(root, "agent", "worker-exit-receipts")
+    marker = os.environ["GITTERM_V6_WORKER_ATTEMPT"]
+    def watched():
+        for name in os.listdir(receipts):
+            if not name.endswith(".json"):
+                continue
+            with open(os.path.join(receipts, name)) as file:
+                tracking = json.load(file).get("tracking", {})
+            if tracking.get("marker") == marker and str(os.getpgrp()) in tracking["groups"]:
+                return True
+        return False
+    while not watched():
+        time.sleep(0.005)
 child = os.fork()
 if child == 0:
-    kind = os.path.basename(os.getcwd())
-    escaped = kind == "checkout"
     if escaped:
         os.setsid()
     else:
         os.setpgid(0, 0)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    stage = "resume" if argument("--resume") is not None else "launch"
+    if detach_between_scans:
+        intermediate = os.getpid()
+        if os.fork() != 0:
+            os._exit(0)
+        while os.getppid() == intermediate:
+            time.sleep(0.001)
+        os.chdir(root)
     prefix = "" if kind == "checkout" else kind + "-"
     path = os.path.join(root, prefix + stage + ".json")
     with open(path + ".tmp", "w") as out:
-        json.dump({"child":os.getpid(), "provider":os.getppid(), "conversation":conversation,
+        json.dump({"child":os.getpid(), "provider":provider, "parent":os.getppid(),
+                   "group":os.getpgrp(), "conversation":conversation,
                    "executable":sys.argv[0], "argv":argv,
                    "url":os.environ["GITTERM_V6_TASK_MCP_URL"],
                    "token":os.environ["GITTERM_V6_TASK_MCP_TOKEN"]},out)
     os.rename(path + ".tmp", path)
     if escaped:
-        filename = stage + "-writes.txt"
+        filename = os.path.join(checkout, stage + "-writes.txt")
         until = time.monotonic() + 90
         while time.monotonic() < until:
             with open(filename, "a") as out:
@@ -64,5 +89,7 @@ if child == 0:
         sys.exit(0)
     while True:
         signal.pause()
+if detach_between_scans:
+    os.waitpid(child, 0)
 while True:
     signal.pause()

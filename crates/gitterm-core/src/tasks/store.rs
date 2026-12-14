@@ -1347,7 +1347,7 @@ impl TaskStore {
     ) -> Result<(), TaskStoreError> {
         const OPERATION: &str = "commit guarded worker exit in";
         let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
-        if !receipt.disposition.proves_drain() || receipt.tracking_failed {
+        if !receipt.disposition.proves_drain() || receipt.tracking_failed || receipt.checkout_busy {
             return Err(error("worker receipt has no drain proof".into()));
         }
         if self

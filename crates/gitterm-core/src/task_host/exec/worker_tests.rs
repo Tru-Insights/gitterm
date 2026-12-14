@@ -514,6 +514,66 @@ async fn terminate_uses_original_identity_and_refuses_replacement() {
 }
 
 #[tokio::test]
+async fn ordinary_guarded_resume_uses_the_conversation_command() {
+    use crate::task_host::launch::WORKER_LAUNCH_COMMAND;
+
+    for saved in [None, Some("pi --model old && run-extra-step")] {
+        let (root, mut executor, settings) = fixture();
+        executor.terminals.0.lock().unwrap().guarded = true;
+        let store = executor.host.store_mut().as_mut().unwrap();
+        store
+            .record_lifecycle_signal(
+                "first",
+                TaskLifecycle::Stopped,
+                None,
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        let mut task = store.get("first").unwrap().clone();
+        let mut session: crate::tasks::TaskSessionRecord =
+            serde_json::from_value(serde_json::json!({
+                "task_session_id": "ordinary",
+                "label": "Renamed preset",
+                "harness": {"kind": {"kind": "terminal_preset", "preset_name": "Renamed preset"}},
+                "conversation": {"backend": "pi", "session_id": "conversation"},
+                "created_at": task.created_at,
+                "updated_at": task.updated_at,
+                "worker": {"guarded": true, "exit": "stopped"},
+            }))
+            .unwrap();
+        if let Some(command) = saved {
+            session
+                .extra
+                .insert(WORKER_LAUNCH_COMMAND.into(), command.into());
+        }
+        task.sessions.push(session);
+        store.replace(task).unwrap();
+
+        executor
+            .resume_worker(
+                "first",
+                "conversation".into(),
+                &context(root.path(), &settings, &[]),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let terminals = executor.terminals.0.lock().unwrap();
+        let command = &terminals.commands[0].0.env["GITTERM_STARTUP_CMD"];
+        let argv = shell_words::split(command).unwrap();
+        assert_eq!(argv[0], "pi");
+        assert_eq!(argv[argv.len() - 2..], ["--session", "conversation"]);
+        assert!(!argv.iter().any(|arg| arg == "--model"));
+        let store = executor.host.store().as_ref().unwrap();
+        let saved = store.get("first").unwrap().sessions.last().unwrap();
+        assert_eq!(
+            saved.extra[WORKER_LAUNCH_COMMAND],
+            "pi --session conversation"
+        );
+    }
+}
+
+#[tokio::test]
 async fn refused_guard_stop_is_forgotten_after_its_exit_is_committed() {
     use crate::tasks::{WorkerExitDisposition, WorkerExitReceipt};
 
@@ -531,6 +591,8 @@ async fn refused_guard_stop_is_forgotten_after_its_exit_is_committed() {
         code: Some(0),
         groups: Some(Vec::new()),
         tracking_failed: false,
+        tracking: None,
+        checkout_busy: false,
     });
     state
         .sender

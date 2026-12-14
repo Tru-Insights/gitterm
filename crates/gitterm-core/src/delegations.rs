@@ -3191,12 +3191,21 @@ mod tests {
             code: None,
             groups: None,
             tracking_failed: false,
+            tracking: None,
+            checkout_busy: false,
         };
         assert!(!receipt.matches(&worker));
         worker.worker = Some(Box::new(WorkerSessionFacts {
             guarded: true,
             ..Default::default()
         }));
+        assert!(receipt.matches(&worker));
+        worker.worker.as_mut().unwrap().tracks_groups = true;
+        assert!(!receipt.matches(&worker));
+        receipt.tracking = Some(crate::tasks::WorkerProcessTracking {
+            marker: uuid::Uuid::new_v4().to_string(),
+            groups: Default::default(),
+        });
         assert!(receipt.matches(&worker));
         receipt.session_id = "session-2".into();
         assert!(!receipt.matches(&worker));

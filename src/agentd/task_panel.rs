@@ -540,9 +540,22 @@ pub(super) async fn release_worker_folder(
         #[cfg(not(unix))]
         let actor = "local-owner".to_string();
         use gitterm_core::tasks::WorkerRecoveryReason::{
-            InspectionUnavailable, LiveWorker, TrackedGroupsLive,
+            CheckoutInUse, InspectionUnavailable, LiveWorker, TrackedGroupsLive,
         };
-        if matches!(fence.reason, InspectionUnavailable | TrackedGroupsLive) {
+        if let Some(checkout) = store
+            .get(&request.task_id)
+            .and_then(|task| task.worktree.path.as_deref())
+        {
+            match super::worker_recovery::checkout_process(checkout) {
+                Ok(Some(reason)) => return (store, Err(reason.summary().into_owned())),
+                Ok(None) => (),
+                Err(error) => return (store, Err(error)),
+            }
+        }
+        if matches!(
+            fence.reason,
+            InspectionUnavailable | TrackedGroupsLive | CheckoutInUse { .. }
+        ) {
             let session = store.get(&request.task_id).and_then(|task| {
                 task.sessions.iter().find(|session| {
                     Some(session.task_session_id.as_str()) == fence.session_id.as_deref()

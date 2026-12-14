@@ -322,6 +322,8 @@ fn guarded_exit_resolves_an_unreported_worker_and_preserves_a_known_timeout() {
                 code: None,
                 groups: None,
                 tracking_failed: false,
+                tracking: None,
+                checkout_busy: false,
             },
         ));
         store.replace(row).unwrap();
@@ -584,6 +586,8 @@ fn measure_worker_commit_edges_on_copied_store() {
                     code: None,
                     groups: None,
                     tracking_failed: false,
+                    tracking: None,
+                    checkout_busy: false,
                 },
                 RESTART,
             )
@@ -655,6 +659,8 @@ fn attempt_owners_guard_sets_the_task_outcome_in_both_exit_orders() {
                         code: Some(1),
                         groups: None,
                         tracking_failed: false,
+                        tracking: None,
+                        checkout_busy: false,
                     },
                     RESTART,
                 )

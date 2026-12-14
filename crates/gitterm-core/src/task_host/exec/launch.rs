@@ -658,7 +658,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .ok_or("This task has no prepared worktree")?
             .clone();
         let session_id = session.task_session_id.clone();
-        let launch_command = if guarded {
+        let launch_command = if interrupted {
             original_worker_command(&session, linked, context.settings)?
         } else {
             None
@@ -677,6 +677,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 Vec::new(),
             ),
         };
+        let saved_command = guarded.then(|| launch_command.unwrap_or_else(|| command.clone()));
         let backend = Some(conversation.backend);
         let provider = crate::task_host::launch_provider(&command);
         let targets: Vec<_> = std::iter::once(worktree.clone()).chain(add_dirs).collect();
@@ -727,7 +728,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     tracks_groups: true,
                     ..Default::default()
                 }));
-                if let Some(command) = launch_command {
+                if let Some(command) = saved_command {
                     session.extra.insert(
                         WORKER_LAUNCH_COMMAND.into(),
                         serde_json::Value::String(command),
@@ -1149,7 +1150,9 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             return Ok(true);
         }
         let receipt = match self.terminals.guarded_exit_receipt(session) {
-            Ok(Some(receipt)) if receipt.disposition.proves_drain() => receipt,
+            Ok(Some(receipt)) if receipt.disposition.proves_drain() && !receipt.checkout_busy => {
+                receipt
+            }
             Ok(Some(_)) => {
                 self.workers
                     .guard_rechecks

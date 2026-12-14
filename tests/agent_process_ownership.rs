@@ -950,6 +950,25 @@ async fn verify_scratch_owner_release(
         .await
         .is_err());
 
+    #[cfg(target_os = "macos")]
+    {
+        let mut occupant = Command::new("/bin/sleep")
+            .arg("60")
+            .current_dir(checkout)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = occupant.id().unwrap();
+        let error = rpc
+            .host_action(HostAction::ReleaseWorkerFolder(action.clone()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("Process {pid} (sleep)")), "{error}");
+        assert!(occupant.try_wait().unwrap().is_none());
+        occupant.kill().await.unwrap();
+    }
+
     let released = rpc
         .host_action(HostAction::ReleaseWorkerFolder(action.clone()))
         .await
@@ -1323,6 +1342,10 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         .env("GITTERM_V6_AGENT_CONFIG_DIR", &agent)
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    let fast_orphan = cfg!(target_os = "macos") && !use_launchd && !deadline;
+    if fast_orphan {
+        std::fs::write(root.join("fast-orphan"), []).unwrap();
+    }
     drop(ports);
     let store_path = agent.join("tasks.json");
     let read = || TaskStore::load_read_only(&store_path).ok();
@@ -1417,8 +1440,27 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         .clone();
     let guard = guard_identity.pid;
     assert_ne!(guard, first_pid);
-    assert_eq!(unsafe { libc::getsid(descendant) }, descendant);
-    assert_eq!(unsafe { libc::getpgid(descendant) }, descendant);
+    let descendant_group = original["group"].as_i64().unwrap() as i32;
+    assert_eq!(unsafe { libc::getsid(descendant) }, descendant_group);
+    assert_eq!(unsafe { libc::getpgid(descendant) }, descendant_group);
+    if fast_orphan {
+        assert_eq!(original["parent"], 1);
+        assert_ne!(descendant_group, descendant);
+        let tracking = std::fs::read_dir(agent.join("worker-exit-receipts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| std::fs::read(entry.path()).ok())
+            .filter_map(|bytes| {
+                serde_json::from_slice::<gitterm_core::tasks::WorkerExitReceipt>(&bytes).ok()
+            })
+            .find(|receipt| receipt.session_id == original_session)
+            .unwrap()
+            .tracking
+            .unwrap();
+        assert!(!tracking.groups.contains_key(&(descendant_group as u32)));
+    } else {
+        assert_eq!(descendant_group, descendant);
+    }
     let escaped_writes = checkout.join("launch-writes.txt");
     stage5_wait(
         "escaped descendant keeps writing across a guard scan",
@@ -1584,10 +1626,10 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
                 .filter_map(|bytes| {
                     serde_json::from_slice::<gitterm_core::tasks::WorkerExitReceipt>(&bytes).ok()
                 })
-                .find(|receipt| receipt.session_id == original_session)
+                .find(|receipt| receipt.session_id == original_session && receipt.code.is_some())
         })
         .await;
-        assert!(receipt.groups.unwrap().contains(&(descendant as u32)));
+        assert!(receipt.tracking.unwrap().groups.is_empty());
         let response = hyper::Client::new()
             .request(
                 hyper::Request::post(original["url"].as_str().unwrap())
@@ -1649,7 +1691,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     })
     .await;
     assert_eq!(
-        gitterm_core::worker_process::recorded_group_is_live(descendant as u32),
+        gitterm_core::worker_process::recorded_group_is_live(descendant_group as u32),
         Ok(false)
     );
     let drained_length = std::fs::metadata(&escaped_writes).unwrap().len();
@@ -1676,7 +1718,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     verify_scratch_owner_release(&rpc, rpc_addr, &phone.token, &store_path, &release_checkout)
         .await;
     stage5_wait("original descendant group exited", || {
-        let code = unsafe { libc::killpg(descendant, 0) };
+        let code = unsafe { libc::killpg(descendant_group, 0) };
         (code == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
             .then_some(())
     })

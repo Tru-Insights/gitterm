@@ -164,6 +164,46 @@ fn guard_does_not_execute_without_go() {
 }
 
 #[test]
+fn killed_guard_leaves_the_marker_and_group_birth() {
+    use gitterm_core::worker_process::{capture_identity, recorded_launch_matches};
+
+    let mut fixture = Fixture::start(
+        "/bin/sh",
+        &["-c", "printf '%s' \"$$\" > provider; exec /bin/sleep 10"],
+    );
+    fixture
+        .guard
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"g")
+        .unwrap();
+    let pid = until(|| read_pid(&fixture.file("provider"))) as u32;
+    let identity = capture_identity(pid).unwrap();
+    let birth = identity.birth.parse().unwrap();
+    until(|| {
+        let receipt = std::fs::read_dir(fixture.root.path())
+            .ok()?
+            .filter_map(Result::ok)
+            .find(|file| file.path().extension().is_some_and(|ext| ext == "json"))?;
+        let receipt: WorkerExitReceipt =
+            serde_json::from_slice(&std::fs::read(receipt.path()).ok()?).ok()?;
+        (receipt.tracking?.groups.get(&pid) == Some(&Some(birth))).then_some(())
+    });
+    fixture.guard.kill().unwrap();
+    let receipt = fixture.stop_and_receipt();
+    if recorded_launch_matches(&identity) == Ok(Some(true)) {
+        // The fixture's recorded provider may already have received PTY HUP.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    assert_eq!(receipt.disposition, WorkerExitDisposition::DrainFailed);
+    assert_eq!(receipt.code, None);
+    let tracking = receipt.tracking.unwrap();
+    assert!(uuid::Uuid::parse_str(&tracking.marker).is_ok());
+    assert_eq!(tracking.groups.get(&pid), Some(&Some(birth)));
+}
+
+#[test]
 fn guard_drains_a_separate_group_after_pty_master_closes() {
     // The child ignores HUP and TERM and is in a different process group
     // from the provider, while remaining in the guard's session.
@@ -285,7 +325,10 @@ fn owner_killed_before_commit_cannot_start_the_provider() {
             .ok()?
             .filter_map(Result::ok)
             .find(|file| file.path().extension().is_some_and(|ext| ext == "json"))
-            .and_then(|file| serde_json::from_slice(&std::fs::read(file.path()).ok()?).ok())
+            .and_then(|file| {
+                serde_json::from_slice::<WorkerExitReceipt>(&std::fs::read(file.path()).ok()?).ok()
+            })
+            .filter(|receipt| receipt.disposition == WorkerExitDisposition::Interrupted)
     });
     assert_eq!(receipt.leader.pid, pid as u32);
     assert_eq!(receipt.disposition, WorkerExitDisposition::Interrupted);

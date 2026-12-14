@@ -13,11 +13,12 @@ pub struct WorkerRecoveryTarget {
     pub identity: Option<LaunchIdentity>,
     pub guarded: bool,
     pub tracks_groups: bool,
+    pub checkout: Option<PathBuf>,
     // An otherwise settled session needs a fence only when drain is unproven.
     fence_if_unproven: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerRecoveryEvidence {
     Drained(WorkerExitDisposition),
     Fenced(WorkerRecoveryReason),
@@ -91,6 +92,7 @@ impl TaskStore {
                 .worker
                 .as_ref()
                 .is_some_and(|worker| worker.tracks_groups),
+            checkout: task.worktree.path.clone(),
             fence_if_unproven: false,
         })
     }
@@ -144,6 +146,7 @@ impl TaskStore {
                     identity: None,
                     guarded: false,
                     tracks_groups: false,
+                    checkout: task.worktree.path.clone(),
                     fence_if_unproven: false,
                 };
 
@@ -437,7 +440,7 @@ impl TaskStore {
                 .map(|&index| &mut candidate.delegations[index]);
             match evidence {
                 WorkerRecoveryEvidence::Fenced(reason) => {
-                    let fence = target.fence(*reason);
+                    let fence = target.fence(reason.clone());
                     if let Some(existing) = task
                         .worker_recovery_fences
                         .iter_mut()
@@ -745,7 +748,9 @@ impl TaskStore {
         }
         if !matches!(
             expected.reason,
-            WorkerRecoveryReason::InspectionUnavailable | WorkerRecoveryReason::TrackedGroupsLive
+            WorkerRecoveryReason::InspectionUnavailable
+                | WorkerRecoveryReason::TrackedGroupsLive
+                | WorkerRecoveryReason::CheckoutInUse { .. }
         ) && expected.session_id.as_ref().is_some_and(|id| {
             task.sessions
                 .iter()

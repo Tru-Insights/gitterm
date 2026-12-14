@@ -39,6 +39,7 @@ pub(super) fn reconcile(
             WorkerRecoveryEvidence::Fenced(
                 WorkerRecoveryReason::LiveWorker
                 | WorkerRecoveryReason::TrackedGroupsLive
+                | WorkerRecoveryReason::CheckoutInUse { .. }
                 | WorkerRecoveryReason::InspectionUnavailable,
             ) if store.has_worker_recovery_fence(&target) => {
                 pending.push(target);
@@ -65,7 +66,7 @@ pub(super) fn inspect(
         };
         return WorkerRecoveryEvidence::Fenced(reason);
     };
-    let mut disposition = if startup {
+    let disposition = if startup {
         WorkerExitDisposition::Interrupted
     } else {
         WorkerExitDisposition::GuardFailed
@@ -73,42 +74,22 @@ pub(super) fn inspect(
     if target.guarded {
         match receipt_for(receipts, target) {
             Ok(Some(receipt)) if receipt.leader == *identity => {
-                match receipt_groups_live(&receipt) {
-                    Ok(true) => {
-                        return WorkerRecoveryEvidence::Fenced(
-                            WorkerRecoveryReason::TrackedGroupsLive,
-                        )
-                    }
-                    Err(error) => {
-                        if log_failures {
-                            eprintln!("[agent] worker {}: {error}", target.task_id);
-                        }
-                        return WorkerRecoveryEvidence::Fenced(
-                            WorkerRecoveryReason::InspectionUnavailable,
-                        );
-                    }
-                    Ok(false) => (),
-                }
-                if receipt.tracking_failed || (target.tracks_groups && receipt.groups.is_none()) {
-                    return WorkerRecoveryEvidence::Fenced(
-                        WorkerRecoveryReason::InspectionUnavailable,
-                    );
-                }
-                if receipt.disposition.proves_drain() {
-                    return WorkerRecoveryEvidence::Drained(receipt.disposition);
-                }
-                disposition = receipt.disposition;
+                return inspect_receipt(target, &receipt, disposition, log_failures);
             }
             Err(error) if log_failures => eprintln!("[agent] worker {}: {error}", target.task_id),
             _ => (),
         }
     }
     match inspect_launch(identity, target.guarded) {
-        Ok(false) if target.tracks_groups && disposition != WorkerExitDisposition::DrainFailed => {
-            // A dead session leader alone says nothing about detached groups.
-            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
+        Ok(false) => {
+            let evidence = check_checkout(target, disposition, log_failures);
+            if target.tracks_groups && matches!(evidence, WorkerRecoveryEvidence::Drained(_)) {
+                // A dead session leader alone says nothing about detached groups.
+                WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
+            } else {
+                evidence
+            }
         }
-        Ok(false) => WorkerRecoveryEvidence::Drained(disposition),
         Ok(true) => WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker),
         Err(error) => {
             if log_failures {
@@ -119,15 +100,133 @@ pub(super) fn inspect(
     }
 }
 
-pub(super) fn receipt_groups_live(receipt: &WorkerExitReceipt) -> Result<bool, String> {
-    let Some(groups) = &receipt.groups else {
+fn inspect_receipt(
+    target: &WorkerRecoveryTarget,
+    receipt: &WorkerExitReceipt,
+    lost_guard: WorkerExitDisposition,
+    log_failures: bool,
+) -> WorkerRecoveryEvidence {
+    let inspect = || -> Result<WorkerRecoveryEvidence, String> {
+        let guard_lost = receipt.tracking.is_some()
+            && receipt.disposition == WorkerExitDisposition::DrainFailed
+            && receipt.code.is_none();
+        if guard_lost && recorded_launch_matches(&receipt.leader)? == Some(true) {
+            return Ok(WorkerRecoveryEvidence::Fenced(
+                WorkerRecoveryReason::LiveWorker,
+            ));
+        }
+        if receipt_groups_live(receipt)? || receipt_marker_live(receipt)? {
+            return Ok(WorkerRecoveryEvidence::Fenced(
+                WorkerRecoveryReason::TrackedGroupsLive,
+            ));
+        }
+        if !receipt.disposition.proves_drain() && inspect_launch(&receipt.leader, true)? {
+            return Ok(WorkerRecoveryEvidence::Fenced(
+                WorkerRecoveryReason::LiveWorker,
+            ));
+        }
+        // Prefer a named checkout occupant even when other evidence is missing.
+        let evidence = check_checkout(
+            target,
+            if guard_lost {
+                lost_guard
+            } else {
+                receipt.disposition
+            },
+            log_failures,
+        );
+        if matches!(evidence, WorkerRecoveryEvidence::Drained(_))
+            && (receipt.tracking_failed || (target.tracks_groups && !receipt.has_group_tracking()))
+        {
+            return Ok(WorkerRecoveryEvidence::Fenced(
+                WorkerRecoveryReason::InspectionUnavailable,
+            ));
+        }
+        Ok(evidence)
+    };
+    inspect().unwrap_or_else(|error| inspection_failed(target, log_failures, &error))
+}
+
+fn check_checkout(
+    target: &WorkerRecoveryTarget,
+    disposition: WorkerExitDisposition,
+    log_failures: bool,
+) -> WorkerRecoveryEvidence {
+    if let Some(checkout) = target.checkout.as_deref() {
+        match checkout_process(checkout) {
+            Ok(Some(reason)) => return WorkerRecoveryEvidence::Fenced(reason),
+            Ok(None) => (),
+            Err(error) => return inspection_failed(target, log_failures, &error),
+        }
+    }
+    WorkerRecoveryEvidence::Drained(disposition)
+}
+
+fn inspection_failed(
+    target: &WorkerRecoveryTarget,
+    log_failures: bool,
+    error: &str,
+) -> WorkerRecoveryEvidence {
+    if log_failures {
+        eprintln!("[agent] worker {} process proof: {error}", target.task_id);
+    }
+    WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
+}
+
+pub(super) fn checkout_process(checkout: &Path) -> Result<Option<WorkerRecoveryReason>, String> {
+    #[cfg(target_os = "macos")]
+    return super::worker_guard::checkout_process(checkout, None)
+        .map_err(|error| format!("inspect processes using {}: {error}", checkout.display()));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = checkout;
+        Ok(None)
+    }
+}
+
+fn receipt_marker_live(receipt: &WorkerExitReceipt) -> Result<bool, String> {
+    let Some(tracking) = &receipt.tracking else {
         return Ok(false);
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        uuid::Uuid::parse_str(&tracking.marker)
+            .map_err(|error| format!("invalid worker attempt marker: {error}"))?;
+        super::worker_guard::marker_has_live_members(&tracking.marker)
+            .map_err(|error| format!("inspect worker attempt marker: {error}"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = tracking;
+        Err("worker marker probing is unsupported on this platform".into())
+    }
+}
+
+pub(super) fn receipt_groups_live(receipt: &WorkerExitReceipt) -> Result<bool, String> {
     #[cfg(unix)]
     {
+        let legacy = receipt.groups.iter().flatten().map(|&group| (group, None));
+        let tracked = receipt.tracking.iter().flat_map(|tracking| {
+            tracking
+                .groups
+                .iter()
+                .map(|(&group, &birth)| (group, birth))
+        });
         let mut failure = None;
-        for &group in groups {
-            match gitterm_core::worker_process::recorded_group_is_live(group) {
+        for (group, birth) in legacy.chain(tracked) {
+            let live = (|| {
+                if let Some(birth) = birth {
+                    let leader = gitterm_core::tasks::LaunchIdentity {
+                        pid: group,
+                        birth: birth.to_string(),
+                    };
+                    if recorded_launch_matches(&leader)? == Some(false) {
+                        return Ok(false);
+                    }
+                }
+                gitterm_core::worker_process::recorded_group_is_live(group)
+            })();
+            match live {
                 Ok(true) => return Ok(true),
                 Ok(false) => (),
                 Err(error) => failure = Some(error),
@@ -137,8 +236,11 @@ pub(super) fn receipt_groups_live(receipt: &WorkerExitReceipt) -> Result<bool, S
     }
     #[cfg(not(unix))]
     {
-        let _ = groups;
-        Err("worker group probing is unsupported on this platform".into())
+        if receipt.groups.is_some() || receipt.tracking.is_some() {
+            Err("worker group probing is unsupported on this platform".into())
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -338,6 +440,8 @@ mod tests {
             code: Some(1),
             groups: None,
             tracking_failed: false,
+            tracking: None,
+            checkout_busy: false,
         };
         std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
         for file in [&temporary, &orphan, &stray] {
@@ -354,6 +458,28 @@ mod tests {
         };
         std::fs::write(&path, serde_json::to_vec(&tracked).unwrap()).unwrap();
         let with_live_group = inspect(root.path(), &target, true, true);
+        let reused_group = WorkerExitReceipt {
+            groups: None,
+            tracking: Some(gitterm_core::tasks::WorkerProcessTracking {
+                marker: uuid::Uuid::new_v4().to_string(),
+                groups: [(
+                    child.id(),
+                    Some(
+                        target
+                            .identity
+                            .as_ref()
+                            .unwrap()
+                            .birth
+                            .parse::<u64>()
+                            .unwrap()
+                            + 1,
+                    ),
+                )]
+                .into(),
+            }),
+            ..tracked
+        };
+        let ignores_reused_group = receipt_groups_live(&reused_group);
         child.kill().unwrap();
         // Observe the owned child without reaping it. On macOS the old
         // group can return EPERM until wait() releases the zombie.
@@ -364,6 +490,7 @@ mod tests {
         }
         let before_reap = inspect(root.path(), &target, true, false);
         child.wait().unwrap();
+        assert_eq!(ignores_reused_group, Ok(false));
         assert_eq!(
             with_failed_drain,
             WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker)
