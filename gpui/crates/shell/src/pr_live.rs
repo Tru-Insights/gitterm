@@ -568,12 +568,12 @@ impl LivePrs {
         let store = gitterm_core::tasks::TaskStore::load_read_only(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let workspaces = &workspaces.workspaces;
-        let links = crate::data::iced_chat_links(&workspaces, &store);
+        let links = crate::data::iced_chat_links(workspaces, &store);
         let facts = chat_facts::facts_dir(&self.root);
         if explicit_refresh && let Some(home) = &self.home {
             crate::data::clear_local_chat_repo_roots(home);
         }
-        let index = read_pr_index(&self.root, &workspaces, &links, self.home.as_deref());
+        let index = read_pr_index(&self.root, workspaces, &links, self.home.as_deref());
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
         snapshot.links = Arc::new(links);
@@ -591,7 +591,7 @@ impl LivePrs {
             counts
         });
         Ok(gitterm_core::work::pr_discovery::discover_roots(
-            &workspaces,
+            workspaces,
             &snapshot.index,
             &snapshot.links,
             &facts,

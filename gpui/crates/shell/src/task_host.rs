@@ -503,7 +503,7 @@ impl TaskHostOwner {
                 Err(error) => return Err(error.to_string()),
             };
             file.normalize_repos();
-            return Ok(Arc::new(file));
+            Ok(Arc::new(file))
         }
         #[cfg(not(test))]
         Err("The owning agent's workspace catalog is unavailable".into())
