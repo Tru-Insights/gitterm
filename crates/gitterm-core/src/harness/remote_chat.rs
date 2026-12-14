@@ -332,6 +332,10 @@ pub trait RemoteChatTransport: Send + 'static {
     fn replays_initial_history(&self) -> bool {
         false
     }
+    /// The first-open failure text, which names the provider.
+    fn open_failure(&self) -> &'static str {
+        "could not start Claude"
+    }
 }
 
 impl RemoteChatTransport for RemoteAgentBackend {
@@ -359,6 +363,9 @@ impl RemoteChatTransport for RemoteAgentBackend {
 
 struct AcpTransport(RemoteAgentBackend);
 impl RemoteChatTransport for AcpTransport {
+    fn open_failure(&self) -> &'static str {
+        "could not open chat"
+    }
     fn config(&self) -> &RemoteAgentClientConfig {
         self.0.config()
     }
@@ -658,7 +665,8 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                 }
                 Err(e) => {
                     if !self.attached_once {
-                        let msg = format!("could not open chat on {}: {e}", self.remote);
+                        let msg =
+                            format!("{} on {}: {e}", self.backend.open_failure(), self.remote);
                         remote_log(&msg);
                         let error = if let Some(reason) = e
                             .failed_precondition_message()

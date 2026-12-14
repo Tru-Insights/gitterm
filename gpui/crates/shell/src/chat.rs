@@ -1556,14 +1556,14 @@ impl ChatPane {
         {
             self.preview_start = None;
         }
-        let stopped = if self.is_live_acp() {
-            self.stop_acp(cx)
+        let (stopped, label) = if self.is_live_acp() {
+            (self.stop_acp(cx), "Stop agent chat")
         } else {
-            self.stop_restoring_remote()
+            (self.stop_restoring_remote(), "Stop restoring remote chat")
         };
         if let Err(error) = stopped {
-            eprintln!("Stop agent chat: {error:#}");
-            self.show_notice(format!("Stop agent chat: {error:#}"), cx);
+            eprintln!("{label}: {error:#}");
+            self.show_notice(format!("{label}: {error:#}"), cx);
             return false;
         }
         self.send_after_save = None;

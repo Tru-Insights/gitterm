@@ -94,6 +94,18 @@ pub struct GitTermAgentService {
 }
 
 impl GitTermAgentService {
+    /// A Preview agent confines one Claude chat, so it never hosts ACP
+    /// providers, even for a caller that ignores the capability list.
+    #[allow(clippy::result_large_err)]
+    fn refuse_acp_in_preview(&self) -> Result<(), Status> {
+        if self.preview_session.is_some() {
+            return Err(Status::permission_denied(
+                "a Preview agent does not host ACP chats",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(agent_name: String) -> Self {
         Self::with_claude_chat_limits(agent_name, ChatLimits::default())
     }
@@ -1452,6 +1464,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<tonic::Streaming<ClaudeChatClientMessage>>,
     ) -> Result<Response<Self::AcpChatStream>, Status> {
+        self.refuse_acp_in_preview()?;
         if !self.is_local(&request) {
             return Err(Status::permission_denied(
                 "AcpChat requires the local owner token",
@@ -1505,6 +1518,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<super::protocol::v6::StopAcpChatRequest>,
     ) -> Result<Response<super::protocol::v6::StopAcpChatResponse>, Status> {
+        self.refuse_acp_in_preview()?;
         if !self.is_local(&request) {
             return Err(Status::permission_denied(
                 "StopAcpChat requires the local owner token",
@@ -3009,6 +3023,42 @@ mod tests {
                 });
             assert_eq!(service.is_local(&request), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn preview_agent_refuses_acp_rpcs_from_its_local_owner() {
+        use super::super::protocol::v6::git_term_agent_server::GitTermAgent as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut service = GitTermAgentService::new("fixture".into())
+            .with_local_host(root.path(), "own-token".into())
+            .unwrap();
+        let local_stop = || {
+            let mut request = Request::new(super::super::protocol::v6::StopAcpChatRequest {
+                session_uid: "10000000-0000-4000-8000-000000000001".into(),
+                close_tab: false,
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer own-token".parse().unwrap());
+            request
+                .extensions_mut()
+                .insert(tonic::transport::server::TcpConnectInfo {
+                    local_addr: None,
+                    remote_addr: Some("127.0.0.1:1234".parse().unwrap()),
+                });
+            request
+        };
+        let before = service.stop_acp_chat(local_stop()).await;
+        assert!(
+            !matches!(&before, Err(status) if status.message().contains("Preview")),
+            "{before:?}"
+        );
+        service.preview_session = Some(("preview".into(), "workspace".into()));
+        let status = service.stop_acp_chat(local_stop()).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(status.message(), "a Preview agent does not host ACP chats");
+        assert!(service.refuse_acp_in_preview().is_err());
     }
 
     #[test]
