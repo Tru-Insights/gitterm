@@ -8,7 +8,7 @@ description = "Plain workspace and Git status types and workspace ordering for G
 default = []
 acp-host = ["runtime"]
 stt = ["dep:whisper-rs", "dep:cpal"]
-runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:tokio-util", "dep:tokio", "dep:git2", "dep:warp", "dep:dirs", "dep:tonic", "dep:prost", "dep:tokio-stream", "dep:tonic-build", "dep:protoc-bin-vendored", "dep:axum", "dep:rmcp"]
+runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:tokio-util", "dep:tokio", "dep:git2", "dep:warp", "dep:percent-encoding", "dep:dirs", "dep:tonic", "dep:prost", "dep:tokio-stream", "dep:tonic-build", "dep:protoc-bin-vendored", "dep:axum", "dep:rmcp"]
 
 # Process hosts are available only to the agent and legacy Iced builds.
 agent-host = ["runtime"]
@@ -51,6 +51,7 @@ regex = "1"
 pulldown-cmark = "0.12"
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 warp = { version = "0.3", optional = true }
+percent-encoding = { version = "2", optional = true }
 
 # Root pins the exact toml in its Cargo.toml; quoting stays pinned here.
 toml = { version = "0.8", optional = true }
