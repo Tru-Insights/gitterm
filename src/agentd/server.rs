@@ -584,6 +584,7 @@ impl GitTermAgentService {
             root,
             self.agent_name.clone(),
             workspace_root,
+            self.preview_session.is_none(),
         )?;
         self.claude_chats.add_watcher(host.clone());
         self.local = Some((host, Arc::new(token)));
