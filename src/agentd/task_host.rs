@@ -1228,6 +1228,259 @@ mod tests {
             .is_empty());
         assert_eq!(schedule.take_due(start + Duration::from_secs(60)).len(), 1);
     }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn restart_fences_orphaned_bash_with_missing_or_interrupted_receipts() {
+        use gitterm_core::tasks::{
+            TaskLifecycle, TaskWorktreeState, WorkerExitDisposition, WorkerExitReceipt,
+            WorkerProcessTracking, WorkerRecoveryReason,
+        };
+        use gitterm_core::worker_process::{capture_identity, macos};
+        use std::{os::unix::process::CommandExt, process::Stdio};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::timeout;
+
+        let root = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let receipts = agent.path().join("worker-exit-receipts");
+        std::fs::create_dir(&receipts).unwrap();
+        let mut fixture: gitterm_core::tasks::TaskStoreDocument = serde_json::from_str(
+            include_str!("../../tests/fixtures/stage45/tasks/old.tasks.json"),
+        )
+        .unwrap();
+        let mut seed = fixture.tasks.remove(0);
+        seed.lifecycle = TaskLifecycle::Ready;
+        seed.worktree.state = TaskWorktreeState::Ready;
+        let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
+        let mut writers = Vec::new();
+        for (id, guarded, publish_receipt) in [
+            ("legacy-no-receipt", false, false),
+            ("guarded-no-receipt", true, false),
+            ("no-receipt-attest", true, false),
+            ("interrupted-receipt", true, true),
+        ] {
+            let checkout = root.path().join(id);
+            std::fs::create_dir(&checkout).unwrap();
+            let mut launch = tokio::process::Command::new("/bin/bash");
+            launch
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r#"
+                    exec 3<&0
+                    ( exec /bin/bash --noprofile --norc -c '
+                        while IFS= read -r line; do
+                            printf "%s\n" "$line" >> writes
+                            printf "wrote\n"
+                        done
+                    ' <&3 3<&- ) &
+                    printf '%s\n' "$!"
+                    "#,
+                ])
+                .current_dir(&checkout)
+                .env_remove("GITTERM_V6_WORKER_ATTEMPT")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            unsafe {
+                launch.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut launcher = launch.spawn().unwrap();
+            let mut input = launcher.stdin.take().unwrap();
+            let mut output = BufReader::new(launcher.stdout.take().unwrap()).lines();
+            let deadline = Duration::from_secs(5);
+            assert!(timeout(deadline, launcher.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success());
+            let pid = timeout(deadline, output.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .parse()
+                .unwrap();
+            input.write_all(b"before recovery\n").await.unwrap();
+            assert_eq!(
+                timeout(deadline, output.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_deref(),
+                Some("wrote")
+            );
+            assert_eq!(macos::info(pid).unwrap().unwrap().ppid, 1);
+            let writer = capture_identity(pid).unwrap();
+            let expected = WorkerRecoveryReason::CheckoutInUse {
+                pid,
+                command: "bash".into(),
+                birth: Some(writer.birth.parse().unwrap()),
+            };
+
+            // Represent the recorded guard before it can publish a receipt.
+            let mut guard = std::process::Command::new("/bin/sleep");
+            guard.arg("30");
+            // SAFETY: setsid is async-signal-safe and runs before exec.
+            unsafe {
+                guard.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut guard = guard.spawn().unwrap();
+            let leader = capture_identity(guard.id()).unwrap();
+            guard.kill().unwrap();
+            guard.wait().unwrap();
+            let path = worker_recovery::receipt_path(&receipts, id);
+            assert!(!path.exists());
+            if publish_receipt {
+                let receipt = WorkerExitReceipt {
+                    session_id: id.into(),
+                    leader: leader.clone(),
+                    disposition: WorkerExitDisposition::Interrupted,
+                    code: Some(137),
+                    tracking_failed: false,
+                    tracking: Some(WorkerProcessTracking {
+                        marker: uuid::Uuid::new_v4().to_string(),
+                        groups: Default::default(),
+                    }),
+                    groups: None,
+                    checkout_busy: false,
+                };
+                std::fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            }
+            let mut row = seed.clone();
+            row.task_id = id.into();
+            row.worktree.path = Some(checkout);
+            row.sessions.push(
+                serde_json::from_value(serde_json::json!({
+                    "task_session_id":id,"label":"isolated guard",
+                    "created_at":"fixture","updated_at":"fixture","launch_identity":leader,
+                    "worker":{"guarded":guarded,"tracks_groups":guarded}
+                }))
+                .unwrap(),
+            );
+            store.insert(row).unwrap();
+            store
+                .record_lifecycle_signal(id, TaskLifecycle::Running, None, "fixture")
+                .unwrap();
+            writers.push((id, expected, input, output));
+        }
+        let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
+        let local = LocalHost::new(&chats, agent.path(), "fixture".into()).unwrap();
+        let owner = AgentTaskHost::start(
+            root.path(),
+            agent.path(),
+            Arc::new(SessionManager::default()),
+            &local,
+        )
+        .unwrap();
+        let read = || TaskStore::load_read_only(agent.path().join("tasks.json")).unwrap();
+        let state = read();
+        let unfenced = writers
+            .iter()
+            .filter_map(|(id, expected, _, _)| {
+                let task = state.get(id).unwrap();
+                let reason = task
+                    .worker_recovery_fences
+                    .first()
+                    .map(|fence| &fence.reason);
+                (reason != Some(expected)).then_some((id, reason, expected))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            unfenced.is_empty(),
+            "live bash writers must be fenced: {unfenced:?}"
+        );
+        // Keep writing across the first scheduled recovery retry.
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let deadline = Duration::from_secs(5);
+        for (id, expected, mut input, mut output) in writers {
+            let state = read();
+            let task = state.get(id).unwrap();
+            let fence = &task.worker_recovery_fences[0];
+            assert_eq!(&fence.reason, &expected);
+            if id == "no-receipt-attest" {
+                use super::super::protocol::v6::{
+                    host_action_request::Action, ReleaseWorkerFolderAction,
+                };
+                let result = owner
+                    .action(HostActionRequest {
+                        action: Some(Action::ReleaseWorkerFolder(ReleaseWorkerFolderAction {
+                            task_id: id.into(),
+                            expected_worktree: task
+                                .worktree
+                                .path
+                                .as_ref()
+                                .unwrap()
+                                .display()
+                                .to_string(),
+                            expected_task_updated_at: task.updated_at.clone(),
+                            recovery_fence_json: serde_json::to_string(fence).unwrap(),
+                            attested_safe: true,
+                        })),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result,
+                    serde_json::json!({"changed":true,"disposition":"owner-attested"})
+                );
+                let state = read();
+                let released = state.get(id).unwrap();
+                assert!(released.worker_recovery_fences.is_empty());
+                assert_eq!(released.worker_folder_releases[0].fence, *fence);
+            }
+            input.write_all(b"still writing\n").await.unwrap();
+            assert_eq!(
+                timeout(deadline, output.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_deref(),
+                Some("wrote")
+            );
+            drop(input);
+            assert!(timeout(deadline, output.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none());
+        }
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let state = read();
+                if [
+                    "legacy-no-receipt",
+                    "guarded-no-receipt",
+                    "interrupted-receipt",
+                ]
+                .into_iter()
+                .all(|id| {
+                    let task = state.get(id).unwrap();
+                    task.worker_recovery_fences.is_empty()
+                        && task.lifecycle == TaskLifecycle::Interrupted
+                        && task.last_error.as_deref()
+                            == Some("Agent restarted while this worker was active")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("recovery released the checkouts after their writers exited");
+        owner.shutdown().await.unwrap();
+    }
+
     #[test]
     fn activity_counts_live_fake_workers_runs_and_non_terminal_delegations() {
         use gitterm_core::tasks::DelegationStatus::*;

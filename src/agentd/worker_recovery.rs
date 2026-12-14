@@ -184,18 +184,14 @@ fn inspect_target(
         }
     }
     match inspect_launch(identity, target.guarded) {
-        Ok(false) if unreadable_receipt => check_checkout(
-            target,
-            WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable),
-            log_failures,
-        ),
-        // The guard publishes its marker receipt before admitting the provider.
-        Ok(false) if target.guarded => check_checkout(
-            target,
-            WorkerRecoveryEvidence::Drained(disposition),
-            log_failures,
-        ),
-        Ok(false) => WorkerRecoveryEvidence::Drained(disposition),
+        Ok(false) => {
+            let fallback = if unreadable_receipt {
+                WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
+            } else {
+                WorkerRecoveryEvidence::Drained(disposition)
+            };
+            check_checkout(target, fallback, log_failures)
+        }
         Ok(true) => WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker),
         Err(error) => inspection_failed(target, log_failures, &error),
     }
@@ -843,7 +839,7 @@ mod tests {
         assert!(!orphan.exists() && !stray.exists());
         let with_failed_drain = inspect(root.path(), &target, true, false);
         let tracked = WorkerExitReceipt {
-            disposition: WorkerExitDisposition::Interrupted,
+            disposition: WorkerExitDisposition::Exited,
             groups: Some(vec![child.id()]),
             ..receipt
         };
@@ -888,7 +884,7 @@ mod tests {
         );
         assert_eq!(
             before_reap,
-            WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Interrupted)
+            WorkerRecoveryEvidence::Drained(WorkerExitDisposition::Exited)
         );
         assert_eq!(
             with_live_group,

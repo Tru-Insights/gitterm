@@ -421,7 +421,11 @@ pub enum WorkerExitDisposition {
 
 impl WorkerExitDisposition {
     pub fn proves_drain(self) -> bool {
-        self != Self::DrainFailed
+        // Parent loss can leave detached processes outside the tracked groups.
+        matches!(
+            self,
+            Self::Exited | Self::Stopped | Self::TimedOut | Self::LaunchFailed
+        )
     }
 }
 
