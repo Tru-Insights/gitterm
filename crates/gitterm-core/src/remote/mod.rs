@@ -10,6 +10,8 @@ pub mod folders;
 #[cfg(feature = "runtime")]
 pub mod launch;
 pub mod phone_panel;
+#[cfg(all(feature = "runtime", unix))]
+pub mod preview_chat;
 #[cfg(feature = "runtime")]
 pub mod protocol;
 #[cfg(feature = "runtime")]

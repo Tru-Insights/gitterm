@@ -93,6 +93,7 @@ pub struct GitTermAgentService {
     task_host_error: String,
     #[cfg(target_os = "macos")]
     catalog: Option<CatalogService>,
+    preview_session: Option<(String, String)>,
     #[cfg(test)]
     summary_reads: Arc<worker_summaries::SummaryReads>,
 }
@@ -115,6 +116,7 @@ impl GitTermAgentService {
             task_host_error: String::new(),
             #[cfg(target_os = "macos")]
             catalog: None,
+            preview_session: None,
             #[cfg(test)]
             summary_reads: Arc::default(),
         }
@@ -143,7 +145,7 @@ impl GitTermAgentService {
                 .host_rows()?
                 .into_iter()
                 .map(|workspace| super::protocol::v6::AgentWorkspace {
-                    workspace_uid: workspace.workspace_uid,
+                    workspace_uid: Some(workspace.workspace_uid),
                     agent_enabled: true,
                     name: workspace.name,
                     dir: workspace.dir,
@@ -152,26 +154,21 @@ impl GitTermAgentService {
                 })
                 .collect());
         }
-        Ok(
-            gitterm_core::remote::phone::agent_host::local_workspaces(
-                self.workspace_config_root()?,
-            )
-            .map_err(Status::internal)?
-            .into_iter()
+        use gitterm_core::remote::phone::agent_host::{local_workspaces, workspace_exposure};
+        let workspaces =
+            local_workspaces(self.workspace_config_root()?).map_err(Status::internal)?;
+        let exposure = workspace_exposure(&workspaces);
+        Ok(workspaces
+            .iter()
             .map(|workspace| super::protocol::v6::AgentWorkspace {
-                agent_enabled: workspace
-                    .extra
-                    .get("run_chats_in_agent")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true),
-                workspace_uid: workspace.workspace_uid.unwrap_or_default(),
-                name: workspace.name,
-                dir: workspace.dir,
-                repos: workspace.repos,
-                color: workspace.color,
+                workspace_uid: workspace.workspace_uid.clone(),
+                agent_enabled: exposure[workspace.name.as_str()],
+                name: workspace.name.clone(),
+                dir: workspace.dir.clone(),
+                repos: workspace.repos.clone(),
+                color: workspace.color.clone(),
             })
-            .collect(),
-        )
+            .collect())
     }
 
     #[allow(clippy::result_large_err)]
@@ -183,37 +180,59 @@ impl GitTermAgentService {
         let Some((host, _)) = &self.local else {
             return Ok(None);
         };
-        if let Some(id) = host.restore_by_resume(&resume)? {
-            return self
-                .claude_chats
-                .attach(&id, after)
-                .map(Some)
-                .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
-        }
-        // The desktop can save a tab before the agent has a confirmed launch.
-        // Discovery already advertises those workspace rows as resumable.
-        let root = self.workspace_config_root()?.to_path_buf();
+        let service = self.clone();
         let host = host.clone();
-        #[cfg(target_os = "macos")]
-        if let Some(catalog) = &self.catalog {
-            let rows = catalog.phone_rows()?;
-            return tokio::task::spawn_blocking(move || {
-                gitterm_core::remote::phone::agent_host::saved_catalog_claude_start(
-                    &root, &resume, &rows,
-                )?
-                .map(|start| host.start_saved(start, after))
-                .transpose()
-            })
-            .await
-            .map_err(|error| Status::internal(format!("resolve saved Claude chat: {error}")))?;
-        }
         tokio::task::spawn_blocking(move || {
-            gitterm_core::remote::phone::agent_host::saved_claude_start(&root, &resume)?
-                .map(|start| host.start_saved(start, after))
-                .transpose()
+            let root = service.workspace_config_root()?;
+            if let Some(id) = host.restore_by_resume(&resume)? {
+                if let Some(start) = host.durable_start(&id) {
+                    let (_, cwd) = service.authorize_durable_checkout(&start, false)?;
+                    if cwd != start.cwd {
+                        return Err(Status::permission_denied("registered checkout has moved"));
+                    }
+                    host.admit_legacy_resume(&id, root)?;
+                    return service
+                        .claude_chats
+                        .open_reserved(&id, after, true, true)
+                        .map(Some)
+                        .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
+                }
+                return service
+                    .claude_chats
+                    .attach(&id, after)
+                    .map(Some)
+                    .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
+            }
+            // Use the saved mode and workspace identity. A wake is not a phone mode selection.
+            let Some(start) = service.saved_claude_start(root, &resume)? else {
+                return Ok(None);
+            };
+            if start.workspace_uid.is_some() {
+                super::local_host::validate_start(&start, true)?;
+                host.open_durable(start, after, None, true, root, false)
+                    .map(Some)
+            } else {
+                host.start_saved(start, after).map(Some)
+            }
         })
         .await
         .map_err(|error| Status::internal(format!("resolve saved Claude chat: {error}")))?
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn saved_claude_start(
+        &self,
+        root: &Path,
+        resume: &str,
+    ) -> Result<Option<RemoteClaudeChatStart>, Status> {
+        use gitterm_core::remote::phone::agent_host;
+
+        #[cfg(target_os = "macos")]
+        if let Some(catalog) = &self.catalog {
+            let rows = catalog.phone_rows()?;
+            return agent_host::saved_catalog_claude_start(root, resume, &rows);
+        }
+        agent_host::saved_claude_start(root, resume)
     }
 
     #[allow(clippy::result_large_err)]
@@ -246,11 +265,314 @@ impl GitTermAgentService {
             ));
         }
         let workspace = &matches[0];
-        if !workspace.agent_enabled {
-            return Err(Status::permission_denied("workspace is not agent-enabled"));
-        }
         start.cwd = workspace_cwd(&start.cwd, &workspace.dir, &workspace.repos)?;
         Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn local_workspaces(
+        &self,
+    ) -> Result<Arc<[gitterm_core::workspace_config::WorkspaceConfig<String>]>, Status> {
+        #[cfg(target_os = "macos")]
+        if let Some(catalog) = &self.catalog {
+            return catalog.phone_rows();
+        }
+        gitterm_core::remote::phone::agent_host::local_workspaces(self.workspace_config_root()?)
+            .map(Arc::from)
+            .map_err(Status::internal)
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
+    fn admitted_workspace(
+        &self,
+        matches_selector: impl Fn(&gitterm_core::workspace_config::WorkspaceConfig<String>) -> bool,
+    ) -> Result<gitterm_core::workspace_config::WorkspaceConfig<String>, Status> {
+        let workspaces = self.local_workspaces()?;
+        let mut matches = workspaces
+            .iter()
+            .filter(|workspace| matches_selector(workspace));
+        matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .cloned()
+            .ok_or_else(|| {
+                Status::permission_denied("workspace is missing or ambiguous on this host")
+            })
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
+    fn authorize_durable_checkout(
+        &self,
+        start: &RemoteClaudeChatStart,
+        local: bool,
+    ) -> Result<
+        (
+            gitterm_core::workspace_config::WorkspaceConfig<String>,
+            String,
+        ),
+        Status,
+    > {
+        let workspace = self.admitted_workspace(|workspace| {
+            workspace.workspace_uid.is_some() && workspace.workspace_uid == start.workspace_uid
+        })?;
+        let cwd = if local {
+            canonical_dir(&start.cwd, "cwd")?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"))?
+        } else {
+            workspace_cwd(&start.cwd, &workspace.dir, &workspace.repos)?
+        };
+        Ok((workspace, cwd))
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
+    fn admitted_git_checkout(
+        &self,
+        workspace_id: &str,
+        root: &str,
+    ) -> Result<(PathBuf, Option<PathBuf>), Status> {
+        // Canonicalize before reading the catalog or discovering a repository.
+        let root = canonical_dir(root, "root")?;
+        let grants = if Path::new(workspace_id).is_absolute() {
+            self.path_workspace_grants(workspace_id, &self.local_workspaces()?)?
+        } else {
+            Self::checkout_grants(&self.admitted_workspace(|workspace| {
+                workspace.workspace_uid.as_deref() == Some(workspace_id)
+                    || workspace.name == workspace_id
+            })?)
+        };
+        Self::workspace_git_checkout(root, &grants)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn path_workspace_grants(
+        &self,
+        workspace_id: &str,
+        workspaces: &[gitterm_core::workspace_config::WorkspaceConfig<String>],
+    ) -> Result<std::collections::BTreeSet<PathBuf>, Status> {
+        let workspace_required = || {
+            Status::with_details(
+                tonic::Code::FailedPrecondition,
+                format!("This folder needs a workspace on {}", self.agent_name),
+                gitterm_core::remote::protocol::WORKSPACE_REQUIRED.into(),
+            )
+        };
+        let selector = canonical_dir(workspace_id, "workspace path").map_err(|error| {
+            if error.code() == tonic::Code::NotFound {
+                workspace_required()
+            } else {
+                error
+            }
+        })?;
+        let mut containing = workspaces
+            .iter()
+            .map(Self::checkout_grants)
+            .filter(|grants| {
+                selector
+                    .ancestors()
+                    .any(|ancestor| grants.contains(ancestor))
+            });
+        let grants = containing.next().ok_or_else(workspace_required)?;
+        if containing.next().is_some() {
+            return Err(Status::permission_denied(
+                "workspace path is ambiguous on this host",
+            ));
+        }
+        Ok(grants)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn authorize_legacy_path(
+        &self,
+        workspace_id: &str,
+        requested: &str,
+    ) -> Result<PathBuf, Status> {
+        let grants = self.path_workspace_grants(workspace_id, &self.local_workspaces()?)?;
+        let root = canonical_dir(requested, "root")?;
+        if !root.ancestors().any(|ancestor| grants.contains(ancestor)) {
+            return Err(Status::permission_denied(
+                "root is outside this workspace's checkout grants",
+            ));
+        }
+        Ok(root)
+    }
+
+    fn checkout_grants(
+        workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+    ) -> std::collections::BTreeSet<PathBuf> {
+        std::iter::once(&workspace.dir)
+            .chain(&workspace.repos)
+            .filter_map(|grant| std::fs::canonicalize(grant).ok())
+            .filter(|grant| grant.is_dir())
+            .collect()
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn workspace_git_checkout(
+        root: PathBuf,
+        grants: &std::collections::BTreeSet<PathBuf>,
+    ) -> Result<(PathBuf, Option<PathBuf>), Status> {
+        // Bound repository discovery by its canonical workspace grant.
+        let boundary = root
+            .ancestors()
+            .filter(|ancestor| grants.contains(*ancestor))
+            .last()
+            .ok_or_else(|| {
+                Status::permission_denied("root is outside this workspace's checkout grants")
+            })?;
+        let repo = match git2::Repository::open_ext(
+            &root,
+            git2::RepositoryOpenFlags::empty(),
+            boundary.parent(),
+        ) {
+            Ok(repo) => repo,
+            Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok((root, None)),
+            Err(error) => {
+                return Err(Status::failed_precondition(format!(
+                    "resolve registered Git checkout: {error}"
+                )))
+            }
+        };
+        let Some(workdir) = repo.workdir() else {
+            return Ok((root, None));
+        };
+        let workdir = workdir.canonicalize().map_err(|error| {
+            Status::failed_precondition(format!("resolve Git worktree: {error}"))
+        })?;
+        if !workdir
+            .ancestors()
+            .any(|ancestor| grants.contains(ancestor))
+        {
+            return Err(Status::permission_denied(
+                "Git worktree is outside this workspace's checkout grants",
+            ));
+        }
+        Ok((root, Some(workdir)))
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
+    async fn authorize_registered_chat(
+        &self,
+        start: RemoteClaudeChatStart,
+        local: bool,
+    ) -> Result<(), Status> {
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let (_, cwd) = service.authorize_durable_checkout(&start, local)?;
+            if cwd != start.cwd {
+                return Err(Status::permission_denied("registered checkout has moved"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| Status::internal(format!("authorize Claude attachment: {error}")))?
+    }
+
+    async fn authorize_registered_command(
+        &self,
+        start: &RemoteClaudeChatStart,
+        local: bool,
+        command: &HarnessCommand,
+    ) -> Result<(), String> {
+        use gitterm_core::chat::types::RuntimeDecision;
+        if self.preview_session.is_some()
+            && matches!(
+                command,
+                HarnessCommand::SetModel(_)
+                    | HarnessCommand::SetEffort(_)
+                    | HarnessCommand::SetPermissionMode(_)
+                    | HarnessCommand::SetWorkspaceContext(_)
+                    | HarnessCommand::Answer {
+                        decision: RuntimeDecision::Allow {
+                            remember: Some(_),
+                            ..
+                        },
+                        ..
+                    }
+            )
+        {
+            return Err("Preview keeps the isolated Claude configuration".into());
+        }
+        if local && matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab) {
+            return Ok(());
+        }
+        self.authorize_registered_chat(start.clone(), local)
+            .await
+            .map_err(|error| error.message().to_owned())
+    }
+
+    fn registered_snapshots(
+        workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+        cwd: &str,
+        root: &Path,
+    ) -> gitterm_core::harness::claude::ClaudeSnapshots {
+        let mut grants = Self::checkout_grants(workspace);
+        let path = PathBuf::from(cwd);
+        if !path.ancestors().any(|ancestor| grants.contains(ancestor)) {
+            grants.insert(path);
+        }
+        let mut checkout_grants = std::collections::BTreeSet::new();
+        let candidates = std::iter::once(PathBuf::from(cwd)).chain(grants.iter().cloned());
+        for path in candidates {
+            match Self::workspace_git_checkout(path.clone(), &grants) {
+                Ok((_, Some(checkout))) => {
+                    checkout_grants.insert(checkout);
+                }
+                Ok((_, None)) => {}
+                Err(error) => eprintln!(
+                    "[turns] skip snapshot grant {}: {}",
+                    path.display(),
+                    error.message()
+                ),
+            }
+        }
+        gitterm_core::harness::claude::ClaudeSnapshots {
+            facts_dir: gitterm_core::chat_facts::facts_dir(root),
+            checkout_grants: Some(checkout_grants),
+        }
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
+    async fn open_registered_claude(
+        &self,
+        mut start: RemoteClaudeChatStart,
+        after: Option<u64>,
+        local: bool,
+    ) -> Result<ChatAttachment, Status> {
+        super::local_host::validate_start(&start, true)?;
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let (workspace, cwd) = service.authorize_durable_checkout(&start, local)?;
+            let root = service.workspace_config_root()?;
+            let snapshots = (local && service.preview_session.is_none())
+                .then(|| Self::registered_snapshots(&workspace, &cwd, root));
+            start.workspace = workspace.name;
+            start.cwd = cwd;
+            start.chrome = workspace.claude_in_chrome;
+            start.guidelines = gitterm_core::guidelines::for_launch(
+                root,
+                Path::new(&start.cwd),
+                workspace.guidelines_off,
+                gitterm_core::guidelines::InstructionFile::Unknown,
+            )
+            .map(|guidelines| guidelines.text);
+            service
+                .local
+                .as_ref()
+                .ok_or_else(|| Status::failed_precondition("local host unavailable"))?
+                .0
+                .open_durable(
+                    start,
+                    after,
+                    snapshots,
+                    service.preview_session.is_none(),
+                    root,
+                    local,
+                )
+        })
+        .await
+        .map_err(|error| Status::internal(format!("open registered Claude chat: {error}")))?
     }
 
     pub fn with_local_host(mut self, root: &Path, token: String) -> Result<Self, String> {
@@ -532,6 +854,8 @@ impl GitTermAgent for GitTermAgentService {
         }
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
+            capabilities
+                .push(gitterm_core::harness::remote_chat::CLAUDE_DURABLE_OPEN_CAPABILITY.into());
         }
         let owns_tasks = self.tasks.as_ref().is_some_and(|h| h.owns_tasks());
         if owns_tasks {
@@ -596,23 +920,42 @@ impl GitTermAgent for GitTermAgentService {
         Ok(Response::new(response))
     }
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.
     async fn list_dir(
         &self,
         request: Request<ListDirRequest>,
     ) -> Result<Response<ListDirResponse>, Status> {
-        let request = request.into_inner();
-        let response = list_dir_response(request)?;
-        Ok(Response::new(response))
+        let mut request = request.into_inner();
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if Path::new(&request.workspace_id).is_absolute() {
+                let root = service.authorize_legacy_path(&request.workspace_id, &request.root)?;
+                request.root = root.to_string_lossy().into_owned();
+            }
+            list_dir_response(request).map(Response::new)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("list remote directory: {error}")))?
     }
 
     type ReadFileStream = tokio_stream::wrappers::ReceiverStream<Result<ReadFileChunk, Status>>;
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.
     async fn read_file(
         &self,
         request: Request<ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
-        let request = request.into_inner();
-        let (path, total_size, read_limit) = validate_read_file_request(&request)?;
+        let mut request = request.into_inner();
+        let service = self.clone();
+        let (path, total_size, read_limit) = tokio::task::spawn_blocking(move || {
+            if Path::new(&request.workspace_id).is_absolute() {
+                let root = service.authorize_legacy_path(&request.workspace_id, &request.root)?;
+                request.root = root.to_string_lossy().into_owned();
+            }
+            validate_read_file_request(&request)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("admit remote file read: {error}")))??;
 
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
@@ -663,6 +1006,7 @@ impl GitTermAgent for GitTermAgentService {
         )))
     }
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
     async fn git_status(
         &self,
         request: Request<GitStatusRequest>,
@@ -671,13 +1015,28 @@ impl GitTermAgent for GitTermAgentService {
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
         }
-        let root = canonical_dir(&request.root, "root")?;
-
-        let response = tokio::task::spawn_blocking(move || {
-            let status = super::git::collect_repo_status(&root);
-            GitStatusResponse {
+        let service = self.clone();
+        let response = tokio::task::spawn_blocking(move || -> Result<GitStatusResponse, Status> {
+            let (requested, repo) =
+                service.admitted_git_checkout(&request.workspace_id, &request.root)?;
+            let Some(repo) = repo else {
+                return Ok(GitStatusResponse {
+                    workspace_id: request.workspace_id,
+                    root: requested.to_string_lossy().into_owned(),
+                    branch_name: "main".into(),
+                    repo_name: requested
+                        .file_name()
+                        .map_or_else(|| "repo".into(), |name| name.to_string_lossy().into_owned()),
+                    ..Default::default()
+                });
+            };
+            let status = gitterm_core::git_status::collect_repo_status_with(
+                &repo,
+                gitterm_core::git_status::StatusReadOptions { fsmonitor: false },
+            );
+            Ok(GitStatusResponse {
                 workspace_id: request.workspace_id,
-                root: status.root.to_string_lossy().to_string(),
+                root: status.root.to_string_lossy().into_owned(),
                 is_git_repo: status.is_git_repo,
                 repo_name: status.repo_name,
                 branch_name: status.branch_name,
@@ -688,14 +1047,14 @@ impl GitTermAgent for GitTermAgentService {
                     .into_iter()
                     .map(proto_file_status)
                     .collect(),
-            }
+            })
         })
         .await
-        .map_err(|err| Status::internal(format!("git status task failed: {err}")))?;
-
+        .map_err(|error| Status::internal(format!("git status task failed: {error}")))??;
         Ok(Response::new(response))
     }
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
     async fn git_diff(
         &self,
         request: Request<GitDiffRequest>,
@@ -717,20 +1076,37 @@ impl GitTermAgent for GitTermAgentService {
                 "file_path must be repo-relative without parent components",
             ));
         }
-        let root = canonical_dir(&request.root, "root")?;
-
+        let service = self.clone();
         let response = tokio::task::spawn_blocking(move || {
-            let lines =
-                super::git::collect_file_diff(&root, &request.file_path, request.staged, 3000);
-            GitDiffResponse {
+            let (_, repo) = service.admitted_git_checkout(&request.workspace_id, &request.root)?;
+            let lines = if let Some(repo) = repo {
+                match std::fs::canonicalize(repo.join(&request.file_path)) {
+                    Ok(path) if !path.starts_with(&repo) => {
+                        return Err(Status::permission_denied(
+                            "diff file is outside the registered Git checkout",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(Status::failed_precondition(format!(
+                            "resolve diff file: {error}"
+                        )))
+                    }
+                }
+                super::git::collect_file_diff(&repo, &request.file_path, request.staged, 3000)
+            } else {
+                Vec::new()
+            };
+            Ok(GitDiffResponse {
                 workspace_id: request.workspace_id,
                 file_path: request.file_path,
                 staged: request.staged,
                 lines: lines.into_iter().map(proto_diff_line).collect(),
-            }
+            })
         })
         .await
-        .map_err(|err| Status::internal(format!("git diff task failed: {err}")))?;
+        .map_err(|err| Status::internal(format!("git diff task failed: {err}")))??;
 
         Ok(Response::new(response))
     }
@@ -796,13 +1172,27 @@ impl GitTermAgent for GitTermAgentService {
         }))
     }
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.
     async fn start_session(
         &self,
         request: Request<StartSessionRequest>,
     ) -> Result<Response<Session>, Status> {
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
+        }
+        if Path::new(&request.workspace_id).is_absolute() {
+            let service = self.clone();
+            let workspace_id = request.workspace_id.clone();
+            let cwd = request.cwd;
+            request.cwd = tokio::task::spawn_blocking(move || {
+                service.authorize_legacy_path(&workspace_id, &cwd)
+            })
+            .await
+            .map_err(|error| Status::internal(format!("admit remote terminal: {error}")))??
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"))?;
         }
         let env = request
             .env
@@ -959,6 +1349,7 @@ impl GitTermAgent for GitTermAgentService {
     type ClaudeChatStream =
         tokio_stream::wrappers::ReceiverStream<Result<ClaudeChatServerMessage, Status>>;
 
+    #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking checkout admission.
     async fn claude_chat(
         &self,
         request: Request<tonic::Streaming<ClaudeChatClientMessage>>,
@@ -980,26 +1371,46 @@ impl GitTermAgent for GitTermAgentService {
         let local_attachment = if let Some((json, after, sequenced)) = local_start {
             let mut start: RemoteClaudeChatStart = serde_json::from_str(json)
                 .map_err(|_| Status::invalid_argument("invalid chat start JSON"))?;
-            let remote_tools = !local && (start.gitterm_tools || start.persist);
-            if remote_tools {
-                self.admit_remote_start(&mut start)?;
+            if let Some((caller, workspace)) = &self.preview_session {
+                if start.session_uid != *caller
+                    || start.workspace_uid.as_ref() != Some(workspace)
+                    || start.resume.is_some()
+                    || !start.persist
+                {
+                    return Err(Status::permission_denied("invalid Preview chat identity"));
+                }
+                start.model = None;
+                start.effort = None;
+                start.permission_mode = "default".into();
+                start.gitterm_tools = false;
             }
-            super::local_host::validate_start(&start, local || remote_tools)?;
-            if (local || remote_tools) && !start.session_uid.is_empty() {
+            if start.workspace_uid.is_some() {
                 Some((
-                    self.local
-                        .as_ref()
-                        .ok_or_else(|| Status::failed_precondition("local host unavailable"))?
-                        .0
-                        .start(start, after, local)?,
+                    self.open_registered_claude(start, after, local).await?,
                     sequenced,
                 ))
-            } else if let Some(resume) = start.resume {
-                self.open_saved_claude(resume, after)
-                    .await?
-                    .map(|attachment| (attachment, sequenced))
             } else {
-                None
+                let remote_tools = !local && (start.gitterm_tools || start.persist);
+                if remote_tools {
+                    self.admit_remote_start(&mut start)?;
+                }
+                super::local_host::validate_start(&start, local || remote_tools)?;
+                if (local || remote_tools) && !start.session_uid.is_empty() {
+                    Some((
+                        self.local
+                            .as_ref()
+                            .ok_or_else(|| Status::failed_precondition("local host unavailable"))?
+                            .0
+                            .start(start, after, local)?,
+                        sequenced,
+                    ))
+                } else if let Some(resume) = start.resume {
+                    self.open_saved_claude(resume, after)
+                        .await?
+                        .map(|attachment| (attachment, sequenced))
+                } else {
+                    None
+                }
             }
         } else {
             None
@@ -1014,7 +1425,43 @@ impl GitTermAgent for GitTermAgentService {
                 }
                 ChatOpening::Attach { chat_id, after_seq } => {
                     if let Some((host, _)) = &self.local {
-                        host.restore_missing(&chat_id)?;
+                        let start = host.durable_start(&chat_id);
+                        let host = host.clone();
+                        let service = self.clone();
+                        let id = chat_id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let root = start
+                                .as_ref()
+                                .map(|_| service.workspace_config_root())
+                                .transpose()?;
+                            let snapshots = if let Some(start) = start {
+                                let (workspace, cwd) =
+                                    service.authorize_durable_checkout(&start, local)?;
+                                if cwd != start.cwd {
+                                    return Err(Status::permission_denied(
+                                        "registered checkout has moved",
+                                    ));
+                                }
+                                root.filter(|_| local && service.preview_session.is_none())
+                                    .map(|root| Self::registered_snapshots(&workspace, &cwd, root))
+                            } else {
+                                None
+                            };
+                            host.restore_missing(&id)?;
+                            if let Some(root) = root {
+                                host.admit_legacy_resume(&id, root)?;
+                            }
+                            if let (Some(chat), Some(snapshots)) =
+                                (service.claude_chats.get(&id), snapshots)
+                            {
+                                chat.set_snapshots(snapshots);
+                            }
+                            Ok::<_, Status>(())
+                        })
+                        .await
+                        .map_err(|error| {
+                            Status::internal(format!("restore Claude chat: {error}"))
+                        })??;
                     }
                     let attachment =
                         self.claude_chats
@@ -1049,7 +1496,14 @@ impl GitTermAgent for GitTermAgentService {
         });
 
         let (tx, rx) = tokio::sync::mpsc::channel(256);
-        tokio::spawn(relay_claude_chat(attachment, sequenced, input_rx, tx));
+        let registered = self
+            .local
+            .as_ref()
+            .and_then(|(host, _)| host.durable_start(&attachment.opened.chat_id))
+            .map(|start| (self.clone(), start, local));
+        tokio::spawn(relay_claude_chat(
+            attachment, sequenced, registered, input_rx, tx,
+        ));
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             rx,
         )))
@@ -1375,6 +1829,7 @@ async fn send_live(
 async fn relay_claude_chat(
     mut attachment: ChatAttachment,
     sequenced: bool,
+    registered: Option<(GitTermAgentService, RemoteClaudeChatStart, bool)>,
     mut input: tokio::sync::mpsc::UnboundedReceiver<ClaudeChatInput>,
     tx: ChatTx,
 ) {
@@ -1389,6 +1844,7 @@ async fn relay_claude_chat(
                 claude_session_id: opened.claude_session_id.clone().unwrap_or_default(),
                 head_seq: opened.head_seq,
                 gap: opened.gap,
+                read_only_reason: opened.read_only_reason.clone(),
             }),
             ..Default::default()
         };
@@ -1409,13 +1865,20 @@ async fn relay_claude_chat(
     }
     position = attachment.position;
 
+    let mut commands_open = true;
+    let mut await_exit = false;
     loop {
         tokio::select! {
-            next = input.recv() => {
+            next = input.recv(), if commands_open => {
                 let message = match next {
                     Some(ClaudeChatInput::Message(message)) => message,
                     Some(ClaudeChatInput::Closed(Some(error))) => {
                         return gone(&format!("client stream failed ({error})"));
+                    }
+                    Some(ClaudeChatInput::Closed(None)) | None if await_exit => {
+                        // The client can half-close after Stop while waiting for reap.
+                        commands_open = false;
+                        continue;
                     }
                     Some(ClaudeChatInput::Closed(None)) => {
                         return gone("client closed the stream");
@@ -1425,7 +1888,21 @@ async fn relay_claude_chat(
                 let error = match message.message {
                     Some(claude_chat_client_message::Message::CommandJson(json)) => {
                         match serde_json::from_str::<HarnessCommand>(&json) {
-                            Ok(command) => attachment.chat.send(command).err(),
+                            Ok(command) => {
+                                if let Some((service, start, local)) = &registered {
+                                    match service.authorize_registered_command(start, *local, &command).await {
+                                        Ok(()) => {
+                                            let stopping = matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab);
+                                            let result = attachment.chat.send(command);
+                                            await_exit |= stopping && result.is_ok();
+                                            result.err()
+                                        }
+                                        Err(error) => Some(error),
+                                    }
+                                } else {
+                                    attachment.chat.send(command).err()
+                                }
+                            }
                             Err(err) => Some(format!("the agent could not decode a command: {err}")),
                         }
                     }
@@ -1696,6 +2173,263 @@ fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status>
         current_dir: current_dir.to_string_lossy().to_string(),
         entries: dirs,
     })
+}
+
+#[cfg(unix)]
+pub async fn serve_claude_preview(
+    root: &Path,
+    cwd: &Path,
+    uid: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    use gitterm_core::preview::{Preview, ProtectedRoots};
+    use tonic::codegen::{http, BoxFuture, Context, Poll, Service};
+    use tonic::server::NamedService;
+
+    #[derive(Clone)]
+    struct PreviewChatRpc<S>(S);
+    impl<S: NamedService> NamedService for PreviewChatRpc<S> {
+        const NAME: &'static str = S::NAME;
+    }
+    impl<S, B> Service<http::Request<B>> for PreviewChatRpc<S>
+    where
+        S: Service<http::Request<B>, Response = http::Response<tonic::body::BoxBody>>,
+        S::Future: Send + 'static,
+        S::Error: Send + 'static,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.0.poll_ready(cx)
+        }
+
+        fn call(&mut self, request: http::Request<B>) -> Self::Future {
+            match request.uri().path() {
+                "/gitterm.agent.v6.GitTermAgent/Handshake"
+                | "/gitterm.agent.v6.GitTermAgent/ClaudeChat" => Box::pin(self.0.call(request)),
+                _ => Box::pin(async {
+                    Ok(
+                        Status::permission_denied("the Preview agent only hosts its Claude chat")
+                            .into_http(),
+                    )
+                }),
+            }
+        }
+    }
+
+    type PreviewRuntime = Arc<std::sync::Mutex<Option<gitterm_core::chat::runtime::Session>>>;
+
+    struct PreviewProcess(PreviewRuntime);
+    impl super::claude_chats::ChatProcess for PreviewProcess {
+        fn send(&self, command: HarnessCommand) -> Result<(), String> {
+            self.0
+                .lock()
+                .expect("Preview runtime poisoned")
+                .as_ref()
+                .ok_or("Claude Preview unavailable")?
+                .send(command)
+        }
+
+        fn close_tab(&self) -> Result<(), String> {
+            let runtime = self.0.lock().expect("Preview runtime poisoned");
+            let session = runtime.as_ref().ok_or("Claude Preview unavailable")?;
+            session.close_turn_snapshots();
+            session.send(HarnessCommand::Shutdown)
+        }
+
+        fn send_answer(
+            &self,
+            command: HarnessCommand,
+            correlation: gitterm_core::chat::runtime::CommandCorrelation,
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .expect("Preview runtime poisoned")
+                .as_ref()
+                .ok_or("Claude Preview unavailable")?
+                .send_correlated(command, correlation)
+        }
+    }
+
+    use gitterm_core::remote::preview_chat::{PreviewEndpoint, PreviewTools, MAX_BOOTSTRAP_LINE};
+    use std::io::{BufRead, Read as _, Write as _};
+
+    if !gitterm_core::session::valid_task_host_uid(uid) {
+        return Err("invalid Preview caller identity".into());
+    }
+    let workspace_uid = uuid::Uuid::new_v4().to_string();
+    let (boot_tx, boot_rx) = tokio::sync::oneshot::channel::<Result<PreviewTools, String>>();
+    let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("preview-parent".into())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut line = Vec::new();
+            let result = stdin
+                .by_ref()
+                .take(MAX_BOOTSTRAP_LINE as u64)
+                .read_until(b'\n', &mut line)
+                .map_err(|error| format!("read Preview bootstrap: {error}"))
+                .and_then(|_| {
+                    if line.last() != Some(&b'\n') {
+                        return Err("missing or oversized Preview bootstrap".into());
+                    }
+                    serde_json::from_slice(&line).map_err(|_| "invalid Preview bootstrap".into())
+                });
+            let has_parent = result.is_ok();
+            let _ = boot_tx.send(result);
+            if has_parent {
+                let _ = std::io::copy(&mut stdin, &mut std::io::sink());
+            }
+            let _ = exit_tx.send(());
+        })?;
+    let tools = tokio::time::timeout(std::time::Duration::from_secs(10), boot_rx).await???;
+    let mut servers = Vec::new();
+    if let Some(tool) = tools.task {
+        servers.push(
+            gitterm_core::task_mcp::TaskMcpConnection::from_local_owner(tool.endpoint, tool.token)?
+                .claude_mcp_server(Some(uid)),
+        );
+    }
+    if let Some(tool) = tools.browser {
+        servers.push(
+            gitterm_browser::browser_mcp::BrowserMcpEndpoint::from_local_owner(
+                tool.endpoint,
+                tool.token,
+            )?
+            .claude_mcp_server(Some(uid)),
+        );
+    }
+    let home = dirs::home_dir().ok_or("resolve home to protect provider state")?;
+    let overrides = [
+        "GITTERM_V6_CONFIG_DIR",
+        "GITTERM_V6_AGENT_CONFIG_DIR",
+        "GITTERM_V5_CONFIG_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(PathBuf::from);
+    let preview = Arc::new(Preview::validate(
+        root,
+        ProtectedRoots::new(&home, overrides)?,
+    )?);
+    if root.canonicalize()? != preview.root() {
+        return Err("Preview root is aliased".into());
+    }
+    let program = crate::harness::claude::resolve_claude_program()?;
+    let provider = Arc::new(super::claude_preview::Provider::new(
+        preview.clone(),
+        &program,
+    )?);
+    provider.validate_workspace(cwd)?;
+    let base = preview.root().join("agents").join(&workspace_uid);
+    let catalog = base.join("desktop");
+    let records = base.join("service");
+    preview.create_private_dir(&catalog)?;
+    preview.create_private_dir(&records)?;
+    super::local_host::atomic_write(
+        &catalog.join("workspaces.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "workspace_uid": workspace_uid, "name": "Preview", "abbrev": "P", "color": "blue",
+                "dir": cwd, "tabs": [], "guidelines_off": true
+            }]
+        }))?,
+    )?;
+    let token = super::local_host::own_token(&records)?;
+    let mut service = GitTermAgentService::new("Claude Preview".into());
+    service.preview_session = Some((uid.into(), workspace_uid.clone()));
+    let runtime = PreviewRuntime::default();
+    let process = runtime.clone();
+    let closing = tokio_util::sync::CancellationToken::new();
+    let launch_cancelled = closing.clone();
+    service.claude_chats = ClaudeChatRegistry::with_parts(
+        ChatLimits::default(),
+        Arc::new(move |config| {
+            let mut slot = process.lock().expect("Preview runtime poisoned");
+            let result = if slot.is_some() || launch_cancelled.is_cancelled() {
+                Err(anyhow::anyhow!(
+                    "Preview agent has already launched its chat or is closing"
+                ))
+            } else {
+                provider.clone().start(config.cwd, servers.clone())
+            };
+            let events = match result {
+                Ok((session, events)) => {
+                    *slot = Some(session);
+                    events
+                }
+                Err(error) => {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    let _ = tx.send(gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                        HarnessEvent::Error(format!("{error:#}")),
+                    ));
+                    let _ = tx.send(gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                        HarnessEvent::ProcessExited { code: None },
+                    ));
+                    rx
+                }
+            };
+            (
+                Box::new(PreviewProcess(process.clone()))
+                    as Box<dyn super::claude_chats::ChatProcess>,
+                events,
+            )
+        }),
+        Arc::new(std::time::SystemTime::now),
+    );
+    let service = service
+        .with_workspace_config_root(catalog)
+        .with_local_host(&records, token.clone())?;
+    #[allow(clippy::result_large_err)] // Tonic's interceptor signature.
+    let interceptor = move |request: Request<()>| {
+        if request
+            .remote_addr()
+            .is_some_and(|address| address.ip().is_loopback())
+            && is_authorized_metadata(request.metadata(), &token)
+        {
+            Ok(request)
+        } else {
+            Err(Status::unauthenticated("invalid Preview agent token"))
+        }
+    };
+    let authenticated = GitTermAgentServer::with_interceptor(service, interceptor);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = PreviewEndpoint {
+        addr: listener.local_addr()?,
+        workspace_uid,
+        token_file: records.join("token"),
+    };
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &endpoint)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    drop(stdout);
+    Server::builder()
+        .add_service(PreviewChatRpc(authenticated))
+        .serve_with_incoming_shutdown(
+            tokio_stream::wrappers::TcpListenerStream::new(listener),
+            async move {
+                tokio::select! {
+                    _ = exit_rx => {}
+                    _ = task_shutdown_signal() => {}
+                }
+                closing.cancel();
+                let session = runtime.lock().expect("Preview runtime poisoned").take();
+                if let Some(mut session) = session {
+                    session.close_turn_snapshots();
+                    if let Err(error) = session.shutdown().await {
+                        eprintln!("Reap Claude Preview: {error}");
+                    }
+                }
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 #[allow(clippy::result_large_err)]
@@ -2025,13 +2759,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_workspaces_reads_all_local_host_workspaces_with_opt_in_flag() {
+    async fn list_workspaces_exposes_local_rows_regardless_of_legacy_flag() {
         let root = tempfile::tempdir().unwrap();
         workspace_fixture(
             root.path(),
             &[
                 serde_json::json!({}),
                 serde_json::json!({"name":"disabled", "run_chats_in_agent":false}),
+                serde_json::json!({"name":"malformed", "run_chats_in_agent":"old"}),
+                serde_json::json!({"name":"missing", "run_chats_in_agent":null}),
                 serde_json::json!({"name":"remote", "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"/remote", "root":"/remote"}}),
                 serde_json::json!({"name":"local", "location":{"kind":"local", "root":root.path()}}),
             ],
@@ -2070,10 +2806,9 @@ mod tests {
                 .iter()
                 .map(|w| w.name.as_str())
                 .collect::<Vec<_>>(),
-            ["fixture", "disabled", "local"]
+            ["fixture", "disabled", "malformed", "missing", "local"]
         );
-        assert!(workspaces[0].agent_enabled);
-        assert!(!workspaces[1].agent_enabled);
+        assert!(workspaces.iter().all(|workspace| workspace.agent_enabled));
         assert_eq!(workspaces[0].color, "Blue");
         assert_eq!(workspaces[0].repos, [root.path().to_string_lossy()]);
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -2375,7 +3110,15 @@ mod tests {
         run(&["init", "-q", "-b", "main"]);
         std::fs::write(root.path().join("new.txt"), "n").unwrap();
 
-        let service = GitTermAgentService::new("test-agent".to_string());
+        let fixture = tempfile::tempdir().unwrap();
+        workspace_fixture(
+            fixture.path(),
+            &[serde_json::json!({
+                "name": "workspace", "dir": root.path(),
+            })],
+        );
+        let service = GitTermAgentService::new("test-agent".to_string())
+            .with_workspace_config_root(fixture.path().into());
         let response = service
             .git_status(Request::new(GitStatusRequest {
                 workspace_id: "workspace".to_string(),
@@ -2389,6 +3132,53 @@ mod tests {
         assert_eq!(response.branch_name, "main");
         assert_eq!(response.untracked.len(), 1);
         assert_eq!(response.untracked[0].path, "new.txt");
+    }
+
+    #[tokio::test]
+    async fn git_status_refuses_unrelated_roots_and_discovery_past_the_grant() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let output = super::super::git::git_command()
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let granted = repo.path().join("nested");
+        std::fs::create_dir(&granted).unwrap();
+        workspace_fixture(
+            fixture.path(),
+            &[
+                serde_json::json!({"name": "Scoped", "dir": granted, "repos": []}),
+                serde_json::json!({"name": "Other", "dir": repo.path(), "repos": []}),
+            ],
+        );
+        let service = GitTermAgentService::new("test-agent".into())
+            .with_workspace_config_root(fixture.path().into());
+        let request = |path: &Path| {
+            Request::new(GitStatusRequest {
+                workspace_id: "Scoped".into(),
+                root: path.to_string_lossy().into_owned(),
+            })
+        };
+        let outside = service.git_status(request(repo.path())).await.unwrap_err();
+        assert_eq!(outside.code(), tonic::Code::PermissionDenied);
+        let nested = service
+            .git_status(request(&granted))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            !nested.is_git_repo,
+            "the granted folder cannot inspect its parent repository"
+        );
+        #[cfg(unix)]
+        {
+            let escape = granted.join("another-checkout");
+            std::os::unix::fs::symlink(repo.path(), &escape).unwrap();
+            let error = service.git_status(request(&escape)).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        }
     }
 
     #[tokio::test]
@@ -2636,6 +3426,7 @@ mod tests {
             task_host_error: String::new(),
             #[cfg(target_os = "macos")]
             catalog: None,
+            preview_session: None,
             summary_reads: Arc::default(),
         };
         if let Some(root) = local_root {
@@ -2725,7 +3516,8 @@ mod tests {
         std::fs::write(
             root.join("workspaces.json"),
             serde_json::json!({"active_workspace":0,"workspaces":[{
-                "name":"Example", "abbrev":"E", "color":"blue", "dir":root, "repos":repos,
+                "name":"Example", "workspace_uid":"10000000-0000-4000-8000-000000000002",
+                "abbrev":"E", "color":"blue", "dir":root, "repos":repos,
                 "guidelines_off":true, "run_chats_in_agent":true, "tabs":tabs
             }]})
             .to_string(),
@@ -2745,6 +3537,657 @@ mod tests {
             modes: vec![],
             commands: vec![],
         }
+    }
+
+    fn registered_open(cwd: &str, uid: &str) -> serde_json::Value {
+        let mut start = start_json(cwd);
+        start["workspace"] = "Example".into();
+        start["workspace_uid"] = "10000000-0000-4000-8000-000000000002".into();
+        start["session_uid"] = uid.into();
+        start["gitterm_tools"] = true.into();
+        start["persist"] = true.into();
+        start
+    }
+
+    #[tokio::test]
+    async fn claude_clear_rekeys_the_saved_identity_and_resumes_it() {
+        use gitterm_core::harness::claude_parser::{ClaudeFrameParser, ParsedFrame};
+
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let mut start = registered_open(root.path().to_str().unwrap(), "gpui-123-456");
+        let (commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("own-token"),
+        )
+        .await
+        .unwrap();
+        let id = next_message(&mut stream).await.opened.unwrap().chat_id;
+        let events = spawned.lock().unwrap()[0].0.clone();
+        let old = chat_ready("8fec40ae-906b-44f5-a4cd-79998aaa33f1");
+        events.send(old.clone()).unwrap();
+        assert_eq!(event_of(&next_message(&mut stream).await), old);
+
+        let mut parser = ClaudeFrameParser::new();
+        let mut types = Vec::new();
+        for line in include_str!("../../tests/fixtures/claude/turn_clear.jsonl").lines() {
+            for frame in parser.parse_line(line) {
+                if let ParsedFrame::Event(event) = frame {
+                    events.send(event.clone()).unwrap();
+                    assert_eq!(event_of(&next_message(&mut stream).await), event);
+                    types.push(event);
+                }
+            }
+        }
+        assert!(matches!(
+            types.first(),
+            Some(HarnessEvent::ConversationReset { .. })
+        ));
+        assert!(matches!(
+            types.last(),
+            Some(HarnessEvent::TurnCompleted { .. })
+        ));
+        let replacement = "212e1a1e-350e-4933-97c9-dbb15c62178a";
+        assert_eq!(
+            saved_chat_records(root.path())[0]["start"]["resume"],
+            replacement
+        );
+        assert!(spawned.lock().unwrap()[0].1.try_recv().is_err());
+
+        events
+            .send(HarnessEvent::ProcessExited { code: Some(0) })
+            .unwrap();
+        wait_for_chat_exit(&registry, &id).await;
+        drop(commands);
+        drop(stream);
+        start["resume"] = replacement.into();
+        let (_commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("own-token"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_message(&mut stream).await.opened.unwrap().chat_id, id);
+        assert_eq!(
+            spawned.lock().unwrap()[1].2.resume.as_deref(),
+            Some(replacement)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_resume_rejects_an_attached_duplicate_then_rebinds_the_orphan() {
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let catalog = root.path().join("workspaces.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+        let mut other = document["workspaces"][0].clone();
+        let workspace = "10000000-0000-4000-8000-000000000003";
+        other["workspace_uid"] = workspace.into();
+        other["name"] = "Moved".into();
+        document["workspaces"].as_array_mut().unwrap().push(other);
+        std::fs::write(catalog, document.to_string()).unwrap();
+
+        let cwd = root.path().to_str().unwrap();
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let mut start = registered_open(cwd, "gpui-123-1");
+        start["resume"] = "shared-provider".into();
+        start["model"] = "sonnet".into();
+        let (commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("own-token"),
+        )
+        .await
+        .unwrap();
+        let old = next_message(&mut stream).await.opened.unwrap().chat_id;
+
+        let mut replacement = registered_open(cwd, "gpui-123-2");
+        replacement["workspace_uid"] = workspace.into();
+        replacement["resume"] = "shared-provider".into();
+        let open = attach_message("", None, &replacement.to_string());
+        let error = open_chat(&mut client, open.clone(), Some("own-token"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::AlreadyExists);
+        assert_eq!(error.message(), "This chat is already open in another tab");
+        assert_eq!(saved_chat_records(root.path())[0]["chat_id"], old);
+
+        drop(commands);
+        drop(stream);
+        wait_for_attached(&registry, 0).await;
+        let error = open_chat(&mut client, open.clone(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::AlreadyExists);
+
+        let (events, mut process_commands) = {
+            let mut launches = spawned.lock().unwrap();
+            (
+                launches[0].0.clone(),
+                std::mem::replace(&mut launches[0].1, tokio::sync::mpsc::unbounded_channel().1),
+            )
+        };
+        let reaped = async {
+            let command =
+                tokio::time::timeout(std::time::Duration::from_secs(5), process_commands.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(command, HarnessCommand::Shutdown);
+            events
+                .send(HarnessEvent::ProcessExited { code: Some(0) })
+                .unwrap();
+        };
+        let (opened, ()) = tokio::join!(open_chat(&mut client, open, Some("own-token")), reaped);
+        let (_commands, mut rebound) = opened.unwrap();
+        let id = next_message(&mut rebound).await.opened.unwrap().chat_id;
+        assert_ne!(id, old);
+        assert!(registry.get(&old).is_none());
+        let records = saved_chat_records(root.path());
+        assert_eq!(records.as_array().unwrap().len(), 1);
+        assert_eq!(records[0]["chat_id"], id);
+        assert_eq!(records[0]["start"]["session_uid"], "gpui-123-2");
+        assert_eq!(records[0]["start"]["workspace_uid"], workspace);
+        assert_eq!(records[0]["start"]["workspace"], "Moved");
+        assert_eq!(records[0]["start"]["resume"], "shared-provider");
+        let launches = spawned.lock().unwrap();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[1].2.resume.as_deref(), Some("shared-provider"));
+        assert_eq!(launches[1].2.model.as_deref(), Some("sonnet"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_chat_open_reserves_uid_and_retries_across_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_str().unwrap();
+        let uid = uuid::Uuid::new_v4().to_string();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let mut start = registered_open(cwd, &uid);
+        let open = |start: &serde_json::Value| attach_message("", None, &start.to_string());
+        let (commands, mut stream) = open_chat(&mut client, open(&start), Some("own-token"))
+            .await
+            .unwrap();
+        let id = next_message(&mut stream).await.opened.unwrap().chat_id;
+        let reserved = saved_chat_records(root.path());
+        assert_eq!(reserved[0]["chat_id"], id);
+        assert_eq!(reserved[0]["start"]["session_uid"], uid);
+        assert_eq!(reserved[0]["confirmed"], false);
+        drop(commands);
+        drop(stream);
+
+        let events = spawned.lock().unwrap()[0].0.clone();
+        let ready = HarnessEvent::Ready {
+            session_id: None,
+            permission_mode: None,
+            models: vec![],
+            modes: vec![],
+            commands: vec![],
+        };
+        let turn = HarnessEvent::TurnStarted {
+            session_id: Some("provider-session".into()),
+            model: None,
+        };
+        events.send(ready.clone()).unwrap();
+        let (_retry_commands, mut retry) = open_chat(&mut client, open(&start), Some("own-token"))
+            .await
+            .unwrap();
+        assert_eq!(next_message(&mut retry).await.opened.unwrap().chat_id, id);
+        assert_eq!(event_of(&next_message(&mut retry).await), ready);
+        assert_eq!(saved_chat_records(root.path())[0]["confirmed"], false);
+        events.send(turn.clone()).unwrap();
+        assert_eq!(event_of(&next_message(&mut retry).await), turn);
+        let confirmed = saved_chat_records(root.path());
+        assert_eq!(confirmed[0]["confirmed"], true);
+        assert_eq!(confirmed[0]["start"]["resume"], "provider-session");
+        events
+            .send(HarnessEvent::ProcessExited { code: Some(0) })
+            .unwrap();
+        wait_for_chat_exit(&registry, &id).await;
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        server.abort();
+
+        let catalog = root.path().join("workspaces.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+        document["workspaces"][0]["name"] = "Renamed".into();
+        std::fs::write(catalog, document.to_string()).unwrap();
+        let _iced = gitterm_core::state_lock::StateLock::acquire(root.path()).unwrap();
+        let (mut client, _, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        start["model"] = "changed-by-client".into();
+        start["permission_mode"] = "changed-by-client".into();
+        let (commands, mut retry) = open_chat(&mut client, open(&start), Some("own-token"))
+            .await
+            .unwrap();
+        let opened = next_message(&mut retry).await.opened.unwrap();
+        assert_eq!(opened.chat_id, id);
+        assert_eq!(opened.claude_session_id, "provider-session");
+        assert!(opened.read_only_reason.is_none());
+        assert_eq!(
+            spawned.lock().unwrap()[0].2.resume.as_deref(),
+            Some("provider-session")
+        );
+        assert_eq!(saved_chat_records(root.path()), confirmed);
+
+        commands
+            .send(ClaudeChatClientMessage {
+                message: Some(claude_chat_client_message::Message::CommandJson(
+                    serde_json::to_string(&HarnessCommand::SetModel("sonnet".into())).unwrap(),
+                )),
+            })
+            .unwrap();
+        let mut process_commands = {
+            let mut launches = spawned.lock().unwrap();
+            std::mem::replace(&mut launches[0].1, tokio::sync::mpsc::unbounded_channel().1)
+        };
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), process_commands.recv())
+                .await
+                .unwrap(),
+            Some(HarnessCommand::SetModel("sonnet".into()))
+        );
+
+        commands
+            .send(ClaudeChatClientMessage {
+                message: Some(claude_chat_client_message::Message::CommandJson(
+                    serde_json::to_string(&HarnessCommand::CloseTab).unwrap(),
+                )),
+            })
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), process_commands.recv())
+                .await
+                .unwrap(),
+            Some(HarnessCommand::Shutdown)
+        );
+        let error = open_chat(&mut client, open(&start), Some("own-token"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_chat_exit_without_identity_releases_the_same_uid_for_retry() {
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let open = attach_message(
+            "",
+            None,
+            &registered_open(root.path().to_str().unwrap(), "gpui-123-456").to_string(),
+        );
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let (_, mut stream) = open_chat(&mut client, open.clone(), Some("own-token"))
+            .await
+            .unwrap();
+        let id = next_message(&mut stream).await.opened.unwrap().chat_id;
+        spawned.lock().unwrap()[0]
+            .0
+            .send(HarnessEvent::ProcessExited { code: Some(1) })
+            .unwrap();
+        wait_for_chat_exit(&registry, &id).await;
+        assert_eq!(saved_chat_records(root.path()), serde_json::json!([]));
+        let (_, mut retry) = open_chat(&mut client, open, Some("own-token"))
+            .await
+            .unwrap();
+        assert_ne!(next_message(&mut retry).await.opened.unwrap().chat_id, id);
+        assert_eq!(spawned.lock().unwrap().len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_chat_crash_reservation_can_be_discarded_without_launch() {
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let open = attach_message(
+            "",
+            None,
+            &registered_open(root.path().to_str().unwrap(), "gpui-123-456").to_string(),
+        );
+        let (mut client, _, _, server) = fake_chat_agent(Some(root.path())).await;
+        let (_, mut stream) = open_chat(&mut client, open.clone(), Some("own-token"))
+            .await
+            .unwrap();
+        let id = next_message(&mut stream).await.opened.unwrap().chat_id;
+        server.abort();
+
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let (commands, mut recovery) = open_chat(&mut client, open.clone(), Some("own-token"))
+            .await
+            .unwrap();
+        let opened = next_message(&mut recovery).await.opened.unwrap();
+        assert_eq!(opened.chat_id, id);
+        assert_eq!(
+            opened.read_only_reason.as_deref(),
+            Some(gitterm_core::remote::phone::claude_chats::UNCONFIRMED_LAUNCH)
+        );
+        assert!(spawned.lock().unwrap().is_empty());
+        commands
+            .send(claude_command(HarnessCommand::Shutdown))
+            .unwrap();
+        assert!(matches!(
+            event_of(&next_message(&mut recovery).await),
+            HarnessEvent::ProcessExited { .. }
+        ));
+        wait_for_chat_exit(&registry, &id).await;
+        assert_eq!(saved_chat_records(root.path()), serde_json::json!([]));
+        let (_, mut retry) = open_chat(&mut client, open, Some("own-token"))
+            .await
+            .unwrap();
+        assert_ne!(next_message(&mut retry).await.opened.unwrap().chat_id, id);
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    fn claude_command(command: HarnessCommand) -> ClaudeChatClientMessage {
+        ClaudeChatClientMessage {
+            message: Some(claude_chat_client_message::Message::CommandJson(
+                serde_json::to_string(&command).unwrap(),
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_legacy_adopts_only_after_iced_releases_lifetime_lock() {
+        use gitterm_core::{
+            remote::phone::claude_chats::ICED_RESUME_BLOCKED,
+            state_lock::{StateLock, TASK_LOCK_FILE},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let iced = StateLock::acquire(root.path()).unwrap();
+        let _agent_tasks = StateLock::acquire_named(root.path(), TASK_LOCK_FILE).unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let mut start = registered_open(root.path().to_str().unwrap(), "gpui-123-456");
+        start["resume"] = "legacy-provider".into();
+        let open = attach_message("", None, &start.to_string());
+        let (commands, mut blocked) = open_chat(&mut client, open.clone(), Some("own-token"))
+            .await
+            .unwrap();
+        let info = next_message(&mut blocked).await.opened.unwrap();
+        assert_eq!(info.read_only_reason.as_deref(), Some(ICED_RESUME_BLOCKED));
+        assert_eq!(info.claude_session_id, "legacy-provider");
+        commands
+            .send(claude_command(HarnessCommand::SetModel("opus".into())))
+            .unwrap();
+        assert_eq!(
+            event_of(&next_message(&mut blocked).await),
+            HarnessEvent::Error(ICED_RESUME_BLOCKED.into())
+        );
+        assert!(spawned.lock().unwrap().is_empty());
+
+        drop(iced);
+        let (_, mut adopted) = open_chat(&mut client, open, Some("own-token"))
+            .await
+            .unwrap();
+        let resumed = next_message(&mut adopted).await.opened.unwrap();
+        assert_eq!(info.chat_id, resumed.chat_id);
+        assert!(resumed.read_only_reason.is_none());
+        assert_eq!(
+            spawned.lock().unwrap()[0].2.resume.as_deref(),
+            Some("legacy-provider")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_iced_probe_leaves_a_saved_chat_read_only_until_a_retry() {
+        use gitterm_core::{remote::phone::claude_chats::ICED_PROBE_FAILED, state_lock::LOCK_FILE};
+
+        let root = tempfile::tempdir().unwrap();
+        let bad_lock = root.path().join(LOCK_FILE);
+        std::fs::create_dir(&bad_lock).unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let mut start = registered_open(root.path().to_str().unwrap(), "gpui-123-456");
+        start["resume"] = "legacy-provider".into();
+        let open = attach_message("", None, &start.to_string());
+        let (_, mut blocked) = open_chat(&mut client, open.clone(), Some("own-token"))
+            .await
+            .unwrap();
+        let opened = next_message(&mut blocked).await.opened.unwrap();
+        assert_eq!(opened.read_only_reason.as_deref(), Some(ICED_PROBE_FAILED));
+        assert_eq!(opened.claude_session_id, "legacy-provider");
+        assert!(spawned.lock().unwrap().is_empty());
+
+        std::fs::remove_dir(bad_lock).unwrap();
+        let (_, mut resumed) = open_chat(&mut client, open, Some("own-token"))
+            .await
+            .unwrap();
+        let resumed = next_message(&mut resumed).await.opened.unwrap();
+        assert_eq!(opened.chat_id, resumed.chat_id);
+        assert!(resumed.read_only_reason.is_none());
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn phone_wakes_post_cutover_saved_chat_in_its_saved_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_str().unwrap();
+        let mut tab = saved_claude_tab(cwd, "phone-provider", "gpui-123-456");
+        tab.as_object_mut().unwrap().remove("agent_local");
+        tab["agent_chat_session_id"] = "old-agent-chat-id".into();
+        write_saved_claude(root.path(), &[], vec![tab]);
+        let (mut client, _, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let mut request = start_json(cwd);
+        request["resume"] = "phone-provider".into();
+        request["permission_mode"] = "default".into();
+        let (_, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &request.to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        let opened = next_message(&mut stream).await.opened.unwrap();
+        assert!(opened.read_only_reason.is_none());
+        assert_eq!(spawned.lock().unwrap()[0].2.permission_mode, "auto");
+        let record = saved_chat_records(root.path());
+        assert_eq!(record[0]["chat_id"], opened.chat_id);
+        assert_eq!(
+            record[0]["start"]["workspace_uid"],
+            "10000000-0000-4000-8000-000000000002"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn local_owner_opens_checkout_outside_workspace_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let start = registered_open(outside.path().to_str().unwrap(), "gpui-123-456");
+        let open = attach_message("", None, &start.to_string());
+        let rejected = open_chat(&mut client, open.clone(), Some("remote-token"))
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code(), tonic::Code::PermissionDenied);
+        assert!(spawned.lock().unwrap().is_empty());
+        let (_, mut local) = open_chat(&mut client, open, Some("own-token"))
+            .await
+            .unwrap();
+        assert!(next_message(&mut local).await.opened.is_some());
+        assert_eq!(
+            spawned.lock().unwrap()[0].2.cwd,
+            outside.path().canonicalize().unwrap()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mirrored_chat_keeps_requested_mode_and_command_authority() {
+        use gitterm_core::chat::types::RuntimeDecision;
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let cwd = root.path().to_str().unwrap();
+        let mut start = registered_open(cwd, "gpui-123-456");
+        start["permission_mode"] = "auto".into();
+        start["allowed_tools"] = serde_json::json!(["Bash"]);
+        let (commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("remote-token"),
+        )
+        .await
+        .unwrap();
+        assert!(next_message(&mut stream).await.opened.is_some());
+        let mut process_commands = {
+            let mut processes = spawned.lock().unwrap();
+            assert_eq!(processes[0].2.permission_mode, "auto");
+            assert_eq!(processes[0].2.mcp_servers[0].allowed_tools, ["Bash"]);
+            std::mem::replace(
+                &mut processes[0].1,
+                tokio::sync::mpsc::unbounded_channel().1,
+            )
+        };
+        // Check per-chat command admission, including remembered answers, without a pending provider request.
+        let service = GitTermAgentService::new("mirror".into())
+            .with_workspace_config_root(root.path().into());
+        let mut start: RemoteClaudeChatStart = serde_json::from_value(start).unwrap();
+        start.cwd = root.path().canonicalize().unwrap().to_str().unwrap().into();
+        let answer = HarnessCommand::Answer {
+            request_id: "request".into(),
+            decision: RuntimeDecision::Allow {
+                updated_input: None,
+                remember: Some(serde_json::json!({"type":"addRules"})),
+            },
+        };
+        service
+            .authorize_registered_command(&start, false, &answer)
+            .await
+            .unwrap();
+        for command in [
+            HarnessCommand::SetPermissionMode("acceptEdits".into()),
+            HarnessCommand::SetWorkspaceContext(Some("notes".into())),
+        ] {
+            commands.send(claude_command(command.clone())).unwrap();
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), process_commands.recv())
+                    .await
+                    .unwrap(),
+                Some(command)
+            );
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn old_git_workspace_path_selects_exactly_one_canonical_grant() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("checkout");
+        std::fs::create_dir(&cwd).unwrap();
+        git2::Repository::init(&cwd).unwrap();
+        let config = root.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        write_saved_claude(&config, &[&cwd], vec![]);
+        let service =
+            GitTermAgentService::new("git".into()).with_workspace_config_root(config.clone());
+        let path = cwd.to_str().unwrap();
+        let canonical = cwd.canonicalize().unwrap();
+        assert_eq!(
+            service.admitted_git_checkout(path, path).unwrap(),
+            (canonical.clone(), Some(canonical))
+        );
+        let file = config.join("workspaces.json");
+        let mut workspaces: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let second = workspaces["workspaces"][0].clone();
+        workspaces["workspaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(second);
+        workspaces["workspaces"][1]["name"] = "Other".into();
+        std::fs::write(file, workspaces.to_string()).unwrap();
+        assert_eq!(
+            service
+                .admitted_git_checkout(path, path)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn unregistered_legacy_path_requires_a_workspace_before_remote_access() {
+        use gitterm_core::remote::client::rpc_failed;
+
+        let folder = tempfile::tempdir().unwrap();
+        let outside = folder.path().to_str().unwrap().to_owned();
+        let config = tempfile::tempdir().unwrap();
+        workspace_fixture(config.path(), &[]);
+        let service = GitTermAgentService::new("Mini".into())
+            .with_workspace_config_root(config.path().to_path_buf());
+        let git = service
+            .git_status(Request::new(GitStatusRequest {
+                workspace_id: outside.clone(),
+                root: outside.clone(),
+            }))
+            .await
+            .unwrap_err();
+        let directory = service
+            .list_dir(Request::new(ListDirRequest {
+                workspace_id: outside.clone(),
+                root: outside.clone(),
+                current_dir: outside.clone(),
+                show_hidden: false,
+            }))
+            .await
+            .unwrap_err();
+        let terminal = service
+            .start_session(Request::new(StartSessionRequest {
+                workspace_id: outside.clone(),
+                cwd: outside.clone(),
+                kind: "terminal".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        let read = service
+            .read_file(Request::new(ReadFileRequest {
+                workspace_id: outside.clone(),
+                root: outside,
+                path: folder.path().join("sample").to_string_lossy().into_owned(),
+                max_bytes: 1,
+            }))
+            .await
+            .map(drop)
+            .expect_err("file read requires a host workspace");
+        for error in [git, directory, terminal, read] {
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(error.message(), "This folder needs a workspace on Mini");
+            assert!(rpc_failed("legacy open", error).is_workspace_required());
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_chat_open_reservation_failure_prevents_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_str().unwrap();
+        let uid = uuid::Uuid::new_v4().to_string();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let records = root.path().join("chats.json");
+        std::fs::rename(&records, root.path().join("initial-chats.json")).unwrap();
+        std::fs::create_dir(&records).unwrap();
+        let open = attach_message("", None, &registered_open(cwd, &uid).to_string());
+        let error = open_chat(&mut client, open, Some("own-token"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(error.message().contains("write chat registry"));
+        assert!(registry.list().is_empty());
+        assert!(spawned.lock().unwrap().is_empty());
+        server.abort();
     }
 
     async fn wait_for_chat_exit(registry: &ClaudeChatRegistry, chat_id: &str) {

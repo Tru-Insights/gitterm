@@ -22,6 +22,8 @@ pub(super) struct AgentHost {
     targets: HashMap<String, usize>,
     identities: HashMap<String, AgentDeliveryRecipient>,
     receipts: HashMap<String, DeliveryCompletion>,
+    // A fresh draft may need durable agent registration before reserving a receipt.
+    pending_opens: HashMap<String, Submission>,
 }
 impl AgentHost {
     pub(super) fn recover(host: &TaskHost) -> Result<Self> {
@@ -239,6 +241,13 @@ impl TaskHostOwner {
         self.agent.commands = None;
         self.agent.binding = None;
         self.agent.registrations.clear();
+        for (_, pending) in std::mem::take(&mut self.agent.pending_opens) {
+            self.host.delivery_completed(
+                pending.tab_id,
+                pending.delivery,
+                DeliveryCompletion::Rejected,
+            );
+        }
         cx.set_global(crate::local_agent::Access(None));
         // Unknown delivery outcomes retain both UUID and core reservation.
     }
@@ -265,7 +274,9 @@ impl TaskHostOwner {
             } => {
                 let error = if self.app_caller_conflicts(&session_uid, cx) {
                     Some("session_uid conflicts with an open app pane or terminal".to_string())
-                } else if uuid::Uuid::parse_str(&session_uid).is_err() || agent_chat_id.is_empty() {
+                } else if !gitterm_core::session::valid_task_host_uid(&session_uid)
+                    || agent_chat_id.is_empty()
+                {
                     Some("Invalid agent chat identity".to_string())
                 } else if self.agent.identities.get(&session_uid).is_some_and(|r| {
                     r.agent_chat_id != agent_chat_id
@@ -281,13 +292,26 @@ impl TaskHostOwner {
                     if self.agent.registrations.remove(&session_uid).is_some() {
                         self.host.revoke_caller(&session_uid);
                     }
+                    if let Some(pending) = self.agent.pending_opens.remove(&session_uid) {
+                        self.host.delivery_completed(
+                            pending.tab_id,
+                            pending.delivery,
+                            DeliveryCompletion::Rejected,
+                        );
+                    }
                     self.agent.send(Command::Reject {
                         session_uid,
                         reason,
                     });
                     return;
                 }
-                let next = usize::MAX - self.agent.targets.len();
+                let next = self
+                    .agent
+                    .pending_opens
+                    .get(&session_uid)
+                    .map_or(usize::MAX - self.agent.targets.len(), |pending| {
+                        pending.tab_id
+                    });
                 let tab_id = *self
                     .agent
                     .targets
@@ -339,6 +363,9 @@ impl TaskHostOwner {
                 {
                     self.host.issue_caller(&session_uid);
                     self.resend_agent_deliveries(cx);
+                    if let Some(pending) = self.agent.pending_opens.remove(&session_uid) {
+                        self.submit_to_agent(&pending, cx);
+                    }
                 }
             }
             // Only a mirror consumes agent task descriptors and pane delivery.
@@ -403,6 +430,7 @@ impl TaskHostOwner {
             Event::Closed { session_uid } => {
                 self.agent.registrations.remove(&session_uid);
                 self.host.revoke_caller(&session_uid);
+                self.agent_delivery_open_failed(&session_uid);
                 crate::remote_workspaces::closed_on_host(session_uid, cx);
             }
             Event::Unregistered { session_uid } => {
@@ -619,9 +647,9 @@ impl TaskHostOwner {
         self.agent.identities.get(uid).cloned()
     }
 
-    pub(super) fn submit_to_agent(&mut self, submission: &Submission, cx: &App) -> bool {
+    pub(crate) fn submit_to_agent(&mut self, submission: &Submission, cx: &mut App) -> bool {
         let Some(recipient) = self.agent_recipient(submission.tab_id) else {
-            return false;
+            return self.register_agent_delivery_target(submission, cx);
         };
         match self.host.reserve_agent_delivery(submission, recipient) {
             Ok(delivery) => self.send_agent_delivery(&delivery, cx),
@@ -635,6 +663,64 @@ impl TaskHostOwner {
             }
         }
         true
+    }
+
+    fn register_agent_delivery_target(&mut self, submission: &Submission, cx: &mut App) -> bool {
+        // Fixture hooks stand in for the actual write and its receipt.
+        #[cfg(test)]
+        if self.submit_hook.is_some() {
+            return false;
+        }
+        let Some(pane) = delivery::chat_pane(submission.tab_id, cx) else {
+            return false;
+        };
+        let chat = pane.read(cx);
+        if !chat.is_agent_local() {
+            return false;
+        }
+        let uid = chat.target().session_uid;
+        if let Some(pending) = self.agent.pending_opens.get(&uid) {
+            if pending.delivery != submission.delivery || pending.tab_id != submission.tab_id {
+                self.host.delivery_completed(
+                    submission.tab_id,
+                    submission.delivery,
+                    DeliveryCompletion::Rejected,
+                );
+            }
+            return true;
+        }
+        let result = pane.update(cx, |pane, cx| pane.open_local_agent_for_delivery(cx));
+        match result {
+            Ok(()) => {
+                self.agent.pending_opens.insert(uid, submission.clone());
+            }
+            Err(error) => {
+                pane.update(cx, |pane, cx| {
+                    pane.show_notice(format!("Not sent: {error:#}"), cx)
+                });
+                self.host.delivery_completed(
+                    submission.tab_id,
+                    submission.delivery,
+                    DeliveryCompletion::Rejected,
+                );
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_agent_open(&self, uid: &str) -> bool {
+        self.agent.pending_opens.contains_key(uid)
+    }
+
+    pub(crate) fn agent_delivery_open_failed(&mut self, uid: &str) {
+        if let Some(pending) = self.agent.pending_opens.remove(uid) {
+            self.host.delivery_completed(
+                pending.tab_id,
+                pending.delivery,
+                DeliveryCompletion::Rejected,
+            );
+        }
     }
 
     pub(super) fn send_agent_delivery(&self, delivery: &AgentDelivery, cx: &App) {

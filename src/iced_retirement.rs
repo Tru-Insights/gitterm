@@ -139,6 +139,27 @@ pub(crate) fn legacy_writer_present(root: &Path) -> Result<bool, String> {
 #[cfg(test)]
 pub(crate) use tests::acquire_catalog_fixture;
 
+/// Check for legacy Iced without asking it to quit. Release the lifetime lock before returning.
+pub fn iced_running(root: &Path) -> Result<bool, String> {
+    probe_iced_with(root, &System)
+}
+
+fn probe_iced_with(root: &Path, system: &impl Inventory) -> Result<bool, String> {
+    let _lock = match StateLock::acquire_named_in_existing_root(root, state_lock::LOCK_FILE) {
+        Ok(lock) => Some(lock),
+        Err(state_lock::LockError::Busy { .. }) => None,
+        Err(state_lock::LockError::Io { source, .. })
+            if source.kind() == io::ErrorKind::NotFound && !root.try_exists().unwrap_or(true) =>
+        {
+            None
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    // GPUI also holds the lifetime lock. Process inventory distinguishes the
+    // owners and covers older Iced builds that used no lifetime lock.
+    Ok(system.processes()?.iter().any(Process::is_iced))
+}
+
 #[derive(Debug)]
 struct Process {
     uid: u32,
@@ -1167,6 +1188,34 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn probe_releases_the_lifetime_lock_on_success() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!probe_iced_with(root.path(), &Fixture::default()).unwrap());
+        assert!(StateLock::acquire(root.path()).is_ok());
+    }
+
+    #[test]
+    fn probe_leaves_iced_and_the_task_lock_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        let running = probe_iced_with(root.path(), &fixture).unwrap();
+        assert!(running);
+        assert!(fixture
+            .child
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        assert!(!root.path().join(REQUEST).exists());
+        assert!(matches!(
+            StateLock::acquire_named(root.path(), state_lock::TASK_LOCK_FILE),
+            Err(state_lock::LockError::Busy { .. })
+        ));
     }
 
     #[test]

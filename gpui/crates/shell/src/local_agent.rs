@@ -1,64 +1,28 @@
-//! Local agent opt-in and link boundary. Preview never acquires this link.
+//! Task-host link to the local agent. Preview has its own isolated agent.
 #[path = "agent_lifecycle.rs"]
 pub(crate) mod lifecycle;
-use gitterm_core::{
-    harness::claude::ClaudeSessionConfig,
-    remote::config::RemoteAgentConfig,
-    workspace_config::{WorkspaceConfig, WorkspaceTarget, WorkspacesFile},
-};
+use gitterm_core::{harness::claude::ClaudeSessionConfig, remote::config::RemoteAgentConfig};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub(crate) use gitterm_core::remote::task_host_link::{Command, Deliver, Event, Hello};
 
-pub(crate) const WORKSPACE_OPT_IN: &str = "run_chats_in_agent";
-pub(crate) const TAB_FLAG: &str = "agent_local";
 pub(crate) const CHAT_ID: &str = "agent_chat_session_id";
-
-pub(crate) fn workspace_enabled(workspace: &WorkspaceConfig) -> bool {
-    workspace
-        .extra
-        .get(WORKSPACE_OPT_IN)
-        .and_then(|v| v.as_bool())
-        == Some(true)
-}
-
-pub(crate) fn set_workspace_enabled(
-    file: &mut WorkspacesFile,
-    target: &WorkspaceTarget,
-    enabled: bool,
-) -> Result<(), String> {
-    let matches: Vec<_> = file
-        .workspaces
-        .iter()
-        .enumerate()
-        .filter(|(_, workspace)| target.matches(workspace))
-        .map(|(i, _)| i)
-        .collect();
-    if matches.len() != 1 {
-        return Err(
-            "Workspace is missing or ambiguous; agent chat preference was not saved".into(),
-        );
-    }
-    let workspace = &mut file.workspaces[matches[0]];
-    if workspace.is_legacy_remote()
-        || crate::workspace_config::workspace_remote_id(workspace).is_some()
-    {
-        return Err("Run chats in the agent requires a local workspace".into());
-    }
-    workspace
-        .extra
-        .insert(WORKSPACE_OPT_IN.into(), enabled.into());
-    Ok(())
-}
+pub(crate) const HOST_WORKSPACE_UID: &str = "agent_workspace_uid";
+#[cfg(test)]
+pub(crate) const TAB_FLAG: &str = "agent_local";
 
 pub(crate) fn is_agent_tab(tab: &gitterm_core::workspace_config::WorkspaceTabConfig) -> bool {
-    tab.extra.get(TAB_FLAG).and_then(|v| v.as_bool()) == Some(true)
+    tab.extra
+        .get(CHAT_ID)
+        .and_then(serde_json::Value::as_str)
+        .is_some()
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Start {
     pub workspace: String,
+    pub workspace_uid: Option<String>,
     pub session_uid: String,
     pub gitterm_tools: bool,
     pub persist: bool,
@@ -72,6 +36,7 @@ impl Start {
     ) -> Self {
         Self {
             workspace,
+            workspace_uid: None,
             session_uid,
             gitterm_tools: true,
             persist: true,
@@ -178,28 +143,6 @@ impl Access {
 }
 impl gpui::Global for Access {}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn tru150_workspace_opt_in_is_explicit_and_preserves_tabs() {
-        let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({"active_workspace": 0, "workspaces":[
-            {"name":"work", "dir":"/fixture", "abbrev":"W", "color":"blue", "tabs":[{"dir":"/fixture","session_uid":"existing"}]}
-        ]})).unwrap();
-        assert!(!workspace_enabled(&file.workspaces[0]));
-        let tabs = file.workspaces[0].tabs.clone();
-        let target = WorkspaceTarget::of(&file.workspaces[0]);
-        set_workspace_enabled(&mut file, &target, true).unwrap();
-        let file: WorkspacesFile =
-            serde_json::from_slice(&serde_json::to_vec(&file).unwrap()).unwrap();
-        assert!(workspace_enabled(&file.workspaces[0]));
-        assert_eq!(
-            serde_json::to_value(&file.workspaces[0].tabs).unwrap(),
-            serde_json::to_value(tabs).unwrap()
-        );
-    }
-}
-
 /// Read only the agent's own configuration. Never send its token to a saved
 /// remote, hostname, wildcard, or non-loopback address.
 pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, String> {
@@ -250,16 +193,6 @@ pub(crate) fn attach_binary(exe: &std::path::Path, home: &std::path::Path) -> st
         .unwrap_or_else(|| home.join(".local/bin/gitterm-v6-agent"))
 }
 
-pub(crate) fn saved_binding() -> Result<crate::chat::remote::Binding, String> {
-    let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
-    Ok(crate::chat::remote::Binding {
-        agent_local: true,
-        tools_workspace: None,
-        agent: agent_under(&home)?,
-        client: Arc::new(crate::remote_client::AgentClient),
-        running_chats: Default::default(),
-    })
-}
 #[cfg(test)]
 pub(crate) struct SystemLink;
 
@@ -515,18 +448,7 @@ fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, 
         .map_err(|_| LinkError::Other("Local agent link stopped during startup".to_string()))?
 }
 
-pub(crate) fn new_binding(
-    workspace: &WorkspaceConfig,
-    live: bool,
-    cx: &gpui::App,
-) -> Option<crate::chat::remote::Binding> {
-    if !live
-        || !workspace_enabled(workspace)
-        || workspace.is_legacy_remote()
-        || crate::workspace_config::workspace_remote_id(workspace).is_some()
-    {
-        return None;
-    }
+pub(crate) fn ready_binding(cx: &gpui::App) -> Option<crate::chat::remote::Binding> {
     let (binding, commands) = cx.try_global::<Access>()?.0.as_ref()?;
     let commands = commands.upgrade()?;
     (!commands.is_closed()).then(|| binding.clone())
@@ -590,38 +512,6 @@ mod link_boundary_tests {
         std::fs::write(root.join("config.json"), r#"{"bind_addr":"[::1]:9000"}"#).unwrap();
         let agent = agent_under(home.path()).unwrap();
         assert_eq!(agent.endpoint, "http://[::1]:9000");
-    }
-    #[gpui::test]
-    fn tru150_opt_in_needs_live_and_a_link(cx: &mut gpui::TestAppContext) {
-        let home = tempfile::tempdir().unwrap();
-        let mut workspace: WorkspaceConfig = serde_json::from_value(serde_json::json!({"name":"work", "dir":"/fixture", "abbrev":"W", "color":"blue", "tabs":[]})).unwrap();
-        let binding = crate::chat::remote::Binding {
-            agent_local: true,
-            tools_workspace: None,
-            agent: agent_under(home.path()).unwrap(),
-            client: Arc::new(crate::remote_client::Offline),
-            running_chats: Default::default(),
-        };
-        cx.update(|cx| {
-            assert!(new_binding(&workspace, true, cx).is_none());
-            let (commands, _receiver) = mpsc::unbounded_channel();
-            cx.set_global(Access::linked(binding, &commands));
-            assert!(
-                new_binding(&workspace, true, cx).is_none(),
-                "switch defaults off"
-            );
-            workspace.extra.insert(WORKSPACE_OPT_IN.into(), true.into());
-            assert!(
-                new_binding(&workspace, false, cx).is_none(),
-                "Preview never uses a link"
-            );
-            assert!(new_binding(&workspace, true, cx).unwrap().agent_local);
-            cx.set_global(Access(None));
-            assert!(
-                new_binding(&workspace, true, cx).is_none(),
-                "no link preserves local routing"
-            );
-        });
     }
     #[test]
     fn tru150_local_start_carries_the_same_allowed_tools() {

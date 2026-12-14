@@ -140,7 +140,7 @@ fn tru274_chat_launches_preserve_composer_and_ui_launch_selects_worker(cx: &mut 
     golive10_workspace(
         &fixture,
         &git.repo,
-        json!([{"dir":git.repo,"tab_kind":"agent","session_uid":"placeholder-coordinator",
+        json!([{"dir":git.repo,"tab_kind":"agent","session_uid":"gpui-274-1",
             "agent_config":{"backend":"claude","model":"default"}}]),
         json!([]),
     );
@@ -171,6 +171,7 @@ fn tru274_chat_launches_preserve_composer_and_ui_launch_selects_worker(cx: &mut 
             serde_json::to_value(state.dock.read(cx).dump(cx)).unwrap(),
         )
     });
+    let _agent = register_fixture_claude(&host, &fixture, &caller, &git.repo, vcx);
     let servers = host.read_with(vcx, |h, _| h.claude_mcp_servers(&caller));
     let assert_background = |vcx: &mut gpui::VisualTestContext, count| {
         wait_until(vcx, |cx| {

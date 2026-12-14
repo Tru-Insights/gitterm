@@ -28,8 +28,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// A local workspace on the agent's own Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentWorkspace {
-    pub agent_enabled: bool,
     pub workspace_uid: Option<String>,
+    pub agent_enabled: bool,
     pub name: String,
     pub dir: String,
     pub repos: Vec<String>,
@@ -72,6 +72,7 @@ pub struct ClaudeChatOpened {
     pub head_seq: u64,
     /// The events after the requested seq are gone: reload the history.
     pub gap: bool,
+    pub read_only_reason: Option<String>,
 }
 
 /// One message of an attached chat stream.
@@ -442,7 +443,7 @@ impl RemoteAgentBackend {
         let response = client
             .list_dir(request)
             .await
-            .map_err(|err| rpc_failed("list_dir", err))?
+            .map_err(|err| workspace_rpc_failed("list_dir", err, &self.config.name))?
             .into_inner();
 
         Ok(RemoteAgentDirectory {
@@ -489,7 +490,7 @@ impl RemoteAgentBackend {
         let mut stream = client
             .read_file(request)
             .await
-            .map_err(|err| rpc_failed("read_file", err))?
+            .map_err(|err| workspace_rpc_failed("read_file", err, &self.config.name))?
             .into_inner();
 
         let mut data = Vec::new();
@@ -533,7 +534,7 @@ impl RemoteAgentBackend {
         let response = client
             .git_status(request)
             .await
-            .map_err(|err| rpc_failed("git_status", err))?
+            .map_err(|err| workspace_rpc_failed("git_status", err, &self.config.name))?
             .into_inner();
 
         let map = |file: super::protocol::v6::GitFileStatus| RemoteAgentGitFile {
@@ -579,7 +580,7 @@ impl RemoteAgentBackend {
         let response = client
             .git_diff(request)
             .await
-            .map_err(|err| rpc_failed("git_diff", err))?
+            .map_err(|err| workspace_rpc_failed("git_diff", err, &self.config.name))?
             .into_inner();
 
         use super::protocol::v6::GitDiffLineKind;
@@ -741,9 +742,8 @@ impl RemoteAgentBackend {
             .workspaces
             .into_iter()
             .map(|workspace| AgentWorkspace {
+                workspace_uid: workspace.workspace_uid,
                 agent_enabled: workspace.agent_enabled,
-                workspace_uid: (!workspace.workspace_uid.is_empty())
-                    .then_some(workspace.workspace_uid),
                 name: workspace.name,
                 dir: workspace.dir,
                 repos: workspace.repos,
@@ -837,7 +837,7 @@ impl RemoteAgentBackend {
         let response = GitTermAgentClient::new(channel)
             .start_session(request)
             .await
-            .map_err(|err| rpc_failed("start_session", err))?
+            .map_err(|err| workspace_rpc_failed("start_session", err, &self.config.name))?
             .into_inner();
         Ok(session_from_proto(response))
     }
@@ -1029,6 +1029,7 @@ impl RemoteAgentBackend {
                     claude_session_id: opened.claude_session_id,
                     head_seq: opened.head_seq,
                     gap: opened.gap,
+                    read_only_reason: opened.read_only_reason,
                 }),
                 None => ClaudeChatFrame::Event {
                     json: message.event_json,
@@ -1180,9 +1181,13 @@ pub async fn connect_channel(endpoint: &str) -> Result<Channel, RemoteAgentClien
             })?;
     }
 
-    builder.connect().await.map_err(|err| {
-        RemoteAgentClientError::new(format!("could not connect to {endpoint}: {err:?}"))
-    })
+    builder
+        .connect()
+        .await
+        .map_err(|err| RemoteAgentClientError {
+            transport_unavailable: true,
+            ..RemoteAgentClientError::new(format!("could not connect to {endpoint}: {err:?}"))
+        })
 }
 
 /// A channel for a stream that lives as long as its session or chat: a
@@ -1214,7 +1219,10 @@ pub(super) async fn connect_long_lived_channel(
 pub struct RemoteAgentClientError {
     message: String,
     not_found: bool,
-    failed_precondition: bool,
+    failed_precondition: Option<String>,
+    workspace_required: bool,
+    transport_unavailable: bool,
+    authentication: bool,
 }
 
 /// What an older agent answers a V6 desktop with: its gRPC router has no
@@ -1234,16 +1242,40 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
         ));
     }
     let mut error = RemoteAgentClientError::new(format!("{operation} failed: {status:?}"));
-    error.failed_precondition = status.code() == tonic::Code::FailedPrecondition;
+    error.failed_precondition =
+        (status.code() == tonic::Code::FailedPrecondition).then(|| status.message().to_owned());
+    error.workspace_required = error.failed_precondition.is_some()
+        && status.details() == super::protocol::WORKSPACE_REQUIRED;
+    error.authentication = status.code() == tonic::Code::Unauthenticated;
+    error.transport_unavailable = status.code() == tonic::Code::Unavailable;
+    error
+}
+
+fn workspace_rpc_failed(
+    operation: &str,
+    status: tonic::Status,
+    host: &str,
+) -> RemoteAgentClientError {
+    let mut error = rpc_failed(operation, status);
+    if error.is_workspace_required() {
+        error.message = format!("This folder needs a workspace on {host}");
+    }
     error
 }
 
 impl RemoteAgentClientError {
+    pub fn is_workspace_required(&self) -> bool {
+        self.workspace_required
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             not_found: false,
-            failed_precondition: false,
+            failed_precondition: None,
+            workspace_required: false,
+            transport_unavailable: false,
+            authentication: false,
         }
     }
 
@@ -1251,13 +1283,29 @@ impl RemoteAgentClientError {
         Self {
             message: message.into(),
             not_found: true,
-            failed_precondition: false,
+            failed_precondition: None,
+            workspace_required: false,
+            transport_unavailable: false,
+            authentication: false,
         }
+    }
+
+    /// The pinned service could not be reached or is currently unavailable.
+    pub fn is_transport_unavailable(&self) -> bool {
+        self.transport_unavailable
+    }
+
+    pub fn is_unauthenticated(&self) -> bool {
+        self.authentication
     }
 
     /// The server rejected the current ownership/state precondition.
     pub fn is_failed_precondition(&self) -> bool {
-        self.failed_precondition
+        self.failed_precondition.is_some()
+    }
+
+    pub(crate) fn failed_precondition_message(&self) -> Option<&str> {
+        self.failed_precondition.as_deref()
     }
 
     /// The agent answered, and what was asked for does not exist there
@@ -1278,6 +1326,18 @@ impl Error for RemoteAgentClientError {}
 #[cfg(test)]
 mod ownership_error_tests {
     use super::*;
+
+    #[test]
+    fn workspace_required_names_the_configured_mac() {
+        let status = tonic::Status::with_details(
+            tonic::Code::FailedPrecondition,
+            "This folder needs a workspace on mac-hostname",
+            super::super::protocol::WORKSPACE_REQUIRED.into(),
+        );
+        let error = workspace_rpc_failed("git_status", status, "Mini");
+        assert!(error.is_workspace_required());
+        assert_eq!(error.to_string(), "This folder needs a workspace on Mini");
+    }
 
     #[test]
     fn local_task_owner_precondition_is_typed() {
