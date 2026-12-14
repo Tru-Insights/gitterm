@@ -3960,6 +3960,11 @@ fn verify_profile_owner(
     Ok(())
 }
 
+/// Check the live executable behind a PID before inspecting its profile.
+pub fn is_chrome_process(pid: u32) -> bool {
+    chrome_process_path(pid).is_some_and(|path| is_chrome_executable(&path))
+}
+
 fn is_chrome_executable(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|name| name.to_str()),

@@ -99,6 +99,7 @@ async fn native_chat_phone_payload_reconnect_and_command_goldens() {
         json!({"live":live,"reconnect":reconnects}),
     );
     let mut phone = PhoneInfo {
+        chat_start_grant: false,
         id: "synthetic-phone".into(),
         name: "Fixture phone".into(),
         scope: PhoneScope::Act,
@@ -182,6 +183,9 @@ fn native_chat_phone_hello_and_optional_payload_compatibility() {
         .enumerate()
         .map(|(i, event)| {
             let seq = SeqEvent {
+                phone_json: None,
+                settings: None,
+                plan_exit: false,
                 seq: i as u64 + 1,
                 json: serde_json::to_string(event).unwrap().into(),
                 exited: false,

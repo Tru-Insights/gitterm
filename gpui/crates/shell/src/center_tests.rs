@@ -296,14 +296,16 @@ fn explicit_terminal_close_reaps_and_hidden_exit_updates_title(cx: &mut TestAppC
         ),
         cx,
     );
+    let pid_file = config.path().join("pid");
     wait(cx, |_| {
-        cwd_file.exists() && config.path().join("pid").exists()
+        cwd_file.exists()
+            && std::fs::read_to_string(&pid_file).is_ok_and(|pid| !pid.trim().is_empty())
     });
     assert_eq!(
         std::fs::read_to_string(&cwd_file).unwrap().trim(),
         folder.to_str().unwrap()
     );
-    let pid = std::fs::read_to_string(config.path().join("pid"))
+    let pid = std::fs::read_to_string(pid_file)
         .unwrap()
         .trim()
         .to_string();

@@ -1220,9 +1220,13 @@ impl Shell {
                 .spawn(async move {
                     match request {
                         PhoneRequest::List => Answer::List(client.list_phones(&remote)),
-                        PhoneRequest::Create { device_name, scope } => Answer::Create(
-                            client.create_phone_pairing(&remote, device_name, scope.into()),
-                        ),
+                        PhoneRequest::Create {
+                            device_name, scope, ..
+                        } => Answer::Create(client.create_phone_pairing(
+                            &remote,
+                            device_name,
+                            scope.into(),
+                        )),
                         PhoneRequest::Revoke { id } => {
                             Answer::Revoke(client.revoke_phone(&remote, id))
                         }

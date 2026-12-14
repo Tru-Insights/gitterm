@@ -398,16 +398,64 @@ pub fn can_resume_as_chat(entry: &ChatIndexEntry, machine: ChatMachine, is_live:
 
 pub const DEFAULT_CLAUDE_PERMISSION_MODE: &str = "default";
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClaudeLaunchOverrides {
+    pub model: Option<String>,
+    pub effort: Option<ClaudeEffortChoice>,
+    pub permission_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ClaudeEffortChoice {
+    Auto,
+    Explicit(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClaudeLaunchSettings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: String,
+}
+
+pub fn resolve_claude_launch(
+    defaults: &crate::settings::ChatDefaults,
+    overrides: &ClaudeLaunchOverrides,
+) -> ClaudeLaunchSettings {
+    let selection = defaults.new_chat_selection();
+    let model = overrides
+        .model
+        .as_deref()
+        .unwrap_or(&selection.model)
+        .trim();
+    let effort = match &overrides.effort {
+        None => selection.effort.as_deref(),
+        Some(ClaudeEffortChoice::Auto) => None,
+        Some(ClaudeEffortChoice::Explicit(effort)) => Some(effort.as_str()),
+    };
+    ClaudeLaunchSettings {
+        model: (!model.is_empty() && model != "default").then(|| model.to_owned()),
+        effort: effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "auto")
+            .map(str::to_owned),
+        permission_mode: overrides
+            .permission_mode
+            .clone()
+            .unwrap_or_else(|| DEFAULT_CLAUDE_PERMISSION_MODE.into()),
+    }
+}
+
 /// The config a new Claude chat tab starts with: the remembered or configured
 /// model and effort ("default" leaves the model to the user's Claude
 /// settings) and the default permission mode.
 pub fn new_claude_chat_config(
     chat_config: &crate::settings::ChatDefaults,
 ) -> crate::chat::types::AgentBackendConfig {
-    let selection = chat_config.new_chat_selection();
+    let selection = resolve_claude_launch(chat_config, &ClaudeLaunchOverrides::default());
     crate::chat::types::AgentBackendConfig::Claude {
-        model: selection.model,
-        permission_mode: Some(DEFAULT_CLAUDE_PERMISSION_MODE.to_string()),
+        model: selection.model.unwrap_or_else(|| "default".into()),
+        permission_mode: Some(selection.permission_mode),
         effort: selection.effort,
     }
 }
@@ -451,6 +499,25 @@ pub(crate) fn task_conversation_path_under(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_new_chat_normalizes_provider_default_arguments() {
+        use crate::{chat::types::AgentBackendConfig, settings::ChatDefaults};
+        let config = ChatDefaults {
+            default_model: " default ".into(),
+            default_effort: Some(" auto ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(new_claude_chat_config(&config)).unwrap(),
+            serde_json::to_value(AgentBackendConfig::Claude {
+                model: "default".into(),
+                effort: None,
+                permission_mode: Some("default".into()),
+            })
+            .unwrap()
+        );
+    }
 
     #[test]
     fn workspace_membership_covers_worktrees() {

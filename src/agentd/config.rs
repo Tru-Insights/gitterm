@@ -14,6 +14,8 @@ pub const AGENT_TOKEN_SERVICE: &str = "gitterm-v6-agent";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentConfigFile {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub phone_allow_auto_mode: bool,
     /// P3 opt-in. S0 defines storage only; ownership still requires the task lock.
     #[serde(default, skip_serializing_if = "is_false")]
     pub agent_owns_tasks: bool,
@@ -41,6 +43,16 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl AgentConfigFile {
+    pub(super) fn phone_allows_auto(path: &std::path::Path) -> bool {
+        match Self::load_from_path(path) {
+            Ok(config) => config.is_some_and(|config| config.phone_allow_auto_mode),
+            Err(error) => {
+                eprintln!("[phone] auto mode disabled: {error}");
+                false
+            }
+        }
+    }
+
     pub(super) fn mcp_addresses(
         &self,
     ) -> Result<(std::net::SocketAddr, std::net::SocketAddr), String> {

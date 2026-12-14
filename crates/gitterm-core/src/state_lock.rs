@@ -148,7 +148,12 @@ impl StateLock {
     /// `name` must be one normal filename. Busy locks return immediately; PID
     /// file contents never grant authority and the file is never removed/stolen.
     pub fn acquire_named(root: &Path, name: &str) -> Result<Self, LockError> {
-        Self::acquire_named_with(root, name, || {}, || {})
+        Self::acquire_named_with(root, name, true, || {}, || {})
+    }
+
+    /// Acquire a named lock without creating its parent directory.
+    pub fn acquire_named_in_existing_root(root: &Path, name: &str) -> Result<Self, LockError> {
+        Self::acquire_named_with(root, name, false, || {}, || {})
     }
 
     /// Non-blocking probe for a named lock: `None` means another owner holds it.
@@ -167,12 +172,13 @@ impl StateLock {
         after_open: impl FnOnce(),
         after_lock: impl FnOnce(),
     ) -> Result<Self, LockError> {
-        Self::acquire_named_with(root, LOCK_FILE, after_open, after_lock)
+        Self::acquire_named_with(root, LOCK_FILE, true, after_open, after_lock)
     }
 
     fn acquire_named_with(
         root: &Path,
         name: &str,
+        create_root: bool,
         after_open: impl FnOnce(),
         after_lock: impl FnOnce(),
     ) -> Result<Self, LockError> {
@@ -191,7 +197,9 @@ impl StateLock {
             source,
         })?;
         let attempt = || -> io::Result<Self> {
-            fs::create_dir_all(&root)?;
+            if create_root {
+                fs::create_dir_all(&root)?;
+            }
             let identity = directory_identity(&root)?;
             let path = root.join(name);
             // Refuse links and special files before opening them (a FIFO can
@@ -408,6 +416,17 @@ mod tests {
                 io::stdin().read_line(&mut input).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn an_existing_root_lock_never_creates_a_missing_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing");
+        assert!(matches!(
+            StateLock::acquire_named_in_existing_root(&root, LOCK_FILE),
+            Err(LockError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(!root.exists());
     }
 
     #[test]

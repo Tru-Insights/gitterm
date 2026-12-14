@@ -25,6 +25,7 @@ pub enum RuntimeEvent {
 pub(crate) struct RuntimeCommand {
     pub command: HarnessCommand,
     pub correlation: Option<CommandCorrelation>,
+    pub confirm_setting: bool,
 }
 
 impl From<HarnessCommand> for RuntimeCommand {
@@ -32,6 +33,7 @@ impl From<HarnessCommand> for RuntimeCommand {
         Self {
             command,
             correlation: None,
+            confirm_setting: false,
         }
     }
 }
@@ -301,6 +303,24 @@ impl Session {
         command: HarnessCommand,
         correlation: CommandCorrelation,
     ) -> Result<(), String> {
+        self.send_with_receipt(command, correlation, false)
+    }
+
+    /// Agent settings need Claude's control reply rather than a stdin receipt.
+    pub fn send_setting_correlated(
+        &self,
+        command: HarnessCommand,
+        correlation: CommandCorrelation,
+    ) -> Result<(), String> {
+        self.send_with_receipt(command, correlation, true)
+    }
+
+    fn send_with_receipt(
+        &self,
+        command: HarnessCommand,
+        correlation: CommandCorrelation,
+        confirm_setting: bool,
+    ) -> Result<(), String> {
         if !self.supports_correlation {
             return Err("correlated writes require Session::spawn_runtime".into());
         }
@@ -309,6 +329,7 @@ impl Session {
                 .send(RuntimeCommand {
                     command,
                     correlation: Some(correlation),
+                    confirm_setting,
                 })
                 .map_err(|_| "the Claude session has exited".to_string()),
             CommandPort::Remote(_) | CommandPort::Closed => {
