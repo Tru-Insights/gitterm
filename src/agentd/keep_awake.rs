@@ -16,7 +16,7 @@ pub(super) async fn maintain(
         let phone_serving = phone_serving
             .as_ref()
             .is_some_and(|value| value.load(std::sync::atomic::Ordering::Relaxed));
-        let hosted_chats = chats.list();
+        let hosted_chats = chats.list_with_acp();
         let chat_busy = hosted_chats
             .iter()
             .any(|chat| chat.activity != ChatActivity::Idle);

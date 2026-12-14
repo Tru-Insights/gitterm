@@ -45,3 +45,7 @@ gpui_test = { package = "gpui-pre", version = "=0.3.14", features = ["test-suppo
 gpui-component = { version = "=0.11.0", features = ["test-support"] }
 # tests/codex_trust.rs: core's trust cases under this workspace's toml.
 toml = "0.8"
+
+[dev-dependencies]
+# Direct fake providers are available only to fixtures.
+gitterm-core = { path = "../../../crates/gitterm-core", features = ["claude-native-host"] }

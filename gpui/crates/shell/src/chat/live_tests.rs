@@ -77,7 +77,7 @@ fn live_pane_defers_and_missing_host_rejects_first_submission(cx: &mut gpui::Tes
     let callback = ChatPane::intent_callback(pane.downgrade());
     view.update(cx, |_, cx| {
         let receipt = callback(ChatIntent::Send { text: "first turn".into(), images: vec![] }, cx);
-        assert!(matches!(receipt.state, gitterm_gpui_chat::adapter::ReceiptState::Rejected(ref error) if error.contains("host") && error.contains("unavailable")));
+        assert!(matches!(receipt.state, gitterm_gpui_chat::adapter::ReceiptState::Rejected(ref error) if error.contains("agent") && error.contains("unavailable")));
     });
     cx.run_until_parked();
     pane.read_with(cx, |pane, _| {

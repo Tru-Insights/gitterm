@@ -378,6 +378,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_park_effect(effect, workspace, false, window, cx);
+    }
+
+    fn apply_park_effect(
+        &mut self,
+        effect: Effect,
+        workspace: Option<crate::WorkspaceId>,
+        closing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match effect {
             Effect::None | Effect::FilteredRestore { .. } => {}
             Effect::Park { target, mode, info } => {
@@ -415,7 +426,14 @@ impl Shell {
                         {
                             let view = view.clone();
                             let target = view.read(cx).target();
-                            if !view.update(cx, |view, cx| view.stop_runtime(cx)) {
+                            let stopped = view.update(cx, |view, cx| {
+                                if closing && view.is_agent_local() {
+                                    view.close(cx)
+                                } else {
+                                    view.stop_runtime(cx)
+                                }
+                            });
+                            if !stopped {
                                 return;
                             }
                             self.owner.update(cx, |owner, _| {
@@ -542,12 +560,14 @@ impl Shell {
                     if self.park_projection(cx).resolve(&target).is_none() {
                         return;
                     }
-                    self.apply_park(
+                    self.apply_park_effect(
                         Effect::Park {
                             target,
                             info,
                             mode: Mode::Stop,
                         },
+                        None,
+                        true,
                         window,
                         cx,
                     );
@@ -564,12 +584,14 @@ impl Shell {
                 if self.park_projection(cx).resolve(&target).is_none() {
                     return;
                 }
-                self.apply_park(
+                self.apply_park_effect(
                     Effect::Park {
                         target,
                         mode: Mode::Stop,
                         info: Info::new("", String::new()),
                     },
+                    None,
+                    true,
                     window,
                     cx,
                 );

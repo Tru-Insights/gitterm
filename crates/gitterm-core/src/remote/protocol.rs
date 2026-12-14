@@ -1,3 +1,6 @@
+/// gRPC FailedPrecondition details for a legacy path with no host workspace.
+pub const WORKSPACE_REQUIRED: &[u8] = b"gitterm.v6.workspace_required";
+
 // Generated tonic services return Result<_, tonic::Status> (176 bytes), which
 // trips clippy >=1.98's result_large_err, and tonic's async_trait expansion
 // stacks #[must_use] on already-must_use types, which trips clippy >=1.99's

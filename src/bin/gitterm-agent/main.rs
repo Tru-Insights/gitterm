@@ -9,6 +9,8 @@ mod acp_worker;
 
 #[cfg(unix)]
 mod attach;
+#[cfg(target_os = "macos")]
+mod desktop_install;
 #[cfg(unix)]
 mod install;
 
@@ -41,10 +43,71 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             if args.next().is_some() {
                 return Err("install takes no arguments".into());
             }
-            install::run(&install::SystemLaunchctl)
+            install::run(
+                &install::SystemLaunchctl,
+                #[cfg(target_os = "macos")]
+                gitterm::iced_retirement::ensure_not_running,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        Some("quit-iced-for-install") => {
+            use gitterm_core::config_paths::{iced_config_dir, CONFIG_DIR_ENV};
+
+            if args.next().is_some() {
+                return Err("quit-iced-for-install takes no arguments".into());
+            }
+            let home = std::env::var_os("HOME").ok_or("HOME is required for desktop install")?;
+            let home = std::path::Path::new(&home);
+            if !home.is_absolute() {
+                return Err("desktop install requires an absolute HOME".into());
+            }
+            let source = iced_config_dir(std::env::var_os(CONFIG_DIR_ENV), home);
+            gitterm::iced_retirement::quit_for_install(&source)?;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("retire-iced-launches") => {
+            let dir = args
+                .next()
+                .ok_or("retire-iced-launches requires the install directory")?;
+            if args.next().is_some() {
+                return Err("retire-iced-launches takes one argument".into());
+            }
+            let home = std::env::var_os("HOME").ok_or("HOME is required for desktop install")?;
+            let home = std::path::Path::new(&home);
+            desktop_install::retire_if_iced_closed(
+                home,
+                Some(std::path::Path::new(&dir)),
+                gitterm::iced_retirement::ensure_not_running,
+            );
+            Ok(())
         }
         Some("acp-worker") => acp_worker::run(args).await,
         Some("serve") => {
+            let args: Vec<_> = args.collect();
+            #[cfg(unix)]
+            if let [mode, root, cwd, uid] = args.as_slice() {
+                if mode == "--preview-claude" {
+                    let result = server::serve_claude_preview(
+                        std::path::Path::new(root),
+                        std::path::Path::new(cwd),
+                        uid,
+                    )
+                    .await;
+                    if let Err(error) = &result {
+                        use gitterm_core::remote::preview_chat::PreviewStartup;
+                        use std::io::Write as _;
+                        let response = PreviewStartup::Failed {
+                            error: error.to_string(),
+                        };
+                        let mut stdout = std::io::stdout().lock();
+                        if serde_json::to_writer(&mut stdout, &response).is_ok() {
+                            let _ = stdout.write_all(b"\n");
+                        }
+                    }
+                    return result;
+                }
+            }
             let config = parse_serve_config(args)?;
             eprintln!(
                 "gitterm-v6-agent serving {} as {}",
@@ -252,6 +315,19 @@ Config:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_default_target_is_the_agent() {
+        let manifest: toml::Value = include_str!("../../../Cargo.toml").parse().unwrap();
+        assert_eq!(
+            manifest["package"]["default-run"].as_str(),
+            Some("gitterm-v6-agent")
+        );
+        assert!(manifest["package"]
+            .get("metadata")
+            .and_then(|metadata| metadata.get("bundle"))
+            .is_none());
+    }
 
     #[tokio::test]
     async fn tru150_serve_invalid_mcp_config_child() {

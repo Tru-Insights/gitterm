@@ -124,6 +124,48 @@ fn idle_live_shell_with_hidden_terminal_chat_and_sidebar_stops_notifying(cx: &mu
     );
 }
 
+fn wait_for_idle_loads(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext) {
+    let (owner, workspace, sidebar) = shell.read_with(cx, |shell, cx| {
+        let workspace = shell.active_workspace(cx).unwrap();
+        (
+            shell.owner.clone(),
+            workspace,
+            shell.work_sidebars[&workspace].clone(),
+        )
+    });
+    // Wait for startup Work, Git status and saved facts to publish before
+    // counting idle notifications.
+    let requested_at = Instant::now();
+    owner.update(cx, |owner, cx| {
+        owner.dispatch(Intent::EnterGit, requested_at, cx)
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.run_until_parked();
+        let status_ready = owner.read_with(cx, |owner, _| {
+            owner.model.workspaces.iter().any(|local| {
+                local.id == workspace
+                    && !local.status.git_status_loading
+                    && local.status.last_poll >= requested_at
+            })
+        });
+        let facts_ready = shell.read_with(cx, |shell, _| {
+            shell.roster_facts.is_some() || shell.roster_facts_error.is_some()
+        });
+        if status_ready
+            && facts_ready
+            && sidebar.read_with(cx, |sidebar, _| sidebar.initial_load_complete())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "initial idle test loads did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Wall time drives displayed labels; the executor drives production timers.
 /// Draw only on GPUI frame demand, never manufacture idle redraws.
 #[gpui::test]
@@ -186,40 +228,7 @@ fn live_like_running_roster_idle_measurement(cx: &mut TestAppContext) {
         };
         chat.clone()
     });
-    let (owner, workspace, sidebar) = shell.read_with(cx, |shell, cx| {
-        let workspace = shell.active_workspace(cx).unwrap();
-        (
-            shell.owner.clone(),
-            workspace,
-            shell.work_sidebars[&workspace].clone(),
-        )
-    });
-    // Start measuring after Work and the first Git status collection have
-    // finished. The five-second maintenance tick can otherwise start a real
-    // status collection if the test has spent long enough in setup.
-    let requested_at = Instant::now();
-    owner.update(cx, |owner, cx| {
-        owner.dispatch(Intent::Opened, requested_at, cx)
-    });
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        cx.run_until_parked();
-        let status_ready = owner.read_with(cx, |owner, _| {
-            owner.model.workspaces.iter().any(|local| {
-                local.id == workspace
-                    && !local.status.git_status_loading
-                    && local.status.last_poll >= requested_at
-            })
-        });
-        if status_ready && sidebar.read_with(cx, |sidebar, _| sidebar.initial_load_complete()) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "initial Work and Git status loads did not finish"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_idle_loads(&shell, cx);
     chat.update(cx, |pane, cx| {
         let rows = (0..3)
             .map(|index| gitterm_gpui_chat::model::roster::RosterEntry {
@@ -538,6 +547,7 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
     }
+    wait_for_idle_loads(&shell, cx);
     let reset = || {
         counts.iter().for_each(|c| c.set(0));
         pulse_events.set(0);

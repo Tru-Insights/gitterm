@@ -229,6 +229,19 @@ impl git_term_agent_server::GitTermAgent for Fixture {
     ) -> Result<Response<Self::ClaudeChatStream>, Status> {
         Err(Status::unimplemented("fixture"))
     }
+    type AcpChatStream = Self::ClaudeChatStream;
+    async fn acp_chat(
+        &self,
+        _request: Request<tonic::Streaming<ClaudeChatClientMessage>>,
+    ) -> Result<Response<Self::AcpChatStream>, Status> {
+        Err(Status::unimplemented("fixture"))
+    }
+    async fn stop_acp_chat(
+        &self,
+        _request: Request<StopAcpChatRequest>,
+    ) -> Result<Response<StopAcpChatResponse>, Status> {
+        Err(Status::unimplemented("fixture"))
+    }
     async fn claude_chat_history(
         &self,
         _request: Request<ClaudeChatHistoryRequest>,

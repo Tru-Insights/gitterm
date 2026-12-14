@@ -673,12 +673,12 @@ while True:
             });
             let missing = tempfile::tempdir().unwrap();
             let path = missing.path().join("ggml-base.en.bin");
-            let error = Transcriber::load(&path).err().unwrap();
+            let error = Transcriber::load(&path).map(drop).unwrap_err();
             assert!(error.starts_with("Model not found. Download it with:"));
             install(&shell, Some(Err(Failure::Model(error.clone()))), cx);
             let (_, job) = start_stop(&shell, cx);
             shell.update(cx, |shell, _| {
-                let failure = shell.dictation.finish(job()).err().unwrap();
+                let failure = shell.dictation.finish(job()).map(drop).unwrap_err();
                 assert_eq!(failure.to_string(), format!("[STT] {error}"));
                 assert!(matches!(shell.dictation.phase, Phase::Idle));
                 shell.dictation.engine = Box::new(FakeEngine {
@@ -689,7 +689,7 @@ while True:
             });
             shell.update(cx, |shell, cx| {
                 let origin = shell.dictation_origin(cx);
-                let failure = shell.dictation.toggle(origin).err().unwrap();
+                let failure = shell.dictation.toggle(origin).map(drop).unwrap_err();
                 assert_eq!(
                     failure.to_string(),
                     "[STT] Failed to start recording: microphone access denied"

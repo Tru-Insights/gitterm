@@ -209,6 +209,7 @@ pub struct ChatView {
     projection_runtime: Option<gitterm_core::chat::state::RuntimeStamp>,
     submitted_draft: Option<gitterm_core::chat::types::UserPrompt>,
     read_only_reason: Option<String>,
+    submission_unavailable: Option<String>,
     turn_running: bool,
     new_messages: bool,
     cards: HashMap<u64, Entity<CardView>>,
@@ -391,6 +392,7 @@ impl ChatView {
             projection_runtime: None,
             submitted_draft: None,
             read_only_reason: Some("Recorded fixture · read-only".into()),
+            submission_unavailable: None,
             turn_running,
             new_messages: false,
             cards: HashMap::new(),
@@ -1064,6 +1066,7 @@ impl ChatView {
     }
     fn send_blocked(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.read_only_reason.is_some()
+            || self.submission_unavailable.is_some()
             || self.callback.is_none()
             // Iced's sendAllowed gates on requests, never the previous prompt's
             // transport receipt. Each Send is a new message; core owns queueing.
@@ -1165,6 +1168,43 @@ impl ChatView {
         }
         Self::notify_transcript(cx);
     }
+    pub fn reject_unopened_draft(
+        &mut self,
+        reason: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.submission_unavailable.as_deref() == reason {
+            return;
+        }
+        if self.composer_state.notice == self.submission_unavailable {
+            self.composer_state.notice = None;
+        }
+        self.submission_unavailable = reason.map(str::to_owned);
+        if let Some(reason) = reason {
+            self.restore_unopened_draft(reason, window, cx);
+        } else {
+            Self::notify_transcript(cx);
+        }
+    }
+
+    pub fn restore_unopened_draft(
+        &mut self,
+        reason: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_state.notice = Some(reason.into());
+        if let Some(mut receipt) = self.submission.clone()
+            && receipt.state == ReceiptState::ChannelAccepted
+        {
+            receipt.state = ReceiptState::Rejected(reason.into());
+            self.update_receipt(receipt, window, cx);
+        } else {
+            Self::notify_transcript(cx);
+        }
+    }
+
     /// Apply only the matching attempt. Keep rejected/uncertain drafts intact;
     /// a write or terminal receipt clears only the exact draft, preserving newer edits.
     pub fn update_receipt(

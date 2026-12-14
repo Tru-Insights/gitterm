@@ -3333,6 +3333,50 @@ fn c02_draft_is_empty_right_after_send_and_a_rejection_puts_it_back(cx: &mut Tes
 }
 
 #[gpui::test]
+fn read_only_agent_open_restores_the_composer_and_disables_send(cx: &mut TestAppContext) {
+    let (chat, cx) = setup(vec![], cx);
+    let attempts = Rc::new(std::cell::Cell::new(0));
+    let captured = attempts.clone();
+    chat.update_in(cx, |view, window, cx| {
+        view.set_intent_callback(
+            Rc::new(move |_, _| {
+                captured.set(captured.get() + 1);
+                let mut receipt = Receipt::rejected("fixture");
+                receipt.state = ReceiptState::ChannelAccepted;
+                receipt
+            }),
+            cx,
+        );
+        view.set_read_only(None, cx);
+        view.composer.update(cx, |input, cx| {
+            input.set_value("restore my draft", window, cx)
+        });
+        let images = vec![gitterm_core::chat::types::ImageAttachment {
+            media_type: "image/png".into(),
+            data: "QQ==".into(),
+        }];
+        view.set_images(images.clone(), cx).unwrap();
+        view.send(window, cx);
+        view.reject_unopened_draft(Some("Ownership fence required"), window, cx);
+        assert_eq!(view.composer.read(cx).value().as_str(), "restore my draft");
+        assert_eq!(view.images, images);
+        assert!(view.send_blocked(window, cx));
+        view.send(window, cx);
+        assert_eq!(attempts.get(), 1);
+        view.reject_unopened_draft(None, window, cx);
+        assert!(!view.send_blocked(window, cx));
+        assert_eq!(attempts.get(), 1);
+
+        view.send(window, cx);
+        view.restore_unopened_draft("Agent unavailable", window, cx);
+        assert_eq!(view.composer.read(cx).value().as_str(), "restore my draft");
+        assert_eq!(view.images, images);
+        assert!(!view.send_blocked(window, cx));
+        assert_eq!(attempts.get(), 2);
+    });
+}
+
+#[gpui::test]
 fn c02_send_explains_the_queue_only_while_a_turn_runs(cx: &mut TestAppContext) {
     let (chat, cx) = setup(vec![], cx);
     chat.update(cx, |view, _| {

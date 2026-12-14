@@ -1,10 +1,45 @@
-//! Live ACP composition; Preview never enters this path.
+//! ACP chat presentation and the owning agent connection.
 use super::*;
 use gitterm_core::{
     chat::types::{AgentBackend, AgentBackendConfig},
-    harness::{acp::AcpMcpServer, acp_launch},
-    preview::service::ServiceContext,
+    harness::{acp_launch, remote_chat::RemoteAcpChatStart},
 };
+
+#[derive(Default)]
+struct AttentionPanes(
+    std::cell::RefCell<std::collections::HashMap<String, gpui::WeakEntity<ChatPane>>>,
+);
+impl gpui::Global for AttentionPanes {}
+
+pub(crate) fn host_attention(
+    uid: &str,
+    busy: bool,
+    awaiting: bool,
+    attention: Option<gitterm_core::attention::AttentionReason>,
+    cx: &mut gpui::App,
+) {
+    let pane = cx.try_global::<AttentionPanes>().and_then(|panes| {
+        panes
+            .0
+            .borrow()
+            .get(uid)
+            .and_then(gpui::WeakEntity::upgrade)
+    });
+    if let Some(pane) = pane {
+        pane.update(cx, |pane, cx| {
+            if pane.notification_attention.acp_state(
+                busy,
+                awaiting,
+                attention,
+                !*pane.acp_visible.borrow(),
+            ) {
+                cx.notify();
+            }
+        });
+    }
+}
+
+pub(super) const OWNER_WORKSPACE_UID: &str = "acp_owner_workspace_uid";
 
 impl ChatPane {
     pub(crate) fn backend_label(&self) -> String {
@@ -23,10 +58,24 @@ impl ChatPane {
             return false;
         }
         match event {
+            RuntimeEvent::Harness(HarnessEvent::ReadOnly { reason }) => {
+                self.awaiting_resume = false;
+                if self.acp_read_only.as_ref() != Some(reason) {
+                    self.acp_read_only = Some(reason.clone());
+                    self.view
+                        .update(cx, |view, cx| view.set_read_only(Some(reason.clone()), cx));
+                    cx.notify();
+                }
+                return true;
+            }
             RuntimeEvent::Harness(HarnessEvent::Error(error)) if !self.controller.ready => {
                 self.resume_error = Some(error.clone())
             }
             RuntimeEvent::Harness(HarnessEvent::Ready { session_id, .. }) => {
+                if self.acp_read_only.take().is_some() {
+                    self.view
+                        .update(cx, |view, cx| view.set_read_only(None, cx));
+                }
                 if self.history_loading {
                     let source = self.controller.source.clone();
                     if let Some(update) = self.controller.apply_acp_history(
@@ -94,221 +143,207 @@ impl ChatPane {
         {
             return;
         }
-        if let Err(error) = self.launch_acp(None, cx) {
+        if let Err(error) = self.launch_acp(cx) {
             self.history_loading = false;
-            self.resume_failed(format!("{error:#}"), cx);
+            self.acp_open_failed(format!("{error:#}"), cx);
         }
     }
 
-    pub(super) fn launch_acp(
-        &mut self,
-        host: Option<&crate::task_host::TaskHostOwner>,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
+    pub(crate) fn can_reopen_acp_history(&self, cx: &gpui::App) -> bool {
+        self.acp_read_only.is_some()
+            && self.controller.runtime.is_none()
+            && !crate::safe_mode::active(cx)
+    }
+
+    pub(crate) fn reopen_acp_history(&mut self, cx: &mut Context<Self>) {
+        if !self.can_reopen_acp_history(cx) {
+            return;
+        }
+        // A read-only stream can exit with history already loaded or before
+        // replay completes. Retry admission without discarding that history.
+        self.resume_error = None;
+        self.history_loading = true;
+        self.load_acp_history(cx);
+    }
+
+    pub(super) fn acp_open_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.resume_error = Some(error.clone());
+        self.view
+            .update(cx, |view, cx| view.set_status_error(error, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn is_live_acp(&self) -> bool {
+        self.controller.live
+            && matches!(self.controller.config.backend(), AgentBackend::Acp(_))
+            && self.controller.config.read_only_note().is_none()
+    }
+
+    pub(super) fn stop_acp(&mut self, cx: &gpui::App) -> Result<()> {
+        if self.acp_read_only.is_some() {
+            self.detach_remote_runtime();
+            return Ok(());
+        }
+        if !self.controller.remote && self.saved.session_id.is_none() {
+            return Ok(());
+        }
+        let binding = acp_binding(cx)?;
+        let uid = self.target().session_uid;
+        let close_tab = self.host_delivery_closing;
+        self.shutdown
+            .sender
+            .send(ShutdownCommand::StopAcp(Box::new(move || {
+                binding.client.stop_acp_chat(&binding.agent, uid, close_tab)
+            })))
+            .map_err(|_| anyhow::anyhow!("ACP shutdown queue stopped"))?;
+        self.detach_remote_runtime();
+        Ok(())
+    }
+
+    pub(super) fn register_acp_attention(&mut self, cx: &mut Context<Self>) {
+        let pane = cx.weak_entity();
+        self.acp_attention_owner = Some(pane.entity_id());
+        cx.default_global::<AttentionPanes>()
+            .0
+            .borrow_mut()
+            .insert(self.controller.target.session_uid.clone(), pane);
+    }
+
+    pub(super) fn unregister_acp_attention(&mut self, cx: &gpui::App) {
+        if let Some(id) = self.acp_attention_owner.take()
+            && let Some(panes) = cx.try_global::<AttentionPanes>()
+        {
+            let uid = &self.controller.target.session_uid;
+            let mut panes = panes.0.borrow_mut();
+            if panes.get(uid).is_some_and(|pane| pane.entity_id() == id) {
+                panes.remove(uid);
+            }
+        }
+    }
+
+    pub(super) fn launch_acp(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let launch = self
             .deferred_live
             .as_ref()
             .context("Live launch policy missing")?;
-        let servers = live_servers(&launch.services, &launch.caller, host, cx)?;
-        let workspace = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .and_then(|source| source.owner.upgrade())
-            .and_then(|owner| owner.read(cx).iced_workspace(launch.workspace?).cloned());
-        let settings = launch.settings.borrow().clone();
-        self.controller.source = self
-            .controller
-            .adapter
-            .begin_runtime(self.controller.target.clone());
-        self.controller.ready = false;
-        self.controller.correlations.clear();
-        self.controller.seed_launch(&settings);
-        let config = acp_launch::session_config(
-            &self.controller.config,
-            self.saved.cwd.clone(),
-            self.saved.session_id.clone(),
-            servers,
-            None,
-        )
-        .context("This recorded ACP backend is read-only")?;
-        let mut config = config;
-        add_workspace_dirs(&mut config, workspace.as_ref());
+        anyhow::ensure!(
+            !launch.services.is_preview(),
+            "ACP requires a live workspace"
+        );
+        if let Some(reason) = self.controller.config.read_only_note() {
+            anyhow::bail!("{reason}");
+        }
+        let tab = self
+            .live_tab
+            .as_mut()
+            .context("Missing ACP workspace binding")?;
+        anyhow::ensure!(
+            tab.legacy_session.is_none()
+                && matches!(
+                    tab.location,
+                    None | Some(
+                        gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }
+                    )
+                ),
+            "ACP requires the workspace's local owning agent"
+        );
+        let binding = acp_binding(cx)?;
+        let start = RemoteAcpChatStart {
+            workspace_uid: tab
+                .tab
+                .extra
+                .get(OWNER_WORKSPACE_UID)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| tab.workspace_uid.clone())
+                .context("ACP workspace has no saved UID")?,
+            session_uid: self.controller.target.session_uid.clone(),
+            cwd: self
+                .saved
+                .cwd
+                .to_str()
+                .context("ACP checkout path must be UTF-8")?
+                .to_owned(),
+            resume: self.saved.session_id.clone(),
+            config: self.controller.config.clone(),
+        };
         let claim = match &self.live_claim {
             Some(claim) => claim.clone(),
             None => Arc::new(provider::ConversationClaim::claim(
                 &launch.services,
-                &launch.caller,
+                &start.session_uid,
             )?),
         };
-        if let Some(id) = &config.resume {
-            claim.acp_id(config.agent, id)?;
+        let store = &cx
+            .try_global::<crate::workspace_config::LiveWorkspaces>()
+            .context("Live workspace persistence owner is unavailable")?
+            .0;
+        tab.tab.extra.insert(
+            OWNER_WORKSPACE_UID.into(),
+            start.workspace_uid.clone().into(),
+        );
+        let mut reserved = tab.clone();
+        reserved.tab.agent_config = Some(start.config.clone());
+        reserved.tab.repo_dir = Some(start.cwd.clone());
+        reserved.tab.session_uid = Some(start.session_uid.clone());
+        let persisted = reserved.submit(store);
+        let (session, mut events) = binding
+            .client
+            .acp_chat_runtime(
+                &binding.agent,
+                start,
+                persisted,
+                self.acp_visible.subscribe(),
+            )
+            .map_err(anyhow::Error::msg)?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        cx.background_executor()
+            .spawn(async move {
+                while let Some(event) = events.recv().await {
+                    if tx.send(RuntimeEvent::Harness(event)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        self.live_claim = Some(claim.clone());
+        if self.acp_attention_owner.is_none() {
+            self.register_acp_attention(cx);
         }
-        let (status, receiver) = std::sync::mpsc::channel();
-        let (runtime, events) = start_live_acp(
-            &launch.services,
-            config,
-            claim.clone(),
-            provider::LiveInstructions {
-                workspace_off: workspace
-                    .as_ref()
-                    .is_some_and(|workspace| workspace.guidelines_off),
-                places: workspace
-                    .as_ref()
-                    .and_then(gitterm_core::guidelines::config_document_places),
-                status,
+        self.controller.remote = true;
+        self.attach_runtime(
+            OwnedRuntime {
+                session,
+                #[cfg(test)]
+                _lease: None,
+                _conversation: Some(claim),
+                #[cfg(unix)]
+                _preview_agent: None,
             },
-        )?;
-        self.live_claim = Some(claim);
-        self.guidelines_status = Some(receiver);
-        self.attach_runtime(runtime, events, cx);
+            rx,
+            cx,
+        );
         Ok(())
     }
 }
 
-fn add_workspace_dirs(
-    config: &mut acp_launch::AcpSessionConfig,
-    workspace: Option<&gitterm_core::workspace_config::WorkspaceConfig>,
-) {
-    if config.agent == gitterm_core::chat::types::AcpAgent::Antigravity {
-        config.add_dirs = workspace_add_dirs(&config.cwd, workspace);
+pub(super) fn acp_binding(cx: &gpui::App) -> Result<super::remote::Binding> {
+    if let Some(binding) = crate::local_agent::ready_binding(cx) {
+        return Ok(binding);
     }
-}
-
-fn workspace_add_dirs(
-    cwd: &std::path::Path,
-    workspace: Option<&gitterm_core::workspace_config::WorkspaceConfig>,
-) -> Vec<PathBuf> {
-    use std::collections::HashSet;
-
-    let Some(workspace) = workspace.filter(|workspace| crate::work_background::local(workspace))
-    else {
-        return Vec::new();
-    };
-    let Ok(cwd) = cwd.canonicalize() else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::new();
-    std::iter::once(workspace.home_dir())
-        .chain(workspace.repos.iter().map(String::as_str))
-        .filter_map(|dir| {
-            let path = PathBuf::from(dir);
-            if !path.is_absolute() {
-                return None;
-            }
-            let path = path.canonicalize().ok()?;
-            if !path.is_dir() || path.starts_with(&cwd) || !seen.insert(path.clone()) {
-                return None;
-            }
-            Some(path)
+    #[cfg(not(test))]
+    {
+        let home = dirs::home_dir().context("Local agent home is unavailable")?;
+        Ok(super::remote::Binding {
+            agent_local: true,
+            tools_workspace: None,
+            agent: crate::local_agent::agent_under(&home).map_err(anyhow::Error::msg)?,
+            client: Arc::new(crate::remote_client::AgentClient),
+            running_chats: Default::default(),
         })
-        .collect()
-}
-
-pub(super) fn start_live_acp(
-    services: &ServiceContext,
-    config: acp_launch::AcpSessionConfig,
-    claim: Arc<provider::ConversationClaim>,
-    instructions: provider::LiveInstructions,
-) -> Result<(
-    OwnedRuntime,
-    tokio::sync::mpsc::UnboundedReceiver<RuntimeEvent>,
-)> {
-    anyhow::ensure!(
-        !services.is_preview(),
-        "Live chat requires production services"
-    );
-    anyhow::ensure!(
-        config.cwd.is_absolute() && config.cwd.is_dir(),
-        "ACP workspace must be an absolute existing folder: {}",
-        config.cwd.display()
-    );
-    let root = services.state_root().to_path_buf();
-    #[cfg(test)]
-    let program_override = tests::PROGRAM.with(|program| program.borrow().clone());
-    let (session, events) = Session::spawn_acp_runtime(move |close| {
-        if close.is_cancelled() {
-            return Err("ACP chat closed before launch".into());
-        }
-        use gitterm_core::{
-            guidelines,
-            turn_snapshots::{Recorder, SnapshotRoots},
-        };
-        #[cfg(test)]
-        let program = program_override
-            .unwrap_or_else(|| acp_launch::resolve_program(config.agent.program()))?;
-        #[cfg(not(test))]
-        let program = acp_launch::resolve_program(config.agent.program())?;
-        let mut config = config;
-        let task_tools = config
-            .mcp_servers
-            .iter()
-            .any(|server| server.name == "gitterm_tasks");
-        let guidelines = guidelines::for_launch(
-            &root,
-            &config.cwd,
-            instructions.workspace_off,
-            guidelines::InstructionFile::Unknown,
-        );
-        let _ = instructions.status.send(guidelines.is_some());
-        config.guidelines = guidelines::launch_instructions(
-            guidelines,
-            instructions.places.as_ref(),
-            task_tools,
-            &root.join("launch-instructions"),
-        );
-        let snapshots = Recorder::new(
-            SnapshotRoots::new(root.join("turn-snapshots"), std::env::temp_dir())?,
-            config.cwd.clone(),
-            config.resume.clone(),
-            Some(gitterm_core::chat_facts::facts_dir(&root)),
-            dirs::home_dir(),
-        )
-        .with_close_token(close);
-        Ok(acp_launch::local_launch(
-            env!("GITTERM_DESKTOP_VERSION"),
-            config,
-            program,
-            Box::new(snapshots),
-        ))
-    });
-    Ok((
-        OwnedRuntime {
-            session,
-            _lease: None,
-            _conversation: Some(claim),
-        },
-        events,
-    ))
-}
-
-fn live_servers(
-    services: &ServiceContext,
-    caller: &str,
-    host: Option<&crate::task_host::TaskHostOwner>,
-    cx: &gpui::App,
-) -> Result<Vec<AcpMcpServer>> {
-    #[cfg(test)]
-    if let Some(servers) = tests::SERVERS.with(|servers| servers.borrow().clone()) {
-        return Ok(servers);
     }
-    let host = match host {
-        Some(host) => host,
-        None => cx
-            .try_global::<crate::task_host::GpuiTaskHost>()
-            .context("Live ACP requires the live task/browser host; it is unavailable")?
-            .0
-            .read(cx),
-    };
-    validate_live_host(services, host.host().services())?;
-    anyhow::ensure!(
-        host.chat_mcp_ready(),
-        "Agent task/browser connection is starting or disconnected; retry when it reconnects"
-    );
-    let servers = host.acp_mcp_servers(caller);
-    anyhow::ensure!(
-        (host.tasks_read_only() && !host.is_shut_down()) || servers.len() == 2,
-        "Live ACP task/browser host has shut down"
-    );
-    Ok(servers)
+    #[cfg(test)]
+    anyhow::bail!("The owning GitTerm agent is unavailable")
 }
 
 pub(crate) fn live_acp_catalog(
@@ -336,15 +371,18 @@ impl Controller {
         entries: Vec<gitterm_core::harness::transcript::TranscriptEntry>,
         delegations: &[(String, String)],
     ) -> Option<Update> {
+        self.complete_acp_replay(source, build_acp_replay(entries, delegations))
+    }
+
+    pub(super) fn complete_acp_replay(
+        &mut self,
+        source: &RuntimeStamp,
+        history: gitterm_core::chat::history::HistoryReplay,
+    ) -> Option<Update> {
         let ticket = self
             .adapter
             .state()
             .history_ticket(self.target.clone(), self.config.backend())?;
-        let entries = entries
-            .into_iter()
-            .map(|entry| gitterm_core::harness::transcript::TimedEntry { at: None, entry })
-            .collect();
-        let history = gitterm_core::chat::history::history_replay(entries, delegations);
         match self.adapter.complete_history_replay(
             &ticket,
             &self.target,
@@ -361,4 +399,15 @@ impl Controller {
             ),
         }
     }
+}
+
+pub(super) fn build_acp_replay(
+    entries: Vec<gitterm_core::harness::transcript::TranscriptEntry>,
+    delegations: &[(String, String)],
+) -> gitterm_core::chat::history::HistoryReplay {
+    let entries = entries
+        .into_iter()
+        .map(|entry| gitterm_core::harness::transcript::TimedEntry { at: None, entry })
+        .collect();
+    gitterm_core::chat::history::history_replay(entries, delegations)
 }

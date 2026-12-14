@@ -1,4 +1,5 @@
 use super::*;
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
 #[derive(Default)]

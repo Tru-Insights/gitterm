@@ -136,7 +136,12 @@ fn legacy_ssh_routes_keep_saved_rows_and_require_a_configured_agent(cx: &mut Tes
     shell.update_in(vcx, |shell, window, cx| {
         for (kind, label) in kinds {
             shell.open_remote_session_terminal(kind, window, cx);
-            assert_eq!(shell.owner.read(cx).error.as_deref(), Some(format!("Configure a GitTerm agent for this host to open {label}").as_str()));
+            let expected = if matches!(kind, SessionKind::Claude) {
+                "Open remote Claude chat: This remote workspace has no configured agent for Claude chats".to_string()
+            } else {
+                format!("Configure a GitTerm agent for this host to open {label}")
+            };
+            assert_eq!(shell.owner.read(cx).error.as_deref(), Some(expected.as_str()));
         }
         let state = shell.active(cx);
         let id = state.active_session.unwrap();
