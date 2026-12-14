@@ -322,7 +322,7 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(unregistered.into_inner(), [installed.clone()]);
+        assert_eq!(unregistered.into_inner(), std::slice::from_ref(&installed));
         assert!(!installed.exists());
         assert_eq!(fs::read_to_string(archive).unwrap(), "existing archive");
         assert!(installed
