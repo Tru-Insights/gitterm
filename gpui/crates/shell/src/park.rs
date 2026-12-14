@@ -207,6 +207,16 @@ impl Shell {
                 && let Some(saved) = self.owner.read(cx).iced_workspace(workspace)
                 && crate::workspace_config::workspace_remote_id(saved).is_none()
             {
+                let main_session = pane
+                    .read(cx)
+                    .task_session(cx)
+                    .map(|session| session.session_uid);
+                let bottom_catalog_tab = pane
+                    .read(cx)
+                    .bottom_terminal_fields
+                    .get(gitterm_core::remote::catalog::CATALOG_TAB_ID)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
                 let Some((workspace_uid, park_id, session_uid)) = saved
                     .workspace_uid
                     .clone()
@@ -217,11 +227,7 @@ impl Shell {
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_owned),
                     )
-                    .zip(
-                        pane.read(cx)
-                            .task_session(cx)
-                            .map(|session| session.session_uid),
-                    )
+                    .zip(bottom_catalog_tab.or(main_session))
                     .map(|((workspace_uid, park_id), session_uid)| {
                         (workspace_uid, park_id, session_uid)
                     })

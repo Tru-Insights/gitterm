@@ -1199,22 +1199,33 @@ impl GitTermAgent for GitTermAgentService {
         request: Request<StartSessionRequest>,
     ) -> Result<Response<Session>, Status> {
         self.check_workspace_request(&request)?;
+        let catalog_workspace = request
+            .metadata()
+            .get(gitterm_core::remote::catalog::WORKSPACE_UID_SELECTOR)
+            .is_some_and(|value| value.as_encoded_bytes() == b"1");
+        #[cfg(target_os = "macos")]
+        if catalog_workspace && self.catalog.is_none() {
+            return Err(Status::failed_precondition(
+                "The owning agent's workspace catalog is unavailable",
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if catalog_workspace {
+            return Err(Status::failed_precondition(
+                "This host does not support the workspace catalog",
+            ));
+        }
         let mut request = request.into_inner();
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
         }
         let path_workspace = Path::new(&request.workspace_id).is_absolute();
-        #[cfg(target_os = "macos")]
-        let catalog_workspace =
-            self.catalog.is_some() && uuid::Uuid::parse_str(&request.workspace_id).is_ok();
-        #[cfg(not(target_os = "macos"))]
-        let catalog_workspace = false;
         if path_workspace || catalog_workspace {
             let service = self.clone();
             let workspace_id = request.workspace_id.clone();
             let cwd = request.cwd;
             request.cwd = tokio::task::spawn_blocking(move || {
-                if path_workspace {
+                if path_workspace && !catalog_workspace {
                     return service
                         .authorize_legacy_path(&workspace_id, &cwd)?
                         .into_os_string()

@@ -2136,9 +2136,11 @@ impl Shell {
                             Err(error) => return Err(error),
                         }
                     }
-                    client
-                        .start_session(&remote, workspace_id, launch)
-                        .map(|id| (remote, id, false))
+                    if catalog_backed {
+                        client.start_workspace_terminal(&remote, workspace_id, launch)
+                    } else {
+                        client.start_session(&remote, workspace_id, launch)
+                    }.map(|id| (remote, id, false))
                 })
                 .await;
             let mut result = Some(result);

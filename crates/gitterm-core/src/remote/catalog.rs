@@ -23,6 +23,7 @@ pub const SOURCE_CHANGED: &str = "workspace_catalog_source_changed";
 pub const LEGACY_WRITER_PRESENT: &str = "workspace_catalog_legacy_writer_present";
 pub const REQUEST_CAPABILITY: &str = "gitterm-workspace-catalog";
 pub const OWNER_TOKEN_FILE: &str = "catalog-owner-token";
+pub const WORKSPACE_UID_SELECTOR: &str = "gitterm-workspace-uid";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct HostWorkspace {
@@ -306,6 +307,12 @@ impl DesktopTab {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ChangedTabFields {
+    pub catalog_tab_id: String,
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Mutation {
     SetOpen(SetOpen),
@@ -349,6 +356,10 @@ pub enum Mutation {
         reason: crate::park::WakeReason,
     },
     CommitOwnerEdit(OwnerWorkspaceEdit),
+    PatchTabFields {
+        workspace_uid: String,
+        tabs: Vec<ChangedTabFields>,
+    },
     EditDesktopTabs {
         workspace_uid: String,
         upsert: Vec<DesktopTab>,
@@ -376,6 +387,7 @@ impl Mutation {
             Self::SetOpen(open) => Some(&open.workspace_uid),
             Self::PatchWorkspace { workspace_uid, .. }
             | Self::EditDesktopTabs { workspace_uid, .. }
+            | Self::PatchTabFields { workspace_uid, .. }
             | Self::MoveTab { workspace_uid, .. }
             | Self::ParkWorkspace { workspace_uid, .. }
             | Self::WakePark { workspace_uid, .. }

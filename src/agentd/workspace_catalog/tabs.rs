@@ -62,6 +62,48 @@ pub(super) fn project(snapshot: &Snapshot, uids: Vec<String>) -> Result<Vec<Desk
         .collect()
 }
 
+pub(super) fn replace_fields(
+    row: &mut Map<String, Value>,
+    changes: &[gitterm_core::remote::catalog::ChangedTabFields],
+) -> Result<bool> {
+    let tabs = row
+        .get_mut("tabs")
+        .and_then(Value::as_array_mut)
+        .ok_or(CatalogError::Target)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut updated = false;
+    for change in changes {
+        if !seen.insert(&change.catalog_tab_id) {
+            return Err(CatalogError::Target);
+        }
+        let index = unique_index(tabs, TAB_UID, &change.catalog_tab_id)?;
+        let fields = tabs[index].as_object_mut().ok_or(CatalogError::Target)?;
+        for (key, next) in &change.fields {
+            match key.as_str() {
+                "dir"
+                    if next
+                        .as_str()
+                        .is_some_and(|dir| std::path::Path::new(dir).is_absolute()) => {}
+                "repo_dir" | "chat_session_id" | "startup_command"
+                    if next.is_string() || next.is_null() => {}
+                "worker_shutdown_refused" if next.is_boolean() => {}
+                _ => {
+                    return Err(CatalogError::Invalid(format!(
+                        "invalid replaceable tab field {key}"
+                    )))
+                }
+            }
+            if next.is_null() || key == "worker_shutdown_refused" && next.as_bool() == Some(false) {
+                updated |= fields.remove(key).is_some();
+            } else if fields.get(key) != Some(next) {
+                fields.insert(key.clone(), next.clone());
+                updated = true;
+            }
+        }
+    }
+    Ok(updated)
+}
+
 pub(super) fn edit_desktop(
     row: &mut Map<String, Value>,
     upsert: &[DesktopTab],

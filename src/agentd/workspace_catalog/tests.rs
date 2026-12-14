@@ -657,3 +657,48 @@ async fn closing_a_parked_row_preserves_its_saved_sessions_and_reopening_works()
         true
     );
 }
+
+#[tokio::test]
+async fn a_replaceable_tab_field_update_accepts_a_stale_revision_and_keeps_opaque_data() {
+    use gitterm_core::remote::catalog::{ChangedTabFields, CATALOG_TAB_ID};
+
+    let root = tempfile::tempdir().unwrap();
+    let first = initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let tab = &first.document["workspaces"][0]["tabs"][0];
+    let id = tab[CATALOG_TAB_ID].as_str().unwrap().to_owned();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    writer
+        .set_open(
+            "owner".into(),
+            "park".into(),
+            first.revision,
+            open("row-0", false),
+        )
+        .await
+        .unwrap();
+    let changed = writer
+        .mutate(
+            Some(first.catalog_id),
+            "owner".into(),
+            "metadata".into(),
+            first.revision,
+            Mutation::PatchTabFields {
+                workspace_uid: "row-0".into(),
+                tabs: vec![ChangedTabFields {
+                    catalog_tab_id: id.clone(),
+                    fields: [("chat_session_id".into(), Value::from("confirmed"))]
+                        .into_iter()
+                        .collect(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let current = writer.snapshot().unwrap();
+    let row = &current.document["workspaces"][0];
+    assert_eq!(changed.revision, 3);
+    assert_eq!(row["active"], false);
+    assert_eq!(row["tabs"][0][CATALOG_TAB_ID], id);
+    assert_eq!(row["tabs"][0]["chat_session_id"], "confirmed");
+    assert_eq!(row["tabs"][0]["opaque_tab"]["history"], json!([1, 2, 3]));
+}

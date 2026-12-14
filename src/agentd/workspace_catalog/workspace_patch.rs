@@ -16,13 +16,20 @@ pub(super) fn running_park<'a>(row: &'a Map<String, Value>, session_uid: &str) -
     {
         return None;
     }
-    row.get("tabs")?
-        .as_array()?
+    let matches = |tab: &Value| {
+        tab["session_uid"].as_str() == Some(session_uid)
+            || tab[gitterm_core::remote::catalog::CATALOG_TERMINAL_SESSION].as_str()
+                == Some(session_uid)
+            || tab[gitterm_core::remote::catalog::CATALOG_TAB_ID].as_str() == Some(session_uid)
+    };
+    ["tabs", "bottom_terminals"]
         .iter()
-        .any(|tab| {
-            tab["session_uid"].as_str() == Some(session_uid)
-                || tab[gitterm_core::remote::catalog::CATALOG_TERMINAL_SESSION].as_str()
-                    == Some(session_uid)
+        .any(|key| {
+            row.get(*key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(matches)
         })
         .then_some(id)
 }
@@ -85,6 +92,7 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
             row.insert("park_wake_reason".into(), serde_json::json!(reason));
             Ok(true)
         }
+        Mutation::PatchTabFields { tabs, .. } => super::tabs::replace_fields(row, tabs),
         Mutation::EditDesktopTabs {
             upsert,
             remove,

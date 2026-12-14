@@ -816,19 +816,55 @@ impl RemoteAgentBackend {
         cols: u16,
         rows: u16,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        self.start_terminal(
+            workspace_id,
+            crate::remote::launch::AgentSessionLaunch {
+                cwd,
+                kind,
+                command,
+                env,
+                cols,
+                rows,
+            },
+            false,
+        )
+        .await
+    }
+
+    pub async fn start_workspace_terminal(
+        &self,
+        workspace_uid: String,
+        launch: crate::remote::launch::AgentSessionLaunch,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        self.start_terminal(workspace_uid, launch, true).await
+    }
+
+    async fn start_terminal(
+        &self,
+        workspace_id: String,
+        launch: crate::remote::launch::AgentSessionLaunch,
+        use_workspace_uid: bool,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
         let mut request = Request::new(StartSessionRequest {
             workspace_id,
-            cwd,
-            kind,
-            command,
-            env: env
+            cwd: launch.cwd,
+            kind: launch.kind,
+            command: launch.command,
+            env: launch
+                .env
                 .into_iter()
                 .map(|(name, value)| EnvVar { name, value })
                 .collect(),
-            cols: cols as u32,
-            rows: rows as u32,
+            cols: launch.cols as u32,
+            rows: launch.rows as u32,
         });
         self.authorize(&mut request)?;
+        if use_workspace_uid {
+            request.metadata_mut().insert(
+                crate::remote::catalog::WORKSPACE_UID_SELECTOR,
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+        }
         let channel = connect_channel(&self.config.endpoint).await?;
         let response = GitTermAgentClient::new(channel)
             .start_session(request)

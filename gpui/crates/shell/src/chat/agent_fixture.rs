@@ -426,3 +426,144 @@ fn remote_workspace_views_keep_tabs_on_the_owning_agent() {
     assert_eq!(fs::read(&laptop_file).unwrap(), historical);
     assert_eq!(fs::read(&mini_file).unwrap(), historical);
 }
+
+#[test]
+fn retained_agent_terminal_exit_wakes_workspace_with_no_desktop_connected() {
+    use gitterm_core::remote::{
+        catalog::{DesktopTab, Mutation},
+        launch::AgentSessionLaunch,
+    };
+    use gitterm_core::workspace_config::ParkedInfo;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let desktop = root.join("desktop");
+    let checkout = root.join("checkout");
+    for dir in [&home, &desktop, &checkout] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(
+        desktop.join("workspaces.json"),
+        b"{\"workspaces\":[],\"active_workspace\":0}\n",
+    )
+    .unwrap();
+    let agent = AgentFixture::start(&home, &desktop, &root);
+    let backend = agent.catalog_owner();
+    let sessions = gitterm_core::remote::client::RemoteAgentBackend::new(
+        agent.config.clone().into(),
+        gitterm_core::remote::token::resolve_token_ref,
+        env!("CARGO_PKG_VERSION"),
+    );
+    let dir = checkout.to_string_lossy().into_owned();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let catalog = backend.catalog_snapshot().await.unwrap();
+        let created = backend
+            .mutate_catalog(
+                catalog.catalog_id,
+                catalog.revision,
+                uuid::Uuid::new_v4().to_string(),
+                &Mutation::OpenFolder {
+                    directory: dir.clone(),
+                    name: Some("Terminal checkout".into()),
+                    initial_tab: None,
+                },
+            )
+            .await
+            .unwrap();
+        let workspace_uid = created.workspace_uid;
+        let launch = AgentSessionLaunch {
+            cwd: dir.clone(),
+            command: vec!["/bin/sh".into(), "-c".into(), "read -r input".into()],
+            kind: "shell".into(),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+        };
+        let mut outside = launch.clone();
+        outside.cwd = root.to_string_lossy().into_owned();
+        let denied = sessions
+            .start_workspace_terminal(workspace_uid.clone(), outside)
+            .await
+            .unwrap_err();
+        assert!(
+            denied
+                .to_string()
+                .contains("cwd is outside workspace dir and repos")
+        );
+        sessions
+            .start_session(
+                workspace_uid.clone(),
+                root.to_string_lossy().into_owned(),
+                "shell".into(),
+                vec!["/usr/bin/true".into()],
+                Vec::new(),
+                80,
+                24,
+            )
+            .await
+            .expect("an ordinary v6 caller can still use a UUID-shaped session group");
+        let terminal = sessions
+            .start_workspace_terminal(workspace_uid.clone(), launch)
+            .await
+            .unwrap();
+        let saved = backend
+            .mutate_catalog(
+                created.catalog_id,
+                created.revision,
+                uuid::Uuid::new_v4().to_string(),
+                &Mutation::EditDesktopTabs {
+                    workspace_uid: workspace_uid.clone(),
+                    upsert: vec![DesktopTab {
+                        catalog_tab_id: uuid::Uuid::new_v4().to_string(),
+                        dir,
+                        repo_dir: None,
+                        tab_kind: None,
+                        session_uid: None,
+                        chat_session_id: None,
+                        task_id: None,
+                        task_session_id: None,
+                        terminal_session: Some(terminal.session_id.clone()),
+                    }],
+                    remove: Vec::new(),
+                    order: None,
+                },
+            )
+            .await
+            .unwrap();
+        backend
+            .mutate_catalog(
+                saved.catalog_id,
+                saved.revision,
+                uuid::Uuid::new_v4().to_string(),
+                &Mutation::ParkWorkspace {
+                    workspace_uid,
+                    parked: ParkedInfo {
+                        note: "Wait for terminal".into(),
+                        parked_at: chrono::Utc::now().to_rfc3339(),
+                    },
+                    keep_running: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(sessions.stop_session(terminal.session_id).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = backend.catalog_snapshot().await.unwrap();
+                let decoded = gitterm_core::remote::catalog::decode_document(&snapshot).unwrap();
+                if decoded.workspaces[0].active {
+                    assert!(decoded.workspaces[0].extra.contains_key("park_wake_reason"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the retained terminal exit wakes the agent-owned workspace");
+    });
+}

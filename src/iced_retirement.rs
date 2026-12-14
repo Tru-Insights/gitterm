@@ -391,14 +391,19 @@ fn acquire_with(
         }
         request.owner = Some(owner);
         request.previous_record = record.map(|record| record.owner);
-        // Persist before requesting Quit so retries retain any receipt and
-        // worker evidence observed while the app was running.
+        // Keep the receipt and worker evidence observed while Iced was running.
         write_record(&request_path, &request)?;
+        if catalog.is_some() {
+            return Err(format!(
+                "Iced PID {} still owns this source. Quit GitTerm V6 normally and retry activation",
+                owner.pid
+            ));
+        }
         request_normal_quit(system, process, owner, timeout)?;
     }
 
     if catalog.is_some() {
-        drain_gpui(&source, system, timeout)?;
+        check_catalog_gpui(&source, system)?;
     }
     let state = lock(&source, state_lock::LOCK_FILE, system)?;
     let tasks = catalog
@@ -476,7 +481,7 @@ fn acquire_with(
     })
 }
 
-fn drain_gpui(source: &Path, system: &impl Inventory, timeout: Duration) -> Result<(), String> {
+fn check_catalog_gpui(source: &Path, system: &impl Inventory) -> Result<(), String> {
     let processes = system.processes()?;
     let mut desktops = processes
         .iter()
@@ -512,18 +517,10 @@ fn drain_gpui(source: &Path, system: &impl Inventory, timeout: Duration) -> Resu
         }
     }
     write_record(&path, &request)?;
-    system.request_quit(process, owner).map_err(|error| {
-        format!(
-            "could not request normal Quit from legacy GPUI PID {}: {error}; quit it from its menu",
-            owner.pid
-        )
-    })?;
-    wait_for_exit(owner, timeout).map_err(|_| {
-        format!(
-            "legacy GPUI PID {} has not exited; finish its normal Quit and retry activation",
-            owner.pid
-        )
-    })
+    Err(format!(
+        "Legacy GPUI PID {} still owns this source. Quit GitTerm GPUI normally and retry activation",
+        owner.pid
+    ))
 }
 
 fn verify_iced_listeners(
@@ -1164,6 +1161,26 @@ mod tests {
             StateLock::acquire(other.path()),
             Err(state_lock::LockError::Busy { .. })
         ));
+    }
+
+    #[test]
+    fn catalog_waits_for_the_owners_normal_iced_quit() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        fixture.refuse_quit.set(true);
+        let options = CatalogDrain::default();
+        let activate = || acquire_with(root.path(), &fixture, Duration::ZERO, Some(&options));
+        let error = activate().unwrap_err();
+        assert!(
+            error.contains("Quit GitTerm V6 normally and retry activation"),
+            "{error}"
+        );
+        assert!(matches!(
+            StateLock::acquire(root.path()),
+            Err(state_lock::LockError::Busy { .. })
+        ));
+        fixture.finish();
+        assert!(activate().is_ok());
     }
 
     #[test]

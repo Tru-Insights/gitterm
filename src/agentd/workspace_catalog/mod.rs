@@ -475,7 +475,10 @@ impl Catalog {
             }
             _ if operation.workspace_uid().is_some() => {
                 let uid = operation.workspace_uid().expect("workspace mutation");
-                if !matches!(operation, Mutation::WakePark { .. }) {
+                if !matches!(
+                    operation,
+                    Mutation::WakePark { .. } | Mutation::PatchTabFields { .. }
+                ) {
                     self.check_row_revision(uid, expected)?;
                 }
                 let rows = self.rows()?;

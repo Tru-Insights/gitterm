@@ -235,7 +235,17 @@ impl crate::Shell {
         }
         if persistence == ClosePersistence::Pending && live {
             let workspace = state.workspace.id;
-            let bottom = state.store.bottom_source(id);
+            let bottom = pane
+                .read(cx)
+                .bottom_terminal_fields
+                .get(gitterm_core::remote::catalog::CATALOG_TAB_ID)
+                .and_then(serde_json::Value::as_str)
+                .map(|uid| crate::owner::BottomTabTarget::CatalogId(uid.to_owned()))
+                .or_else(|| {
+                    state.store.bottom_source(id).map(|(dir, occurrence)| {
+                        crate::owner::BottomTabTarget::LegacyPath(dir, occurrence)
+                    })
+                });
             let save =
                 self.owner
                     .read(cx)
@@ -2191,7 +2201,18 @@ impl crate::Shell {
                                         .map(|w| w.workspace.id),
                                     _ => None,
                                 };
-                                shell.apply_park_to(effect, target, window, cx);
+                                let already_woke =
+                                    matches!(effect, gitterm_core::park::Effect::Park { .. })
+                                        && id.or(target).is_some_and(|id| {
+                                            shell
+                                                .owner
+                                                .read(cx)
+                                                .iced_workspace(id)
+                                                .is_some_and(|row| row.active)
+                                        });
+                                if !already_woke {
+                                    shell.apply_park_to(effect, target, window, cx);
+                                }
                                 shell.select_bar_workspace(cx);
                                 if let Some(id) = activate {
                                     shell.select_workspace_id(id, window, cx);
@@ -2458,7 +2479,7 @@ impl crate::Shell {
                 self.new_terminal_launch(
                     gpui_component::dock::DockPlacement::Bottom,
                     Some(terminal.dir.clone().into()),
-                    Some(crate::PaneStart::RestoreBottom),
+                    Some(crate::PaneStart::RestoreBottom(terminal.extra.clone())),
                     window,
                     cx,
                 );
@@ -2719,10 +2740,13 @@ impl crate::Shell {
         bottom
             .into_iter()
             .filter(|id| !self.run_tabs.contains_key(id))
-            .filter_map(|id| state.panes.get(&id)?.read(cx).task_folder(cx))
-            .map(|dir| gitterm_core::workspace_config::BottomTerminalConfig {
-                extra: Default::default(),
-                dir: dir.to_string_lossy().into_owned(),
+            .filter_map(|id| {
+                let pane = state.panes.get(&id)?.read(cx);
+                let dir = pane.task_folder(cx)?;
+                Some(gitterm_core::workspace_config::BottomTerminalConfig {
+                    extra: pane.bottom_terminal_fields.clone(),
+                    dir: dir.to_string_lossy().into_owned(),
+                })
             })
             .collect()
     }

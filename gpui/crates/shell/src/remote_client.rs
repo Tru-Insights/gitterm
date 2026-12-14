@@ -119,6 +119,14 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<String, String> {
         Err("remote session launch unavailable".into())
     }
+    fn start_workspace_terminal(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _workspace_uid: String,
+        _launch: gitterm_core::remote::launch::AgentSessionLaunch,
+    ) -> Result<String, String> {
+        Err("Host workspace terminal launch unavailable".into())
+    }
     /// Live chat supervision; defaults keep Preview and read-only fakes inert.
     fn chat_runtime(
         &self,
@@ -365,6 +373,17 @@ impl RemoteClient for AgentClient {
         .map(|session| session.session_id)
         .map_err(|error| error.to_string())
     }
+    fn start_workspace_terminal(
+        &self,
+        remote: &RemoteAgentConfig,
+        workspace_uid: String,
+        launch: gitterm_core::remote::launch::AgentSessionLaunch,
+    ) -> Result<String, String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        block_on(backend.start_workspace_terminal(workspace_uid, launch))?
+            .map(|session| session.session_id)
+            .map_err(|error| error.to_string())
+    }
     fn chat_runtime(
         &self,
         remote: &RemoteAgentConfig,
@@ -531,18 +550,25 @@ impl RemoteClient for AgentClient {
                 .catalog_host_rows()
                 .await
                 .map_err(|error| error.to_string())?;
-            backend
-                .mutate_catalog(
-                    catalog.catalog_id,
+            let intent = uuid::Uuid::new_v4().to_string();
+            let operation = gitterm_core::remote::catalog::Mutation::OpenFolder {
+                directory,
+                name: Some(name),
+                initial_tab: None,
+            };
+            let send = || {
+                backend.mutate_catalog(
+                    catalog.catalog_id.clone(),
                     catalog.revision,
-                    uuid::Uuid::new_v4().to_string(),
-                    &gitterm_core::remote::catalog::Mutation::OpenFolder {
-                        directory,
-                        name: Some(name),
-                        initial_tab: None,
-                    },
+                    intent.clone(),
+                    &operation,
                 )
-                .await
+            };
+            let receipt = match send().await {
+                Err(error) if error.is_transport_unavailable() => send().await,
+                result => result,
+            };
+            receipt
                 .map(|receipt| receipt.workspace_uid)
                 .map_err(|error| error.to_string())
         })?

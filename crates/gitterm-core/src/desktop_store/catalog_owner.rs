@@ -202,6 +202,35 @@ pub(super) fn owner_edit(
     let repos = (next.repos != previous.repos).then(|| next.repos.clone());
     let collapsed_repo_groups = (next.collapsed_repo_groups != previous.collapsed_repo_groups)
         .then(|| next.collapsed_repo_groups.clone());
+    if closed.is_empty()
+        && !order_changed
+        && repos.is_none()
+        && collapsed_repo_groups.is_none()
+        && active_workspace.is_none()
+    {
+        let patch = match rows.as_slice() {
+            [changed] => previous
+                .workspaces
+                .iter()
+                .find(|row| row.workspace_uid.as_ref() == Some(&changed.workspace_uid))
+                .zip(
+                    next.workspaces
+                        .iter()
+                        .find(|row| row.workspace_uid.as_ref() == Some(&changed.workspace_uid)),
+                )
+                .map(|(before, after)| replaceable_tab_fields(before, after))
+                .transpose()?
+                .flatten()
+                .map(|tabs| Mutation::PatchTabFields {
+                    workspace_uid: changed.workspace_uid.clone(),
+                    tabs,
+                }),
+            _ => None,
+        };
+        if patch.is_some() {
+            return Ok(patch);
+        }
+    }
     if closed.is_empty() && !order_changed && repos.is_none() && collapsed_repo_groups.is_none() {
         if rows.is_empty() && active_workspace.is_none() {
             return Ok(None);
@@ -252,6 +281,81 @@ pub(super) fn owner_edit(
         repos,
         collapsed_repo_groups,
     })))
+}
+
+fn replaceable_tab_fields(
+    before: &crate::workspace_config::WorkspaceConfig,
+    after: &crate::workspace_config::WorkspaceConfig,
+) -> Result<Option<Vec<crate::remote::catalog::ChangedTabFields>>, String> {
+    use crate::remote::catalog::{ChangedTabFields, CATALOG_TAB_ID};
+
+    if before.tabs.len() != after.tabs.len() {
+        return Ok(None);
+    }
+    let mut without_edits = after.clone();
+    without_edits.tabs.clone_from(&before.tabs);
+    if *before != without_edits {
+        return Ok(None);
+    }
+    let mut tabs = Vec::new();
+    for (before, after) in before.tabs.iter().zip(&after.tabs) {
+        if before == after {
+            continue;
+        }
+        let Some(id) = before
+            .extra
+            .get(CATALOG_TAB_ID)
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Ok(None);
+        };
+        let mut unchanged = after.clone();
+        unchanged.dir.clone_from(&before.dir);
+        unchanged.repo_dir.clone_from(&before.repo_dir);
+        unchanged
+            .chat_session_id
+            .clone_from(&before.chat_session_id);
+        unchanged
+            .startup_command
+            .clone_from(&before.startup_command);
+        unchanged.worker_shutdown_refused = before.worker_shutdown_refused;
+        if *before != unchanged {
+            return Ok(None);
+        }
+        let mut fields = serde_json::Map::new();
+        for (field, changed, value) in [
+            ("dir", before.dir != after.dir, after.dir.clone().into()),
+            (
+                "repo_dir",
+                before.repo_dir != after.repo_dir,
+                after.repo_dir.clone().into(),
+            ),
+            (
+                "chat_session_id",
+                before.chat_session_id != after.chat_session_id,
+                after.chat_session_id.clone().into(),
+            ),
+            (
+                "startup_command",
+                before.startup_command != after.startup_command,
+                after.startup_command.clone().into(),
+            ),
+            (
+                "worker_shutdown_refused",
+                before.worker_shutdown_refused != after.worker_shutdown_refused,
+                after.worker_shutdown_refused.into(),
+            ),
+        ] {
+            if changed {
+                fields.insert(field.into(), value);
+            }
+        }
+        tabs.push(ChangedTabFields {
+            catalog_tab_id: id.into(),
+            fields,
+        });
+    }
+    Ok((!tabs.is_empty()).then_some(tabs))
 }
 
 /// Owned by the desktop worker, outside the UI executor. Reconnecting gets a

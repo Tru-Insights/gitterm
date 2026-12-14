@@ -55,6 +55,7 @@ pub struct Pane {
     pub content: PaneContent,
     /// Imported DTO owned by this runtime pane, including unmounted native agents.
     pub(crate) imported_tab: Option<gitterm_core::workspace_config::WorkspaceTabConfig>,
+    pub(crate) bottom_terminal_fields: serde_json::Map<String, serde_json::Value>,
     pub(crate) startup_command: Option<String>,
     pub(crate) chat_session_id: Option<String>,
     pub(crate) terminal_title: Option<String>,
@@ -376,6 +377,7 @@ impl Pane {
             terminal_title: None,
             terminal_input_answered: false,
             imported_tab: None,
+            bottom_terminal_fields: Default::default(),
             startup_command: None,
             chat_session_id: None,
             notification_chat_title: None,

@@ -535,13 +535,14 @@ impl Shell {
             &owner,
             window,
             |shell, _, event: &owner::CatalogPublished, window, cx| {
-                if let Some((id, name)) = &event.renamed
-                    && let Some(state) = shell
+                for (id, name) in &event.renamed {
+                    if let Some(state) = shell
                         .workspaces
                         .iter_mut()
                         .find(|state| state.workspace.id == *id)
-                {
-                    state.workspace.name.clone_from(name);
+                    {
+                        state.workspace.name.clone_from(name);
+                    }
                 }
                 if event.mount_new {
                     let existing: HashSet<_> = shell
@@ -570,6 +571,69 @@ impl Shell {
                 shell.sync_phone_workspaces(cx);
                 shell.sync_task_panes(cx);
                 cx.notify();
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &owner,
+            window,
+            |shell, _, event: &owner::LocalCatalogVisibilityChanged, window, cx| {
+                let mut changed = false;
+                for id in &event.0 {
+                    let Some(saved) = shell.owner.read(cx).iced_workspace(*id) else {
+                        continue;
+                    };
+                    let Some(state) = shell
+                        .workspaces
+                        .iter_mut()
+                        .find(|state| state.workspace.id == *id)
+                    else {
+                        continue;
+                    };
+                    if saved.active
+                        && state.parked.as_ref().is_some_and(|parked| parked.running)
+                        && let Some(reason) = saved
+                            .extra
+                            .get("park_wake_reason")
+                            .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    {
+                        let uid = state.runtime_uid;
+                        shell.apply_park_to(
+                            gitterm_core::park::Effect::Return {
+                                uid,
+                                activate: false,
+                                woke: Some(reason),
+                            },
+                            Some(*id),
+                            window,
+                            cx,
+                        );
+                        changed = true;
+                        continue;
+                    }
+                    if shell.owner.read(cx).workspace_save_pending || state.on_bar() == saved.active
+                    {
+                        continue;
+                    }
+                    state.parked = if saved.active {
+                        None
+                    } else {
+                        let (note, at) = saved.parked.as_ref().map_or(("", ""), |parked| {
+                            (parked.note.as_str(), parked.parked_at.as_str())
+                        });
+                        Some(park::Parked {
+                            info: gitterm_core::park::Info::new(note, at.to_owned()),
+                            running: saved.extra.contains_key("running_park_id"),
+                            done: saved.done_at.is_some(),
+                        })
+                    };
+                    changed = true;
+                }
+                if changed {
+                    shell.select_bar_workspace(cx);
+                    shell.sync_git_visibility(false, cx);
+                    shell.sync_content_selection(cx);
+                    cx.notify();
+                }
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -1797,7 +1861,7 @@ impl Shell {
         let edit = if bottom {
             DesktopSessionEdit::OpenBottom {
                 terminal: BottomTerminalConfig {
-                    extra: Default::default(),
+                    extra: pane.bottom_terminal_fields.clone(),
                     dir: cwd.to_string_lossy().into_owned(),
                 },
                 initial_tabs: if saved.tabs.is_empty() {
@@ -2178,8 +2242,20 @@ impl Shell {
             .with_runtime_session(id)
         });
         if placement == DockPlacement::Bottom {
-            pane.update(cx, |pane, _| {
-                pane.browser_owner_label = Some(browser::bottom_label(&cwd))
+            pane.update(cx, |pane, cx| {
+                pane.browser_owner_label = Some(browser::bottom_label(&cwd));
+                if let Some(PaneStart::RestoreBottom(fields)) = &launch {
+                    pane.bottom_terminal_fields.clone_from(fields);
+                } else if !transient_run
+                    && cx
+                        .try_global::<workspace_config::LiveWorkspaces>()
+                        .is_some_and(|live| live.0.uses_agent_catalog())
+                {
+                    pane.bottom_terminal_fields.insert(
+                        gitterm_core::remote::catalog::CATALOG_TAB_ID.into(),
+                        uuid::Uuid::new_v4().to_string().into(),
+                    );
+                }
             });
         }
         if let Some((_, tab)) = imported {
@@ -2260,7 +2336,7 @@ impl Shell {
                 let pane = self.workspace(workspace).panes[&pane_id].clone();
                 self.adopt_terminal_view(&pane, view, target, window, cx);
             }
-            None | Some(PaneStart::RestoreBottom) => {}
+            None | Some(PaneStart::RestoreBottom(_)) => {}
         }
         if focus && placement == DockPlacement::Center {
             self.workspace_mut_for_context(workspace).active_session = previous;
@@ -7516,7 +7592,7 @@ fn roster_checkout(
 /// What a new terminal pane starts with besides a fresh shell.
 enum PaneStart {
     /// Restoring an inventory entry must not append it to V6 again.
-    RestoreBottom,
+    RestoreBottom(serde_json::Map<String, serde_json::Value>),
     Launch(gitterm_terminal::TerminalLaunch),
     /// A running terminal another owner started (a task session).
     Adopt {
