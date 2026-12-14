@@ -23,17 +23,21 @@ its view.
 
 Keep the existing PTY attach in `src/agentd/worker_terminals.rs` and
 `sessions.rs`. Start a small guard as the worker's session leader. The guard
-holds the read end of a private pipe from `serve`. Keep the write end in
-`serve` alone, including across provider execs, so a hard kill produces EOF.
-Stop, time-limit expiry (WORKER-LIFECYCLE item 3) and orderly shutdown close
-that pipe too. The guard sends TERM, waits a bounded grace period, sends
-KILL to its owned worker process group if needed, reaps its child and
-verifies the group has drained. Normal worker exit drains descendants too.
+holds the read end of a private pipe from `serve`. Set close-on-exec as soon
+as the pipe is created. Stop, time-limit expiry (WORKER-LIFECYCLE item 3)
+and orderly shutdown close the writer. Also check the guard's parent PID
+against the original `serve` PID. A concurrent exec can inherit the
+writer in the window before macOS applies FD_CLOEXEC. The guard handles HUP,
+TERM and INT as shutdown requests and ignores TTOU so PTY foreground
+handoff can finish. It sends TERM, waits a bounded grace period, sends KILL
+to surviving groups in its session, reaps the provider and verifies the
+session has drained. Normal worker exit drains the session too. A descendant
+that calls `setsid` can leave the session and is outside this guarantee.
 
 Put the provider in its own foreground process group within the guard's
 session. A group-wide SIGKILL that includes the guard would also kill the
-receipt writer. Reuse the owned, unreaped group leader as the signal
-authority and verify PTY foreground-group behavior. After drain, atomically
+receipt writer. The guard uses its own session membership and its owned,
+unreaped child as signal authority. After drain, atomically
 write one exit receipt under the private agent root, tied to the launch's
 attempt and process identity. It records exit and drain, plus the reason when
 known. Consume it only after committing the matching exit or recovery; a
@@ -42,15 +46,14 @@ writing it, use the startup death proof below. Unknown drain remains fenced.
 Startup uses zero-signal probes only. The guard exits with its worker and
 accepts no connections from a later `serve`.
 
-Fold the worker group's leader PID/birth and launch link into the existing
-launch commit before acknowledging or admitting a worker report. Cover the
-spawn-before-commit window even for direct launches. Use an existing durable
-admission fence where it covers the checkout; otherwise retain the existing
-Unix destination lease through guard teardown via a guard-only duplicate
-of its locked descriptor. Verify that the provider inherits neither the
-lease nor the pipe writer, that orderly shutdown drains before unlocking,
-and that a killed `serve` cannot leave an unpublished group racing a new
-lease owner. Prove this ordering and containment before enabling the path.
+Fold the launch link and guard's native identity (PID and birth, with PID
+equal to SID) into the existing launch commit before acknowledging or
+admitting a worker report. The guard holds
+the provider behind a gate until `serve` sends `go` after that commit,
+including on direct launches. A guard without `go` exits without executing
+the provider. Verify that the worker inherits neither the lease nor the
+pipe writer and that orderly shutdown drains before unlocking. No duplicate
+lease descriptor is needed.
 
 ## Proof, recovery and owner release
 
@@ -60,7 +63,7 @@ Use the latest task, session and delegation associations available after 1(b).
 | Evidence | Action |
 | --- | --- |
 | Matching durable receipt proves drain | Apply it to that attempt. Preserve an accepted final report. Otherwise commit the interruption or the known stop or timeout. Release that attempt's checkout reservation. |
-| Recorded group-leader PID has a different birth time, or is absent and `killpg(pid, 0)` returns `ESRCH` | Under the recorded PID-as-PGID launch contract, the old leader and group are gone. Commit **Interrupted** if there is no accepted final report, and release the reservation. Reuse this proof for legacy rows. |
+| Recorded leader PID has a different birth time, or is absent and the launch scope is proven empty | For a legacy group use `killpg(pid, 0)` and require `ESRCH`. For a guarded launch use the recorded SID and require no surviving groups in the session. Commit **Interrupted** if there is no accepted final report, and release the reservation. |
 | Same-birth leader, or absent leader with a group that may still be live | Keep a per-checkout recovery fence. The startup pass sends no signals. A current guard can finish its drain and supply proof. For a live legacy worker, retry after verified exit. |
 | Verified unstarted queue ticket | Keep the FIFO position and cancellation rules. |
 | A previously active row without a launch identity, or a sessionless row without a verified queued ticket | Keep the reservation and show **Recovery required** with the reason and **Release folder**. |
@@ -76,6 +79,10 @@ identity before releasing the checkout. Repeated startup keeps the same
 outcome and parent notice. Respect existing held/auto-tell behavior and
 delivery reservations. Keep other attempts and checkout owners intact.
 Age, a desktop exit and a remote timeout are diagnostic context only.
+After startup, check the fenced rows for late receipts or new zero-signal
+proof. Bound the work to those rows, off-thread under the lease, and apply
+it before admitting a launch that would reuse the checkout. A late receipt
+must be enough to release the checkout in the first restarted agent.
 
 **Release folder** implements **RELEASE-UNPROVABLE**. Use the local-owner
 `HostAction` boundary in `src/agentd/server.rs` and the task panel. Show the
@@ -164,7 +171,9 @@ caller registration.
   Resume the same conversation with a new attempt and report `done` to the
   original parent. Restart twice and verify no extra writes, backups, notices
   or delivery IDs. Also kill between spawn and commit, exercise deadline drain,
-  and lose the guard receipt to test the zero-signal fallback.
+  close the PTY master, hold a stray copy of the pipe writer open, lose the
+  guard receipt to test the zero-signal fallback, and run with a descendant
+  in a separate process group in the same session.
 - **Report then crash.** Commit `done` and `blocked` before crashing or
   observing exit, including a standalone session and a dropped response.
   Check session finality, preserved report and parent delivery, and no release
@@ -179,13 +188,15 @@ caller registration.
   action.
 - **Lease contention.** Run two isolated agents against the same fixture
   roots. The second `serve` reconciles nothing without the lease.
-- **Live rehearsal.** On the mini, use a separate macOS test login, disposable
-  roots, unused listener ports and a real Claude worker across both
-  `kickstart -k` and an install.
-  The installer targets a fixed label in the caller's `gui/<uid>` domain, so
-  a temporary config directory alone would still target that login's agent.
-  Verify drain, preserved transcript and diff, one interruption notice,
-  explicit Resume and routing the resumed report to the parent.
+- **launchd rehearsal.** Use a unique scratch LaunchAgent label and config
+  root under `/private/tmp/stage5`, then boot out that label. Measure
+  `bootout` and `kickstart -k` with the installed plist's process-group
+  defaults. Test late receipt recovery after `kickstart -k` with a
+  TERM-ignoring descendant and verify that the first fresh agent releases
+  the checkout. Repeat with a real Claude worker on the mini using a
+  dedicated test login, disposable roots and unused listener ports.
+  Replace the scratch plist as the install rehearsal. Verify transcript,
+  diff, one notice, explicit Resume and the resumed report's parent route.
 - **Cost.** On the 23.7 MB fixture, compare baseline and Stage 5 startup
   parse, scan, probe, backup and commit time, peak memory, and bytes/fsyncs and
   duration for each existing commit edge. Keep full-file I/O on the agent's
@@ -200,7 +211,10 @@ caller registration.
 
 1. **Verify dependencies and process behavior.** Start at the merged 1(b)
    round-4 head. Confirm lease and reducer behavior, PTY containment, EOF,
-   group drain and receipt atomicity. Record the authority, migration and
+   group drain and receipt atomicity. Measure launchd `bootout` and
+   `kickstart -k` against the guard and the return from `killpg(pgid, 0)`
+   while the group leader is a zombie. If launchd kills the guard, exercise
+   release on zero-signal death proof. Record the authority, migration and
    performance evidence for the coordinator (R2/R3/R4).
 2. **Add minimal durable recovery fields and fixtures.** Keep the current
    TaskStore commit edges. Cover finality, receipt matching and lossless
@@ -214,6 +228,41 @@ caller registration.
 5. **Expose recovery and verify rollout.** Wire **Interrupted** and
    **Release folder** through the existing agent-owned task controls.
    Complete the real-binary tests, mini rehearsal and scale checks.
+
+## Slice 1 measurements
+
+The scratch fixture in `scripts/stage5-process-probe.py` used the same
+RunAtLoad and KeepAlive flags as the installed plist and no
+AbandonProcessGroup. On macOS 26.7.3 (25G342), Darwin 25.6.0 arm64
+(XNU 12377.161.15.701.48~2), both `kickstart -k` and `bootout` ended the
+job process. In both cases the separate-session guard survived, observed
+parent death, pipe EOF and SIGHUP, reaped the TERM-ignoring child with
+SIGKILL, and published its receipt. The child's group probed `ESRCH` after
+reap. The receipt was observed within 10.26 s of invoking `kickstart -k`
+(already present when the replacement became ready) and within 0.75 s
+of invoking `bootout`. The scratch job was removed after the probe.
+
+With an unreaped zombie as the only group member, `killpg(pgid, 0)`
+returned `EPERM`. After reaping it returned `ESRCH`. An EPERM result
+leaves the row fenced pending another probe or receipt. In two local
+SIGKILL runs the fixture kept the termination pipe writer open. The
+guard saw reparenting and drained the child in a separate foreground
+process group with the PTY and in a separate group without the PTY. The
+PTY run additionally received SIGHUP. Each published its complete receipt
+by atomic rename. This probe covers the kernel behavior. The live late
+receipt and multi-group sweep scenarios still belong in the real-binary tests.
+
+Stage 1(b) takes the destination task lease before loading the store
+and keeps it during startup. Task host setup runs through
+`spawn_blocking`. Active cutovers currently run first-import launch
+validation again. Stage 5 must limit that validation to first import and
+reconcile guarded and legacy local rows under the lease. The existing
+startup reducer marks even fenced task rows Interrupted and writes a new
+rotating backup on each start. Stage 5 must use one candidate and a
+deterministic migration backup. The startup scan is linear in task,
+session and delegation records and probes only the active/fenced
+subset. The checkout recheck should use the held reservations rather
+than repeat the startup scan. No pane or chat history is read.
 
 ## Moved or dropped
 
