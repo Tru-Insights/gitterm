@@ -519,8 +519,44 @@ impl Shell {
                     _ => None,
                 };
                 let weak_pane = pane.downgrade();
+                let front =
+                    active == Some(state.workspace.id) && state.active_session == Some(session.id);
                 let attention = chat.map(|chat| {
-                    cx.observe(&chat, move |_, _, cx| {
+                    chat.update(cx, |chat, _| {
+                        chat.notification_attention.front = front;
+                        if front {
+                            chat.notification_attention.visit();
+                        }
+                    });
+                    let status = |chat: &crate::chat::ChatPane| {
+                        let attention = &chat.notification_attention;
+                        (
+                            attention.reason,
+                            attention.pending.len(),
+                            attention.since,
+                            attention.wake,
+                            chat.is_working(),
+                        )
+                    };
+                    let mut previous = status(chat.read(cx));
+                    let mut find_revision = chat.read(cx).find_revision;
+                    cx.observe(&chat, move |shell, chat, cx| {
+                        let chat = chat.read(cx);
+                        let current = status(chat);
+                        let find_changed = find_revision != chat.find_revision;
+                        find_revision = chat.find_revision;
+                        if current == previous {
+                            if find_changed && shell.active_workspace(cx).is_some() {
+                                let regions = &shell.active(cx).store.regions;
+                                if regions.sidebar_mode == crate::SidebarMode::Find
+                                    && !regions.sidebar_collapsed
+                                {
+                                    cx.notify();
+                                }
+                            }
+                            return;
+                        }
+                        previous = current;
                         // The dock's pane observer has the window needed to return
                         // a running park; delivery follows the chat's update.
                         if let Some(pane) = weak_pane.upgrade() {
@@ -534,25 +570,7 @@ impl Shell {
                     _attention: attention,
                     pane: pane.downgrade(),
                     repo_title: repo_title.clone(),
-                    front: active == Some(state.workspace.id)
-                        && state.active_session == Some(session.id),
-                });
-            }
-        }
-        for entry in &panes {
-            let chat = entry
-                .pane
-                .upgrade()
-                .and_then(|pane| match &pane.read(cx).content {
-                    PaneContent::PreviewChat(chat) => Some(chat.clone()),
-                    _ => None,
-                });
-            if let Some(chat) = chat {
-                chat.update(cx, |chat, _| {
-                    chat.notification_attention.front = entry.front;
-                    if entry.front {
-                        chat.notification_attention.visit();
-                    }
+                    front,
                 });
             }
         }

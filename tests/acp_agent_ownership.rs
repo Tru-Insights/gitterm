@@ -618,7 +618,12 @@ async fn busy_iced_gets_agent_history_with_no_write_commands_or_registration() {
     let channel = wait_for_host(&mut host, fixture.address, &fixture.token).await;
     let start = fixture.start("opencode", SESSION, Some(PROVIDER_ID));
     let (commands, mut stream) = open(channel.clone(), &fixture.token, start.to_string()).await;
-    assert!(next(&mut stream).await.opened.unwrap().chat_id.is_empty());
+    let opened = next(&mut stream).await.opened.unwrap();
+    assert!(opened.chat_id.is_empty());
+    assert_eq!(
+        opened.read_only_reason.as_deref(),
+        Some("Close the old GitTerm (Iced) to continue this chat here")
+    );
     send_command(
         &commands,
         HarnessCommand::SendUserMessage("must not reach provider".into()),

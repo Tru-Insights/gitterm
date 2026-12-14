@@ -529,7 +529,6 @@ pub(crate) fn forward_turn_ends(
 pub(crate) fn delivery_chats(cx: &App) -> Vec<DeliveryChat> {
     chat_panes(cx)
         .into_iter()
-        .filter(|pane| !pane.read(cx).is_agent_local())
         .map(|pane| {
             let pane = pane.read(cx);
             let target = pane.target();
@@ -544,7 +543,7 @@ pub(crate) fn delivery_chats(cx: &App) -> Vec<DeliveryChat> {
         .collect()
 }
 
-fn chat_pane(tab_id: usize, cx: &App) -> Option<Entity<crate::chat::ChatPane>> {
+pub(super) fn chat_pane(tab_id: usize, cx: &App) -> Option<Entity<crate::chat::ChatPane>> {
     chat_panes(cx)
         .into_iter()
         .find(|pane| pane.read(cx).target().tab_id == tab_id)

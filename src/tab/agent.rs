@@ -173,9 +173,9 @@ impl AgentSession {
         };
         let model = model.trim();
         Some(ClaudeSessionConfig {
-            snapshot_facts_dir: Some(gitterm::chat_facts::facts_dir(
-                &crate::config::global_config_dir(),
-            )),
+            snapshot_facts_dir: Some(
+                gitterm::chat_facts::facts_dir(&crate::config::global_config_dir()).into(),
+            ),
             cwd,
             model: (!model.is_empty() && model != "default").then(|| model.to_string()),
             permission_mode: permission_mode

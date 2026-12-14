@@ -2,6 +2,7 @@
 //! The process loop owns initialization, commands, shutdown and child wait.
 //! Its thread stays alive through snapshot cleanup after ProcessExited.
 use crate::chat::types::{HarnessCommand, HarnessEvent};
+#[cfg(any(feature = "claude-native-host", test))]
 use crate::harness::claude::{run_correlated_session_program, Launch};
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -22,12 +23,14 @@ pub enum RuntimeEvent {
     },
 }
 
+#[cfg(any(feature = "claude-native-host", test))]
 pub(crate) struct RuntimeCommand {
     pub command: HarnessCommand,
     pub correlation: Option<CommandCorrelation>,
     pub confirm_setting: bool,
 }
 
+#[cfg(any(feature = "claude-native-host", test))]
 impl From<HarnessCommand> for RuntimeCommand {
     fn from(command: HarnessCommand) -> Self {
         Self {
@@ -66,6 +69,7 @@ impl EventSink {
         }
     }
 
+    #[cfg(any(feature = "claude-native-host", test))]
     pub(crate) fn outcome(
         &self,
         correlation: Option<CommandCorrelation>,
@@ -81,6 +85,7 @@ impl EventSink {
 }
 
 enum CommandPort {
+    #[cfg(any(feature = "claude-native-host", test))]
     Local(mpsc::UnboundedSender<RuntimeCommand>),
     Remote(mpsc::UnboundedSender<HarnessCommand>),
     Closed,
@@ -105,6 +110,7 @@ impl Session {
 
     /// Preparation is a host port, invoked at the old session-thread boundary.
     /// It supplies all launch inputs, including a recorder sharing this token.
+    #[cfg(any(feature = "claude-native-host", test))]
     pub fn spawn(
         prepare: impl FnOnce(CancellationToken) -> Result<Launch, String> + Send + 'static,
     ) -> (Self, mpsc::UnboundedReceiver<HarnessEvent>) {
@@ -116,6 +122,7 @@ impl Session {
     }
 
     /// Spawn with internal delivery events on the same ordered path as harness events.
+    #[cfg(any(feature = "claude-native-host", test))]
     pub fn spawn_runtime(
         prepare: impl FnOnce(CancellationToken) -> Result<Launch, String> + Send + 'static,
     ) -> (Self, mpsc::UnboundedReceiver<RuntimeEvent>) {
@@ -126,6 +133,7 @@ impl Session {
         )
     }
 
+    #[cfg(any(feature = "claude-native-host", test))]
     fn spawn_with_events(
         prepare: impl FnOnce(CancellationToken) -> Result<Launch, String> + Send + 'static,
         events: EventSink,
@@ -231,6 +239,7 @@ impl Session {
     /// Ok means channel acceptance only. It is never a stdin write receipt.
     pub fn send(&self, command: HarnessCommand) -> Result<(), String> {
         let accepted = match &self.commands {
+            #[cfg(any(feature = "claude-native-host", test))]
             CommandPort::Local(tx) => tx.send(command.into()).is_ok(),
             CommandPort::Remote(tx) => tx.send(command).is_ok(),
             CommandPort::Closed => false,
@@ -266,9 +275,12 @@ impl Session {
         confirm_setting: bool,
     ) -> Result<(), String> {
         if !self.supports_correlation {
-            return Err("correlated writes require Session::spawn_runtime".into());
+            return Err("correlated writes require a native Claude host".into());
         }
+        #[cfg(not(any(feature = "claude-native-host", test)))]
+        let _ = (command, correlation, confirm_setting);
         match &self.commands {
+            #[cfg(any(feature = "claude-native-host", test))]
             CommandPort::Local(tx) => tx
                 .send(RuntimeCommand {
                     command,
@@ -336,6 +348,7 @@ impl Drop for Session {
 mod tests;
 
 /// Closing first makes every accepted but unexecuted command definitively rejected.
+#[cfg(any(feature = "claude-native-host", test))]
 pub(crate) async fn reject_queued<C: Into<RuntimeCommand>>(
     commands: &mut mpsc::UnboundedReceiver<C>,
     events: &EventSink,
@@ -344,6 +357,7 @@ pub(crate) async fn reject_queued<C: Into<RuntimeCommand>>(
     reject_closed_queue(|cx| commands.poll_recv(cx), events).await;
 }
 
+#[cfg(any(feature = "claude-native-host", test))]
 async fn reject_closed_queue<C: Into<RuntimeCommand>>(
     mut poll_recv: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<Option<C>>,
     events: &EventSink,
@@ -355,6 +369,7 @@ async fn reject_closed_queue<C: Into<RuntimeCommand>>(
     }
 }
 
+#[cfg(any(feature = "claude-native-host", test))]
 fn reject_command(command: impl Into<RuntimeCommand>, events: &EventSink) {
     events.outcome(
         command.into().correlation,

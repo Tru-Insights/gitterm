@@ -93,10 +93,33 @@ pub struct IcedLifetimeLease {
 /// Check for Iced without requesting Quit or acquiring the task lock.
 /// An active Iced process or an unverified lifetime lock fences adoption.
 pub fn try_iced_lifetime_lease(source: &Path) -> Result<Option<IcedLifetimeLease>, String> {
-    let lock = StateLock::try_acquire(source, state_lock::LOCK_FILE)
-        .map_err(|error| format!("verify Iced lifetime lock: {error}"))?;
-    let gpui_candidate = if lock.is_none() {
-        let holders = System.holders(&source.join(state_lock::LOCK_FILE))?;
+    probe_iced_with(source, &System, true)
+}
+
+/// Check for legacy Iced without asking it to quit. Release the lifetime lock before returning.
+pub fn iced_running(root: &Path) -> Result<bool, String> {
+    probe_iced_with(root, &System, false).map(|proof| proof.is_none())
+}
+
+fn probe_iced_with(
+    root: &Path,
+    system: &impl Inventory,
+    require_lease: bool,
+) -> Result<Option<IcedLifetimeLease>, String> {
+    let lock = match StateLock::acquire_named_in_existing_root(root, state_lock::LOCK_FILE) {
+        Ok(lock) => Some(lock),
+        Err(state_lock::LockError::Busy { .. }) => None,
+        Err(state_lock::LockError::Io { source, .. })
+            if !require_lease
+                && source.kind() == io::ErrorKind::NotFound
+                && !root.try_exists().unwrap_or(true) =>
+        {
+            None
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let gpui_candidate = if require_lease && lock.is_none() {
+        let holders = system.holders(&root.join(state_lock::LOCK_FILE))?;
         let [pid] = holders.as_slice() else {
             return Ok(None);
         };
@@ -104,18 +127,19 @@ pub fn try_iced_lifetime_lease(source: &Path) -> Result<Option<IcedLifetimeLease
     } else {
         None
     };
-    let processes = System.processes()?;
+    let processes = system.processes()?;
     if processes.iter().any(Process::is_iced) {
         return Ok(None);
     }
-    // GPUI Live can own the shared lifetime lock. Its sole open descriptor
-    // does not authorize Iced writes while it holds the lock.
+    // ACP also needs to exclude a concurrent Iced launch across adoption.
+    // GPUI Live can own the shared lifetime lock.
     let gpui_holds_lock = gpui_candidate.is_some_and(|pid| {
         processes
             .iter()
             .any(|process| process.pid == pid && process.name() == Some("gitterm-gpui"))
     });
-    Ok((lock.is_some() || gpui_holds_lock).then_some(IcedLifetimeLease { _lock: lock }))
+    Ok((!require_lease || lock.is_some() || gpui_holds_lock)
+        .then_some(IcedLifetimeLease { _lock: lock }))
 }
 
 #[derive(Debug)]
@@ -956,6 +980,37 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn probe_releases_the_lifetime_lock_on_success() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(probe_iced_with(root.path(), &Fixture::default(), false)
+            .unwrap()
+            .is_some());
+        assert!(StateLock::acquire(root.path()).is_ok());
+    }
+
+    #[test]
+    fn probe_leaves_iced_and_the_task_lock_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        assert!(probe_iced_with(root.path(), &fixture, false)
+            .unwrap()
+            .is_none());
+        assert!(fixture
+            .child
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        assert!(!root.path().join(REQUEST).exists());
+        assert!(matches!(
+            StateLock::acquire_named(root.path(), state_lock::TASK_LOCK_FILE),
+            Err(state_lock::LockError::Busy { .. })
+        ));
     }
 
     #[test]

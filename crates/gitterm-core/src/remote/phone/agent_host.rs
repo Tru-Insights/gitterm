@@ -46,25 +46,40 @@ pub fn local_workspaces(root: &Path) -> Result<Vec<WorkspaceConfig<String>>, Str
         .collect())
 }
 
+/// Legacy name-addressed workspace links require an unambiguous local row.
+pub fn workspace_exposure(workspaces: &[WorkspaceConfig<String>]) -> HashMap<&str, bool> {
+    let mut exposure = HashMap::new();
+    for workspace in workspaces {
+        exposure
+            .entry(workspace.name.as_str())
+            .and_modify(|unique| *unique = false)
+            .or_insert(true);
+    }
+    exposure
+}
+
 fn agent_workspaces(
     workspaces: &[WorkspaceConfig<String>],
 ) -> impl Iterator<Item = &WorkspaceConfig<String>> {
-    workspaces.iter().filter(|workspace| {
-        workspace
+    let exposure = workspace_exposure(workspaces);
+    workspaces
+        .iter()
+        .filter(move |workspace| exposure[workspace.name.as_str()])
+}
+
+fn is_registered_claude_tab(tab: &WorkspaceTabConfig) -> bool {
+    tab.extra.get("agent_local").and_then(Value::as_bool) != Some(false)
+        && (tab
             .extra
-            .get("run_chats_in_agent")
-            .and_then(Value::as_bool)
-            == Some(true)
-            && workspaces
-                .iter()
-                .filter(|w| w.name == workspace.name)
-                .nth(1)
-                .is_none()
-    })
+            .get("agent_chat_session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+            || tab.extra.get("agent_chat_ended").and_then(Value::as_bool) == Some(true))
 }
 
 fn is_agent_claude_tab(tab: &WorkspaceTabConfig) -> bool {
-    tab.extra.get("agent_local").and_then(Value::as_bool) == Some(true)
+    (tab.extra.get("agent_local").and_then(Value::as_bool) == Some(true)
+        || is_registered_claude_tab(tab))
         && tab.tab_kind.as_deref() == Some("agent")
         && matches!(tab.agent_config, Some(AgentBackendConfig::Claude { .. }))
 }
@@ -87,14 +102,22 @@ pub fn canonical_dir(path: &str, label: &str) -> Result<PathBuf, Status> {
     Ok(canonical)
 }
 
+/// Canonical, existing checkout directories from a workspace's saved grants.
+pub fn workspace_checkout_dirs<'a>(
+    dir: &'a str,
+    repos: &'a [String],
+) -> impl Iterator<Item = PathBuf> + 'a {
+    std::iter::once(dir)
+        .chain(repos.iter().map(String::as_str))
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .filter(|root| root.is_dir())
+}
+
 /// Resolve a launch directory within the host workspace's directory or repos.
 #[allow(clippy::result_large_err)]
 pub fn workspace_cwd(cwd: &str, dir: &str, repos: &[String]) -> Result<String, Status> {
     let cwd = canonical_dir(cwd, "cwd")?;
-    let contained = std::iter::once(dir)
-        .chain(repos.iter().map(String::as_str))
-        .filter_map(|root| std::fs::canonicalize(root).ok())
-        .any(|root| root.is_dir() && cwd.starts_with(root));
+    let contained = workspace_checkout_dirs(dir, repos).any(|root| cwd.starts_with(root));
     if !contained {
         return Err(Status::permission_denied(
             "cwd is outside workspace dir and repos",
@@ -151,6 +174,11 @@ pub fn saved_claude_start(
     Ok(Some(RemoteClaudeChatStart {
         cwd,
         workspace: workspace.name.clone(),
+        workspace_uid: if is_registered_claude_tab(tab) {
+            workspace.workspace_uid.clone()
+        } else {
+            None
+        },
         session_uid,
         gitterm_tools: true,
         persist: true,
@@ -229,6 +257,7 @@ impl PhoneStart<'_> {
         Ok(RemoteClaudeChatStart {
             cwd,
             workspace: workspace.name.clone(),
+            workspace_uid: None,
             session_uid: self.session_uid.clone(),
             gitterm_tools: true,
             persist: true,
@@ -302,9 +331,11 @@ impl AgentPhoneHost {
         let workspaces = local_workspaces(&self.workspace_root)?;
         let mut by_session = HashMap::new();
         let mut ordered = Vec::new();
+        let mut admitted = HashMap::new();
         for workspace in agent_workspaces(&workspaces) {
             let row = json!({"id": workspace.name, "name": workspace.name});
             ordered.push(row.clone());
+            admitted.insert(workspace.name.as_str(), row.clone());
             for tab in &workspace.tabs {
                 let Some(id) = &tab.chat_session_id else {
                     continue;
@@ -323,13 +354,13 @@ impl AgentPhoneHost {
             .list()
             .into_iter()
             .filter(|chat| {
-                let Some(workspace) = ordered.iter().find(|w| w["id"] == chat.workspace) else {
+                let Some(row) = admitted.get(chat.workspace.as_str()) else {
                     return false;
                 };
-                by_chat.insert(chat.chat_id.clone(), workspace.clone());
+                by_chat.insert(chat.chat_id.clone(), row.clone());
                 if let Some(id) = &chat.claude_session_id {
                     // Runtime ownership wins over an older saved tab identity.
-                    by_session.insert(id.clone(), workspace.clone());
+                    by_session.insert(id.clone(), row.clone());
                 }
                 true
             })
@@ -581,10 +612,16 @@ impl PhoneHost for AgentPhoneHost {
     fn chat_available(&self, chat: &Chat) -> bool {
         // Retained attachments must still deliver a listed chat's final exit
         // event after the registry has removed it from the running list.
-        !chat.is_acp()
-            && self
-                .catalog()
-                .is_ok_and(|catalog| catalog.ordered.iter().any(|w| w["id"] == chat.workspace()))
+        if chat.is_acp() {
+            return false;
+        }
+        let Ok(workspaces) = local_workspaces(&self.workspace_root) else {
+            return false;
+        };
+        let mut matching = workspaces
+            .iter()
+            .filter(|workspace| workspace.name == chat.workspace());
+        matching.next().is_some() && matching.next().is_none()
     }
 }
 
@@ -664,6 +701,9 @@ mod tests {
             std::fs::write(project.join(format!("{id}.jsonl")), transcript).unwrap();
         }
         let tab = |id: &str| json!({"dir": root.path(), "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":id, "agent_local":true, "session_uid":uuid::Uuid::new_v4().to_string()});
+        let mut registered = tab("saved");
+        registered.as_object_mut().unwrap().remove("agent_local");
+        registered["agent_chat_session_id"] = json!("registered-handle");
         let mut missing_uid = tab("missing-uid");
         missing_uid.as_object_mut().unwrap().remove("session_uid");
         let mut outside_tab = tab("outside-root");
@@ -675,7 +715,7 @@ mod tests {
         mirror_tab["agent_chat_session_id"] = json!("foreign-handle");
         let file = json!({"active_workspace":0, "workspaces":[
             {"name":"Second", "abbrev":"S", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]},
-            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[tab("saved"), missing_uid, outside_tab, app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
+            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[registered, missing_uid, outside_tab, app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
             {"name":"Disabled", "abbrev":"D", "color":"blue", "dir":root.path(), "tabs":[tab("disabled")]},
             {"name":"Remote", "abbrev":"R", "color":"blue", "dir":"/fixture", "run_chats_in_agent":true, "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"remote", "root":"/fixture"}, "tabs":[tab("foreign")]}
         ]});
@@ -690,9 +730,14 @@ mod tests {
             ("running", "Second"),
             ("unowned", ""),
             ("hidden", "Disabled"),
+            ("owner-outside", "First"),
         ] {
             let config = ClaudeSessionConfig {
-                cwd: root.path().into(),
+                cwd: if id == "owner-outside" {
+                    outside.path().into()
+                } else {
+                    root.path().into()
+                },
                 resume: Some(id.into()),
                 snapshot_facts_dir: None,
                 model: None,
@@ -752,14 +797,25 @@ mod tests {
         let listing = host.listing().unwrap();
         assert_eq!(
             listing["workspaces"],
-            json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}])
+            json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}, {"id":"Disabled", "name":"Disabled"}])
         );
-        assert_eq!(listing["running"].as_array().unwrap().len(), 1);
-        assert_eq!(listing["running"][0]["workspace"], listing["workspaces"][0]);
+        let running = listing["running"].as_array().unwrap();
+        assert_eq!(running.len(), 3);
+        assert!(host.attach("owner-outside", None).is_some());
+        for (chat, workspace) in [
+            ("running", "Second"),
+            ("hidden", "Disabled"),
+            ("owner-outside", "First"),
+        ] {
+            assert!(running
+                .iter()
+                .any(|row| { row["chat_id"] == chat && row["workspace"]["id"] == workspace }));
+        }
         let recent = listing["recent"].as_array().unwrap();
         assert!(recent.iter().all(|r| r["session_id"] != "missing-uid"));
         assert!(recent.iter().all(|r| r["session_id"] != "outside-root"));
-        assert_eq!(recent.len(), 2);
+        assert_eq!(recent.len(), 3);
+        assert!(host.history("disabled").unwrap().is_some());
         assert!(recent
             .iter()
             .any(|r| r["session_id"] == "saved" && r["workspace"]["id"] == "First"));
@@ -809,7 +865,6 @@ mod tests {
             "missing-uid",
             "outside-root",
             "terminal",
-            "disabled",
             "foreign",
             "unowned",
             "app-hosted",

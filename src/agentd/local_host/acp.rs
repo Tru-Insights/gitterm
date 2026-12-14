@@ -51,6 +51,9 @@ fn legacy_origin_unknown() -> bool {
 }
 
 impl Registration {
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed
+    }
     fn reap(&self) -> Result<(), String> {
         if let Some(child) = &self.child {
             worker_process::reap_recorded_child(child, self.grouped)?;
@@ -257,16 +260,7 @@ impl LocalHost {
             self.commit_acp(&mut records, record)?;
             changed = true;
         }
-        let mut closed = self.closed.lock().expect("requested closes poisoned");
-        if !closed.contains_key(uid) {
-            let mut next = closed.clone();
-            next.insert(uid.into(), close_time());
-            prune_closed(&mut next, close_time());
-            write_closed(&self.closed_path, &next)?;
-            *closed = next;
-            changed = true;
-        }
-        drop(closed);
+        changed |= self.record_tab_close(uid)?;
         if changed {
             if let Err(error) = self.prune_acp_records(&mut records, close_time()) {
                 eprintln!("[ACP] prune closed registry entries: {error}");
@@ -895,6 +889,7 @@ fn record_from_start(
         chat_id,
         start: RemoteClaudeChatStart {
             workspace: workspace.name.clone(),
+            workspace_uid: None,
             cwd,
             session_uid: start.session_uid,
             gitterm_tools: true,
@@ -920,6 +915,8 @@ fn record_from_start(
         }),
         confirmed: false,
         allowed_tools_set: true,
+        legacy_pending: false,
+        recovery_required: false,
         phone_start: None,
     }
 }
@@ -955,11 +952,12 @@ fn provider_claim<'a>(
 
 fn workspace_dirs(workspace: &WorkspaceConfig<String>, cwd: &Path) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
-    std::iter::once(workspace.dir.as_str())
-        .chain(workspace.repos.iter().map(String::as_str))
-        .filter_map(|dir| std::fs::canonicalize(dir).ok())
-        .filter(|dir| dir.is_dir() && !dir.starts_with(cwd) && seen.insert(dir.clone()))
-        .collect()
+    gitterm_core::remote::phone::agent_host::workspace_checkout_dirs(
+        &workspace.dir,
+        &workspace.repos,
+    )
+    .filter(|dir| !dir.starts_with(cwd) && seen.insert(dir.clone()))
+    .collect()
 }
 
 struct AcpWatcher {
@@ -1035,12 +1033,14 @@ struct Process {
 
 impl ChatProcess for Process {
     fn send(&self, command: HarnessCommand) -> Result<(), String> {
-        if matches!(command, HarnessCommand::CloseTab) {
-            self.snapshots_closed.cancel();
-        }
         self.commands
             .send((command, None))
             .map_err(|_| "ACP provider has exited".into())
+    }
+
+    fn close_tab(&self) -> Result<(), String> {
+        self.snapshots_closed.cancel();
+        self.send(HarnessCommand::CloseTab)
     }
 
     fn send_answer(

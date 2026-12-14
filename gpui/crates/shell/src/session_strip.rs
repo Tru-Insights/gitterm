@@ -34,7 +34,6 @@ pub struct TaskContext {
 }
 #[derive(Clone, Debug)]
 pub struct Input {
-    pub new_session_notice: Option<String>,
     pub workspace: Option<WorkspaceId>,
     pub workspace_name: String,
     pub workspace_color: WorkspaceColor,
@@ -213,12 +212,10 @@ impl Input {
         }
     }
     pub fn new_session(&self) -> Option<Outcome> {
-        self.workspace
-            .filter(|_| self.new_session_notice.is_none())
-            .map(|workspace| Outcome::NewSession {
-                workspace,
-                task: self.task.as_ref().map(|t| t.id.clone()),
-            })
+        self.workspace.map(|workspace| Outcome::NewSession {
+            workspace,
+            task: self.task.as_ref().map(|t| t.id.clone()),
+        })
     }
     pub fn close_workspace(&self) -> Option<Outcome> {
         self.workspace
@@ -507,14 +504,7 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
                 .min_w_0()
                 .items_center()
                 .child(tabs)
-                .children(new_session)
-                .children(input.new_session_notice.clone().map(|notice| {
-                    div()
-                        .px_2()
-                        .text_sm()
-                        .text_color(rgb(c.muted))
-                        .child(notice)
-                })),
+                .children(new_session),
         )
         .child(metadata)
 }
@@ -540,7 +530,6 @@ mod tests {
     }
     fn input() -> Input {
         Input {
-            new_session_notice: None,
             workspace: Some(WorkspaceId::fixture(1)),
             workspace_name: "GitTerm".into(),
             workspace_color: WorkspaceColor::Lavender,

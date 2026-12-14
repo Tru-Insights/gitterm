@@ -205,6 +205,13 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
         panic!("legacy ACP chat should open live");
     };
     let id = attachment.chat.chat_id().to_owned();
+    let mut claude = host.records.lock().unwrap()[&id].start.clone();
+    claude.workspace_uid = Some(WORKSPACE.into());
+    let Err(error) = host.open_durable(claude, None, None, false, &desktop, true) else {
+        panic!("Claude opened an ACP-owned session UID");
+    };
+    assert_eq!(error.code(), tonic::Code::AlreadyExists);
+
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = attachment.live.recv().await.unwrap();

@@ -314,8 +314,11 @@ impl ChatPane {
         self.attach_runtime(
             OwnedRuntime {
                 session,
+                #[cfg(test)]
                 _lease: None,
                 _conversation: Some(claim),
+                #[cfg(unix)]
+                _preview_agent: None,
             },
             rx,
             cx,
@@ -325,17 +328,20 @@ impl ChatPane {
 }
 
 pub(super) fn acp_binding(cx: &gpui::App) -> Result<super::remote::Binding> {
-    if let Some((binding, commands)) = cx
-        .try_global::<crate::local_agent::Access>()
-        .and_then(|access| access.0.as_ref())
-        && commands
-            .upgrade()
-            .is_some_and(|commands| !commands.is_closed())
-    {
-        return Ok(binding.clone());
+    if let Some(binding) = crate::local_agent::ready_binding(cx) {
+        return Ok(binding);
     }
     #[cfg(not(test))]
-    return crate::local_agent::saved_binding().map_err(anyhow::Error::msg);
+    {
+        let home = dirs::home_dir().context("Local agent home is unavailable")?;
+        Ok(super::remote::Binding {
+            agent_local: true,
+            tools_workspace: None,
+            agent: crate::local_agent::agent_under(&home).map_err(anyhow::Error::msg)?,
+            client: Arc::new(crate::remote_client::AgentClient),
+            running_chats: Default::default(),
+        })
+    }
     #[cfg(test)]
     anyhow::bail!("The owning GitTerm agent is unavailable")
 }

@@ -15,6 +15,7 @@ thread_local! {
 
 
     pub(super) static ATTENTION: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RUNTIME_APPLY_TIME: Cell<Option<Duration>> = const { Cell::new(None) };
     pub(super) static TASK_INPUTS: Cell<usize> = const { Cell::new(0) };
     pub(super) static PREPARES: Cell<usize> = const { Cell::new(0) };
     pub(super) static SPINES: Cell<usize> = const { Cell::new(0) };
@@ -423,51 +424,78 @@ fn chat_notify_projection_budget_and_legacy_inputs(cx: &mut TestAppContext) {
             "all three chrome Inputs match the old projection"
         );
     });
+    use gitterm_core::chat::{runtime::RuntimeEvent, state::AgentEvent, types::HarnessEvent};
+    let events = chat.update(cx, |chat, cx| chat.live_claude_event_fixture(cx));
+    events
+        .send(RuntimeEvent::Harness(HarnessEvent::Ready {
+            session_id: None,
+            permission_mode: None,
+            models: vec![],
+            modes: vec![],
+            commands: vec![],
+        }))
+        .unwrap();
+    events
+        .send(RuntimeEvent::Harness(HarnessEvent::TurnStarted {
+            session_id: None,
+            model: None,
+        }))
+        .unwrap();
+    cx.run_until_parked();
+    h2_tests::draw(cx);
+    assert!(chat.read_with(cx, |chat, _| chat.conversation_events().len()) >= 10_000);
+    let notifications = Rc::new(Cell::new(0));
+    let _observed = cx.update(|_, cx| {
+        let notifications = notifications.clone();
+        cx.observe(&chat, move |_, _| {
+            notifications.set(notifications.get() + 1)
+        })
+    });
     DELEGATION_SCANS.set(0);
     TASK_PATH_REBUILDS.set(0);
     idle_redraw_tests::DIRECTORY_SCANS.set(0);
     ATTENTION.set(0);
     let resolves = REPO_KEY_RESOLVES.get();
-    for _ in 0..100 {
-        chat.update(cx, |_, cx| cx.notify());
-        h2_tests::draw(cx);
-        // Demand every consumer even if a headless frame clips a region.
-        shell.read_with(cx, |shell, cx| {
-            let attention = shell.chrome.attention(shell, cx);
-            let _ = shell.spine_input_with_attention(cx, &attention);
-            let _ = shell.strip_input_with_attention(cx, &attention);
-            let _ = shell.chrome.bar_input(shell, cx);
-            let _ = shell.bottom_repos(cx);
-        });
+    RUNTIME_APPLY_TIME.set(Some(Duration::ZERO));
+    let started = Instant::now();
+    for _ in 0..6400 {
+        events
+            .send(RuntimeEvent::Harness(HarnessEvent::TextDelta(
+                "delta ".into(),
+            )))
+            .unwrap();
     }
-    assert_eq!(
-        DELEGATION_SCANS.get(),
-        100,
-        "one delegation pass per invalidation"
+    cx.run_until_parked();
+    let drain_elapsed = started.elapsed();
+    let apply_elapsed = RUNTIME_APPLY_TIME.take().unwrap();
+    assert!(!apply_elapsed.is_zero());
+    let draw_started = Instant::now();
+    h2_tests::draw(cx);
+    let draw_elapsed = draw_started.elapsed();
+    let streamed_bytes = chat.read_with(cx, |chat, _| {
+        chat.conversation_events()
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Harness(HarnessEvent::TextDelta(text)) => Some(text.len()),
+                _ => None,
+            })
+            .sum::<usize>()
+    });
+    assert_eq!(streamed_bytes, 6400 * "delta ".len());
+    assert!(
+        (1..=100).contains(&notifications.get()),
+        "one notification per input batch"
     );
-    assert_eq!(
-        ATTENTION.get(),
-        7100,
-        "one live attention projection per pane per invalidation"
-    );
-    assert_eq!(TASK_PATH_REBUILDS.get(), 0, "unchanged store revision");
-    assert_eq!(
-        REPO_KEY_RESOLVES.get(),
-        resolves,
-        "render never resolves repo keys"
-    );
-    assert_eq!(
-        idle_redraw_tests::DIRECTORY_SCANS.get(),
-        100,
-        "retain the notification counter"
-    );
+    assert_eq!(DELEGATION_SCANS.get(), 0);
+    assert_eq!(ATTENTION.get(), 0);
+    assert_eq!(TASK_PATH_REBUILDS.get(), 0);
+    assert_eq!(REPO_KEY_RESOLVES.get(), resolves);
+    assert_eq!(idle_redraw_tests::DIRECTORY_SCANS.get(), 0);
     eprintln!(
-        "100 chat notifies: delegation_scans={}, live_attention={}, task_path_rebuilds={}, repo_key_resolves={}, directory_scans={}",
-        DELEGATION_SCANS.get(),
-        ATTENTION.get(),
-        TASK_PATH_REBUILDS.get(),
-        REPO_KEY_RESOLVES.get() - resolves,
-        idle_redraw_tests::DIRECTORY_SCANS.get()
+        "6400 live Claude events at 71 panes: {apply_elapsed:?} applying events ({:?} per event), {drain_elapsed:?} draining the GPUI executor, {draw_elapsed:?} final draw, {} chat notifications, {} shared attention projections",
+        apply_elapsed / 6400,
+        notifications.get(),
+        ATTENTION.get()
     );
     // A real store revision must rebuild task identities; a rail-only path
     // change reuses those task inputs but still resolves the changed path set.

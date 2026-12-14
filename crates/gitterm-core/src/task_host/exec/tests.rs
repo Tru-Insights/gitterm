@@ -1013,7 +1013,7 @@ async fn executor_preview_store_symlink_swap_is_refused() {
     let moved = f.root.parent().unwrap().join("moved-state");
     std::fs::rename(&f.root, &moved).unwrap();
     std::os::unix::fs::symlink(&outside, &f.root).unwrap();
-    let error = f.executor.writable_store().err().unwrap();
+    let error = f.executor.writable_store().map(drop).unwrap_err();
     assert!(error.contains("task store"), "{error}");
     assert!(!outside.join("tasks.json").exists());
 }

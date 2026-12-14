@@ -240,7 +240,7 @@ async fn production_launch_child() {
         .unwrap();
     assert_eq!(
         config.snapshot_facts_dir,
-        Some(gitterm::chat_facts::facts_dir(&root.join("desktop")))
+        Some(gitterm::chat_facts::facts_dir(&root.join("desktop")).into())
     );
     assert_eq!(config.wire_log_dir, full.then(|| root.join("wire")));
     if case == "content" {
