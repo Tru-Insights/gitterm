@@ -647,7 +647,7 @@ impl TaskHostOwner {
         self.agent.identities.get(uid).cloned()
     }
 
-    pub(super) fn submit_to_agent(&mut self, submission: &Submission, cx: &mut App) -> bool {
+    pub(crate) fn submit_to_agent(&mut self, submission: &Submission, cx: &mut App) -> bool {
         let Some(recipient) = self.agent_recipient(submission.tab_id) else {
             return self.register_agent_delivery_target(submission, cx);
         };
@@ -679,7 +679,14 @@ impl TaskHostOwner {
             return false;
         }
         let uid = chat.target().session_uid;
-        if self.agent.pending_opens.contains_key(&uid) {
+        if let Some(pending) = self.agent.pending_opens.get(&uid) {
+            if pending.delivery != submission.delivery || pending.tab_id != submission.tab_id {
+                self.host.delivery_completed(
+                    submission.tab_id,
+                    submission.delivery,
+                    DeliveryCompletion::Rejected,
+                );
+            }
             return true;
         }
         let result = pane.update(cx, |pane, cx| pane.open_local_agent_for_delivery(cx));
@@ -699,6 +706,11 @@ impl TaskHostOwner {
             }
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_agent_open(&self, uid: &str) -> bool {
+        self.agent.pending_opens.contains_key(uid)
     }
 
     pub(crate) fn agent_delivery_open_failed(&mut self, uid: &str) {

@@ -477,6 +477,23 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                     StreamEnd::Lost(error) => error,
                 },
                 Err(e) if e.is_not_found() => {
+                    if self.durable_open && !self.attached_once && self.chat_id.is_some() {
+                        while let Ok(command) = self.commands.try_recv() {
+                            self.remember_shutdown(&command);
+                            self.queued.push_back(command);
+                        }
+                        // Retry a send after an unconfirmed provider released its
+                        // reservation. Attaching just to stop a chat must not launch it.
+                        if self.shutdown_requested.is_none()
+                            && self
+                                .queued
+                                .iter()
+                                .any(|cmd| matches!(cmd, HarnessCommand::SendUserMessage(_)))
+                        {
+                            self.chat_id = None;
+                            continue;
+                        }
+                    }
                     if self.handle_dropped {
                         remote_log(&format!("{}: the chat has already stopped", self.remote));
                         return;
@@ -601,10 +618,11 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
         out_tx: &mpsc::UnboundedSender<String>,
         cmd: HarnessCommand,
     ) -> bool {
-        if self.read_only_reason.is_some()
-            && !matches!(cmd, HarnessCommand::Shutdown | HarnessCommand::CloseTab)
-        {
-            return true;
+        if !matches!(cmd, HarnessCommand::Shutdown | HarnessCommand::CloseTab) {
+            if let Some(reason) = &self.read_only_reason {
+                let _ = self.events.send(HarnessEvent::Error(reason.clone()));
+                return true;
+            }
         }
         self.remember_shutdown(&cmd);
         match serde_json::to_string(&cmd) {

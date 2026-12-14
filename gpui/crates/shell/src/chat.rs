@@ -495,6 +495,8 @@ pub(crate) struct ChatPane {
     durable_open_saved: bool,
     attach_after_save: bool,
     agent_delivery_after_save: bool,
+    send_after_save: Option<(ChatIntent, gitterm_core::chat_facts::runtime::PromptSource)>,
+    discarding_unconfirmed_launch: bool,
     #[cfg(unix)]
     preview_start: Option<gpui::Task<()>>,
     durable_open_save: Option<gpui::Task<()>>,
@@ -669,6 +671,8 @@ impl ChatPane {
             durable_open_saved: false,
             attach_after_save: false,
             agent_delivery_after_save: false,
+            send_after_save: None,
+            discarding_unconfirmed_launch: false,
             #[cfg(unix)]
             preview_start: None,
             durable_open_save: None,
@@ -887,12 +891,22 @@ impl ChatPane {
         if (self.durable_host_workspace_uid().is_some()
             || (self.is_agent_local() && self.live_tab.is_some()))
             && !self.durable_open_saved
-            && matches!(&intent, ChatIntent::Send { .. })
+            && let ChatIntent::Send { text, images } = &intent
         {
-            return match self.save_durable_open(cx) {
-                Ok(()) => Receipt::rejected("Saving Claude tab…"),
-                Err(error) => Receipt::rejected(format!("Save Claude tab: {error:#}")),
-            };
+            if text.trim().is_empty() && images.is_empty() {
+                return Receipt::rejected("The prompt is empty");
+            }
+            if let Err(error) = gitterm_core::chat::types::validate_images(images) {
+                return Receipt::rejected(error);
+            }
+            if self.send_after_save.is_some() {
+                return Receipt::rejected("A prompt is already waiting for the tab to save");
+            }
+            if let Err(error) = self.save_durable_open(cx) {
+                return Receipt::rejected(format!("Save Claude tab: {error:#}"));
+            }
+            self.send_after_save = Some((intent, source));
+            return Receipt::channel_accepted();
         }
         if self.deferred_live.is_some()
             && self.controller.runtime.is_none()
@@ -1219,6 +1233,8 @@ impl ChatPane {
             durable_open_saved: false,
             attach_after_save: false,
             agent_delivery_after_save: false,
+            send_after_save: None,
+            discarding_unconfirmed_launch: false,
             #[cfg(unix)]
             preview_start: None,
             durable_open_save: None,
@@ -1452,6 +1468,7 @@ impl ChatPane {
             self.host_delivery_closing = false;
             return false;
         }
+        self.agent_delivery_open_failed(cx);
         if !agent_owns_recorder {
             self.cleanup_turn_snapshots(cx);
         }
@@ -1461,6 +1478,28 @@ impl ChatPane {
         cx.notify();
         true
     }
+    fn stop_agent_chat(&mut self, cx: &mut Context<Self>) {
+        if let Some(runtime) = &self.controller.runtime {
+            // Let the stream deliver the final exit and keep the launch policy
+            // so the composer can continue the same chat on its next send.
+            if let Err(error) = runtime.send(gitterm_core::chat::types::HarnessCommand::Shutdown) {
+                self.show_notice(format!("Stop Claude chat: {error}"), cx);
+            }
+        } else {
+            if let Err(error) = self.stop_restoring_remote() {
+                self.show_notice(format!("Stop Claude chat: {error:#}"), cx);
+                return;
+            }
+            self.attach_after_save = false;
+            self.agent_delivery_after_save = false;
+            self.agent_delivery_open_failed(cx);
+            if self.send_after_save.take().is_some() {
+                self.failed_agent_open = Some("Chat stopped before sending".into());
+                cx.notify();
+            }
+        }
+    }
+
     /// Explicit Stop also stops remote chats; app quit only detaches them.
     /// Snapshot deletion belongs to Close/Done, not process teardown.
     pub(crate) fn stop_runtime(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1473,6 +1512,9 @@ impl ChatPane {
             self.show_notice(format!("Stop restoring remote chat: {error:#}"), cx);
             return false;
         }
+        self.send_after_save = None;
+        self.agent_delivery_after_save = false;
+        self.attach_after_save = false;
         self.deferred_live = None;
         self.deferred_history = None;
         self._history_load = None;
@@ -1611,6 +1653,22 @@ impl ChatPane {
                 host.agent_delivery_open_failed(&self.saved.uid)
             });
         }
+    }
+
+    fn discard_unconfirmed_launch(&mut self, cx: &mut Context<Self>) {
+        let Some(runtime) = self.controller.runtime.as_ref() else {
+            return;
+        };
+        match runtime.send(gitterm_core::chat::types::HarnessCommand::Shutdown) {
+            Ok(()) => self.discarding_unconfirmed_launch = true,
+            Err(error) => self.show_notice(format!("Discard Claude launch: {error}"), cx),
+        }
+    }
+
+    fn retry_legacy_resume(&mut self, cx: &mut Context<Self>) {
+        self.detach_remote_runtime();
+        self.shutdown_runtime(cx);
+        self.attach_running_remote(cx);
     }
 
     pub(crate) fn receive_runtime_event(
@@ -1822,6 +1880,20 @@ impl ChatPane {
         }
         if exited {
             self.agent_delivery_open_failed(cx);
+            if std::mem::take(&mut self.discarding_unconfirmed_launch) {
+                self.resume_error = None;
+                self.rejected_agent_open = false;
+                self.show_notice("Unconfirmed Claude launch discarded".into(), cx);
+            }
+            if self.is_agent_local()
+                && self.saved.session_id.is_none()
+                && self.resume_error.is_none()
+                && let Some(tab) = self.live_tab.as_mut()
+                && tab.tab.extra.remove(crate::local_agent::CHAT_ID).is_some()
+                && let Err(error) = self.persist_live_tab(cx)
+            {
+                self.show_notice(format!("Save cleared Claude launch: {error:#}"), cx);
+            }
             self.shutdown_runtime(cx);
             if matches!(
                 self.controller.config.backend(),
@@ -2381,7 +2453,7 @@ impl Render for ChatPane {
                     gpui_component::button::Button::new("stop-agent-chat")
                         .label("Stop chat")
                         .on_click(cx.listener(|pane, _, _, cx| {
-                            pane.stop_runtime(cx);
+                            pane.stop_agent_chat(cx);
                         })),
                 )
             }))
@@ -2391,12 +2463,28 @@ impl Render for ChatPane {
                     .id("resume-failure-recovery")
                     .debug_selector(|| "resume-failure-recovery".into())
                     .p_2()
-                    .child(
-                        gpui_component::button::Button::new("start-fresh-chat")
+                    .child(match self.resume_error.as_deref() {
+                        Some(gitterm_core::remote::phone::claude_chats::UNCONFIRMED_LAUNCH) => {
+                            gpui_component::button::Button::new("discard-unconfirmed-launch")
+                                .label("Discard unconfirmed launch")
+                                .on_click(
+                                    cx.listener(|pane, _, _, cx| {
+                                        pane.discard_unconfirmed_launch(cx)
+                                    }),
+                                )
+                        }
+                        Some(gitterm_core::remote::phone::claude_chats::ICED_RESUME_BLOCKED) => {
+                            gpui_component::button::Button::new("retry-legacy-resume")
+                                .label("Retry after closing Iced")
+                                .on_click(
+                                    cx.listener(|pane, _, _, cx| pane.retry_legacy_resume(cx)),
+                                )
+                        }
+                        _ => gpui_component::button::Button::new("start-fresh-chat")
                             .debug_selector(|| "start-fresh-chat".into())
                             .label("Start a fresh chat here")
                             .on_click(cx.listener(|pane, _, _, cx| pane.fresh_chat(cx))),
-                    )
+                    })
             }))
     }
 }

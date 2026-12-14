@@ -310,7 +310,7 @@ fn live_delivery_restores_unstarted_background_parent_without_selecting_it(
     if child("live_delivery_restores_unstarted_background_parent_without_selecting_it") {
         return;
     }
-    deliver_to_restored_unstarted_parent(false, false, cx);
+    deliver_to_restored_unstarted_parent(false, false, false, cx);
 }
 
 #[gpui::test]
@@ -319,7 +319,7 @@ fn live_card_send_launches_restored_unstarted_parent(cx: &mut TestAppContext) {
     if child("live_card_send_launches_restored_unstarted_parent") {
         return;
     }
-    deliver_to_restored_unstarted_parent(true, false, cx);
+    deliver_to_restored_unstarted_parent(true, false, false, cx);
 }
 
 #[gpui::test]
@@ -328,10 +328,19 @@ fn safe_mode_keeps_held_restored_parent_result_undelivered(cx: &mut TestAppConte
     if child("safe_mode_keeps_held_restored_parent_result_undelivered") {
         return;
     }
-    deliver_to_restored_unstarted_parent(false, true, cx);
+    deliver_to_restored_unstarted_parent(false, true, false, cx);
 }
 
-fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestAppContext) {
+#[gpui::test]
+fn closing_agent_pane_during_save_releases_delivery_reservations(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("closing_agent_pane_during_save_releases_delivery_reservations") {
+        return;
+    }
+    deliver_to_restored_unstarted_parent(true, false, true, cx);
+}
+
+fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_save: bool, cx: &mut TestAppContext) {
     let mut d = LiveDelivery::new(cx);
     let mut result = d.completed_result("background-restart");
     result.parent.chat_session_id = None;
@@ -435,6 +444,37 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
             assert!(owner.host().delivery_held(tab, "background-restart"));
         }
     });
+    if close_during_save {
+        let uid = pane.read_with(cx, |pane, _| pane.target().session_uid);
+        let mut idle = chats.clone();
+        idle[0].streaming = false;
+        let reserve = |owner: &mut TaskHostOwner| {
+            owner.host_mut().send_delegation(&idle, tab, "background-restart", &[], true)
+                .into_iter().find_map(|effect| match effect {
+                    DeliveryEffect::Submit(submission) => Some(submission),
+                    _ => None,
+                }).expect("reserve delivery")
+        };
+        d.owner.update(cx, |owner, cx| {
+            let first = reserve(owner);
+            assert!(owner.submit_to_agent(&first, cx));
+            assert!(owner.test_pending_agent_open(&uid));
+            // The core can issue a replacement reservation before the old
+            // open has finished. The frontend must complete that replacement.
+            assert_eq!(
+                owner.host_mut().delivery_completed(tab, first.delivery, DeliveryCompletion::Rejected),
+                DeliveryReceipt::NotSubmitted
+            );
+            let second = reserve(owner);
+            assert!(owner.submit_to_agent(&second, cx));
+            assert!(!owner.host().delivery_pending(tab, second.delivery));
+        });
+        assert!(pane.update(cx, |pane, cx| pane.close(cx)));
+        assert!(!d.owner.read_with(cx, |owner, _| owner.test_pending_agent_open(&uid)));
+        assert!(!d.record("background-restart", cx).is_delivered());
+        d.stop(cx);
+        return;
+    }
     if manual {
         d.owner.update(cx, |owner, cx| {
             owner.card_action(

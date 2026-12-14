@@ -17,7 +17,7 @@
 //! raised while nobody was watching can still be answered.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -140,6 +140,7 @@ impl EventBuffer {
 pub trait ChatProcess: Send + Sync {
     fn start(&self) {}
     fn set_launch_allowed(&self, _allowed: bool, _without_tools: bool) {}
+    fn set_snapshots(&self, _snapshots: crate::harness::claude::ClaudeSnapshots) {}
     fn send(&self, command: HarnessCommand) -> Result<(), String>;
     fn close_tab(&self) -> Result<(), String> {
         self.send(HarnessCommand::Shutdown)
@@ -241,6 +242,12 @@ impl ChatProcess for LazyProcess {
     ) -> Result<(), String> {
         self.send_queued(command, Some(correlation))
     }
+    fn set_snapshots(&self, snapshots: crate::harness::claude::ClaudeSnapshots) {
+        if let Some((config, _, _)) = self.launch.lock().expect("lazy launch poisoned").as_mut() {
+            config.snapshot_facts_dir = Some(snapshots);
+        }
+    }
+
     fn set_launch_allowed(&self, allowed: bool, without_tools: bool) {
         {
             let inner = self.inner.lock().expect("lazy process poisoned");
@@ -377,8 +384,9 @@ pub struct ChatOpened {
     pub read_only_reason: Option<String>,
 }
 
-pub const UNFENCED_RESUME: &str =
-    "This Claude session may be open in an older GitTerm; quit it, then reopen";
+pub const ICED_RESUME_BLOCKED: &str = "Close the old GitTerm (Iced) to continue this chat here";
+pub const UNCONFIRMED_LAUNCH: &str =
+    "Claude launch identity was not confirmed; this session requires recovery";
 
 /// Events still in force, kept outside the replay buffer.
 #[derive(Default)]
@@ -517,7 +525,7 @@ pub struct Chat {
     // An anonymous chat may adopt its saved identity without replacing the runtime.
     metadata: OnceLock<ChatMetadata>,
     durable: AtomicBool,
-    resume_requires_fence: bool,
+    read_only: Mutex<Option<&'static str>>,
     command_gate: Mutex<()>,
     created: SystemTime,
     process: Box<dyn ChatProcess>,
@@ -546,7 +554,7 @@ impl Chat {
             cwd: cwd.into(),
             metadata: OnceLock::new(),
             durable: AtomicBool::new(false),
-            resume_requires_fence: false,
+            read_only: Mutex::new(None),
             command_gate: Mutex::new(()),
             created: now,
             process: Box::new(HostProcess),
@@ -594,14 +602,39 @@ impl Chat {
         self.lock().standing.ready.is_some()
     }
 
+    pub fn read_only_reason(&self) -> Option<&'static str> {
+        *self
+            .read_only
+            .lock()
+            .expect("chat read-only state poisoned")
+    }
+
+    pub fn allow_legacy_resume(&self) {
+        let mut read_only = self
+            .read_only
+            .lock()
+            .expect("chat read-only state poisoned");
+        if *read_only == Some(ICED_RESUME_BLOCKED) {
+            *read_only = None;
+        }
+    }
+
     pub fn require_durable_identity(&self) {
         self.durable.store(true, Ordering::Release);
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
     }
 
     pub fn workspace(&self) -> &str {
         self.metadata
             .get()
             .map_or("", |metadata| &metadata.workspace)
+    }
+
+    pub fn set_snapshots(&self, snapshots: crate::harness::claude::ClaudeSnapshots) {
+        self.process.set_snapshots(snapshots);
     }
 
     pub fn set_launch_allowed(&self, allowed: bool, without_tools: bool) {
@@ -655,8 +688,8 @@ impl Chat {
         if self.durable.load(Ordering::Acquire)
             && !matches!(command, HarnessCommand::Shutdown | HarnessCommand::CloseTab)
         {
-            if self.resume_requires_fence {
-                return Err(UNFENCED_RESUME.into());
+            if let Some(reason) = self.read_only_reason() {
+                return Err(reason.into());
             }
             let state = self.lock();
             if state.exited || state.stopping {
@@ -752,8 +785,8 @@ impl Chat {
             .lock()
             .expect("chat command gate poisoned");
         let (tx, rx) = oneshot::channel();
-        if self.resume_requires_fence {
-            let _ = tx.send(DeliveryOutcome::Rejected(UNFENCED_RESUME.into()));
+        if let Some(reason) = self.read_only_reason() {
+            let _ = tx.send(DeliveryOutcome::Rejected(reason.into()));
             return (false, rx);
         }
         let mut state = self.lock();
@@ -956,16 +989,17 @@ impl Chat {
         let redelivered = state.standing.through(covered);
         state.attached += 1;
         state.last_activity = (self.clock)();
+        let read_only_reason = self.read_only_reason();
         let opened = ChatOpened {
             chat_id: self.chat_id.clone(),
             attached,
             claude_session_id: state.claude_session_id.clone(),
             head_seq: head,
             gap,
-            read_only_reason: self.resume_requires_fence.then(|| UNFENCED_RESUME.into()),
+            read_only_reason: read_only_reason.map(str::to_owned),
         };
         drop(state);
-        if start && !self.resume_requires_fence {
+        if start && read_only_reason.is_none() {
             self.process.start();
         }
         Some(ChatAttachment {
@@ -1137,8 +1171,7 @@ impl ClaudeChatRegistry {
             uuid::Uuid::new_v4().to_string(),
             config,
             None,
-            None,
-            false,
+            (None, false, None),
         );
         chat.attach(after_seq, false).expect("new chat")
     }
@@ -1198,8 +1231,7 @@ impl ClaudeChatRegistry {
             uuid::Uuid::new_v4().to_string(),
             config,
             Some(metadata),
-            Some(allowed),
-            false,
+            (Some(allowed), false, None),
         );
         Ok(chat.attach(after_seq, false).expect("new chat"))
     }
@@ -1212,7 +1244,7 @@ impl ClaudeChatRegistry {
         metadata: ChatMetadata,
         allowed: bool,
     ) -> Result<(), String> {
-        self.restore(chat_id, config, metadata, allowed, false)
+        self.restore(chat_id, config, metadata, allowed, false, None)
     }
 
     /// A durable registration attaches without requesting a provider launch.
@@ -1222,8 +1254,9 @@ impl ClaudeChatRegistry {
         config: ClaudeSessionConfig,
         metadata: ChatMetadata,
         allowed: bool,
+        read_only: Option<&'static str>,
     ) -> Result<(), String> {
-        self.restore(chat_id, config, metadata, allowed, true)
+        self.restore(chat_id, config, metadata, allowed, true, read_only)
     }
 
     fn restore(
@@ -1233,6 +1266,7 @@ impl ClaudeChatRegistry {
         metadata: ChatMetadata,
         allowed: bool,
         durable: bool,
+        read_only: Option<&'static str>,
     ) -> Result<(), String> {
         let mut chats = self.lock();
         if chats.contains_key(&chat_id)
@@ -1250,8 +1284,7 @@ impl ClaudeChatRegistry {
             chat_id,
             config,
             Some(metadata),
-            Some(allowed),
-            durable,
+            (Some(allowed), durable, read_only),
         );
         Ok(())
     }
@@ -1262,9 +1295,9 @@ impl ClaudeChatRegistry {
         chat_id: String,
         config: ClaudeSessionConfig,
         metadata: Option<ChatMetadata>,
-        lazy: Option<bool>,
-        durable: bool,
+        launch: (Option<bool>, bool, Option<&'static str>),
     ) -> Arc<Chat> {
+        let (lazy, durable, read_only) = launch;
         eprintln!(
             "[agent] claude_chat {chat_id}: starting claude in {} (model {:?}, mode {}, resume {:?})",
             config.cwd.display(),
@@ -1276,7 +1309,6 @@ impl ClaudeChatRegistry {
         // A resumed session keeps its id, so it is known from the start
         // and a second start for it attaches even before Claude answers.
         let claude_session_id = config.resume.clone();
-        let resume_requires_fence = durable && claude_session_id.is_some();
         let (process, events) = if let Some(allowed) = lazy {
             let (tx, rx) = mpsc::unbounded_channel();
             (
@@ -1302,7 +1334,7 @@ impl ClaudeChatRegistry {
             cwd,
             metadata: metadata.map_or_else(OnceLock::new, OnceLock::from),
             durable: AtomicBool::new(durable),
-            resume_requires_fence,
+            read_only: Mutex::new(read_only),
             command_gate: Mutex::new(()),
             created: now,
             process,
@@ -1345,10 +1377,11 @@ impl ClaudeChatRegistry {
         &self,
         chat_id: &str,
         after_seq: Option<u64>,
+        attached: bool,
         launch: bool,
     ) -> Option<ChatAttachment> {
         let chat = self.lock().get(chat_id).cloned()?;
-        chat.attach_with_identity(after_seq, false, None, launch)
+        chat.attach_with_identity(after_seq, attached, None, launch)
     }
 
     pub fn get(&self, chat_id: &str) -> Option<Arc<Chat>> {

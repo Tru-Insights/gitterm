@@ -310,11 +310,24 @@ impl ChatPane {
                             } else if std::mem::take(&mut pane.attach_after_save) {
                                 pane.attach_running_remote(cx);
                             }
+                            if let Some((intent, source)) = pane.send_after_save.take()
+                                && let gitterm_gpui_chat::adapter::ReceiptState::Rejected(reason) =
+                                    pane.dispatch_from(intent, source, None, cx).state
+                            {
+                                pane.failed_agent_open = Some(reason);
+                                cx.notify();
+                            }
                         }
                         Err(error) => {
                             pane.agent_delivery_after_save = false;
                             pane.agent_delivery_open_failed(cx);
-                            pane.show_notice(format!("Save Claude tab: {error}"), cx);
+                            let reason = format!("Save Claude tab: {error}");
+                            if pane.send_after_save.take().is_some() {
+                                pane.failed_agent_open = Some(reason);
+                                cx.notify();
+                            } else {
+                                pane.show_notice(reason, cx);
+                            }
                         }
                     }
                 }

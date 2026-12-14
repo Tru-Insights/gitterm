@@ -72,6 +72,12 @@ impl Receipt {
                     ReceiptState::Resolved => false,
                 })
     }
+    pub fn channel_accepted() -> Self {
+        Self {
+            id: AttemptId(NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)),
+            state: ReceiptState::ChannelAccepted,
+        }
+    }
     pub fn rejected(error: impl Into<String>) -> Self {
         Self {
             id: AttemptId(NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)),

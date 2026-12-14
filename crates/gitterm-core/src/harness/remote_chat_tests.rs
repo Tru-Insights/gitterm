@@ -694,6 +694,10 @@ fn durable_remote_open_preserves_the_fenced_resume_reason() {
     let (commands, mut writes) = mpsc::unbounded_channel();
     assert!(link.send_command(&commands, HarnessCommand::SendUserMessage("draft".into())));
     assert!(writes.try_recv().is_err());
+    assert_eq!(
+        events.try_recv().unwrap(),
+        HarnessEvent::Error("ownership fence required".into())
+    );
     assert!(link.send_command(&commands, HarnessCommand::CloseTab));
     assert_eq!(
         serde_json::from_str::<HarnessCommand>(&writes.try_recv().unwrap()).unwrap(),

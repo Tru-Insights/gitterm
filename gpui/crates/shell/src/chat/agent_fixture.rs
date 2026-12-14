@@ -107,8 +107,15 @@ pub(super) fn fixture_binary() -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| project.join("target"));
+    if let Some(path) = std::env::var_os("GITTERM_V6_FIXTURE_AGENT").map(PathBuf::from) {
+        assert!(
+            path.is_absolute() && path.is_file(),
+            "Invalid GITTERM_V6_FIXTURE_AGENT: {}",
+            path.display()
+        );
+        return path;
+    }
     [
-        std::env::var_os("GITTERM_V6_FIXTURE_AGENT").map(PathBuf::from),
         Some(target.join("debug/gitterm-v6-agent")),
         Some(project.join("target/release/gitterm-v6-agent")),
     ]
@@ -142,3 +149,21 @@ pub(crate) struct AgentFixtureOwner {
     pub(crate) _process: AgentFixture,
 }
 impl gpui::Global for AgentFixtureOwner {}
+
+#[test]
+fn ci_builds_the_root_agent_before_the_gpui_fixture_suite() {
+    let workflow = include_str!("../../../../../.github/workflows/ci.yml");
+    let (_, steps) = workflow
+        .split_once("- name: GPUI tests (macOS only)")
+        .unwrap();
+    let build = steps
+        .find("scripts/cargo.sh build --locked --bin gitterm-v6-agent")
+        .unwrap();
+    let fixture = steps
+        .find(r#"GITTERM_V6_FIXTURE_AGENT="$PWD/target/debug/gitterm-v6-agent""#)
+        .unwrap();
+    let test = steps
+        .find("scripts/cargo.sh test --manifest-path gpui/Cargo.toml")
+        .unwrap();
+    assert!(build < fixture && fixture < test);
+}

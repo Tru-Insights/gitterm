@@ -379,8 +379,39 @@ fn tru274_first_provider_ack_confirms_mounted_live_chat(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
-fn row26_exit_preserves_history_and_refuses_unfenced_resume(cx: &mut gpui::TestAppContext) {
-    if isolated("row26_exit_preserves_history_and_refuses_unfenced_resume") {
+fn first_live_send_waits_for_durable_save_then_dispatches(cx: &mut gpui::TestAppContext) {
+    if isolated("first_live_send_waits_for_durable_save_then_dispatches") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    repo();
+    let (shell, _host, cx) = shell(cx);
+    let pane = active(&shell, cx);
+    pane.update(cx, |pane, cx| {
+        pane.durable_open_saved = false;
+        let receipt = pane.submit_prompt("Send while saving".into(), cx);
+        assert_eq!(
+            receipt.state,
+            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+        );
+        assert!(pane.send_after_save.is_some());
+        assert!(pane.controller.runtime.is_none());
+    });
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| {
+            pane.user_prompts().len() == 1 && !pane.is_working()
+        })
+    });
+    pane.update(cx, |pane, cx| {
+        assert!(pane.durable_open_saved);
+        assert!(pane.send_after_save.is_none());
+        assert!(pane.close(cx));
+    });
+}
+
+#[gpui::test]
+fn row26_exit_preserves_history_and_resumes_owned_chat(cx: &mut gpui::TestAppContext) {
+    if isolated("row26_exit_preserves_history_and_resumes_owned_chat") {
         return;
     }
     let _cleanup = crate::test_app::Cleanup::new(cx);
@@ -429,9 +460,12 @@ fn row26_exit_preserves_history_and_refuses_unfenced_resume(cx: &mut gpui::TestA
             gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
         );
     });
-    wait(cx, |cx| pane.read_with(cx, |p, _| p.resume_error.is_some()));
-    assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "1");
+    wait(cx, |cx| {
+        pane.read_with(cx, |p, _| p.user_prompts().len() == 2 && !p.is_working())
+    });
+    assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "2");
     pane.update(cx, |pane, cx| {
+        assert!(pane.resume_error.is_none(), "{:?}", pane.resume_error);
         assert_eq!(pane.saved.uid, uid);
         assert_eq!(
             pane.saved.session_id.as_deref(),
@@ -447,6 +481,22 @@ fn row26_exit_preserves_history_and_refuses_unfenced_resume(cx: &mut gpui::TestA
             matches!(event, AgentEvent::Harness(HarnessEvent::TextDelta(text)) if text == "stale")
         }));
     });
+    pane.update(cx, |pane, cx| pane.stop_agent_chat(cx));
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| pane.controller.runtime.is_none())
+    });
+    pane.update(cx, |pane, cx| {
+        assert_eq!(
+            pane.submit_prompt("Continue after Stop".into(), cx).state,
+            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+        );
+    });
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| {
+            pane.user_prompts().len() == 3 && !pane.is_working()
+        })
+    });
+    assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "3");
     pane.update(cx, |pane, cx| pane.close(cx));
 }
 
@@ -1033,21 +1083,9 @@ fn rereview_f3_fresh_conversation_resets_strip_to_folder(cx: &mut gpui::TestAppC
 
 fn start_explicit_fresh_chat(chat: &Entity<ChatPane>, cx: &mut gpui::VisualTestContext) {
     let (uid, cwd) = chat.read_with(cx, |p, _| (p.saved.uid.clone(), p.saved.cwd.clone()));
-    chat.update(cx, |chat, cx| {
-        let receipt = chat.submit_prompt("Refuse unfenced resume".into(), cx);
-        assert_eq!(
-            receipt.state,
-            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
-        );
-    });
-    wait(cx, |cx| chat.read_with(cx, |p, _| p.resume_error.is_some()));
     assert!(!cwd.join("launch.json").exists());
     chat.update(cx, |chat, cx| {
-        assert!(
-            chat.resume_error.as_deref().unwrap().contains(
-                "This Claude session may be open in an older GitTerm; quit it, then reopen"
-            )
-        );
+        chat.resume_failed("Saved transcript was unavailable".into(), cx);
         assert_eq!(chat.saved.uid, uid);
         chat.fresh_chat(cx);
         assert_ne!(chat.saved.uid, uid);

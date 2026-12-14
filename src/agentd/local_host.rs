@@ -12,7 +12,10 @@ use super::protocol::v6::{
 use crate::harness::{claude::RemoteClaudeChatStart, HarnessEvent};
 use gitterm_core::chat::runtime::DeliveryOutcome;
 use gitterm_core::harness::claude::{ClaudeMcpServer, ClaudeSessionConfig, ClaudeSnapshots};
-use gitterm_core::remote::phone::claude_chats::{ChatEventWatcher, ChatMetadata};
+use gitterm_core::remote::phone::claude_chats::{
+    ChatEventWatcher, ChatMetadata, ICED_RESUME_BLOCKED, UNCONFIRMED_LAUNCH,
+};
+use gitterm_core::state_lock::{StateLock, LOCK_FILE};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tonic::Status;
@@ -25,6 +28,10 @@ struct Record {
     confirmed: bool,
     #[serde(default = "Record::legacy_allowed_tools_set")]
     allowed_tools_set: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_pending: bool,
+    #[serde(skip)]
+    recovery_required: bool,
 }
 
 impl Record {
@@ -96,6 +103,48 @@ fn prune_closed(closed: &mut HashMap<String, u64>, now: u64) -> bool {
     }
     closed.len() != before
 }
+// Replace with the Iced lifetime check from iced_retirement when PR #491 lands.
+fn iced_clearance(root: &Path) -> Result<(bool, Option<StateLock>), String> {
+    let lock = StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string())?;
+    // GPUI also holds this lock when it owns the desktop store. Inventory is
+    // what distinguishes a running Iced owner from a running GPUI owner.
+    let iced_running = if cfg!(test) {
+        lock.is_none()
+    } else {
+        iced_process_running()?
+    };
+    Ok((!iced_running, lock))
+}
+
+fn iced_process_running() -> Result<bool, String> {
+    #[cfg(unix)]
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-ww", "-axo", "comm="])
+        .output();
+    #[cfg(windows)]
+    let output = std::process::Command::new("tasklist.exe")
+        .args(["/FO", "CSV", "/NH"])
+        .output();
+    let output = output.map_err(|error| format!("inspect Iced processes: {error}"))?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err("could not verify whether Iced is running".into());
+    }
+    let processes = String::from_utf8_lossy(&output.stdout);
+    #[cfg(unix)]
+    let names = processes
+        .lines()
+        .filter_map(|line| Path::new(line.trim()).file_name()?.to_str());
+    #[cfg(windows)]
+    let names = processes
+        .lines()
+        .filter_map(|line| line.trim().split('"').nth(1)?.strip_suffix(".exe"));
+    Ok(names.into_iter().any(is_iced_executable))
+}
+
+fn is_iced_executable(name: &str) -> bool {
+    matches!(name, "gitterm-v6" | "gitterm-v6-bin" | "GitTerm V6")
+}
+
 fn close_time() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -256,7 +305,7 @@ impl LocalHost {
         });
         let mut uids = HashSet::new();
         let mut ids = HashSet::new();
-        for record in records {
+        for mut record in records {
             super::server::validate_claude_session_id(&record.chat_id)
                 .map_err(|e| e.message().to_owned())?;
             validate_start(&record.start, true).map_err(|e| e.message().to_owned())?;
@@ -269,6 +318,8 @@ impl LocalHost {
             }
             if record.is_confirmed() {
                 host.restore_record(chats, &record, true)?;
+            } else {
+                record.recovery_required = true;
             }
             host.records
                 .lock()
@@ -631,11 +682,7 @@ impl LocalHost {
         after: Option<u64>,
         local: bool,
     ) -> Result<ChatAttachment, Status> {
-        if start.workspace_uid.is_some() {
-            self.open_durable(start, after, None, true)
-        } else {
-            self.start_recorded(start, after, false, local)
-        }
+        self.start_recorded(start, after, false, local)
     }
 
     #[allow(clippy::result_large_err)]
@@ -645,6 +692,7 @@ impl LocalHost {
         after: Option<u64>,
         snapshots: Option<ClaudeSnapshots>,
         launch: bool,
+        iced_root: &Path,
     ) -> Result<ChatAttachment, Status> {
         let chats = self
             .chats
@@ -708,16 +756,27 @@ impl LocalHost {
             drop(records);
             drop(link);
             self.restore_missing(&id)?;
+            let _iced_lease = self.admit_legacy_resume(&id, iced_root)?;
+            if let (Some(chat), Some(snapshots)) = (chats.get(&id), snapshots) {
+                chat.set_snapshots(snapshots);
+            }
             return chats
-                .attach(&id, after)
+                .open_reserved(&id, after, true, launch)
                 .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
         }
 
-        if start.resume.is_some() {
-            return Err(Status::failed_precondition(
-                gitterm_core::remote::phone::claude_chats::UNFENCED_RESUME,
+        let legacy = start.resume.is_some();
+        if resumable_chat_id(&records, start.resume.as_deref()).is_some() {
+            return Err(Status::already_exists(
+                "Claude provider identity belongs to another registration",
             ));
         }
+        let (iced_clear, _iced_lock) = if legacy {
+            iced_clearance(iced_root).map_err(Status::failed_precondition)?
+        } else {
+            (true, None)
+        };
+        let legacy_pending = !iced_clear;
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let id = uuid::Uuid::new_v4().to_string();
         let mut config = self.config_at(&start, PathBuf::from(&start.cwd));
@@ -728,25 +787,66 @@ impl LocalHost {
             Record {
                 chat_id: id.clone(),
                 start,
-                confirmed: false,
+                confirmed: legacy,
                 allowed_tools_set: true,
+                legacy_pending,
+                recovery_required: false,
             },
         );
         if let Err(error) = self.write_records(&records) {
             records.remove(&id);
             return Err(Status::internal(error));
         }
-        chats
-            .restore_registered(id.clone(), config, identity, allowed)
-            .map_err(Status::internal)?;
+        if let Err(error) = chats.restore_registered(
+            id.clone(),
+            config,
+            identity,
+            allowed,
+            legacy_pending.then_some(ICED_RESUME_BLOCKED),
+        ) {
+            records.remove(&id);
+            self.write_records(&records).map_err(Status::internal)?;
+            return Err(Status::already_exists(error));
+        }
         drop(records);
         drop(link);
         // Registration is durable before the provider can start.
         let attachment = chats
-            .open_reserved(&id, after, launch)
+            .open_reserved(&id, after, false, launch)
             .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))?;
         self.registered(&id);
         Ok(attachment)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn admit_legacy_resume(
+        &self,
+        id: &str,
+        iced_root: &Path,
+    ) -> Result<Option<StateLock>, Status> {
+        let mut records = self.records.lock().expect("registry poisoned");
+        if !records.get(id).is_some_and(|record| record.legacy_pending) {
+            return Ok(None);
+        }
+        let (iced_clear, lock) = iced_clearance(iced_root).map_err(Status::failed_precondition)?;
+        if !iced_clear {
+            return Ok(None);
+        }
+        records
+            .get_mut(id)
+            .expect("legacy record checked")
+            .legacy_pending = false;
+        if let Err(error) = self.write_records(&records) {
+            records
+                .get_mut(id)
+                .expect("legacy record checked")
+                .legacy_pending = true;
+            return Err(Status::internal(error));
+        }
+        if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(id)) {
+            chat.allow_legacy_resume();
+        }
+        Ok(lock)
     }
 
     pub(super) fn durable_start(&self, chat_id: &str) -> Option<RemoteClaudeChatStart> {
@@ -844,6 +944,8 @@ impl LocalHost {
                         start,
                         confirmed,
                         allowed_tools_set: !from_workspace,
+                        legacy_pending: false,
+                        recovery_required: false,
                     })
                     .is_persistable()
             }
@@ -893,11 +995,6 @@ impl LocalHost {
             .get(chat_id)
             .filter(|record| record.is_persistable());
         if let Some(record) = record {
-            if !record.is_confirmed() {
-                return Err(Status::failed_precondition(
-                    "Claude launch identity was not confirmed; this session requires recovery",
-                ));
-            }
             let allowed = self.owns_tasks()
                 || !record.start.gitterm_tools
                 || link.sender.is_none()
@@ -927,7 +1024,14 @@ impl LocalHost {
         let config = self.config_at(&record.start, PathBuf::from(&record.start.cwd));
         let identity = metadata(&record.start);
         if record.is_durable() {
-            chats.restore_registered(id, config, identity, allowed)
+            let read_only = if record.legacy_pending {
+                Some(ICED_RESUME_BLOCKED)
+            } else if !record.is_confirmed() {
+                Some(UNCONFIRMED_LAUNCH)
+            } else {
+                None
+            };
+            chats.restore_registered(id, config, identity, allowed, read_only)
         } else {
             chats.restore_lazy(id, config, identity, allowed)
         }
@@ -1336,9 +1440,10 @@ fn metadata(start: &RemoteClaudeChatStart) -> ChatMetadata {
 impl ChatEventWatcher for LocalHost {
     fn confirm_identity(&self, chat_id: &str, session_id: &str) -> Result<(), String> {
         let mut rows = self.records.lock().expect("registry poisoned");
-        let Some(record) = rows.get(chat_id).filter(|record| record.is_durable()) else {
+        let Some(record) = rows.get_mut(chat_id).filter(|record| record.is_durable()) else {
             return Ok(());
         };
+        record.recovery_required = true;
         super::server::validate_claude_session_id(session_id)
             .map_err(|error| error.message().to_owned())?;
         if let Some(recorded) = &record.start.resume {
@@ -1419,14 +1524,19 @@ impl ChatEventWatcher for LocalHost {
         let uid = record.start.session_uid.clone();
         let tools = record.start.gitterm_tools;
         let persistable = record.is_persistable();
-        if matches!(event, HarnessEvent::ProcessExited { .. }) && !persistable {
-            rows.remove(chat_id);
-        }
-        let write_error = if changed && persistable {
+        let exited = matches!(event, HarnessEvent::ProcessExited { .. });
+        let discard =
+            exited && (!persistable || (!record.is_confirmed() && !record.recovery_required));
+        let removed = if discard { rows.remove(chat_id) } else { None };
+        let write_error = if persistable && (changed || removed.is_some()) {
             self.write_records(&rows).err()
         } else {
             None
         };
+        if let (Some(_), Some(mut record)) = (&write_error, removed) {
+            record.recovery_required = true;
+            rows.insert(chat_id.into(), record);
+        }
         drop(rows);
         if let Some(error) = write_error {
             eprintln!("[agent] {error}");
@@ -1517,7 +1627,9 @@ impl ChatEventWatcher for LocalHost {
     }
     fn stopping(&self, chat_id: &str) -> Result<(), String> {
         let mut rows = self.records.lock().expect("registry poisoned");
-        if rows.get(chat_id).is_some_and(Record::is_durable) {
+        if rows.get(chat_id).is_some_and(|record| {
+            record.is_durable() && (record.is_confirmed() || !record.recovery_required)
+        }) {
             return Ok(());
         }
         let Some(record) = rows.remove(chat_id) else {
@@ -2449,6 +2561,8 @@ mod tests {
                 start,
                 confirmed: true,
                 allowed_tools_set: true,
+                legacy_pending: false,
+                recovery_required: false,
             }])
             .unwrap(),
         )
@@ -2912,7 +3026,9 @@ mod tests {
         start.session_uid = "gpui-100-1".into();
         start.workspace_uid = Some("10000000-0000-4000-8000-000000000002".into());
         let session_uid = start.session_uid.clone();
-        let _chat = host.open_durable(start, None, None, true).unwrap();
+        let _chat = host
+            .open_durable(start, None, None, true, root.path())
+            .unwrap();
         event(
             &state,
             HarnessEvent::Ready {
@@ -3067,6 +3183,8 @@ mod tests {
                 start: options,
                 confirmed: true,
                 allowed_tools_set: true,
+                legacy_pending: false,
+                recovery_required: false,
             }])
             .unwrap(),
         )
