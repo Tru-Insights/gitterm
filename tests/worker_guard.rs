@@ -138,7 +138,7 @@ fn guard_does_not_execute_without_go() {
     let mut fixture = Fixture::start("/bin/sh", &["-c", "touch started"]);
     drop(fixture.guard.stdin.take());
     let receipt = fixture.stop_and_receipt();
-    assert_eq!(receipt.disposition, WorkerExitDisposition::Stopped);
+    assert_eq!(receipt.disposition, WorkerExitDisposition::Interrupted);
     assert_eq!(receipt.code, None);
     assert!(!fixture.file("started").exists());
 }

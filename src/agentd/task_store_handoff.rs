@@ -41,6 +41,17 @@ impl TaskLeases {
         &self.destination
     }
 
+    pub(super) fn backup_worker_migration(&self) -> Result<(), String> {
+        let root = self.destination.root();
+        let original = root.join(".task-store-before-worker-recovery-v1.json.bak");
+        if exists(&original)? {
+            return Ok(());
+        }
+        let path = TaskStore::path_for_config_root(root);
+        let bytes = read(&path)?.ok_or_else(|| format!("Missing task store {}", path.display()))?;
+        write(&original, &bytes)
+    }
+
     pub(super) fn backup(&self) -> Result<(), String> {
         let root = self.destination.root();
         let path = TaskStore::path_for_config_root(root);
@@ -113,8 +124,9 @@ impl TaskLeases {
                 return Err(format!("Legacy tasks reappeared at {}; close the legacy writer and recover that file before restarting tasks", source_path.display()).into());
             }
             let prepared = prepare()?;
+            // An active cutover can retain a worker's guarded checkout.
+            // Only first import must prove that the legacy writer drained.
             let store = load_existing(&task_path)?;
-            validate(&store, true)?;
             return Ok((
                 Self {
                     destination,
@@ -705,5 +717,59 @@ mod tests {
             .to_string()
             .contains("Missing task store"));
         assert!(!destination.exists());
+    }
+    #[test]
+    #[ignore = "uses the isolated December rehearsal copy"]
+    fn measure_worker_recovery_on_copied_store() {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+        let source = PathBuf::from(
+            std::env::var_os("GITTERM_STAGE5_REHEARSAL_COPY")
+                .expect("set GITTERM_STAGE5_REHEARSAL_COPY to a scratch copy"),
+        );
+        let source = source.canonicalize().unwrap();
+        assert!(
+            source.starts_with("/private/tmp/stage5/fixtures")
+                || source.starts_with("/tmp/stage5/fixtures")
+        );
+        std::thread::spawn(move || {
+            let desktop = tempfile::tempdir().unwrap();
+            let agent = tempfile::tempdir().unwrap();
+            fs::copy(&source, desktop.path().join("tasks.json")).unwrap();
+            let opened = Instant::now();
+            let (leases, mut store) = open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+            let open_elapsed = opened.elapsed();
+            let scanned = Instant::now();
+            let targets = store.worker_recovery_targets();
+            let scan_elapsed = scanned.elapsed();
+            let sampled = Instant::now();
+            let observations = targets.into_iter().map(|target| {
+                let evidence = super::super::worker_recovery::inspect(agent.path(), &target);
+                (target, evidence)
+            }).collect::<Vec<_>>();
+            let probe_elapsed = sampled.elapsed();
+            let started = Instant::now();
+            let mut backup_elapsed = Duration::ZERO;
+            let timestamp = "2026-12-14T04:30:00Z";
+            let affected = store.reconcile_worker_recovery(&observations, timestamp, true, || {
+                let backup_started = Instant::now();
+                leases.backup_worker_migration()?;
+                backup_elapsed = backup_started.elapsed();
+                Ok(())
+            }).unwrap();
+            let committed = started.elapsed() - backup_elapsed;
+            let migrated = fs::read(store.path()).unwrap();
+            let prior_revision = store.revision();
+            assert_eq!(store.reconcile_worker_recovery(&observations, timestamp, true, || {
+                panic!("migration repeated its backup");
+            }).unwrap(), 0);
+            assert_eq!(store.revision(), prior_revision);
+            assert_eq!(fs::read(store.path()).unwrap(), migrated);
+            let bytes = fs::metadata(&source).unwrap().len();
+            eprintln!(
+                "stage 5 migration: {bytes} input bytes, {} committed bytes, {} observations, {affected} changed,                  open={open_elapsed:?} scan={scan_elapsed:?} probe={probe_elapsed:?} backup={backup_elapsed:?}                  recovery_candidate_and_commit={committed:?}",
+                migrated.len(), observations.len()
+            );
+        }).join().unwrap();
     }
 }

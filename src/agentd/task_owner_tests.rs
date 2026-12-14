@@ -96,10 +96,23 @@ async fn cutover_needs_both_source_locks_and_the_destination_lease() {
     let started = service(desktop.path(), agent.path());
     let owner = started.task_host().unwrap();
     assert!(!source.exists());
+    let migrated = agent.path().join("tasks.json");
+    let active = TaskStore::load_read_only(&migrated).unwrap();
+    assert!(!active.needs_worker_recovery_migration());
+    assert!(active.tasks().is_empty());
     assert_eq!(
-        std::fs::read(agent.path().join("tasks.json")).unwrap(),
+        std::fs::read(
+            agent
+                .path()
+                .join(".task-store-before-worker-recovery-v1.json.bak")
+        )
+        .unwrap(),
         bytes
     );
+    let migrated_bytes = std::fs::read(&migrated).unwrap();
+    let refused = service(desktop.path(), agent.path());
+    assert!(refused.task_host().is_none());
+    assert_eq!(std::fs::read(&migrated).unwrap(), migrated_bytes);
     for root in [desktop.path(), agent.path()] {
         assert!(StateLock::try_acquire(root, TASK_LOCK_FILE)
             .unwrap()
@@ -460,10 +473,15 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
                 store.delegation(finished).unwrap().status,
                 DelegationStatus::Completed
             );
-            match &unknown.child {
+            let task_id = match &unknown.child {
                 DelegationChild::TaskSession { task_id, .. } => task_id.clone(),
                 _ => unreachable!(),
-            }
+            };
+            assert_eq!(
+                store.get(&task_id).unwrap().worker_recovery_fences[0].reason,
+                WorkerRecoveryReason::InspectionUnavailable
+            );
+            task_id
         };
         let blocked = service
             .host_action(request(HostActionRequest {

@@ -126,7 +126,7 @@ impl AgentWorkerTerminals {
             // Signal all guards before joining. Their grace periods overlap.
             for id in &ids {
                 if let Ok(worker) = self.worker(id) {
-                    worker.stop_now();
+                    worker.interrupt_guard();
                 }
             }
         }
@@ -273,7 +273,7 @@ impl WorkerTerminals for AgentWorkerTerminals {
         let Some(root) = &self.receipt_dir else {
             return Ok(None);
         };
-        let path = super::worker_guard::receipt_path(root, session);
+        let path = super::worker_recovery::receipt_path(root, session);
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let receipt: gitterm_core::tasks::WorkerExitReceipt =
@@ -298,7 +298,7 @@ impl WorkerTerminals for AgentWorkerTerminals {
         let Some(root) = &self.receipt_dir else {
             return Ok(());
         };
-        let path = super::worker_guard::receipt_path(root, session);
+        let path = super::worker_recovery::receipt_path(root, session);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -372,7 +372,11 @@ impl Drop for AgentWorkerTerminals {
         workers.stopped = true;
         for id in &workers.ids {
             if let Ok(worker) = self.sessions.worker(id) {
-                worker.stop_now();
+                if self.receipt_dir.is_some() {
+                    worker.interrupt_guard();
+                } else {
+                    worker.stop_now();
+                }
             }
         }
     }
@@ -657,6 +661,14 @@ impl WorkerSession {
     pub fn stop_now(&self) {
         if let Err(error) = self.signal_kill() {
             eprintln!("[worker] shutdown: {error}");
+        }
+    }
+
+    fn interrupt_guard(&self) {
+        let mut state = self.child.lock().expect("worker child poisoned");
+        if let Some(guard) = &mut state.guard {
+            // EOF without an explicit stop byte means the owner is leaving.
+            drop(guard.pipe.take());
         }
     }
 

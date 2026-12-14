@@ -24,5 +24,6 @@ pub mod task_host;
 mod task_executor;
 mod task_panel;
 mod task_store_handoff;
+mod worker_recovery;
 
 pub use task_store_handoff::recover_task_store;

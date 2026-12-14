@@ -644,3 +644,549 @@ esac
         .unwrap()
         .success());
 }
+
+async fn stage5_wait<T>(stage: &'static str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(found) = attempt() {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("stage 5 fixture timed out at {stage}"))
+}
+
+async fn stage5_handoff(worker: &Value, task_id: &str, summary: &str, status: &str) {
+    use rmcp::{
+        transport::streamable_http_client::StreamableHttpClientTransportConfig, ServiceExt,
+    };
+    let transport = rmcp::transport::StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(worker["url"].as_str().unwrap().to_owned())
+            .auth_header(worker["token"].as_str().unwrap().to_owned()),
+    );
+    let client = ().serve(transport).await.unwrap();
+    let arguments = json!({"task_id":task_id,"summary":summary,"status":status})
+        .as_object()
+        .unwrap()
+        .clone();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.call_tool(
+            rmcp::model::CallToolRequestParams::new("task_update_handoff")
+                .with_arguments(arguments),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!result.is_error.unwrap_or(false), "{:?}", result.content);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn guarded_worker_recovers_and_resumes_after_hard_kill() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let desktop = root.join("desktop");
+    let home = root.join("home");
+    let agent = root.join("agent");
+    let repo = root.join("repo");
+    let checkout = root.join("checkout");
+    let reported_checkout = root.join("reported");
+    let standalone_checkout = root.join("standalone");
+    for path in [&desktop, &home, &agent, &repo] {
+        std::fs::create_dir(path).unwrap();
+    }
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/restart",
+            checkout.to_str().unwrap(),
+            "main",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/reported",
+            reported_checkout.to_str().unwrap(),
+            "main",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/standalone",
+            standalone_checkout.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let head = std::process::Command::new("/usr/bin/git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let parent = uuid::Uuid::new_v4().to_string();
+    let task_id = "restart-worker";
+    let now = "2026-12-14T00:00:00Z";
+    let mut task = TaskRecord::new_draft(
+        NewTaskRecord {
+            task_id: task_id.into(),
+            title: "Restart worker".into(),
+            objective: "Report back after explicit resume".into(),
+            workspace: WorkspaceIdentity {
+                name: "Fixture".into(),
+                location: WorkspaceLocationIdentity::Local {
+                    directory: repo.clone(),
+                },
+            },
+            repository: RepositoryIdentity {
+                common_dir: repo.join(".git"),
+                remote_url: None,
+            },
+            issue: None,
+            base: GitBase {
+                reference: "main".into(),
+                commit: std::str::from_utf8(&head.stdout).unwrap().trim().into(),
+            },
+            branch: "task/restart".into(),
+            executor: ExecutorTarget::Local,
+            harness: Some(HarnessSelection {
+                kind: HarnessKind::TerminalPreset {
+                    preset_name: "Fixture Claude".into(),
+                },
+                model: None,
+            }),
+            stopping_boundary: StoppingBoundary::ImplementUntilTestsPass,
+        },
+        now,
+    );
+    task.lifecycle = TaskLifecycle::Ready;
+    task.worktree.path = Some(checkout.clone());
+    task.worktree.state = TaskWorktreeState::Ready;
+    let delegation = Delegation::new_requested(
+        NewDelegation {
+            kind: DelegationKind::Implement,
+            parent: DelegationParent {
+                session_uid: parent.clone(),
+                chat_session_id: Some("stage5-parent".into()),
+                workspace: "Fixture".into(),
+                cwd: repo.clone(),
+            },
+            child: DelegationChild::TaskSession {
+                task_id: task_id.into(),
+                task_session_id: None,
+                conversation: None,
+                preset_name: Some("Fixture Claude".into()),
+                model: None,
+                role: None,
+            },
+            brief: "Recover a worker".into(),
+            target: None,
+            previous: None,
+            options: Default::default(),
+        },
+        now,
+    );
+    let first_round = delegation.delegation_id.clone();
+    let mut reported = task.clone();
+    reported.task_id = "reported-worker".into();
+    reported.title = "Reporter".into();
+    reported.branch = "task/reported".into();
+    reported.worktree.path = Some(reported_checkout);
+    let mut standalone = task.clone();
+    standalone.task_id = "standalone-worker".into();
+    standalone.title = "Standalone".into();
+    standalone.branch = "task/standalone".into();
+    standalone.worktree.path = Some(standalone_checkout);
+    let mut report_delegation = delegation.clone();
+    report_delegation.delegation_id = uuid::Uuid::new_v4().to_string();
+    if let DelegationChild::TaskSession { task_id, .. } = &mut report_delegation.child {
+        *task_id = reported.task_id.clone();
+    }
+    let report_round = report_delegation.delegation_id.clone();
+    let mut store = TaskStore::load(desktop.join("tasks.json")).unwrap();
+    store.insert(task).unwrap();
+    store
+        .record_lifecycle_signal(task_id, TaskLifecycle::Queued, None, now)
+        .unwrap();
+    store.insert_delegation(delegation).unwrap();
+    store.insert(reported).unwrap();
+    store
+        .record_lifecycle_signal("reported-worker", TaskLifecycle::Queued, None, now)
+        .unwrap();
+    store.insert_delegation(report_delegation).unwrap();
+    store.insert(standalone).unwrap();
+    store
+        .record_lifecycle_signal("standalone-worker", TaskLifecycle::Queued, None, now)
+        .unwrap();
+    grant_executable(
+        &root.join("claude"),
+        include_str!("fixtures/stage5/claude.py"),
+    );
+    std::fs::write(
+        home.join(".bash_profile"),
+        "export PATH=\"$HOME/..:$PATH\"\n",
+    )
+    .unwrap();
+    std::fs::write(desktop.join("workspaces.json"), json!({"active_workspace":0,"workspaces":[{
+        "name":"Fixture","abbrev":"F","dir":repo,"repos":[repo],"color":"blue","guidelines_off":true,
+        "tabs":[{"dir":repo,"tab_kind":"agent","agent_local":true,"chat_session_id":"stage5-parent",
+                 "session_uid":parent,"agent_config":{"backend":"claude","model":"opus","permission_mode":"auto"}}]
+    }]}).to_string()).unwrap();
+    std::fs::write(
+        desktop.join("settings.json"),
+        json!({
+            "max_concurrent_local_tasks":3,
+            "agent_presets":[{"name":"Fixture Claude","command":root.join("claude")}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let phone = {
+        let registry = PhoneRegistry::load(&desktop).unwrap();
+        let code = registry
+            .create_pairing("Scratch", PhoneScope::Act)
+            .unwrap()
+            .code;
+        registry.redeem(&code).unwrap()
+    };
+    let ports = [
+        reserve_port(),
+        reserve_port(),
+        reserve_port(),
+        reserve_port(),
+    ];
+    let [rpc, phone_addr, task_mcp, browser_mcp] =
+        ports.each_ref().map(|port| port.local_addr().unwrap());
+    std::fs::write(
+        agent.join("config.json"),
+        json!({
+            "phone_addr":phone_addr.to_string(),
+            "task_mcp_bind_addr":task_mcp.to_string(),
+            "browser_mcp_bind_addr":browser_mcp.to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    gitterm::agentd::local_host::own_token(&agent).unwrap();
+    let rpc = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "stage5".into(),
+            name: "Stage 5 scratch".into(),
+            endpoint: format!("http://{rpc}"),
+            token_ref: agent.join("token").to_string_lossy().into_owned(),
+        },
+        |path| {
+            std::fs::read_to_string(path).map_err(|e| RemoteAgentClientError::new(e.to_string()))
+        },
+        "stage5",
+    );
+    let path = std::env::join_paths([root, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gitterm-v6-agent"));
+    command
+        .args([
+            "serve",
+            "--name",
+            "Stage 5 scratch",
+            "--addr",
+            &ports[0].local_addr().unwrap().to_string(),
+            "--token",
+            "stage5-remote-token",
+        ])
+        .env_clear()
+        .env("HOME", &home)
+        .env("TMPDIR", root)
+        .env("PATH", path)
+        .env("SHELL", "/bin/bash")
+        .env("GITTERM_V6_CONFIG_DIR", &desktop)
+        .env("GITTERM_V6_AGENT_CONFIG_DIR", &agent)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    drop(ports);
+    let store_path = agent.join("tasks.json");
+    let read = || TaskStore::load_read_only(&store_path).ok();
+    let trace = |file: &str| {
+        std::fs::read(root.join(file))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    };
+    let arc = hyper::Client::new();
+    let open_parent = || {
+        let arc = arc.clone();
+        let token = phone.token.clone();
+        async move {
+            let address = format!("http://{phone_addr}/api/chats/stage5-parent/continue");
+            tokio::time::timeout(Duration::from_secs(12), async move {
+                loop {
+                    let request = hyper::Request::post(&address)
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("x-gitterm-phone-capabilities", "chat_continue_v1")
+                        .body(hyper::Body::from(r#"{"target":"session"}"#))
+                        .unwrap();
+                    match arc.request(request).await {
+                        Ok(response) if response.status().is_success() => return,
+                        Ok(response)
+                            if response.status() == hyper::StatusCode::SERVICE_UNAVAILABLE =>
+                        {
+                            ()
+                        }
+                        Err(error) if error.is_connect() => (),
+                        other => panic!("open scratch parent: {other:?}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let mut first = command.spawn().unwrap();
+    let original = stage5_wait("worker and descendant launched", || trace("launch.json")).await;
+    let reporter = stage5_wait("delegated reporter launched", || {
+        trace("reported-launch.json")
+    })
+    .await;
+    let standalone = stage5_wait("standalone reporter launched", || {
+        trace("standalone-launch.json")
+    })
+    .await;
+    let conversation = original["conversation"].as_str().unwrap().to_string();
+    let staged_project = home.join(".claude/projects/stage5");
+    std::fs::create_dir_all(&staged_project).unwrap();
+    std::fs::write(
+        staged_project.join(format!("{conversation}.jsonl")),
+        json!({
+            "type":"user","sessionId":conversation,"cwd":checkout,
+            "timestamp":now,"message":{"role":"user","content":"Fixture objective"}
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let descendant = original["child"].as_i64().unwrap() as i32;
+    let original_session = read()
+        .unwrap()
+        .get(task_id)
+        .unwrap()
+        .sessions
+        .last()
+        .unwrap()
+        .task_session_id
+        .clone();
+    let guard = read()
+        .unwrap()
+        .get(task_id)
+        .unwrap()
+        .sessions
+        .last()
+        .unwrap()
+        .launch_identity
+        .as_ref()
+        .unwrap()
+        .pid;
+    assert_ne!(Some(guard), first.id());
+    assert_eq!(unsafe { libc::getsid(descendant) }, guard as i32);
+    assert_eq!(unsafe { libc::getpgid(descendant) }, descendant);
+    tokio::join!(
+        stage5_handoff(
+            &reporter,
+            "reported-worker",
+            "Done before Stage 5 crash",
+            "done"
+        ),
+        stage5_handoff(
+            &standalone,
+            "standalone-worker",
+            "Blocked before Stage 5 crash",
+            "blocked"
+        ),
+    );
+    let durable = read().unwrap();
+    assert_eq!(
+        durable.delegation(&report_round).unwrap().status,
+        DelegationStatus::Completed
+    );
+    let blocked_session = durable
+        .get("standalone-worker")
+        .unwrap()
+        .sessions
+        .last()
+        .unwrap()
+        .task_session_id
+        .clone();
+    assert_eq!(
+        durable
+            .worker_session_report("standalone-worker", &blocked_session)
+            .unwrap()
+            .status,
+        gitterm_core::tasks::WorkerReportStatus::Blocked,
+    );
+    first.kill().await.unwrap();
+
+    let mut second = command.spawn().unwrap();
+    let mut last_recovery = None;
+    stage5_wait("interruption persisted and checkout unfenced", || {
+        let store = read()?;
+        let task = store.get(task_id)?;
+        let delegation = store.delegation(&first_round)?;
+        let recovery = (
+            task.lifecycle,
+            task.worker_recovery_fences.clone(),
+            delegation.status.clone(),
+        );
+        if last_recovery.as_ref() != Some(&recovery) {
+            eprintln!("scratch restart state: {recovery:?}");
+            last_recovery = Some(recovery);
+        }
+        (task.lifecycle == TaskLifecycle::Interrupted
+            && task.worker_recovery_fences.is_empty()
+            && delegation.status == DelegationStatus::Interrupted)
+            .then_some(())
+    })
+    .await;
+    stage5_wait("original descendant group exited", || {
+        let code = unsafe { libc::killpg(descendant, 0) };
+        (code == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+            .then_some(())
+    })
+    .await;
+    let recovered = read().unwrap();
+    assert_eq!(
+        recovered
+            .delegation(&report_round)
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .handoff
+            .as_ref()
+            .unwrap()
+            .summary,
+        "Done before Stage 5 crash",
+    );
+    assert_eq!(
+        recovered
+            .worker_session_report("standalone-worker", &blocked_session)
+            .unwrap()
+            .handoff
+            .summary,
+        "Blocked before Stage 5 crash",
+    );
+    open_parent().await;
+    let action = gitterm_core::remote::client::ResumeTaskWorkerAction {
+        task_id: task_id.into(),
+        conversation_id: conversation.clone(),
+    };
+    let response = rpc
+        .host_action(HostAction::ResumeTaskWorker(action))
+        .await
+        .unwrap();
+    let resumed: gitterm_core::remote::client::ResumedTaskWorker =
+        serde_json::from_str(&response.result_json).unwrap();
+    assert_eq!(resumed.conversation_id, conversation);
+    assert_ne!(resumed.task_session_id, original_session);
+    let resumed_trace = stage5_wait("same provider conversation resumed", || {
+        trace("resume.json")
+    })
+    .await;
+    assert_eq!(resumed_trace["conversation"], conversation);
+    stage5_handoff(
+        &resumed_trace,
+        task_id,
+        "Done after Stage 5 restart",
+        "done",
+    )
+    .await;
+    stage5_wait("parent received both dispositions once", || {
+        let store = read()?;
+        let task = store.get(task_id)?;
+        let old = store.delegation(&first_round)?;
+        let mut next = store
+            .delegations()
+            .iter()
+            .filter(|row| row.previous.as_deref() == Some(first_round.as_str()));
+        let new = next.next()?;
+        assert!(next.next().is_none());
+        let both_delivered =
+            old.is_delivered() && new.is_delivered() && new.status == DelegationStatus::Completed;
+        let drained = task.sessions.last()?.worker.as_ref()?.exit.is_some();
+        (both_delivered && drained && store.delegation(&report_round)?.is_delivered()).then_some(())
+    })
+    .await;
+    let bytes = std::fs::read(&store_path).unwrap();
+    let parent_input = std::fs::read_to_string(root.join("parent-input.jsonl")).unwrap();
+    assert_eq!(
+        parent_input
+            .matches("Agent restarted while this worker was active")
+            .count(),
+        1
+    );
+    assert_eq!(
+        parent_input.matches("Done after Stage 5 restart").count(),
+        1
+    );
+    assert_eq!(parent_input.matches("Done before Stage 5 crash").count(), 1);
+    second.kill().await.unwrap();
+    for _ in 0..2 {
+        let mut fresh = command.spawn().unwrap();
+        open_parent().await;
+        let get_request = gitterm_core::task_mcp::GetTaskRequest {
+            task_id: task_id.into(),
+        };
+        let operation_json =
+            serde_json::to_string(&TaskControlOperation::Get(get_request)).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if rpc
+                    .task_control(TaskControlRequest {
+                        caller: Some(parent.clone()),
+                        operation_json: operation_json.clone(),
+                    })
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&store_path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read_to_string(root.join("parent-input.jsonl")).unwrap(),
+            parent_input
+        );
+        fresh.kill().await.unwrap();
+    }
+}

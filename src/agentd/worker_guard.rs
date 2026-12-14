@@ -44,7 +44,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     let session = args
         .next()
         .ok_or("worker guard requires its task session ID")?;
-    let receipt_path = receipt_path(&root, &session);
+    let receipt_path = super::worker_recovery::receipt_path(&root, &session);
     let program = args
         .next()
         .ok_or("worker guard requires its provider program")?;
@@ -72,7 +72,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     }
 
     let mut input = io::stdin().lock();
-    let (disposition, code) = match command(&mut input, parent, -1)? {
+    let (disposition, commanded_stop, code) = match command(&mut input, parent, -1)? {
         Control::Go => {
             let mut provider = spawn_provider(program, args)
                 .map_err(|error| format!("start worker provider: {error}"))?;
@@ -82,22 +82,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
                 identity.pid as libc::pid_t,
                 outcome
                     .as_ref()
-                    .is_ok_and(|reason| *reason == WorkerExitDisposition::Exited),
+                    .is_ok_and(|(reason, _)| *reason == WorkerExitDisposition::Exited),
             );
             let code = drained
                 .map_err(|error| format!("drain worker session {}: {error}", identity.pid))?;
-            (outcome?, code)
+            let (disposition, commanded_stop) = outcome?;
+            (disposition, commanded_stop, code)
         }
-        Control::Stop => (WorkerExitDisposition::Stopped, None),
-        Control::ParentGone => (WorkerExitDisposition::Interrupted, None),
+        Control::Stop { commanded } => (WorkerExitDisposition::Stopped, commanded, None),
+        Control::ParentGone => (WorkerExitDisposition::Interrupted, false, None),
         Control::Pending => unreachable!("blocking admission wait returned Pending"),
     };
-    let disposition =
-        if disposition == WorkerExitDisposition::Exited && unsafe { libc::getppid() } != parent {
-            WorkerExitDisposition::Interrupted
-        } else {
-            disposition
-        };
+    let disposition = if !commanded_stop && unsafe { libc::getppid() } != parent {
+        WorkerExitDisposition::Interrupted
+    } else {
+        disposition
+    };
     write_receipt(
         &receipt_path,
         &WorkerExitReceipt {
@@ -108,18 +108,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
         },
     )?;
     Ok(code.unwrap_or(1))
-}
-
-pub(super) fn receipt_path(root: &Path, session_id: &str) -> PathBuf {
-    use std::fmt::Write as _;
-    // Imported session IDs need not be UUIDs or safe filenames.
-    let hash = ring::digest::digest(&ring::digest::SHA256, session_id.as_bytes());
-    let mut name = String::with_capacity(69);
-    for byte in hash.as_ref() {
-        write!(&mut name, "{byte:02x}").expect("format receipt name");
-    }
-    name.push_str(".json");
-    root.join(name)
 }
 
 fn write_receipt(path: &Path, receipt: &WorkerExitReceipt) -> Result<(), String> {
@@ -151,7 +139,7 @@ fn write_receipt(path: &Path, receipt: &WorkerExitReceipt) -> Result<(), String>
 enum Control {
     Pending,
     Go,
-    Stop,
+    Stop { commanded: bool },
     ParentGone,
 }
 
@@ -168,7 +156,7 @@ fn command(
             return Ok(Control::ParentGone);
         }
         if SIGNAL_STOP.load(Ordering::Relaxed) {
-            return Ok(Control::Stop);
+            return Ok(Control::Stop { commanded: false });
         }
         let mut fd = libc::pollfd {
             fd: input.as_raw_fd(),
@@ -180,7 +168,8 @@ fn command(
             n if n > 0 => {
                 let mut byte = [0];
                 return match input.read(&mut byte) {
-                    Ok(0) | Ok(1) if byte[0] == 0 || byte[0] == STOP => Ok(Control::Stop),
+                    Ok(0) => Ok(Control::ParentGone),
+                    Ok(1) if byte[0] == STOP => Ok(Control::Stop { commanded: true }),
                     Ok(1) if byte[0] == GO => Ok(Control::Go),
                     Ok(_) => Err("unrecognized worker guard command".into()),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -230,19 +219,21 @@ fn run_provider(
     input: &mut io::StdinLock<'_>,
     parent: libc::pid_t,
     provider: &Child,
-) -> Result<WorkerExitDisposition, String> {
+) -> Result<(WorkerExitDisposition, bool), String> {
     loop {
         if unsafe { libc::getppid() } != parent {
-            return Ok(WorkerExitDisposition::Interrupted);
+            return Ok((WorkerExitDisposition::Interrupted, false));
         }
         if super::worker_terminals::child_exited(provider.id())
             .map_err(|error| format!("observe provider exit: {error}"))?
         {
-            return Ok(WorkerExitDisposition::Exited);
+            return Ok((WorkerExitDisposition::Exited, false));
         }
         match command(input, parent, 100)? {
-            Control::Stop => return Ok(WorkerExitDisposition::Stopped),
-            Control::ParentGone => return Ok(WorkerExitDisposition::Interrupted),
+            Control::Stop { commanded } => {
+                return Ok((WorkerExitDisposition::Stopped, commanded));
+            }
+            Control::ParentGone => return Ok((WorkerExitDisposition::Interrupted, false)),
             Control::Pending => (),
             Control::Go => return Err("worker provider already admitted".into()),
         }
@@ -318,6 +309,15 @@ fn send_group(group: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
 
 // On both supported kernels, other processes cannot join an existing
 // session. A descendant that creates a new session is outside this scope.
+pub(super) fn session_has_live_members(sid: u32) -> Result<bool, String> {
+    if sid <= 1 || sid > libc::pid_t::MAX as u32 {
+        return Err(format!("invalid worker session ID {sid}"));
+    }
+    live_session_members(sid as libc::pid_t)
+        .map(|members| !members.is_empty())
+        .map_err(|error| format!("inspect worker session {sid}: {error}"))
+}
+
 fn live_session_members(sid: libc::pid_t) -> io::Result<Vec<(libc::pid_t, libc::pid_t)>> {
     let me = std::process::id() as libc::pid_t;
     let mut members = Vec::new();

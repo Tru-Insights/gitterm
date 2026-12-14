@@ -26,8 +26,9 @@ pub fn capture_identity(pid: u32) -> Result<LaunchIdentity, String> {
     })
 }
 
-/// Checks restart evidence without accepting an inspection error as an exit.
-pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String> {
+/// A missing leader can still have live processes in its group or session.
+/// A birth mismatch proves the recorded leader's numeric ID was reused.
+pub fn recorded_launch_matches(identity: &LaunchIdentity) -> Result<Option<bool>, String> {
     if identity.pid == 0
         || identity.pid > i32::MAX as u32
         || identity
@@ -41,12 +42,21 @@ pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String
         ));
     }
     #[cfg(target_os = "macos")]
-    if let Some(matches) = macos::recorded_launch_matches(identity.pid, &identity.birth)? {
-        return Ok(identity.pid > 1 && matches);
+    {
+        macos::recorded_launch_matches(identity.pid, &identity.birth)
     }
     #[cfg(not(target_os = "macos"))]
-    if let Some(process) = SystemProcesses.current(identity.pid)? {
-        return Ok(identity.pid > 1 && process.birth == identity.birth);
+    {
+        Ok(SystemProcesses
+            .current(identity.pid)?
+            .map(|process| process.birth == identity.birth))
+    }
+}
+
+/// Checks restart evidence without accepting an inspection error as an exit.
+pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String> {
+    if let Some(matches) = recorded_launch_matches(identity)? {
+        return Ok(identity.pid > 1 && matches);
     }
     #[cfg(unix)]
     if identity.pid > 1 {

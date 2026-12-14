@@ -212,7 +212,14 @@ pub fn validate_task(task: &TaskRecord) -> Result<(), String> {
                     task.task_id, session.task_session_id
                 ));
             }
-            if !conversation_ids.insert((conversation.backend, conversation.session_id.as_str())) {
+            let historical_worker = session
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.exit.is_some());
+            if !historical_worker
+                && !conversation_ids
+                    .insert((conversation.backend, conversation.session_id.as_str()))
+            {
                 return Err(format!(
                     "task {} links the same {:?} conversation {} more than once",
                     task.task_id, conversation.backend, conversation.session_id

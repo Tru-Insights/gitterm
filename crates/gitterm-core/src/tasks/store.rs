@@ -1,3 +1,7 @@
+#[path = "worker_recovery.rs"]
+mod worker_recovery;
+pub use worker_recovery::{WorkerRecoveryEvidence, WorkerRecoveryTarget};
+
 use super::model::*;
 use super::{validate_task, validate_task_transition};
 use std::collections::{HashMap, HashSet};
@@ -1310,8 +1314,9 @@ impl TaskStore {
         task_id: &str,
         session: TaskSessionRecord,
         delegation_id: Option<&str>,
+        previous: Option<&str>,
         timestamp: &str,
-    ) -> Result<(), TaskStoreError> {
+    ) -> Result<Option<String>, TaskStoreError> {
         const OPERATION: &str = "publish guarded worker in";
         let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
         let mut candidate = self.document.clone();
@@ -1331,7 +1336,46 @@ impl TaskStore {
                 "task {task_id} already has worker session {session_id}"
             )));
         }
-        if let Some(id) = delegation_id {
+        let delegation_id = if let Some(previous) = previous {
+            let old = self.delegation(previous)
+                .filter(|d| d.status == DelegationStatus::Interrupted && matches!(
+                    &d.child, DelegationChild::TaskSession { task_id: prior, .. } if prior == task_id
+                ))
+                .ok_or_else(|| error(format!("unknown interrupted worker round {previous}")))?;
+            let mut child = old.child.clone();
+            let DelegationChild::TaskSession {
+                task_session_id,
+                conversation,
+                ..
+            } = &mut child
+            else {
+                unreachable!("matched task-session delegation")
+            };
+            *task_session_id = Some(session_id.clone());
+            *conversation = session.conversation.clone();
+            let mut delegation = Delegation::new_requested(
+                NewDelegation {
+                    kind: old.kind,
+                    parent: old.parent.clone(),
+                    child,
+                    brief: old.brief.clone(),
+                    target: old.target.clone(),
+                    previous: Some(previous.into()),
+                    options: old.options.clone(),
+                },
+                timestamp,
+            );
+            delegation.status = DelegationStatus::Running;
+            delegation.time_limit_deadline_unix_ms = delegation
+                .options
+                .time_limit_minutes
+                .map(|minutes| worker_deadline(timestamp, minutes))
+                .transpose()
+                .map_err(error)?;
+            let new_id = delegation.delegation_id.clone();
+            candidate.delegations.push(delegation);
+            Some(new_id)
+        } else if let Some(id) = delegation_id {
             let (index, mut delegation) = self.delegation_for_update(OPERATION, id)?;
             let DelegationChild::TaskSession {
                 task_id: child,
@@ -1371,7 +1415,10 @@ impl TaskStore {
                 .map_err(error)?;
             delegation.updated_at = timestamp.to_string();
             candidate.delegations[index] = delegation;
-        }
+            Some(id.to_string())
+        } else {
+            None
+        };
         update_task_session(task, session, timestamp);
         if launches_agent {
             if task.worktree.state == TaskWorktreeState::Ready
@@ -1389,7 +1436,8 @@ impl TaskStore {
                 active.session_ref.get_or_insert(session_id);
             }
         }
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate)?;
+        Ok(delegation_id)
     }
 
     /// The guard's proof and the task outcome publish together. The caller
@@ -1458,7 +1506,11 @@ impl TaskStore {
             .delegations
             .iter()
             .rev()
-            .filter(|delegation| delegation.status.accepts_completion())
+            .filter(|delegation| {
+                delegation.status.accepts_completion()
+                    && !(delegation.status == DelegationStatus::Interrupted
+                        && delegation.has_result())
+            })
             .filter(|delegation| {
                 matches!(
                     &delegation.child,
@@ -1492,12 +1544,24 @@ impl TaskStore {
     /// Match the session, not the whole task: user-opened siblings restore.
     /// Cancelled means Stop tracking, so its terminal stays user-owned.
     pub fn worker_session_is_final(&self, task_id: &str, session_id: Option<&str>) -> bool {
-        if session_id.is_none() {
+        let Some(session_id) = session_id else {
             return false;
+        };
+        if self
+            .get(task_id)
+            .and_then(|task| {
+                task.sessions
+                    .iter()
+                    .find(|session| session.task_session_id == session_id)
+            })
+            .and_then(|session| session.worker.as_ref())
+            .is_some_and(|worker| worker.report.is_some() || worker.exit.is_some())
+        {
+            return true;
         }
         self.document.delegations.iter().rev().find(|delegation| {
             matches!(&delegation.child, DelegationChild::TaskSession { task_id: child, task_session_id, .. }
-                if child == task_id && task_session_id.as_deref() == session_id)
+                if child == task_id && task_session_id.as_deref() == Some(session_id))
         }).is_some_and(|delegation| matches!(delegation.status, DelegationStatus::Completed | DelegationStatus::Failed { .. }))
     }
 
@@ -1569,7 +1633,7 @@ impl TaskStore {
                         )
                     })?;
                 delegation.delivered = true;
-                if delegation.status.has_result() {
+                if delegation.has_result() {
                     delegation.delivered_at = Some(timestamp.to_string());
                 }
                 delegation.updated_at = timestamp.to_string();
@@ -1612,7 +1676,7 @@ impl TaskStore {
                     ),
                 ));
             }
-            if !delegation.status.is_sendable() {
+            if !delegation.is_sendable() {
                 return Err(TaskStoreError::new(
                     OPERATION,
                     &self.path,
@@ -1623,7 +1687,7 @@ impl TaskStore {
                 ));
             }
             delegation.delivered = true;
-            if delegation.status.has_result() {
+            if delegation.has_result() {
                 delegation.delivered_at = Some(timestamp.to_string());
             }
             delegation.updated_at = timestamp.to_string();
@@ -2117,7 +2181,7 @@ fn validate_delegation(delegation: &Delegation) -> Result<(), String> {
         (DelegationStatus::Completed | DelegationStatus::Blocked, Some(result)) => {
             validate_delegation_result(delegation, result)?
         }
-        (DelegationStatus::Failed { .. }, Some(result))
+        (DelegationStatus::Failed { .. } | DelegationStatus::Interrupted, Some(result))
             if matches!(delegation.child, DelegationChild::TaskSession { .. }) =>
         {
             validate_delegation_result(delegation, result)?
@@ -2136,13 +2200,13 @@ fn validate_delegation(delegation: &Delegation) -> Result<(), String> {
             delegation.status.label()
         ));
     }
-    if delegation.delivered && !delegation.status.is_sendable() {
+    if delegation.delivered && !delegation.is_sendable() {
         return Err(format!(
             "delegation {id} is marked delivered but is {}",
             delegation.status.label()
         ));
     }
-    if delegation.delivered_at.is_some() && !delegation.status.has_result() {
+    if delegation.delivered_at.is_some() && !delegation.has_result() {
         return Err(format!(
             "delegation {id} is marked delivered but is {}",
             delegation.status.label()
@@ -2245,7 +2309,7 @@ fn validate_document(document: &TaskStoreDocument) -> Result<(), String> {
                 .find(|delegation| delegation.delegation_id == *id)
                 .ok_or_else(|| format!("agent outbox references missing delegation {id}"))?;
             let parent = &delegation.parent;
-            if !delegation.status.is_sendable()
+            if !delegation.is_sendable()
                 || delegation.is_delivered()
                 || parent.session_uid != recipient.session_uid
                 || parent.workspace != recipient.workspace

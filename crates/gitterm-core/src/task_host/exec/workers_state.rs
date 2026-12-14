@@ -20,6 +20,7 @@ pub struct WorkersState {
     pub(super) launched: HashMap<String, Launched>,
     pub(super) exits: Option<tokio::sync::mpsc::UnboundedReceiver<WorkerExit>>,
     pub(super) pending_exits: VecDeque<WorkerExit>,
+    pub(super) guard_rechecks: Vec<(String, String)>,
     pub(super) watchdog_poll: Option<Instant>,
     /// The same observations used by admission and periodic limit jobs.
     pub plan_limits: PlanLimitsState,

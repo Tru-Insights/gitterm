@@ -165,6 +165,29 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         let missing = || format!("Task {} is not available", launch.task_id);
         let store = self.host.store().as_ref().ok_or_else(missing)?;
         let task = store.get(&launch.task_id).cloned().ok_or_else(missing)?;
+        if let Some(fence) = task.worker_recovery_fences.first() {
+            return Err(format!(
+                "Worker recovery required before launch: {}",
+                fence.reason.summary()
+            ));
+        }
+        if launch.origin == crate::task_host::TaskLaunchOrigin::User {
+            if let Some(path) = &task.worktree.path {
+                if let Some(fence) = store
+                    .tasks()
+                    .iter()
+                    .filter(|owner| owner.worktree.path.as_ref() == Some(path))
+                    .find_map(|owner| owner.worker_recovery_fences.first())
+                {
+                    return Err(format!(
+                        "Worker recovery required before using {}: {}",
+                        path.display(),
+                        fence.reason.summary()
+                    ));
+                }
+            }
+        }
+        self.check_worker_drain(&task)?;
         if let Some(delegation) = store.worker_requiring_recovery(&launch.task_id) {
             return Err(format!(
                 "Worker recovery required for delegation {} before launching a worker",
@@ -528,6 +551,13 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .get(task_id)
             .cloned()
             .ok_or("Task is no longer in the task store")?;
+        if let Some(fence) = task.worker_recovery_fences.first() {
+            return Err(format!(
+                "Worker recovery required before resume: {}",
+                fence.reason.summary()
+            ));
+        }
+        self.check_worker_drain(&task)?;
         if let Some(delegation) = store.worker_requiring_recovery(task_id) {
             return Err(format!(
                 "Worker recovery required for delegation {} before resuming a worker",
@@ -593,7 +623,18 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         };
         let mut session = *session;
         let guarded = self.terminals.uses_worker_guard();
-        if guarded && session.worker.is_some() {
+        let previous =
+            if guarded {
+                store.delegations().iter().rev().find(|delegation|
+                delegation.status == crate::tasks::DelegationStatus::Interrupted
+                    && matches!(&delegation.child, crate::tasks::DelegationChild::TaskSession {
+                        task_id: child, task_session_id: Some(id), ..
+                    } if child == task_id && id == &session.task_session_id)
+            ).map(|delegation| delegation.delegation_id.clone())
+            } else {
+                None
+            };
+        if guarded && (session.worker.is_some() || previous.is_some()) {
             session.task_session_id = uuid::Uuid::new_v4().to_string();
             session.created_at = timestamp.clone();
             session.worker = None;
@@ -663,29 +704,42 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     guarded: true,
                     ..Default::default()
                 }));
-                store.publish_guarded_worker(task_id, session, None, &timestamp)
+                store.publish_guarded_worker(
+                    task_id,
+                    session,
+                    None,
+                    previous.as_deref(),
+                    &timestamp,
+                )
             } else {
-                store.upsert_session(task_id, session, &timestamp)
+                store
+                    .upsert_session(task_id, session, &timestamp)
+                    .map(|_| None)
             }
             .map_err(|error| error.to_string())
         });
-        if let Err(error) = saved {
-            let cleanup = match identity {
-                Ok(Some(identity)) => {
-                    self.terminals
-                        .terminate(&id, &identity, Duration::from_secs(2))
-                        .await
-                }
-                Ok(None) if matches!(self.terminals.state(&id), Ok(WorkerState::Exited { .. })) => {
-                    Ok(())
-                }
-                _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
-            };
-            return Err(match cleanup {
-                Ok(()) => error,
-                Err(cleanup) => format!("{error}; {cleanup}"),
-            });
-        }
+        let guarding_delegation = match saved {
+            Ok(id) => id,
+            Err(error) => {
+                let cleanup = match identity {
+                    Ok(Some(identity)) => {
+                        self.terminals
+                            .terminate(&id, &identity, Duration::from_secs(2))
+                            .await
+                    }
+                    Ok(None)
+                        if matches!(self.terminals.state(&id), Ok(WorkerState::Exited { .. })) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err("refuse unpublished worker shutdown: no launch identity".into()),
+                };
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(cleanup) => format!("{error}; {cleanup}"),
+                });
+            }
+        };
         self.workers.next_target += 1;
         let target = session::Target {
             tab_id: self.workers.next_target,
@@ -710,7 +764,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 identity: identity?,
                 identity_persisted: true,
                 guarded,
-                guarding_delegation: None,
+                guarding_delegation,
                 reported_final: false,
                 watchdog_reported: false,
                 prompt: Default::default(),
@@ -1061,10 +1115,16 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 eprintln!(
                     "[tasks] {task}: worker guard exited without a drain receipt for {session}"
                 );
+                self.workers
+                    .guard_rechecks
+                    .push((task.into(), session.into()));
                 return Ok(());
             }
             Err(error) => {
                 eprintln!("[tasks] {task}: unverified worker exit for {session}: {error}");
+                self.workers
+                    .guard_rechecks
+                    .push((task.into(), session.into()));
                 return Ok(());
             }
         };
@@ -1076,6 +1136,9 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .is_none_or(|identity| identity != &receipt.leader)
         {
             eprintln!("[tasks] {task}: worker receipt identity changed for {session}");
+            self.workers
+                .guard_rechecks
+                .push((task.into(), session.into()));
             return Ok(());
         }
         self.host
@@ -1088,6 +1151,41 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             eprintln!("[tasks] {task}: committed worker exit; {error}");
         }
         Ok(())
+    }
+
+    fn check_worker_drain(&self, task: &crate::tasks::TaskRecord) -> Result<(), String> {
+        if !self.terminals.uses_worker_guard() {
+            return Ok(());
+        }
+        let draining = task.sessions.iter().any(|session| {
+            session
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.guarded && worker.exit.is_none())
+                && self
+                    .workers
+                    .launched
+                    .get(&session.task_session_id)
+                    .is_none_or(|worker| worker.exited || worker.reported_final)
+        });
+        if draining {
+            return Err(format!(
+                "Worker recovery required before reusing the checkout for {}",
+                task.title
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn take_worker_guard_rechecks(&mut self) -> Vec<crate::tasks::WorkerRecoveryTarget> {
+        let rechecks = std::mem::take(&mut self.workers.guard_rechecks);
+        let Some(store) = self.host.store().as_ref() else {
+            return Vec::new();
+        };
+        rechecks
+            .into_iter()
+            .filter_map(|(task, session)| store.worker_recovery_target_for_session(&task, &session))
+            .collect()
     }
 
     pub fn apply_worker_session_signal(

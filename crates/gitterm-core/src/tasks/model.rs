@@ -16,6 +16,8 @@ pub struct TaskStoreDocument {
     pub delegations: Vec<Delegation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_outbox: Vec<AgentDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_recovery_version: Option<u32>,
     #[serde(flatten)]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
@@ -27,6 +29,7 @@ impl Default for TaskStoreDocument {
             tasks: Vec::new(),
             delegations: Vec::new(),
             agent_outbox: Vec::new(),
+            worker_recovery_version: None,
             extra: Default::default(),
         }
     }
@@ -99,6 +102,10 @@ pub struct TaskRecord {
     pub delivery: DeliveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_recovery_fences: Vec<WorkerRecoveryFence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_folder_releases: Vec<WorkerFolderRelease>,
     #[serde(flatten)]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
@@ -140,6 +147,8 @@ impl TaskRecord {
             verification: VerificationSummary::default(),
             delivery: DeliveryState::default(),
             archived_at: None,
+            worker_recovery_fences: Vec::new(),
+            worker_folder_releases: Vec::new(),
             extra: Default::default(),
         }
     }
@@ -379,6 +388,47 @@ pub enum WorkerExitDisposition {
     Stopped,
     TimedOut,
     Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRecoveryFence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_id: Option<String>,
+    pub reason: WorkerRecoveryReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRecoveryReason {
+    LiveWorker,
+    InspectionUnavailable,
+    MissingIdentity,
+    MissingSession,
+}
+
+impl WorkerRecoveryReason {
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::LiveWorker => "The recorded worker or its process group may still be live",
+            Self::InspectionUnavailable => "The owning agent could not verify process exit",
+            Self::MissingIdentity => "The worker has no recorded launch identity",
+            Self::MissingSession => "The task has no verified worker session or pending launch",
+        }
+    }
+
+    pub fn owner_release_allowed(self) -> bool {
+        matches!(self, Self::MissingIdentity | Self::MissingSession)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerFolderRelease {
+    pub fence: WorkerRecoveryFence,
+    pub folder: PathBuf,
+    pub actor: String,
+    pub attested_at: String,
 }
 
 /// The guard creates this record only after its session has drained.
@@ -1087,6 +1137,17 @@ pub struct NewDelegation {
 }
 
 impl Delegation {
+    pub fn has_result(&self) -> bool {
+        self.status.has_result()
+            || (self.status == DelegationStatus::Interrupted
+                && self.kind == DelegationKind::Implement
+                && self.result.is_some())
+    }
+
+    pub fn is_sendable(&self) -> bool {
+        self.status.is_sendable() || self.has_result()
+    }
+
     pub fn is_delivered(&self) -> bool {
         self.delivered || self.delivered_at.is_some()
     }

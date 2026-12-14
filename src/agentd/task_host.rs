@@ -153,15 +153,12 @@ impl AgentTaskHost {
                 "[agent] prior task host stopped uncleanly; reconciling without PID adoption"
             );
         }
-        lock.backup()?;
         // Publish before restore: a failed restore must retain recovery evidence.
         super::local_host::atomic_write(&marker, b"agent task host running\n")?;
-        store
-            .reconcile_agent_after_restart(
-                &chrono::Utc::now().to_rfc3339(),
-                gitterm_core::worker_process::recorded_launch_is_live,
-            )
-            .map_err(|error| error.to_string())?;
+        let receipt_root = agent_root.join("worker-exit-receipts");
+        let targets = store.worker_recovery_targets();
+        let mut recovery_pending =
+            super::worker_recovery::reconcile(&mut store, targets, &receipt_root, &lock, true)?;
         let queue = if store
             .tasks()
             .iter()
@@ -244,6 +241,10 @@ impl AgentTaskHost {
             let lock = driver_lock;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
+            let period = Duration::from_secs(2);
+            let mut recovery =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut runs = super::task_executor::Runs::default();
             let mut publishes = super::task_panel::Publishes::default();
             let mut cleanups = super::task_panel::Cleanups::default();
@@ -288,6 +289,23 @@ impl AgentTaskHost {
                     _ = tick.tick() => {
                         let mut exec = executor.lock().await;
                         super::task_executor::tick(&mut exec, &inputs, &mut runs).await;
+                        recovery_pending.extend(exec.take_worker_guard_rechecks());
+                    }
+                    _ = recovery.tick(), if !recovery_pending.is_empty() => {
+                        let targets = recovery_pending.clone();
+                        let receipt_root = receipt_root.clone();
+                        let lease = lock.clone();
+                        let mut exec = executor.lock().await;
+                        let mut store = exec.host.store_mut().take().ok_or("task recovery store unavailable")?;
+                        let (store, result) = tokio::task::spawn_blocking(move || {
+                            let result = super::worker_recovery::reconcile(&mut store, targets, &receipt_root, &lease, false);
+                            (store, result)
+                        }).await.map_err(|error| format!("recheck worker recovery: {error}"))?;
+                        *exec.host.store_mut() = Some(store);
+                        match result {
+                            Ok(pending) => recovery_pending = pending,
+                            Err(error) => eprintln!("[agent] recheck worker recovery: {error}"),
+                        }
                     }
                     _ = delivery.tick() => {
                         let mut exec = executor.lock().await;

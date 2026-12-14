@@ -442,8 +442,10 @@ impl TaskHost {
                             updated_at: session.timestamp.clone(),
                         },
                         worker.as_deref(),
+                        None,
                         &session.timestamp,
                     )
+                    .map(|_| ())
                     .map_err(|error| error.to_string());
             }
             let conversation = session.conversation.clone();
@@ -516,11 +518,14 @@ impl TaskHost {
         let Some(head) = self.launch_queue.first() else {
             return Promotion::Stop;
         };
-        let worktree = self
+        let task = self
             .store()
             .as_ref()
-            .and_then(|store| store.get(&head.task_id))
-            .and_then(|task| task.worktree.path.clone());
+            .and_then(|store| store.get(&head.task_id));
+        if task.is_some_and(|task| !task.worker_recovery_fences.is_empty()) {
+            return Promotion::Stop;
+        }
+        let worktree = task.and_then(|task| task.worktree.path.clone());
         if self
             .services
             .runner(RunnerEffect::QueuePromotion, worktree.as_deref())

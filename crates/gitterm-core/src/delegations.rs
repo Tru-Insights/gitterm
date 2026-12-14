@@ -1446,7 +1446,7 @@ pub fn compose_send_message(
     if DELIVERY_SOURCE_LINE.len() + 1 + DELIVERY_FOOTER_PREFIX.len() + id.len() > MAX_SEND_BYTES {
         return Err(format!("delegation {id} id is too long to send"));
     }
-    if !delegation.status.is_sendable() {
+    if !delegation.is_sendable() {
         return Err(format!(
             "delegation {id} is {}; only a final outcome can be sent",
             delegation.status.label()
@@ -1663,10 +1663,10 @@ fn with_delivery_source(message: String, id: &str) -> String {
 /// what, on which task and branch.
 fn worker_send_header(delegation: &Delegation) -> String {
     let id = &delegation.delegation_id;
-    let outcome = if delegation.status == DelegationStatus::Blocked {
-        "is blocked"
-    } else {
-        "reports done"
+    let outcome = match delegation.status {
+        DelegationStatus::Interrupted => "was interrupted",
+        DelegationStatus::Blocked => "is blocked",
+        _ => "reports done",
     };
     let (task_id, who) = match &delegation.child {
         DelegationChild::TaskSession {
@@ -1743,7 +1743,7 @@ pub fn queue_auto_sends(
         return Ok(());
     }
     for delegation in delegations {
-        if !delegation.status.is_sendable()
+        if !delegation.is_sendable()
             || delegation.is_delivered()
             || held
                 .iter()
