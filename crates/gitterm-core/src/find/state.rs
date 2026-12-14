@@ -157,6 +157,13 @@ impl<P> State<P> {
             .filter(|(_, entry)| entry.matches_query(&query))
             .collect()
     }
+    pub fn invalidate_local_index(&mut self) {
+        if let Some(index) = self.indexes.get_mut(&None) {
+            index.loaded_at = None;
+            index.loading = None;
+        }
+    }
+
     fn generation(&mut self) -> u64 {
         self.generation = self
             .generation

@@ -2115,7 +2115,7 @@ pub struct BackfillTarget {
     pub mtime: SystemTime,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackfillReport {
     pub scanned: usize,
     pub already: usize,

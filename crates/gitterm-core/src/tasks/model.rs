@@ -935,6 +935,10 @@ pub struct Delegation {
     /// builds can still read the same task document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_limit_deadline_unix_ms: Option<i64>,
+    /// A prior worker may still be running. Keep the launch fenced until
+    /// recovery establishes its identity or the worker reports a finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_recovery_required: bool,
 }
 
 /// A session-bound timer identity, stable across app restarts.
@@ -1021,6 +1025,7 @@ impl Delegation {
             options: input.options,
             time_limit_reached_at: None,
             time_limit_deadline_unix_ms: None,
+            worker_recovery_required: false,
         }
     }
 

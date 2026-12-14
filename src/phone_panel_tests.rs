@@ -38,8 +38,7 @@ fn isolated(name: &str) -> bool {
 }
 
 /// A disposable agent: the real service, a temporary registry, the bearer
-/// token check, on 127.0.0.1. `phones: false` is an agent run with
-/// `--phone-addr off`.
+/// token check, on 127.0.0.1. With `phones: false`, the fixture has no phone controller.
 struct FixtureAgent {
     runtime: tokio::runtime::Runtime,
     endpoint: String,
@@ -533,7 +532,7 @@ fn an_agent_without_phone_access_explains_each_failure() {
         panel(&app).error.as_deref(),
         Some(
             "Could not list paired phones: list_phones failed: phone access is off on this \
-             agent (--phone-addr off)"
+             agent"
         )
     );
     let _ = app.update_event(Event::PhonePairingCreate);
@@ -546,7 +545,7 @@ fn an_agent_without_phone_access_explains_each_failure() {
         panel(&app).error.as_deref(),
         Some(
             "Could not create a pairing: create_phone_pairing failed: phone access is off on \
-             this agent (--phone-addr off)"
+             this agent"
         )
     );
     let _ = app.update_event(Event::PhoneRevoke("p1".into()));
@@ -557,7 +556,7 @@ fn an_agent_without_phone_access_explains_each_failure() {
     let _ = app.update_event(Event::PhoneRevoked(REMOTE.into(), revoked));
     assert_eq!(
         panel(&app).error.as_deref(),
-        Some("Could not revoke: revoke_phone failed: phone access is off on this agent (--phone-addr off)")
+        Some("Could not revoke: revoke_phone failed: phone access is off on this agent")
     );
 
     // A wrong token is refused by the agent and shown the same way.

@@ -1,6 +1,8 @@
-//! Opt-in task ownership: the desktop owns panes; the agent owns tasks and browser MCP.
+//! The desktop presents the agent's tasks and browser controls.
 use super::*;
-use crate::local_agent::{Connection, Hello, LinkError, LocalAgentLink};
+#[cfg(test)]
+use crate::local_agent::LinkError;
+use crate::local_agent::{Connection, Hello, LocalAgentLink};
 use gitterm_core::remote::{
     client::{HostAction, TaskControlRequest, TaskWorkerRow, WatchTasksEvent},
     task_host_link::{Command, PaneChat, PaneChats, PaneDeliveryResult},
@@ -13,14 +15,23 @@ pub(super) struct Startup {
     pub decision: Decision,
     pub agent_task_failure: Option<String>,
 }
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 pub(super) enum Decision {
+    #[cfg(test)]
     #[default]
     Legacy,
+    #[cfg(test)]
     Host(Option<Arc<HostLock>>),
     Mirror(Arc<dyn LocalAgentLink>),
     ReadOnly(String),
 }
+#[cfg(not(test))]
+impl Default for Decision {
+    fn default() -> Self {
+        Self::ReadOnly("Agent task connection is unavailable".into())
+    }
+}
+#[cfg(test)]
 impl Startup {
     pub(super) fn decide(
         enabled: bool,
@@ -59,6 +70,7 @@ impl Startup {
     }
 }
 impl Decision {
+    #[cfg(test)]
     pub(super) fn fallback(root: &Path, reason: &str) -> Result<Self> {
         Ok(
             match HostLock::try_acquire(root, gitterm_core::state_lock::TASK_LOCK_FILE)? {
@@ -80,11 +92,11 @@ impl Decision {
         }
     }
     pub(super) fn take_lock(&mut self) -> Option<Arc<HostLock>> {
+        #[cfg(test)]
         if let Self::Host(lock) = self {
-            lock.take()
-        } else {
-            None
+            return lock.take();
         }
+        None
     }
     pub(super) fn into_mirror(self) -> Option<Mirror> {
         if let Self::Mirror(link) = self {
@@ -144,6 +156,9 @@ pub(super) async fn receive<T>(
 }
 
 pub(super) fn startup_failure(cause: &str) -> Option<String> {
+    if cause == gitterm_core::remote::client::TASK_HANDOFF_WAITING_FOR_DESKTOP {
+        return Some(cause.to_owned());
+    }
     (!cause.is_empty()).then(|| format!("Agent task tools could not start: {cause}. Chats opened before this failure need a restart."))
 }
 
@@ -184,7 +199,7 @@ impl TaskHostOwner {
                 .as_ref()
         }
     }
-    pub(super) fn mirror_link(&self) -> Result<Arc<dyn LocalAgentLink>, String> {
+    pub(crate) fn mirror_link(&self) -> Result<Arc<dyn LocalAgentLink>, String> {
         if self.is_shut_down() || !self.agent.linked() {
             return Err("Agent task connection is unavailable".into());
         }
@@ -199,21 +214,56 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<(), String>>, String> {
         let link = self.mirror_link()?;
+        let resume = matches!(action, HostAction::ResumeTaskWorker(_));
         let (send, result) = std::sync::mpsc::channel();
         cx.background_spawn(async move {
-            let _ = send.send(link.host_action(action).map(|_| ()));
+            let _ = send.send(link.host_action(action));
         })
         .detach();
         Ok(cx.spawn(async move |owner, cx| {
             let result = receive(result, cx.background_executor().clone())
                 .await
                 .and_then(|result| result);
+            let result = result.and_then(|value| {
+                if !resume {
+                    return Ok(());
+                }
+                let resumed: gitterm_core::remote::client::ResumedTaskWorker =
+                    serde_json::from_value(value)
+                        .map_err(|error| format!("Decode resumed worker: {error}"))?;
+                owner
+                    .update(cx, |owner, cx| owner.attach_resumed_worker(resumed, cx))
+                    .map_err(|error| error.to_string())?
+            });
             if let Err(error) = &result {
                 let _ = owner.update(cx, |owner, cx| owner.raise(error.clone(), cx));
             }
             result
         }))
     }
+
+    fn attach_resumed_worker(
+        &mut self,
+        worker: gitterm_core::remote::client::ResumedTaskWorker,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let tab = serde_json::from_value(serde_json::json!({
+            "dir": worker.worktree,
+            "task_id": worker.task_id,
+            "task_session_id": worker.task_session_id,
+            "chat_session_id": worker.conversation_id,
+        }))
+        .map_err(|error| error.to_string())?;
+        let launched = self.attach_mirror_worker_terminal(
+            &tab,
+            &worker.workspace,
+            &worker.agent_session_id,
+            cx,
+        )?;
+        cx.emit(launched);
+        Ok(())
+    }
+
     pub(super) fn mirror_control(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
         let link = match self.mirror_link() {
             Ok(link) => link,
@@ -268,10 +318,12 @@ impl TaskHostOwner {
                 let connection = match connection {
                     Ok(connection) => connection,
                     Err(error) => {
+                        #[cfg(test)]
                         let changed = matches!(error, LinkError::OwnershipChanged);
                         let _ = owner.update(cx, |owner, cx| {
                             owner.raise(format!("Tasks are read-only: {error}"), cx);
                         });
+                        #[cfg(test)]
                         if changed {
                             let transport = link.clone();
                             let _ = owner.update(cx, |owner, cx| {
@@ -289,19 +341,11 @@ impl TaskHostOwner {
                 else {
                     break;
                 };
-                let transport = link.clone();
-                let mut watch = match cx
-                    .background_spawn(async move { transport.watch_tasks() })
-                    .await
-                {
-                    Ok(watch) => Some(watch),
-                    Err(error) => {
-                        let _ = owner.update(cx, |owner, cx| owner.raise(error, cx));
-                        None
-                    }
-                };
+                let mut watch: Option<crate::local_agent::WorkerEvents> = None;
+                let mut watch_error = None;
                 let mut watch_retry = std::time::Instant::now();
                 let mut poll = IngressPoll::default();
+                let mut store_revision = None;
                 let ready_deadline = std::time::Instant::now() + Duration::from_secs(15);
                 let cause = 'connection: loop {
                     let mut activity = false;
@@ -346,9 +390,44 @@ impl TaskHostOwner {
                     if let Some(events) = watch.as_ref() {
                         match events.receiver.try_recv() {
                             Ok(Ok(snapshot)) => {
+                                let recovered = watch_error.take();
                                 activity = true;
-                                let _ = owner
-                                    .update(cx, |owner, cx| owner.worker_snapshot(snapshot, cx));
+                                let store = if !snapshot.store_path.is_empty()
+                                    && store_revision != Some(snapshot.store_revision)
+                                {
+                                    let path = PathBuf::from(&snapshot.store_path);
+                                    match cx
+                                        .background_spawn(
+                                            async move { TaskStore::load_read_only(path) },
+                                        )
+                                        .await
+                                    {
+                                        Ok(store) => {
+                                            store_revision = Some(snapshot.store_revision);
+                                            Some(store)
+                                        }
+                                        Err(error) => {
+                                            let _ = owner.update(cx, |owner, cx| {
+                                                owner.raise(error.to_string(), cx)
+                                            });
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let _ = owner.update(cx, |owner, cx| {
+                                    if recovered
+                                        .as_ref()
+                                        .is_some_and(|error| owner.notice.as_ref() == Some(error))
+                                    {
+                                        owner.notice = None;
+                                    }
+                                    if let Some(store) = store {
+                                        owner.host.replace_store(Some(store));
+                                    }
+                                    owner.worker_snapshot(snapshot, cx);
+                                });
                             }
                             Ok(Err(error)) => {
                                 let _ = owner.update(cx, |owner, cx| {
@@ -375,7 +454,11 @@ impl TaskHostOwner {
                         {
                             Ok(watch) => Some(watch),
                             Err(error) => {
-                                let _ = owner.update(cx, |owner, cx| owner.raise(error, cx));
+                                if watch_error.as_ref() != Some(&error) {
+                                    let _ = owner
+                                        .update(cx, |owner, cx| owner.raise(error.clone(), cx));
+                                    watch_error = Some(error);
+                                }
                                 None
                             }
                         };
@@ -400,6 +483,7 @@ impl TaskHostOwner {
             }
         }))
     }
+    #[cfg(test)]
     fn mirror_ownership_changed(&mut self, link: Arc<dyn LocalAgentLink>, cx: &mut Context<Self>) {
         self.agent_disconnected(cx);
         self.mirror = None;
@@ -411,6 +495,7 @@ impl TaskHostOwner {
     }
     /// A rejected reconnect revokes mirror authority. Hosting is possible only
     /// after acquiring the same task lock as a fresh startup, never from PID data.
+    #[cfg(test)]
     fn resume_task_host(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let lock = HostLock::try_acquire(
             self.process_root(),
@@ -513,6 +598,7 @@ impl TaskHostOwner {
         Ok(())
     }
     /// Re-enter local browser ownership only after the task lock is acquired.
+    #[cfg(test)]
     fn resume_browser_host(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let services = Arc::new(self.host.services().clone());
         let servers = self.servers.as_mut().context(SHUT_DOWN)?;
@@ -620,7 +706,17 @@ impl TaskHostOwner {
             .and_then(|session| self.mirror_worker(session))
             .filter(|worker| Some(&worker.task_id) == tab.task_id.as_ref())
             .ok_or("Agent worker session is unavailable")?;
-        if worker.agent_session_id.is_empty() {
+        self.attach_mirror_worker_terminal(tab, &worker.workspace, &worker.agent_session_id, cx)
+    }
+
+    fn attach_mirror_worker_terminal(
+        &mut self,
+        tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        workspace: &str,
+        agent_session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
+        if agent_session_id.is_empty() {
             return Err("Agent worker has no attachable terminal".into());
         }
         let config = self.agent.config()?;
@@ -631,12 +727,12 @@ impl TaskHostOwner {
         let command = gitterm_core::remote::launch::remote_session_attach_command(
             &binary.to_string_lossy(),
             config,
-            &worker.agent_session_id,
+            agent_session_id,
         );
         let cwd = PathBuf::from(&tab.dir);
         let mut bridge = tab.clone();
         bridge.startup_command = Some(command);
-        let mut launched = self.open_remote_terminal(&worker.workspace, &bridge, cwd, cx)?;
+        let mut launched = self.open_remote_terminal(workspace, &bridge, cwd, cx)?;
         launched.target.task_id = tab.task_id.clone();
         launched.target.task_session_id = tab.task_session_id.clone();
         launched.worker_attach = true;
@@ -644,7 +740,7 @@ impl TaskHostOwner {
             .host
             .store()
             .as_ref()
-            .and_then(|store| store.get(&worker.task_id))
+            .and_then(|store| store.get(tab.task_id.as_deref()?))
             .map_or_else(|| "Worker".into(), |task| task.title.clone());
         Ok(launched)
     }

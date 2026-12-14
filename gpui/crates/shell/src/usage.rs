@@ -54,6 +54,8 @@ pub struct UsageInput {
     pub show_headless: bool,
     pub scanning: bool,
     pub error: Option<String>,
+    pub pin_saving: bool,
+    pub pin_error: Option<String>,
     pub plan_limits: PlanLimitsFile,
     pub now: i64,
 }
@@ -68,6 +70,8 @@ impl Default for UsageInput {
             show_headless: true,
             scanning: false,
             error: None,
+            pin_saving: false,
+            pin_error: None,
             plan_limits: PlanLimitsFile::default(),
             now: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -102,6 +106,14 @@ impl UsagePage {
     /// Host calls inside Entity::update and then notifies the context.
     pub fn set_input(&mut self, input: UsageInput) {
         self.input = input;
+    }
+
+    fn pin_status(&self) -> Option<&str> {
+        if self.input.pin_saving {
+            Some("Saving routing pin…")
+        } else {
+            self.input.pin_error.as_deref()
+        }
     }
 
     pub fn from_report(report: UsageReport) -> Self {
@@ -150,6 +162,9 @@ impl UsagePage {
             .text_color(rgb(if active { p.text } else { p.subtext0 }))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
+                if this.input.pin_saving && matches!(intent, UsageIntent::PinChanged(_)) {
+                    return;
+                }
                 this.select(&intent);
                 cx.emit(intent.clone());
                 cx.notify();
@@ -178,12 +193,8 @@ impl UsagePage {
             lines.push(format!("Usage scan failed: {error}"));
         }
         lines.push("Plan limits".into());
-        lines.push(
-            plan_limits::evaluate_policy(&i.plan_limits, i.now)
-                .report
-                .routing
-                .reason,
-        );
+        lines.extend(self.pin_status().map(str::to_owned));
+        lines.push(routing_reason(i));
         for snapshot in i.plan_limits.usage_snapshot(i.now) {
             lines.push(snapshot.provider.label().into());
             if let Some(freshness) = &snapshot.freshness {
@@ -556,14 +567,12 @@ impl Render for UsagePage {
             column()
                 .gap(px(8.))
                 .child(div().text_size(px(font)).child("Plan limits"))
-                .child(
-                    div().text_color(rgb(p.subtext0)).child(
-                        plan_limits::evaluate_policy(&i.plan_limits, i.now)
-                            .report
-                            .routing
-                            .reason,
-                    ),
-                )
+                .children(self.pin_status().map(|status| {
+                    div()
+                        .text_color(rgb(if i.pin_saving { p.subtext0 } else { p.red }))
+                        .child(status.to_owned())
+                }))
+                .child(div().text_color(rgb(p.subtext0)).child(routing_reason(i)))
                 .child(limits),
         );
         let Some(report) = &i.report else {
@@ -964,6 +973,22 @@ fn reset_pin(i: &UsageInput, provider: Provider) -> Option<RoutingPin> {
         i.now,
     )
 }
+fn routing_reason(i: &UsageInput) -> String {
+    use plan_limits::RoutingState;
+    let evaluation = plan_limits::evaluate_policy(&i.plan_limits, i.now);
+    let routing = evaluation.report.routing;
+    if evaluation.pin.is_some()
+        && !matches!(
+            routing.state,
+            RoutingState::LeanClaude | RoutingState::LeanCodex
+        )
+    {
+        plan_limits::pin_change_notice(evaluation.pin.as_ref(), i.now, &routing)
+    } else {
+        routing.reason
+    }
+}
+
 fn pin_overridden(i: &UsageInput, provider: Provider) -> bool {
     let evaluation = plan_limits::evaluate_policy(&i.plan_limits, i.now);
     let report = match provider {

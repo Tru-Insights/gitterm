@@ -540,6 +540,7 @@ pub mod index {
 
     /// Resolve only a filename-matched running-session candidate. This retains
     /// the index's title/admission and message-recency ordering for duplicates.
+    #[cfg(any(feature = "agent-host", test))]
     pub(crate) fn claude_session_entry(path: &Path) -> Option<ChatIndexEntry> {
         index_transcript(path, ChatBackend::Claude)
     }

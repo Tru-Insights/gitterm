@@ -268,6 +268,31 @@ impl Client {
         let catalog = self.transport.catalog().await?;
         Ok(workspace_groups(catalog, &self.agent_name))
     }
+
+    /// Resume a saved Claude session and return its running chat id.
+    pub async fn continue_claude(&self, session_id: String) -> Result<String> {
+        let url = self
+            .transport
+            .endpoint(&["api", "chats", &session_id, "continue"])?;
+        let response = self
+            .transport
+            .request_with_capabilities(
+                "POST",
+                url,
+                Some(json!({"target":"session"})),
+                PhoneCapabilities {
+                    chat_continue: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        response["chat_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| protocol("missing continued chat id"))
+    }
+
     pub async fn open_chat(
         &self,
         id: String,

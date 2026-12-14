@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use tonic::metadata::MetadataMap;
 use tonic::transport::Server;
@@ -86,11 +86,16 @@ pub struct GitTermAgentService {
     phone_host: Option<Arc<super::phone_http::AgentPhoneController>>,
     local: Option<(Arc<super::local_host::LocalHost>, Arc<String>)>,
     workspace_config_root: Option<PathBuf>,
-    tasks: Option<Arc<super::task_host::AgentTaskHost>>,
-    task_host_error: String,
+    task_status: Arc<RwLock<TaskHostStatus>>,
     preview_session: Option<(String, String)>,
     #[cfg(test)]
     summary_reads: Arc<worker_summaries::SummaryReads>,
+}
+
+#[derive(Default)]
+struct TaskHostStatus {
+    owner: Option<Arc<super::task_host::AgentTaskHost>>,
+    error: String,
 }
 
 impl GitTermAgentService {
@@ -119,8 +124,7 @@ impl GitTermAgentService {
             phone_host: None,
             local: None,
             workspace_config_root: None,
-            tasks: None,
-            task_host_error: String::new(),
+            task_status: Arc::default(),
             preview_session: None,
             #[cfg(test)]
             summary_reads: Arc::default(),
@@ -565,38 +569,80 @@ impl GitTermAgentService {
         Ok(self)
     }
 
-    /// Switch-off returns before resolving or reading the desktop task root.
-    pub fn with_task_host(mut self, agent_root: &Path) -> Result<Self, String> {
-        if !gitterm_core::remote::config::agent_owns_tasks(&agent_root.join("config.json"))? {
-            return Ok(self);
-        }
-        let root = match &self.workspace_config_root {
-            Some(root) => root.clone(),
-            None => gitterm_core::config_paths::desktop_config_dir()
-                .map_err(|e| e.to_string())?
-                .to_path_buf(),
-        };
+    pub fn with_task_host(self, agent_root: &Path) -> Result<Self, String> {
+        self.try_task_host(agent_root)?;
+        Ok(self)
+    }
+
+    fn task_host(&self) -> Option<Arc<super::task_host::AgentTaskHost>> {
+        self.task_status.read().unwrap().owner.clone()
+    }
+
+    fn try_task_host(&self, agent_root: &Path) -> Result<bool, String> {
+        let root = self
+            .workspace_config_root()
+            .map_err(|error| error.to_string())?;
         let local = &self
             .local
             .as_ref()
             .ok_or("task ownership requires local host")?
             .0;
-        match super::task_host::AgentTaskHost::start(
-            &root,
-            agent_root,
-            self.sessions.clone(),
-            local,
-        ) {
-            Ok(owner) => self.tasks = owner,
+        match super::task_host::AgentTaskHost::start(root, agent_root, self.sessions.clone(), local)
+        {
+            Ok(owner) => {
+                local.set_task_host_error(String::new());
+                *self.task_status.write().unwrap() = TaskHostStatus {
+                    owner: Some(owner),
+                    error: String::new(),
+                };
+            }
             Err(error) => {
-                eprintln!("[agent] task ownership refused: {error}");
-                if let super::task_host::TaskHostStartError::McpStartup(cause) = error {
-                    local.set_task_host_error(cause.clone());
-                    self.task_host_error = cause;
+                use super::task_host::TaskHostStartError;
+                let mut state = self.task_status.write().unwrap();
+                let message = error.to_string();
+                if state.error != message {
+                    eprintln!("[agent] task ownership unavailable: {message}");
+                    state.error = message;
                 }
+                let cause = match &error {
+                    TaskHostStartError::McpStartup(cause) => cause.clone(),
+                    TaskHostStartError::LockBusy { desktop: true, .. } => {
+                        gitterm_core::remote::client::TASK_HANDOFF_WAITING_FOR_DESKTOP.into()
+                    }
+                    _ => String::new(),
+                };
+                local.set_task_host_error(cause);
+                return Ok(matches!(error, TaskHostStartError::LockBusy { .. }));
             }
         }
-        Ok(self)
+        Ok(false)
+    }
+
+    async fn retry_task_host(
+        self,
+        agent_root: PathBuf,
+        stopping: tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
+        let mut backoff = std::time::Duration::from_secs(1);
+        while self.task_host().is_none() {
+            tokio::select! {
+                biased;
+                () = stopping.cancelled() => break,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            let service = self.clone();
+            let root = agent_root.clone();
+            // Finish an in-flight handoff before shutdown can release its owner.
+            let lock_busy = tokio::task::spawn_blocking(move || service.try_task_host(&root))
+                .await
+                .map_err(|error| format!("retry task handoff: {error}"))??;
+            backoff = if lock_busy {
+                std::time::Duration::from_secs(1)
+            } else {
+                (backoff * 2).min(std::time::Duration::from_secs(15))
+            };
+        }
+        Ok(())
     }
 
     fn is_local<T>(&self, request: &Request<T>) -> bool {
@@ -620,10 +666,64 @@ impl GitTermAgentService {
         self
     }
 
+    // The phone callback contract preserves tonic::Status for HTTP error mapping.
+    #[allow(clippy::result_large_err)]
+    fn with_phone_listener(
+        mut self,
+        config: &PhoneServerConfig,
+        desktop_root: PathBuf,
+        transcript_home: PathBuf,
+    ) -> Result<Self, String> {
+        let recordings = self.task_host().map_or_else(
+            || desktop_root.join("recordings"),
+            |host| host.recordings_dir(),
+        );
+        let root = config.app_config_root.clone().unwrap_or(desktop_root);
+        let local = self
+            .local
+            .as_ref()
+            .ok_or("phone listener requires the agent local host")?
+            .0
+            .clone();
+        let wake_host = local.clone();
+        let policy_path = config.store_dir.join("config.json");
+        let host = Arc::new(
+            super::phone_http::AgentPhoneHost::new(
+                (*self.claude_chats()).clone(),
+                recordings,
+                root.clone(),
+                transcript_home,
+            )
+            .with_phone_settings(
+                move |request| local.start_phone(request),
+                move || super::config::AgentConfigFile::phone_allows_auto(&policy_path),
+            )
+            .with_phone_wake(move |wake| wake_host.continue_phone(wake)),
+        );
+        let controller = super::phone_http::AgentPhoneController::new(
+            config,
+            root.clone(),
+            self.agent_name.clone(),
+            host,
+        )?;
+        if let Some(apns) = &config.apns {
+            let sender = super::phone_push::ApnsSender::new(apns.clone())?;
+            self.claude_chats.add_watcher(super::phone_push::start(
+                controller.phones.clone(),
+                Arc::new(sender),
+            ));
+        }
+        self.phone_host = Some(controller);
+        Ok(self.with_workspace_config_root(root))
+    }
+
     #[allow(clippy::result_large_err)]
     fn phone_access(&self) -> Result<PhoneAccess, Status> {
         if let Some(host) = &self.phone_host {
             let status = host.status(None).map_err(Status::internal)?;
+            if !host.phones.migration_complete() {
+                return Err(Status::unavailable(status.status));
+            }
             return Ok(PhoneAccess {
                 phones: host.phones.clone(),
                 base_url: if status.address.is_empty() {
@@ -633,9 +733,9 @@ impl GitTermAgentService {
                 },
             });
         }
-        self.phone.clone().ok_or_else(|| {
-            Status::failed_precondition("phone access is off on this agent (--phone-addr off)")
-        })
+        self.phone
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("phone access is off on this agent"))
     }
 }
 
@@ -646,8 +746,7 @@ impl GitTermAgent for GitTermAgentService {
         request: Request<super::protocol::v6::TaskControlRequest>,
     ) -> Result<Response<super::protocol::v6::TaskControlResponse>, Status> {
         let host = self
-            .tasks
-            .as_ref()
+            .task_host()
             .filter(|h| h.owns_tasks())
             .ok_or_else(|| Status::unimplemented("task host is not installed"))?;
         if !self.is_local(&request) {
@@ -672,8 +771,7 @@ impl GitTermAgent for GitTermAgentService {
         request: Request<super::protocol::v6::HostActionRequest>,
     ) -> Result<Response<super::protocol::v6::HostActionResponse>, Status> {
         let host = self
-            .tasks
-            .as_ref()
+            .task_host()
             .filter(|h| h.owns_tasks())
             .ok_or_else(|| Status::unimplemented("task host is not installed"))?;
         if !self.is_local(&request) {
@@ -700,8 +798,7 @@ impl GitTermAgent for GitTermAgentService {
             ));
         }
         let host = self
-            .tasks
-            .as_ref()
+            .task_host()
             .filter(|h| h.owns_tasks())
             .ok_or_else(|| Status::unimplemented("browser host is not installed"))?;
         let request = serde_json::from_str(&request.into_inner().request_json)
@@ -723,12 +820,19 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<super::protocol::v6::WatchTasksRequest>,
     ) -> Result<Response<Self::WatchTasksStream>, Status> {
+        let local = self.is_local(&request);
         let host = self
-            .tasks
-            .as_ref()
-            .filter(|h| h.owns_tasks())
-            .ok_or_else(|| Status::unimplemented("task host is not installed"))?;
-        if !self.is_local(&request) {
+            .task_host()
+            .filter(|host| host.owns_tasks())
+            .ok_or_else(|| {
+                let status = self.task_status.read().unwrap();
+                if local && !status.error.is_empty() {
+                    Status::unavailable(status.error.clone())
+                } else {
+                    Status::unimplemented("task host is not installed")
+                }
+            })?;
+        if !local {
             return Err(Status::permission_denied(
                 "WatchTasks requires local owner token",
             ));
@@ -831,13 +935,18 @@ impl GitTermAgent for GitTermAgentService {
         ];
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
+            capabilities.push(gitterm_core::remote::client::AGENT_TASK_STORE_CAPABILITY.into());
             if self.preview_session.is_none() {
                 capabilities.push(gitterm_core::harness::remote_chat::ACP_CHAT_CAPABILITY.into());
             }
             capabilities
                 .push(gitterm_core::harness::remote_chat::CLAUDE_DURABLE_OPEN_CAPABILITY.into());
         }
-        let owns_tasks = self.tasks.as_ref().is_some_and(|h| h.owns_tasks());
+        let (task_host, task_host_error) = {
+            let status = self.task_status.read().unwrap();
+            (status.owner.clone(), status.error.clone())
+        };
+        let owns_tasks = task_host.as_ref().is_some_and(|h| h.owns_tasks());
         if owns_tasks {
             capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
             capabilities.push("pr_watch".into());
@@ -855,8 +964,8 @@ impl GitTermAgent for GitTermAgentService {
             capabilities,
             home_dir,
             owns_tasks,
-            task_host_error: self.task_host_error.clone(),
-            task_activity: match &self.tasks {
+            task_host_error,
+            task_activity: match task_host {
                 Some(tasks) if owns_tasks => tasks.task_activity().await,
                 _ => 0,
             },
@@ -2587,6 +2696,17 @@ pub async fn serve_claude_preview(
 
 #[allow(clippy::result_large_err)]
 pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+    serve_at(
+        config,
+        gitterm_core::config_paths::desktop_config_dir()?.to_path_buf(),
+    )
+    .await
+}
+
+pub async fn serve_at(
+    config: AgentServerConfig,
+    desktop_root: PathBuf,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     if config.auth_token.is_empty() {
         return Err("auth token must not be empty".into());
     }
@@ -2606,52 +2726,16 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         config.agent_name.clone(),
         config.claude_chat_limits,
     )
+    .with_workspace_config_root(desktop_root.clone())
     .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?
     .with_task_host(&config.store_dir)?;
+    let task_service = service.clone();
     if let Some(phone_config) = &config.phone {
-        let recordings = service
-            .tasks
-            .as_ref()
-            .map(|host| host.recordings_dir())
-            .unwrap_or_else(|| phone_config.store_dir.join("recordings"));
-        let root = match &phone_config.app_config_root {
-            Some(root) => root.clone(),
-            None => gitterm_core::config_paths::desktop_config_dir()?.to_path_buf(),
-        };
-        let local = service
-            .local
-            .as_ref()
-            .expect("agent local host installed")
-            .0
-            .clone();
-        let policy_path = config.store_dir.join("config.json");
-        let host = Arc::new(
-            super::phone_http::AgentPhoneHost::new(
-                (*service.claude_chats()).clone(),
-                recordings,
-                root.clone(),
-                dirs::home_dir().ok_or("resolve transcript home directory")?,
-            )
-            .with_phone_settings(
-                move |request| local.start_phone(request),
-                move || super::config::AgentConfigFile::phone_allows_auto(&policy_path),
-            ),
-        );
-        let controller = super::phone_http::AgentPhoneController::new(
+        service = service.with_phone_listener(
             phone_config,
-            root.clone(),
-            config.agent_name.clone(),
-            host,
+            desktop_root,
+            dirs::home_dir().ok_or("resolve transcript home directory")?,
         )?;
-        if let Some(apns) = &phone_config.apns {
-            let sender = super::phone_push::ApnsSender::new(apns.clone())?;
-            service.claude_chats.add_watcher(super::phone_push::start(
-                controller.phones.clone(),
-                Arc::new(sender),
-            ));
-        }
-        service.phone_host = Some(controller);
-        service = service.with_workspace_config_root(root);
     }
 
     let claude_chats = service.claude_chats.clone();
@@ -2663,7 +2747,9 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
             claude_chats.reap_idle();
         }
     });
-    let tasks = service.tasks.clone();
+    let stopping = tokio_util::sync::CancellationToken::new();
+    let task_retry =
+        tokio::spawn(task_service.retry_task_host(config.store_dir.clone(), stopping.clone()));
     let awake_chats = service.claude_chats.clone();
     let phone_serving = service.phone_host.as_ref().map(|host| host.serving.clone());
     let phone_host = service.phone_host.clone();
@@ -2674,8 +2760,13 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         }
     };
     tokio::pin!(phone_server);
-    let awake_tasks = tasks.clone();
-    let keep_awake = super::keep_awake::maintain(awake_chats, awake_tasks, phone_serving);
+    let awake_service_for_shutdown = service.clone();
+    let awake_service = service.clone();
+    let keep_awake = super::keep_awake::maintain(
+        awake_chats,
+        move || awake_service.task_host(),
+        phone_serving,
+    );
     tokio::pin!(keep_awake);
     let remote = serve_address(
         service.clone(),
@@ -2701,10 +2792,13 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
         () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
     };
     reaper.abort();
+    stopping.cancel();
+    let retry = task_retry.await;
     let acp_drained = shutdown_chats.shutdown_acp().await;
-    if let Some(tasks) = tasks {
+    if let Some(tasks) = awake_service_for_shutdown.task_host() {
         tasks.shutdown().await?;
     }
+    retry??;
     acp_drained?;
     served?;
 
@@ -3530,15 +3624,7 @@ mod tests {
         ClaudeSessionConfig,
     );
 
-    /// A served agent whose Claude chats are fakes, and a client for it.
-    async fn fake_chat_agent(
-        local_root: Option<&Path>,
-    ) -> (
-        GitTermAgentClient<tonic::transport::Channel>,
-        Arc<ClaudeChatRegistry>,
-        Arc<std::sync::Mutex<Vec<FakeChat>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    fn fake_chat_service() -> (GitTermAgentService, Arc<std::sync::Mutex<Vec<FakeChat>>>) {
         let spawned: Arc<std::sync::Mutex<Vec<FakeChat>>> = Arc::default();
         let registry = {
             let spawned = spawned.clone();
@@ -3557,19 +3643,32 @@ mod tests {
                 Arc::new(std::time::SystemTime::now),
             )
         };
-        let mut service = GitTermAgentService {
+        let service = GitTermAgentService {
             agent_name: "test-agent".to_string(),
             sessions: Arc::new(SessionManager::default()),
-            claude_chats: registry.clone(),
+            claude_chats: registry,
             phone: None,
             phone_host: None,
             local: None,
             workspace_config_root: None,
-            tasks: None,
-            task_host_error: String::new(),
+            task_status: Arc::default(),
             preview_session: None,
             summary_reads: Arc::default(),
         };
+        (service, spawned)
+    }
+
+    /// A served agent whose Claude chats are fakes, and a client for it.
+    async fn fake_chat_agent(
+        local_root: Option<&Path>,
+    ) -> (
+        GitTermAgentClient<tonic::transport::Channel>,
+        Arc<ClaudeChatRegistry>,
+        Arc<std::sync::Mutex<Vec<FakeChat>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (mut service, spawned) = fake_chat_service();
+        let registry = service.claude_chats();
         if let Some(root) = local_root {
             service = service
                 .with_workspace_config_root(root.into())
@@ -5088,22 +5187,151 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     }
 
+    fn phone_rpc_request<T>(value: T, token: &str, peer: &str) -> Request<T> {
+        let mut request = Request::new(value);
+        request
+            .extensions_mut()
+            .insert(tonic::transport::server::TcpConnectInfo {
+                local_addr: None,
+                remote_addr: Some(peer.parse().unwrap()),
+            });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    }
+
+    #[tokio::test]
+    async fn agent_phone_listener_requires_local_grant_and_starts_from_host_defaults() {
+        use gitterm_core::remote::phone::{
+            agent_host::CONTINUE_CAPABILITY,
+            settings::{CAPABILITIES_HEADER, SETTINGS_CAPABILITY, START_CAPABILITY},
+        };
+        use hyper::{Body, Client, StatusCode};
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("desktop");
+        std::fs::create_dir(&desktop).unwrap();
+        workspace_fixture(&desktop, &[json!({})]);
+        std::fs::write(
+            desktop.join("settings.json"),
+            r#"{"chat":{"last":{"model":"sonnet","effort":"high"}}}"#,
+        )
+        .unwrap();
+        let config = PhoneServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            store_dir: dir.path().join("agent"),
+            required: true,
+            apns: None,
+            app_config_root: None,
+        };
+        std::fs::create_dir(&config.store_dir).unwrap();
+        let (service, spawned) = fake_chat_service();
+        let service = service
+            .with_local_host(&config.store_dir, "own-token".into())
+            .unwrap()
+            .with_phone_listener(&config, desktop, dir.path().join("home"))
+            .unwrap();
+
+        let pairing_request = |token, peer| {
+            phone_rpc_request(
+                CreatePhonePairingRequest {
+                    device_name: "fixture".into(),
+                    scope: "act".into(),
+                    chat_start_grant: true,
+                },
+                token,
+                peer,
+            )
+        };
+        for (token, peer) in [
+            ("remote-token", "127.0.0.1:1"),
+            ("own-token", "192.0.2.1:1"),
+        ] {
+            let denied = service
+                .create_phone_pairing(pairing_request(token, peer))
+                .await
+                .unwrap_err();
+            assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        }
+        let pairing = service
+            .create_phone_pairing(pairing_request("own-token", "127.0.0.1:1"))
+            .await
+            .unwrap()
+            .into_inner();
+        let (base, _) = pairing.pairing_url.split_once("/pair#").unwrap();
+        let http = Client::new();
+        let paired = http
+            .request(
+                hyper::Request::post(format!("{base}/api/pair"))
+                    .body(Body::from(json!({"code": pairing.short_code}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paired.status(), StatusCode::OK);
+        let paired: Value =
+            serde_json::from_slice(&hyper::body::to_bytes(paired).await.unwrap()).unwrap();
+        let authorization = format!("Bearer {}", paired["token"].as_str().unwrap());
+        let capabilities =
+            format!("{START_CAPABILITY},{SETTINGS_CAPABILITY},{CONTINUE_CAPABILITY}");
+        let listing = http
+            .request(
+                hyper::Request::get(format!("{base}/api/chats"))
+                    .header("authorization", &authorization)
+                    .header(CAPABILITIES_HEADER, &capabilities)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listing.status(), StatusCode::OK);
+        let listing: Value =
+            serde_json::from_slice(&hyper::body::to_bytes(listing).await.unwrap()).unwrap();
+        for capability in [START_CAPABILITY, SETTINGS_CAPABILITY, CONTINUE_CAPABILITY] {
+            assert!(listing["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)));
+        }
+
+        let session_uid = uuid::Uuid::new_v4().to_string();
+        let body = json!({"session_uid": session_uid, "launch_overrides": {}});
+        let post = || {
+            hyper::Request::post(format!("{base}/api/workspaces/fixture/chats"))
+                .header("authorization", &authorization)
+                .header(CAPABILITIES_HEADER, START_CAPABILITY)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let mut previous = None;
+        for _ in 0..2 {
+            let response = http.request(post()).await.unwrap();
+            let status = response.status();
+            let body = hyper::body::to_bytes(response).await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let receipt: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                receipt["settings"],
+                json!({"model":"sonnet","effort":"high","permission_mode":"default"})
+            );
+            if let Some(previous) = previous.replace(receipt.clone()) {
+                assert_eq!(receipt, previous);
+            }
+        }
+        let spawned = spawned.lock().unwrap();
+        assert_eq!(spawned.len(), 1);
+        let config = &spawned[0].2;
+        assert_eq!(config.model.as_deref(), Some("sonnet"));
+        assert_eq!(config.effort.as_deref(), Some("high"));
+        assert_eq!(config.permission_mode, "default");
+    }
+
     #[tokio::test]
     async fn phone_host_capability_and_local_panel_rpcs_work_while_disabled() {
         use super::super::protocol::v6::PhoneHostRequest;
-        fn local_request<T>(value: T, token: &str) -> Request<T> {
-            let mut request = Request::new(value);
-            request
-                .extensions_mut()
-                .insert(tonic::transport::server::TcpConnectInfo {
-                    local_addr: None,
-                    remote_addr: Some("127.0.0.1:1".parse().unwrap()),
-                });
-            request
-                .metadata_mut()
-                .insert("authorization", format!("Bearer {token}").parse().unwrap());
-            request
-        }
+        let local_request = |value, token| phone_rpc_request(value, token, "127.0.0.1:1");
         let dir = tempfile::tempdir().unwrap();
         let desktop = dir.path().join("desktop");
         let config = PhoneServerConfig {
@@ -5136,25 +5364,27 @@ mod tests {
             .iter()
             .any(|c| c == super::super::phone_http::PHONE_HOST_CAPABILITY));
         let denied = service
-            .create_phone_pairing(local_request(
+            .create_phone_pairing(phone_rpc_request(
                 CreatePhonePairingRequest {
                     device_name: "fixture".into(),
                     scope: "act".into(),
                     chat_start_grant: true,
                 },
                 "remote-token",
+                "127.0.0.1:1",
             ))
             .await
             .unwrap_err();
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
         let pairing = service
-            .create_phone_pairing(local_request(
+            .create_phone_pairing(phone_rpc_request(
                 CreatePhonePairingRequest {
                     device_name: "fixture".into(),
                     scope: "full".into(),
                     chat_start_grant: true,
                 },
                 "own-token",
+                "127.0.0.1:1",
             ))
             .await
             .unwrap()

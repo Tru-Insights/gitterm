@@ -406,9 +406,10 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let bin = home.join(".local/bin/claude");
     std::fs::copy(program, bin).unwrap();
-    let mut agent = Some(crate::chat::agent_fixture::AgentFixture::start(&home, &d.fixture.iced, temporary));
-    let connect = |cx: &mut gpui::VisualTestContext| {
-        d.owner.update(cx, |owner, cx| owner.start_fixture_agent_link(cx));
+    let agent = crate::chat::agent_fixture::AgentFixture::start(&home, &d.fixture.iced, temporary);
+    let connect = |agent: &crate::chat::agent_fixture::AgentFixture, cx: &mut gpui::VisualTestContext| {
+        let config = agent.config.clone();
+        d.owner.update(cx, |owner, cx| owner.start_fixture_agent_link(config, cx));
         let timeout = Instant::now() + Duration::from_secs(8);
         while !cx.update(|_, cx| crate::local_agent::ready_binding(cx).is_some()) {
             assert!(Instant::now() < timeout, "fixture task-host link failed to become ready");
@@ -418,7 +419,7 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
         }
     };
     if !safe {
-        connect(cx);
+        connect(&agent, cx);
     }
     assert!(!pane.read_with(cx, |pane, _| pane.runtime_ready()));
     let tab = pane.read_with(cx, |pane, _| pane.target().tab_id);
@@ -516,7 +517,7 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
         }));
         // A normal launch uses the unchanged path and delivers the same held report.
         cx.update(|_, cx| cx.set_global(crate::safe_mode::SafeMode(false)));
-        connect(cx);
+        connect(&agent, cx);
         d.tick(cx);
     }
     wait_until(cx, |cx| {
@@ -565,7 +566,7 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
     );
     pane.update(cx, |pane, cx| pane.close(cx));
     d.stop(cx);
-    agent.take();
+    drop(agent);
 }
 
 #[gpui::test]

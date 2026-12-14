@@ -113,7 +113,7 @@ pub(crate) enum TaskSource {
     Live(std::path::PathBuf),
     /// Agent-owned tasks and PRs: catalog reads never catch up PR facts or
     /// load PR state from disk; LivePrs supplies the stream projection.
-    Mirror(std::path::PathBuf),
+    Mirror(Option<std::path::PathBuf>),
     /// The host store's own file under the preview root. B4 seeds it from
     /// Iced's file (re-seeded every 2 s, replaced only by an atomic rename of
     /// a validated copy) and loads the host's store from it, so loading it
@@ -129,7 +129,11 @@ impl TaskSource {
     pub(crate) fn resolve(iced_config: &std::path::Path, cx: &App) -> Self {
         if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() {
             return if live.is_mirror() {
-                Self::Mirror(live.root.join("tasks.json"))
+                let path = crate::task_panel::host(cx)
+                    .and_then(|host| host.store().as_ref())
+                    .map(|store| store.path().to_owned())
+                    .filter(|path| !path.as_os_str().is_empty());
+                Self::Mirror(path)
             } else {
                 Self::Live(live.root.join("tasks.json"))
             };
@@ -146,6 +150,7 @@ impl TaskSource {
         log: impl FnOnce(&str),
     ) -> Self {
         match host.and_then(|host| host.store().as_ref()) {
+            Some(store) if store.path().as_os_str().is_empty() => Self::Mirror(None),
             Some(store) => Self::Host(store.path().to_owned()),
             None => {
                 if !logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -166,8 +171,10 @@ impl TaskSource {
         &self,
     ) -> Result<gitterm_core::tasks::TaskStore, gitterm_core::tasks::TaskStoreError> {
         match self {
-            Self::Live(path) | Self::Mirror(path) | Self::Host(path) | Self::Iced(path) => {
-                gitterm_core::tasks::TaskStore::load(path)
+            Self::Mirror(Some(path)) => gitterm_core::tasks::TaskStore::load_read_only(path),
+            Self::Mirror(None) => Ok(gitterm_core::tasks::TaskStore::empty_read_only()),
+            Self::Live(path) | Self::Host(path) | Self::Iced(path) => {
+                gitterm_core::tasks::TaskStore::load_read_only(path)
             }
         }
     }

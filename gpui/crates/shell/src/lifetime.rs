@@ -1,6 +1,9 @@
 //! Complete entity preparation and bounded drains before platform termination.
 use anyhow::{Context as _, Result, ensure};
-use gitterm_core::{preview::Preview, state_lock::StateLock};
+use gitterm_core::{
+    preview::Preview,
+    state_lock::{StateLock, TASK_CUTOVER_FILE},
+};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -92,7 +95,7 @@ impl Lifetime {
             } else {
                 tasks
             };
-            let prior = gitterm_core::tasks::TaskStore::load(tasks)
+            let prior = gitterm_core::tasks::TaskStore::load_read_only(tasks)
                 .with_context(|| format!("refuse GPUI startup: unresolved prior shutdown {}; inspect prior launch identities", marker.display()))?;
             for task in prior.tasks() {
                 for session in &task.sessions {
@@ -115,13 +118,7 @@ impl Lifetime {
                 }
             }
         }
-        let profile = lock.root().join("browser-profile");
-        let profile = if let Some(roots) = &roots {
-            roots.scoped(&profile)?
-        } else {
-            profile
-        };
-        gitterm_browser::browser_control::verify_profile_released(&profile)?;
+        check_desktop_browser(lock.root(), roots.as_deref())?;
         Ok(CheckedLifetime {
             lock,
             marker,
@@ -142,18 +139,25 @@ impl Lifetime {
         if let Some(roots) = &self.roots {
             roots.scoped(&self.marker)?;
         }
-        let profile = self.lock.root().join("browser-profile");
-        let profile = if let Some(roots) = &self.roots {
-            roots.scoped(&profile)?
-        } else {
-            profile
-        };
-        gitterm_browser::browser_control::verify_profile_released(&profile)?;
+        check_desktop_browser(self.lock.root(), self.roots.as_deref())?;
         std::fs::remove_file(&self.marker)
             .with_context(|| format!("clear GPUI recovery marker {}", self.marker.display()))?;
         // The guard drops after all completion phases.
         Ok(())
     }
+}
+
+fn check_desktop_browser(root: &std::path::Path, preview: Option<&Preview>) -> Result<()> {
+    if preview.is_none() && root.join(TASK_CUTOVER_FILE).try_exists()? {
+        return Ok(());
+    }
+    let profile = root.join("browser-profile");
+    let profile = match preview {
+        Some(roots) => roots.scoped(&profile)?,
+        None => profile,
+    };
+    gitterm_browser::browser_control::verify_profile_released(&profile)?;
+    Ok(())
 }
 
 /// Holds only a lock and read-only checks; dropping it never removes a marker.
