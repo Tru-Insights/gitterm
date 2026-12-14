@@ -20,10 +20,12 @@ fn main() {
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         let plist_path = std::path::Path::new(&manifest_dir).join("Info.plist");
         if plist_path.exists() {
-            println!(
-                "cargo:rustc-link-arg-bin=gitterm-v6=-Wl,-sectcreate,__TEXT,__info_plist,{}",
-                plist_path.display()
-            );
+            for binary in ["gitterm-v6", "gitterm-v6-agent"] {
+                println!(
+                    "cargo:rustc-link-arg-bin={binary}=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+                    plist_path.display()
+                );
+            }
         }
     }
 }

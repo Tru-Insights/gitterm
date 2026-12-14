@@ -125,6 +125,19 @@ trait Inventory {
     fn request_quit(&self, process: &Process, owner: Owner) -> Result<(), String>;
 }
 
+/// Prove that no Iced executable is running, without contacting processes
+/// or opening a legacy state root.
+pub fn ensure_not_running() -> Result<(), String> {
+    ensure_not_running_with(&System)
+}
+
+fn ensure_not_running_with(system: &impl Inventory) -> Result<(), String> {
+    if let Some(process) = system.processes()?.iter().find(|process| process.is_iced()) {
+        return Err(format!("Iced PID {} is still running", process.pid));
+    }
+    Ok(())
+}
+
 /// Wait for a normal Iced exit before installing on macOS. A GPUI or agent
 /// process can keep its locks and listeners. Only the data migration takes an
 /// exclusive lease and verifies the shutdown receipt and remaining workers.
@@ -145,9 +158,7 @@ fn quit_for_install_with(
                 .map_err(|error| format!("resolve legacy root {}: {error}", source.display()))?;
             let (owner, _) = verify_owner(&source, system, process, iced.next())?;
             request_normal_quit(system, process, owner, timeout)?;
-            if let Some(process) = system.processes()?.iter().find(|process| process.is_iced()) {
-                return Err(format!("Iced PID {} is still running", process.pid));
-            }
+            ensure_not_running_with(system)?;
         }
         Ok(())
     }
@@ -1008,6 +1019,26 @@ mod tests {
         }
         drop(lease);
         assert!(StateLock::acquire(root.path()).is_ok());
+    }
+
+    #[test]
+    fn process_probe_keeps_live_iced_running() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn_iced(root.path(), false);
+        let pid = fixture.owner.unwrap().pid;
+        let error = ensure_not_running_with(&fixture).unwrap_err();
+        assert_eq!(error, format!("Iced PID {pid} is still running"));
+        assert!(fixture
+            .child
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        assert!(!root.path().join("workspaces.json").exists());
+        fixture.finish();
+        ensure_not_running_with(&fixture).unwrap();
     }
 
     #[test]

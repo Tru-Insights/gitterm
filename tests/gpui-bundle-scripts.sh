@@ -19,7 +19,7 @@ case "$(basename "$0")" in
         cat "$GPUI_TEST_ROOT/processes"
         ;;
     ditto)
-        [ ! -f "$GPUI_TEST_ROOT/copy-fail" ] || exit 1
+        if [ -f "$GPUI_TEST_ROOT/copy-fail" ]; then echo 'Fixture copy failed' >&2; exit 1; fi
         /usr/bin/ditto "$@"
         if [ -f "$GPUI_TEST_ROOT/running-on-copy" ]; then echo '/tmp/gitterm-gpui' > "$GPUI_TEST_ROOT/processes"; fi
         ;;
@@ -27,7 +27,10 @@ case "$(basename "$0")" in
         for app; do :; done
         if [ "$1" = --force ]; then touch "$app/signed"; exit; fi
         [ -f "$app/signed" ] || exit 1
-        if [ -f "$GPUI_TEST_ROOT/final-sign-fail" ] && [ "$app" = "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app" ]; then exit 1; fi
+        if [ -f "$GPUI_TEST_ROOT/final-sign-fail" ] && [ "$app" = "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app" ]; then
+            echo 'Fixture signature verification failed' >&2
+            exit 1
+        fi
         ;;
     lipo)
         [ -f "$(dirname "$1")/arm64" ] || grep -Fxq release-gpui-fixture "$1"
@@ -49,7 +52,10 @@ export PATH="$TEST_ROOT/bin:$PATH"
 : > "$TEST_ROOT/processes"
 fail() { echo "FAIL: $*" >&2; cat "$TEST_ROOT/failure.log" >&2; exit 1; }
 expect_failure() {
+    local expected=$1
+    shift
     if "$@" > "$TEST_ROOT/failure.log" 2>&1; then fail "Unexpected success: $*"; fi
+    grep -Fq -- "$expected" "$TEST_ROOT/failure.log" || fail "Expected '$expected' from: $*"
 }
 make_app() {
     local app=$1 version=$2
@@ -87,6 +93,10 @@ case "$1" in
         [ "$#" -eq 2 ] && [ "$2" = "$GITTERM_GPUI_INSTALL_DIR" ]
         [ "${0%/*/*/*}" = "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app" ]
         printf '%s\n' unregister >> "$GPUI_TEST_ROOT/retirement.log"
+        if [ -f "$GPUI_TEST_ROOT/retire-fail" ]; then
+            echo 'Fixture could not retire GitTerm V6' >&2
+            exit 1
+        fi
         ;;
     *) exit 1 ;;
 esac
@@ -107,11 +117,11 @@ shopt -s nullglob
 for version in one two three four five six; do make_app "$TEST_ROOT/fixtures/$version.app" "$version"; done
 INSTALL="$SCRIPT_DIR/install-gpui.sh"
 VERIFY="$SCRIPT_DIR/verify-gpui-bundle.sh"
-expect_failure "$INSTALL" --rollback
+expect_failure 'No previous GPUI bundle' "$INSTALL" --rollback
 "$INSTALL" "$TEST_ROOT/fixtures/one.app"
 assert_version one
 mkdir "$GITTERM_GPUI_INSTALL_DIR/.gitterm-gpui-install.lock"
-expect_failure "$INSTALL" "$TEST_ROOT/fixtures/two.app"
+expect_failure 'Another install is active' "$INSTALL" "$TEST_ROOT/fixtures/two.app"
 assert_version one
 rmdir "$GITTERM_GPUI_INSTALL_DIR/.gitterm-gpui-install.lock"
 "$INSTALL" "$TEST_ROOT/fixtures/two.app" > "$TEST_ROOT/install.log"
@@ -135,15 +145,20 @@ assert_version five
 for process in '/tmp/elsewhere/gitterm-gpui' '/tmp/Other/GitTerm GPUI.app/Contents/MacOS/gitterm-gpui' 'gitterm-gpui'; do
     echo "$process" > "$TEST_ROOT/processes"
     for argument in "$TEST_ROOT/fixtures/six.app" --rollback; do
-        expect_failure "$INSTALL" "$argument"
-        grep -F 'is running' "$TEST_ROOT/failure.log" > /dev/null
+        expect_failure 'GitTerm GPUI is running' "$INSTALL" "$argument"
         assert_version five
     done
 done
 : > "$TEST_ROOT/processes"
 for failure in ps-fail copy-fail final-sign-fail running-on-copy; do
+    case "$failure" in
+        ps-fail) message='Cannot inspect running processes' ;;
+        copy-fail) message='Fixture copy failed' ;;
+        final-sign-fail) message='Fixture signature verification failed' ;;
+        running-on-copy) message='GitTerm GPUI is running' ;;
+    esac
     touch "$TEST_ROOT/$failure"
-    expect_failure "$INSTALL" "$TEST_ROOT/fixtures/six.app"
+    expect_failure "$message" "$INSTALL" "$TEST_ROOT/fixtures/six.app"
     assert_version five
     rm "$TEST_ROOT/$failure"
     : > "$TEST_ROOT/processes"
@@ -151,15 +166,13 @@ done
 # A failed rollback must preserve both the installed app and rollback source.
 touch "$TEST_ROOT/final-sign-fail"
 before=$(backup_count)
-expect_failure "$INSTALL" --rollback
+expect_failure 'Fixture signature verification failed' "$INSTALL" --rollback
 assert_version five
 [ "$(backup_count)" -eq "$before" ] || fail 'Failed rollback lost backup'
 rm "$TEST_ROOT/final-sign-fail"
 : > "$TEST_ROOT/retirement.log"
 touch "$TEST_ROOT/stalled-iced"
-expect_failure "$INSTALL" "$TEST_ROOT/fixtures/six.app"
-grep -F 'Iced PID 602' "$TEST_ROOT/failure.log" > /dev/null
-grep -F 'retry the installer' "$TEST_ROOT/failure.log" > /dev/null
+expect_failure 'Iced PID 602 has not exited. Quit normally and retry the installer.' "$INSTALL" "$TEST_ROOT/fixtures/six.app"
 [ "$(cat "$TEST_ROOT/retirement.log")" = quit ] || fail 'Retired a launch path while Iced was running'
 assert_version five
 rm "$TEST_ROOT/stalled-iced"
@@ -168,24 +181,39 @@ rm "$TEST_ROOT/stalled-iced"
 assert_version six
 [ "$(cat "$TEST_ROOT/retirement.log")" = "$(printf 'quit\nunregister')" ] || fail 'Missing Iced retirement checks'
 
+touch "$TEST_ROOT/retire-fail"
+"$INSTALL" "$TEST_ROOT/fixtures/six.app" > "$TEST_ROOT/install.log" 2>&1
+grep -Fq 'Warning: could not complete GitTerm V6 retirement' "$TEST_ROOT/install.log" || fail 'Missing retirement warning'
+assert_version six
+[ "$(backup_count)" -eq 3 ] || fail 'Retirement failure skipped backup pruning'
+rm "$TEST_ROOT/retire-fail"
+
 GOOD="$TEST_ROOT/fixtures/six.app"
 for key in CFBundleName CFBundleIdentifier CFBundlePackageType CFBundleVersion CFBundleShortVersionString CFBundleExecutable CFBundleIconFile LSMinimumSystemVersion NSMicrophoneUsageDescription; do
     /usr/bin/ditto "$GOOD" "$TEST_ROOT/bad.app"
     /usr/libexec/PlistBuddy -c "Delete :$key" "$TEST_ROOT/bad.app/Contents/Info.plist"
-    expect_failure "$VERIFY" "$TEST_ROOT/bad.app"
+    expect_failure "Missing $key:" "$VERIFY" "$TEST_ROOT/bad.app"
     rm -rf "$TEST_ROOT/bad.app"
 done
 for key in CFBundleVersion CFBundleShortVersionString; do
     /usr/bin/ditto "$GOOD" "$TEST_ROOT/bad.app"
     /usr/libexec/PlistBuddy -c "Set :$key 0.0.0" "$TEST_ROOT/bad.app/Contents/Info.plist"
-    expect_failure "$VERIFY" "$TEST_ROOT/bad.app"
+    expect_failure 'Placeholder version' "$VERIFY" "$TEST_ROOT/bad.app"
     rm -rf "$TEST_ROOT/bad.app"
 done
 for missing in signed Contents/MacOS/gitterm-gpui Contents/MacOS/gitterm-v6-agent Contents/MacOS/arm64 Contents/MacOS/stt Contents/Resources/AppIcon.icns; do
+    case "$missing" in
+        signed) message='Invalid code signature' ;;
+        */gitterm-gpui) message='Missing executable' ;;
+        */gitterm-v6-agent) message='Missing bundled agent' ;;
+        */arm64) message='Executable must contain arm64' ;;
+        */stt) message='Missing stt/whisper symbols' ;;
+        */AppIcon.icns) message='Missing icon' ;;
+    esac
     /usr/bin/ditto "$GOOD" "$TEST_ROOT/bad.app"
     rm "$TEST_ROOT/bad.app/$missing"
-    expect_failure "$VERIFY" "$TEST_ROOT/bad.app"
-    expect_failure "$INSTALL" "$TEST_ROOT/bad.app"
+    expect_failure "$message" "$VERIFY" "$TEST_ROOT/bad.app"
+    expect_failure "$message" "$INSTALL" "$TEST_ROOT/bad.app"
     assert_version six
     rm -rf "$TEST_ROOT/bad.app"
 done
@@ -193,9 +221,9 @@ for legacy in gitterm-v6 gitterm-v6-bin 'GitTerm V6' gitterm-v6.exe; do
     /usr/bin/ditto "$GOOD" "$TEST_ROOT/bad.app"
     touch "$TEST_ROOT/bad.app/Contents/MacOS/$legacy"
     chmod +x "$TEST_ROOT/bad.app/Contents/MacOS/$legacy"
-    expect_failure "$VERIFY" "$TEST_ROOT/bad.app"
-    expect_failure "$VERIFY" --rollback "$TEST_ROOT/bad.app"
-    expect_failure "$INSTALL" "$TEST_ROOT/bad.app"
+    expect_failure 'Legacy Iced entry found' "$VERIFY" "$TEST_ROOT/bad.app"
+    expect_failure 'Legacy Iced entry found' "$VERIFY" --rollback "$TEST_ROOT/bad.app"
+    expect_failure 'Legacy Iced entry found' "$INSTALL" "$TEST_ROOT/bad.app"
     assert_version six
     rm -rf "$TEST_ROOT/bad.app"
 done
@@ -214,14 +242,15 @@ echo icon > "$REPO/assets/icon.icns"
 cat > "$REPO/scripts/cargo.sh" <<'CARGO'
 #!/bin/bash
 set -eu
-[[ " $* " = *' --release '* && " $* " = *' --locked '* && " $* " = *' --features stt '* ]]
+[[ " $* " = *' --release '* && " $* " = *' --locked '* ]]
 [ "$CARGO_BUILD_JOBS" = 4 ]
 mkdir -p "$CARGO_TARGET_DIR/release"
 if [[ " $* " = *' --bin gitterm-v6-agent '* ]]; then
+    [ "$CARGO_TARGET_DIR" = "$PWD/target" ]
     echo 'fixture, never executed' > "$CARGO_TARGET_DIR/release/gitterm-v6-agent"
     chmod +x "$CARGO_TARGET_DIR/release/gitterm-v6-agent"
 else
-    [[ " $* " = *" --manifest-path $PWD/gpui/Cargo.toml "* ]]
+    [[ " $* " = *" --manifest-path $PWD/gpui/Cargo.toml "* && " $* " = *' --features stt '* ]]
     echo release-gpui-fixture > "$CARGO_TARGET_DIR/release/gitterm-gpui"
     chmod +x "$CARGO_TARGET_DIR/release/gitterm-gpui"
 fi
@@ -268,7 +297,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin "$VERIFY" "$REAL"
 # A failed first install leaves no incomplete installed app.
 export GITTERM_GPUI_INSTALL_DIR="$TEST_ROOT/empty-install"
 touch "$TEST_ROOT/final-sign-fail"
-expect_failure "$INSTALL" "$TEST_ROOT/fixtures/one.app"
+expect_failure 'Fixture signature verification failed' "$INSTALL" "$TEST_ROOT/fixtures/one.app"
 [ ! -e "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app" ] || fail 'Failed first install retained app'
 rm "$TEST_ROOT/final-sign-fail"
 # The first versioned deployment must be able to restore the old 0.0.0 app.

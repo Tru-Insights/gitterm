@@ -178,14 +178,18 @@ replacing the bundle, the installer verifies the staged app and asks a running
 Iced GitTerm V6 to quit normally. If Iced stays open, the installer names the
 blocking PID and exits. Finish quitting Iced and retry the same command.
 
-After the GPUI bundle is verified in place, the installer unregisters legacy
-GitTerm V6 app bundles from Launch Services and retires registered copies and
-legacy apps at the standard Applications paths. The old app files are preserved in a sibling
-`GitTerm V6.retired` folder (or the corresponding name for a renamed app).
-Its archived `RetiredContents` prevents open-at-login and resume from launching
-the old bundle. The installer leaves desktop data at its current location.
-Remove any manually configured jobs that launch a standalone Iced executable. It installs to `~/Applications/GitTerm GPUI.app`, prints old
-and new build versions, and keeps the last three archived bundles named
+After the GPUI bundle is verified in place, the installer rechecks that Iced
+has exited. It retires verified legacy bundles directly in `~/Applications`,
+`/Applications`, and the destination directory. The old app files are
+preserved in a sibling `.retired` folder, with a suffix if needed. The
+archived `RetiredContents` disables the bundle, and the installer then
+attempts to remove its old Launch Services registration. Retirement warnings
+allow installation and GPUI backup pruning to finish. Build copies and
+desktop data stay in place. Stale Dock icons and aliases are cosmetic.
+Remove any manually configured jobs that launch a standalone Iced executable.
+
+The installer defaults to `~/Applications/GitTerm GPUI.app`, prints old and
+new build versions, and keeps the last three archived bundles named
 `GitTerm GPUI.prev-<version>.app`. Duplicate versions gain a UTC/PID suffix.
 Only those GPUI backups are pruned. Final signature failure restores the old
 app. Concurrent script installs are locked; after an interrupted/crashed script,
@@ -202,8 +206,8 @@ Rollback also accepts the original signed `0.0.0` bundle archived during the
 first versioned installation; it checks the GPUI identity and signature without
 applying the new-package verifier's placeholder-version rejection.
 An absolute `GITTERM_GPUI_INSTALL_DIR` overrides the destination for either
-operation. Use a scratch `HOME` and install prefix for trials. A custom
-prefix or alternate home limits app retirement to that prefix.
+operation. Use a scratch `HOME` and install prefix for trials. An alternate
+home limits app retirement to that prefix.
 `nice -n 19 bash tests/gpui-bundle-scripts.sh` exercises installation, a second
 installation, retention, rollback, running refusal, failure recovery, package
 validation and version stamping entirely in temporary directories with fake

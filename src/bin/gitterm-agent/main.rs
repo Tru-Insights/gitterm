@@ -43,15 +43,27 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             if args.next().is_some() {
                 return Err("install takes no arguments".into());
             }
-            install::run(&install::SystemLaunchctl)
+            install::run(
+                &install::SystemLaunchctl,
+                #[cfg(target_os = "macos")]
+                gitterm::iced_retirement::ensure_not_running,
+            )
         }
         #[cfg(target_os = "macos")]
         Some("quit-iced-for-install") => {
+            use gitterm_core::config_paths::{iced_config_dir, CONFIG_DIR_ENV};
+
             if args.next().is_some() {
                 return Err("quit-iced-for-install takes no arguments".into());
             }
             let home = std::env::var_os("HOME").ok_or("HOME is required for desktop install")?;
-            install::quit_iced(std::path::Path::new(&home))
+            let home = std::path::Path::new(&home);
+            if !home.is_absolute() {
+                return Err("desktop install requires an absolute HOME".into());
+            }
+            let source = iced_config_dir(std::env::var_os(CONFIG_DIR_ENV), home);
+            gitterm::iced_retirement::quit_for_install(&source)?;
+            Ok(())
         }
         #[cfg(target_os = "macos")]
         Some("retire-iced-launches") => {
@@ -63,8 +75,11 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             }
             let home = std::env::var_os("HOME").ok_or("HOME is required for desktop install")?;
             let home = std::path::Path::new(&home);
-            install::quit_iced(home)?;
-            desktop_install::retire_launches(home, std::path::Path::new(&dir))?;
+            desktop_install::retire_if_iced_closed(
+                home,
+                Some(std::path::Path::new(&dir)),
+                gitterm::iced_retirement::ensure_not_running,
+            );
             Ok(())
         }
         Some("acp-worker") => acp_worker::run(args).await,

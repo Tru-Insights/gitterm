@@ -10,9 +10,16 @@ To install from a packaged app in Terminal:
 '/Applications/GitTerm GPUI.app/Contents/MacOS/gitterm-v6-agent' install
 ```
 
-The installer first asks any verified Iced GitTerm V6 process to quit normally.
-If it reports a blocking PID, finish quitting Iced and retry `install`.
-Installing the macOS desktop bundle retires the old desktop launch paths.
+For a release zip, extract the app and run `install` on its
+`Contents/MacOS/gitterm-v6-agent`. Agent installation leaves a running Iced
+GitTerm V6 open. Once the agent is installed, it checks whether Iced has exited.
+It then retires verified Iced bundles directly in
+`~/Applications` and `/Applications` by renaming them to sibling `.retired`
+folders, with a suffix if needed. Bundles in build folders stay in place.
+If Iced is running or the check is inconclusive, the installer says
+“close GitTerm V6 to finish retiring it” and completes the agent install.
+Quit Iced and rerun `install` to finish retirement. Retirement failures
+are reported as warnings. Only the desktop installer asks Iced to quit.
 See [desktop installation](../gpui/README.md#versioned-package-install-and-rollback).
 
 Installation uses `HOME`, requires no sudo, and writes to these paths:

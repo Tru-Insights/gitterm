@@ -15,57 +15,102 @@ const LEGACY_ID: &str = "com.cree8.gitterm.v6";
 const LEGACY_NAME: &str = "GitTerm V6.app";
 const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
-pub(super) fn retire_launches(home: &Path, install_dir: &Path) -> Result<(), String> {
-    if !home.is_absolute() || !install_dir.is_absolute() {
-        return Err("desktop install requires absolute home and install directories".into());
+pub(super) fn retire_if_iced_closed(
+    home: &Path,
+    install_dir: Option<&Path>,
+    probe: impl FnOnce() -> Result<(), String>,
+) {
+    if let Err(reason) = probe() {
+        eprintln!("Warning: close GitTerm V6 to finish retiring it ({reason}).");
+        return;
     }
-    let account = account_home().map_err(|err| format!("resolve login account home: {err}"))?;
-    let bundles = bundle_paths(home, install_dir, &account, registered_bundles)?;
-    for (app, registered) in bundles {
-        retire_bundle(&app, |app| {
-            if !registered {
-                return Ok(());
-            }
-            let output = Command::new(LSREGISTER)
-                .arg("-u")
-                .arg(app)
-                .output()
-                .map_err(|err| format!("could not run Launch Services unregister: {err}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "Launch Services could not unregister {} ({}): {}",
-                    app.display(),
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
-            }
-            Ok(())
-        })?;
+
+    let user_apps = home.join("Applications");
+    let prefix = install_dir.unwrap_or(&user_apps);
+    if !home.is_absolute() || !prefix.is_absolute() {
+        eprintln!("Warning: Iced retirement requires absolute home and install directories.");
+        return;
     }
-    Ok(())
+    let mut dirs = vec![prefix.to_path_buf()];
+    // An alternate HOME must never reach the account's real Applications or
+    // Launch Services records.
+    let registered = match account_home().and_then(fs::canonicalize) {
+        Ok(account) if home.canonicalize().is_ok_and(|home| home == account) => {
+            dirs.extend([user_apps, PathBuf::from("/Applications")]);
+            registered_bundles().unwrap_or_else(|err| {
+                eprintln!("Warning: could not inspect GitTerm V6 registrations: {err}");
+                Vec::new()
+            })
+        }
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            eprintln!("Warning: could not resolve the login account home: {err}");
+            Vec::new()
+        }
+    };
+    retire_bundles(&dirs, &registered, unregister);
 }
 
-fn bundle_paths(
-    home: &Path,
-    install_dir: &Path,
-    account: &Path,
-    registered: impl FnOnce() -> Result<Vec<PathBuf>, String>,
-) -> Result<BTreeMap<PathBuf, bool>, String> {
-    let mut bundles = BTreeMap::from([(install_dir.join(LEGACY_NAME), false)]);
-    let app_dirs = [home.join("Applications"), PathBuf::from("/Applications")];
-    // Alternate homes and prefixes are isolated installations. They must
-    // never consult or modify the login account's Launch Services records.
-    let local_home = fs::canonicalize(home)
-        .map_err(|err| format!("resolve installer home {}: {err}", home.display()))?;
-    if fs::canonicalize(account).is_ok_and(|account| account == local_home)
-        && app_dirs
-            .iter()
-            .any(|dir| fs::canonicalize(dir).is_ok_and(|dir| dir == install_dir))
-    {
-        bundles.extend(app_dirs.iter().map(|dir| (dir.join(LEGACY_NAME), false)));
-        bundles.extend(registered()?.into_iter().map(|app| (app, true)));
+fn retire_bundles(
+    dirs: &[PathBuf],
+    registered: &[PathBuf],
+    unregister: impl Fn(&Path) -> Result<(), String>,
+) {
+    for (app, registered) in bundle_paths(dirs, registered) {
+        if let Err(err) = retire_bundle(&app, |app| {
+            if registered {
+                unregister(app)?;
+            }
+            Ok(())
+        }) {
+            eprintln!("Warning: {err}");
+        }
     }
-    Ok(bundles)
+}
+
+fn bundle_paths(dirs: &[PathBuf], registered: &[PathBuf]) -> BTreeMap<PathBuf, bool> {
+    let mut bundles = BTreeMap::new();
+    for dir in dirs {
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        bundles.entry(canonical.join(LEGACY_NAME)).or_insert(false);
+        for app in registered {
+            if app.parent() != Some(dir) && app.parent() != Some(&canonical) {
+                continue;
+            }
+            let Some(stem) = app.file_stem() else {
+                continue;
+            };
+            let stem = stem.to_string_lossy();
+            if app.extension() != Some(OsStr::new("app"))
+                || stem.ends_with(".prev")
+                || stem.contains(".prev-")
+                || stem.contains(".prev.")
+            {
+                continue;
+            }
+            if let Some(name) = app.file_name() {
+                bundles.insert(canonical.join(name), true);
+            }
+        }
+    }
+    bundles
+}
+
+fn unregister(app: &Path) -> Result<(), String> {
+    let output = Command::new(LSREGISTER)
+        .arg("-u")
+        .arg(app)
+        .output()
+        .map_err(|err| format!("could not run Launch Services unregister: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Launch Services could not unregister {} ({}): {}",
+            app.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn account_home() -> io::Result<PathBuf> {
@@ -172,28 +217,34 @@ fn retire_bundle(
         return Err(context("unexpected legacy executable".into()));
     }
 
-    unregister(app).map_err(context)?;
-    let archive = app.with_extension("retired");
-    rename_without_replacing(app, &archive).map_err(|err| context(err.to_string()))?;
+    let mut archive = app.with_extension("retired");
+    for suffix in 1.. {
+        match rename_without_replacing(app, &archive) {
+            Ok(()) => break,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                archive = app.with_extension(format!("retired-{suffix}"));
+            }
+            Err(err) => return Err(context(err.to_string())),
+        }
+    }
     // A saved login/resume bookmark can follow a directory rename. Remove
     // its bundle structure at the archived location while preserving the files.
-    if let Err(err) =
-        rename_without_replacing(&archive.join("Contents"), &archive.join("RetiredContents"))
-    {
-        if let Err(restore_error) = rename_without_replacing(&archive, app) {
-            return Err(context(format!(
-                "{err}; could not restore {}: {restore_error}",
+    rename_without_replacing(&archive.join("Contents"), &archive.join("RetiredContents")).map_err(
+        |err| {
+            format!(
+                "moved {} to {}, but could not disable its bundle: {err}",
+                app.display(),
                 archive.display()
-            )));
-        }
-        return Err(context(err.to_string()));
-    }
+            )
+        },
+    )?;
     println!(
         "Retired GitTerm V6 at {} (files preserved at {})",
         app.display(),
         archive.display()
     );
-    Ok(())
+    // A stale registration is cosmetic once the bundle's launch path is gone.
+    unregister(app)
 }
 
 fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
@@ -211,6 +262,7 @@ fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     fn bundle(app: &Path, identifier: &str) {
         fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
@@ -231,7 +283,8 @@ mod tests {
         let archive = old.with_extension("retired");
         retire_bundle(&old, |path| {
             assert_eq!(path, old);
-            assert!(path.join("Contents/MacOS/gitterm-v6").is_file());
+            assert!(!path.exists());
+            assert!(archive.join("RetiredContents/MacOS/gitterm-v6").is_file());
             Ok(())
         })
         .unwrap();
@@ -242,28 +295,47 @@ mod tests {
     }
 
     #[test]
-    fn an_isolated_install_only_retires_its_own_prefix() {
+    fn sweep_skips_builds_and_staged_backups_and_preserves_existing_archives() {
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("fixture");
-        let account = root.path().join("account");
-        let apps = home.join("Applications");
-        let custom_prefix = home.join("custom");
-        fs::create_dir_all(&apps).unwrap();
-        fs::create_dir_all(&account).unwrap();
-        for (active_home, prefix, real_home) in [
-            (home.as_path(), apps.as_path(), account.as_path()),
-            (home.as_path(), custom_prefix.as_path(), home.as_path()),
-        ] {
-            let paths = bundle_paths(active_home, prefix, real_home, || {
-                panic!("isolated installation queried Launch Services")
-            })
-            .unwrap();
-            assert_eq!(paths, BTreeMap::from([(prefix.join(LEGACY_NAME), false)]));
+        let root_path = root.path().canonicalize().unwrap();
+        let apps = root_path.join("Applications");
+        let installed = apps.join(LEGACY_NAME);
+        let backup = apps.join("GitTerm V6.prev-123.app");
+        let build = root_path.join("worktree/gt-target-debug").join(LEGACY_NAME);
+        let nested_build = apps.join("target").join(LEGACY_NAME);
+        for app in [&installed, &backup, &build, &nested_build] {
+            bundle(app, LEGACY_ID);
+        }
+        let archive = installed.with_extension("retired");
+        fs::write(&archive, "existing archive").unwrap();
+        let unregistered = RefCell::new(Vec::new());
+        retire_bundles(
+            &[apps],
+            &[
+                build.clone(),
+                nested_build.clone(),
+                installed.clone(),
+                backup.clone(),
+            ],
+            |app| {
+                unregistered.borrow_mut().push(app.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(unregistered.into_inner(), [installed.clone()]);
+        assert!(!installed.exists());
+        assert_eq!(fs::read_to_string(archive).unwrap(), "existing archive");
+        assert!(installed
+            .with_extension("retired-1")
+            .join("RetiredContents/MacOS/gitterm-v6")
+            .is_file());
+        for app in [backup, build, nested_build] {
+            assert!(app.join("Contents/MacOS/gitterm-v6").is_file());
         }
     }
 
     #[test]
-    fn preserves_foreign_apps_and_existing_archives() {
+    fn preserves_foreign_apps_and_skips_unregister_when_renaming_fails() {
         let root = tempfile::tempdir().unwrap();
         let foreign = root.path().join("Other.app");
         bundle(&foreign, "com.example.other");
@@ -272,11 +344,14 @@ mod tests {
 
         let old = root.path().join(LEGACY_NAME);
         bundle(&old, LEGACY_ID);
+        fs::write(old.join("RetiredContents"), "existing file").unwrap();
+        let err = retire_bundle(&old, |_| panic!("incomplete retirement")).unwrap_err();
+        assert!(err.contains("could not disable its bundle"), "{err}");
         let archive = old.with_extension("retired");
-        fs::create_dir(&archive).unwrap();
-        let err = retire_bundle(&old, |_| Ok(())).unwrap_err();
-        assert!(err.contains("retry the installer"));
-        assert!(old.join("Contents/MacOS/gitterm-v6").is_file());
-        assert_eq!(fs::read_dir(archive).unwrap().count(), 0);
+        assert!(archive.join("Contents/MacOS/gitterm-v6").is_file());
+        assert_eq!(
+            fs::read_to_string(archive.join("RetiredContents")).unwrap(),
+            "existing file"
+        );
     }
 }

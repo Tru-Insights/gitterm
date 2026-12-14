@@ -116,7 +116,7 @@ if [ -n "$ROLLBACK" ]; then
     rm -rf -- "$ROLLBACK"
 else
     "$CURRENT/Contents/MacOS/gitterm-v6-agent" retire-iced-launches "$INSTALL_DIR" ||
-        die "GPUI is installed at $CURRENT. Resolve the Iced owner or launch path above and retry the installer."
+        echo "install-gpui: Warning: could not complete GitTerm V6 retirement" >&2
 fi
 backups
 while [ "${#BACKUPS[@]}" -gt 3 ]; do
