@@ -525,6 +525,74 @@ fn tru150_r3a_preview_history_reopen_stays_app_hosted(cx: &mut TestAppContext) {
     assert!(f.calls.try_recv().is_err());
 }
 
+/// A GPUI start or reopen mounts saved agent chats before they attach; the
+/// agent's Registered replay for them is accepted, never rejected as an app
+/// pane collision (which would disable the chat's GitTerm tools).
+#[gpui::test]
+fn tru150_restored_agent_chats_accept_registered_replay_before_attaching(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (f, shell, mut link, cx) = fixture(cx, true, true, true, 0);
+    let backends = [
+        resume::default_config(),
+        gitterm_core::chat::types::AgentBackendConfig::Acp {
+            agent: gitterm_core::chat::types::AcpAgent::Antigravity,
+            model: "recorded".into(),
+            mode: None,
+            effort: None,
+        },
+    ];
+    let mut restored = vec![];
+    for config in backends {
+        let uid = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut tab = resume::tab(Path::new(&f.workspace.dir), uid.clone(), Some(id.clone()));
+        tab.agent_config = Some(config);
+        shell
+            .update_in(cx, |shell, window, cx| {
+                shell.mount_live_chat(crate::WorkspaceId::fixture(1), tab, None, false, window, cx)
+            })
+            .unwrap();
+        restored.push((uid, id));
+    }
+    let panes: Vec<_> = shell.read_with(cx, |shell, cx| {
+        shell.owner.read(cx).chats.values().cloned().collect()
+    });
+    assert_eq!(panes.len(), 2);
+    for pane in &panes {
+        assert!(
+            pane.read_with(cx, |pane, _| pane.controller.runtime.is_none()),
+            "the restored chat has not attached"
+        );
+    }
+    for (uid, id) in restored {
+        cx.update(|_, cx| {
+            let host = cx.global::<task_host::GpuiTaskHost>().0.clone();
+            host.update(cx, |host, cx| {
+                host.agent_event(
+                    link.generation,
+                    local_agent::Event::Registered {
+                        session_uid: uid.clone(),
+                        agent_chat_id: format!("handle-{uid}"),
+                        claude_session_id: Some(id),
+                        workspace: f.workspace.name.clone(),
+                        cwd: f.workspace.dir.clone().into(),
+                    },
+                    cx,
+                )
+            });
+        });
+        assert_eq!(
+            link.commands.try_recv().unwrap(),
+            local_agent::Command::Ack { session_uid: uid }
+        );
+    }
+    assert!(link.commands.try_recv().is_err(), "no Reject was sent");
+    for pane in panes {
+        pane.update(cx, |pane, cx| pane.quit_runtime(cx));
+    }
+    f.shutdown.drain().unwrap();
+}
+
 fn close_wait(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
     wait(cx, |cx| {
         cx.executor()

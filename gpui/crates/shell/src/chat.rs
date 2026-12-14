@@ -1415,6 +1415,24 @@ impl ChatPane {
                     )
             })
     }
+    /// The local agent hosts this chat, attached yet or not. For a Live ACP
+    /// chat `is_agent_local` turns true only once the pane attaches (a saved
+    /// pane attaches when first shown), but its only launch path is the
+    /// workspace's local agent (`launch_acp`), so before then it is no app
+    /// caller either.
+    pub(crate) fn is_agent_hosted(&self) -> bool {
+        self.is_agent_local()
+            || (self.is_live_acp()
+                && self.live_tab.as_ref().is_some_and(|tab| {
+                    tab.legacy_session.is_none()
+                        && matches!(
+                            tab.location,
+                            None | Some(
+                                gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }
+                            )
+                        )
+                }))
+    }
     pub(crate) fn cwd(&self) -> &std::path::Path {
         &self.saved.cwd
     }
@@ -1599,7 +1617,9 @@ impl ChatPane {
         }
     }
     pub(crate) fn shutdown_runtime(&mut self, cx: &gpui::App) {
-        if !self.is_agent_local() {
+        // Only app callers hold app authority; an agent-hosted chat's caller
+        // belongs to its registration.
+        if !self.is_agent_hosted() {
             crate::task_host::revoke_caller(&self.controller.target.session_uid, cx);
         }
         self.enqueue_shutdown();
