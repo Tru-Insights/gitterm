@@ -62,6 +62,7 @@ impl Fixture {
         let row = &mut document.get_mut("workspaces").unwrap()[0];
         row["env"] = serde_json::json!({"GH_TOKEN": "workspace-secret"});
         row["opaque"] = serde_json::json!({"PRIVATE_ENV_KEY": "opaque-secret"});
+        row["tabs"][0]["startup_command"] = "show private-startup-argument".into();
         document.insert(
             "opaque_document".into(),
             serde_json::json!({"remote_agents": [{"token_ref": "remote-agent-token"}]}),
@@ -326,4 +327,61 @@ async fn denied_credentials_get_no_catalog_and_read_projections_never_include_pr
         assert_eq!(delta.rows[0].row["name"], "Changed");
         assert_eq!(delta.rows[0].row.as_object().unwrap().len(), 6);
     }
+}
+
+#[tokio::test]
+async fn desktop_tabs_keep_private_fields_on_the_host_and_reject_phone_access() {
+    use gitterm_core::remote::catalog::DesktopTabs;
+
+    let mut fixture = Fixture::start().await;
+    let request = || CatalogDesktopTabsRequest {
+        workspace_uids: vec!["row-0".into()],
+    };
+    assert_eq!(
+        fixture
+            .client
+            .list_desktop_tabs(authenticated(&fixture.phone, request()))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+    let list = fixture
+        .client
+        .list_desktop_tabs(authenticated("fixture-shared", request()))
+        .await
+        .unwrap()
+        .into_inner();
+    let text = std::str::from_utf8(&list.rows_json).unwrap();
+    assert!(!text.contains("private-startup-argument"));
+    assert!(!text.contains("opaque_tab"));
+    assert!(!text.contains("GH_TOKEN"));
+    let mut rows: Vec<DesktopTabs> = serde_json::from_slice(&list.rows_json).unwrap();
+    let mut tab = rows[0].tabs.pop().unwrap();
+    let id = tab.catalog_tab_id.clone();
+    assert!(uuid::Uuid::parse_str(&id).is_ok());
+    tab.chat_session_id = Some("chat-updated-by-desktop".into());
+    let command = fixture.mutation(Mutation::EditDesktopTabs {
+        workspace_uid: "row-0".into(),
+        upsert: vec![tab],
+        remove: Vec::new(),
+        order: None,
+    });
+    fixture
+        .client
+        .mutate(authenticated("fixture-shared", command))
+        .await
+        .unwrap();
+    let full = fixture
+        .client
+        .snapshot(authenticated("fixture-owner", CatalogSnapshotRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let document: serde_json::Value = serde_json::from_slice(&full.document_json).unwrap();
+    let tab = &document["workspaces"][0]["tabs"][0];
+    assert_eq!(tab["catalog_tab_id"], id);
+    assert_eq!(tab["chat_session_id"], "chat-updated-by-desktop");
+    assert_eq!(tab["startup_command"], "show private-startup-argument");
+    assert_eq!(tab["opaque_tab"]["history"], serde_json::json!([1, 2, 3]));
 }

@@ -183,6 +183,39 @@ pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, S
         session_commands: Default::default(),
     })
 }
+
+pub(crate) fn workspace_catalog_owner(
+    mut agent: RemoteAgentConfig,
+    agent_root: &std::path::Path,
+    handshake: &gitterm_core::remote::client::RemoteAgentHandshake,
+) -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
+    use gitterm_core::remote::{
+        catalog::{CAPABILITY, OWNER_TOKEN_FILE},
+        config::RemoteAgentAuthConfig,
+    };
+
+    let loopback = agent
+        .endpoint
+        .strip_prefix("http://")
+        .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|address| address.ip().is_loopback() && address.port() != 0);
+    if !loopback || handshake.endpoint != agent.endpoint || handshake.remote_id != agent.id {
+        return Err("The workspace catalog owner credential requires the local agent".into());
+    }
+    if !handshake.capabilities.iter().any(|c| c == CAPABILITY) {
+        return Err("Update this Mac's GitTerm agent to move its workspaces".into());
+    }
+    let token = agent_root.join(OWNER_TOKEN_FILE);
+    let path = token
+        .to_str()
+        .ok_or("The catalog owner token path must be UTF-8")?;
+    agent.auth = RemoteAgentAuthConfig::Token {
+        token_ref: format!("file:{path}"),
+    };
+    Ok(crate::remote_client::PreviewSourceHost::backend_local(
+        agent,
+    ))
+}
 /// P1 bundles the bridge beside the desktop executable. Development installs
 /// use the per-user binary, never an arbitrary executable from PATH.
 pub(crate) fn attach_binary(exe: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {

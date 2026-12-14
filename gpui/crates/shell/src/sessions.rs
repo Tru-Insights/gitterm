@@ -487,7 +487,10 @@ impl crate::Shell {
             .expect("closing workspace exists")
     }
 
-    fn workspace_mut(&mut self, id: crate::data::WorkspaceId) -> &mut crate::WorkspaceDock {
+    pub(crate) fn workspace_mut(
+        &mut self,
+        id: crate::data::WorkspaceId,
+    ) -> &mut crate::WorkspaceDock {
         self.workspaces
             .iter_mut()
             .find(|state| state.workspace.id == id)
@@ -2115,8 +2118,21 @@ impl crate::Shell {
                         .unwrap_or_default(),
                 }),
         };
+        let keep_running = matches!(
+            &completion,
+            WorkspaceCompletion::Park(gitterm_core::park::Effect::Park {
+                mode: gitterm_core::park::Mode::KeepRunning,
+                ..
+            })
+        );
         let save = cx.background_executor().spawn(async move {
-            crate::workspace_config::save_live_workspace_for(&store, action, selected, binding)
+            crate::workspace_config::save_live_workspace_for(
+                &store,
+                action,
+                selected,
+                binding,
+                keep_running,
+            )
         });
         cx.spawn_in(window, async move |shell, cx| {
             let saved = save.await;

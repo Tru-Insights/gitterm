@@ -74,6 +74,7 @@ impl Lifetime {
         let marker = roots.scoped(&roots.root().join(RECOVERY))?;
         Self::check(lock, marker, Some(roots.clone()))?.publish()
     }
+    #[cfg(test)]
     pub(crate) fn check_live(root: &std::path::Path) -> Result<CheckedLifetime> {
         let lock = Arc::new(StateLock::acquire(root)?);
         let marker = lock.root().join(RECOVERY);
@@ -290,6 +291,7 @@ pub(crate) fn quit(cx: &mut gpui::App) {
     // Action dispatch may be borrowing a window or entity. Defer until that
     // borrow ends so shutdown callbacks can update every owner and PTY.
     cx.defer(|cx| {
+        #[cfg(test)]
         if crate::live::defer_quit_for_backup(cx) {
             return;
         }

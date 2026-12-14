@@ -141,7 +141,7 @@ pub fn env_difference(
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSessionConfig {
     pub label: String,
     pub host_name: String,
@@ -159,7 +159,7 @@ pub struct RemoteSessionConfig {
     pub claude_command: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename = "WorkspaceConfig")]
 pub struct WorkspaceConfig<C = WorkspaceColor> {
     /// Fields written by a newer desktop survive full-document Live saves.
@@ -446,7 +446,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceTabConfig {
     /// Fields written by a newer desktop survive full-document Live saves.
     #[serde(flatten)]
@@ -595,6 +595,14 @@ impl<C> WorkspacesFile<C> {
         let Some(ws) = self.workspaces.iter().find(|ws| ws.name == name) else {
             return HashMap::new();
         };
+        self.env_for_workspace(ws, cwd)
+    }
+
+    pub fn env_for_workspace(
+        &self,
+        ws: &WorkspaceConfig<C>,
+        cwd: Option<&Path>,
+    ) -> HashMap<String, String> {
         let home = ws.home_dir();
         let dir = cwd
             .filter(|_| !ws.is_legacy_remote())

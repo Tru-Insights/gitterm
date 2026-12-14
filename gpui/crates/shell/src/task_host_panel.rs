@@ -534,20 +534,7 @@ impl TaskHostOwner {
             .as_ref()
             .and_then(|s| s.get(task_id))
             .ok_or("Task is no longer in the task store")?;
-        let path = self.process_root().join("workspaces.json");
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(format!(
-                    "read task workspace environment {}: {e}",
-                    path.display()
-                ));
-            }
-        };
-        let mut file: gitterm_core::workspace_config::WorkspacesFile =
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        file.normalize_repos();
+        let file = self.workspace_document()?;
         let main = (task
             .repository
             .common_dir
@@ -584,7 +571,7 @@ impl TaskHostOwner {
             return Ok(None);
         };
         Ok(file
-            .workspace_env(&workspace.name, main.as_deref())
+            .env_for_workspace(workspace, main.as_deref())
             .remove(gitterm_core::gh_identity::GH_ACCOUNT_ENV_KEY)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()))

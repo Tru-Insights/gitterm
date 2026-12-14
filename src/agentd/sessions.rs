@@ -9,7 +9,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,7 +55,8 @@ struct SessionHandle {
 #[derive(Default)]
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
-    next_id: AtomicU64,
+    #[cfg(target_os = "macos")]
+    workspace_catalog: std::sync::OnceLock<super::workspace_catalog::CatalogWriter>,
     #[cfg(all(test, unix))]
     worker_start_delay: Option<std::time::Duration>,
 }
@@ -68,6 +68,14 @@ pub struct AttachHandles {
 }
 
 impl SessionManager {
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_workspace_catalog(
+        &self,
+        catalog: super::workspace_catalog::CatalogWriter,
+    ) {
+        let _ = self.workspace_catalog.set(catalog);
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn with_worker_start_delay(delay: std::time::Duration) -> Self {
         Self {
@@ -176,7 +184,7 @@ impl SessionManager {
             drop(slave_guard.take());
         }
 
-        let id = format!("sess-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
+        let id = format!("sess-{}", uuid::Uuid::new_v4());
         let created_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -191,6 +199,14 @@ impl SessionManager {
             exit_code: 0,
             created_unix_secs,
         };
+        #[cfg(target_os = "macos")]
+        let catalog_exit = self
+            .workspace_catalog
+            .get()
+            .cloned()
+            .zip(tokio::runtime::Handle::try_current().ok())
+            .filter(|_| worker_launch.is_none())
+            .map(|(catalog, runtime)| (catalog, runtime, info.workspace_id.clone(), id.clone()));
 
         let (output_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(RING_CAPACITY / 4)));
@@ -275,6 +291,19 @@ impl SessionManager {
                         .unwrap_or(-1);
                     *read_exit.lock().expect("exit slot poisoned") = Some(code);
                     let _ = read_output.send(SessionOutput::Exited(code));
+                    #[cfg(target_os = "macos")]
+                    if let Some((catalog, runtime, workspace, session)) = catalog_exit {
+                        let _entered = runtime.enter();
+                        catalog.wake_parked_session(
+                            &workspace,
+                            &session,
+                            if code == 0 {
+                                gitterm_core::park::WakeReason::Finished
+                            } else {
+                                gitterm_core::park::WakeReason::Failed
+                            },
+                        );
+                    }
                 }
             })
             .map_err(|err| {

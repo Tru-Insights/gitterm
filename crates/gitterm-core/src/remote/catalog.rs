@@ -56,6 +56,14 @@ pub struct CatalogDelta {
     pub phone_allow_auto_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<RepoConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerCatalogDelta>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct OwnerCatalogDelta {
+    pub repos: Option<Vec<RepoConfig>>,
+    pub collapsed_repo_groups: Option<Vec<String>>,
 }
 
 /// Applies only the acknowledged rows from one owning catalog. A client
@@ -177,6 +185,14 @@ impl CatalogProjection {
                 self.document.repos.push(repo);
             }
         }
+        if let Some(owner) = delta.owner {
+            if let Some(repos) = owner.repos {
+                self.document.repos = repos;
+            }
+            if let Some(groups) = owner.collapsed_repo_groups {
+                self.document.collapsed_repo_groups = groups;
+            }
+        }
         self.revision = delta.revision;
         Ok(())
     }
@@ -199,6 +215,94 @@ fn positions(rows: &[WorkspaceConfig]) -> HashMap<String, Option<usize>> {
 pub struct SetOpen {
     pub workspace_uid: String,
     pub active: bool,
+}
+
+/// A grouped owner edit from an acknowledged desktop projection. Unchanged
+/// workspaces are absent; updates and their related repository edits share a
+/// single revision and publication.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct OwnerWorkspaceEdit {
+    pub workspaces: Vec<ChangedRow>,
+    pub closed: Vec<String>,
+    pub order: Option<Vec<String>>,
+    pub active_workspace: Option<usize>,
+    pub repos: Option<Vec<RepoConfig>>,
+    pub collapsed_repo_groups: Option<Vec<String>>,
+}
+
+pub const CATALOG_TAB_ID: &str = "catalog_tab_id";
+pub const CATALOG_TERMINAL_SESSION: &str = "agent_terminal_session";
+
+/// Read and edit the stable presentation fields without exporting saved
+/// startup commands, environment, credentials, or extension data.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopTab {
+    pub catalog_tab_id: String,
+    pub dir: String,
+    pub repo_dir: Option<String>,
+    pub tab_kind: Option<String>,
+    pub session_uid: Option<String>,
+    pub chat_session_id: Option<String>,
+    pub task_id: Option<String>,
+    pub task_session_id: Option<String>,
+    pub terminal_session: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DesktopTabs {
+    pub workspace_uid: String,
+    pub tabs: Vec<DesktopTab>,
+    pub bottom_terminals: Vec<DesktopTab>,
+    pub active_tab: Option<usize>,
+}
+
+impl DesktopTab {
+    pub fn from_saved(tab: &crate::workspace_config::WorkspaceTabConfig) -> Option<Self> {
+        Some(Self {
+            catalog_tab_id: tab.extra.get(CATALOG_TAB_ID)?.as_str()?.to_owned(),
+            dir: tab.dir.clone(),
+            repo_dir: tab.repo_dir.clone(),
+            tab_kind: tab.tab_kind.clone(),
+            session_uid: tab.session_uid.clone(),
+            chat_session_id: tab.chat_session_id.clone(),
+            task_id: tab.task_id.clone(),
+            task_session_id: tab.task_session_id.clone(),
+            terminal_session: tab
+                .extra
+                .get(CATALOG_TERMINAL_SESSION)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+
+    pub fn into_saved(self) -> crate::workspace_config::WorkspaceTabConfig {
+        let mut extra = serde_json::Map::new();
+        extra.insert(CATALOG_TAB_ID.into(), self.catalog_tab_id.into());
+        if let Some(session) = self.terminal_session {
+            extra.insert(CATALOG_TERMINAL_SESSION.into(), session.into());
+        }
+        let agent_config = (self.tab_kind.as_deref() == Some("agent")).then(|| {
+            crate::chat::types::AgentBackendConfig::Claude {
+                model: "default".into(),
+                permission_mode: None,
+                effort: None,
+            }
+        });
+        crate::workspace_config::WorkspaceTabConfig {
+            extra,
+            dir: self.dir,
+            repo_dir: self.repo_dir,
+            startup_command: None,
+            tab_kind: self.tab_kind,
+            agent_config,
+            chat_session_id: self.chat_session_id,
+            task_id: self.task_id,
+            task_session_id: self.task_session_id,
+            worker_shutdown_refused: false,
+            session_uid: self.session_uid,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -244,6 +348,13 @@ pub enum Mutation {
         session_uid: String,
         reason: crate::park::WakeReason,
     },
+    CommitOwnerEdit(OwnerWorkspaceEdit),
+    EditDesktopTabs {
+        workspace_uid: String,
+        upsert: Vec<DesktopTab>,
+        remove: Vec<String>,
+        order: Option<Vec<String>>,
+    },
     OpenFolder {
         directory: String,
         name: Option<String>,
@@ -264,6 +375,7 @@ impl Mutation {
         match self {
             Self::SetOpen(open) => Some(&open.workspace_uid),
             Self::PatchWorkspace { workspace_uid, .. }
+            | Self::EditDesktopTabs { workspace_uid, .. }
             | Self::MoveTab { workspace_uid, .. }
             | Self::ParkWorkspace { workspace_uid, .. }
             | Self::WakePark { workspace_uid, .. }
@@ -271,6 +383,7 @@ impl Mutation {
             | Self::ImportLegacyTabs { workspace_uid, .. } => Some(workspace_uid),
             Self::OpenFolder { .. }
             | Self::CreateWorkspace { .. }
+            | Self::CommitOwnerEdit(_)
             | Self::Reorder { .. }
             | Self::SetPhoneAutoMode { .. } => None,
         }
@@ -278,6 +391,25 @@ impl Mutation {
 }
 
 impl RemoteAgentBackend {
+    pub async fn catalog_desktop_tabs(
+        &self,
+        workspace_uids: Vec<String>,
+    ) -> Result<(String, u64, Vec<DesktopTabs>), RemoteAgentClientError> {
+        use crate::remote::protocol::v6::CatalogDesktopTabsRequest;
+
+        let mut request = Request::new(CatalogDesktopTabsRequest { workspace_uids });
+        self.authorize(&mut request)?;
+        let response = WorkspaceCatalogClient::new(connect_channel(&self.config().endpoint).await?)
+            .list_desktop_tabs(request)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|err| catalog_error("read workspace tabs", err))?;
+        let rows = serde_json::from_slice(&response.rows_json).map_err(|error| {
+            RemoteAgentClientError::new(format!("Decode workspace tabs: {error}"))
+        })?;
+        Ok((response.catalog_id, response.revision, rows))
+    }
+
     pub async fn activate_catalog(
         &self,
         source_root: String,
@@ -436,6 +568,7 @@ mod tests {
             active_workspace: None,
             phone_allow_auto_mode: None,
             repo: None,
+            owner: None,
         };
         let rename = ChangedRow {
             workspace_uid: "first".into(),

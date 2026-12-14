@@ -1,0 +1,320 @@
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+use crate::{
+    remote::{
+        catalog::{CatalogDelta, CatalogProjection, ChangedRow, Mutation, OwnerWorkspaceEdit},
+        client::{RemoteAgentBackend, RemoteAgentClientError},
+        protocol::v6::{
+            catalog_watch_event, CatalogDocument, CatalogMutationReceipt, CatalogWatchEvent,
+        },
+    },
+    workspace_config::WorkspacesFile,
+};
+
+struct Pending {
+    mutation: Mutation,
+    expected_revision: u64,
+    intent_id: String,
+}
+
+/// The desktop's acknowledged projection while actions are serialized by its
+/// existing worker. The owning agent validates and persists each command.
+pub(super) struct CatalogOwner {
+    backend: RemoteAgentBackend,
+    runtime: tokio::runtime::Runtime,
+    pub(super) catalog_id: String,
+    pub(super) revision: u64,
+    pending: Option<Pending>,
+    pub(super) projection: CatalogProjection,
+    pub(super) stale: Option<String>,
+}
+
+impl CatalogOwner {
+    pub(super) fn new(
+        backend: RemoteAgentBackend,
+        initial: CatalogDocument,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("Start workspace transport: {error}"))?;
+        Ok(Self {
+            backend,
+            runtime,
+            catalog_id: initial.catalog_id.clone(),
+            revision: initial.revision,
+            pending: None,
+            projection: CatalogProjection::from_snapshot(initial)
+                .map_err(|error| error.to_string())?,
+            stale: None,
+        })
+    }
+
+    pub(super) fn settle(&mut self) -> Result<(), String> {
+        if let Some(pending) = self.pending.take() {
+            self.send(pending)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn mutate(&mut self, mutation: Mutation) -> Result<CatalogMutationReceipt, String> {
+        self.settle()?;
+        if let Some(stale) = &self.stale {
+            return Err(format!("Host workspaces are stale: {stale}"));
+        }
+        self.send(Pending {
+            mutation,
+            expected_revision: self.revision,
+            intent_id: uuid::Uuid::new_v4().to_string(),
+        })
+    }
+
+    fn send(&mut self, pending: Pending) -> Result<CatalogMutationReceipt, String> {
+        let response = self.runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                self.backend.mutate_catalog(
+                    self.catalog_id.clone(),
+                    pending.expected_revision,
+                    pending.intent_id.clone(),
+                    &pending.mutation,
+                ),
+            )
+            .await
+            .map_err(|_| RemoteAgentClientError::new("Workspace command timed out"))
+        });
+        let receipt = match response {
+            Ok(Ok(receipt)) => receipt,
+            Ok(Err(error)) if error.is_transport_unavailable() => {
+                self.pending = Some(pending);
+                return Err(error.to_string());
+            }
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(error) => {
+                self.pending = Some(pending);
+                return Err(error.to_string());
+            }
+        };
+        self.revision = self.revision.max(receipt.revision);
+        Ok(receipt)
+    }
+
+    pub(super) fn snapshot(&mut self) -> Result<WorkspacesFile, String> {
+        let wire = self.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), self.backend.catalog_snapshot())
+                .await
+                .map_err(|_| "Read host workspaces timed out".to_owned())?
+                .map_err(|error| error.to_string())
+        })?;
+        if wire.catalog_id != self.catalog_id {
+            return Err(
+                "The workspace catalog was replaced. Reopen GitTerm to connect to it.".into(),
+            );
+        }
+        self.projection =
+            CatalogProjection::from_snapshot(wire).map_err(|error| error.to_string())?;
+        self.revision = self.projection.revision;
+        self.stale = None;
+        Ok(self.projection.document.clone())
+    }
+    pub(super) fn accept_watch(&mut self, event: CatalogWatchEvent) -> Result<bool, String> {
+        match event.event {
+            Some(catalog_watch_event::Event::Snapshot(snapshot)) => {
+                if snapshot.catalog_id != self.catalog_id {
+                    return Err(
+                        "The workspace catalog was replaced. Reopen GitTerm to connect to it."
+                            .into(),
+                    );
+                }
+                if snapshot.revision < self.projection.revision {
+                    return Ok(false);
+                }
+                let changed = snapshot.revision != self.projection.revision;
+                self.projection = CatalogProjection::from_snapshot(snapshot)
+                    .map_err(|error| error.to_string())?;
+                self.revision = self.projection.revision;
+                self.stale = None;
+                Ok(changed)
+            }
+            Some(catalog_watch_event::Event::DeltaJson(bytes)) => {
+                let delta: CatalogDelta =
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                if delta.revision <= self.projection.revision {
+                    return Ok(false);
+                }
+                self.projection
+                    .apply_delta(delta)
+                    .map_err(|error| error.to_string())?;
+                self.revision = self.projection.revision;
+                self.stale = None;
+                Ok(true)
+            }
+            None => Err("Workspace catalog sent an empty update".into()),
+        }
+    }
+}
+
+pub(super) fn owner_edit(
+    previous: &WorkspacesFile,
+    next: &mut WorkspacesFile,
+) -> Result<Option<Mutation>, String> {
+    let mut prior = HashMap::with_capacity(previous.workspaces.len());
+    for workspace in &previous.workspaces {
+        let uid = workspace
+            .workspace_uid
+            .as_deref()
+            .ok_or("Host workspace has no UID")?;
+        if prior.insert(uid, workspace).is_some() {
+            return Err(format!("Host workspace UID {uid} is ambiguous"));
+        }
+    }
+    let mut used = HashSet::new();
+    let mut rows = vec![];
+    let mut order = Vec::with_capacity(next.workspaces.len());
+    for workspace in &mut next.workspaces {
+        let uid = workspace
+            .workspace_uid
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone();
+        if !used.insert(uid.clone()) {
+            return Err(format!("Workspace UID {uid} was used twice"));
+        }
+        order.push(uid.clone());
+        let previous = prior.remove(uid.as_str());
+        if previous != Some(&*workspace) {
+            rows.push(ChangedRow {
+                workspace_uid: uid,
+                row: serde_json::to_value(&*workspace).map_err(|error| error.to_string())?,
+            });
+        }
+    }
+    let closed: Vec<_> = prior.keys().map(|uid| (*uid).to_owned()).collect();
+    let order_changed = !previous
+        .workspaces
+        .iter()
+        .filter_map(|row| row.workspace_uid.as_ref())
+        .eq(&order);
+    let active_workspace =
+        (next.active_workspace != previous.active_workspace).then_some(next.active_workspace);
+    let repos = (next.repos != previous.repos).then(|| next.repos.clone());
+    let collapsed_repo_groups = (next.collapsed_repo_groups != previous.collapsed_repo_groups)
+        .then(|| next.collapsed_repo_groups.clone());
+    if closed.is_empty() && !order_changed && repos.is_none() && collapsed_repo_groups.is_none() {
+        if rows.is_empty() && active_workspace.is_none() {
+            return Ok(None);
+        }
+        if let Some(selected) = next
+            .workspaces
+            .iter()
+            .filter(|row| row.active)
+            .nth(next.active_workspace)
+        {
+            if let Some(uid) = &selected.workspace_uid {
+                let before = previous
+                    .workspaces
+                    .iter()
+                    .find(|row| row.workspace_uid.as_deref() == Some(uid));
+                if let Some(before) = before {
+                    let compatible = match rows.as_slice() {
+                        [] => true,
+                        [changed] if &changed.workspace_uid == uid => {
+                            let mut after = selected.clone();
+                            after.active_tab = before.active_tab;
+                            after.collapsed_issue_groups = before.collapsed_issue_groups.clone();
+                            after == *before
+                                && !(selected.active_tab.is_none() && before.active_tab.is_some())
+                        }
+                        _ => false,
+                    };
+                    if compatible {
+                        return Ok(Some(Mutation::SelectWorkspace {
+                            workspace_uid: uid.clone(),
+                            active_tab: selected
+                                .active_tab
+                                .filter(|_| before.active_tab != selected.active_tab),
+                            collapsed_issue_groups: (before.collapsed_issue_groups
+                                != selected.collapsed_issue_groups)
+                                .then(|| selected.collapsed_issue_groups.clone()),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+        workspaces: rows,
+        closed,
+        order: order_changed.then_some(order),
+        active_workspace,
+        repos,
+        collapsed_repo_groups,
+    })))
+}
+
+/// Owned by the desktop worker, outside the UI executor. Reconnecting gets a
+/// snapshot directly from the bound agent before any further deltas arrive.
+pub(super) fn watch(
+    backend: RemoteAgentBackend,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+    publish: impl Fn(Result<crate::remote::protocol::v6::CatalogWatchEvent, String>) -> bool
+        + Send
+        + 'static,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("desktop-catalog-watch".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    publish(Err(format!("Start catalog subscription: {error}")));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let mut last_issue = None;
+                loop {
+                    let connected = tokio::select! {
+                        _ = stopped.changed() => return,
+                        result = backend.watch_catalog() => result,
+                    };
+                    let issue = match connected {
+                        Ok(mut stream) => loop {
+                            let event = tokio::select! {
+                                _ = stopped.changed() => return,
+                                event = stream.message() => event,
+                            };
+                            match event {
+                                Ok(Some(event)) => {
+                                    last_issue = None;
+                                    if !publish(Ok(event)) {
+                                        return;
+                                    }
+                                }
+                                Ok(None) => break "The workspace stream closed".into(),
+                                Err(error) => break error.message().into(),
+                            }
+                        },
+                        Err(error) => error.to_string(),
+                    };
+                    if last_issue.as_ref() != Some(&issue) {
+                        last_issue = Some(issue.clone());
+                        if !publish(Err(issue)) {
+                            return;
+                        }
+                    }
+                    tokio::select! {
+                        _ = stopped.changed() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
+            });
+        })
+        .map(|_| ())
+        .map_err(|error| format!("Start catalog subscription: {error}"))
+}

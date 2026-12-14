@@ -665,6 +665,7 @@ service WorkspaceCatalog {
   rpc Watch(CatalogSnapshotRequest) returns (stream CatalogWatchEvent);
   rpc Mutate(CatalogMutationRequest) returns (CatalogMutationReceipt);
   rpc ListHostRows(CatalogHostRowsRequest) returns (CatalogHostRows);
+  rpc ListDesktopTabs(CatalogDesktopTabsRequest) returns (CatalogDesktopTabs);
   rpc Admit(CatalogAdmissionRequest) returns (CatalogAdmission);
   rpc ResolveCheckout(CatalogResolveCheckoutRequest) returns (CatalogAdmission);
 }
@@ -744,4 +745,14 @@ message CatalogHostWorkspace {
   repeated string repos = 4;
   string color = 5;
   string state = 6;
+}
+
+message CatalogDesktopTabsRequest {
+  repeated string workspace_uids = 1;
+}
+
+message CatalogDesktopTabs {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  bytes rows_json = 3;
 }

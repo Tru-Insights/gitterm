@@ -507,7 +507,7 @@ impl AgentBackend {
 
 /// Per-backend configuration. Tagged by the `backend` discriminator so this
 /// round-trips cleanly through `workspaces.json` next to the existing fields.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "lowercase")]
 pub enum AgentBackendConfig {
     Pi {

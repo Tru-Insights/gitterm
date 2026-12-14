@@ -3563,6 +3563,9 @@ impl crate::Shell {
                         .map(|source| crate::data::TaskSource::resolve(&source.config, cx));
                     let live = cx.try_global::<crate::pr_live::LivePrs>().is_some()
                         && crate::pr_live::LivePrs::local_fact_writes(cx);
+                    let desktop = cx
+                        .try_global::<crate::workspace_config::LiveWorkspaces>()
+                        .map(|live| live.0.clone());
                     cx.spawn_in(window, async move |shell, cx| {
                         let result = cx
                             .background_executor()
@@ -3576,12 +3579,10 @@ impl crate::Shell {
                                 let mut entries = crate::data::read_local_chat_index(&home);
                                 if let Some(source) = source {
                                     if live {
-                                        let mut document =
-                                            crate::workspace_config::read_iced_document(
-                                                &source.config,
-                                            )
-                                            .map_err(|e| e.to_string())?;
-                                        document.normalize_repos();
+                                        let document = crate::workspace_config::live_read_document(
+                                            desktop.as_ref(),
+                                            &source.config,
+                                        )?;
                                         crate::data::catch_up_workspace_index(
                                             &source.config,
                                             &document.workspaces,

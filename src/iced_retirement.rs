@@ -310,6 +310,31 @@ fn request_normal_quit(
     wait_for_exit(owner, timeout)
 }
 
+fn catalog_source_processes<'a>(
+    source: &Path,
+    system: &impl Inventory,
+    processes: &'a [Process],
+) -> Result<Vec<&'a Process>, String> {
+    let path = source.join(state_lock::LOCK_FILE);
+    let holders = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => system.holders(&path)?,
+        Ok(_) => return Err(format!("unverified legacy lock {}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("verify legacy lock {}: {error}", path.display())),
+    };
+    let recorded = read_record::<Shutdown>(&source.join(SHUTDOWN))?.map(|record| record.owner);
+    let mut verified = Vec::new();
+    for process in processes.iter().filter(|process| process.is_iced()) {
+        if holders.contains(&process.pid)
+            || (recorded.is_some_and(|owner| owner.pid == process.pid)
+                && Owner::current(process.pid)? == recorded)
+        {
+            verified.push(process);
+        }
+    }
+    Ok(verified)
+}
+
 fn acquire_with(
     source: &Path,
     system: &impl Inventory,
@@ -343,7 +368,12 @@ fn acquire_with(
     }
     let request_path = source.join(REQUEST);
     let before = system.processes()?;
-    let mut iced = before.iter().filter(|process| process.is_iced());
+    let iced = if catalog.is_some() {
+        catalog_source_processes(&source, system, &before)?
+    } else {
+        before.iter().filter(|process| process.is_iced()).collect()
+    };
+    let mut iced = iced.into_iter();
     if let Some(process) = iced.next() {
         let (owner, record) = verify_owner(&source, system, process, iced.next())?;
         let mut request: QuitRequest = read_record(&request_path)?.unwrap_or_default();
@@ -394,10 +424,17 @@ fn acquire_with(
     let listeners = system.listeners()?;
     let request: QuitRequest = read_record(&request_path)?.unwrap_or_default();
     verify_iced_listeners(&request, &after, &listeners)?;
-    if let Some(process) = after.iter().find(|process| process.is_iced()) {
+    if let Some(process) = after
+        .iter()
+        .find(|process| catalog.is_none() && process.is_iced())
+    {
         return Err(format!("Iced PID {} is still running", process.pid));
     }
     if let Some(options) = catalog {
+        // The source lifetime lock fences new cooperating desktop writers.
+        if let Some(owner) = request.owner {
+            wait_for_exit(owner, timeout)?;
+        }
         if let Some(owner) = request.gpui {
             wait_for_exit(owner, timeout)?;
         }
@@ -1097,6 +1134,35 @@ mod tests {
         assert!(error.contains("is busy"), "{error}");
         drop(desktop);
         assert!(acquire_with(root.path(), &fixture, Duration::ZERO, Some(&options)).is_ok());
+    }
+
+    #[test]
+    fn catalog_drains_only_iced_on_the_selected_source_root() {
+        let other = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(other.path());
+        fixture.refuse_quit.set(true);
+        let lease = acquire_with(
+            source.path(),
+            &fixture,
+            Duration::ZERO,
+            Some(&CatalogDrain::default()),
+        )
+        .unwrap();
+        assert_eq!(lease.source_root(), source.path().canonicalize().unwrap());
+        assert!(fixture
+            .child
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        assert!(!other.path().join(REQUEST).exists());
+        assert!(matches!(
+            StateLock::acquire(other.path()),
+            Err(state_lock::LockError::Busy { .. })
+        ));
     }
 
     #[test]

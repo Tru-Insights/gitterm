@@ -1203,18 +1203,31 @@ impl GitTermAgent for GitTermAgentService {
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
         }
-        if Path::new(&request.workspace_id).is_absolute() {
+        let path_workspace = Path::new(&request.workspace_id).is_absolute();
+        #[cfg(target_os = "macos")]
+        let catalog_workspace =
+            self.catalog.is_some() && uuid::Uuid::parse_str(&request.workspace_id).is_ok();
+        #[cfg(not(target_os = "macos"))]
+        let catalog_workspace = false;
+        if path_workspace || catalog_workspace {
             let service = self.clone();
             let workspace_id = request.workspace_id.clone();
             let cwd = request.cwd;
             request.cwd = tokio::task::spawn_blocking(move || {
-                service.authorize_legacy_path(&workspace_id, &cwd)
+                if path_workspace {
+                    return service
+                        .authorize_legacy_path(&workspace_id, &cwd)?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"));
+                }
+                let workspace = service.admitted_workspace(|row| {
+                    row.workspace_uid.as_deref() == Some(workspace_id.as_str())
+                })?;
+                workspace_cwd(&cwd, &workspace.dir, &workspace.repos)
             })
             .await
-            .map_err(|error| Status::internal(format!("admit remote terminal: {error}")))??
-            .into_os_string()
-            .into_string()
-            .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"))?;
+            .map_err(|error| Status::internal(format!("admit remote terminal: {error}")))??;
         }
         let env = request
             .env
@@ -2495,6 +2508,7 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
     #[cfg(target_os = "macos")]
     if let Some((catalog, (local, _))) = service.catalog.as_ref().zip(service.local.as_ref()) {
         local.install_workspace_catalog(catalog.writer());
+        service.sessions.install_workspace_catalog(catalog.writer());
     }
     service = service.with_task_host(&config.store_dir)?;
     #[cfg(target_os = "macos")]

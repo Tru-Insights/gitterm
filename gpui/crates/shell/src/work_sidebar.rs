@@ -771,6 +771,16 @@ impl WorkSidebar {
         let desktop = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .cloned();
+        let desktop_read = desktop.as_ref().map(|owner| owner.0.clone());
+        let preview_projection = desktop
+            .is_none()
+            .then(|| {
+                source
+                    .owner
+                    .upgrade()
+                    .and_then(|owner| owner.read(cx).iced_catalog().cloned())
+            })
+            .flatten();
         let owner = source.owner.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let cache = self.read_cache.clone();
@@ -820,22 +830,31 @@ impl WorkSidebar {
                         read_pr_accounts(&source.config),
                     )
                 };
-                let result = crate::data::IcedWorkData::read(
+                let result = crate::workspace_config::read_bound_row_from(
                     &source.config,
-                    &tasks,
-                    id,
-                    &saved,
-                    focus.clone(),
-                    previous.as_ref(),
-                    |data| {
-                        _ = sender.send((
-                            Ok(data.clone()),
-                            plans.clone(),
-                            accounts.clone(),
-                            focus.clone(),
-                        ));
-                    },
-                );
+                    desktop_read.as_ref(),
+                    preview_projection.as_ref(),
+                )
+                .map_err(anyhow::Error::msg)
+                .and_then(|document| {
+                    crate::data::IcedWorkData::read_document(
+                        &source.config,
+                        &document,
+                        &tasks,
+                        id,
+                        &saved,
+                        focus.clone(),
+                        previous.as_ref(),
+                        |data| {
+                            _ = sender.send((
+                                Ok(data.clone()),
+                                plans.clone(),
+                                accounts.clone(),
+                                focus.clone(),
+                            ));
+                        },
+                    )
+                });
                 _ = sender.send((result, plans, accounts, focus));
             })
         });

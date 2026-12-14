@@ -252,6 +252,7 @@ mod catalog_tests {
             active_workspace: Some(0),
             phone_allow_auto_mode: None,
             repo: None,
+            owner: None,
         };
         assert!(!catalog_change_affects_work(
             Some(&prior),

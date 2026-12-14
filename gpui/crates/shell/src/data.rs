@@ -898,8 +898,27 @@ impl IcedWorkData {
             errors: vec!["Host worker summaries are not available yet".into()],
         })
     }
+    #[cfg(test)]
     pub fn read(
         config: &std::path::Path,
+        tasks: &TaskSource,
+        id: u64,
+        saved: &gitterm_core::workspace_config::WorkspaceConfig,
+        focus: gitterm_core::work::summary::Focus,
+        previous: Option<&Self>,
+        publish: impl FnMut(&Self),
+    ) -> anyhow::Result<Self> {
+        let mut document = crate::workspace_config::read_iced_document(config)?;
+        document.normalize_repos();
+        Self::read_document(
+            config, &document, tasks, id, saved, focus, previous, publish,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_document(
+        config: &std::path::Path,
+        document: &gitterm_core::workspace_config::WorkspacesFile,
         tasks: &TaskSource,
         id: u64,
         saved: &gitterm_core::workspace_config::WorkspaceConfig,
@@ -914,8 +933,9 @@ impl IcedWorkData {
         // Retain indexed chats and repo presentation while partial facts publish
         // ahead of the slow full read, which replaces the snapshot.
         if home.is_some() {
-            Self::read_with_progress(
+            Self::read_projected(
                 config,
+                document,
                 tasks,
                 None,
                 id,
@@ -926,8 +946,9 @@ impl IcedWorkData {
                 &mut publish,
             )?;
         }
-        Self::read_with_progress(
+        Self::read_projected(
             config,
+            document,
             tasks,
             home.as_deref(),
             id,
@@ -959,9 +980,39 @@ impl IcedWorkData {
         )
     }
     // Keep the prior snapshot explicit alongside the read inputs and progress sink.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_with_progress(
         config: &std::path::Path,
+        task_source: &TaskSource,
+        home: Option<&std::path::Path>,
+        id: u64,
+        saved: &gitterm_core::workspace_config::WorkspaceConfig,
+        focus: gitterm_core::work::summary::Focus,
+        previous: Option<&Self>,
+        measure_branches: bool,
+        publish: impl FnMut(&Self),
+    ) -> anyhow::Result<Self> {
+        let mut document = crate::workspace_config::read_iced_document(config)?;
+        document.normalize_repos();
+        Self::read_projected(
+            config,
+            &document,
+            task_source,
+            home,
+            id,
+            saved,
+            focus,
+            previous,
+            measure_branches,
+            publish,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_projected(
+        config: &std::path::Path,
+        document: &gitterm_core::workspace_config::WorkspacesFile,
         task_source: &TaskSource,
         home: Option<&std::path::Path>,
         id: u64,
@@ -987,10 +1038,8 @@ impl IcedWorkData {
             config.display(),
             home.is_some()
         );
-        let mut document = crate::workspace_config::read_iced_document(config)?;
-        document.normalize_repos();
-        let saved = crate::workspace_config::read_bound_row(&document, saved)
-            .map_err(anyhow::Error::msg)?;
+        let saved =
+            crate::workspace_config::read_bound_row(document, saved).map_err(anyhow::Error::msg)?;
         let local = !saved.is_legacy_remote()
             && !matches!(
                 saved.location,
@@ -2410,15 +2459,3 @@ pub(crate) fn scan_work_documents(
 #[cfg(test)]
 #[path = "refresh_churn_tests.rs"]
 mod refresh_churn_tests;
-
-/// Shared parsed document for GPUI's read-only projections; no scope means a
-/// normal read, so existing import/admission behavior is unchanged.
-pub(crate) fn read_workspaces(
-    path: &std::path::Path,
-) -> anyhow::Result<gitterm_core::workspace_config::WorkspacesFile> {
-    use anyhow::Context as _;
-    gitterm_core::file_read_cache::read(path, || {
-        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
-    })
-}

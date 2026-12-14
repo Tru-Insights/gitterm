@@ -1745,29 +1745,22 @@ impl TaskHostOwner {
         browser_caller: &str,
         task_caller: Option<&str>,
     ) -> Result<Vec<(OsString, OsString)>, String> {
-        let file = self.process_root().join("workspaces.json");
-        let mut env: Vec<(OsString, OsString)> = match std::fs::read(&file) {
-            Ok(bytes) => {
-                let mut file = serde_json::from_slice::<
-                    gitterm_core::workspace_config::WorkspacesFile,
-                >(&bytes)
-                .map_err(|error| {
-                    format!("read workspace environment {}: {error}", file.display())
-                })?;
-                file.normalize_repos();
-                file.workspace_env(workspace, Some(cwd))
-                    .into_iter()
-                    .map(|(k, v)| (k.into(), v.into()))
-                    .collect()
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => {
-                return Err(format!(
-                    "read workspace environment {}: {error}",
-                    file.display()
-                ));
-            }
-        };
+        let file = self.workspace_document()?;
+        let resolved = file
+            .workspaces
+            .iter()
+            .find(|row| row.workspace_uid.as_deref() == Some(workspace))
+            .or_else(|| {
+                let mut candidates = file.workspaces.iter().filter(|row| row.name == workspace);
+                let row = candidates.next()?;
+                candidates.next().is_none().then_some(row)
+            });
+        let mut env: Vec<(OsString, OsString)> = resolved
+            .map(|row| file.env_for_workspace(row, Some(cwd)))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
         let servers = self.servers.as_ref().ok_or(SHUT_DOWN)?;
         if let Some(browser) = self.browser_connection() {
             env.extend(

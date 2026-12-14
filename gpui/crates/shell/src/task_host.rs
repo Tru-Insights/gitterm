@@ -250,9 +250,9 @@ impl HostConfig {
 
 pub(crate) use gitterm_core::state_lock::StateLock as HostLock;
 
-fn direct_store(lock: &HostLock) -> Result<TaskStore> {
+fn direct_store_at(root: &Path) -> Result<TaskStore> {
     gitterm_core::task_host::load_task_store_for_startup(
-        TaskStore::path_for_config_root(lock.root()),
+        TaskStore::path_for_config_root(root),
         &chrono::Utc::now().to_rfc3339(),
     )
     .map(|(mut store, _)| {
@@ -277,6 +277,11 @@ fn direct_store(lock: &HostLock) -> Result<TaskStore> {
         store
     })
     .context("load and reconcile Live task store directly")
+}
+
+#[cfg(test)]
+fn direct_store(lock: &HostLock) -> Result<TaskStore> {
+    direct_store_at(lock.root())
 }
 
 /// Iced's file identity for re-seeding: its mtime, `None` while missing.
@@ -387,6 +392,7 @@ pub(crate) struct TaskHostOwner {
     /// background read runs. Held only while a pane has the folder.
     pub(crate) folder_labels: std::collections::HashMap<PathBuf, Option<String>>,
     roots: Arc<Preview>,
+    workspace_catalog: Option<gitterm_core::desktop_store::DesktopStore>,
     /// Iced's config dir; never written.
     iced_config: PathBuf,
     /// Iced's `tasks.json` in it.
@@ -467,6 +473,36 @@ pub(crate) struct TaskHostOwner {
 }
 
 impl TaskHostOwner {
+    fn workspace_document(
+        &self,
+    ) -> Result<Arc<gitterm_core::workspace_config::WorkspacesFile>, String> {
+        if let Some(store) = self
+            .workspace_catalog
+            .as_ref()
+            .filter(|store| store.uses_agent_catalog())
+        {
+            return store.latest_catalog();
+        }
+        #[cfg(test)]
+        {
+            let mut file = match crate::workspace_config::read_iced_document(self.process_root()) {
+                Ok(file) => file,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    Default::default()
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            file.normalize_repos();
+            return Ok(Arc::new(file));
+        }
+        #[cfg(not(test))]
+        Err("The owning agent's workspace catalog is unavailable".into())
+    }
+
     /// Read the existing Live allowance state for the Usage rail projection.
     pub(crate) fn chrome_plan_limits(&self) -> Option<&gitterm_core::plan_limits::PlanLimitsFile> {
         self.plan_limits.as_ref().map(|state| state.file())
@@ -515,12 +551,20 @@ impl TaskHostOwner {
             .transpose()
             .map_err(anyhow::Error::msg)?
             .unwrap_or(false);
-        let startup = mirror::Startup::decide(
+        let mut startup = mirror::Startup::decide(
             enabled,
             false,
-            lock.root(),
+            services.state_root(),
             Arc::new(crate::local_agent::SystemLink),
         )?;
+        if matches!(startup.decision, mirror::Decision::Legacy)
+            && lock.root() != services.state_root()
+        {
+            startup.decision = mirror::Decision::fallback(
+                services.state_root(),
+                "The optional agent task host is disabled",
+            )?;
+        }
         Self::start_with(config, Vec::new(), Some(lock), Some(services), startup, cx)
     }
 
@@ -627,6 +671,10 @@ impl TaskHostOwner {
             ingress,
         } = config;
         let live = live_services.is_some();
+        let workspace_catalog = cx
+            .try_global::<crate::workspace_config::LiveWorkspaces>()
+            .filter(|store| store.0.uses_agent_catalog())
+            .map(|store| store.0.clone());
         let iced_tasks = if live {
             live_services
                 .as_ref()
@@ -637,15 +685,16 @@ impl TaskHostOwner {
             TaskStore::path_for_config_root(&iced_config)
         };
         let (lock, mut store, mut stamp, services) = if let Some(services) = live_services {
-            let lock = lock.context("Live task host requires the admitted V6 lease")?;
+            let lock = lock.context("Live task host requires the admitted desktop lease")?;
             anyhow::ensure!(
-                lock.root() == services.state_root(),
-                "Live task host root differs from locked root"
+                lock.root() == services.state_root()
+                    || !matches!(decision, mirror::Decision::Legacy),
+                "Live task host needs its own lease across state roots"
             );
             let store = if task_read_only || crate::safe_mode::active(cx) {
-                TaskStore::load(TaskStore::path_for_config_root(lock.root()))?
+                TaskStore::load(&iced_tasks)?
             } else {
-                direct_store(&lock)?
+                direct_store_at(services.state_root())?
             };
             (lock, store, None, services)
         } else {
@@ -695,11 +744,13 @@ impl TaskHostOwner {
                 Ok(connection) => mirror_connection = Some(connection),
                 Err(crate::local_agent::LinkError::OwnershipChanged) => {
                     // Re-check the kernel lock after the hello rejected stale ownership.
-                    decision =
-                        mirror::Decision::fallback(lock.root(), "Agent no longer owns tasks")?;
+                    decision = mirror::Decision::fallback(
+                        services.state_root(),
+                        "Agent no longer owns tasks",
+                    )?;
                     task_read_only = decision.read_only();
                     if !task_read_only {
-                        store = direct_store(&lock)?;
+                        store = direct_store_at(services.state_root())?;
                     }
                 }
                 Err(error) => {
@@ -932,6 +983,7 @@ impl TaskHostOwner {
                 terminal_callers: Vec::new(),
                 folder_labels: std::collections::HashMap::new(),
                 roots,
+                workspace_catalog,
                 plan_limits: (live && !task_read_only)
                     .then(|| gitterm_core::limits::PlanLimitsState::load(&iced_config)),
                 iced_config,
@@ -1468,7 +1520,11 @@ impl TaskHostOwner {
                 .scoped(store.path())
                 .map_err(|error| format!("task store {}: {error}", store.path().display()))?;
         } else {
-            let lock = self.lock.as_ref().ok_or(SHUT_DOWN)?;
+            let lock = self
+                .task_lock
+                .as_ref()
+                .or(self.lock.as_ref())
+                .ok_or(SHUT_DOWN)?;
             if store.path() != TaskStore::path_for_config_root(lock.root()) {
                 return Err("Live task store differs from locked root".into());
             }

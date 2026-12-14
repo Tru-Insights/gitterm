@@ -56,8 +56,10 @@ mod key_trace;
 #[path = "../../../src/launch.rs"]
 pub mod launch;
 mod layout;
+mod legacy_workspace_import;
 mod lifetime;
 mod live;
+mod live_catalog_startup;
 mod safe_mode;
 mod startup_failure;
 mod view_preferences;
@@ -1469,6 +1471,13 @@ impl Shell {
         });
         if changed {
             self.ensure_active_remote_connection(cx);
+            if cx
+                .try_global::<workspace_config::LiveWorkspaces>()
+                .is_some_and(|live| live.0.uses_agent_catalog())
+                && self.live_chat_enabled(cx)
+            {
+                self.mount_saved_mirror_tabs(id, window, cx);
+            }
         }
         self.refresh_saved_facts(cx);
         self.selected_task = self
@@ -3467,10 +3476,9 @@ impl Shell {
                         Ok(facts) => {
                             shell.saved_facts.replace(facts);
                         }
-                        Err(error) => eprintln!(
-                            "read workspace bar facts {}: {error:#}",
-                            source.join("workspaces.json").display()
-                        ),
+                        Err(error) => {
+                            eprintln!("read workspace bar facts {}: {error:#}", source.display())
+                        }
                     }
                 }
                 cx.notify();
@@ -6231,20 +6239,50 @@ fn install_app_menus(cx: &mut App) {
 
 pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: bool) -> Result<()> {
     let started = Instant::now();
+    let prepared = if mode == launch::LaunchMode::Live {
+        ensure!(
+            !sample && folders.is_empty(),
+            "Live uses the V6 workspace catalog; --sample and --workspace are Preview inputs"
+        );
+        let source = live::selected_root()?;
+        match live_catalog_startup::open(&source) {
+            Ok(prepared) => Some((source, prepared)),
+            Err(waiting) => {
+                live_catalog_startup::show(source, waiting);
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let (safe_mode, launch_marker) = safe_mode::enter(sample)?;
-    let (settings, roots, lifetime, live_services, live_desktop) = match mode {
+    let (settings, roots, lifetime, live_services, live_desktop, workspace_notice) = match mode {
         launch::LaunchMode::Preview => {
             let settings = workspace_config::load_iced_settings();
             let roots = preview::roots_from_environment(sample)?;
             let lifetime = lifetime::Lifetime::acquire(&roots)?;
-            (settings, roots, lifetime, None, None)
+            (settings, roots, lifetime, None, None, None)
         }
         launch::LaunchMode::Live => {
-            ensure!(
-                !sample && folders.is_empty(),
-                "Live uses the V6 workspace catalog; --sample and --workspace are Preview inputs"
+            let (source, prepared) = prepared.expect("verified Live catalog");
+            let roots = preview::roots_from_environment(false)?;
+            let lifetime = lifetime::Lifetime::acquire(&roots)?;
+            live::remember_live_source(&source)?;
+            let desktop = gitterm_core::desktop_store::DesktopStore::with_workspace_catalog(
+                lifetime.lock.clone(),
+                &source,
+                prepared.backend,
+                prepared.document,
+            )
+            .map_err(anyhow::Error::msg)?;
+            let snapshot = desktop.snapshot().wait().map_err(anyhow::Error::msg)?;
+            let services = std::sync::Arc::new(
+                gitterm_core::preview::service::ServiceContext::production(
+                    &source,
+                    std::process::id().to_string(),
+                )?
+                .for_gpui_live(),
             );
-            let (lifetime, desktop, snapshot, services) = live::prepare()?.publish()?;
             let settings = match &snapshot.settings.loaded {
                 gitterm_core::desktop_store::LoadState::Valid(settings) => {
                     serde_json::from_value(serde_json::to_value(settings)?)?
@@ -6270,14 +6308,13 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                 }
                 .map_err(anyhow::Error::msg)
             });
-            // UI layout remains GPUI-only; the durable V6 owner is DesktopStore.
-            let roots = preview::roots_from_environment(false)?;
             (
                 settings,
                 roots,
                 lifetime,
                 Some(services),
                 Some(live_desktop),
+                prepared.notice,
             )
         }
     };
@@ -6295,14 +6332,17 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
     let workspace_recovery = live_desktop
         .as_ref()
         .map(gitterm_core::desktop_store::DesktopStore::watch_workspace_recovery);
+    let local_catalog_watch = live_desktop
+        .as_ref()
+        .and_then(|store| Some((store.root().to_owned(), store.watch_catalog()?)));
     let (mut model, startup_workspace_warning) = if let Some(desktop) = &live_desktop {
         let (file, warning) = live::startup_workspaces(desktop)?;
         store.load()?;
         store.parked.clear();
-        let catalog = workspace_config::IcedCatalog::from_document(host_lock.root(), file);
+        let catalog = workspace_config::IcedCatalog::from_document(desktop.root(), file);
         let model = WorkspaceStatus::from_iced(&catalog);
         store.iced = Some(catalog);
-        (model, warning)
+        (model, warning.or(workspace_notice))
     } else if sample {
         (WorkspaceStatus::default(), None)
     } else {
@@ -6313,7 +6353,8 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
         let model = workspace_config::load_iced_workspaces(&mut store)?;
         (model, None)
     };
-    let empty_preview_start = !sample && model.workspaces.is_empty();
+    let empty_preview_start =
+        mode == launch::LaunchMode::Preview && !sample && model.workspaces.is_empty();
     if empty_preview_start {
         let catalog = store.iced.as_mut().expect("loaded Iced catalog");
         if catalog.source.as_os_str().is_empty() {
@@ -6378,7 +6419,14 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
         cx.set_global(app_shutdown);
         preview.release_on_quit(cx);
         if live_services.is_some() {
-            let connect = connect_form::LiveConnectRoot::new(host_lock.clone());
+            let connect = connect_form::LiveConnectRoot::with_source(
+                host_lock.clone(),
+                live_services
+                    .as_ref()
+                    .expect("Live services")
+                    .state_root()
+                    .to_path_buf(),
+            );
             let draining = connect.clone();
             cx.global::<lifetime::Barrier>()
                 .register("remote-connect", move || {
@@ -6487,6 +6535,11 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                             ));
                             shell.owner.update(cx, |owner, cx| {
                                 owner.watch_workspace_recovery(notices, cx)
+                            });
+                        }
+                        if let Some((root, updates)) = local_catalog_watch {
+                            shell.owner.update(cx, |owner, cx| {
+                                owner.watch_local_catalog(root, updates, cx)
                             });
                         }
                         if empty_preview_start && !safe_mode::active(cx) {

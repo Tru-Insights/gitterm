@@ -37,6 +37,204 @@ pub struct Snapshot {
     pub settings: FileState<DesktopSettings>,
 }
 
+mod catalog_owner;
+mod device_views;
+
+use crate::remote::{
+    catalog::Mutation,
+    client::RemoteAgentBackend,
+    protocol::v6::{CatalogDocument, CatalogMutationReceipt, CatalogWatchEvent},
+};
+use catalog_owner::{owner_edit, CatalogOwner};
+use device_views::{host_only, DeviceViews};
+
+struct StoreState {
+    snapshot: Snapshot,
+    catalog: Option<CatalogOwner>,
+    catalog_revision: u64,
+    device_views: Option<DeviceViews>,
+    catalog_updates: Option<CatalogUpdates>,
+    published_workspaces: Option<PublishedWorkspaces>,
+}
+
+type CatalogUpdates = tokio::sync::watch::Sender<CatalogUpdate>;
+pub type CatalogUpdate = Result<Option<(u64, Arc<WorkspacesFile>)>, Arc<str>>;
+type PublishedWorkspaces = Arc<std::sync::RwLock<Result<Arc<WorkspacesFile>, String>>>;
+
+impl std::ops::Deref for StoreState {
+    type Target = Snapshot;
+
+    fn deref(&self) -> &Snapshot {
+        &self.snapshot
+    }
+}
+
+impl std::ops::DerefMut for StoreState {
+    fn deref_mut(&mut self) -> &mut Snapshot {
+        &mut self.snapshot
+    }
+}
+
+impl StoreState {
+    fn project_catalog(&mut self, host: WorkspacesFile, order: Option<&WorkspacesFile>) {
+        let file = match &self.device_views {
+            Some(views) => views.project(host, order),
+            None => host,
+        };
+        if let Some(published) = &self.published_workspaces {
+            *published.write().unwrap() = Ok(publishable(&file));
+        }
+        self.snapshot.workspaces = acknowledged(file);
+    }
+
+    fn catalog_event(&mut self, event: Result<CatalogWatchEvent, String>) {
+        let Some(catalog) = &mut self.catalog else {
+            return;
+        };
+        let changed = match event.and_then(|event| catalog.accept_watch(event)) {
+            Ok(changed) => changed,
+            Err(error) => {
+                catalog.stale = Some(error.clone());
+                if let Some(published) = &self.published_workspaces {
+                    *published.write().unwrap() = Err(error.clone());
+                }
+                if let Some(updates) = &self.catalog_updates {
+                    let _ = updates.send_replace(Err(error.into()));
+                }
+                return;
+            }
+        };
+        if changed
+            || self
+                .published_workspaces
+                .as_ref()
+                .is_some_and(|value| value.read().unwrap().is_err())
+        {
+            self.catalog_revision = catalog.revision;
+            let host = catalog.projection.document.clone();
+            self.project_catalog(host, None);
+        }
+        if let (Some(updates), LoadState::Valid(file)) =
+            (&self.catalog_updates, &self.snapshot.workspaces.loaded)
+        {
+            if changed || updates.borrow().is_err() {
+                let _ = updates.send_replace(Ok(Some((ack_order(), Arc::new(file.clone())))));
+            }
+        }
+    }
+
+    fn refresh_catalog(&mut self) -> Result<(), String> {
+        if let Some(catalog) = &mut self.catalog {
+            catalog.settle()?;
+            if catalog.revision != self.catalog_revision {
+                let file = catalog.snapshot()?;
+                self.catalog_revision = catalog.revision;
+                self.project_catalog(file, None);
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_workspaces<T>(
+        &mut self,
+        root: &Path,
+        notices: Option<&UnboundedSender<String>>,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String>,
+        host_tabs: bool,
+    ) -> Result<Option<T>, String> {
+        if self.catalog.is_none() {
+            return commit_workspace_edit(
+                &mut self.snapshot.workspaces,
+                &root.join("workspaces.json"),
+                notices,
+                edit,
+            );
+        }
+        self.refresh_catalog()?;
+        let (mut candidate, edited) = edit_workspace_candidate(&self.snapshot.workspaces, edit)?;
+        let Some(result) = edited else {
+            return Ok(None);
+        };
+        for row in &mut candidate.workspaces {
+            if !matches!(
+                row.location,
+                Some(crate::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+            ) {
+                row.workspace_uid
+                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+            }
+        }
+        let views = self
+            .device_views
+            .as_ref()
+            .expect("catalog presentation views");
+        if host_tabs {
+            let LoadState::Valid(source) = &self.snapshot.workspaces.loaded else {
+                return Err("The owning agent's workspace catalog is unavailable".into());
+            };
+            views.commit_host_edits(root, source, &mut candidate)?;
+        }
+        let device_edit = views.prepare(&candidate)?;
+        if host_tabs {
+            let previous = &self
+                .catalog
+                .as_ref()
+                .expect("catalog owner")
+                .projection
+                .document;
+            let mut host = host_only(&candidate, previous.active_workspace);
+            if let Some(operation) = owner_edit(previous, &mut host)? {
+                self.catalog_mutation(operation)?;
+            }
+        }
+        self.device_views
+            .as_mut()
+            .expect("catalog presentation views")
+            .commit(device_edit)?;
+        let host = self
+            .catalog
+            .as_ref()
+            .expect("catalog owner")
+            .projection
+            .document
+            .clone();
+        self.project_catalog(host, Some(&candidate));
+        Ok(Some(result))
+    }
+
+    fn catalog_mutation(&mut self, mutation: Mutation) -> Result<CatalogMutationReceipt, String> {
+        self.refresh_catalog()?;
+        let catalog = self
+            .catalog
+            .as_mut()
+            .ok_or("Workspace catalog owner is unavailable")?;
+        let receipt = catalog.mutate(mutation)?;
+        self.refresh_catalog()?;
+        Ok(receipt)
+    }
+}
+
+fn acknowledged(file: WorkspacesFile) -> FileState<WorkspacesFile> {
+    FileState {
+        baseline: Some(file.clone()),
+        loaded: LoadState::Valid(file),
+        dirty: false,
+        error: None,
+        unknown: Default::default(),
+    }
+}
+
+fn publishable(file: &WorkspacesFile) -> Arc<WorkspacesFile> {
+    let mut decoded = file.clone();
+    decoded.normalize_repos();
+    Arc::new(decoded)
+}
+
+fn ack_order() -> u64 {
+    static NEXT_ACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A queued command's acknowledgement. Dropping it does not cancel the command.
 pub struct Receipt<T>(mpsc::Receiver<Result<(u64, T), String>>);
 impl<T> Receipt<T> {
@@ -53,14 +251,19 @@ impl<T> Receipt<T> {
     }
 }
 
-type Operation = Box<dyn FnOnce(&mut Snapshot, &Path, Option<&UnboundedSender<String>>) + Send>;
+type Operation = Box<dyn FnOnce(&mut StoreState, &Path, Option<&UnboundedSender<String>>) + Send>;
 enum Command {
     Run(Operation),
     WatchWorkspaceRecovery(UnboundedSender<String>),
+    CatalogEvent(Result<CatalogWatchEvent, String>),
     Stop,
 }
 struct Inner {
     root: PathBuf,
+    catalog: bool,
+    catalog_updates: Option<tokio::sync::watch::Receiver<CatalogUpdate>>,
+    published_workspaces: Option<PublishedWorkspaces>,
+    _stop_catalog_watch: Option<tokio::sync::watch::Sender<bool>>,
     sender: mpsc::Sender<Command>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -96,28 +299,95 @@ impl DesktopStore {
     /// Share the app lifetime's existing root lock. A second store using the
     /// same lease is refused too; consumers must clone the existing store.
     pub fn with_lock(lock: Arc<StateLock>) -> Result<Self, String> {
-        let claim = Claim::new(lock.identity())?;
         let root = lock.root().to_path_buf();
         let snapshot = Snapshot {
             workspaces: load(&root.join("workspaces.json")),
             settings: load(&root.join("settings.json")),
         };
+        Self::start(lock, root, snapshot, None)
+    }
+
+    /// The app's presentation lease serializes its settings writer. The agent
+    /// owns workspace persistence under its separate catalog lease.
+    pub fn with_workspace_catalog(
+        presentation: Arc<StateLock>,
+        source: &Path,
+        backend: RemoteAgentBackend,
+        initial: CatalogDocument,
+    ) -> Result<Self, String> {
+        let root = crate::state_lock::resolve_root(source).map_err(|error| error.to_string())?;
+        let views = DeviceViews::open(presentation.root())?;
+        let host =
+            crate::remote::catalog::decode_document(&initial).map_err(|error| error.to_string())?;
+        let workspaces = acknowledged(views.project(host, None));
+        let settings = load(&root.join("settings.json"));
+        let catalog = CatalogOwner::new(backend.clone(), initial)?;
+        Self::start(
+            presentation,
+            root,
+            Snapshot {
+                workspaces,
+                settings,
+            },
+            Some((catalog, views, backend)),
+        )
+    }
+
+    fn start(
+        lock: Arc<StateLock>,
+        root: PathBuf,
+        snapshot: Snapshot,
+        catalog_state: Option<(CatalogOwner, DeviceViews, RemoteAgentBackend)>,
+    ) -> Result<Self, String> {
+        let claim = Claim::new(lock.identity())?;
+        let catalog = catalog_state.is_some();
+        let published_workspaces = match &snapshot.workspaces.loaded {
+            LoadState::Valid(file) if catalog => {
+                Some(Arc::new(std::sync::RwLock::new(Ok(publishable(file)))))
+            }
+            _ => None,
+        };
+        let published_on_worker = published_workspaces.clone();
         let (sender, receiver) = mpsc::channel();
+        let (mut owner, mut views, mut catalog_updates, mut update_receiver, mut stop_watch) =
+            (None, None, None, None, None);
+        if let Some((initial, device_views, backend)) = catalog_state {
+            let (updates, updates_rx) = tokio::sync::watch::channel(Ok(None));
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let events = sender.clone();
+            catalog_owner::watch(backend, stopped, move |event| {
+                events.send(Command::CatalogEvent(event)).is_ok()
+            })?;
+            owner = Some(initial);
+            views = Some(device_views);
+            catalog_updates = Some(updates);
+            update_receiver = Some(updates_rx);
+            stop_watch = Some(stop);
+        }
+        let catalog_revision = owner.as_ref().map_or(0, |owner| owner.revision);
         let worker_root = root.clone();
         let worker = std::thread::Builder::new()
             .name("desktop-store".into())
             .spawn(move || {
                 let (_lock, _claim) = (lock, claim);
-                let mut snapshot = snapshot;
+                let mut state = StoreState {
+                    snapshot,
+                    catalog: owner,
+                    catalog_revision,
+                    device_views: views,
+                    catalog_updates,
+                    published_workspaces: published_on_worker,
+                };
                 let mut workspace_recovery = None;
                 while let Ok(command) = receiver.recv() {
                     match command {
                         Command::Run(operation) => {
-                            operation(&mut snapshot, &worker_root, workspace_recovery.as_ref())
+                            operation(&mut state, &worker_root, workspace_recovery.as_ref())
                         }
                         Command::WatchWorkspaceRecovery(sender) => {
                             workspace_recovery = Some(sender)
                         }
+                        Command::CatalogEvent(event) => state.catalog_event(event),
                         Command::Stop => break,
                     }
                 }
@@ -125,6 +395,10 @@ impl DesktopStore {
             .map_err(|e| format!("start desktop persistence owner: {e}"))?;
         Ok(Self(Arc::new(Inner {
             root,
+            catalog,
+            catalog_updates: update_receiver,
+            published_workspaces,
+            _stop_catalog_watch: stop_watch,
             sender,
             worker: Mutex::new(Some(worker)),
         })))
@@ -134,9 +408,48 @@ impl DesktopStore {
         &self.0.root
     }
 
+    pub fn uses_agent_catalog(&self) -> bool {
+        self.0.catalog
+    }
+
+    /// A coalesced stream of external catalog changes. Disconnection leaves
+    /// the last acknowledged projection visible with an explicit error.
+    pub fn watch_catalog(&self) -> Option<tokio::sync::watch::Receiver<CatalogUpdate>> {
+        self.0.catalog_updates.clone()
+    }
+
+    /// The current projection read without waiting for the workspace writer.
+    pub fn latest_catalog(&self) -> Result<Arc<WorkspacesFile>, String> {
+        self.0
+            .published_workspaces
+            .as_ref()
+            .ok_or("The owning agent's workspace catalog is unavailable")?
+            .read()
+            .unwrap()
+            .clone()
+    }
+
+    pub fn catalog_action(
+        &self,
+        mutation: Mutation,
+    ) -> Receipt<(CatalogMutationReceipt, WorkspacesFile)> {
+        self.submit(move |state, _, _, _| {
+            let receipt = state.catalog_mutation(mutation)?;
+            let LoadState::Valid(file) = &state.workspaces.loaded else {
+                return Err("Workspace catalog is unavailable".into());
+            };
+            Ok((receipt, file.clone()))
+        })
+    }
+
     fn submit<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(&mut Snapshot, &Path, Option<&UnboundedSender<String>>, u64) -> Result<T, String>
+        operation: impl FnOnce(
+                &mut StoreState,
+                &Path,
+                Option<&UnboundedSender<String>>,
+                u64,
+            ) -> Result<T, String>
             + Send
             + 'static,
     ) -> Receipt<T> {
@@ -146,9 +459,7 @@ impl DesktopStore {
             .0
             .sender
             .send(Command::Run(Box::new(move |state, root, notices| {
-                static NEXT_ACK: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(1);
-                let order = NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let order = ack_order();
                 let result = operation(state, root, notices, order).map(|value| (order, value));
                 let _ = sender.send(result);
             })));
@@ -164,7 +475,7 @@ impl DesktopStore {
     }
 
     pub fn snapshot(&self) -> Receipt<Snapshot> {
-        self.submit(|state, _, _, _| Ok(state.clone()))
+        self.submit(|state, _, _, _| Ok(state.snapshot.clone()))
     }
 
     /// Install the recovery notice listener before submitting workspace edits.
@@ -181,6 +492,9 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) + Send + 'static,
     ) -> Receipt<(WorkspacesFile, Option<String>)> {
         self.submit(move |state, root, notices, _| {
+            if state.catalog.is_some() {
+                return Err("Initial workspaces must be opened by the owning agent".into());
+            }
             let path = root.join("workspaces.json");
             mutate(&mut state.workspaces, edit)?;
             let result = save_workspace_document(&mut state.workspaces, &path, notices);
@@ -228,6 +542,19 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) + Send + 'static,
     ) -> Receipt<()> {
         self.submit(move |state, root, notices, _| {
+            if state.catalog.is_some() {
+                return state
+                    .commit_workspaces(
+                        root,
+                        notices,
+                        |file| {
+                            edit(file);
+                            Ok(Some(()))
+                        },
+                        true,
+                    )
+                    .map(|_| ());
+            }
             mutate(&mut state.workspaces, edit)?;
             save_workspace_document(
                 &mut state.workspaces,
@@ -265,6 +592,16 @@ impl DesktopStore {
         self.transact_workspaces_with_order(edit, move |file, result, _| publish(file, result))
     }
 
+    /// Reconcile a connection's acknowledged host rows and tabs into the
+    /// local presentation. Changes discovered by a watch never write back.
+    pub fn project_device_views_with<T, U: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
+    ) -> Receipt<U> {
+        self.transact_workspaces_inner(edit, move |file, result, _| publish(file, result), false)
+    }
+
     /// Make the committed row and its queue order available before any later
     /// transaction can publish an acknowledgement.
     pub fn transact_workspaces_with_order<T, U: Send + 'static>(
@@ -272,14 +609,19 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T, u64) -> U + Send + 'static,
     ) -> Receipt<U> {
+        self.transact_workspaces_inner(edit, publish, true)
+    }
+
+    fn transact_workspaces_inner<T, U: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, T, u64) -> U + Send + 'static,
+        host_tabs: bool,
+    ) -> Receipt<U> {
         self.submit(move |state, root, notices, order| {
-            let result = commit_workspace_edit(
-                &mut state.workspaces,
-                &root.join("workspaces.json"),
-                notices,
-                |file| edit(file).map(Some),
-            )?
-            .expect("unconditional workspace edit");
+            let result = state
+                .commit_workspaces(root, notices, |file| edit(file).map(Some), host_tabs)?
+                .expect("unconditional workspace edit");
             let LoadState::Valid(file) = &state.workspaces.loaded else {
                 unreachable!()
             };
@@ -295,12 +637,7 @@ impl DesktopStore {
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
     ) -> Receipt<Option<U>> {
         self.submit(move |state, root, notices, _| {
-            let result = commit_workspace_edit(
-                &mut state.workspaces,
-                &root.join("workspaces.json"),
-                notices,
-                edit,
-            )?;
+            let result = state.commit_workspaces(root, notices, edit, true)?;
             Ok(result.map(|result| {
                 let LoadState::Valid(file) = &state.workspaces.loaded else {
                     unreachable!()
@@ -317,6 +654,13 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<(), String> + Send + 'static,
     ) -> Receipt<WorkspacesFile> {
         self.submit(move |state, root, notices, _| {
+            if state.catalog.is_some() {
+                state.commit_workspaces(root, notices, |file| edit(file).map(Some), true)?;
+                let LoadState::Valid(committed) = &state.workspaces.loaded else {
+                    return Err("Workspace catalog is unavailable".into());
+                };
+                return Ok(committed.clone());
+            }
             let (candidate, ()) = edit_workspace_candidate(&state.workspaces, edit)?;
             state.workspaces.loaded = LoadState::Valid(candidate.clone());
             state.workspaces.dirty = true;
@@ -442,6 +786,9 @@ impl DesktopStore {
 
     pub fn save_workspaces(&self) -> Receipt<()> {
         self.submit(|state, root, notices, _| {
+            if state.catalog.is_some() {
+                return state.refresh_catalog();
+            }
             save_workspace_document(
                 &mut state.workspaces,
                 &root.join("workspaces.json"),
@@ -459,13 +806,17 @@ impl DesktopStore {
     pub fn drain(&self) -> Receipt<()> {
         self.submit(|state, root, notices, _| {
             // Try both files even if one writer is blocked.
-            let workspaces = save_workspace_document_with(
-                &mut state.workspaces,
-                &root.join("workspaces.json"),
-                true,
-                notices,
-            )
-            .map_err(|error| error.to_string());
+            let workspaces = if state.catalog.is_some() {
+                state.refresh_catalog()
+            } else {
+                save_workspace_document_with(
+                    &mut state.workspaces,
+                    &root.join("workspaces.json"),
+                    true,
+                    notices,
+                )
+                .map_err(|error| error.to_string())
+            };
             let settings = save_settings(&mut state.settings, &root.join("settings.json"));
             let errors: Vec<_> = [workspaces, settings]
                 .into_iter()

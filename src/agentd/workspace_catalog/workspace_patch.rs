@@ -19,7 +19,11 @@ pub(super) fn running_park<'a>(row: &'a Map<String, Value>, session_uid: &str) -
     row.get("tabs")?
         .as_array()?
         .iter()
-        .any(|tab| tab["session_uid"].as_str() == Some(session_uid))
+        .any(|tab| {
+            tab["session_uid"].as_str() == Some(session_uid)
+                || tab[gitterm_core::remote::catalog::CATALOG_TERMINAL_SESSION].as_str()
+                    == Some(session_uid)
+        })
         .then_some(id)
 }
 
@@ -81,6 +85,12 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
             row.insert("park_wake_reason".into(), serde_json::json!(reason));
             Ok(true)
         }
+        Mutation::EditDesktopTabs {
+            upsert,
+            remove,
+            order,
+            ..
+        } => super::tabs::edit_desktop(row, upsert, remove, order.as_deref()),
         Mutation::PatchWorkspace { fields, .. } => {
             let mut next = row.clone();
             for (key, value) in fields {
@@ -214,6 +224,7 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
         }
         Mutation::OpenFolder { .. }
         | Mutation::CreateWorkspace { .. }
+        | Mutation::CommitOwnerEdit(_)
         | Mutation::MoveTab { .. }
         | Mutation::SelectWorkspace { .. }
         | Mutation::Reorder { .. }
@@ -223,7 +234,7 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
     }
 }
 
-fn validate_checkout_edits(
+pub(super) fn validate_checkout_edits(
     workspace: &WorkspaceConfig<String>,
     fields: &Map<String, Value>,
 ) -> Result<()> {

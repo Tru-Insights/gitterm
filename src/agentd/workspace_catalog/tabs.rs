@@ -1,10 +1,181 @@
 use std::collections::BTreeSet;
 
+#[cfg(target_os = "macos")]
+use gitterm_core::remote::catalog::DesktopTabs;
+use gitterm_core::remote::catalog::{
+    DesktopTab, CATALOG_TAB_ID as TAB_UID, CATALOG_TERMINAL_SESSION,
+};
 use serde_json::{Map, Value};
 
+#[cfg(target_os = "macos")]
+use super::Snapshot;
 use super::{unique_index, CatalogError, Result};
 
-const TAB_UID: &str = "catalog_tab_id";
+#[cfg(target_os = "macos")]
+impl From<&Value> for TabProjection {
+    fn from(tab: &Value) -> Self {
+        let text = |key: &str| tab[key].as_str().map(str::to_owned);
+        Self(DesktopTab {
+            catalog_tab_id: text(TAB_UID).unwrap_or_default(),
+            dir: text("dir").unwrap_or_default(),
+            repo_dir: text("repo_dir"),
+            tab_kind: text("tab_kind"),
+            session_uid: text("session_uid"),
+            chat_session_id: text("chat_session_id"),
+            task_id: text("task_id"),
+            task_session_id: text("task_session_id"),
+            terminal_session: text(CATALOG_TERMINAL_SESSION),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct TabProjection(DesktopTab);
+
+#[cfg(target_os = "macos")]
+pub(super) fn project(snapshot: &Snapshot, uids: Vec<String>) -> Result<Vec<DesktopTabs>> {
+    uids.into_iter()
+        .map(|workspace_uid| {
+            let row = snapshot
+                .workspace_row(&workspace_uid)
+                .ok_or(CatalogError::Target)?;
+            if !super::projection::visible(row) {
+                return Err(CatalogError::Target);
+            }
+            let entries = |key: &str| {
+                row[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|tab| TabProjection::from(tab).0)
+                    .collect()
+            };
+            Ok(DesktopTabs {
+                workspace_uid,
+                tabs: entries("tabs"),
+                bottom_terminals: entries("bottom_terminals"),
+                active_tab: row["active_tab"]
+                    .as_u64()
+                    .and_then(|value| value.try_into().ok()),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn edit_desktop(
+    row: &mut Map<String, Value>,
+    upsert: &[DesktopTab],
+    remove: &[String],
+    order: Option<&[String]>,
+) -> Result<bool> {
+    let value = Value::Object(row.clone());
+    if !value["remote_session"].is_null()
+        || !value["location"].is_null() && value["location"]["kind"] != "local"
+    {
+        return Err(CatalogError::Target);
+    }
+    let workspace: gitterm_core::workspace_config::WorkspaceConfig<String> =
+        serde_json::from_value(value.clone()).map_err(|_| CatalogError::Target)?;
+    let mut next = value["tabs"]
+        .as_array()
+        .cloned()
+        .ok_or(CatalogError::Target)?;
+    let selected = selected_tab(&value);
+    let fallback = workspace.active_tab.unwrap_or(0);
+    let mut seen = std::collections::HashSet::new();
+    for tab in upsert {
+        let uid = &tab.catalog_tab_id;
+        if !seen.insert(uid.as_str()) || uuid::Uuid::parse_str(uid).is_err() {
+            return Err(CatalogError::Target);
+        }
+        let found = next
+            .iter()
+            .position(|item| item[TAB_UID].as_str() == Some(uid));
+        if next.iter().enumerate().any(|(index, existing)| {
+            Some(index) != found
+                && tab
+                    .session_uid
+                    .as_deref()
+                    .is_some_and(|uid| session_id(existing) == Some(uid))
+        }) {
+            return Err(CatalogError::Target);
+        }
+        let mut fields = found
+            .and_then(|index| next[index].as_object().cloned())
+            .unwrap_or_default();
+        if fields.get("dir").and_then(Value::as_str) != Some(tab.dir.as_str()) {
+            gitterm_core::remote::phone::agent_host::workspace_cwd(
+                &tab.dir,
+                &workspace.dir,
+                &workspace.repos,
+            )
+            .map_err(|error| CatalogError::Invalid(error.message().into()))?;
+        }
+        fields.insert(TAB_UID.into(), uid.clone().into());
+        fields.insert("dir".into(), tab.dir.clone().into());
+        for (field, incoming) in [
+            ("repo_dir", &tab.repo_dir),
+            ("tab_kind", &tab.tab_kind),
+            ("session_uid", &tab.session_uid),
+            ("chat_session_id", &tab.chat_session_id),
+            ("task_id", &tab.task_id),
+            ("task_session_id", &tab.task_session_id),
+            (CATALOG_TERMINAL_SESSION, &tab.terminal_session),
+        ] {
+            match incoming {
+                Some(value) => {
+                    fields.insert(field.into(), value.clone().into());
+                }
+                None => {
+                    fields.remove(field);
+                }
+            }
+        }
+        if tab.tab_kind.as_deref() == Some("agent") && !fields.contains_key("agent_config") {
+            fields.insert(
+                "agent_config".into(),
+                serde_json::json!({"backend":"claude","model":"default"}),
+            );
+        }
+        if let Some(index) = found {
+            next[index] = Value::Object(fields);
+        } else {
+            next.push(Value::Object(fields));
+        }
+    }
+    for id in remove {
+        if !seen.insert(id) {
+            return Err(CatalogError::Target);
+        }
+        if let Ok(index) = unique_index(&next, TAB_UID, id) {
+            next.remove(index);
+        }
+    }
+    if let Some(order) = order {
+        if order.len() != next.len() {
+            return Err(CatalogError::Target);
+        }
+        let mut rows: std::collections::HashMap<_, _> = next
+            .into_iter()
+            .map(|row| (row[TAB_UID].as_str().unwrap_or_default().to_owned(), row))
+            .collect();
+        next = order
+            .iter()
+            .map(|id| rows.remove(id).ok_or(CatalogError::Target))
+            .collect::<Result<_>>()?;
+    }
+    if value["tabs"].as_array() == Some(&next) {
+        return Ok(false);
+    }
+    let mut value = value;
+    value["tabs"] = Value::Array(next);
+    restore_selection(&mut value, selected, fallback);
+    *row = value
+        .as_object_mut()
+        .map(std::mem::take)
+        .expect("workspace object");
+    Ok(true)
+}
 
 pub(super) fn move_tab(
     rows: &mut [Value],

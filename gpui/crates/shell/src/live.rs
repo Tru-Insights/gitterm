@@ -1,15 +1,17 @@
 //! Live admission finishes before publishing a recovery marker or service owner.
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use gitterm_core::{
     backup,
-    desktop_store::{DesktopStore, LoadState, Snapshot},
+    desktop_store::{LoadState, Snapshot},
     preview::service::ServiceContext,
-    workspace_config::WorkspacesFile,
 };
+use gitterm_core::{desktop_store::DesktopStore, workspace_config::WorkspacesFile};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::{
     ops::ControlFlow,
-    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
@@ -28,6 +30,29 @@ fn prefs_path() -> Result<PathBuf> {
     let roots = crate::preview::roots_from_environment(false)?;
     Ok(roots.scoped(&roots.root().join("live-activation.json"))?)
 }
+
+fn live_selection_path() -> Result<PathBuf> {
+    let roots = crate::preview::roots_from_environment(false)?;
+    Ok(roots.scoped(&roots.root().join("live-source.json"))?)
+}
+
+pub(crate) fn remember_live_source(source: &Path) -> Result<()> {
+    let path = live_selection_path()?;
+    std::fs::create_dir_all(path.parent().context("Live preference has no parent")?)?;
+    gitterm_core::atomic_file::write_atomically(&path, &serde_json::to_vec(source)?)
+        .map_err(anyhow::Error::msg)
+}
+
+fn live_selection() -> Result<Option<PathBuf>> {
+    let path = live_selection_path()?;
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("Read {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Read {}", path.display())),
+    }
+}
 pub(crate) fn read_activation(path: &Path) -> Result<Option<Activation>> {
     match std::fs::read(path) {
         Ok(bytes) => {
@@ -41,6 +66,7 @@ pub(crate) fn read_activation(path: &Path) -> Result<Option<Activation>> {
         }
     }
 }
+#[cfg(test)]
 fn record(path: &Path, activation: &Activation) -> Result<()> {
     use std::io::Write as _;
     let parent = path.parent().context("GPUI preferences have no parent")?;
@@ -83,14 +109,17 @@ pub fn launch_mode(args: &mut Vec<std::ffi::OsString>) -> Result<crate::launch::
     // Cargo/debug and unbundled launches always default to Preview.
     let installed = installed_executable(&std::env::current_exe()?);
     let activated = if installed && !args.iter().any(|a| a == "--live" || a == "--preview") {
-        let activation = read_activation(&prefs_path()?)?;
-        if let Some(activation) = &activation {
+        let selection = match live_selection()? {
+            Some(root) => Some(root),
+            None => read_activation(&prefs_path()?)?.map(|item| item.root),
+        };
+        if let Some(root) = &selection {
             ensure!(
-                activation.root == selected_root()?,
+                root == &selected_root()?,
                 "V6 state root differs from the GPUI activation; start in Preview and activate the selected root again"
             );
         }
-        activation.is_some()
+        selection.is_some() || crate::live_catalog_startup::open(&selected_root()?).is_ok()
     } else {
         false
     };
@@ -105,16 +134,18 @@ fn validate_override(raw: Option<std::ffi::OsString>) -> Result<()> {
     }
     Ok(())
 }
-fn selected_root() -> Result<PathBuf> {
+pub(crate) fn selected_root() -> Result<PathBuf> {
     validate_override(std::env::var_os("GITTERM_V6_CONFIG_DIR"))?;
     Ok(gitterm_core::config_paths::desktop_config_dir()?.to_path_buf())
 }
+#[cfg(test)]
 pub(crate) struct Admission {
     checked: crate::lifetime::CheckedLifetime,
     pub store: DesktopStore,
     pub snapshot: Snapshot,
     pub activation: Activation,
 }
+#[cfg(test)]
 impl Admission {
     pub(crate) fn publish(
         self,
@@ -132,6 +163,7 @@ impl Admission {
         Ok((lifetime, self.store, self.snapshot, services))
     }
 }
+#[cfg(test)]
 fn validated(store: &DesktopStore) -> Result<Snapshot> {
     let snapshot = store.snapshot().wait().map_err(anyhow::Error::msg)?;
     if let LoadState::Refused(error) = &snapshot.workspaces.loaded {
@@ -141,6 +173,32 @@ fn validated(store: &DesktopStore) -> Result<Snapshot> {
 }
 
 pub(crate) fn startup_workspaces(store: &DesktopStore) -> Result<(WorkspacesFile, Option<String>)> {
+    if store.uses_agent_catalog() {
+        let file = store
+            .committed_workspaces()
+            .wait()
+            .map_err(anyhow::Error::msg)?;
+        if !file.workspaces.is_empty() {
+            return Ok((file, None));
+        }
+        let directory = gitterm_core::workspace_config::initial_directory();
+        let directory = directory
+            .to_str()
+            .context("Initial workspace directory must be UTF-8")?;
+        let (_, opened) = store
+            .catalog_action(gitterm_core::remote::catalog::Mutation::OpenFolder {
+                directory: directory.into(),
+                name: None,
+                initial_tab: None,
+            })
+            .wait()
+            .map_err(anyhow::Error::msg)?;
+        return Ok((opened, None));
+    }
+    #[cfg(not(test))]
+    anyhow::bail!("Live startup requires this Mac's activated workspace catalog");
+
+    #[cfg(test)]
     store
         .seed_workspaces(|file| {
             if !file.workspaces.iter().any(|workspace| workspace.active) {
@@ -159,6 +217,7 @@ pub(crate) fn startup_workspaces(store: &DesktopStore) -> Result<(WorkspacesFile
 fn admit(root: &Path, prefs: &Path, backup_parent: &Path) -> Result<Admission> {
     admit_with_progress(root, prefs, backup_parent, None)
 }
+#[cfg(test)]
 fn admit_with_progress(
     root: &Path,
     prefs: &Path,
@@ -246,6 +305,7 @@ fn admit_with_progress(
         activation,
     })
 }
+#[cfg(test)]
 fn finish_activation(
     progress: Option<&Arc<ActivationProgress>>,
     created: Option<backup::CreatedBackup>,
@@ -271,9 +331,11 @@ fn finish_activation(
     // Retain a completed backup in that case, so published prefs cannot dangle.
     record()
 }
+#[cfg(test)]
 pub(crate) fn prepare() -> Result<Admission> {
     prepare_with_progress(None)
 }
+#[cfg(test)]
 fn prepare_with_progress(progress: Option<&Arc<ActivationProgress>>) -> Result<Admission> {
     let root = selected_root()?;
     let backup_parent = root
@@ -282,19 +344,26 @@ fn prepare_with_progress(progress: Option<&Arc<ActivationProgress>>) -> Result<A
         .join("gitterm-v6-backups");
     admit_with_progress(&root, &prefs_path()?, &backup_parent, progress)
 }
+#[cfg(test)]
 const SUCCESS: &str =
     "V6 state is backed up and activated. Quit and reopen GitTerm GPUI to use it.";
+#[cfg(test)]
 const QUIT_BACKUP: &str =
     "A V6 backup is in progress. Quit anyway? The partial backup will be removed.";
 
+#[cfg(test)]
 #[derive(Default)]
 struct ActivationProgress {
     counts: Mutex<(u64, u64, u64, u64)>,
     phase: AtomicU8,
 }
+#[cfg(test)]
 const COPYING: u8 = 0;
+#[cfg(test)]
 const CANCELLED: u8 = 1;
+#[cfg(test)]
 const COMMITTING: u8 = 2;
+#[cfg(test)]
 impl ActivationProgress {
     fn request_cancel(&self) {
         let _ = self
@@ -308,19 +377,23 @@ impl ActivationProgress {
             .map(|counts| progress_text(*counts))
     }
 }
+#[cfg(test)]
 #[derive(Clone)]
 struct RunningActivation {
     progress: Arc<ActivationProgress>,
     window: gpui::WindowHandle<ActivationMessage>,
 }
+#[cfg(test)]
 #[derive(Default)]
 struct ActivationState {
     running: Option<RunningActivation>,
     prompt_pending: bool,
     quit_confirmed: bool,
 }
+#[cfg(test)]
 impl gpui::Global for ActivationState {}
 
+#[cfg(test)]
 fn progress_text((done, total, bytes, size): (u64, u64, u64, u64)) -> String {
     format!(
         "Backing up V6 state… {done} of {total} files ({:.2} of {:.2} GB)\n\nDon't quit GitTerm GPUI until this finishes.",
@@ -328,6 +401,7 @@ fn progress_text((done, total, bytes, size): (u64, u64, u64, u64)) -> String {
         size as f64 / 1_000_000_000.0,
     )
 }
+#[cfg(test)]
 fn open_progress(cx: &mut gpui::App) -> Result<gpui::WindowHandle<ActivationMessage>> {
     use gpui::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
     let window = cx.open_window(
@@ -362,6 +436,7 @@ fn open_progress(cx: &mut gpui::App) -> Result<gpui::WindowHandle<ActivationMess
     Ok(window)
 }
 
+#[cfg(test)]
 pub(crate) fn install_activation(cx: &mut gpui::App) {
     cx.set_global(ActivationState::default());
     cx.on_action(|_: &crate::app_menus::UseV6State, cx| {
@@ -463,8 +538,28 @@ pub(crate) fn install_activation(cx: &mut gpui::App) {
     });
 }
 
+#[cfg(not(test))]
+pub(crate) fn install_activation(cx: &mut gpui::App) {
+    cx.on_action(|_: &crate::app_menus::UseV6State, cx| {
+        let result = selected_root().and_then(|source| {
+            crate::live_catalog_startup::show_window(
+                source,
+                crate::live_catalog_startup::Waiting {
+                    message: "Connecting to this Mac's workspace catalog…".into(),
+                    inactive: true,
+                },
+                cx,
+            )
+        });
+        if let Err(error) = result {
+            eprintln!("Open workspace move window: {error:#}");
+        }
+    });
+}
+
 /// Called only from lifetime::quit, before shutdown starts. Keep the event loop
 /// alive until the worker acknowledges cancellation, cleans up and drops its lock.
+#[cfg(test)]
 pub(crate) fn defer_quit_for_backup(cx: &mut gpui::App) -> bool {
     let Some(running) = cx
         .try_global::<ActivationState>()
@@ -513,7 +608,9 @@ pub(crate) fn defer_quit_for_backup(cx: &mut gpui::App) -> bool {
     }
     true
 }
+#[cfg(test)]
 struct ActivationMessage(String);
+#[cfg(test)]
 impl gpui::Render for ActivationMessage {
     fn render(
         &mut self,

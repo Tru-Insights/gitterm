@@ -4,10 +4,10 @@ use gitterm_core::remote::{
     catalog::Mutation,
     protocol::v6::{
         catalog_watch_event::Event, workspace_catalog_server::WorkspaceCatalog,
-        CatalogActivateRequest, CatalogAdmission, CatalogAdmissionRequest, CatalogDocument,
-        CatalogHostRows, CatalogHostRowsRequest, CatalogHostWorkspace, CatalogMutationReceipt,
-        CatalogMutationRequest, CatalogResolveCheckoutRequest, CatalogSnapshotRequest,
-        CatalogWatchEvent,
+        CatalogActivateRequest, CatalogAdmission, CatalogAdmissionRequest, CatalogDesktopTabs,
+        CatalogDesktopTabsRequest, CatalogDocument, CatalogHostRows, CatalogHostRowsRequest,
+        CatalogHostWorkspace, CatalogMutationReceipt, CatalogMutationRequest,
+        CatalogResolveCheckoutRequest, CatalogSnapshotRequest, CatalogWatchEvent,
     },
 };
 use tokio::sync::{broadcast, mpsc};
@@ -47,6 +47,7 @@ impl DesktopPrincipal {
                     name, initial_tab, ..
                 } => name.is_some() && initial_tab.is_none(),
                 Mutation::Reorder { .. } => true,
+                Mutation::EditDesktopTabs { .. } | Mutation::MoveTab { .. } => true,
                 Mutation::PatchWorkspace { fields, .. } => {
                     !fields.is_empty()
                         && fields.keys().all(|key| {
@@ -487,6 +488,34 @@ impl WorkspaceCatalog for CatalogService {
         }))
     }
 
+    async fn list_desktop_tabs(
+        &self,
+        request: Request<CatalogDesktopTabsRequest>,
+    ) -> Result<Response<CatalogDesktopTabs>, Status> {
+        self.desktop(&request).ok_or_else(|| {
+            Status::permission_denied("workspace tabs require a desktop credential")
+        })?;
+        let uids = request.into_inner().workspace_uids;
+        if uids.len() > 128 || uids.iter().any(String::is_empty) {
+            return Err(Status::invalid_argument(
+                "request up to 128 stable workspace UIDs",
+            ));
+        }
+        let snapshot = self.writer.snapshot().map_err(status)?;
+        tokio::task::spawn_blocking(move || {
+            let rows = super::tabs::project(&snapshot, uids)?;
+            Ok(CatalogDesktopTabs {
+                catalog_id: snapshot.catalog_id.clone(),
+                revision: snapshot.revision,
+                rows_json: serde_json::to_vec(&rows).map_err(encoding_error)?,
+            })
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+        .map(Response::new)
+        .map_err(status)
+    }
+
     async fn admit(
         &self,
         request: Request<CatalogAdmissionRequest>,
@@ -575,6 +604,7 @@ fn encode_delta(mut delta: Delta, full: bool) -> super::Result<Vec<u8>> {
         delta.active_workspace = None;
         delta.phone_allow_auto_mode = None;
         delta.repo = None;
+        delta.owner = None;
         for change in &mut delta.rows {
             change.row =
                 serde_json::to_value(projection::row(&change.row)?).map_err(encoding_error)?;

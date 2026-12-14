@@ -275,6 +275,8 @@ mod tests {
 pub(crate) struct IcedCatalog {
     pub source: PathBuf,
     pub repos: Vec<gitterm_core::workspace_config::RepoConfig>,
+    pub remote_agents: std::sync::Arc<[gitterm_core::remote::config::RemoteAgentConfig]>,
+    pub remote_sessions: std::sync::Arc<[gitterm_core::workspace_config::RemoteSessionConfig]>,
     workspaces: std::sync::Arc<[WorkspaceConfig]>,
     closed: std::sync::Arc<[WorkspaceConfig]>,
     open_ids: Vec<WorkspaceId>,
@@ -304,16 +306,36 @@ enum LocationKey<'a> {
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-struct RowKey<'a> {
-    name: &'a str,
-    dir: &'a str,
-    location: Option<LocationKey<'a>>,
-    legacy: Option<&'a str>,
+enum RowKey<'a> {
+    WorkspaceUid {
+        uid: &'a str,
+        host: Option<&'a str>,
+    },
+    Legacy {
+        name: &'a str,
+        dir: &'a str,
+        location: Option<LocationKey<'a>>,
+        legacy: Option<&'a str>,
+    },
 }
 impl<'a> From<&'a WorkspaceConfig> for RowKey<'a> {
     fn from(w: &'a WorkspaceConfig) -> Self {
         use gitterm_core::remote::config::WorkspaceLocationConfig::*;
-        Self {
+        if let Some(uid) = w.workspace_uid.as_deref().filter(|uid| !uid.is_empty()) {
+            let host = match &w.location {
+                Some(RemoteAgent { remote_id, .. }) => Some(remote_id.as_str()),
+                _ => None,
+            };
+            return Self::WorkspaceUid { uid, host };
+        }
+        Self::legacy(w)
+    }
+}
+
+impl<'a> RowKey<'a> {
+    fn legacy(w: &'a WorkspaceConfig) -> Self {
+        use gitterm_core::remote::config::WorkspaceLocationConfig::*;
+        Self::Legacy {
             name: &w.name,
             dir: &w.dir,
             location: w.location.as_ref().map(|location| match location {
@@ -377,18 +399,43 @@ fn reconcile_rows<'a>(
             }
         }
     }
+    let incoming: Vec<_> = incoming.collect();
+    let mut stable_counts = HashMap::<_, usize>::new();
+    for (_, saved) in &incoming {
+        if let key @ RowKey::WorkspaceUid { .. } = RowKey::from(*saved) {
+            *stable_counts.entry(key).or_default() += 1;
+        }
+    }
     let mut after = HashMap::<_, RowGroup<'_, usize>>::new();
     for (index, saved) in incoming {
-        after
-            .entry(RowKey::from(saved))
-            .or_default()
-            .add(index, saved);
+        let mut key = RowKey::from(saved);
+        if stable_counts.get(&key) == Some(&1) && !before.contains_key(&key) {
+            let legacy = RowKey::legacy(saved);
+            if before.contains_key(&legacy) {
+                key = legacy;
+            }
+        }
+        after.entry(key).or_default().add(index, saved);
     }
     let mut matches = HashMap::new();
     let mut ambiguous = HashSet::new();
     let mut unresolved = HashSet::new();
     for (key, next) in after {
         let old = before.get(&key);
+        if matches!(key, RowKey::WorkspaceUid { .. })
+            && (next.rows.len() > 1 || old.is_some_and(|group| group.rows.len() > 1))
+        {
+            ambiguous.extend(next.rows);
+            if let Some(old) = old {
+                unresolved.extend(
+                    old.rows
+                        .iter()
+                        .copied()
+                        .filter(|id| previous.is_some_and(|catalog| !catalog.is_ambiguous(*id))),
+                );
+            }
+            continue;
+        }
         if next.rows.len() == 1 && old.is_some_and(|group| group.rows.len() == 1) {
             let index = next.rows[0];
             if receipt.is_none_or(|(_, target)| target != index) {
@@ -477,6 +524,7 @@ fn reconcile_rows<'a>(
 #[derive(Hash, PartialEq, Eq)]
 enum TabKey<'a> {
     Caller(&'a str),
+    Catalog(&'a str),
     Conversation(&'static str, &'a str),
     Legacy(String),
 }
@@ -485,6 +533,13 @@ impl<'a> TabKey<'a> {
         use gitterm_core::chat::types::AgentBackend;
         if let Some(uid) = &tab.session_uid {
             return Some(Self::Caller(uid));
+        }
+        if let Some(id) = tab
+            .extra
+            .get("catalog_tab_id")
+            .and_then(serde_json::Value::as_str)
+        {
+            return Some(Self::Catalog(id));
         }
         if let (Some(agent), Some(conversation)) = (&tab.agent_config, &tab.chat_session_id)
             && !conversation.is_empty()
@@ -545,16 +600,55 @@ fn reconcile_tabs(
         .collect()
 }
 
-pub(crate) fn read_iced_document(
+pub(crate) use crate::legacy_workspace_import::read_iced_document;
+
+pub(crate) fn live_read_document(
+    desktop: Option<&gitterm_core::desktop_store::DesktopStore>,
+    source: &Path,
+) -> Result<std::sync::Arc<gitterm_core::workspace_config::WorkspacesFile>, String> {
+    if let Some(desktop) = desktop.filter(|store| store.uses_agent_catalog()) {
+        return desktop.latest_catalog();
+    }
+    #[cfg(test)]
+    {
+        let mut file = read_iced_document(source).map_err(|error| error.to_string())?;
+        file.normalize_repos();
+        Ok(std::sync::Arc::new(file))
+    }
+    #[cfg(not(test))]
+    {
+        Err(format!(
+            "The owning agent's workspace catalog is unavailable for {}",
+            source.display()
+        ))
+    }
+}
+
+pub(crate) fn preview_document_from_projection(
+    catalog: &IcedCatalog,
+) -> gitterm_core::workspace_config::WorkspacesFile {
+    gitterm_core::workspace_config::WorkspacesFile {
+        workspaces: catalog
+            .open()
+            .map(|(_, row)| row.clone())
+            .chain(catalog.closed().iter().cloned())
+            .collect(),
+        repos: catalog.repos.clone(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn read_bound_row_from(
     config: &Path,
-) -> Result<gitterm_core::workspace_config::WorkspacesFile> {
-    let path = config.join("workspaces.json");
-    gitterm_core::file_read_cache::read(&path, || {
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("read Iced workspaces {}", path.display()))?;
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse Iced workspaces {}", path.display()))
-    })
+    desktop: Option<&gitterm_core::desktop_store::DesktopStore>,
+    preview: Option<&IcedCatalog>,
+) -> Result<std::sync::Arc<gitterm_core::workspace_config::WorkspacesFile>, String> {
+    if let Some(catalog) = preview {
+        return Ok(std::sync::Arc::new(preview_document_from_projection(
+            catalog,
+        )));
+    }
+    live_read_document(desktop, config)
 }
 
 impl IcedCatalog {
@@ -608,14 +702,14 @@ impl IcedCatalog {
                 .iter()
                 .chain(&closed)
                 .enumerate()
-                .filter(|(_, row)| RowKey::from(*row) == RowKey::from(target));
+                .filter(|(_, row)| same_saved_workspace(row, target));
             let (index, _) = candidates.next()?;
             (previous.is_some_and(|previous| {
                 previous.get(id).is_some() || previous.unresolved.contains(&id)
             }) && candidates.next().is_none())
             .then_some((Some(id), index))
         });
-        Self::bind(
+        let mut catalog = Self::bind(
             config.to_owned(),
             file.repos,
             open,
@@ -624,7 +718,10 @@ impl IcedCatalog {
             !file.collapsed_repo_groups.iter().any(|g| g == "local"),
             previous,
             receipt,
-        )
+        );
+        catalog.remote_agents = file.remote_agents.into();
+        catalog.remote_sessions = file.remote_sessions.into();
+        catalog
     }
 
     #[expect(
@@ -697,6 +794,12 @@ impl IcedCatalog {
         Self {
             source,
             repos,
+            remote_agents: previous
+                .map(|old| old.remote_agents.clone())
+                .unwrap_or_default(),
+            remote_sessions: previous
+                .map(|old| old.remote_sessions.clone())
+                .unwrap_or_default(),
             workspaces: workspaces.into(),
             closed: closed.into(),
             open_ids: ordered,
@@ -725,10 +828,16 @@ impl IcedCatalog {
             ..
         } = saved;
         let key = RowKey::from(&workspace);
-        let existing: Vec<_> = self
+        let mut existing: Vec<_> = self
             .all()
             .filter(|(_, row)| RowKey::from(*row) == key)
             .collect();
+        if existing.is_empty() {
+            existing.extend(
+                self.all()
+                    .filter(|(_, row)| same_saved_workspace(row, &workspace)),
+            );
+        }
         let target = target.or(transition
             .as_ref()
             .map(|before| before.resolve(self))
@@ -767,7 +876,7 @@ impl IcedCatalog {
                 open.remove(index);
             }
             let mut matches = closed.iter().enumerate().filter(|(_, candidate)| {
-                RowKey::from(*candidate) == key && candidate.chats == workspace.chats
+                same_saved_workspace(candidate, &workspace) && candidate.chats == workspace.chats
             });
             match (matches.next(), matches.next()) {
                 (Some((index, _)), None) => {
@@ -991,10 +1100,13 @@ pub(crate) fn read_bound_row<'a>(
     saved: &WorkspaceConfig,
 ) -> Result<&'a WorkspaceConfig, String> {
     let key = RowKey::from(saved);
-    let mut matching = file
+    let exact = file
         .workspaces
         .iter()
-        .filter(|row| row.active && RowKey::from(*row) == key);
+        .any(|row| row.active && RowKey::from(row) == key);
+    let mut matching = file.workspaces.iter().filter(|row| {
+        row.active && (RowKey::from(*row) == key || !exact && same_saved_workspace(row, saved))
+    });
     let first = matching.next().ok_or("Workspace is no longer open")?;
     let Some(second) = matching.next() else {
         return Ok(first);
@@ -1026,7 +1138,10 @@ pub(crate) fn read_bound_row<'a>(
 }
 
 pub(crate) fn same_saved_workspace(left: &WorkspaceConfig, right: &WorkspaceConfig) -> bool {
-    RowKey::from(left) == RowKey::from(right)
+    match (RowKey::from(left), RowKey::from(right)) {
+        (left @ RowKey::WorkspaceUid { .. }, right @ RowKey::WorkspaceUid { .. }) => left == right,
+        _ => RowKey::legacy(left) == RowKey::legacy(right),
+    }
 }
 
 pub(crate) fn iced_group(w: &gitterm_core::workspace_config::WorkspaceConfig) -> String {
@@ -1058,6 +1173,7 @@ pub(crate) fn iced_config_dir() -> Result<PathBuf> {
 
 /// Later Live startup shares its lifetime lease with the full-document owner.
 /// Preview never calls this constructor and retains read-only Iced readers.
+#[cfg(test)]
 pub(crate) fn live_desktop_store(
     lock: std::sync::Arc<gitterm_core::state_lock::StateLock>,
 ) -> Result<gitterm_core::desktop_store::DesktopStore> {
@@ -1858,7 +1974,7 @@ pub(crate) fn save_live_workspace(
     action: LiveWorkspaceAction,
     active: Option<gitterm_core::park::Key>,
 ) -> Result<LiveWorkspaceSaved, String> {
-    save_live_workspace_for(store, action, active, None)
+    save_live_workspace_for(store, action, active, None, false)
 }
 
 pub(crate) fn save_live_workspace_for(
@@ -1866,8 +1982,49 @@ pub(crate) fn save_live_workspace_for(
     action: LiveWorkspaceAction,
     active: Option<gitterm_core::park::Key>,
     bound: Option<SavedWorkspaceTarget>,
+    keep_running: bool,
 ) -> Result<LiveWorkspaceSaved, String> {
     use gitterm_core::{park, workspace_config::ParkedInfo};
+    if store.uses_agent_catalog() {
+        if let LiveWorkspaceAction::Create { name, start, home } = &action {
+            use gitterm_core::remote::catalog::Mutation;
+
+            let before = store.committed_workspaces().wait()?;
+            let initial_tab = serde_json::to_value(crate::chat::resume::tab(
+                Path::new(""),
+                crate::sessions::fresh_target().session_uid,
+                None,
+            ))
+            .map_err(|error| format!("Prepare workspace chat: {error}"))?;
+            let path = |path: &Path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("Workspace path must be UTF-8: {}", path.display()))
+            };
+            let (order, (receipt, saved)) = store
+                .catalog_action(Mutation::CreateWorkspace {
+                    parent: path(&home.join("Work"))?,
+                    name: name.clone(),
+                    color: next_workspace_color(&before),
+                    repos: start
+                        .repos
+                        .iter()
+                        .map(|repo| path(repo))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    decisions_repo: start.decisions_repo.as_deref().map(path).transpose()?,
+                    initial_tab: Some(initial_tab),
+                })
+                .wait_ordered()?;
+            let index = saved
+                .workspaces
+                .iter()
+                .position(|row| row.workspace_uid.as_deref() == Some(&receipt.workspace_uid))
+                .ok_or("Created workspace is missing from the acknowledged host catalog")?;
+            let mut result = LiveWorkspaceSaved::from_document(&saved, index);
+            result.order = Some(order);
+            return Ok(result);
+        }
+    }
     let created = if let LiveWorkspaceAction::Create { name, home, .. } = &action {
         Some(
             gitterm_core::workspace_config::create_work_folder(&home.join("Work"), name).map_err(
@@ -1883,6 +2040,7 @@ pub(crate) fn save_live_workspace_for(
         None
     };
     let folder = created.clone();
+    let keep_running = keep_running && store.uses_agent_catalog();
     let local_uid = match &action {
         LiveWorkspaceAction::LocalFolder { session_uid, .. } => Some(session_uid.clone()),
         _ => None,
@@ -1970,55 +2128,12 @@ pub(crate) fn save_live_workspace_for(
                     )?
                 }
                 LiveWorkspaceAction::ChatFolder { name, dir } => {
-                    use gitterm_core::settings::WorkspaceColor as C;
-                    let colors = [
-                        C::Lavender,
-                        C::Blue,
-                        C::Green,
-                        C::Peach,
-                        C::Pink,
-                        C::Yellow,
-                        C::Red,
-                        C::Teal,
-                    ];
-                    let used: Vec<_> = file
-                        .workspaces
-                        .iter()
-                        .filter(|w| w.active)
-                        .map(|w| w.color)
-                        .collect();
-                    let color = colors
-                        .iter()
-                        .copied()
-                        .find(|c| !used.contains(c))
-                        .unwrap_or(colors[used.len() % colors.len()]);
-                    new_work_config(&name, &dir, color, Default::default())
+                    new_work_config(&name, &dir, next_workspace_color(file), Default::default())
                 }
                 LiveWorkspaceAction::Create { name, start, .. } => {
-                    use gitterm_core::settings::WorkspaceColor as C;
-                    let used: Vec<_> = file
-                        .workspaces
-                        .iter()
-                        .filter(|w| w.active)
-                        .map(|w| w.color)
-                        .collect();
-                    let colors = [
-                        C::Lavender,
-                        C::Blue,
-                        C::Green,
-                        C::Peach,
-                        C::Pink,
-                        C::Yellow,
-                        C::Red,
-                        C::Teal,
-                    ];
-                    let color = colors
-                        .iter()
-                        .copied()
-                        .find(|c| !used.contains(c))
-                        .unwrap_or(colors[used.len() % colors.len()]);
                     let dir = folder.as_ref().expect("created folder");
-                    let mut workspace = new_work_config(&name, dir, color, start);
+                    let mut workspace =
+                        new_work_config(&name, dir, next_workspace_color(file), start);
                     workspace.tabs.push(crate::chat::resume::tab(
                         dir,
                         crate::sessions::fresh_target().session_uid,
@@ -2073,6 +2188,8 @@ pub(crate) fn save_live_workspace_for(
                     workspace.active_tab = active_tab;
                     if done {
                         workspace.done_at = Some(chrono::Utc::now().to_rfc3339());
+                    } else if keep_running {
+                        workspace.extra.insert("keep_running".into(), true.into());
                     }
                     workspace
                 }
@@ -2275,6 +2392,33 @@ pub(crate) fn save_live_workspace_for(
         cleanup_created_workspace_folder(store, &created);
     }
     result
+}
+
+fn next_workspace_color(
+    file: &gitterm_core::workspace_config::WorkspacesFile,
+) -> gitterm_core::settings::WorkspaceColor {
+    use gitterm_core::settings::WorkspaceColor as C;
+    let colors = [
+        C::Lavender,
+        C::Blue,
+        C::Green,
+        C::Peach,
+        C::Pink,
+        C::Yellow,
+        C::Red,
+        C::Teal,
+    ];
+    let used: Vec<_> = file
+        .workspaces
+        .iter()
+        .filter(|row| row.active)
+        .map(|row| row.color)
+        .collect();
+    colors
+        .iter()
+        .copied()
+        .find(|color| !used.contains(color))
+        .unwrap_or(colors[used.len() % colors.len()])
 }
 
 fn cleanup_created_workspace_folder(
@@ -3589,6 +3733,25 @@ mod w6b_tests {
 #[cfg(test)]
 mod runtime_identity_tests {
     use super::*;
+
+    #[test]
+    fn catalog_ids_keep_the_workspace_and_plain_tab_mounted_across_edits() {
+        let mut file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_value(serde_json::json!({"active_workspace":0,"workspaces":[
+                {"workspace_uid":"host-row","name":"Before","abbrev":"B","color":"blue","dir":"/fixture/work",
+                 "tabs":[{"dir":"/fixture/work","catalog_tab_id":"host-tab"}]}
+            ]})).unwrap();
+        let path = Path::new("/fixture/config");
+        let before = IcedCatalog::from_document(path, file.clone());
+        let workspace = before.active.unwrap();
+        let tabs = before.tab_ids(workspace).to_vec();
+        file.workspaces[0].name = "After".into();
+        file.workspaces[0].tabs[0].dir = "/fixture/work/nested".into();
+        let next = IcedCatalog::from_document_after(path, file, Some(&before), None);
+        assert_eq!(next.active, Some(workspace));
+        assert_eq!(next.tab_ids(workspace), tabs);
+        assert_eq!(next.get(workspace).unwrap().name, "After");
+    }
 
     #[test]
     fn tru150_one_unwitnessed_twin_keeps_its_handle_by_elimination() {

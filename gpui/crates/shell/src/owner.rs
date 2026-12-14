@@ -99,6 +99,45 @@ impl WorkspaceOwner {
         }));
     }
 
+    pub(crate) fn watch_local_catalog(
+        &mut self,
+        root: PathBuf,
+        mut updates: tokio::sync::watch::Receiver<gitterm_core::desktop_store::CatalogUpdate>,
+        cx: &mut Context<Self>,
+    ) {
+        self._tasks.push(cx.spawn(async move |owner, cx| {
+            let mut stale = false;
+            loop {
+                let update = updates.borrow_and_update().clone();
+                if owner
+                    .update(cx, |owner, cx| match update {
+                        Ok(Some((order, document))) => {
+                            owner.apply_desktop_ack(&root, (order, (*document).clone()), cx);
+                            if stale {
+                                owner.workspace_recovery_notice = None;
+                                cx.emit(WorkspaceRecoveryNotice);
+                                stale = false;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            stale = true;
+                            let notice = format!("This Mac’s workspaces are stale. {error}");
+                            if owner.workspace_recovery_notice.as_ref() != Some(&notice) {
+                                owner.workspace_recovery_notice = Some(notice);
+                                cx.emit(WorkspaceRecoveryNotice);
+                            }
+                        }
+                    })
+                    .is_err()
+                    || updates.changed().await.is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub fn new(
         model: WorkspaceStatus,
         store: Option<WorkspaceStore>,
@@ -1086,7 +1125,7 @@ impl WorkspaceOwner {
             );
         };
         let catalog = self.iced_catalog().ok_or("Remote catalog is unavailable")?;
-        let remote = crate::remote_client::read_remotes(&catalog.source)
+        let remote = crate::remote_client::read_remotes(&catalog.source, &catalog.remote_agents)
             .map_err(|error| error.to_string())?
             .into_iter()
             .find(|remote| &remote.id == remote_id)

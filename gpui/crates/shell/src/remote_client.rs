@@ -41,6 +41,13 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<tokio::sync::mpsc::Receiver<WorkspaceCatalogEvent>, String> {
         Err("Host workspace watch unavailable".into())
     }
+    fn workspace_tabs(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _workspace_uids: Vec<String>,
+    ) -> Result<Vec<gitterm_core::remote::catalog::DesktopTabs>, String> {
+        Err("Host workspace tabs unavailable".into())
+    }
     fn resolve_workspace_checkout(
         &self,
         _remote: &RemoteAgentConfig,
@@ -55,6 +62,9 @@ pub trait RemoteClient: Send + Sync {
         _cwd: &Path,
     ) -> Result<(), String> {
         Err("Host workspace admission unavailable".into())
+    }
+    fn open_host_folder(&self, _remote: &RemoteAgentConfig, _dir: &Path) -> Result<String, String> {
+        Err("Host workspace creation unavailable".into())
     }
     fn list_worker_summaries(
         &self,
@@ -449,6 +459,16 @@ impl RemoteClient for AgentClient {
     ) -> Result<tokio::sync::mpsc::Receiver<WorkspaceCatalogEvent>, String> {
         super::remote_catalog::subscribe(PreviewSourceHost::backend(remote.clone().into()))
     }
+    fn workspace_tabs(
+        &self,
+        remote: &RemoteAgentConfig,
+        workspace_uids: Vec<String>,
+    ) -> Result<Vec<gitterm_core::remote::catalog::DesktopTabs>, String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        block_on(backend.catalog_desktop_tabs(workspace_uids))?
+            .map(|(_, _, rows)| rows)
+            .map_err(|error| error.to_string())
+    }
     fn resolve_workspace_checkout(
         &self,
         remote: &RemoteAgentConfig,
@@ -491,6 +511,39 @@ impl RemoteClient for AgentClient {
                 .admit_catalog_checkout(catalog.catalog_id, workspace_uid.into(), cwd)
                 .await
                 .map(|_| ())
+                .map_err(|error| error.to_string())
+        })?
+    }
+    fn open_host_folder(&self, remote: &RemoteAgentConfig, dir: &Path) -> Result<String, String> {
+        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let directory = dir
+            .to_str()
+            .ok_or("Host workspace path is not UTF-8")?
+            .to_owned();
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .ok_or("Choose a workspace folder on that Mac")?
+            .to_owned();
+        block_on(async {
+            let catalog = backend
+                .catalog_host_rows()
+                .await
+                .map_err(|error| error.to_string())?;
+            backend
+                .mutate_catalog(
+                    catalog.catalog_id,
+                    catalog.revision,
+                    uuid::Uuid::new_v4().to_string(),
+                    &gitterm_core::remote::catalog::Mutation::OpenFolder {
+                        directory,
+                        name: Some(name),
+                        initial_tab: None,
+                    },
+                )
+                .await
+                .map(|receipt| receipt.workspace_uid)
                 .map_err(|error| error.to_string())
         })?
     }
@@ -621,9 +674,11 @@ impl RemoteClient for AgentClient {
     }
 }
 
-/// Iced's configured remotes, read-only: remote-agents.json, then the copies
-/// saved in workspaces.json. A missing remote-agents.json is no remotes.
-pub fn read_remotes(config: &Path) -> Result<Vec<RemoteAgentConfig>> {
+/// Explicit connection settings take precedence over imported connection records.
+pub(crate) fn read_remotes(
+    config: &Path,
+    imported: &[RemoteAgentConfig],
+) -> Result<Vec<RemoteAgentConfig>> {
     let path = config.join(REMOTE_AGENTS_FILE);
     let file = gitterm_core::file_read_cache::read(&path, || match std::fs::read(&path) {
         Ok(bytes) => Ok(Some(
@@ -633,9 +688,36 @@ pub fn read_remotes(config: &Path) -> Result<Vec<RemoteAgentConfig>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     })?;
-    let workspaces = config.join("workspaces.json");
-    let saved = crate::data::read_workspaces(&workspaces)?;
-    Ok(configured_remote_agents(file, &saved.remote_agents))
+    Ok(configured_remote_agents(file, imported))
+}
+
+#[test]
+fn remote_connections_use_the_catalog_projection_after_the_source_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let legacy = root.path().join("workspaces.json");
+    std::fs::write(&legacy, b"invalid historical data").unwrap();
+    let imported: RemoteAgentConfig = serde_json::from_value(serde_json::json!({
+        "id": "mini",
+        "name": "Mac mini",
+        "endpoint": "http://127.0.0.1:1",
+        "auth": {"type": "token", "token_ref": "fixture"}
+    }))
+    .unwrap();
+    assert_eq!(
+        read_remotes(root.path(), std::slice::from_ref(&imported)).unwrap(),
+        [imported.clone()]
+    );
+    let mut configured = imported.clone();
+    configured.name = "Office Mac".into();
+    std::fs::write(
+        root.path().join(REMOTE_AGENTS_FILE),
+        serde_json::to_vec(&serde_json::json!({"remote_agents": [&configured]})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        read_remotes(root.path(), &[imported]).unwrap(),
+        [configured]
+    );
 }
 
 /// Tests never reach a real remote: unless a test installs its own fake,

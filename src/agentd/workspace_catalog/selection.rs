@@ -84,7 +84,7 @@ pub(super) fn commit(
         if let Some(active) = active {
             next.select(active);
         }
-        let delta = next.delta(changed, None, active, None, None)?;
+        let delta = next.delta(changed, None, active, None, None, None)?;
         if let Some(delta) = &delta {
             next.mark_row_revisions(delta);
         }

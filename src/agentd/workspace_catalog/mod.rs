@@ -3,6 +3,7 @@
 #[cfg(target_os = "macos")]
 mod admission;
 mod creation;
+mod desktop_edits;
 mod disk;
 #[cfg(target_os = "macos")]
 pub mod import;
@@ -325,12 +326,14 @@ impl Catalog {
         active_workspace: Option<usize>,
         phone_allow_auto_mode: Option<bool>,
         repo: Option<gitterm_core::workspace_config::RepoConfig>,
+        owner: Option<gitterm_core::remote::catalog::OwnerCatalogDelta>,
     ) -> Result<Option<Delta>> {
         if changed.is_empty()
             && order.is_none()
             && active_workspace.is_none()
             && phone_allow_auto_mode.is_none()
             && repo.is_none()
+            && owner.is_none()
         {
             return Ok(None);
         }
@@ -363,6 +366,7 @@ impl Catalog {
             active_workspace,
             phone_allow_auto_mode,
             repo,
+            owner,
         }))
     }
 
@@ -400,6 +404,7 @@ impl Catalog {
         let mut phone_allow_auto_mode = None;
         let mut repo = None;
         let mut additional_rows = BTreeSet::new();
+        let mut owner_delta = None;
         let (changed, workspace_uid, initial_session_uid) = match &operation {
             Mutation::SetPhoneAutoMode { enabled } => {
                 self.check_revision(expected)?;
@@ -419,6 +424,27 @@ impl Catalog {
                 return Err(CatalogError::Invalid(
                     "selection requires a replaceable patch".into(),
                 ));
+            }
+            Mutation::CommitOwnerEdit(edit) => {
+                if edit.order.is_some()
+                    || edit.repos.is_some()
+                    || edit.collapsed_repo_groups.is_some()
+                    || edit.active_workspace.is_some()
+                {
+                    self.check_revision(expected)?;
+                } else {
+                    for uid in edit
+                        .workspaces
+                        .iter()
+                        .map(|row| &row.workspace_uid)
+                        .chain(&edit.closed)
+                    {
+                        self.check_row_revision(uid, expected)?;
+                    }
+                }
+                (additional_rows, order, active_workspace, owner_delta) =
+                    desktop_edits::apply(self, edit)?;
+                (None, None, None)
             }
             Mutation::MoveTab {
                 workspace_uid,
@@ -485,7 +511,8 @@ impl Catalog {
         };
         let changed: BTreeSet<_> = changed.into_iter().chain(additional_rows).collect();
         if let Some((selected_row, previous_ordinal)) =
-            selection.filter(|_| order.is_none() && !changed.is_empty())
+            selection.filter(|_| order.is_none() && active_workspace.is_none() && !changed.is_empty()
+                && !matches!(&operation, Mutation::CommitOwnerEdit(edit) if edit.active_workspace.is_some()))
         {
             let rows = self.rows()?;
             let ordinal = open_ordinal(rows, selected_row).unwrap_or_else(|| {
@@ -504,6 +531,7 @@ impl Catalog {
             active_workspace,
             phone_allow_auto_mode,
             repo,
+            owner_delta,
         )?;
         if let Some(delta) = &delta {
             self.mark_row_revisions(delta);
@@ -1000,6 +1028,7 @@ impl WriterState {
                     active_workspace: None,
                     phone_allow_auto_mode: None,
                     repo: None,
+                    owner: None,
                 })
         });
         self.catalog = catalog;
@@ -1158,7 +1187,7 @@ fn write_metadata(
                 })
                 .collect()
         };
-        let delta = catalog.delta(changed, None, None, None, None);
+        let delta = catalog.delta(changed, None, None, None, None, None);
         let mut previous_row_revisions = Vec::new();
         let saved = delta.and_then(|delta| {
             if let Some(delta) = &delta {
