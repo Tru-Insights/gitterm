@@ -1,6 +1,17 @@
 # TRU-150 · Stage 8 implementation: content, helper processes and agent lifecycle
 
-**Implementation plan, revision 1 (plan only).**
+**Implementation plan, revision 2 (plan only).**
+
+Revision 2 answers the plan review (PROCEED WITH CHANGES). Rollback no
+longer depends on the new binary running: `.next` is self-checked before
+the drain, and a watchdog in its own session restores `.prev` (§3.4). It
+also adds: no update loops, with one Mac updating before the other (§3.1,
+§3.4); terminals block an idle update (§2.5, §3.4); the staged copy is the
+binary that gets verified (§3.4); bounds on the launchctl module (§3.3);
+capability-URL hardening (§2.4); path-grant changes, keeping v6's
+terminal-directory root (§2.2); four inventory rows (§1.1, §1.2); the
+Stage 7 re-pin, with viewer reloads that do not depend on `Repo` feeds
+(§1.7, §2.2); and Preview running its own bundle's agent (§3.6).
 
 The source of record is Stage 8 of the agent-only master plan
 (`AGENT-ONLY-master-plan.md` at `dcf7b315`), with its Principal model, Store
@@ -13,8 +24,9 @@ handoff and Done checklist. This plan also builds on:
 - the Stage 6 plan (`ea0c76ae`): subsystem readiness, the isolated Preview
   agent (slice 4, O5), recordings moved with the browser profile (O2), and
   the log server handed to Stage 8 (§1.7);
-- the Stage 7 plan (`946a2417`): `Hosts.Watch` for remote host health,
-  `Repo` feeds, and Files/folder-picker reads handed to Stage 8 (§1.6);
+- the Stage 7 plan, revised (`7a4009f5`): `Hosts.Watch` for remote host
+  health, `Repo` feeds limited to the active workspace on each client (its
+  D1), and Files/folder-picker reads handed to Stage 8 (its §1.6);
 - the owner decisions AGENT-ONLY, AGENT-OWNS-ALL, ICED-RETIRE-SCOPE,
   TERMINALS-AGENT-RESTART, WORKER-SURVIVES-RESTART, CATALOG-PRINCIPALS,
   MACS-EDIT-EACH-OTHER and STAGE3-CUTOVER-NOTES in `docs/agent-only.md`.
@@ -29,8 +41,8 @@ once those are merged.
 **When implementation can start.** Stages 2, 5, 6 and 7 are on `v6` (the
 master plan's list), and with them 1(a–d), 3 and 4. Slices 1–4 are additive
 agent work and can start once Stage 6 is on `v6`. Slice 5 (the GPUI cutover)
-needs Stage 7, because it reuses `Repo` invalidations for viewer reloads and
-`Hosts.Watch` for remote health.
+needs Stage 7 for `Hosts.Watch` (remote health). Viewer reloads do not use
+Stage 7's `Repo` feeds (§2.2).
 
 **The OS service activation stays available while the agent is down.** It is
 the one client-side lifecycle action this plan keeps (§3.3, decision D1).
@@ -54,6 +66,7 @@ the code comes back.
 | L3 | `S/view_preferences.rs:145-163` (`toggle_log_mirroring`, saves `terminal_log_mirroring_enabled`), `:166-271` (`sync_log_mirroring`) | GPUI | When **Mirror:on** (`S/bottom_panel.rs:180-186`), exports every main terminal in every workspace, hidden ones included, every 15 s (`:271`) into L1's memory | Deleted. The setting becomes a `HostSettings` field the agent reads (Stage 4 owns settings). No export loop |
 | L4 | `S/lib.rs:1364-1380` | GPUI | Pushes the active workspace's `plans_dir`/`docs_dir` into L1 on every visibility pass | Deleted with L1 |
 | L5 | `S/task_host.rs:727,748` | GPUI | Task and browser MCP are `None` in shipped builds (`cfg(not(test))`). Test hosts still bind | 1(b) and Stage 6 slice 7 own these. Slice 0 confirms they are gone |
+| L6 | `S/task_host_mirror.rs:510` (`resume_task_host` binds task MCP), `:614` (`resume_browser_host` binds browser MCP), both `LoopbackEphemeral` in test hosts or the production bands | GPUI mirror, `#[cfg(test)]` only today | Re-hosting after a rejected mirror reconnect | Task MCP: **1(b)** (the GPUI task host and mirror go). Browser MCP: **Stage 6 slice 7**. Slice 0 confirms both are gone. While they exist they are test-only, which the slice 6 guard excludes; the guard fails if either moves out of `cfg(test)` |
 
 ### 1.2 Client artifact writes and temp files
 
@@ -64,6 +77,10 @@ the code comes back.
 | W3 | `CH/view/attachments.rs:35-66` (`Scratch` 0700 dir in `$TMPDIR`), `:82-92` (`/usr/bin/base64 -D`), `:225-265` (`/usr/bin/sips` resize/re-encode, then `base64`) | GPUI | Composer and sent-image thumbnails go through temp files and three helper processes | `PrepareImage` (§2.3, D8). Thumbnails decode in-process with the `base64` crate GPUI already uses (`S/content/mod.rs:71-76`) |
 | W4 | `G/stderr_log.rs:4-6,28-62` | GPUI | Redirects GPUI's own stderr to `<desktop root>/gpui.stderr.log`, rotated at 20 MB at start | **Owner decision D9.** Recommended: keep as the one allowlisted client diagnostic file |
 | W5 | Viewed marks (`S/content/session.rs:563-574`) | GPUI | Review viewed-marks writer | **Stage 4** (master: host-scoped review marks). Slice 0 confirms |
+| W6 | `S/lifetime.rs:143-190` (`finish_inner` removes, `CheckedLifetime::publish` writes `.gpui-shutdown-pending`, 0600, `create_new`, in the desktop or Preview root) | GPUI, every launch | Recovery marker: "GPUI owner active; startup checks recorded launch identities and Chrome ownership". A leftover marker refuses startup until the prior owner is proven gone | **Stage 6** (Chrome ownership leaves GPUI; 1(b) already removes the launch identities). Once GPUI owns no task host and no browser there is nothing to recover. The in-memory `Barrier` drains stay. Slice 0 confirms the file write is gone and reports a survivor as a Stage 6 gap |
+| W7 | `S/safe_mode.rs:33-39` (`LaunchMarker::begin` writes a UUID token to `<root>/startup-launch`; cleared after 60 s or at quit, `:40-56`) | GPUI, every launch | A marker left by a crashed launch starts the next launch in Safe Mode | **Exception, kept.** It detects GPUI's own crash loop and has to work while the agent is down. It is the guard's second client-file exception, after `gpui.stderr.log` (D9): one file of 36 bytes, written only by `S/safe_mode.rs` |
+| W8 | `S/task_host.rs:309-326` (`seed_copy`: stages `.tasks.seed.json`, validates, renames over the Preview root's `tasks.json`, or removes it) | GPUI Preview task host | Seeds Preview's task store from Iced's | **1(b)** (GPUI task host deleted), with **2(c)** (no Iced store to copy). Slice 0 confirms |
+| W9 | `S/task_host.rs:2406` (`remove_dir_all(instance_dir)` at task-host shutdown) | GPUI task host | Removes the per-launch instance directory | **1(b)**. Slice 0 confirms |
 
 ### 1.3 Editor, URL and command launches
 
@@ -124,6 +141,18 @@ once into the agent's `config.json` by the installer.
   them onto `ReadFile` with the snapshot root.
 - Speech-to-text model files and inference: Stage 9.
 
+**Stage 7 re-pin (`7a4009f5`).** `Repo.WatchCheckout` demand is the active
+workspace on each client (Stage 7 §2.2 and D1): inactive workspaces hold no
+feed. A delta also names only files whose git status entry changes, so a
+second edit to a file that is already modified sends nothing, and files
+outside a checkout (document roots, the guidelines file, provider config)
+never appear. Viewer reloads therefore cannot come from those deltas. That
+matches v6: the GPUI viewer reloads only when a file is opened again, in any
+window, by comparing size and mtime (`S/content/window.rs:249-260`; content
+surfaces are window-owned, so pop-out windows run the same code), and remote
+content always reloads. Stage 8 keeps that trigger (§2.2), so reloads in
+pop-out windows and in inactive workspaces behave as in v6.
+
 ## 2. Agent endpoints
 
 ### 2.1 Rules for every Stage 8 contract
@@ -137,7 +166,12 @@ once into the agent's `config.json` by the installer.
   `RequestUpdate`, `CancelUpdate`) carries a principal-scoped `request_id`.
   A retry with the same ID returns the original receipt, including after a
   reconnect. The receipt table is in memory, capped at 256 entries, except
-  the update receipt (§3.4), which is a file.
+  the update receipt (§3.4), which is a file. An **automatic** update
+  request (GPUI's newer-build request, the installer's default) does not
+  pick a random ID: its `request_id` is `auto:` plus the SHA-256 of
+  `from_version`, `to_version` and the package binary's SHA-256. GPUI
+  restarts, reconnects and installer re-runs for the same package therefore
+  land on the same receipt.
 - **Off the executor.** File I/O, rendering, image preparation and process
   spawns run on blocking workers. No lock is held across I/O.
 - **Cancellation.** Dropping a stream stops the read at the next chunk. A
@@ -155,29 +189,57 @@ second read path:
   workspace in its catalog and the root from the workspace's **grant set**,
   never from a caller-supplied path.
 - The **grant set** of a workspace is: its directory, its granted repos and
-  its live task checkouts (Stage 3 admission), its document roots
-  (`workspace_config::document_roots`, today's plans and docs), and two
-  named read-only roots that v6 previews: the shared guidelines file
-  (`S/content/session.rs:774-780`) and the provider configuration roots the
-  agent sidebar lists (`S/agent_sidebar.rs:376-385`).
-- Containment: reject absolute, empty and `..` components before
-  canonicalising, canonicalise, require the result inside the canonical
-  root, then open and compare the opened file's `(dev, ino)` with the
-  canonical path's metadata. This closes the swap race that a
-  canonicalise-then-open check leaves.
-- `ReadFileChunk` gains `signature` (size and mtime) on the first chunk, so
-  the viewer can skip a reload whose content did not change. Reload triggers
-  come from Stage 7 `Repo.WatchCheckout` deltas that name the path. Stage 8
-  adds no watcher.
+  its live task checkouts (Stage 3 admission), and its document roots
+  (`workspace_config::document_roots`, today's plans and docs). It also
+  holds named **file** grants for the files v6 previews outside those
+  roots: the shared guidelines file (`S/content/session.rs:774-780`) and
+  each provider configuration file the agent sidebar lists
+  (`S/agent_sidebar.rs:73-87`, which admits a path only when it is one of
+  the listed `item.file_path`s). The agent computes that list with the same
+  scan; it grants the listed files, never their home or workspace roots. A
+  file grant matches one exact canonical path and never serves `ListDir`.
+- **Terminal-directory root, local owner only (coordinator decision).** v6
+  falls back to the workspace's current terminal directory when no other
+  root contains the path (`S/content/session.rs:781`). Stage 8 keeps that
+  root for the local owner: the agent adds the canonical cwd of the
+  workspace's focused agent PTY session (1(d)) to the grant set for that
+  request. The desktop shared bearer, phone and MCP callers do not get it.
+- Containment: reject absolute, empty and `..` components, canonicalise the
+  root, then open the target with `O_RDONLY | O_NONBLOCK | O_CLOEXEC`.
+  `fstat` the descriptor and refuse anything that is not a regular file
+  (`O_DIRECTORY` for `ListDir`), so a FIFO or device never blocks the
+  worker. Then read the descriptor's real path with `fcntl(F_GETPATH)` and
+  require it inside the canonical root, or equal to the file grant. Bytes
+  are read only from that descriptor. The check is on the file actually
+  read, so a component swapped for a symlink between resolution and open
+  cannot escape. This replaces revision 1's `(dev, ino)` comparison. The
+  legacy shapes move to the same descriptor check, which tightens and never
+  widens them.
+- **Reloads, as v6.** The client re-reads a file when it is opened again,
+  never on a timer or a feed. `ReadFileRequest` gains `if_signature` (size
+  and mtime), and the first `ReadFileChunk` carries `signature`. When the
+  file still matches, the agent answers `unchanged` without streaming and
+  the client keeps the shown document. This runs in every window and every
+  workspace, active or not (§1.7). Stage 8 adds no watcher and does not use
+  `Repo.WatchCheckout`. Remote content gains the same skip (v6 always
+  reloaded it).
 - `ListDocuments(workspace_uid)` returns `plans::list_documents` for the
   workspace's document roots. Documents are then read with `ReadFile`.
 - The **folder picker** keeps today's shape: `ListDir` with an absolute root,
   directories only. That is what the remote picker already sends, and
-  CATALOG-PRINCIPALS keeps it for the desktop shared bearer.
-- The legacy request shapes keep working for old remote Macs. A Stage 8
-  client sends the `workspace_uid` shape to hosts with `content_v1`, and the
-  legacy shape to remote hosts without it. Both are served by an agent, so
-  this is protocol compatibility, not a client fallback.
+  CATALOG-PRINCIPALS keeps it for the desktop shared bearer. It stays
+  available to Stage 8 callers.
+- **Legacy file reads end for Stage 8 callers.** A caller that sends
+  `gitterm-stage8: v1` is refused the legacy `ReadFile` shape (absolute
+  root) and the legacy file listing, with `use_workspace_shape`. Only the
+  directory-only picker `ListDir` stays legacy for them. Callers without the
+  header (older remote Macs) keep the legacy shapes. That is protocol
+  compatibility, not a client fallback: a Stage 8 client sends the
+  `workspace_uid` shape to hosts with `content_v1`, and the legacy shape
+  only to remote hosts without it. **Legacy ends** at the Stage 9 client
+  floor, the same floor that ends D4's rolled-back-GPUI window. From then
+  the agent refuses the legacy `ReadFile` shape for every caller. Stage 8's
+  guard lists the legacy handlers so Stage 9 can delete them.
 
 ### 2.3 Artifacts, editor and image preparation
 
@@ -210,13 +272,48 @@ second read path:
 - **Terminal logs.** When `HostSettings.terminal_log_mirroring_enabled` is
   on, the agent binds one loopback HTTP listener on an OS-assigned port and
   serves `/<token>/` (index) and `/<token>/s/<session_uid>` (one session).
-  `token` is 32 random bytes per agent start. Pages are rendered **on
-  request** from agent PTY scrollback (1(d)), for main terminal sessions in
-  catalog workspaces. Bottom terminals stay excluded, as in v6. Each session
-  page is capped at its last 2 MB; the index lists names only. No export
-  loop, no snapshot copy. Turning the setting off closes the listener.
+  `token` is 32 random bytes per agent start, URL-safe base64. **The URL
+  changes on every agent restart**, including each update, so a saved link
+  stops working. Pages are rendered **on request** from agent PTY
+  scrollback (1(d)), for main terminal sessions in catalog workspaces.
+  Bottom terminals stay excluded, as in v6. Each session page is capped at
+  its last 2 MB; the index lists names only. No export loop, no snapshot
+  copy. Turning the setting off closes the listener.
+- **Capability URL hardening:**
+  - The token path segment is decoded to 32 bytes and compared in constant
+    time, reusing the phone pairing's `constant_time_eq`
+    (`C/remote/phone/phones.rs:700-702`, made `pub(crate)` in a shared
+    spot; no new dependency). A segment that does not decode to 32 bytes is a
+    mismatch. A missing or
+    wrong token and an unknown path all get the same empty `404`, so the
+    listener does not reveal that it is a GitTerm server.
+  - The `Host` header must be `127.0.0.1:<port>` or `localhost:<port>`
+    for the bound port; anything else gets `404`. That blocks DNS-rebinding
+    pages.
+  - `GET` only (`HEAD` as `GET` without a body); other methods get `405`.
+    No CORS headers are sent and `OPTIONS` is not answered, so other
+    origins cannot read responses.
+  - Every response carries `Referrer-Policy: no-referrer`,
+    `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
+    `Content-Security-Policy: default-src 'none'`, plus one
+    `style-src 'sha256-…'` and one `script-src 'sha256-…'` for the page's
+    fixed stylesheet and fixed script (no `unsafe-inline`). That keeps v6's
+    Copy All, Search and Refresh (`C/log_server.rs:377-431`); the inline
+    `onclick`/`onkeyup` attributes become `addEventListener` calls in the
+    fixed script, and nothing is interpolated into the script or style.
+    Session names and terminal output are HTML-escaped and shown as text
+    inside `<pre>`.
+  - The token never reaches agent logs: request logging writes the path as
+    `/<redacted>/…`, errors name the session UID only, and `OpenTerminalLogs`
+    receipts are not logged.
 - **`OpenTerminalLogs {}`** returns the capability URL. GPUI shows it as an
   **Open terminal logs** action beside the Mirror toggle.
+- **README.** Slice 3 rewrites `README.md:44` (the "HTTP Log Server
+  (localhost:33030-34029, optional)" feature heading and its bullets) and
+  `README.md:155` (the "log server uses ports 33030-34029" sentence): logs
+  are opened from **Open terminal logs**, served by the agent on a port the
+  OS picks, behind a link that changes on every agent restart. The line
+  numbers are re-pinned by slice 0.
 - **Agent logs.** At start, and on the agent's single hourly maintenance
   tick, rename `agent.stdout.log`/`agent.stderr.log` to `.1` when over 20 MB
   and reopen file descriptors 1 and 2 onto fresh files (`dup2`), as
@@ -238,8 +335,11 @@ second read path:
   pending_update, last_update, last_error}`.
   - `state`: `ready`, `update_pending`, `draining`, `activating`.
   - `activity`: `{chats_busy, chats_awaiting_input, workers, runs,
-    delegations_open}`, maintained as counters (§4.1).
-  - `pending_update`: `{to_version, policy, blocked_by}`.
+    delegations_open, terminals}`, maintained as counters (§4.1).
+    `terminals` counts live agent PTY sessions, bottom terminals included.
+  - `pending_update`: `{to_version, policy, blocked_by}`. `blocked_by`
+    lists every non-zero activity counter, terminals included.
+  - `last_error` includes `package_failed_before{sha256}` (§3.4).
 - **`RequestUpdate { request_id, policy: when_idle | now }`** and
   **`CancelUpdate { request_id }`**: §3.4.
 - Remote hosts are watched through Stage 7 `Hosts.Watch`. Stage 8 adds no
@@ -253,7 +353,10 @@ principal a power it does not have in v6.
 | Operation | Local owner | Desktop shared bearer (another Mac) | Paired phone | MCP caller |
 |---|---|---|---|---|
 | `ReadFile` / `ListDir`, `workspace_uid` shape | yes, grant set | yes, grant set of this host's catalog workspaces | no | no |
-| `ReadFile` / `ListDir`, legacy shapes | as v6 | as v6 (CATALOG-PRINCIPALS: not narrowed) | no | no |
+| Terminal-directory root (§2.2) | yes | no | no | no |
+| `ReadFile` / `ListDir`, legacy shapes, caller without `gitterm-stage8: v1` | as v6, with the descriptor check | as v6 (CATALOG-PRINCIPALS: not narrowed), with the descriptor check | no | no |
+| Legacy `ReadFile` and file listing, caller sending `gitterm-stage8: v1` | refused (`use_workspace_shape`) | refused | no | no |
+| Directory-only picker `ListDir`, absolute root | yes | yes | no | no |
 | `ListDocuments` | yes | yes | no | no |
 | `CreateArtifact` | yes | no (artifacts are written by the agent on the Mac that opens them) | no | no |
 | `OpenInEditor` | yes | no (v6 has no remote editor, `S/content/actions.rs:135`) | no | no |
@@ -268,7 +371,8 @@ loopback and over remote transport, a phone grant and an MCP token, plus an
 unrelated canonical root, a symlink escape, a `..` path, a file swapped for a
 symlink between check and open, and a checkout of another host or workspace.
 The terminal-log URL is tested without the token, with another start's
-token, and from a non-loopback address.
+token, with a token one byte off, with a foreign `Host` header, with `POST`
+and `OPTIONS`, and from a non-loopback address.
 
 ### 2.7 What stays in the client
 
@@ -278,7 +382,9 @@ whose chosen path goes to the agent as a request), rendering (markdown, HTML,
 Excalidraw and file pages from bytes the agent streamed), input, thumbnails
 decoded in-process, and handing an authorized URL or file path to the
 platform on an explicit click (`cx.open_url`). Plus the OS activation call of
-D1.
+D1, Preview's compatibility spawn while the installed agent predates
+`PreviewAgent` (§3.6), and two client files: `gpui.stderr.log` (D9) and the
+Safe Mode launch marker (W7).
 
 **Save dialogs.** GPUI has no save or export dialog today (no
 `prompt_for_new_path` anywhere). The master plan's per-gesture save grant is
@@ -295,12 +401,20 @@ through the agent.
   - No agent installed, or an installed agent without `lifecycle_v1`: run
     the existing `install` (X1). This restarts the agent, as every v6
     install does. The script prints what is running first, from the
-    agent's `Handshake.task_activity` when it answers, and requires
-    `--restart-agent` when work is busy. Without it, the GPUI install
-    completes and the agent update stays for the user to approve in GPUI
-    or by re-running the script.
+    agent's `Handshake.task_activity` and its terminal count when it
+    answers, and requires `--restart-agent` when work is busy or any
+    terminal is live. Without it, the GPUI install completes and the agent
+    update stays for the user to approve in GPUI or by re-running the
+    script.
   - An agent with `lifecycle_v1`: send `RequestUpdate { when_idle }` with the
-    installation recorded (§3.4), print the pending reason, and exit 0.
+    automatic `request_id` (§2.1) and the installation recorded (§3.4), or
+    `{ now }` with `--restart-agent`. The script then waits up to two
+    minutes for the receipt and prints its final state: `done <version>`,
+    `rolled_back` with the error, `failed` with the error, or still
+    pending with `blocked_by`. It exits 0 only on `done` or pending.
+  - A package whose hash is recorded as failed (§3.4) is refused for the
+    automatic request; the script prints the earlier error. Only
+    `--retry-failed-package` sends an explicit retry.
   - The script still quits the installed GPUI first (Stage 3 branch) and
     still quits and retires Iced (ICED-RETIRE-SCOPE). Plain
     `gitterm-v6-agent install` still never quits Iced.
@@ -308,12 +422,27 @@ through the agent.
   `RequestUpdate`, from the verified package of its own installation (§3.4).
 - **GPUI requests, never installs.** When GPUI's own build version is newer
   than `Handshake.agent_version` and the agent has `lifecycle_v1`, GPUI sends
-  `RequestUpdate { when_idle }` once per connection. That keeps v6's
-  automatic idle update, with the agent's own counters deciding "idle". The
-  **Update now** button sends `{ now }`.
+  `RequestUpdate { when_idle }` once per connection, with the automatic
+  `request_id`. The agent refuses it with `package_failed_before` when that
+  package hash already failed, and GPUI then shows "Update to <v> failed
+  earlier" with **Show agent log**, never re-sending it. "Idle" is the
+  agent's own counters, **terminals included**: while any agent PTY
+  session is live, the automatic update waits and the panel says so
+  ("Update to <v> waits for 12 terminals"). That keeps v6's rule that the
+  agent restarts only right after an install the user ran, or when the
+  user asks. The **Update now** button sends `{ now }`, which is the
+  explicit approval to restart terminals.
 - **The mini and other remote hosts** keep their own supervisor and deploy
   recipe. GPUI shows "Update the agent on <host>" from `Hosts.Watch` and
   offers no remote action.
+- **Release rule: one Mac first.** A release goes to the first Mac (the
+  laptop), and the second Mac (the mini) installs it only after the first
+  Mac's installer printed `done <version>` for the same package hash, or
+  its Settings panel shows `last_update` done. A failed or rolled-back
+  first update stops the release there. The rule is written into the
+  install section of `README.md` and into the mini deploy recipe by
+  slice 4. It is a release procedure, not code: neither agent updates the
+  other (MACS-EDIT-EACH-OTHER gives no remote lifecycle action).
 - **Preview and isolated launches** (`GITTERM_V6_CONFIG_DIR` or
   `GITTERM_V6_AGENT_CONFIG_DIR` set) never touch the user's service, as
   today (`S/task_host.rs:1022-1027`).
@@ -329,8 +458,9 @@ When the connection fails, GPUI classifies the failure once per attempt:
 
 | State | How it is known | GPUI shows | Action |
 |---|---|---|---|
-| Not installed | No token file or no LaunchAgent plist for the pinned root | "The GitTerm agent isn't installed on this Mac." | **Copy install command** (clipboard) |
-| Stopped | Plist present; connection refused or timed out | "The agent isn't running." | **Start agent** (D1). Single-flight per endpoint and root |
+| Not installed | No token file or no LaunchAgent plist for the pinned root | "The GitTerm agent isn't installed on this Mac. Paste this command in Terminal." | **Copy install command** (clipboard). A fresh Mac needs Terminal for this step |
+| Stopped | Plist present and valid (§3.3); `launchctl print` says not loaded, or loaded and not crash-looping; connection refused or timed out | "The agent isn't running." | **Start agent** (D1). Single-flight per endpoint and root |
+| Update failed / crash-looping | `launchctl print` says loaded, not running, with a non-zero `last exit code` and more than one run since load; or the plist is a symlink or does not match (§3.3) | "The agent keeps failing to start (update failed)." with the last exit code | **Show agent log**, **Copy rollback command**. Never **Start agent** |
 | Starting | Activation requested within the last 15 s | "Starting the agent…" | none |
 | Authentication failure | Transport answers; token refused | "This Mac's agent token doesn't match. Run the installer to repair it." | **Copy install command** |
 | Incompatible: agent older | Protocol lower, or a required capability missing | "Update the agent to use <feature>." | **Update agent** with `lifecycle_v1`; otherwise **Copy install command** |
@@ -359,8 +489,42 @@ that avoids `launchctl` without changing the install layout. Recommended
 `S/os_activation.rs` that runs `/bin/launchctl` with literal arguments:
 `print gui/<uid>/<label>`, then `bootstrap gui/<uid> ~/Library/LaunchAgents/<label>.plist`
 if not loaded, then `kickstart gui/<uid>/<label>`. The label and plist path
-are constants for the default root. Nothing else in GPUI may spawn. The
-guard allowlists that file and checks the program literal.
+are constants for the default root. Nothing else in GPUI may spawn, except
+Preview's compatibility spawn (§3.6). The guard allowlists that file and
+checks the program literal.
+
+**Bounds on the module:**
+
+- **Argument set.** The only argument vectors are `["print", service]`,
+  `["bootstrap", domain, plist]` and `["kickstart", service]`. No `bootout`,
+  no `kickstart -k`, no `kill`, `enable` or `submit`. The module builds them
+  from a closed enum, and the slice 6 guard checks the file's string
+  literals against that set (a planted `"bootout"` or `"-k"` fails it).
+- **Environment.** `env_clear()` before spawn; launchctl needs no variable.
+  stdin is null, stdout and stderr are captured and capped at 64 KB.
+- **Off the UI thread, with a timeout.** Each call runs on the background
+  executor with a 5 s deadline. On timeout the child is killed and reaped
+  and the state is "Start failed: launchctl did not answer". The UI thread
+  only receives the result.
+- **Home from the account.** The plist path uses the account's home
+  directory from `getpwuid_r(getuid())`, never `$HOME` or
+  `dirs::home_dir()` (which reads `$HOME` first; v6 does today,
+  `agent_lifecycle.rs:65`).
+- **Plist checks before `bootstrap`.** `symlink_metadata` must show a
+  regular file, not a symlink, owned by the user and not group- or
+  world-writable. Parsed with the `plist` crate (a root dependency,
+  `Cargo.toml:43`, already in `gpui/Cargo.lock`; slice 5 adds it to the
+  shell crate), its `Label` must equal the constant and its
+  `ProgramArguments` must equal what `install` writes
+  (`BIN/install.rs:123-130`: exactly `[<account home>/.local/bin/gitterm-v6-agent,
+  "serve"]`). Any difference shows the
+  update-failed state with "The agent's launchd file has been changed. Run
+  the installer to repair it." and never bootstraps.
+- **Crash loop is not "stopped".** `print` output is parsed for `state`,
+  `runs` and `last exit code`. A loaded job that is not running, with a
+  non-zero last exit code and more than one run, shows the update-failed
+  state of §3.2 with **Show agent log**, not **Start agent**. A
+  `kickstart` would only add another failed run.
 
 It never installs, never writes the plist and never starts the agent for a
 nondefault or isolated root. A custom root shows "Start the agent for
@@ -372,58 +536,138 @@ The installer records the installation in `config.json` as `package_path`
 (the GPUI bundle it installed from, `~/Applications/GitTerm GPUI.app` by
 default). That is the only package the agent accepts.
 
-**Package verification** (D3), all in the agent, off the executor:
-`/usr/bin/codesign --verify --deep --strict <package>` succeeds; the
-bundle identifier is `com.cree8.gitterm.gpui`; the bundle and its agent
-binary are owned by the agent's user and not group- or world-writable; the
-candidate's `--version` is newer (update) or equal (repair); and the
-candidate's new `--store-support` output names every active store receipt
-in the agent root (Stage 3, 4 and 6 handoffs). A failed check is a typed
-`last_error` and nothing changes.
+**Package verification** (D3), all in the agent, off the executor. The
+binary that is verified is the copy that will run:
+
+1. Check the package: `/usr/bin/codesign --verify --deep --strict
+   <package>` succeeds, the bundle identifier is `com.cree8.gitterm.gpui`,
+   and the bundle and its agent binary are owned by the agent's user and
+   not group- or world-writable. Record the SHA-256 of the package's agent
+   binary.
+2. Copy that binary to `~/.local/bin/gitterm-v6-agent.next` (0755,
+   `create_new` after removing any old `.next`), fsync, and require its
+   SHA-256 to equal step 1's.
+3. Run the checks **on `.next`**: `codesign --verify --strict` on the
+   binary's own embedded signature; `.next --version` is newer (update) or
+   equal (repair); `.next --store-support` names every active store
+   receipt in the agent root (Stage 3, 4 and 6 handoffs). Each run has a
+   10 s timeout and a cleared environment.
+4. **Self-check** (below).
+
+A failed check is a typed `last_error`, the package hash is recorded as
+failed (below) and nothing else changes.
+
+**Self-check of `.next`, before any drain.** The agent runs
+`.next selfcheck --root <agent root> --token-file <token>` with stdin
+null, a cleared environment plus `HOME` from the account, and a 20 s
+deadline. The candidate binds a loopback listener on port 0 and prints the
+port, opens every store **read-only** without taking the agent's state lock
+(`TaskStore::load_read_only` and its equivalents), and serves only
+`Handshake`. The running agent connects with the token, requires the
+expected `agent_version`, protocol and store support, then closes; the
+candidate exits 0. Any other outcome (early exit, timeout, wrong version,
+refused store) fails the update with the candidate's last 4 KB of stderr.
+A candidate that exits before its main logic never reaches activation.
+
+**Failed packages are not retried automatically.** Each failure (a check,
+the self-check, a watchdog restore) appends
+`{sha256, from, to, error, at}` to `<agent root>/.agent-update-failed.json`
+(atomic rewrite, last 20 entries). An automatic request (§2.1) for a
+recorded hash returns the failed receipt with `package_failed_before`. Only
+an explicit owner request (**Retry update** in Settings, or the
+installer's `--retry-failed-package`) runs it again. Together with the
+derived `request_id`, GPUI reconnects and restarts cannot loop an update.
 
 **Procedure**, one durable receipt `<agent root>/.agent-update.json`
-`{request_id, from, to, package, sha256, policy, state, attempts, error}`,
-written atomically at each state change (at most six writes per update):
+`{request_id, from, to, package, sha256, policy, state, attempts,
+deadline, error}`, written atomically at each state change (at most eight
+writes per update):
 
-1. `staged`: copy the candidate binary to `~/.local/bin/gitterm-v6-agent.next`,
-   fsync, check its hash.
-2. `update_pending` (policy `when_idle`): keep serving. Proceed when all
-   activity counters reach zero. `now` proceeds at once.
-3. `draining`: refuse new launches, chats and worker starts with
+1. `staged`: package checks, copy, `.next` checks and self-check above.
+2. `update_pending` (policy `when_idle`): keep serving. Proceed when every
+   activity counter, **terminals included**, is zero. `now` proceeds at
+   once: it is the explicit approval to end live terminals.
+3. **Restage on change.** Before draining, re-hash the package's agent
+   binary and `.next`. If the package hash changed while the update was
+   pending (a newer install landed), discard `.next`, write a new receipt
+   for the new hash and start again at `staged`. If `.next` changed, fail.
+4. `draining`: refuse new launches, chats and worker starts with
    "Agent updating". Run the orderly shutdown Stage 5 already has (guards
    interrupted, eight-second deadline). Workers end as
    **Interrupted · agent restarted** (WORKER-SURVIVES-RESTART). Terminals
    end and their panes are marked "agent restarted"
    (TERMINALS-AGENT-RESTART). Chats reattach or resume through 1(a)'s
    durable open.
-4. `activating`: copy the current binary to `.prev`, rename `.next` over the
-   executable, exit with code 75. launchd's `KeepAlive` restarts the job on
-   the new binary. If the plist itself must change, the new binary is
-   started first in its own session as `apply-update <receipt>` and performs
-   `bootout`/`bootstrap`. Stage 5 slice 1 measured that a separate-session
-   process survives both `bootout` and `kickstart -k`.
-5. The new agent reads `activating` at start, binds, opens its stores and
-   checks the receipts, then writes `done` with `last_update`. If it fails
-   twice before writing `done`, and it has committed no store change, it
-   restores `.prev`, writes `rolled_back` with the error and exits; launchd
-   starts the old binary. A binary that has committed a store change never
-   auto-restores.
+5. `activating`: the old binary
+   - copies the current executable to `.prev`, **unless** the current
+     executable's SHA-256 equals the candidate's (an equal-version repair
+     of the same binary), so a good `.prev` is never replaced by a copy of
+     the binary being installed;
+   - starts the **watchdog** (below) from its own executable, before the
+     rename, in its own session;
+   - writes `deadline` into the receipt, renames `.next` over the
+     executable and exits with code 75. launchd's `KeepAlive` restarts the
+     job on the new binary.
+   If the plist itself must change, the watchdog performs
+   `bootout`/`bootstrap` after the old process exits, then `kickstart`.
+6. The new agent reads `activating` at start, binds, opens its stores,
+   checks the receipts and writes `done` with `last_update` **before** it
+   admits any request or runs any one-way store activation. A binary that
+   has not written `done` has committed no store change, so a restore of
+   `.prev` is always safe before `done`. After `done`, one-way activations
+   follow the existing Stage 3, 4 and 6 rules and never auto-restore.
+
+**Watchdog.** Rollback must not depend on the new binary running. The old
+binary starts `gitterm-v6-agent update-watchdog <receipt>` from its own
+executable before renaming `.next` over it (the watchdog keeps the old
+image), with `setsid`, stdin null and its output appended to
+`agent.stderr.log`: the Stage 5 mechanism, whose separate-session process
+survives the job's exit, `bootout` and `kickstart -k` (Stage 5 slice 1
+measurements). The watchdog polls the receipt every 500 ms until `deadline`
+(default 90 s, set by slice 0 to at least three times the measured restart
+plus store-open time). The new binary's `done` write and the watchdog's
+deadline decision each hold an exclusive `flock` on the receipt, so exactly
+one of them wins; a new binary that finds `rolled_back` exits without
+serving.
+
+- `done` before the deadline: the watchdog exits.
+- No `done` by the deadline, whether the new binary crashed, hung, or
+  crash-looped under `KeepAlive`: the watchdog renames `.prev` over the
+  executable, records the hash as failed, writes `rolled_back` with the
+  last 4 KB of `agent.stderr.log`, and runs
+  `/bin/launchctl kickstart -k gui/<uid>/<label>` (the agent's own
+  launchctl use, as `install` has; not GPUI's). The old binary then starts
+  and reports `last_update: rolled_back`.
+- A watchdog that cannot restore writes `failed` with the reason, and the
+  update-failed state (§3.2) tells the owner to run the installer. That
+  covers a missing `.prev`, and an equal-hash repair, where `.prev` is
+  older than the binary that failed and is restored only by an explicit
+  `rollback`.
+
+If the Mac restarts during `activating`, no watchdog survives. The binary
+at the executable path starts at login; if it does not write `done`, GPUI
+shows the update-failed state with **Copy rollback command**, and the
+owner runs `rollback` as below.
 
 An installer or GPUI retry with the same `request_id` resumes the same
 receipt. A different `request_id` while one is in flight gets the in-flight
 receipt.
 
 **Repair** is `RequestUpdate` with an equal version: it re-verifies the
-package, rewrites the plist and token permissions through the same
-`install` code, and restarts. A broken install where the agent cannot start
-is repaired by the installer.
+package, runs the self-check, rewrites the plist and token permissions
+through the same `install` code, and restarts under the same watchdog. When
+the binary is unchanged, `.prev` is left as it is. A broken install where
+the agent cannot start is repaired by the installer.
 
-**Rollback** is the owner-run `gitterm-v6-agent rollback`: it swaps `.prev`
-back only when `.prev --store-support` covers every active receipt (D5).
-Binaries from before Stage 8 lack that flag, so rollback across the Stage 8
-transition is refused with the reason, as the one-way Stage 3, 4 and 6
-activations already require. GPUI rollback (`install-gpui.sh --rollback`)
-stays available (D4).
+**Rollback** runs from the old binary, never from the one that failed:
+`~/.local/bin/gitterm-v6-agent.prev rollback`, or the installer's
+`install-gpui.sh --rollback-agent`, which runs exactly that. It swaps
+`.prev` back only when `.prev --store-support` covers every active receipt
+(D5), then `kickstart -k`s the job. Binaries from before Stage 8 lack that
+flag and the `rollback` command, so rollback across the Stage 8 transition
+is refused with the reason (the installer prints it), as the one-way
+Stage 3, 4 and 6 activations already require. GPUI rollback
+(`install-gpui.sh --rollback`) stays available (D4).
 
 ### 3.5 Mixed versions
 
@@ -432,7 +676,8 @@ stays available (D4).
 | Stage 8 | Stage 8, same build | Normal |
 | Stage 8, newer build | Stage 8, older build | GPUI sends `RequestUpdate { when_idle }`. Views needing a newer capability show **Update agent** until done |
 | Stage 8 | Before Stage 8 (no `content_v1`, `lifecycle_v1`) | Only reachable if the installer was skipped. Local content, artifacts, editor, image attach and terminal logs are disabled with "Update the agent: run the installer". Health comes from `Handshake`; **Start agent** works. No local fallback |
-| Before Stage 8 (rolled back) | Stage 8 | The old GPUI works: every Stage 8 change is additive. It brings back its own helpers (log server, temp pages, editor spawn) and its 5 s loop, which never downgrades the agent (`older_than`). Stage 4 and 6 floors still apply |
+| Before Stage 8 (rolled back) | Stage 8 | The old GPUI works: every Stage 8 change is additive, and it sends no `gitterm-stage8` header, so the legacy read shapes serve it. It brings back its own helpers (log server, temp pages, editor spawn) and its 5 s loop, which never downgrades the agent (`older_than`). Stage 4 and 6 floors still apply. Stage 9's guard and client floor close this window |
+| Stage 8 Preview | Installed agent before Stage 8 | Preview spawns its own bundle's agent through the named exception (§3.6) |
 | Stage 8 | Remote host before Stage 8 | Remote reads use the legacy `ReadFile`/`ListDir` shape (§2.2). Other Stage 8 actions do not apply to remote hosts |
 | any | Agent refuses the client's floor | "Update GitTerm" |
 
@@ -440,14 +685,37 @@ stays available (D4).
 
 - **Preview** gets its own agent: Stage 6 slice 4 has GPUI start a child
   agent on the scratch root. Stage 8 moves that spawn into the local agent
-  (D11): a local-owner `PreviewAgent { root }` stream makes the local agent
-  start `gitterm-v6-agent serve` on that root with ephemeral loopback ports,
-  returns its endpoint and token file, and kills it when the stream ends.
-  The root is validated with the existing storage-override refusal
-  (`BIN/main.rs` tests `storage_override_refuses_desktop_ancestors_children_and_aliases`).
-  `S/chat/preview_agent.rs` becomes a client of that agent. Preview's
+  (D11): a local-owner `PreviewAgent { root, package }` stream
+  (`preview_agent_v1`). `package` is the Preview bundle GPUI runs from.
+  The local agent runs **the Preview bundle's own agent binary**, never its
+  own, because a Preview build is normally newer than the installed agent
+  and must test its own agent code. Before starting it, the local agent
+  verifies that binary with the package checks of §3.4 (signature,
+  identifier, ownership and permissions), except that any version is
+  accepted, since Preview is a scratch root with no user store. It copies
+  the binary into `<agent root>/preview/<sha256>/gitterm-v6-agent`, checks
+  the copy's hash, and runs that copy, so the bundle cannot be changed
+  between check and exec. It runs `serve` on the root with ephemeral
+  loopback ports, returns the endpoint and token file, and kills the child
+  when the stream ends. The root is validated with the existing
+  storage-override refusal (`BIN/main.rs` tests
+  `storage_override_refuses_desktop_ancestors_children_and_aliases`).
+  Old copies beyond the newest three are removed at each start. Preview's
   lifecycle panel shows the Preview agent's health and never activates the
   user's job.
+- **Preview with an installed agent that predates `PreviewAgent`.**
+  Preview must still work, so when the installed agent does not advertise
+  `preview_agent_v1`, `S/chat/preview_agent.rs` keeps
+  today's spawn of the bundle's own agent (`bundled_agent` and `supervise`,
+  `S/chat/preview_agent.rs:129-173`): it runs only in Preview mode, only
+  `Contents/MacOS/gitterm-v6-agent` beside the running executable (no
+  `~/.local/bin` fallback), only with `serve --preview-claude`, and the
+  Preview panel says "Preview agent started by GitTerm Preview (installed
+  agent predates PreviewAgent)". This is the second, named spawn exception
+  in the slice 6 guard. It ends at the Stage 9 client floor, with the
+  legacy content shapes (§2.2). An installed agent that is merely stopped
+  shows the §3.2 state with **Start agent**; Preview does not spawn around
+  it.
 - **Safe Mode** shows the health panel and allows the explicit **Start
   agent**, but never sends an automatic update request (D12).
 - **Custom roots and addresses** come from `GITTERM_V6_AGENT_CONFIG_DIR` and
@@ -472,7 +740,10 @@ Real size: 70 panes, about 40 workspaces, thousands of saved chats, about
 **Counters.** `chats_busy` and `chats_awaiting_input` change at the chat
 state transitions the registry already makes. `workers`, `runs` and
 `delegations_open` change at the executor's launch, exit and
-delegation-status commits. Each is O(1) per transition. A debug-build check
+delegation-status commits. `terminals` changes at agent PTY session spawn
+and exit. Each is O(1) per transition. The update watchdog exists only
+during `activating` (at most the deadline, 90 s by default) and reads one
+small file every 500 ms; no process or timer for updates runs otherwise. A debug-build check
 compares counters with a full enumeration after each transition in tests;
 production never enumerates for health.
 
@@ -534,17 +805,21 @@ warnings`, `cargo clippy --features excalidraw -- -D warnings`, `cargo test`,
 exit codes. Each test listed fails if its slice is reverted.
 
 **0. Re-pin and measure.** On `v6` with 1(a–d) and Stages 2–7 merged:
-re-pin every reference; confirm L5, E2, E6, E7, W5 and the Stage 7
+re-pin every reference; confirm L5, L6, E2, E6, E7, W5, W6, W8, W9 and the Stage 7
 turn-snapshot reads are gone or moved, and report any survivor to the
 coordinator as that stage's gap; re-check for lifecycle metadata (§1.6);
 measure v6's loop (spawns per minute, `ListClaudeChats` size, delegation walk
-time) and the agent restart time for exit-under-`KeepAlive` and
-`kickstart -k` on this Mac. No code.
+time) and the agent restart time plus store-open time for
+exit-under-`KeepAlive` and `kickstart -k` on this Mac, which sets the
+watchdog deadline (§3.4); record the `launchctl print` fields (`state`,
+`runs`, `last exit code`) for a running, a stopped and a crash-looping job
+on this macOS; re-pin `README.md:44,155`. No code.
 
 **1. Health projection (agent, additive).** Counters, `Lifecycle.Watch`,
 `lifecycle_v1`.
-- `health_counters_match_enumeration`: random chat, worker, run and
-  delegation transitions; counters equal a full enumeration after each.
+- `health_counters_match_enumeration`: random chat, worker, run,
+  delegation and PTY session transitions; counters equal a full
+  enumeration after each.
 - `health_streams_only_on_change`: no event without a transition; a burst of
   50 transitions yields at most one event per 250 ms.
 - `idle_health_never_enumerates` (§4.4).
@@ -553,20 +828,39 @@ time) and the agent restart time for exit-under-`KeepAlive` and
 **2. Content reads with grants (agent, additive).** `workspace_uid` shape on
 `ListDir`/`ReadFile`, `signature`, `ListDocuments`, `content_v1`.
 - `grant_set_reads`: workspace directory, repo, task checkout, document root,
-  guidelines file and provider config root succeed; an unrelated root, `..`,
-  symlink escape, another workspace's checkout and another host's UID fail.
-- `read_swap_race_refused`: a file replaced by a symlink between canonicalise
-  and open is refused (dev/ino mismatch).
+  guidelines file and each listed provider config file succeed; an unlisted
+  file beside a provider config file, `ListDir` on a file grant, an
+  unrelated root, `..`, symlink escape, another workspace's checkout and
+  another host's UID fail.
+- `read_swap_race_refused`: a component replaced by a symlink to an outside
+  file between resolution and open is refused by the `F_GETPATH` check, and
+  no byte of the outside file is returned.
+- `special_files_refused_without_blocking`: a FIFO with no writer, a
+  directory and `/dev/zero` reached through a grant are refused within
+  100 ms.
+- `terminal_cwd_root_local_owner_only`: a path under the focused PTY's cwd
+  and outside every other root opens for the local owner and is refused for
+  the shared bearer.
+- `legacy_read_refused_for_stage8_callers`: with `gitterm-stage8: v1`, the
+  legacy `ReadFile` shape and legacy file listing are refused and the
+  directory-only picker `ListDir` succeeds; without the header all three
+  behave as v6.
+- `reload_skips_unchanged`: a re-open with a matching `if_signature`
+  returns `unchanged` and no bytes; after a same-length write with a new
+  mtime, and after a length change with the mtime kept, it streams the new
+  content. At the GPUI level, the same file open in a pop-out window and in
+  an inactive workspace reloads on re-open with no `Repo` subscription.
 - `read_stream_bounded_and_cancellable`: a 50 MB file stops at the cap with
   `truncated`; dropping the stream stops reads within one chunk.
 - `legacy_shapes_unchanged`: the existing `list_dir_*` and `read_file_*`
-  tests pass unmodified.
+  tests pass unmodified for callers without the header.
 - The principal rows of §2.6.
 
 **3. Artifacts, editor, images, logs and maintenance (agent, additive).**
 `CreateArtifact`, `OpenInEditor`, `PrepareImage`, terminal-log listener and
 `OpenTerminalLogs`, agent log rotation, hourly maintenance tick with turn
-snapshots, D10's location move, `artifacts_v1`, `logs_v1`.
+snapshots, D10's location move, `artifacts_v1`, `logs_v1`, and the README
+log-server lines (§2.4).
 - `artifact_written_by_agent_and_swept`: file mode 0600 in a 0700 directory,
   agent-chosen name, 25 h old artifacts removed on the next create, the
   201st oldest removed; a retry with the same `request_id` returns the same
@@ -578,7 +872,16 @@ snapshots, D10's location move, `artifacts_v1`, `logs_v1`.
   payloads to the current GPUI pipeline; scratch is removed on success,
   failure and cancel.
 - `terminal_logs_on_request`: pages only with the start's token, only from
-  loopback, only while the setting is on; 2 MB cap; zero exports while idle.
+  loopback, only while the setting is on; 2 MB cap; zero exports while idle;
+  a restart issues a new token and the old URL gets `404`.
+- `terminal_logs_hardening`: a wrong, short or one-byte-off token and an
+  unknown path all return the same empty `404`; a foreign `Host` header gets
+  `404`; `POST` gets `405` and `OPTIONS` gets no CORS headers; every
+  response carries `Referrer-Policy: no-referrer`, `Cache-Control:
+  no-store` and the CSP; a session named `<script>` and output containing
+  `</pre><script>` render as text; Copy, Search and Refresh still work
+  under the CSP (page-test harness); the captured agent log contains no
+  token.
 - `agent_logs_rotate`: a 21 MB stderr log is rotated at start and on the
   tick; fd 2 writes land in the new file.
 - `turn_snapshots_maintained_without_clients`: with no client connected,
@@ -590,11 +893,36 @@ snapshots, D10's location move, `artifacts_v1`, `logs_v1`.
 
 **4. Update, repair and rollback (agent and installer).** Receipt state
 machine, package verification, drain, exit-and-restart, `apply-update`,
-`update`, `rollback`, `--store-support`, `package_path`, the
-`install-gpui.sh` step. Tests use a fake supervisor (the existing
+`update`, `selfcheck`, `update-watchdog`, `rollback`, `--store-support`,
+`package_path`, the failed-package record, the `install-gpui.sh` step and
+`--rollback-agent`, and the release rule in `README.md` and the mini deploy
+recipe (§3.1). Tests use a fake supervisor (the existing
 `Launchctl` trait, `BIN/install.rs:14`) and package fixtures.
 - `update_waits_for_idle`: `when_idle` with two workers stays pending and
   reports `blocked_by`; it proceeds when the counters reach zero.
+- `idle_update_counts_terminals`: `when_idle` with no workers and one live
+  PTY session stays pending with `terminals: 1` in `blocked_by`; `now`
+  proceeds and marks the pane "agent restarted".
+- `staged_copy_is_verified`: the checks run on `.next`, not the package
+  (a fixture swaps the package binary after the copy; `.next` still
+  verifies by its own hash); a package changed while pending restages under
+  a new receipt; a changed `.next` fails.
+- `selfcheck_refuses_bad_candidate`: candidates that exit before their main
+  logic, hang, report the wrong version, or fail to open a store read-only
+  each fail the update before `draining`, with no worker interrupted and
+  the hash recorded as failed.
+- `watchdog_restores_prev`: candidates that pass the self-check but then
+  exit before their main logic under `activating`, hang without writing
+  `done`, or crash-loop, are each replaced by `.prev` by the deadline; the
+  receipt says `rolled_back`; the fake supervisor records one
+  `kickstart -k`; the old binary starts. The watchdog runs with the old
+  process gone (killed) to prove it does not depend on either agent.
+- `no_update_loop`: after a failure, the derived automatic `request_id`
+  from a reconnecting GPUI and a re-run installer returns the failed
+  receipt with `package_failed_before` and runs nothing; an explicit retry
+  runs again.
+- `repair_keeps_good_prev`: an equal-version repair with the same binary
+  leaves `.prev` byte-identical.
 - `update_now_interrupts_once`: live workers become Interrupted once
   (Stage 5 path); terminal panes are marked "agent restarted".
 - `package_trust`: wrong path, wrong identifier, broken signature,
@@ -603,13 +931,16 @@ machine, package verification, drain, exit-and-restart, `apply-update`,
 - `update_receipt_resumes`: a crash at each state resumes the same receipt;
   an installer retry with the same `request_id` resumes; two clients
   requesting together get one receipt.
-- `failed_activation_restores_prev`: a candidate that fails to start twice
-  before `done` is replaced by `.prev`; one that committed a store change is
-  not.
-- `rollback_requires_store_support`: refused for a `.prev` without the flag.
+- `done_before_store_changes`: the new binary writes `done` before it
+  admits a request or runs a one-way activation (instrumented order).
+- `rollback_requires_store_support`: refused for a `.prev` without the flag;
+  `.prev rollback` and `install-gpui.sh --rollback-agent` both work while
+  the current executable is a binary that exits at once.
 - `install_script_updates_agent` (`tests/gpui-bundle-scripts.sh`): no agent
   → `install`; busy old agent without `--restart-agent` → GPUI installed,
-  agent untouched, message printed; `lifecycle_v1` agent → `RequestUpdate`.
+  agent untouched, message printed; `lifecycle_v1` agent → `RequestUpdate`
+  with the derived ID, then the final receipt state printed; a failed
+  package hash is refused without `--retry-failed-package`.
 - Restart with live attempts: the Stage 5 restart fixture runs through an
   update and every attempt ends Interrupted with its checkout released on
   proof.
@@ -619,8 +950,10 @@ through §2.2. **Open in browser** uses `CreateArtifact`; **Open in editor**
 uses `OpenInEditor`; attachments use `PrepareImage` with in-process
 thumbnails; Mirror toggles the `HostSettings` field and **Open terminal
 logs** opens the URL; `AgentHealth` and §3.2's states replace the loop;
-`S/os_activation.rs` holds G6; `G/macos.rs` uses `cx.open_url`; Preview uses
-`PreviewAgent`. Delete L1–L4, W1–W3, E1, E4, M1, G2–G5 and the GPUI side of
+`S/os_activation.rs` holds G6 within the §3.3 bounds; `G/macos.rs` uses
+`cx.open_url`; Preview uses `PreviewAgent` (agent side in this slice:
+`preview_agent_v1`, binary verification and the copy) and keeps the named
+compatibility spawn (§3.6). Delete L1–L4, W1–W3, E1, E4, M1, G2–G5 and the GPUI side of
 E5.
 - `viewer_reads_through_agent`: an isolated GPUI with a fixture agent opens a
   file, a plan and a folder; the agent records each request; the GPUI
@@ -632,7 +965,23 @@ E5.
   clicks; isolated roots never call it.
 - `gpui_requests_update_when_newer`: a newer GPUI build against an older
   `lifecycle_v1` fixture sends one `RequestUpdate { when_idle }` per
-  connection and never runs a binary.
+  connection, with the same derived `request_id` across reconnects and GPUI
+  restarts, never re-sends after `package_failed_before`, and never runs a
+  binary.
+- `os_activation_bounds`: the built argument vectors equal the three
+  allowed ones; the child sees an empty environment (fixture launchctl
+  records it); a fixture launchctl that sleeps is killed at 5 s with the
+  UI thread never blocked; with `$HOME` pointed elsewhere the plist path
+  still comes from the account; a symlinked plist, a plist with another
+  `Label` and one with other `ProgramArguments` are each refused without
+  `bootstrap`; `print` output for a crash-looping job shows the
+  update-failed state and no **Start agent**.
+- `preview_runs_bundle_agent`: `PreviewAgent` runs the verified copy of the
+  Preview bundle's binary (fixture binaries report their path), refuses a
+  group-writable or wrongly signed bundle, and kills the child when the
+  stream ends; against a fixture agent without `preview_agent_v1`, Preview
+  starts its own bundle's agent through the compatibility spawn and says
+  so.
 - The §4.4 budget tests.
 
 **6. Guard.** Extend `scripts/check-agent-only-host-apis.sh` and add a GPUI
@@ -644,14 +993,22 @@ source and dependency test:
 - `gpui_spawns_only_os_activation`: outside `cfg(test)`, no
   `std::process::Command`, `tokio::process`, `posix_spawn` or `libc::fork`
   in any GPUI crate except `S/os_activation.rs`, whose only program literal
-  is `/bin/launchctl`.
+  is `/bin/launchctl` and whose argument literals are within the §3.3 set
+  (a planted `"bootout"` or `"-k"` fails), and the Preview compatibility
+  spawn in `S/chat/preview_agent.rs` (program from `current_exe`'s
+  `Contents/MacOS/gitterm-v6-agent`, literals `serve` and
+  `--preview-claude` only).
 - `gpui_binds_nothing`: no `TcpListener::bind`, `warp::serve`, `axum::serve`,
   `ListenerBind` or `UnixListener::bind` outside `cfg(test)`.
 - `gpui_writes_no_artifacts`: no `std::fs::write`, `File::create`,
   `OpenOptions::…write/create/append`, `tempfile::`, `create_dir_all`,
-  `rename` or `remove_*` outside `cfg(test)` except `G/stderr_log.rs` (D9)
-  and the files a named earlier-stage exception lists (OS-protected connect
-  credentials are Keychain, not files).
+  `rename` or `remove_*` outside `cfg(test)` except `G/stderr_log.rs` (D9),
+  the Safe Mode launch marker in `S/safe_mode.rs` (W7), and the files a
+  named earlier-stage exception lists (OS-protected connect credentials are
+  Keychain, not files). `S/lifetime.rs` is not an exception (W6).
+- `legacy_handlers_listed`: the agent's legacy `ReadFile`/`ListDir`
+  handlers and the Preview compatibility spawn carry a `STAGE9-FLOOR`
+  marker the guard counts, so Stage 9 can delete them.
 - Each check has a negative control: a planted call in a fixture source
   string fails it.
 - `client_process_and_file_audit`: an isolated GPUI launch with a fixture
@@ -659,14 +1016,21 @@ source and dependency test:
   Open in editor, image attach, Mirror on and Open terminal logs, an update
   request, and quit. It asserts no child process other than the fake
   activation, no listener, and no new file outside the fixture agent root
-  except `gpui.stderr.log`.
+  except `gpui.stderr.log` and the Safe Mode launch marker.
 
 **7. Agent-down behaviour and release proof.**
 - An isolated GPUI launch and quit with no agent creates no file except
-  `gpui.stderr.log`, no listener and no child process.
-- With the agent stopped, booted out, with a bad token and with an old
-  fixture binary: each §3.2 state appears, stale views stay readable, and
-  every disabled action names its reason.
+  `gpui.stderr.log` and the Safe Mode launch marker (removed at quit), no
+  listener and no child process.
+- With the agent stopped, booted out, crash-looping, with a bad token and
+  with an old fixture binary: each §3.2 state appears, stale views stay
+  readable, and every disabled action names its reason.
+- **Update rehearsal on a scratch launchd label** (the Stage 7 bench-agent
+  pattern, never the user's job): a real candidate binary that exits before
+  its main logic is refused by the self-check; one built to exit under
+  `activating` is rolled back by the watchdog within the deadline, the old
+  binary serves again, and a second automatic request for that hash does
+  nothing.
 - Closed-desktop: with no client, terminal logs serve, turn snapshots are
   maintained, artifacts are swept, and a pending `when_idle` update applies
   when work ends.
@@ -679,21 +1043,32 @@ source and dependency test:
 1. **GPUI no longer installs or updates the agent.** First install and the
    Stage 8 transition run from `install-gpui.sh`; later updates are done by
    the agent itself on GPUI's or the installer's request. Automatic update
-   when idle is kept, now judged by the agent's own counters.
+   when idle is kept, now judged by the agent's own counters. On a fresh
+   Mac, **Copy install command** means pasting the command into Terminal.
+   *Tell the owner.*
 2. **`install-gpui.sh` also updates the agent.** It no longer leaves the
-   agent for GPUI's next launch. When work is busy it needs
-   `--restart-agent`, or the update waits.
+   agent for GPUI's next launch. When work is busy or a terminal is live it
+   needs `--restart-agent`, or the update waits. It prints the update's
+   final state, refuses a package that already failed unless told to retry,
+   and the second Mac installs a release only after the first reports
+   `done`. *Tell the owner.*
 3. **An update still restarts the agent**, as in v6: workers end Interrupted
    and can be resumed, terminals restart, chats reattach. A `when_idle`
-   update now waits for the agent's real activity instead of two 5 s probes.
-4. **Agent rollback** exists as `gitterm-v6-agent rollback`, limited to a
-   `.prev` that supports every active store receipt. A failed update start
-   restores `.prev` automatically.
+   update now waits for the agent's real activity, **live terminals
+   included**, instead of two 5 s probes. With terminals open, the
+   automatic update waits until the user presses **Update now**.
+4. **Agent rollback** exists as `gitterm-v6-agent.prev rollback` and
+   `install-gpui.sh --rollback-agent`, limited to a `.prev` that supports
+   every active store receipt. A candidate that fails its self-check is
+   never activated; one that does not report `done` within the deadline is
+   replaced by `.prev` by the watchdog. A failed package is not retried
+   automatically.
 5. **Terminal logs** are served by the agent on an OS-assigned port behind a
    per-start capability URL, opened from **Open terminal logs**. The fixed,
-   unauthenticated 33030–34029 port band ends, so bookmarks break. Pages are
-   rendered on request and work with GPUI closed. The plans/docs and
-   `/file` HTTP routes are gone.
+   unauthenticated 33030–34029 port band ends, so bookmarks break, and the
+   URL changes on every agent restart, updates included. Pages are rendered
+   on request and work with GPUI closed. Copy, Search and Refresh stay. The
+   plans/docs and `/file` HTTP routes are gone. The README is updated.
 6. **Open in browser** pages are written by the agent into its root and
    removed after 24 h, instead of piling up in `$TMPDIR`.
 7. **Open in editor runs the editor as the agent's child**, with the
@@ -702,49 +1077,74 @@ source and dependency test:
 8. **File viewing, the Files tree, the plans viewer and the folder picker
    read through the agent.** With the agent down, they show their last
    content as stale and cannot load new files. Paths outside the workspace's
-   grant set are refused; v6's fallback to the current terminal's directory
-   (`S/content/session.rs:781`) applies only when that directory is inside
-   the grant set.
+   grant set are refused. v6's fallback to the current terminal's directory
+   (`S/content/session.rs:781`) is kept for the local owner. Provider
+   configuration is granted as the listed files only. A re-opened file that
+   has not changed is not re-read, now for remote content too. Older
+   remote Macs keep the legacy read shapes until the Stage 9 floor.
+   *Tell the owner.*
 9. **Attaching an image needs a ready agent**, which prepares it with the
    same `sips` settings.
 10. **Agent logs rotate** at 20 MB and repeated lines collapse; v6 lets
     them grow.
 11. **Turn snapshot cleanup runs once per host in the agent**, also with
     GPUI closed, and the snapshots live in the agent root (D10).
-12. **Distinct down states**: not installed, stopped, authentication
-    failure, agent too old, app too old and update pending each have their
-    own text and action. **Repair** is no longer a GPUI reinstall.
-13. **Preview's agent is started by the local agent**, so Preview needs the
-    user's agent running.
+12. **Distinct down states**: not installed, stopped, update failed
+    (crash-looping), authentication failure, agent too old, app too old and
+    update pending each have their own text and action. **Repair** is no
+    longer a GPUI reinstall. "Not installed" offers **Copy install
+    command**, which on a fresh Mac needs Terminal. *Tell the owner.*
+13. **Preview's agent is started by the local agent**, which runs the
+    Preview bundle's own verified agent binary. When the installed agent
+    predates `PreviewAgent`, Preview starts its own
+    bundle's agent as today. *Tell the owner (with D11).*
 14. **Safe Mode shows the agent status** and allows Start; v6 hid the panel.
 
 ## 7. Decisions
 
-All are coordinator calls with a recommendation unless marked **owner**.
+Three kinds, as the review settled them:
+
+- **Owner's call:** D9.
+- **Coordinator calls to tell the owner:** D3, D5, D6, D11 with behaviour
+  change 13, behaviour changes 1 and 12 (a fresh Mac needs Terminal for
+  **Copy install command**), behaviour change 2 and behaviour change 8.
+- **Technical, as recommended:** D1, D2, D4, D7, D8, D10 and D12.
+- **Decided by the coordinator:** D13.
 
 1. **D1 · OS activation from GPUI.** Keep one module that runs
    `/bin/launchctl print|bootstrap|kickstart` with literal arguments for the
-   default root, allowlisted by the guard. Alternatives: move to
-   `SMAppService` (changes the install layout and needs a real signing
-   identity), or launchd socket activation (does not cover a booted-out
-   job). *Technical.*
+   default root, allowlisted by the guard, within the §3.3 bounds: no
+   `bootout` and no `kickstart -k` (the guard checks the argument set), a
+   cleared environment, a 5 s timeout off the UI thread, the home folder
+   from the account rather than `$HOME`, refusal of a symlinked or
+   mismatched plist, and a crash-looping job shown as update failed with
+   the log. Alternatives: move to `SMAppService` (changes the install
+   layout and needs a real signing identity), or launchd socket activation
+   (does not cover a booted-out job). *Technical.*
 2. **D2 · Who installs and updates.** The installer script for first install
    and the transition; the agent's own `RequestUpdate` afterwards; GPUI only
    requests. *Technical.*
 3. **D3 · Package trust.** Ad-hoc signature integrity, the recorded
    installation path, the bundle identifier, owner-only permissions,
-   monotonic version and store-receipt support. There is no Developer ID,
-   so the signature proves integrity, not origin. *Technical; tell the
-   owner* that a Developer ID would be needed for origin checks.
+   monotonic version and store-receipt support, checked on the staged
+   `.next` copy, plus a self-check of `.next` before any drain. There is no
+   Developer ID, so the signature proves integrity, not origin.
+   *Coordinator; tell the owner* that a Developer ID would be needed for
+   origin checks.
 4. **D4 · No Stage 8 client floor.** GPUI rollback to a Stage 7 build keeps
-   working; its helpers return while it runs. *Technical.*
+   working; its helpers return while it runs. Stage 9's guard and client
+   floor close that rolled-back-GPUI helper window, together with the
+   legacy read shapes and the Preview compatibility spawn. *Technical.*
 5. **D5 · Agent rollback** only to a `.prev` that reports support for every
-   active receipt; automatic restore only before the new binary commits a
-   store change. *Technical.*
-6. **D6 · Terminal log server.** Keep it, in the agent, behind a capability
-   URL on an OS-assigned port; drop the unused plans/docs and `/file`
-   routes. Alternative: retire it, since GPUI never showed its URL.
-   *Technical; tell the owner* (README and any bookmark change).
+   active receipt, run from `.prev` or the installer, never from the failed
+   binary. Automatic restore by the watchdog only before the new binary
+   writes `done`, which it writes before any store change. *Coordinator;
+   tell the owner.*
+6. **D6 · Terminal log server.** Keep it, in the agent, behind a hardened
+   capability URL on an OS-assigned port (§2.4) that changes on every agent
+   restart; drop the unused plans/docs and `/file` routes. Alternative:
+   retire it, since GPUI never showed its URL. *Coordinator; tell the
+   owner* (README lines 44 and 155 change, and bookmarks break).
 7. **D7 · Save-dialog grant not built.** No GPUI save or export dialog
    exists; the guard keeps any future one agent-side, and that feature
    brings the master plan's per-gesture grant with it. *Technical.*
@@ -752,22 +1152,32 @@ All are coordinator calls with a recommendation unless marked **owner**.
    (byte-identical output). Alternative: in-process resize with the `image`
    crate in GPUI (no agent dependency, but different encoder output and
    EXIF/ICC handling). *Technical.*
-9. **D9 · GPUI's own stderr log. Owner.** It is GPUI's diagnostic output,
-   not application state, and it matters most when the agent is down.
-   Recommended: keep `gpui.stderr.log` as the single allowlisted client file
-   (20 MB, one rotation). Alternative: send client diagnostics to the agent,
-   which loses them exactly when the agent is unavailable.
+9. **D9 · GPUI's own stderr log. Owner's call.** It is GPUI's diagnostic
+   output, not application state, and it matters most when the agent is
+   down. Recommended: keep `gpui.stderr.log` as the one client diagnostic
+   file (20 MB, one rotation). Alternative: send client diagnostics to the
+   agent, which loses them exactly when the agent is unavailable. (The Safe
+   Mode launch marker, W7, is a separate exception and not part of this
+   call: it is how GPUI detects its own crash loop.)
 10. **D10 · Turn snapshot location.** Rename `turn-snapshots/` into the agent
     root once, at the first Stage 8 agent start before chats are admitted,
     with a receipt, following the Store handoff rule. Alternative: keep the
     desktop path as an explicit agent root, as Stage 6 O11 did for
     worktrees. *Technical.*
-11. **D11 · Preview children are supervised by the local agent.** This
-    amends Stage 6 slice 4, which had GPUI spawn them. *Technical.*
+11. **D11 · Preview children are supervised by the local agent**, which
+    runs the Preview bundle's own agent binary after verifying it, not its
+    own. Preview keeps a named compatibility spawn of its bundle's agent
+    while the installed agent predates `PreviewAgent`. This amends Stage 6
+    slice 4, which had GPUI spawn them. *Coordinator; tell the owner, with
+    behaviour change 13.*
 12. **D12 · Safe Mode** shows status and allows the explicit Start, never
     the automatic update request. *Technical.*
+13. **D13 · Terminal-directory root kept for the local owner.** v6's
+    fallback to the workspace's current terminal directory stays a grant
+    root for the local owner only (§2.2). *Decided by the coordinator.*
 
 Skipped, named once: recording retention (v6 has none), a remote update
-action for the mini (its own supervisor), an agent log viewer inside GPUI
-(the platform opener shows the file), and a file watcher for the viewer
-(Stage 7 `Repo` deltas cover reloads).
+action for the mini (its own supervisor; the release rule orders the two
+Macs instead), an agent log viewer inside GPUI (the platform opener shows
+the file), and a file watcher or feed-driven reload for the viewer (v6
+reloads on re-open, §2.2).
