@@ -34,7 +34,10 @@ pub struct DesktopSource {
 }
 
 /// A GPUI root offered to handoff P. It counts as supplied when it is the
-/// default root and holds layouts, or when the owner confirmed it.
+/// default root, even with no P source file in it (coordinator decision,
+/// 2026-12-14: a fresh install seeds from the settings' presentation keys
+/// and the catalog selection, and its layouts start at defaults), or when
+/// the owner confirmed it.
 #[derive(Debug, Clone)]
 pub struct GpuiRoot {
     pub path: PathBuf,
@@ -44,18 +47,8 @@ pub struct GpuiRoot {
 
 impl GpuiRoot {
     pub fn supplied(&self) -> bool {
-        self.confirmed || (self.is_default && has_layouts(&self.path))
+        self.confirmed || self.is_default
     }
-}
-
-fn has_layouts(root: &Path) -> bool {
-    std::fs::read_dir(root).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("layout-") && name.ends_with(".json")
-        })
-    })
 }
 
 /// Adds P's local catalog tabs: `(handoff id, tabs)` to the catalog

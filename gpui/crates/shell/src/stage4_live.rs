@@ -221,8 +221,8 @@ pub(crate) struct Snapshot {
     pub group_revisions: BTreeMap<String, u64>,
     pub shards: BTreeMap<String, Map<String, Value>>,
     /// Handoff P is active: shards are saved by the agent. Otherwise the
-    /// device runs on defaults in memory (plan §2: an empty or non-default
-    /// GPUI root does not count as supplied).
+    /// device runs on defaults in memory (plan §2: a non-default GPUI root
+    /// the owner has not confirmed does not count as supplied).
     pub presentation_saved: bool,
     pub settings: Arc<DesktopSettings>,
     pub guidelines: GuidelinesSettings,
@@ -306,11 +306,6 @@ fn connect_error(error: Stage4Error) -> ConnectError {
     }
 }
 
-fn has_layouts(gpui_root: &Path) -> bool {
-    stage4::gpui_source_files(gpui_root)
-        .is_ok_and(|files| files.iter().any(|file| file.name.starts_with("layout-")))
-}
-
 /// Connect to the agent, move the desktop settings on first use, and read
 /// both snapshots. Blocking; runs before anything mounts.
 pub(crate) fn connect(
@@ -351,11 +346,13 @@ pub(crate) fn connect(
             )
         })?
         .map_err(connect_error)?;
-        // First use: D, then P when this root counts as supplied. Nothing
-        // of this app writes while it runs (nothing is mounted).
-        let presentation_active = session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY);
+        // First use: D, then P. The agent decides whether this root counts
+        // as supplied (its default root does, even with no P source file in
+        // it; another root needs the owner's confirmation), so the app
+        // offers it whenever P is not active. Nothing of this app writes
+        // while it runs (nothing is mounted).
         if !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
-            || (!presentation_active && has_layouts(&gpui))
+            || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)
         {
             session
                 .activate_desktop_state(&gpui)

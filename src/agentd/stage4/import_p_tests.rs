@@ -388,18 +388,7 @@ fn headless_d_then_p() {
         .unwrap();
     assert_eq!(pending.state, ReceiptState::Pending);
     assert!(host.presentation_seed().unwrap().is_none());
-    // An empty default root, or an unconfirmed other root, still waits.
-    assert_eq!(
-        host.activate_p(
-            &source(&fixture),
-            Some(&gpui(&fixture)),
-            &catalog(&fixture),
-            &recorder(&applied)
-        )
-        .unwrap()
-        .state,
-        ReceiptState::Pending
-    );
+    // An unconfirmed other root, even one holding layouts, still waits.
     let other = GpuiRoot {
         path: fixture.other.clone(),
         is_default: false,
@@ -439,6 +428,49 @@ fn headless_d_then_p() {
         .unwrap()
         .unwrap()
         .contains_key("ws-ws-repo"));
+}
+
+/// Review fix 2: the default GPUI root counts as supplied with no P source
+/// file in it (a fresh install or a new Mac). P activates, seeded from the
+/// settings' presentation keys and the catalog selection; layouts start at
+/// defaults.
+#[test]
+fn an_empty_default_root_activates_p_from_settings() {
+    let fixture = fixture();
+    write(
+        &fixture.source.join("settings.json"),
+        &json!({"theme": "light", "terminal_font_size": 15.0, "sidebar_width": 280.0}),
+    );
+    assert!(gitterm_core::stage4::gpui_source_files(&fixture.gpui)
+        .unwrap()
+        .is_empty());
+    let host = host(&fixture);
+    host.activate_d(&source(&fixture), &[]).unwrap();
+    let applied = Applied::default();
+    let receipt = host
+        .activate_p(
+            &source(&fixture),
+            Some(&gpui(&fixture)),
+            &catalog(&fixture),
+            &recorder(&applied),
+        )
+        .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Active);
+    assert!(host.floor().is_active("p"));
+    let global = shard(&fixture, GLOBAL_SHARD);
+    assert_eq!(global["theme"], "light");
+    assert_eq!(global["terminal_font_size"], 15.0);
+    assert_eq!(global["sidebar_width"], 280.0);
+    assert_eq!(
+        global["selected_workspace"],
+        json!({"workspace_uid": "ws-other"})
+    );
+    assert!(!fixture
+        .agent
+        .join(import_p::STORE_DIR)
+        .join(SEED_DIR)
+        .join("ws-ws-repo.json")
+        .exists());
 }
 
 #[test]

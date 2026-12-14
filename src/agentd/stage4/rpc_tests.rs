@@ -24,17 +24,27 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(
+        br#"{"editor": "zed", "chat": {"default_model": "opus", "remember_last": true}}"#,
+        false,
+    )
+    .await
+}
+
+/// `settings` as the desktop `settings.json`; with `default_gpui`, an empty
+/// `gpui` directory beside the agent root is the agent's default GPUI root.
+async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let agent = base.join("agent");
     let source = base.join("desktop");
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::create_dir_all(&source).unwrap();
-    std::fs::write(
-        source.join("settings.json"),
-        br#"{"editor": "zed", "chat": {"default_model": "opus", "remember_last": true}}"#,
-    )
-    .unwrap();
+    std::fs::write(source.join("settings.json"), settings).unwrap();
+    let default_gpui_root = default_gpui.then(|| base.join("gpui"));
+    if let Some(root) = &default_gpui_root {
+        std::fs::create_dir_all(root).unwrap();
+    }
     let host = Stage4Host::open(&agent, Arc::new(Stage4Floor::load(&agent))).unwrap();
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(&source).unwrap();
@@ -61,6 +71,25 @@ async fn fixture() -> Fixture {
         .collect();
     let catalog_root = base.join("catalog");
     std::fs::create_dir_all(&catalog_root).unwrap();
+    if default_gpui {
+        // P reads the catalog's selection: activate it for the same source.
+        let meta = std::fs::metadata(base.join("desktop")).unwrap();
+        crate::agentd::workspace_catalog::initialize(
+            &catalog_root,
+            crate::agentd::workspace_catalog::Activation {
+                source: base.join("desktop"),
+                source_identity: Some((meta.dev(), meta.ino())),
+                backup: None,
+                source_file: None,
+                replaces: None,
+            },
+            json!({"workspaces": [], "active_workspace": 0})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+    }
     let catalog = crate::agentd::workspace_catalog::CatalogWriter::start(catalog_root)
         .await
         .unwrap();
@@ -69,7 +98,7 @@ async fn fixture() -> Fixture {
         Arc::new(PresentationStore::open(&agent).unwrap()),
         Some(identity),
         catalog,
-        None,
+        default_gpui_root,
     )
     .unwrap();
     Fixture {
@@ -387,4 +416,79 @@ async fn activation_checks_the_gpui_root_digests() {
         current.map(|_| ()).map_err(|status| status.code()),
         Err(Code::Aborted)
     );
+}
+
+/// Review fix 2: a Live GPUI's default root with no `layout-*.json` (a fresh
+/// install or a new Mac) counts as supplied. P activates, seeded from the
+/// settings' presentation keys, and a presentation edit is saved.
+#[tokio::test]
+async fn an_empty_default_gpui_root_activates_p() {
+    use crate::agentd::protocol::v6::stage4_activation_server::Stage4Activation;
+    let fixture = fixture_with(
+        br#"{"theme": "light", "ui_font_size": 15.0, "sidebar_width": 280.0}"#,
+        true,
+    )
+    .await;
+    let gpui = fixture.services.host.root().parent().unwrap().join("gpui");
+    assert!(gitterm_core::stage4::gpui_source_files(&gpui)
+        .unwrap()
+        .is_empty());
+    let receipts = super::rpc::Stage4ActivationRpc(fixture.services.clone())
+        .activate_desktop_state(request(
+            pb::ActivateDesktopStateRequest {
+                gpui_root: gpui.to_string_lossy().into_owned(),
+                files: vec![],
+                confirmed: false,
+            },
+            true,
+            Some(&fixture.proofs[0]),
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .receipts;
+    assert!(
+        fixture
+            .services
+            .host
+            .floor()
+            .is_active(gitterm_core::stage4::HANDOFF_PRESENTATION),
+        "{receipts:?}"
+    );
+    let rpc = DevicePresentationRpc(fixture.services.clone());
+    let get = || async {
+        let snapshot = rpc
+            .get(request(
+                pb::PresentationGetRequest {},
+                true,
+                Some(&fixture.proofs[0]),
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let global = snapshot
+            .shards
+            .into_iter()
+            .find(|shard| shard.key == "global")
+            .unwrap();
+        let fields: serde_json::Value = serde_json::from_str(&global.json).unwrap();
+        (global.revision, fields)
+    };
+    let (revision, global) = get().await;
+    assert_eq!(global["theme"], "light");
+    assert_eq!(global["ui_font_size"], 15.0);
+    assert_eq!(global["sidebar_width"], 280.0);
+    rpc.patch(request(
+        pb::PresentationPatchRequest {
+            request_id: "edit".into(),
+            shard: "global".into(),
+            expected_revision: revision,
+            fields_json: json!({"theme": "dark"}).to_string(),
+        },
+        true,
+        Some(&fixture.proofs[0]),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(get().await.1["theme"], "dark");
 }
