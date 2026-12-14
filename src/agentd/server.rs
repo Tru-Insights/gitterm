@@ -53,8 +53,8 @@ const CLAUDE_CHAT_REAP_INTERVAL: std::time::Duration = std::time::Duration::from
 /// HTTP/2 pings, so a client that vanished without closing its connection
 /// (a laptop lid, a dropped network) is detached rather than counted as
 /// attached forever.
-const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-const KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+pub(super) const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct AgentServerConfig {
@@ -88,6 +88,11 @@ pub struct GitTermAgentService {
     workspace_config_root: Option<PathBuf>,
     task_status: Arc<RwLock<TaskHostStatus>>,
     preview_session: Option<(String, String)>,
+    /// Local desktop identity (TRU-150), served on the local-owner listener.
+    desktop: Option<Arc<super::device_identity::DesktopIdentity>>,
+    /// The local-owner listener is serving, for the legacy Handshake's
+    /// "unavailable" diagnostic.
+    desktop_listener: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     summary_reads: Arc<worker_summaries::SummaryReads>,
 }
@@ -126,9 +131,25 @@ impl GitTermAgentService {
             workspace_config_root: None,
             task_status: Arc::default(),
             preview_session: None,
+            desktop: None,
+            desktop_listener: Arc::default(),
             #[cfg(test)]
             summary_reads: Arc::default(),
         }
+    }
+
+    /// Answer local-owner Handshakes with this installation's identity.
+    pub fn with_desktop_identity(
+        mut self,
+        identity: Arc<super::device_identity::DesktopIdentity>,
+    ) -> Self {
+        self.desktop = Some(identity);
+        self
+    }
+
+    /// Whether the local-owner listener is serving (set by whoever runs it).
+    pub fn desktop_listener(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.desktop_listener.clone()
     }
 
     /// Inject a desktop config fixture; production resolves core's config directory.
@@ -646,12 +667,15 @@ impl GitTermAgentService {
         Ok(())
     }
 
+    /// Loopback plus the owner token as a bearer (the legacy listener), or
+    /// a connection that completed the local owner proof.
     fn is_local<T>(&self, request: &Request<T>) -> bool {
         self.local.as_ref().is_some_and(|(_, token)| {
-            request
-                .remote_addr()
-                .is_some_and(|address| address.ip().is_loopback())
-                && is_authorized_metadata(request.metadata(), token)
+            super::local_owner_server::owner_proof(request).is_some()
+                || (request
+                    .remote_addr()
+                    .is_some_and(|address| address.ip().is_loopback())
+                    && is_authorized_metadata(request.metadata(), token))
         })
     }
 
@@ -901,6 +925,9 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<HandshakeRequest>,
     ) -> Result<Response<HandshakeResponse>, Status> {
+        // Desktop identity is advertised only where the proof ran.
+        let proven = super::local_owner_server::owner_proof(&request).is_some();
+        let desktop = self.desktop.clone().filter(|_| proven);
         let request = request.into_inner();
         if request.protocol_version > PROTOCOL_VERSION {
             return Err(Status::failed_precondition(format!(
@@ -960,7 +987,45 @@ impl GitTermAgent for GitTermAgentService {
         if self.phone.is_some() || self.phone_host.is_some() {
             capabilities.push(PHONE_CAPABILITY.to_string());
         }
+        let mut installation_id = String::new();
+        if !proven {
+            // Tells an agent without desktop identity apart from an older one.
+            use gitterm_core::remote::local_owner::{
+                DESKTOP_IDENTITY_UNAVAILABLE_CAPABILITY, LOCAL_OWNER_LISTENER_CAPABILITY,
+            };
+            let serving = self
+                .desktop_listener
+                .load(std::sync::atomic::Ordering::SeqCst);
+            capabilities.push(
+                if serving {
+                    LOCAL_OWNER_LISTENER_CAPABILITY
+                } else {
+                    DESKTOP_IDENTITY_UNAVAILABLE_CAPABILITY
+                }
+                .into(),
+            );
+        }
+        if let Some(desktop) = desktop {
+            use super::device_identity::InstallationStatus;
+            use gitterm_core::remote::local_owner::{
+                DESKTOP_IDENTITY_CAPABILITY, DESKTOP_IDENTITY_SETUP_CAPABILITY,
+            };
+            match tokio::task::spawn_blocking(move || desktop.status())
+                .await
+                .map_err(|e| Status::internal(format!("desktop identity task: {e}")))?
+            {
+                InstallationStatus::Verified(id) => {
+                    installation_id = id;
+                    capabilities.push(DESKTOP_IDENTITY_CAPABILITY.into());
+                }
+                InstallationStatus::SetupRequired => {
+                    capabilities.push(DESKTOP_IDENTITY_SETUP_CAPABILITY.into());
+                }
+                InstallationStatus::Unavailable => {}
+            }
+        }
         Ok(Response::new(HandshakeResponse {
+            installation_id,
             agent_name: self.agent_name.clone(),
             agent_version: super::config::AGENT_VERSION.to_string(),
             protocol_version: PROTOCOL_VERSION,
@@ -2945,6 +3010,49 @@ pub async fn serve_at(
         phone_serving,
     );
     tokio::pin!(keep_awake);
+    // Desktop identity (TRU-150): an extra loopback listener behind the
+    // mutual owner proof. Older clients never reach it, so its absence
+    // leaves v6 behaviour as it was. A failure to make its TLS identity,
+    // bind, publish or serve is logged, leaves no address file, is reported
+    // by the legacy Handshake, and v6 keeps serving. Once stage 4 activation
+    // needs this listener, these failures become fatal.
+    super::local_owner_server::remove_address(&config.store_dir);
+    let local_owner = match super::device_identity::platform_binding() {
+        Some(binding) => match super::local_owner_server::bind(&config.store_dir).await {
+            Ok(bound) => {
+                let identity =
+                    super::device_identity::DesktopIdentity::new(&config.store_dir, binding);
+                service = service.with_desktop_identity(identity.clone());
+                service
+                    .desktop_listener()
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Some((bound, identity))
+            }
+            Err(error) => {
+                eprintln!("[agent] desktop identity is off: {error}");
+                None
+            }
+        },
+        None => None,
+    };
+    let local_owner = {
+        let (service, owner_token) = (service.clone(), Arc::new(own_token.clone()));
+        let store_dir = config.store_dir.clone();
+        async move {
+            if let Some((bound, identity)) = local_owner {
+                let serving = service.desktop_listener();
+                if let Err(error) =
+                    super::local_owner_server::serve(service, identity, owner_token, bound).await
+                {
+                    eprintln!("[agent] desktop identity is off: local owner listener: {error}");
+                }
+                serving.store(false, std::sync::atomic::Ordering::SeqCst);
+                super::local_owner_server::remove_address(&store_dir);
+            }
+            std::future::pending::<()>().await
+        }
+    };
+    tokio::pin!(local_owner);
     let remote = serve_address(
         service.clone(),
         expected_token.clone(),
@@ -2964,6 +3072,7 @@ pub async fn serve_at(
     };
     let served = tokio::select! {
         result = serving => result.map_err(|e| e.to_string()),
+        () = &mut local_owner => unreachable!("the local owner listener never ends the agent"),
         result = task_shutdown_signal() => result,
         () = &mut phone_server => unreachable!("phone monitor runs until server stops"),
         () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
@@ -2997,7 +3106,7 @@ async fn task_shutdown_signal() -> Result<(), String> {
 }
 
 #[allow(clippy::result_large_err)] // Tonic interceptors return Status by value.
-async fn serve_address(
+pub(super) async fn serve_address(
     service: GitTermAgentService,
     expected: Arc<String>,
     own: Arc<String>,
@@ -3892,6 +4001,8 @@ mod tests {
             workspace_config_root: None,
             task_status: Arc::default(),
             preview_session: None,
+            desktop: None,
+            desktop_listener: Arc::default(),
             summary_reads: Arc::default(),
         };
         (service, spawned)
