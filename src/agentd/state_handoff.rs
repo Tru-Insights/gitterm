@@ -278,37 +278,110 @@ pub fn sync_root(lock: &StateLock) -> Result<()> {
 /// Desktop roots this agent process fences with their `.task-host.lock`
 /// (Stage 4, from handoff D). The catalog's legacy-writer scan skips the
 /// agent's own PID only for these roots.
-fn fenced_roots() -> &'static std::sync::Mutex<std::collections::BTreeSet<PathBuf>> {
-    static ROOTS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>> =
-        std::sync::OnceLock::new();
+fn fenced_roots() -> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> {
+    static ROOTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
     ROOTS.get_or_init(Default::default)
 }
 
-/// The desktop lock held as the agent's fence; unregistered on drop.
+fn register(root: &Path) {
+    *fenced_roots()
+        .lock()
+        .unwrap()
+        .entry(root.to_path_buf())
+        .or_default() += 1;
+}
+
+fn unregister(root: &Path) {
+    let mut roots = fenced_roots().lock().unwrap();
+    if let Some(count) = roots.get_mut(root) {
+        *count -= 1;
+        if *count == 0 {
+            roots.remove(root);
+        }
+    }
+}
+
+/// The desktop lock held as the agent's fence. The root is registered
+/// before the lock is taken and unregistered after it is released, so the
+/// agent's own probes never see its lock without the registration
+/// (review finding 10).
 pub struct Fence {
-    _lock: StateLock,
+    lock: Option<StateLock>,
     root: PathBuf,
 }
 
 impl Fence {
-    pub fn new(lock: StateLock) -> Self {
-        let root = lock.root().to_path_buf();
-        fenced_roots().lock().unwrap().insert(root.clone());
-        Self { _lock: lock, root }
+    /// Take `root`'s desktop `.task-host.lock` as the fence. `Ok(None)` when
+    /// another process holds it.
+    pub fn acquire(root: &Path) -> std::result::Result<Option<Self>, state_lock::LockError> {
+        Self::acquire_with(root, |root| {
+            StateLock::try_acquire(root, state_lock::LOCK_FILE)
+        })
+    }
+
+    fn acquire_with(
+        root: &Path,
+        take: impl FnOnce(&Path) -> std::result::Result<Option<StateLock>, state_lock::LockError>,
+    ) -> std::result::Result<Option<Self>, state_lock::LockError> {
+        let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        register(&key);
+        match take(root) {
+            Ok(Some(lock)) => Ok(Some(Self {
+                lock: Some(lock),
+                root: key,
+            })),
+            other => {
+                unregister(&key);
+                other.map(|_| None)
+            }
+        }
     }
 }
 
 impl Drop for Fence {
     fn drop(&mut self) {
-        fenced_roots().lock().unwrap().remove(&self.root);
+        drop(self.lock.take());
+        unregister(&self.root);
     }
 }
 
 /// Whether this process holds `root`'s desktop lock as its Stage 4 fence.
 pub fn agent_fences(root: &Path) -> bool {
     let roots = fenced_roots().lock().unwrap();
-    roots.contains(root)
+    roots.contains_key(root)
         || root
             .canonicalize()
-            .is_ok_and(|canonical| roots.contains(&canonical))
+            .is_ok_and(|canonical| roots.contains_key(&canonical))
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    #[test]
+    fn fence_registers_before_locking_and_cleans_up_when_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let fence = Fence::acquire_with(&path, |root| {
+            // The agent's own probes must already see the fence.
+            assert!(agent_fences(root));
+            StateLock::try_acquire(root, state_lock::LOCK_FILE)
+        })
+        .unwrap()
+        .unwrap();
+        assert!(agent_fences(&path));
+        // Busy: a second fence fails and leaves the first registered.
+        assert!(Fence::acquire(&path).unwrap().is_none());
+        assert!(agent_fences(&path));
+        drop(fence);
+        assert!(!agent_fences(&path));
+        // A busy acquire by itself leaves nothing registered.
+        let held = StateLock::acquire(&path).unwrap();
+        assert!(Fence::acquire(&path).unwrap().is_none());
+        assert!(!agent_fences(&path));
+        drop(held);
+        assert!(Fence::acquire(&path).unwrap().is_some());
+    }
 }

@@ -737,3 +737,53 @@ fn p_retry_after_partial_stage() {
     assert_eq!(active.state, ReceiptState::Active);
     assert!(!crashed.exists(), "a crashed run's staging is cleaned up");
 }
+
+/// Review finding 12: damaged alias, view and Live records go to recovery
+/// whole and P still activates (and still imports its layouts).
+#[test]
+fn corrupt_p_records_go_to_recovery() {
+    let fixture = fixture();
+    let corrupt = [
+        "workspace-identities.json",
+        "remote-workspace-views.json",
+        "live-source.json",
+        "live-activation.json",
+    ];
+    for name in corrupt {
+        std::fs::write(fixture.gpui.join(name), b"{\"truncated\":").unwrap();
+    }
+    let repo_key = key("Repo", fixture.repo.to_str().unwrap(), None);
+    write(
+        &fixture.gpui.join(format!("layout-{repo_key}.json")),
+        &layout(
+            json!([{"id": 1, "cwd": fixture.repo, "session_uid": "known"}]),
+            &[],
+            300.0,
+        ),
+    );
+    let host = host(&fixture);
+    host.activate_d(&source(&fixture), &[]).unwrap();
+    let applied = Applied::default();
+    let receipt = host
+        .activate_p(
+            &source(&fixture),
+            Some(&gpui(&fixture)),
+            &catalog(&fixture),
+            &recorder(&applied),
+        )
+        .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Active);
+    let recovery = fixture
+        .agent
+        .join(import_p::STORE_DIR)
+        .join(SEED_DIR)
+        .join(RECOVERY_DIR);
+    for name in corrupt {
+        assert_eq!(
+            std::fs::read(recovery.join(name)).unwrap(),
+            b"{\"truncated\":",
+            "{name}"
+        );
+    }
+    assert!(shard(&fixture, "ws-ws-repo").get("dock").is_some());
+}

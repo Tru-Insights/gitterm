@@ -185,6 +185,11 @@ impl GitTermAgentService {
         self.stage4.clone()
     }
 
+    /// The Stage 4 client floor, once the agent loaded it.
+    pub(crate) fn stage4_floor(&self) -> Option<Arc<super::stage4::floor::Stage4Floor>> {
+        self.stage4_floor.clone()
+    }
+
     /// Whether the local-owner listener is serving (set by whoever runs it).
     pub fn desktop_listener(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.desktop_listener.clone()

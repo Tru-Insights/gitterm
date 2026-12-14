@@ -138,9 +138,91 @@ pub fn launcher_check(agent_root: &Path, named: &[&str]) -> LauncherFloor {
     }
 }
 
+/// Handoff P's source files in a GPUI root besides `layout-*.json`.
+pub const GPUI_SOURCE_NAMES: [&str; 4] = [
+    "workspace-identities.json",
+    "remote-workspace-views.json",
+    "live-source.json",
+    "live-activation.json",
+];
+
+/// Whether `name`, directly in a GPUI root, is one of handoff P's sources.
+pub fn is_gpui_source(name: &str) -> bool {
+    GPUI_SOURCE_NAMES.contains(&name)
+        || name
+            .strip_prefix("layout-")
+            .is_some_and(|rest| rest.ends_with(".json"))
+}
+
+/// One P source file as `ActivateDesktopState` lists it (plan §2.2, GPUI
+/// root fence): the GPUI reads these under its lifetime lease and the agent
+/// requires the same digests before it imports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuiSourceFile {
+    pub name: String,
+    pub size: u64,
+    pub modified_unix_nanos: i64,
+    pub sha256: String,
+}
+
+/// Every P source file directly in `root`, sorted by name. A missing root
+/// has none; entries that are not regular files are skipped (the import
+/// refuses them itself).
+pub fn gpui_source_files(root: &Path) -> io::Result<Vec<GpuiSourceFile>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error),
+    };
+    let mut files = vec![];
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_gpui_source(&name) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let bytes = std::fs::read(&path)?;
+        let modified = std::fs::symlink_metadata(&path)?.modified()?;
+        let modified_unix_nanos = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| i64::try_from(since.as_nanos()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        files.push(GpuiSourceFile {
+            name,
+            size: bytes.len() as u64,
+            modified_unix_nanos,
+            sha256: ring::digest::digest(&ring::digest::SHA256, &bytes)
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        });
+    }
+    files.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpui_source_files_lists_only_p_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("layout-a.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("live-source.json"), b"\"/x\"").unwrap();
+        std::fs::write(dir.path().join("local-workspaces.json"), b"[]").unwrap();
+        std::fs::write(dir.path().join("layout-b.txt"), b"x").unwrap();
+        let files = gpui_source_files(dir.path()).unwrap();
+        let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, ["layout-a.json", "live-source.json"]);
+        assert_eq!(files[0].size, 2);
+        assert_eq!(files[0].sha256.len(), 64);
+        assert!(gpui_source_files(&dir.path().join("missing"))
+            .unwrap()
+            .is_empty());
+    }
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()

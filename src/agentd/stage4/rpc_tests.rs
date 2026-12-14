@@ -84,6 +84,7 @@ fn request<T>(message: T, owner: bool, proof: Option<&str>) -> Request<T> {
     if owner {
         request.extensions_mut().insert(LocalOwnerConnection {
             peer: "127.0.0.1:9".parse().unwrap(),
+            stores: Default::default(),
         });
     }
     if let Some(proof) = proof {
@@ -328,4 +329,62 @@ async fn two_devices_patch_their_own_shards_over_rpc() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::InvalidArgument);
+}
+
+/// Review finding 9: `ActivateDesktopState` checks the GPUI's file list
+/// against what the agent reads itself; a mismatch is a retryable conflict
+/// and imports nothing.
+#[tokio::test]
+async fn activation_checks_the_gpui_root_digests() {
+    use crate::agentd::protocol::v6::stage4_activation_server::Stage4Activation;
+    let fixture = fixture().await;
+    let gpui = fixture.services.host.root().parent().unwrap().join("gpui");
+    std::fs::create_dir_all(&gpui).unwrap();
+    std::fs::write(gpui.join("layout-a.json"), br#"{"version":1}"#).unwrap();
+    let listed = |root: &std::path::Path| -> Vec<pb::Stage4SourceFile> {
+        gitterm_core::stage4::gpui_source_files(root)
+            .unwrap()
+            .into_iter()
+            .map(|file| pb::Stage4SourceFile {
+                name: file.name,
+                size: file.size,
+                modified_unix_nanos: file.modified_unix_nanos,
+                sha256: file.sha256,
+            })
+            .collect()
+    };
+    let rpc = super::rpc::Stage4ActivationRpc(fixture.services.clone());
+    let activate = |files: Vec<pb::Stage4SourceFile>| {
+        request(
+            pb::ActivateDesktopStateRequest {
+                gpui_root: gpui.to_string_lossy().into_owned(),
+                files,
+                confirmed: false,
+            },
+            true,
+            Some(&fixture.proofs[0]),
+        )
+    };
+    let stale = listed(&gpui);
+    std::fs::write(gpui.join("layout-a.json"), br#"{"version":1,"x":1}"#).unwrap();
+    let refused = rpc
+        .activate_desktop_state(activate(stale))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::Aborted, "{refused:?}");
+    let missing = rpc
+        .activate_desktop_state(activate(vec![]))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::Aborted);
+    assert!(!fixture
+        .services
+        .host
+        .floor()
+        .is_active(gitterm_core::stage4::HANDOFF_PRESENTATION));
+    let current = rpc.activate_desktop_state(activate(listed(&gpui))).await;
+    assert_ne!(
+        current.map(|_| ()).map_err(|status| status.code()),
+        Err(Code::Aborted)
+    );
 }

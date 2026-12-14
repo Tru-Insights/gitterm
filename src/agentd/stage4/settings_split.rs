@@ -11,25 +11,9 @@ use serde_json::{Map, Value};
 
 use super::store::EXTRA_KEY;
 
-/// Device presentation keys of `settings.json` (device identity design,
-/// "Inventory of the three mixed sources").
-pub const PRESENTATION_KEYS: [&str; 10] = [
-    "terminal_font_size",
-    "ui_font_size",
-    "chat_font_size",
-    "font_size",
-    "theme",
-    "chat_width",
-    "sidebar_width",
-    "show_hidden",
-    "console_height",
-    "console_expanded",
-];
-
-/// Host settings groups from other sources.
-pub const GUIDELINES_GROUP: &str = "guidelines";
-/// Read-only: imported from `profiles.json`, never patched.
-pub const PROFILES_GROUP: &str = "profiles";
+pub use gitterm_core::stage4_settings::{
+    desktop_settings, GUIDELINES_GROUP, PRESENTATION_KEYS, PROFILES_GROUP,
+};
 /// Holds the unknown top-level keys of `settings.json`.
 pub const UNKNOWN_GROUP: &str = EXTRA_KEY;
 
@@ -99,22 +83,6 @@ fn classify(raw: &Value, typed: &Value) -> Value {
         ),
         _ => raw.clone(),
     }
-}
-
-/// The typed settings agent consumers read, from projected host groups.
-/// Presentation keys take their defaults: no agent consumer reads them.
-pub fn desktop_settings(groups: &BTreeMap<String, Value>) -> Result<DesktopSettings, String> {
-    let object: Map<String, Value> = groups
-        .iter()
-        .filter(|(name, _)| {
-            !name.starts_with('$')
-                && name.as_str() != GUIDELINES_GROUP
-                && name.as_str() != PROFILES_GROUP
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    serde_json::from_value(Value::Object(object))
-        .map_err(|error| format!("decode host settings: {error}"))
 }
 
 #[cfg(test)]

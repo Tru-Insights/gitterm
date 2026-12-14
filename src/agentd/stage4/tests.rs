@@ -145,6 +145,7 @@ fn request(owner: bool, proof: Option<String>) -> Request<()> {
     if owner {
         request.extensions_mut().insert(LocalOwnerConnection {
             peer: "127.0.0.1:9".parse().unwrap(),
+            stores: Default::default(),
         });
     }
     if let Some(proof) = proof {

@@ -237,12 +237,27 @@ impl Reader<'_> {
         Ok(Some(bytes))
     }
 
+    /// Read and decode an optional JSON file. One that does not decode is
+    /// kept whole in recovery and read as absent (review finding 12): a
+    /// damaged alias, view or Live record must not hold P back.
     fn json<T: serde::de::DeserializeOwned>(&mut self, path: &Path) -> Result<Option<T>> {
-        match self.read(path)? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|error| state_handoff::decode_error(path, &error)),
-            None => Ok(None),
+        let Some(bytes) = self.read(path)? else {
+            return Ok(None);
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.imported.notes.push(format!(
+                    "recovery: {name} ({})",
+                    state_handoff::decode_error(path, &error)
+                ));
+                self.imported.recovery.push((name, bytes));
+                Ok(None)
+            }
         }
     }
 }

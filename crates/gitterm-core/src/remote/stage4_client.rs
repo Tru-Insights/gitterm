@@ -118,6 +118,31 @@ impl std::fmt::Display for Stage4Error {
 
 impl std::error::Error for Stage4Error {}
 
+impl Stage4Error {
+    /// A conflict: the expected revision no longer matches.
+    pub fn conflict(message: &str) -> Self {
+        Self::Rpc(Box::new(Status::aborted(message)))
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Rpc(status) if status.code() == tonic::Code::Aborted)
+    }
+
+    /// The device was revoked or its proof refused.
+    pub fn is_revoked(&self) -> bool {
+        matches!(self, Self::Rpc(status) if status.code() == tonic::Code::Unauthenticated)
+    }
+
+    /// The agent is down or not answering.
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::AgentDown(_) => true,
+            Self::Rpc(status) => status.code() == tonic::Code::Unavailable,
+            _ => false,
+        }
+    }
+}
+
 impl From<Status> for Stage4Error {
     fn from(status: Status) -> Self {
         if status.code() == tonic::Code::FailedPrecondition
@@ -394,14 +419,33 @@ impl Stage4Session {
         &self,
         gpui_root: &Path,
     ) -> Result<Vec<pb::Stage4HandoffReceipt>, Stage4Error> {
+        let root = gpui_root.to_path_buf();
         let gpui_root = gpui_root.to_str().ok_or_else(|| {
             Stage4Error::Rpc(Box::new(Status::invalid_argument("GPUI root is not UTF-8")))
         })?;
+        // The P sources as read under this GPUI's lifetime lease; the agent
+        // requires the same digests (plan §2.2, GPUI root fence).
+        let files = tokio::task::spawn_blocking(move || stage4::gpui_source_files(&root))
+            .await
+            .map_err(|error| Stage4Error::Rpc(Box::new(Status::internal(error.to_string()))))?
+            .map_err(|error| {
+                Stage4Error::Rpc(Box::new(Status::internal(format!(
+                    "read the GPUI root: {error}"
+                ))))
+            })?
+            .into_iter()
+            .map(|file| pb::Stage4SourceFile {
+                name: file.name,
+                size: file.size,
+                modified_unix_nanos: file.modified_unix_nanos,
+                sha256: file.sha256,
+            })
+            .collect();
         Ok(
             pb::stage4_activation_client::Stage4ActivationClient::new(self.channel.clone())
                 .activate_desktop_state(self.request(pb::ActivateDesktopStateRequest {
                     gpui_root: gpui_root.to_owned(),
-                    files: Vec::new(),
+                    files,
                     confirmed: false,
                 }))
                 .await?

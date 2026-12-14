@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use gitterm_core::state_lock::{self, StateLock};
+use gitterm_core::state_lock::StateLock;
 
 use super::floor::Stage4Floor;
 use super::host_settings::{ChatPick, HostSettingsStore, Receipt};
@@ -268,9 +268,9 @@ impl Stage4Host {
             // No desktop state ever existed here: nothing to fence or read.
             return Ok(());
         }
-        match StateLock::try_acquire(&source.root, state_lock::LOCK_FILE) {
-            Ok(Some(lock)) => {
-                *fence = Some(state_handoff::Fence::new(lock));
+        match state_handoff::Fence::acquire(&source.root) {
+            Ok(Some(held)) => {
+                *fence = Some(held);
                 Ok(())
             }
             Ok(None) => Err(HandoffError::Invalid(DESKTOP_BUSY.into())),

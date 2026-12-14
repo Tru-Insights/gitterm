@@ -3,7 +3,7 @@
 //! listener's owner-only interceptor; settings and presentation writes also
 //! need a verified desktop device (`settings_principals`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -25,6 +25,7 @@ use crate::agentd::protocol::v6 as pb;
 use crate::agentd::state_handoff::HandoffError;
 use crate::agentd::workspace_catalog::{CatalogError, CatalogWriter};
 use gitterm_core::remote::catalog::Mutation;
+use gitterm_core::stage4 as names;
 
 type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 const WATCH_BUFFER: usize = 64;
@@ -147,7 +148,6 @@ impl Stage4Services {
     /// Capabilities for a handshake over the local-owner listener: each
     /// only while its store is active (plan §3.1).
     pub fn capabilities(&self) -> Vec<String> {
-        use gitterm_core::stage4 as names;
         let mut capabilities = vec![names::ACTIVATION_CAPABILITY.to_owned()];
         if self.host.host_settings().is_some() {
             capabilities.push(names::HOST_SETTINGS_CAPABILITY.to_owned());
@@ -584,6 +584,34 @@ impl pb::device_presentation_server::DevicePresentation for DevicePresentationRp
     }
 }
 
+/// The GPUI's file list must match what the agent reads itself (plan
+/// §2.2, GPUI root fence). A mismatch is a retryable conflict.
+#[allow(clippy::result_large_err)]
+async fn check_gpui_digests(root: &Path, sent: &[pb::Stage4SourceFile]) -> Result<(), Status> {
+    let root = root.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || names::gpui_source_files(&root))
+        .await
+        .map_err(|error| Status::internal(format!("read the GPUI root: {error}")))?
+        .map_err(|error| Status::unavailable(format!("read the GPUI root: {error}")))?;
+    let mut sent: Vec<names::GpuiSourceFile> = sent
+        .iter()
+        .map(|file| names::GpuiSourceFile {
+            name: file.name.clone(),
+            size: file.size,
+            modified_unix_nanos: file.modified_unix_nanos,
+            sha256: file.sha256.clone(),
+        })
+        .collect();
+    sent.sort_by(|left, right| left.name.cmp(&right.name));
+    if sent == read {
+        Ok(())
+    } else {
+        Err(Status::aborted(
+            "the GPUI settings files changed while moving them; retry",
+        ))
+    }
+}
+
 pub struct Stage4ActivationRpc(pub Arc<Stage4Services>);
 
 #[tonic::async_trait]
@@ -605,6 +633,9 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
             let is_default = self.0.default_gpui_root.as_ref().is_some_and(|default| {
                 default.canonicalize().unwrap_or_else(|_| default.clone()) == canonical
             });
+            if !request.confirmed && !self.0.host.floor().is_active(names::HANDOFF_PRESENTATION) {
+                check_gpui_digests(&canonical, &request.files).await?;
+            }
             Some(GpuiRoot {
                 path: canonical,
                 is_default,

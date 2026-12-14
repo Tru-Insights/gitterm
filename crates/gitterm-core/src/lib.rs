@@ -16,6 +16,9 @@ pub mod park;
 pub mod preview;
 pub mod session;
 pub mod stage4;
+pub mod stage4_outbox;
+#[cfg(feature = "runtime")]
+pub mod stage4_settings;
 pub mod state_lock;
 pub mod status;
 pub mod workspace;

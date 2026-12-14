@@ -5,6 +5,7 @@
 //! The legacy listener is unchanged: older clients keep its bearer
 //! admission, and device credentials are never accepted there.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -38,6 +39,8 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 #[derive(Debug, Clone)]
 pub struct LocalOwnerConnection {
     pub peer: SocketAddr,
+    /// The Stage 4 handoffs this connection's requests name.
+    pub stores: Arc<super::stage4::floor::SessionStores>,
 }
 
 /// A request on a connection that proved the local owner token.
@@ -51,12 +54,56 @@ pub fn owner_proof<T>(request: &Request<T>) -> Option<OwnerProof> {
 pub struct LocalOwnerIo {
     stream: local_owner::ServerStream,
     peer: SocketAddr,
+    stores: Arc<super::stage4::floor::SessionStores>,
+    /// Resolves when a Stage 4 handoff this connection does not name
+    /// activates; the connection then closes, ending all its streams.
+    ended: Pin<Box<dyn Future<Output = ()> + Send>>,
+    below: bool,
+}
+
+impl LocalOwnerIo {
+    fn new(
+        stream: local_owner::ServerStream,
+        peer: SocketAddr,
+        floor: Option<&super::stage4::floor::Stage4Floor>,
+    ) -> Self {
+        let stores = Arc::<super::stage4::floor::SessionStores>::default();
+        let ended: Pin<Box<dyn Future<Output = ()> + Send>> = match floor {
+            Some(floor) => Box::pin(floor.session_end(stores.clone())),
+            None => Box::pin(std::future::pending()),
+        };
+        Self {
+            stream,
+            peer,
+            stores,
+            ended,
+            below: false,
+        }
+    }
+
+    fn below_floor(&mut self, cx: &mut Context<'_>) -> bool {
+        // The future is never polled again once it resolved.
+        if !self.below && self.ended.as_mut().poll(cx).is_ready() {
+            self.below = true;
+        }
+        self.below
+    }
+}
+
+fn below_floor_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        gitterm_core::stage4::UPDATE_APP,
+    )
 }
 
 impl Connected for LocalOwnerIo {
     type ConnectInfo = LocalOwnerConnection;
     fn connect_info(&self) -> Self::ConnectInfo {
-        LocalOwnerConnection { peer: self.peer }
+        LocalOwnerConnection {
+            peer: self.peer,
+            stores: self.stores.clone(),
+        }
     }
 }
 
@@ -66,6 +113,9 @@ impl AsyncRead for LocalOwnerIo {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if self.below_floor(cx) {
+            return Poll::Ready(Err(below_floor_error()));
+        }
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
@@ -76,6 +126,9 @@ impl AsyncWrite for LocalOwnerIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.below_floor(cx) {
+            return Poll::Ready(Err(below_floor_error()));
+        }
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -109,6 +162,7 @@ pub async fn serve(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<LocalOwnerIo, std::io::Error>>(8);
     let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_PROOFS));
     let accepting = identity.clone();
+    let session_floor = service.stage4_floor();
     let acceptor = async move {
         loop {
             let (tcp, peer) = match listener.accept().await {
@@ -123,11 +177,12 @@ pub async fn serve(
                 // Too many unfinished proofs: refuse rather than queue.
                 continue;
             };
-            let (tls, token, identity, tx) = (
+            let (tls, token, identity, tx, floor) = (
                 tls.clone(),
                 owner_token.clone(),
                 accepting.clone(),
                 tx.clone(),
+                session_floor.clone(),
             );
             tokio::spawn(async move {
                 let _permit = permit;
@@ -150,7 +205,8 @@ pub async fn serve(
                     };
                 match proven.admit(&installation).await {
                     Ok(stream) => {
-                        let _ = tx.send(Ok(LocalOwnerIo { stream, peer })).await;
+                        let io = LocalOwnerIo::new(stream, peer, floor.as_deref());
+                        let _ = tx.send(Ok(io)).await;
                     }
                     Err(error) => eprintln!("[agent] local owner admission of {peer}: {error}"),
                 }
@@ -159,7 +215,8 @@ pub async fn serve(
     };
     #[allow(clippy::result_large_err)] // Tonic's interceptor signature.
     let owner_only = |request: Request<()>| {
-        if request.extensions().get::<LocalOwnerConnection>().is_some() {
+        if let Some(connection) = request.extensions().get::<LocalOwnerConnection>() {
+            connection.stores.note(request.metadata());
             Ok(request)
         } else {
             Err(Status::unauthenticated("local owner proof required"))

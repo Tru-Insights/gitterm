@@ -1500,8 +1500,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root_path = root.path().canonicalize().unwrap();
         let fixture = Fixture::default();
-        let fence =
-            crate::agentd::state_handoff::Fence::new(StateLock::acquire(&root_path).unwrap());
+        let fence = crate::agentd::state_handoff::Fence::acquire(&root_path)
+            .unwrap()
+            .unwrap();
         // The shared probe alone would see our own exclusive lock as busy.
         assert!(
             StateLock::try_acquire_shared_in_existing_root(&root_path, state_lock::LOCK_FILE)
