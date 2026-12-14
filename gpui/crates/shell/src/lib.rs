@@ -6808,6 +6808,7 @@ fn open_shell(
     let app_shutdown = shutdown.clone();
     let config = preview.roots.layout();
     let mut store = workspace_config::WorkspaceStore::guarded(preview.writer());
+    store.presentation = cx.try_global::<stage4_live::Stage4Live>().cloned();
     let workspace_recovery = live_desktop
         .as_ref()
         .map(gitterm_core::desktop_store::DesktopStore::watch_workspace_recovery);
