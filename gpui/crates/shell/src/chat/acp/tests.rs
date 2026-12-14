@@ -167,29 +167,29 @@ fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAp
             mode: None,
             effort: None,
         });
-        let (pane, cx) = cx.add_window_view(|window, cx| {
-            ChatPane::resume(
-                shutdown.clone(),
-                preview.clone(),
-                workspace.clone(),
-                tab,
-                None,
-                window,
-                cx,
-            )
-            .unwrap()
+        let mut background = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            background = Some(cx.new(|cx| {
+                ChatPane::resume(
+                    shutdown.clone(),
+                    preview.clone(),
+                    workspace.clone(),
+                    tab,
+                    None,
+                    window,
+                    cx,
+                )
+                .unwrap()
+            }));
+            gpui::Empty
         });
-        pane.update(cx, |pane, cx| pane.load_acp_history(cx));
-        let start = client.starts.lock().unwrap().pop().unwrap();
-        assert_eq!(start.session_uid, uid);
-        assert_eq!(
-            start.workspace_uid,
-            workspace.workspace_uid.clone().unwrap()
-        );
-        assert_eq!(start.resume.as_deref(), Some(id));
-        assert_eq!(start.config.backend(), AgentBackend::Acp(agent));
-        pane.update(cx, |pane, _| {
-            pane.set_acp_visible(false);
+        let pane = background.unwrap();
+        // The saved chat is mounted in the background and has never opened a
+        // provider stream. The task-host link already knows its persisted UID.
+        assert!(client.starts.lock().unwrap().is_empty());
+        pane.read_with(cx, |pane, _| {
+            assert!(!*pane.acp_visible.borrow());
+            assert!(pane.controller.runtime.is_none());
             assert_eq!(pane.notification_attention.test_reason(), None);
         });
         cx.update(|_, cx| host_attention(&uid, true, true, None, cx));
@@ -202,7 +202,31 @@ fn saved_acp_opens_its_recorded_checkout_through_the_agent(cx: &mut gpui::TestAp
             pane.read_with(cx, |pane, _| pane.notification_attention.test_reason()),
             None
         );
-        pane.update(cx, |pane, cx| pane.quit_runtime(cx));
+        pane.update(cx, |pane, cx| pane.load_acp_history(cx));
+        let start = client.starts.lock().unwrap().pop().unwrap();
+        assert_eq!(start.session_uid, uid);
+        assert_eq!(
+            start.workspace_uid,
+            workspace.workspace_uid.clone().unwrap()
+        );
+        assert_eq!(start.resume.as_deref(), Some(id));
+        assert_eq!(start.config.backend(), AgentBackend::Acp(agent));
+        pane.update(cx, |pane, cx| {
+            let note = "Close the old GitTerm (Iced) to continue this chat here";
+            assert!(pane.receive_acp_event(
+                &RuntimeEvent::Harness(HarnessEvent::ReadOnly {
+                    reason: note.into(),
+                }),
+                cx
+            ));
+            assert_eq!(pane.acp_read_only.as_deref(), Some(note));
+        });
+        pane.update(cx, |pane, cx| pane.close(cx));
+        cx.update(|_, cx| host_attention(&uid, true, true, None, cx));
+        assert_eq!(
+            pane.read_with(cx, |pane, _| pane.notification_attention.test_reason()),
+            None
+        );
     }
     shutdown.drain().unwrap();
     assert!(!trace.exists());

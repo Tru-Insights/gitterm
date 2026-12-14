@@ -58,10 +58,23 @@ impl ChatPane {
             return false;
         }
         match event {
+            RuntimeEvent::Harness(HarnessEvent::ReadOnly { reason }) => {
+                self.awaiting_resume = false;
+                if self.acp_read_only.as_ref() != Some(reason) {
+                    self.acp_read_only = Some(reason.clone());
+                    self.view
+                        .update(cx, |view, cx| view.set_read_only(Some(reason.clone()), cx));
+                }
+                return true;
+            }
             RuntimeEvent::Harness(HarnessEvent::Error(error)) if !self.controller.ready => {
                 self.resume_error = Some(error.clone())
             }
             RuntimeEvent::Harness(HarnessEvent::Ready { session_id, .. }) => {
+                if self.acp_read_only.take().is_some() {
+                    self.view
+                        .update(cx, |view, cx| view.set_read_only(None, cx));
+                }
                 if self.history_loading {
                     let source = self.controller.source.clone();
                     if let Some(update) = self.controller.apply_acp_history(
@@ -135,6 +148,25 @@ impl ChatPane {
         }
     }
 
+    pub(crate) fn reopen_acp_history(&mut self, cx: &mut Context<Self>) {
+        if self.acp_read_only.is_none() || self.controller.runtime.is_some() {
+            return;
+        }
+        if self
+            .controller
+            .adapter
+            .begin_history(
+                self.controller.target.clone(),
+                self.controller.config.clone(),
+            )
+            .is_some()
+        {
+            self.resume_error = None;
+            self.history_loading = true;
+            self.load_acp_history(cx);
+        }
+    }
+
     pub(super) fn acp_open_failed(&mut self, error: String, cx: &mut Context<Self>) {
         self.resume_error = Some(error.clone());
         self.view
@@ -149,6 +181,10 @@ impl ChatPane {
     }
 
     pub(super) fn stop_acp(&mut self, cx: &gpui::App) -> Result<()> {
+        if self.acp_read_only.is_some() {
+            self.detach_remote_runtime();
+            return Ok(());
+        }
         if !self.controller.remote && self.saved.session_id.is_none() {
             return Ok(());
         }
@@ -163,6 +199,15 @@ impl ChatPane {
             .map_err(|_| anyhow::anyhow!("ACP shutdown queue stopped"))?;
         self.detach_remote_runtime();
         Ok(())
+    }
+
+    pub(super) fn register_acp_attention(&mut self, cx: &mut Context<Self>) {
+        let pane = cx.weak_entity();
+        self.acp_attention_owner = Some(pane.entity_id());
+        cx.default_global::<AttentionPanes>()
+            .0
+            .borrow_mut()
+            .insert(self.controller.target.session_uid.clone(), pane);
     }
 
     pub(super) fn unregister_acp_attention(&mut self, cx: &gpui::App) {
@@ -263,12 +308,9 @@ impl ChatPane {
             })
             .detach();
         self.live_claim = Some(claim.clone());
-        let pane = cx.weak_entity();
-        self.acp_attention_owner = Some(pane.entity_id());
-        cx.default_global::<AttentionPanes>()
-            .0
-            .borrow_mut()
-            .insert(self.controller.target.session_uid.clone(), pane);
+        if self.acp_attention_owner.is_none() {
+            self.register_acp_attention(cx);
+        }
         self.controller.remote = true;
         self.attach_runtime(
             OwnedRuntime {

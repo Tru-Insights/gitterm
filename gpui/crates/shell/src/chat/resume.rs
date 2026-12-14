@@ -483,6 +483,8 @@ impl ChatPane {
         let starting_agent = pane.is_agent_local()
             && !tab.extra.contains_key(crate::local_agent::CHAT_ID)
             && id.is_some();
+        // Saved ACP panes from either rail keep their tab UID. A new ACP
+        // tab for a recorded provider session has no prior UID to reuse.
         pane.controller.target.session_uid = if starting_agent {
             uuid::Uuid::new_v4().to_string()
         } else {
@@ -537,6 +539,9 @@ impl ChatPane {
                     .context("Saved ACP history cannot be restored")?;
             }
             pane.configure_acp(config, cx);
+            if pane.controller.config.read_only_note().is_none() {
+                pane.register_acp_attention(cx);
+            }
             if restoring && !crate::safe_mode::active(cx) {
                 pane.history_loading = true;
             }

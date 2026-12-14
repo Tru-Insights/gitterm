@@ -31,40 +31,193 @@ pub(super) struct Registration {
     unreaped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     child: Option<LaunchIdentity>,
+    #[serde(default)]
+    grouped: bool,
+    #[serde(default)]
+    unresolved: bool,
     closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_at: Option<u64>,
 }
 
 impl Registration {
-    fn recover(&mut self) -> Result<(), String> {
-        let child = self
-            .child
-            .as_ref()
-            .ok_or("no recorded ACP process identity")?;
-        worker_process::reap_recorded_child(child)?;
+    fn reap(&self) -> Result<(), String> {
+        if let Some(child) = &self.child {
+            worker_process::reap_recorded_child(child, self.grouped)?;
+        }
+        Ok(())
+    }
+
+    fn clear_child(&mut self, unknown_session: bool) {
+        // A strict load can retry a recorded provider ID. Only an unidentified
+        // session/new could fork the conversation on the next open.
+        self.unresolved |= self.child.is_some() && unknown_session;
         self.child = None;
         self.unreaped = false;
-        Ok(())
+    }
+
+    fn expired(&self, now: u64) -> bool {
+        self.closed
+            && !self.unreaped
+            && self
+                .closed_at
+                .is_some_and(|at| now.saturating_sub(at) > CLOSE_RETENTION_SECS)
     }
 }
 
-pub(super) fn recover_children(path: &Path, records: &mut [Record]) -> Result<(), String> {
+pub(super) fn recover_records(
+    path: &Path,
+    records: &mut Vec<Record>,
+    closed: &HashMap<String, u64>,
+    now: u64,
+) -> Result<(), String> {
     let mut changed = false;
-    for record in records.iter_mut() {
+    records.retain_mut(|record| {
         let acp = record.acp.as_mut().expect("ACP registry entry");
+        if !acp.closed && closed.contains_key(&record.start.session_uid) {
+            acp.closed = true;
+            record.start.gitterm_tools = false;
+            changed = true;
+        }
+        if acp.closed && acp.closed_at.is_none() {
+            acp.closed_at = Some(
+                closed
+                    .get(&record.start.session_uid)
+                    .copied()
+                    .unwrap_or(now),
+            );
+            changed = true;
+        }
         if acp.unreaped {
-            match acp.recover() {
-                Ok(()) => changed = true,
+            if acp.child.is_none() {
+                eprintln!("[ACP] clear pre-identity reap flag for {}", record.chat_id);
+            }
+            match acp.reap() {
+                Ok(()) => {
+                    acp.clear_child(!record.confirmed && record.start.resume.is_none());
+                    changed = true;
+                }
                 Err(error) => eprintln!("[ACP] recover {}: {error}", record.chat_id),
             }
         }
-    }
+        let expired = acp.expired(now);
+        changed |= expired;
+        !expired
+    });
     if changed {
         write_records_to(path, records.iter())?;
     }
     Ok(())
 }
 
-const UNFENCED_RESUME: &str = "This chat may be open in an older GitTerm; quit it, then reopen";
+pub(in crate::agentd) enum OpenAcp {
+    Live(Box<ChatAttachment>),
+    History(Box<Launch>),
+}
+
+pub(in crate::agentd) const ICED_RUNNING_NOTE: &str =
+    "Close the old GitTerm (Iced) to continue this chat here";
+
+struct IcedQuiescence {
+    _lease: Option<gitterm_core::state_lock::StateLock>,
+}
+
+// Replace this Iced-only check with iced_retirement when PR #491 lands.
+// Never acquire its full cutover lease: the agent can own the task lock.
+fn iced_quiescent(root: &Path) -> Result<Option<IcedQuiescence>, String> {
+    use gitterm_core::state_lock::{StateLock, LOCK_FILE};
+    let lease = StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        // GPUI Live can hold the same lifetime lock. Recognize its exclusive
+        // use of the file and still check for an older, lockless Iced process.
+        #[cfg(target_os = "macos")]
+        let gpui_owner = if lease.is_none() {
+            sole_iced_lock_opener(&root.join(LOCK_FILE))?
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let gpui_owner: Option<u32> = None;
+        if lease.is_none() && gpui_owner.is_none() {
+            return Ok(None);
+        }
+
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-ww", "-axo", "pid=,comm="])
+            .output()
+            .map_err(|error| format!("list Iced processes: {error}"))?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err(format!("list Iced processes: {}", output.status));
+        }
+        let mut gpui_holds_lock = false;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let (pid, executable) = line
+                .trim()
+                .split_once(char::is_whitespace)
+                .ok_or("unrecognized process inventory row")?;
+            let name = Path::new(executable.trim_start())
+                .file_name()
+                .and_then(|name| name.to_str());
+            if matches!(name, Some("gitterm-v6" | "gitterm-v6-bin" | "GitTerm V6")) {
+                return Ok(None);
+            }
+            gpui_holds_lock |= gpui_owner.is_some_and(|owner| pid.parse() == Ok(owner))
+                && name == Some("gitterm-gpui");
+        }
+        Ok((lease.is_some() || gpui_holds_lock).then_some(IcedQuiescence { _lease: lease }))
+    }
+    #[cfg(windows)]
+    {
+        let Some(lease) = lease else { return Ok(None) };
+        let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is unavailable")?;
+        let output = std::process::Command::new(PathBuf::from(root).join("System32/tasklist.exe"))
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+            .map_err(|error| format!("list Iced processes: {error}"))?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err(format!("list Iced processes: {}", output.status));
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let (name, _) = line
+                .strip_prefix('"')
+                .and_then(|line| line.split_once(r#"","#))
+                .ok_or("unrecognized process inventory row")?;
+            if matches!(
+                name.to_ascii_lowercase().strip_suffix(".exe"),
+                Some("gitterm-v6" | "gitterm-v6-bin" | "gitterm v6")
+            ) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(IcedQuiescence {
+            _lease: Some(lease),
+        }))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        drop(lease);
+        Err("Iced process inventory is unavailable on this platform".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sole_iced_lock_opener(path: &Path) -> Result<Option<u32>, String> {
+    let output = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-Fp", "--"])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("inventory Iced lifetime lock: {error}"))?;
+    if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(format!("inventory Iced lifetime lock: {}", output.status));
+    }
+    let output = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
+    let mut pids = output.lines().filter_map(|line| line.strip_prefix('p'));
+    match (pids.next(), pids.next()) {
+        (Some(pid), None) => Ok(Some(pid.parse::<u32>().map_err(|error| error.to_string())?)),
+        _ => Ok(None),
+    }
+}
 
 impl LocalHost {
     #[allow(clippy::result_large_err)]
@@ -102,11 +255,9 @@ impl LocalHost {
             .filter(|record| record.acp.as_ref().is_some_and(|acp| !acp.closed))
         {
             let mut record = record.clone();
-            record
-                .acp
-                .as_mut()
-                .ok_or("missing ACP launch policy")?
-                .closed = true;
+            let acp = record.acp.as_mut().expect("ACP launch policy");
+            acp.closed = true;
+            acp.closed_at = Some(close_time());
             record.start.gitterm_tools = false;
             self.commit_acp(&mut records, record)?;
             changed = true;
@@ -121,6 +272,11 @@ impl LocalHost {
             changed = true;
         }
         drop(closed);
+        if changed {
+            if let Err(error) = self.prune_acp_records(&mut records, close_time()) {
+                eprintln!("[ACP] prune closed registry entries: {error}");
+            }
+        }
         drop(records);
         if !changed {
             return Ok(());
@@ -141,7 +297,7 @@ impl LocalHost {
         start: RemoteAcpChatStart,
         after: Option<u64>,
         generation: Option<&str>,
-    ) -> Result<ChatAttachment, Status> {
+    ) -> Result<OpenAcp, Status> {
         let AgentBackend::Acp(agent) = start.config.backend() else {
             return Err(Status::invalid_argument("ACP chat requires an ACP backend"));
         };
@@ -164,6 +320,34 @@ impl LocalHost {
             .chats
             .upgrade()
             .ok_or_else(|| Status::unavailable("agent shutting down"))?;
+        let id = format!("acp-{}", start.session_uid);
+        let matches_start = |record: &Record, acp: &Registration| {
+            acp.workspace_uid == start.workspace_uid
+                && acp.agent == agent
+                && record.start.cwd == cwd
+                && start
+                    .resume
+                    .as_ref()
+                    .is_none_or(|provider| record.start.resume.as_ref() == Some(provider))
+        };
+        // Recovery and the process inventory can block. Neither may hold the
+        // link or records lock used by other chats and delivery receipts.
+        self.recover_missing_acp(&chats, &id, matches_start)
+            .map_err(|error| {
+                Status::failed_precondition(format!("ACP launch state is unresolved: {error}"))
+            })?;
+        let needs_legacy_proof = start.resume.as_ref().is_some_and(|provider| {
+            let records = self.records.lock().expect("registry poisoned");
+            !records.contains_key(&id) && !owned_closed(&records, agent, provider)
+        });
+        let iced_lease = if needs_legacy_proof {
+            iced_quiescent(&desktop).unwrap_or_else(|error| {
+                eprintln!("[ACP] could not verify Iced is closed: {error}");
+                None
+            })
+        } else {
+            None
+        };
         let link = self.link.lock().expect("task link poisoned");
         let mut records = self.records.lock().expect("registry poisoned");
         if self
@@ -174,65 +358,58 @@ impl LocalHost {
         {
             return Err(Status::not_found("saved chat was closed"));
         }
-        let id = format!("acp-{}", start.session_uid);
-        let previous =
-            if let Some(record) = records.get(&id) {
-                let acp = record.acp.as_ref().ok_or_else(|| {
-                    Status::already_exists("session UID belongs to another backend")
-                })?;
-                if acp.closed {
-                    return Err(Status::not_found("saved ACP chat was closed"));
-                }
-                if acp.workspace_uid != start.workspace_uid
-                    || acp.agent != agent
-                    || record.start.cwd != cwd
-                    || start
-                        .resume
-                        .as_ref()
-                        .is_some_and(|provider| record.start.resume.as_ref() != Some(provider))
-                {
-                    return Err(Status::already_exists(
-                        "session UID belongs to another ACP chat",
-                    ));
-                }
-                let id = record.chat_id.clone();
-                if let Some(chat) = chats.get(&id) {
-                    drop(records);
-                    drop(link);
-                    return chat.attach_acp(after, generation, true).ok_or_else(|| {
+        let previous = if let Some(record) = records.get(&id) {
+            let acp = record
+                .acp
+                .as_ref()
+                .ok_or_else(|| Status::already_exists("session UID belongs to another backend"))?;
+            if acp.closed {
+                return Err(Status::not_found("saved ACP chat was closed"));
+            }
+            if !matches_start(record, acp) {
+                return Err(Status::already_exists(
+                    "session UID belongs to another ACP chat",
+                ));
+            }
+            if let Some(chat) = chats.get(&id) {
+                drop(records);
+                drop(link);
+                return chat
+                    .attach_acp(after, generation, true)
+                    .map(|attachment| OpenAcp::Live(Box::new(attachment)))
+                    .ok_or_else(|| {
                         Status::unavailable("ACP provider is exiting; retry the same chat")
                     });
-                }
-                let mut record = record.clone();
-                if acp.unreaped {
-                    record
-                        .acp
-                        .as_mut()
-                        .expect("ACP registration")
-                        .recover()
-                        .map_err(|error| {
-                            Status::failed_precondition(format!(
-                                "ACP launch state is unresolved: {error}"
-                            ))
-                        })?;
-                    self.commit_acp(&mut records, record.clone())
-                        .map_err(Status::internal)?;
-                }
-                Some(record)
-            } else {
-                if records.values().any(|record| {
-                    record.acp.is_none() && record.start.session_uid == start.session_uid
-                }) {
+            }
+            if acp.unreaped || acp.unresolved {
+                return Err(Status::failed_precondition("ACP launch state is unresolved because the original provider session could not be identified"));
+            }
+            Some(record.clone())
+        } else {
+            if records
+                .values()
+                .any(|record| record.acp.is_none() && record.start.session_uid == start.session_uid)
+            {
+                return Err(Status::already_exists(
+                    "session UID belongs to another backend",
+                ));
+            }
+            if let Some(provider) = &start.resume {
+                if provider_claimed(&records, &id, agent, provider) {
                     return Err(Status::already_exists(
-                        "session UID belongs to another backend",
+                        "ACP provider session already belongs to another chat",
                     ));
                 }
-                // Legacy frontends can still load their saved provider sessions directly.
-                if start.resume.is_some() {
-                    return Err(Status::failed_precondition(UNFENCED_RESUME));
+                if !owned_closed(&records, agent, provider) && iced_lease.is_none() {
+                    drop(records);
+                    drop(link);
+                    return self
+                        .legacy_history(&workspace, cwd, start, agent)
+                        .map(|launch| OpenAcp::History(Box::new(launch)));
                 }
-                None
-            };
+            }
+            None
+        };
 
         let record = previous
             .clone()
@@ -361,10 +538,7 @@ impl LocalHost {
             tools,
             allowed,
             watch,
-            self.acp_path
-                .parent()
-                .expect("ACP registry directory")
-                .to_path_buf(),
+            self.acp_replay.clone(),
         ) {
             Ok(chat) => chat,
             Err(error) => {
@@ -384,6 +558,7 @@ impl LocalHost {
         drop(link);
         self.registered(&id);
         chat.attach_acp(after, generation, false)
+            .map(|attachment| OpenAcp::Live(Box::new(attachment)))
             .ok_or_else(|| Status::unavailable("ACP provider exited; retry the same chat"))
     }
 
@@ -417,7 +592,106 @@ impl LocalHost {
                 },
             }
         };
-        self.open_durable_acp(desktop, start, after, generation)
+        match self.open_durable_acp(desktop, start, after, generation)? {
+            OpenAcp::Live(attachment) => Ok(*attachment),
+            OpenAcp::History(_) => Err(Status::not_found("unknown ACP chat")),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn legacy_history(
+        &self,
+        workspace: &WorkspaceConfig<String>,
+        cwd: String,
+        start: RemoteAcpChatStart,
+        agent: AcpAgent,
+    ) -> Result<Launch, Status> {
+        let program =
+            acp_launch::resolve_program(agent.program()).map_err(Status::failed_precondition)?;
+        let mut config =
+            acp_launch::session_config(&start.config, cwd.into(), start.resume, Vec::new(), None)
+                .ok_or_else(|| Status::failed_precondition("saved ACP backend is read-only"))?;
+        if agent == AcpAgent::Antigravity {
+            config.add_dirs = workspace_dirs(workspace, &config.cwd);
+        }
+        let roots = SnapshotRoots::new(
+            self.acp_path.with_file_name("turn-snapshots"),
+            std::env::temp_dir(),
+        )
+        .map_err(Status::internal)?;
+        let snapshots = Recorder::new(roots, config.cwd.clone(), None, None, None);
+        Ok(acp_launch::local_launch(
+            env!("CARGO_PKG_VERSION"),
+            config,
+            program,
+            Box::new(snapshots),
+        )
+        .history_only())
+    }
+
+    fn recover_missing_acp(
+        &self,
+        chats: &ClaudeChatRegistry,
+        id: &str,
+        matches_start: impl Fn(&Record, &Registration) -> bool,
+    ) -> Result<(), String> {
+        let needs_reap = || {
+            self.records
+                .lock()
+                .expect("registry poisoned")
+                .get(id)
+                .and_then(|record| {
+                    record
+                        .acp
+                        .as_ref()
+                        .filter(|acp| !acp.closed && acp.unreaped && matches_start(record, acp))
+                })
+                .filter(|_| chats.get(id).is_none())
+                .cloned()
+        };
+        if needs_reap().is_none() {
+            return Ok(());
+        }
+        let _recovery = self.acp_recovery.lock().expect("ACP recovery poisoned");
+        if let Some(acp) = needs_reap() {
+            acp.reap()?;
+            let mut records = self.records.lock().expect("registry poisoned");
+            let mut next = records.get(id).ok_or("missing ACP registration")?.clone();
+            next.acp
+                .as_mut()
+                .expect("ACP launch policy")
+                .clear_child(!next.confirmed && next.start.resume.is_none());
+            self.commit_acp(&mut records, next)?;
+        }
+        Ok(())
+    }
+
+    fn prune_acp_records(
+        &self,
+        records: &mut HashMap<String, Record>,
+        now: u64,
+    ) -> Result<(), String> {
+        let expired: Vec<_> = records
+            .iter()
+            .filter_map(|(id, row)| {
+                row.acp
+                    .as_ref()
+                    .filter(|acp| acp.expired(now))
+                    .map(|_| id.clone())
+            })
+            .collect();
+        if expired.is_empty() {
+            return Ok(());
+        }
+        let removed: Vec<_> = expired
+            .into_iter()
+            .filter_map(|id| records.remove(&id).map(|row| (id, row)))
+            .collect();
+        if let Err(error) = self.write_acp_records(records) {
+            records.extend(removed);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn record_acp_child(&self, chat_id: &str, pid: u32) -> Result<(), String> {
@@ -432,6 +706,7 @@ impl LocalHost {
             return Err("ACP registration is closed or already running".into());
         }
         acp.child = Some(child);
+        acp.grouped = cfg!(unix);
         acp.unreaped = true;
         self.commit_acp(&mut records, next)
     }
@@ -477,17 +752,22 @@ impl LocalHost {
     }
 
     fn finish_acp(&self, chat_id: &str, settings: SettingsChange) -> Result<(), String> {
+        let acp = self
+            .records
+            .lock()
+            .expect("registry poisoned")
+            .get(chat_id)
+            .and_then(|record| record.acp.clone());
+        // ProcessExited can also follow a failed wait. Keep the recorded owner
+        // until recovery succeeds, while other chats remain free to proceed.
+        if let Some(acp) = acp {
+            acp.reap()?;
+        }
         let mut records = self.records.lock().expect("registry poisoned");
         if let Some(record) = records.get(chat_id) {
             let mut next = record.clone();
             let acp = next.acp.as_mut().ok_or("missing ACP launch policy")?;
-            if let Some(child) = &acp.child {
-                // ProcessExited can also follow a failed wait. Keep ownership
-                // on disk until the OS confirms the recorded child is gone.
-                worker_process::reap_recorded_child(child)?;
-            }
-            acp.child = None;
-            acp.unreaped = false;
+            acp.clear_child(!next.confirmed && next.start.resume.is_none());
             if let Some(model) = settings.model {
                 next.start.model = Some(model);
             }
@@ -567,10 +847,24 @@ fn record_from_start(
             closed: false,
             unreaped: false,
             child: None,
+            grouped: false,
+            unresolved: false,
+            closed_at: None,
         }),
         confirmed: false,
         allowed_tools_set: true,
     }
+}
+
+fn owned_closed(records: &HashMap<String, Record>, agent: AcpAgent, provider: &str) -> bool {
+    records.values().any(|row| {
+        row.confirmed
+            && row.start.resume.as_deref() == Some(provider)
+            && row
+                .acp
+                .as_ref()
+                .is_some_and(|acp| acp.agent == agent && acp.closed && !acp.unreaped)
+    })
 }
 
 fn provider_claimed(
@@ -776,3 +1070,6 @@ fn spawn(
         event_rx,
     )
 }
+
+#[cfg(test)]
+mod tests;

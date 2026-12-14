@@ -174,6 +174,7 @@ pub struct Launch {
     pub program: PathBuf,
     pub snapshots: Box<dyn SnapshotRecorder>,
     pub(crate) strict_resume: bool,
+    pub(crate) history_only: bool,
     pub(crate) register_process: Option<ProcessRegistration>,
     pub(crate) confirm_identity: Option<IdentityConfirmation>,
 }
@@ -188,6 +189,13 @@ pub(crate) type IdentityConfirmation = Box<dyn FnOnce(&str) -> Result<(), String
 impl Launch {
     pub fn require_resume_identity(mut self) -> Self {
         self.strict_resume = true;
+        self
+    }
+
+    /// Replay a saved session, then exit before applying settings or accepting input.
+    pub fn history_only(mut self) -> Self {
+        self.strict_resume = true;
+        self.history_only = true;
         self
     }
 
@@ -222,6 +230,7 @@ pub fn local_launch(
         program,
         snapshots,
         strict_resume: false,
+        history_only: false,
         register_process: None,
         confirm_identity: None,
     }

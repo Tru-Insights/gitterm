@@ -1,0 +1,257 @@
+use super::*;
+use serde_json::json;
+use std::{fs, time::Duration};
+
+const WORKSPACE: &str = "10000000-0000-4000-8000-000000000001";
+const SESSION: &str = "10000000-0000-4000-8000-000000000002";
+
+fn workspace(dir: &Path) -> WorkspaceConfig<String> {
+    serde_json::from_value(json!({
+        "name": "Fixture", "abbrev": "FX", "color": "blue", "dir": dir,
+        "workspace_uid": WORKSPACE, "tabs": [], "guidelines_off": true,
+    }))
+    .unwrap()
+}
+
+fn start(dir: &Path) -> RemoteAcpChatStart {
+    serde_json::from_value(json!({
+        "workspace_uid": WORKSPACE, "session_uid": SESSION, "cwd": dir,
+        "resume": null, "config": {"backend": "acp", "agent": "opencode", "model": ""},
+    }))
+    .unwrap()
+}
+
+#[test]
+fn startup_clears_pre_identity_reap_flags_in_the_registry() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("acp-chats.json");
+    let mut record = record_from_start(
+        format!("acp-{SESSION}"),
+        &workspace(root.path()),
+        root.path().to_string_lossy().into_owned(),
+        start(root.path()),
+        AcpAgent::OpenCode,
+    );
+    record.acp.as_mut().unwrap().unreaped = true;
+    // Produce the pre-fix format on disk, with the flag and no child or group.
+    write_records_to(&path, std::iter::once(&record)).unwrap();
+    let mut rows = read_records(&path).unwrap();
+    recover_records(&path, &mut rows, &HashMap::new(), close_time()).unwrap();
+    let rows = read_records(&path).unwrap();
+    let registration = rows[0].acp.as_ref().unwrap();
+    assert!(!registration.unreaped);
+    assert!(!registration.unresolved);
+    assert!(registration.child.is_none());
+}
+
+#[test]
+fn startup_prunes_closed_acp_rows_by_age_and_preserves_recent_or_running_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("acp-chats.json");
+    let now = CLOSE_RETENTION_SECS * 2;
+    let record = record_from_start(
+        format!("acp-{SESSION}"),
+        &workspace(root.path()),
+        root.path().to_string_lossy().into_owned(),
+        start(root.path()),
+        AcpAgent::OpenCode,
+    );
+    let mut rows = Vec::new();
+    let mut legacy_closes = HashMap::new();
+    for (key, age) in [
+        ("expired", Some(CLOSE_RETENTION_SECS + 1)),
+        ("recent", Some(CLOSE_RETENTION_SECS)),
+        ("open", None),
+    ] {
+        let mut row = record.clone();
+        row.chat_id = key.into();
+        row.start.session_uid = key.into();
+        if let Some(age) = age {
+            // Before this change the timestamp lived only in the close log.
+            row.acp.as_mut().unwrap().closed = true;
+            legacy_closes.insert(key.into(), now - age);
+        }
+        rows.push(row);
+    }
+    write_records_to(&path, rows.iter()).unwrap();
+    recover_records(&path, &mut rows, &legacy_closes, now).unwrap();
+    let rows = read_records(&path).unwrap();
+    let ids: Vec<_> = rows.iter().map(|row| row.chat_id.as_str()).collect();
+    assert_eq!(ids, ["recent", "open"]);
+    assert_eq!(
+        rows[0].acp.as_ref().unwrap().closed_at,
+        Some(now - CLOSE_RETENTION_SECS)
+    );
+}
+
+#[tokio::test]
+async fn startup_continues_when_acp_replay_storage_cannot_be_swept() {
+    let root = tempfile::tempdir().unwrap();
+    let replay = root.path().join("acp-replay");
+    fs::write(&replay, "unavailable directory").unwrap();
+    let chats = ClaudeChatRegistry::with_parts(
+        Default::default(),
+        Arc::new(|_| panic!("startup must not spawn a chat")),
+        Arc::new(std::time::SystemTime::now),
+    );
+    let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+    assert!(host.acp_replay.is_none());
+    assert_eq!(
+        fs::read_to_string(&replay).unwrap(),
+        "unavailable directory"
+    );
+
+    fs::remove_file(&replay).unwrap();
+    fs::create_dir(&replay).unwrap();
+    let name = format!("gitterm-v6-acp-replay-{}", uuid::Uuid::new_v4());
+    fs::write(replay.join(&name), "stale journal").unwrap();
+    fs::write(root.path().join(&name), "outside the replay directory").unwrap();
+    let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+    assert_eq!(host.acp_replay.as_deref(), Some(replay.as_path()));
+    assert!(!replay.join(&name).exists());
+    assert!(root.path().join(name).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
+    use crate::agentd::task_host::AgentDeliverySink;
+    use gitterm_core::task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD_ROOT: &str = "GITTERM_TEST_ACP_DELIVERY_ROOT";
+    let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("opencode");
+        fs::write(
+            &program,
+            include_str!("../../../../tests/fixtures/acp/hosted_provider.py"),
+        )
+        .unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "agentd::local_host::acp::tests::delegation_result_restores_an_idle_reaped_acp_provider_once", "--nocapture"])
+            .env_clear()
+            .env("HOME", root.path())
+            .env("TMPDIR", root.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+            .env("GITTERM_V6_CONFIG_DIR", root.path().join("desktop"))
+            .env(CHILD_ROOT, root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    let desktop = root.join("desktop");
+    let store = root.join("store");
+    let checkout = root.join("checkout");
+    for path in [&desktop, &store, &checkout] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(
+        desktop.join("workspaces.json"),
+        json!({"active_workspace": 0, "workspaces": [workspace(&checkout)]}).to_string(),
+    )
+    .unwrap();
+    let chats = ClaudeChatRegistry::with_parts(
+        gitterm_core::remote::phone::claude_chats::ChatLimits {
+            idle_timeout: Duration::ZERO,
+            ..Default::default()
+        },
+        Arc::new(|_| panic!("unexpected Claude launch")),
+        Arc::new(std::time::SystemTime::now),
+    );
+    let host =
+        LocalHost::new_with_workspace_root(&chats, &store, "fixture".into(), Some(desktop.clone()))
+            .unwrap();
+    let OpenAcp::Live(mut attachment) = host
+        .open_durable_acp(desktop, start(&checkout), Some(0), None)
+        .unwrap()
+    else {
+        panic!("new ACP chat should open live");
+    };
+    let id = attachment.chat.chat_id().to_owned();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = attachment.live.recv().await.unwrap();
+            if matches!(
+                serde_json::from_str(&event.json),
+                Ok(HarnessEvent::Ready { .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(attachment);
+    assert_eq!(chats.reap_idle(), [id.clone()]);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while chats.get(&id).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let sink = AgentDeliverySink(Arc::downgrade(&host));
+    assert!(!sink.chat_state(SESSION).unwrap().unwrap().busy);
+    let request = DeliveryRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_uid: SESSION.into(),
+        prompt: "delegation result once".into(),
+    };
+    assert_eq!(
+        sink.deliver(request.clone()).await.unwrap(),
+        DeliveryStatus::Held
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = sink.receipt(&request.id).unwrap() {
+                assert_eq!(status, DeliveryStatus::Delivered);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        sink.deliver(request).await.unwrap(),
+        DeliveryStatus::Delivered
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if chats.reap_idle() == [id.clone()] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while chats.get(&id).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let methods = fs::read_to_string(checkout.join("methods")).unwrap();
+    assert_eq!(
+        methods
+            .lines()
+            .filter(|method| *method == "session/load")
+            .count(),
+        1
+    );
+    assert_eq!(
+        methods
+            .lines()
+            .filter(|method| *method == "session/prompt")
+            .count(),
+        1
+    );
+}

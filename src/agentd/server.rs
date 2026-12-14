@@ -217,9 +217,23 @@ impl GitTermAgentService {
         Ok(())
     }
 
-    pub fn with_local_host(mut self, root: &Path, token: String) -> Result<Self, String> {
-        let host =
-            super::local_host::LocalHost::new(&self.claude_chats, root, self.agent_name.clone())?;
+    pub fn with_local_host(self, root: &Path, token: String) -> Result<Self, String> {
+        let workspace_root = self.workspace_config_root.clone();
+        self.with_local_host_at(root, token, workspace_root)
+    }
+
+    fn with_local_host_at(
+        mut self,
+        root: &Path,
+        token: String,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let host = super::local_host::LocalHost::new_with_workspace_root(
+            &self.claude_chats,
+            root,
+            self.agent_name.clone(),
+            workspace_root,
+        )?;
         self.claude_chats.add_watcher(host.clone());
         self.local = Some((host, Arc::new(token)));
         Ok(self)
@@ -1010,7 +1024,8 @@ impl GitTermAgent for GitTermAgentService {
                 "ACP stream requires a sequenced open",
             ));
         };
-        let attachment = tokio::task::spawn_blocking(move || {
+        use super::local_host::acp::OpenAcp;
+        let opened = tokio::task::spawn_blocking(move || {
             if attach.chat_id.is_empty() {
                 let start = serde_json::from_str(&attach.start_json)
                     .map_err(|_| Status::invalid_argument("invalid ACP open JSON"))?;
@@ -1027,11 +1042,15 @@ impl GitTermAgent for GitTermAgentService {
                     Some(attach.after_seq.unwrap_or(0)),
                     attach.runtime_generation.as_deref(),
                 )
+                .map(|attachment| OpenAcp::Live(Box::new(attachment)))
             }
         })
         .await
         .map_err(|error| Status::internal(format!("open ACP chat: {error}")))??;
-        Ok(Response::new(chat_stream(input, attachment, true)))
+        Ok(Response::new(match opened {
+            OpenAcp::Live(attachment) => chat_stream(input, *attachment, true),
+            OpenAcp::History(launch) => acp_history_stream(*launch),
+        }))
     }
 
     #[allow(clippy::result_large_err)] // Keep the shutdown status across the blocking task.
@@ -1314,6 +1333,55 @@ pub(super) fn validate_claude_session_id(session_id: &str) -> Result<(), Status>
 }
 
 type ChatTx = tokio::sync::mpsc::Sender<Result<ClaudeChatServerMessage, Status>>;
+
+fn acp_history_stream(
+    launch: gitterm_core::harness::acp_launch::Launch,
+) -> tokio_stream::wrappers::ReceiverStream<Result<ClaudeChatServerMessage, Status>> {
+    use super::local_host::acp::ICED_RUNNING_NOTE;
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        if tx
+            .send(Ok(ClaudeChatServerMessage {
+                opened: Some(ClaudeChatOpened::default()),
+                ..Default::default()
+            }))
+            .await
+            .is_err()
+            || send_stream_notice(
+                &tx,
+                &HarnessEvent::ReadOnly {
+                    reason: ICED_RUNNING_NOTE.into(),
+                },
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let (_commands, input) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(gitterm_core::harness::acp::run_worker_session_harness(
+            launch, input, events, shutdown,
+        ));
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                event = received.recv() => {
+                    let Some(event) = event else { break };
+                    if send_stream_notice(&tx, &event).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(stop);
+        if let Err(error) = worker.await {
+            eprintln!("[ACP] history replay task: {error}");
+        }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx)
+}
 
 /// A relayed event as this stream sends it.
 fn chat_event_message(event: &SeqEvent, redelivered: bool) -> ClaudeChatServerMessage {
@@ -1777,11 +1845,15 @@ pub async fn serve(config: AgentServerConfig) -> Result<(), Box<dyn Error + Send
     let _acp_store =
         gitterm_core::state_lock::StateLock::acquire_named(&config.store_dir, ".acp-chats.lock")
             .map_err(|error| error.to_string())?;
+    let acp_workspace_root = config
+        .phone
+        .as_ref()
+        .and_then(|phone| phone.app_config_root.clone());
     let mut service = GitTermAgentService::with_claude_chat_limits(
         config.agent_name.clone(),
         config.claude_chat_limits,
     )
-    .with_local_host(&config.store_dir, own_token.clone())?
+    .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?
     .with_task_host(&config.store_dir)?;
     if let Some(phone_config) = &config.phone {
         let recordings = service

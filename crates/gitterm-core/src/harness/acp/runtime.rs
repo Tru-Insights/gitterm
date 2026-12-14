@@ -122,6 +122,7 @@ struct Session {
     secrets: McpSecrets,
     bound_worker_writes: bool,
     strict_resume: bool,
+    history_only: bool,
     confirm_identity: Option<IdentityConfirmation>,
     stdin: Option<ChildStdin>,
     wire: Option<WireLog>,
@@ -456,6 +457,10 @@ impl Session {
             entries.len()
         ));
         self.emit(HarnessEvent::HistoryReplayed { entries });
+        if self.history_only {
+            self.stdin = None;
+            return Ok(());
+        }
         self.begin_setup().await
     }
 
@@ -654,6 +659,14 @@ impl Session {
                     &id,
                     ERR_METHOD_NOT_FOUND,
                     &format!("GitTerm does not implement {method}"),
+                ))
+                .await;
+        }
+        if self.history_only {
+            return self
+                .write(response_frame(
+                    &id,
+                    json!({"outcome": {"outcome": "cancelled"}}),
                 ))
                 .await;
         }
@@ -989,7 +1002,7 @@ impl Session {
                         self.error(e);
                     }
                 }
-                cmd = commands.recv(), if kill_deadline.is_none() => {
+                cmd = commands.recv(), if kill_deadline.is_none() && !self.history_only => {
                     let Some(cmd) = cmd else {
                         // Handle dropped without an explicit Shutdown.
                         self.stdin = None;
@@ -1042,6 +1055,7 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
         program,
         snapshots,
         strict_resume,
+        history_only,
         register_process,
         confirm_identity,
     } = launch;
@@ -1056,6 +1070,9 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
     if config.agent == AcpAgent::Gemini {
         return fail(GEMINI_REPLACED_NOTE.into());
     }
+    if history_only && config.resume.is_none() {
+        return fail("ACP history replay requires a saved session".into());
+    }
     let agent_env = prepare_agent_env(&config);
     let args = config.args();
     let mut cmd = Command::new(&program);
@@ -1066,6 +1083,11 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env("PATH", crate::harness::local_launch::child_path());
+    let grouped = cfg!(unix) && (register_process.is_some() || history_only);
+    #[cfg(unix)]
+    if grouped {
+        cmd.process_group(0);
+    }
     // Secrets (MCP tokens) travel only through the
     // environment and stdin.
     for key in &config.env_remove {
@@ -1101,12 +1123,8 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
             .map_err(|error| error.to_string())
             .and_then(|result| result);
         if let Err(error) = registered {
-            return match child.kill().await {
-                Ok(()) => fail(format!("register {label} process: {error}")),
-                Err(kill) => fail(format!(
-                    "register {label} process: {error}; reap failed: {kill}"
-                )),
-            };
+            wait_for_child(child, label, pid, grouped, Some(Instant::now())).await;
+            return fail(format!("register {label} process: {error}"));
         }
     }
     let (Some(stdout), Some(stderr), Some(stdin)) =
@@ -1162,6 +1180,7 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
         secrets,
         bound_worker_writes,
         strict_resume,
+        history_only,
         confirm_identity,
         stdin: Some(stdin),
         wire,
@@ -1187,27 +1206,22 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
         next_request: 0,
         logged_methods: HashSet::new(),
     };
-    let normal = async {
-        let deadline = session.drive(stdout, commands, client_version).await;
-        let code = wait_for_child(&mut child, label, pid, deadline).await;
-        (code, deadline)
-    };
-    let (code, deadline) = tokio::select! {
+    let deadline = tokio::select! {
         biased;
         _ = async {
             match shutdown {
                 Some(stop) => { let _ = stop.await; }
-                None => std::future::pending().await,
+                None => std::future::pending::<()>().await,
             }
         } => {
-            // The protocol future can be inside write_all. Dropping it releases
-            // the borrow so stdin closes immediately and the grace starts here.
+            // Drop the protocol future before closing stdin, even during a write.
             session.stdin = None;
-            let deadline = Some(Instant::now() + SHUTDOWN_GRACE);
-            (wait_for_child(&mut child, label, pid, deadline).await, deadline)
+            Some(Instant::now() + SHUTDOWN_GRACE)
         }
-        result = normal => result,
+        deadline = session.drive(stdout, commands, client_version) => deadline,
     };
+    let reap_deadline = deadline.or_else(|| grouped.then(|| Instant::now() + SHUTDOWN_GRACE));
+    let code = wait_for_child(child, label, pid, grouped, reap_deadline).await;
     let stderr_result = if bound_worker_writes {
         // Another process may have inherited stderr from the now-reaped child.
         let deadline = deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_GRACE);
@@ -1254,11 +1268,41 @@ pub(crate) async fn run_session<C: Into<RuntimeCommand>>(
 }
 
 async fn wait_for_child(
-    child: &mut Child,
+    mut child: Child,
     label: &str,
     pid: u32,
+    grouped: bool,
     deadline: Option<Instant>,
 ) -> Option<i32> {
+    #[cfg(unix)]
+    if grouped {
+        let group = crate::worker_process::OwnedProcessGroup::new(child, true);
+        let wait = || async {
+            loop {
+                if let Some(status) = group.try_wait()? {
+                    return Ok(status);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let status = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, wait()).await {
+                Ok(status) => status,
+                Err(_) => {
+                    if let Err(error) = group.kill() {
+                        acp_log(&format!("kill {label} group {pid}: {error}"));
+                        return None;
+                    }
+                    wait().await
+                }
+            }
+        } else {
+            wait().await
+        };
+        return exit_code(status, label, pid);
+    }
+    #[cfg(not(unix))]
+    let _ = grouped;
     let status = if let Some(deadline) = deadline {
         match tokio::time::timeout_at(deadline, child.wait()).await {
             Ok(status) => status,
@@ -1275,6 +1319,14 @@ async fn wait_for_child(
     } else {
         child.wait().await
     };
+    exit_code(status, label, pid)
+}
+
+fn exit_code(
+    status: std::io::Result<std::process::ExitStatus>,
+    label: &str,
+    pid: u32,
+) -> Option<i32> {
     match status {
         Ok(status) => status.code(),
         Err(e) => {

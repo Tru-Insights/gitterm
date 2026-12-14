@@ -1559,6 +1559,12 @@ impl Shell {
     /// selected task's sessions.
     fn select_session_id(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(workspace) = self.activate_session_id(id, window, cx) {
+            if let Some(pane) = self.active_chat_pane(cx)
+                && let pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content
+            {
+                chat.clone()
+                    .update(cx, |chat, cx| chat.reopen_acp_history(cx));
+            }
             self.persist_live_selection(workspace, Some(id), cx);
         }
     }

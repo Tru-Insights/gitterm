@@ -546,7 +546,7 @@ mod tests {
                     false,
                     false,
                     Arc::new(Watcher),
-                    root.path().into(),
+                    Some(root.path().into()),
                 )
                 .unwrap();
             assert!(host.attach("acp-fixture", Some(0)).is_none());

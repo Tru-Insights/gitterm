@@ -780,7 +780,8 @@ impl Chat {
             let _ = tx.send(DeliveryOutcome::Rejected("chat is stopped".into()));
             return (false, rx);
         }
-        let held = state.activity() != ChatActivity::Idle;
+        let held =
+            state.activity() != ChatActivity::Idle || (self.acp && state.standing.ready.is_none());
         state.deliveries.push_back((prompt, tx));
         drop(state);
         self.flush_delivery_locked();
@@ -798,7 +799,11 @@ impl Chat {
     fn flush_delivery_locked(&self) {
         loop {
             let mut state = self.lock();
-            if state.exited || state.stopping || state.activity() != ChatActivity::Idle {
+            if state.exited
+                || state.stopping
+                || state.activity() != ChatActivity::Idle
+                || (self.acp && state.standing.ready.is_none())
+            {
                 return;
             }
             let Some((prompt, reply)) = state.deliveries.pop_front() else {
@@ -902,7 +907,9 @@ impl Chat {
         if let Some(watcher) = watcher {
             watcher.observe(&self.chat_id, event);
         }
-        if matches!(event, HarnessEvent::TurnCompleted { .. }) {
+        if matches!(event, HarnessEvent::TurnCompleted { .. })
+            || (self.acp && matches!(event, HarnessEvent::Ready { .. }))
+        {
             self.flush_delivery();
         }
     }
@@ -1331,9 +1338,9 @@ impl ClaudeChatRegistry {
         tools: bool,
         allowed: bool,
         watcher: Arc<dyn ChatEventWatcher>,
-        journal_root: PathBuf,
+        journal_root: Option<PathBuf>,
     ) -> Result<Arc<Chat>, String> {
-        let journal = acp_journal::Journal::open(journal_root);
+        let journal = journal_root.map(acp_journal::Journal::open);
         let mut chats = self.lock();
         if chats.contains_key(&chat_id) {
             return Err("chat runtime already registered".into());
@@ -1349,7 +1356,9 @@ impl ClaudeChatRegistry {
             events,
             Some(Arc::new(Mutex::new(Some(watcher)))),
         );
-        assert!(chat.journal.set(journal).is_ok());
+        if let Some(journal) = journal {
+            assert!(chat.journal.set(journal).is_ok());
+        }
         Ok(chat)
     }
 

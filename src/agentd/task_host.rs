@@ -592,6 +592,9 @@ impl DeliverySink for AgentDeliverySink {
                 busy: chat.activity != super::claude_chats::ChatActivity::Idle,
             }));
         }
+        if local.has_acp_delivery_destination(uid) {
+            return Ok(Some(DeliveryChatState { busy: false }));
+        }
         Ok(local
             .pane_chats()
             .iter()
@@ -621,10 +624,11 @@ impl DeliverySink for AgentDeliverySink {
             if let Some(receipt) = self.receipt(&request.id)? {
                 return Ok(receipt);
             }
-            if local
-                .agent_chats()
-                .iter()
-                .any(|c| c.session_uid == request.session_uid)
+            if local.has_acp_delivery_destination(&request.session_uid)
+                || local
+                    .agent_chats()
+                    .iter()
+                    .any(|c| c.session_uid == request.session_uid)
             {
                 local
                     .deliver(super::protocol::v6::TaskHostDeliver {

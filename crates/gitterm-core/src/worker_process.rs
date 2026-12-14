@@ -55,15 +55,36 @@ fn recoverable_child(pid: u32) -> Result<Option<LaunchIdentity>, String> {
     Ok(birth.map(|birth| LaunchIdentity { pid, birth }))
 }
 
-/// Called with the ACP registry lock held by the owning agent. A stale PID
+/// Recover an ACP child after the host lost its own wait handle. A stale PID
 /// never grants authority to signal an unrelated process.
 #[cfg(feature = "acp-host")]
-pub fn reap_recorded_child(child: &LaunchIdentity) -> Result<(), String> {
+pub fn reap_recorded_child(child: &LaunchIdentity, grouped: bool) -> Result<(), String> {
     if recoverable_child(child.pid)?.as_ref() != Some(child) {
         return Ok(());
     }
     #[cfg(unix)]
-    signal_unix(child.pid, Signal::Kill)?;
+    if grouped {
+        let pid = child.pid as libc::pid_t;
+        // SAFETY: this is the validated positive PID of the recorded leader.
+        let pgid = unsafe { libc::getpgid(pid) };
+        if recoverable_child(child.pid)?.as_ref() != Some(child) {
+            return Ok(());
+        }
+        if pgid != pid {
+            return Err(format!("ACP child {pid} no longer leads its process group"));
+        }
+        // SAFETY: the recorded child still leads the process group created at spawn.
+        if unsafe { libc::killpg(pid, libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(format!("kill ACP child group {pid}: {error}"));
+            }
+        }
+    } else {
+        signal_unix(child.pid, Signal::Kill)?;
+    }
+    #[cfg(not(unix))]
+    let _ = grouped;
     #[cfg(windows)]
     windows_child::inspect(child.pid, Some(&child.birth))?;
     let until = std::time::Instant::now() + Duration::from_secs(2);

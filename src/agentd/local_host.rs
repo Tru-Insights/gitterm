@@ -1,5 +1,5 @@
 //! Local app link, persisted launch policy and delivery receipts.
-mod acp;
+pub(super) mod acp;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -113,6 +113,9 @@ pub struct LocalHost {
     records: Mutex<HashMap<String, Record>>,
     path: PathBuf,
     acp_path: PathBuf,
+    acp_replay: Option<PathBuf>,
+    acp_recovery: Mutex<()>,
+    workspace_root: Option<PathBuf>,
     delivery_path: PathBuf,
     closed_path: PathBuf,
     closed: Mutex<HashMap<String, u64>>,
@@ -152,10 +155,20 @@ impl Drop for LinkGuard {
 }
 
 impl LocalHost {
+    #[cfg(test)]
     pub fn new(
         chats: &Arc<ClaudeChatRegistry>,
         root: &Path,
         machine: String,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_with_workspace_root(chats, root, machine, None)
+    }
+
+    pub(super) fn new_with_workspace_root(
+        chats: &Arc<ClaudeChatRegistry>,
+        root: &Path,
+        machine: String,
+        workspace_root: Option<PathBuf>,
     ) -> Result<Arc<Self>, String> {
         let path = root.join("chats.json");
         let acp_path = root.join("acp-chats.json");
@@ -166,9 +179,14 @@ impl LocalHost {
         {
             return Err("chat record is in the wrong backend registry file".into());
         }
-        acp::recover_children(&acp_path, &mut acp_records)?;
-        gitterm_core::remote::phone::claude_chats::sweep_acp_journals(root)?;
-        records.extend(acp_records);
+        let acp_replay = root.join("acp-replay");
+        let acp_replay = match prepare_acp_replay(&acp_replay) {
+            Ok(()) => Some(acp_replay),
+            Err(error) => {
+                eprintln!("[ACP] {}: {error}", acp_replay.display());
+                None
+            }
+        };
         let delivery_path = root.join("deliveries.json");
         let closed_path = root.join("closed-chats.json");
         let (mut closed, legacy) = match std::fs::read(&closed_path) {
@@ -189,6 +207,9 @@ impl LocalHost {
                 ))
             }
         };
+        let now = close_time();
+        acp::recover_records(&acp_path, &mut acp_records, &closed, now)?;
+        records.extend(acp_records);
         // Finish every durable intent before expiring tombstones or restoring any chat.
         let before = records.len();
         let records: Vec<_> = records
@@ -205,7 +226,7 @@ impl LocalHost {
                 .map_err(|e| format!("encode chat registry recovery: {e}"))?;
             atomic_write(&path, &bytes)?;
         }
-        let pruned = prune_closed(&mut closed, close_time());
+        let pruned = prune_closed(&mut closed, now);
         if legacy || pruned {
             write_closed(&closed_path, &closed)?;
         }
@@ -247,6 +268,9 @@ impl LocalHost {
             records: Mutex::default(),
             path,
             acp_path,
+            acp_replay,
+            acp_recovery: Mutex::new(()),
+            workspace_root,
             delivery_path,
             closed_path,
             closed: Mutex::new(closed),
@@ -439,6 +463,14 @@ impl LocalHost {
                     .is_some_and(|r| r.start.gitterm_tools)
             })
             .collect()
+    }
+
+    pub(super) fn has_acp_delivery_destination(&self, uid: &str) -> bool {
+        self.records
+            .lock()
+            .expect("registry poisoned")
+            .get(&format!("acp-{uid}"))
+            .is_some_and(|record| record.start.gitterm_tools && record.acp.is_some())
     }
 
     pub(super) fn pane_chats(&self) -> Vec<super::protocol::v6::PaneChat> {
@@ -1125,7 +1157,7 @@ impl LocalHost {
             &serde_json::to_vec(&rows).map_err(|e| format!("encode delivery log: {e}"))?,
         )
     }
-    async fn deliver_inner(&self, request: &TaskHostDeliver) -> DeliveryResult {
+    async fn deliver_inner(self: &Arc<Self>, request: &TaskHostDeliver) -> DeliveryResult {
         let failure = |detail: String| DeliveryResult {
             id: request.id.clone(),
             status: "failed".into(),
@@ -1140,15 +1172,37 @@ impl LocalHost {
             .expect("registry poisoned")
             .values()
             .find(|r| r.start.session_uid == request.session_uid && r.start.gitterm_tools)
-            .map(|r| r.chat_id.clone());
-        let Some(id) = id else {
+            .map(|r| (r.chat_id.clone(), r.acp.is_some()));
+        let Some((id, acp)) = id else {
             return failure("unknown agent chat session_uid".into());
         };
-        if let Err(e) = self.restore_missing(&id) {
-            return failure(e.message().into());
-        }
-        let Some(chat) = chats.get(&id) else {
-            return failure("chat is not running".into());
+        let chat = if acp && chats.get(&id).is_none() {
+            let host = self.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let root = match &host.workspace_root {
+                    Some(root) => root.clone(),
+                    None => gitterm_core::config_paths::desktop_config_dir()
+                        .map_err(|error| error.to_string())?
+                        .to_path_buf(),
+                };
+                host.attach_acp(root, &id, None, None)
+                    .map(|attachment| attachment.chat.clone())
+                    .map_err(|error| error.message().to_owned())
+            })
+            .await;
+            match result {
+                Ok(Ok(chat)) => chat,
+                Ok(Err(error)) => return failure(error),
+                Err(error) => return failure(format!("restore ACP delivery destination: {error}")),
+            }
+        } else {
+            if let Err(e) = self.restore_missing(&id) {
+                return failure(e.message().into());
+            }
+            let Some(chat) = chats.get(&id) else {
+                return failure("chat is not running".into());
+            };
+            chat
         };
         let (held, receipt) = chat.deliver(crate::harness::UserPrompt {
             text: request.prompt.clone(),
@@ -1200,6 +1254,19 @@ impl LocalHost {
             records.values().filter(|record| record.acp.is_some()),
         )
     }
+}
+
+fn prepare_acp_replay(path: &Path) -> Result<(), String> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+                return Err("ACP replay path is not a directory".into());
+            }
+        }
+        Err(error) => return Err(format!("create ACP replay directory: {error}")),
+    }
+    gitterm_core::remote::phone::claude_chats::sweep_acp_journals(path)
 }
 
 fn write_records_to<'a>(

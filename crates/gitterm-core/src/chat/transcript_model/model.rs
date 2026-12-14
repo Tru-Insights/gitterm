@@ -1646,7 +1646,7 @@ impl ChatModel {
                 changed.push(self.note(RowKind::Status, scope, text));
             }
             // The unchanged Error that follows carries the visible text.
-            HarnessEvent::SettingRejected { .. } => {}
+            HarnessEvent::SettingRejected { .. } | HarnessEvent::ReadOnly { .. } => {}
         }
     }
     /// A turn ended, its process exited or the conversation reset: the

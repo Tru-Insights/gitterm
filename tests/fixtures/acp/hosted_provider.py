@@ -2,12 +2,16 @@
 import json
 import os
 import sys
+import subprocess
 import time
 from pathlib import Path
 
 cwd = Path.cwd()
 with (cwd / "launches").open("a") as log:
     log.write(f"{os.getpid()} {os.getppid()}\n")
+if (cwd / "spawn-descendant").exists():
+    descendant = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL)
+    (cwd / "descendant").write_text(str(descendant.pid))
 
 
 def emit(**frame):
@@ -24,6 +28,9 @@ sid = "fixture-acp-session"
 for line in sys.stdin:
     frame = json.loads(line)
     method = frame.get("method")
+    if method:
+        with (cwd / "methods").open("a") as log:
+            log.write(f"{method}\n")
     params = frame.get("params", {})
     result = {}
     if method == "initialize":
@@ -39,6 +46,10 @@ for line in sys.stdin:
             {"id": "plan", "name": "Plan"},
         ]}}
     elif method == "session/new":
+        if (cwd / "pause-new-session").exists():
+            (cwd / "new-session-entered").touch()
+            while (cwd / "pause-new-session").exists():
+                time.sleep(0.1)
         result = {"sessionId": sid, "modes": {"currentModeId": "default", "availableModes": [
             {"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"},
         ]}}
@@ -50,6 +61,9 @@ for line in sys.stdin:
                 if not (cwd / "pause-prompt").exists():
                     break
                 time.sleep(0.1)
+        if params["prompt"] == [{"type": "text", "text": "delegation result once"}]:
+            emit(id=frame["id"], result={"stopReason": "end_turn"})
+            continue
         emit(method="session/request_permission", id=900, params={
             "sessionId": sid,
             "toolCall": {"toolCallId": "fixture-tool", "title": "Fixture tool", "kind": "execute"},

@@ -500,6 +500,7 @@ pub(crate) struct ChatPane {
     saved: SavedChat,
     acp_visible: tokio::sync::watch::Sender<bool>,
     acp_attention_owner: Option<gpui::EntityId>,
+    acp_read_only: Option<String>,
     view: Entity<ChatView>,
     pending: Vec<Update>,
     shutdown: Arc<RuntimeShutdown>,
@@ -684,6 +685,7 @@ impl ChatPane {
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
             acp_attention_owner: None,
+            acp_read_only: None,
             view,
             pending: vec![],
             shutdown,
@@ -824,6 +826,9 @@ impl ChatPane {
         host: Option<&crate::task_host::TaskHostOwner>,
         cx: &mut Context<Self>,
     ) -> Receipt {
+        if let Some(reason) = &self.acp_read_only {
+            return Receipt::rejected(reason.clone());
+        }
         if self.defaults_loading {
             return Receipt::rejected("Chat settings are still loading");
         }
@@ -1212,6 +1217,7 @@ impl ChatPane {
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
             acp_attention_owner: None,
+            acp_read_only: None,
             view,
             pending: vec![],
             shutdown,
@@ -1424,7 +1430,9 @@ impl ChatPane {
             self.host_delivery_closing = false;
             return;
         }
-        self.cleanup_turn_snapshots(cx);
+        if self.acp_read_only.is_none() {
+            self.cleanup_turn_snapshots(cx);
+        }
         self.view.update(cx, |view, cx| {
             view.set_read_only(Some("Chat closed".into()), cx)
         });
@@ -1867,8 +1875,10 @@ impl ChatPane {
             });
         })
         .detach();
-        let view = self.view.clone();
-        cx.defer(move |cx| view.update(cx, |view, cx| view.set_read_only(None, cx)));
+        if self.acp_read_only.is_none() {
+            let view = self.view.clone();
+            cx.defer(move |cx| view.update(cx, |view, cx| view.set_read_only(None, cx)));
+        }
     }
 }
 
