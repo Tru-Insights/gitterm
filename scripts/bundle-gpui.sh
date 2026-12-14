@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stage 0 has its own executable and bundle; never install over GitTerm V6.
+# Build the macOS desktop and its companion agent into a signed app.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -10,7 +10,7 @@ if [ "$(uname -s)" != Darwin ]; then
     exit 1
 fi
 TARGET_DIR="${CARGO_TARGET_DIR:-$PROJECT_DIR/gpui/target}"
-APP_DIR="$TARGET_DIR/GitTerm GPUI.app"
+DEST="$TARGET_DIR/GitTerm GPUI.app"
 VERSION=$(awk '/^\[package\]/{package=1; next} /^\[/{package=0} package && /^version = /{gsub(/"/, "", $3); print $3; exit}' gpui/Cargo.toml)
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" != 0.0.0 ]] || {
     echo "gpui/Cargo.toml must have a non-placeholder package version" >&2
@@ -29,6 +29,10 @@ AGENT_TARGET_DIR="$PROJECT_DIR/target"
 AGENT_VERSION=$(awk '/^version = /{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)
 GITTERM_V6_AGENT_BUILD_VERSION="$AGENT_VERSION+$(git show -s --format=%ct HEAD).$(git rev-parse --short HEAD)" \
     CARGO_TARGET_DIR="$AGENT_TARGET_DIR" nice -n 19 "$SCRIPT_DIR/cargo.sh" build --release --locked --bin gitterm-v6-agent -j 4
+# Stage a fresh bundle so a rebuild cannot ship obsolete executables.
+STAGE=$(mktemp -d "$TARGET_DIR/.gitterm-gpui-bundle.XXXXXX")
+trap 'rm -rf -- "$STAGE"' EXIT
+APP_DIR="$STAGE/GitTerm GPUI.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$TARGET_DIR/release/gitterm-gpui" "$APP_DIR/Contents/MacOS/gitterm-gpui"
 cp "$AGENT_TARGET_DIR/release/gitterm-v6-agent" "$APP_DIR/Contents/MacOS/gitterm-v6-agent"
@@ -55,4 +59,6 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 PLIST
 codesign --force --deep -s - "$APP_DIR"
 "$SCRIPT_DIR/verify-gpui-bundle.sh" "$APP_DIR"
-echo "App bundle created at: $APP_DIR"
+rm -rf -- "$DEST"
+mv -- "$APP_DIR" "$DEST"
+echo "App bundle created at: $DEST"

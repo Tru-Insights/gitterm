@@ -1,5 +1,5 @@
-//! Blocking macOS cutover check. Keep the returned lease through the final
-//! source read and destination activation.
+//! Blocking macOS Iced exit and migration checks. Keep the migration lease
+//! through the final source read and destination activation.
 use gitterm_core::{
     atomic_file::write_atomically,
     codex_exec::{Libproc, Processes},
@@ -146,6 +146,112 @@ trait Inventory {
     fn request_quit(&self, process: &Process, owner: Owner) -> Result<(), String>;
 }
 
+/// Prove that no Iced executable is running, without contacting processes
+/// or opening a legacy state root.
+pub fn ensure_not_running() -> Result<(), String> {
+    ensure_not_running_with(&System)
+}
+
+fn ensure_not_running_with(system: &impl Inventory) -> Result<(), String> {
+    if let Some(process) = system.processes()?.iter().find(|process| process.is_iced()) {
+        return Err(format!("Iced PID {} is still running", process.pid));
+    }
+    Ok(())
+}
+
+/// Wait for a normal Iced exit before installing on macOS. A GPUI or agent
+/// process can keep its locks and listeners. Only the data migration takes an
+/// exclusive lease and verifies the shutdown receipt and remaining workers.
+pub fn quit_for_install(source: &Path) -> Result<(), String> {
+    quit_for_install_with(source, &System, WAIT_FOR_EXIT)
+}
+
+fn quit_for_install_with(
+    source: &Path,
+    system: &impl Inventory,
+    timeout: Duration,
+) -> Result<(), String> {
+    fn quit(source: &Path, system: &impl Inventory, timeout: Duration) -> Result<(), String> {
+        let before = system.processes()?;
+        let mut iced = before.iter().filter(|process| process.is_iced());
+        if let Some(process) = iced.next() {
+            let source = state_lock::resolve_root(source)
+                .map_err(|error| format!("resolve legacy root {}: {error}", source.display()))?;
+            let (owner, _) = verify_owner(&source, system, process, iced.next())?;
+            request_normal_quit(system, process, owner, timeout)?;
+            ensure_not_running_with(system)?;
+        }
+        Ok(())
+    }
+
+    quit(source, system, timeout).map_err(|reason| {
+        format!("Iced retirement is blocked. {reason}. Quit GitTerm V6 normally and retry the installer.")
+    })
+}
+
+fn verify_owner(
+    source: &Path,
+    system: &impl Inventory,
+    process: &Process,
+    other: Option<&Process>,
+) -> Result<(Owner, Option<Shutdown>), String> {
+    let owner = Owner::current(process.pid)?
+        .ok_or_else(|| format!("Iced PID {} exited during discovery", process.pid))?;
+    if let Some(other) = other {
+        return Err(format!(
+            "multiple Iced processes (PIDs {} and {}); quit them normally",
+            process.pid, other.pid
+        ));
+    }
+    // SAFETY: getuid only reads the calling process's UID.
+    let own_uid = unsafe { libc::getuid() };
+    if process.uid != own_uid {
+        return Err(format!(
+            "Iced PID {} belongs to UID {}",
+            process.pid, process.uid
+        ));
+    }
+    let record = read_record::<Shutdown>(&source.join(SHUTDOWN)).map_err(|error| {
+        format!(
+            "could not verify source ownership for Iced PID {}: {error}",
+            owner.pid
+        )
+    })?;
+    let known = record.as_ref().is_some_and(|record| record.owner == owner);
+    if !known
+        && !system
+            .holders(&source.join(state_lock::LOCK_FILE))
+            .map_err(|error| {
+                format!(
+                    "could not verify lock owner for Iced PID {}: {error}",
+                    owner.pid
+                )
+            })?
+            .contains(&owner.pid)
+    {
+        return Err(format!(
+            "Iced PID {} has an unverified source root; quit it normally",
+            owner.pid
+        ));
+    }
+    Ok((owner, record))
+}
+
+fn request_normal_quit(
+    system: &impl Inventory,
+    process: &Process,
+    owner: Owner,
+    timeout: Duration,
+) -> Result<(), String> {
+    system.request_quit(process, owner).map_err(|error| {
+        format!(
+            "could not request normal Quit from Iced PID {}: {error}; quit it from its menu",
+            owner.pid
+        )
+    })?;
+    wait_for_exit(owner, timeout)
+}
+
 fn acquire_with(
     source: &Path,
     system: &impl Inventory,
@@ -180,35 +286,7 @@ fn acquire_with(
     let before = system.processes()?;
     let mut iced = before.iter().filter(|process| process.is_iced());
     if let Some(process) = iced.next() {
-        let owner = Owner::current(process.pid)?
-            .ok_or_else(|| format!("Iced PID {} exited during discovery", process.pid))?;
-        if let Some(other) = iced.next() {
-            return Err(format!(
-                "multiple Iced processes (PIDs {} and {}); quit them normally",
-                process.pid, other.pid
-            ));
-        }
-        // SAFETY: getuid only reads the calling process's UID.
-        let own_uid = unsafe { libc::getuid() };
-        if process.uid != own_uid {
-            return Err(format!(
-                "Iced PID {} belongs to UID {}",
-                process.pid, process.uid
-            ));
-        }
-        let record = read_record::<Shutdown>(&source.join(SHUTDOWN))?;
-        let known = record.as_ref().is_some_and(|record| record.owner == owner);
-        if !known
-            && !system
-                .holders(&source.join(state_lock::LOCK_FILE))?
-                .contains(&owner.pid)
-        {
-            return Err(format!(
-                "Iced PID {} has an unverified source root; quit it normally",
-                owner.pid
-            ));
-        }
-
+        let (owner, record) = verify_owner(&source, system, process, iced.next())?;
         let mut request: QuitRequest = read_record(&request_path)?.unwrap_or_default();
         for child in descendants(&before, owner.pid) {
             if let Some(identity) = Owner::current(child)? {
@@ -227,13 +305,7 @@ fn acquire_with(
         // Persist before requesting Quit so retries retain any receipt and
         // worker evidence observed while the app was running.
         write_record(&request_path, &request)?;
-        system.request_quit(process, owner).map_err(|error| {
-            format!(
-                "could not request normal Quit from Iced PID {}: {error}; quit it from its menu",
-                owner.pid
-            )
-        })?;
-        wait_for_exit(owner, timeout)?;
+        request_normal_quit(system, process, owner, timeout)?;
     }
 
     let state = lock(&source, state_lock::LOCK_FILE, system)?;
@@ -1002,6 +1074,55 @@ mod tests {
         }
         drop(lease);
         assert!(StateLock::acquire(root.path()).is_ok());
+    }
+
+    #[test]
+    fn process_probe_keeps_live_iced_running() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn_iced(root.path(), false);
+        let pid = fixture.owner.unwrap().pid;
+        let error = ensure_not_running_with(&fixture).unwrap_err();
+        assert_eq!(error, format!("Iced PID {pid} is still running"));
+        assert!(fixture
+            .child
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
+        assert!(!root.path().join("workspaces.json").exists());
+        fixture.finish();
+        ensure_not_running_with(&fixture).unwrap();
+    }
+
+    #[test]
+    fn installer_requests_normal_quit_without_taking_migration_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn_iced(root.path(), false);
+        quit_for_install_with(root.path(), &fixture, Duration::from_secs(2)).unwrap();
+        fixture.finish();
+        assert!(root.path().join("workspaces.json").is_file());
+        assert!(StateLock::acquire(root.path()).is_ok());
+        assert!(!root.path().join(GATE_LOCK).exists());
+        assert!(!root.path().join(REQUEST).exists());
+    }
+
+    #[test]
+    fn installer_reports_a_stalled_iced_owner_and_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::spawn(root.path());
+        fixture.stall_quit.set(true);
+
+        let error = quit_for_install_with(root.path(), &fixture, Duration::ZERO).unwrap_err();
+        let owner = fixture.owner.unwrap();
+        assert!(
+            error.contains(&format!("Iced PID {} has not exited", owner.pid)),
+            "{error}"
+        );
+        assert!(error.contains("retry the installer"), "{error}");
+        assert_eq!(Owner::current(owner.pid).unwrap(), Some(owner));
+        assert!(!root.path().join(REQUEST).exists());
     }
 
     #[test]

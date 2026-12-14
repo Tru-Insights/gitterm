@@ -80,10 +80,10 @@ Code:
 
 ## Runtime Profiling
 
-Run with:
+For an isolated profiling run against the retained Iced baseline:
 
 ```bash
-GITTERM_PERF=1 cargo run --features excalidraw
+GITTERM_V6_CONFIG_DIR="$(mktemp -d)" GITTERM_PERF=1 cargo run --bin gitterm-v6 --features excalidraw
 ```
 
 Useful log groups:

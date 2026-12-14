@@ -36,7 +36,7 @@ jobs:
         version: "17"
 
     - name: Build
-      run: cargo build --release --features stt --verbose
+      run: cargo build --release --bin gitterm-v6 --features stt --verbose
       env:
         RUST_BACKTRACE: 1
 

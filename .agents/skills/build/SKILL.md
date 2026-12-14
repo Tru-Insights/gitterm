@@ -2,7 +2,7 @@
 name: build
 description: "Build gitterm-v6 with its configured command and fix build failures."
 ---
-<!-- agent-kit:managed v0.2.2 sha256:dca40dfa669165cdedb649704a6fc3b6d4dca1db973966ba87e6b43df74e260f -->
+<!-- agent-kit:managed v0.2.2 sha256:d251798a38b92e27e5ac59acbe5a7a07562e47954ba82f9e2582c59eab9c96ae -->
 # Build
 
 1. Run the build:
@@ -29,19 +29,19 @@ shipping has more flags and a bundle step.
 
 | Need                  | Command                                           |
 |-----------------------|---------------------------------------------------|
-| Dev loop              | `cargo run`                                       |
-| Quick debug build     | `cargo build`                                     |
-| Release binary        | `cargo build --release`                           |
-| Ship macOS .app       | `./scripts/bundle.sh`                             |
-| Install bundle        | `cp -r 'target/GitTerm V6.app' /Applications/`    |
-| Launch installed app  | `open '/Applications/GitTerm V6.app'`             |
+| Agent CLI | `scripts/cargo.sh run -- --help` |
+| GPUI Preview | `scripts/cargo.sh run --manifest-path gpui/Cargo.toml -- --preview` |
+| Root baseline build | `cargo build` |
+| Ship macOS .app | `scripts/bundle.sh` |
+| Install bundle | `scripts/install-gpui.sh 'gpui/target/GitTerm GPUI.app'` |
+| Launch installed app | `open "$HOME/Applications/GitTerm GPUI.app"` |
 
 #### Feature Flags
 
 - `stt` — voice (whisper-rs + cpal). Enabled by default.
 - `excalidraw` — diagram viewer surface. Optional. Off by default.
 
-`./scripts/bundle.sh` builds with both (`stt excalidraw`).
+The macOS bundler builds GPUI with `stt` and includes the agent.
 
 #### Before triggering GitHub Actions CI
 
@@ -58,8 +58,6 @@ git push origin master          # if it's not
 
 #### Output Locations
 
-- `cargo build` → `target/debug/gitterm-v6`
-- `cargo build --release` → `target/release/gitterm-v6`
-- `./scripts/bundle.sh` → `target/GitTerm V6.app` (custom bundle, multi-instance launcher)
-- `cargo bundle --release` → `target/release/bundle/osx/GitTerm V6.app`
-  (cargo-bundle crate output; use `bundle.sh` instead for the multi-instance launcher)
+- `cargo build` builds the root debug targets, including the agent and the retained Iced baseline.
+- `scripts/bundle.sh` writes `GitTerm GPUI.app` to `gpui/target/` or `CARGO_TARGET_DIR`.
+- Legacy Windows and Linux release builds select `--bin gitterm-v6` explicitly.
