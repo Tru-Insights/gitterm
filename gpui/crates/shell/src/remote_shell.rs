@@ -2370,7 +2370,12 @@ mod connect_tests {
                 active_tab: None,
             },
         );
-        assert!(result.err().unwrap().contains("changed before saving"));
+        assert!(
+            result
+                .map(drop)
+                .unwrap_err()
+                .contains("changed before saving")
+        );
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 

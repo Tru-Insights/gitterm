@@ -679,7 +679,7 @@ fn iced_mutation_input_fixture_preserves_control_normalization_and_errors() {
         let result =
             app.pending_task_from_control(request, receiver.try_recv().unwrap().reply, None);
         if let Some(error) = case["error"].as_str() {
-            assert_eq!(result.err().unwrap(), error);
+            assert_eq!(result.map(drop).unwrap_err(), error);
         } else {
             let pending = result.unwrap();
             assert_eq!(pending.title, case["title_out"]);

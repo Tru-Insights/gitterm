@@ -813,8 +813,8 @@ mod tests {
             ..Default::default()
         });
         let error = admit_with_progress(&root, &prefs, &backups, Some(&progress))
-            .err()
-            .unwrap();
+            .map(drop)
+            .unwrap_err();
         assert!(format!("{error:#}").contains("cancelled"));
         assert!(!prefs.exists());
         assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 0);
@@ -869,7 +869,7 @@ mod tests {
         if std::env::var_os("GITTERM_GPUI_INVALID_LIVE_TEST").is_none() {
             return;
         }
-        let error = prepare().err().unwrap().to_string();
+        let error = prepare().map(drop).unwrap_err().to_string();
         assert!(error.contains("non-empty absolute path"), "{error}");
         let home = dirs::home_dir().unwrap();
         assert!(!home.join(".config").exists());
@@ -920,7 +920,10 @@ mod tests {
         let backups = temp.path().join("backups");
         let path = root.join("workspaces.json");
         std::fs::create_dir(&path).unwrap();
-        let error = admit(&root, &prefs, &backups).err().unwrap().to_string();
+        let error = admit(&root, &prefs, &backups)
+            .map(drop)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("workspaces refused"), "{error}");
         assert!(!prefs.exists());
         assert!(!backups.exists());
@@ -996,7 +999,10 @@ mod tests {
         let before = std::fs::read_dir(&root).unwrap().count();
         let prefs = temp.path().join("gpui/live-activation.json");
         let backups = temp.path().join("backups");
-        let error = admit(&root, &prefs, &backups).err().unwrap().to_string();
+        let error = admit(&root, &prefs, &backups)
+            .map(drop)
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("already in use") && error.contains(root.to_str().unwrap()),
             "{error}"

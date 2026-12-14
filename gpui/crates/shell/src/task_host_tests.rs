@@ -614,8 +614,8 @@ fn second_process_host_on_same_root_refused(cx: &mut TestAppContext) {
     // A second lock handle is a separate open file: flock refuses it, as it
     // would another process.
     let error = HostLock::acquire(fixture.roots.root())
-        .err()
-        .unwrap()
+        .map(drop)
+        .unwrap_err()
         .to_string();
     assert!(error.contains("already in use"), "{error}");
     // A second host fails before seeding or binding anything.
@@ -623,8 +623,8 @@ fn second_process_host_on_same_root_refused(cx: &mut TestAppContext) {
     let (config, _) = fixture.config();
     let error = cx
         .update(|cx| TaskHostOwner::start(config, cx))
-        .err()
-        .unwrap()
+        .map(drop)
+        .unwrap_err()
         .to_string();
     assert!(error.contains("already in use"), "{error}");
     assert_eq!(std::fs::read(fixture.copy()).unwrap(), seeded);

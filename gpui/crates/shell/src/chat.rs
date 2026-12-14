@@ -2471,13 +2471,13 @@ impl Render for ChatPane {
                 )
             }))
             .child(div().flex_1().min_h_0().child(self.view.clone()))
-            .children(self.resume_error.as_ref().map(|_| {
+            .children(self.resume_error.as_deref().map(|reason| {
                 div()
                     .id("resume-failure-recovery")
                     .debug_selector(|| "resume-failure-recovery".into())
                     .p_2()
-                    .child(match self.resume_error.as_deref() {
-                        Some(gitterm_core::remote::phone::claude_chats::UNCONFIRMED_LAUNCH) => {
+                    .child(match (reason, legacy_resume_retry_label(reason)) {
+                        (gitterm_core::remote::phone::claude_chats::UNCONFIRMED_LAUNCH, _) => {
                             gpui_component::button::Button::new("discard-unconfirmed-launch")
                                 .label("Discard unconfirmed launch")
                                 .on_click(
@@ -2486,9 +2486,9 @@ impl Render for ChatPane {
                                     }),
                                 )
                         }
-                        Some(gitterm_core::remote::phone::claude_chats::ICED_RESUME_BLOCKED) => {
+                        (_, Some(label)) => {
                             gpui_component::button::Button::new("retry-legacy-resume")
-                                .label("Retry after closing Iced")
+                                .label(label)
                                 .on_click(
                                     cx.listener(|pane, _, _, cx| pane.retry_legacy_resume(cx)),
                                 )
@@ -2501,6 +2501,27 @@ impl Render for ChatPane {
             }))
     }
 }
+fn legacy_resume_retry_label(reason: &str) -> Option<&'static str> {
+    use gitterm_core::remote::phone::claude_chats::{ICED_PROBE_FAILED, ICED_RESUME_BLOCKED};
+    match reason {
+        ICED_RESUME_BLOCKED => Some("Retry after closing Iced"),
+        ICED_PROBE_FAILED => Some("Retry"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn iced_probe_failures_have_the_legacy_resume_retry_action() {
+    use gitterm_core::remote::phone::claude_chats::{ICED_PROBE_FAILED, ICED_RESUME_BLOCKED};
+    assert_eq!(legacy_resume_retry_label(ICED_PROBE_FAILED), Some("Retry"));
+    assert_eq!(
+        legacy_resume_retry_label(ICED_RESUME_BLOCKED),
+        Some("Retry after closing Iced")
+    );
+    assert_eq!(legacy_resume_retry_label("other resume error"), None);
+}
+
 fn dismiss_gate(live: bool) -> gitterm_gpui_chat::interactions::DismissGate {
     Rc::new(move |request, cx| {
         if live {

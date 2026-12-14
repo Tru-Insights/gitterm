@@ -327,7 +327,7 @@ impl AgentPhoneHost {
         for workspace in agent_workspaces(&workspaces) {
             let row = json!({"id": workspace.name, "name": workspace.name});
             ordered.push(row.clone());
-            admitted.insert(workspace.name.as_str(), (workspace, row.clone()));
+            admitted.insert(workspace.name.as_str(), row.clone());
             for tab in &workspace.tabs {
                 let Some(id) = &tab.chat_session_id else {
                     continue;
@@ -346,12 +346,9 @@ impl AgentPhoneHost {
             .list()
             .into_iter()
             .filter(|chat| {
-                let Some((workspace, row)) = admitted.get(chat.workspace.as_str()) else {
+                let Some(row) = admitted.get(chat.workspace.as_str()) else {
                     return false;
                 };
-                if workspace_cwd(&chat.cwd, &workspace.dir, &workspace.repos).is_err() {
-                    return false;
-                }
                 by_chat.insert(chat.chat_id.clone(), row.clone());
                 if let Some(id) = &chat.claude_session_id {
                     // Runtime ownership wins over an older saved tab identity.
@@ -613,13 +610,7 @@ impl PhoneHost for AgentPhoneHost {
         let mut matching = workspaces
             .iter()
             .filter(|workspace| workspace.name == chat.workspace());
-        matching.next().is_some_and(|workspace| {
-            matching.next().is_none()
-                && chat
-                    .cwd()
-                    .to_str()
-                    .is_some_and(|cwd| workspace_cwd(cwd, &workspace.dir, &workspace.repos).is_ok())
-        })
+        matching.next().is_some() && matching.next().is_none()
     }
 }
 
@@ -772,9 +763,13 @@ mod tests {
             json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}, {"id":"Disabled", "name":"Disabled"}])
         );
         let running = listing["running"].as_array().unwrap();
-        assert_eq!(running.len(), 2);
-        assert!(host.attach("owner-outside", None).is_none());
-        for (chat, workspace) in [("running", "Second"), ("hidden", "Disabled")] {
+        assert_eq!(running.len(), 3);
+        assert!(host.attach("owner-outside", None).is_some());
+        for (chat, workspace) in [
+            ("running", "Second"),
+            ("hidden", "Disabled"),
+            ("owner-outside", "First"),
+        ] {
             assert!(running
                 .iter()
                 .any(|row| { row["chat_id"] == chat && row["workspace"]["id"] == workspace }));

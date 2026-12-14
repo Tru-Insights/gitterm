@@ -168,7 +168,7 @@ impl GitTermAgentService {
                     if cwd != start.cwd {
                         return Err(Status::permission_denied("registered checkout has moved"));
                     }
-                    let _lock = host.admit_legacy_resume(&id, root)?;
+                    host.admit_legacy_resume(&id, root)?;
                     return service
                         .claude_chats
                         .open_reserved(&id, after, true, true)
@@ -189,7 +189,8 @@ impl GitTermAgentService {
             };
             if start.workspace_uid.is_some() {
                 super::local_host::validate_start(&start, true)?;
-                host.open_durable(start, after, None, true, root).map(Some)
+                host.open_durable(start, after, None, true, root, false)
+                    .map(Some)
             } else {
                 host.start_saved(start, after).map(Some)
             }
@@ -523,6 +524,7 @@ impl GitTermAgentService {
                     snapshots,
                     service.preview_session.is_none(),
                     root,
+                    local,
                 )
         })
         .await
@@ -1385,7 +1387,7 @@ impl GitTermAgent for GitTermAgentService {
                             };
                             host.restore_missing(&id)?;
                             if let Some(root) = root {
-                                let _lock = host.admit_legacy_resume(&id, root)?;
+                                host.admit_legacy_resume(&id, root)?;
                             }
                             if let (Some(chat), Some(snapshots)) =
                                 (service.claude_chats.get(&id), snapshots)
@@ -2252,7 +2254,7 @@ pub async fn serve_claude_preview(
         root,
         ProtectedRoots::new(&home, overrides)?,
     )?);
-    if preview.root() != root {
+    if root.canonicalize()? != preview.root() {
         return Err("Preview root is aliased".into());
     }
     let program = crate::harness::claude::resolve_claude_program()?;
@@ -2261,7 +2263,7 @@ pub async fn serve_claude_preview(
         &program,
     )?);
     provider.validate_workspace(cwd)?;
-    let base = root.join("agents").join(&workspace_uid);
+    let base = preview.root().join("agents").join(&workspace_uid);
     let catalog = base.join("desktop");
     let records = base.join("service");
     preview.create_private_dir(&catalog)?;
@@ -3425,6 +3427,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_clear_rekeys_the_saved_identity_and_resumes_it() {
+        use gitterm_core::harness::claude_parser::{ClaudeFrameParser, ParsedFrame};
+
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let mut start = registered_open(root.path().to_str().unwrap(), "gpui-123-456");
+        let (commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("own-token"),
+        )
+        .await
+        .unwrap();
+        let id = next_message(&mut stream).await.opened.unwrap().chat_id;
+        let events = spawned.lock().unwrap()[0].0.clone();
+        let old = chat_ready("8fec40ae-906b-44f5-a4cd-79998aaa33f1");
+        events.send(old.clone()).unwrap();
+        assert_eq!(event_of(&next_message(&mut stream).await), old);
+
+        let mut parser = ClaudeFrameParser::new();
+        let mut types = Vec::new();
+        for line in include_str!("../../tests/fixtures/claude/turn_clear.jsonl").lines() {
+            for frame in parser.parse_line(line) {
+                if let ParsedFrame::Event(event) = frame {
+                    events.send(event.clone()).unwrap();
+                    assert_eq!(event_of(&next_message(&mut stream).await), event);
+                    types.push(event);
+                }
+            }
+        }
+        assert!(matches!(
+            types.first(),
+            Some(HarnessEvent::ConversationReset { .. })
+        ));
+        assert!(matches!(
+            types.last(),
+            Some(HarnessEvent::TurnCompleted { .. })
+        ));
+        let replacement = "212e1a1e-350e-4933-97c9-dbb15c62178a";
+        assert_eq!(
+            saved_chat_records(root.path())[0]["start"]["resume"],
+            replacement
+        );
+        assert!(spawned.lock().unwrap()[0].1.try_recv().is_err());
+
+        events
+            .send(HarnessEvent::ProcessExited { code: Some(0) })
+            .unwrap();
+        wait_for_chat_exit(&registry, &id).await;
+        drop(commands);
+        drop(stream);
+        start["resume"] = replacement.into();
+        let (_commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("own-token"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_message(&mut stream).await.opened.unwrap().chat_id, id);
+        assert_eq!(
+            spawned.lock().unwrap()[1].2.resume.as_deref(),
+            Some(replacement)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_resume_rejects_an_attached_duplicate_then_rebinds_the_orphan() {
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let catalog = root.path().join("workspaces.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+        let mut other = document["workspaces"][0].clone();
+        let workspace = "10000000-0000-4000-8000-000000000003";
+        other["workspace_uid"] = workspace.into();
+        other["name"] = "Moved".into();
+        document["workspaces"].as_array_mut().unwrap().push(other);
+        std::fs::write(catalog, document.to_string()).unwrap();
+
+        let cwd = root.path().to_str().unwrap();
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let mut start = registered_open(cwd, "gpui-123-1");
+        start["resume"] = "shared-provider".into();
+        start["model"] = "sonnet".into();
+        let (commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("own-token"),
+        )
+        .await
+        .unwrap();
+        let old = next_message(&mut stream).await.opened.unwrap().chat_id;
+
+        let mut replacement = registered_open(cwd, "gpui-123-2");
+        replacement["workspace_uid"] = workspace.into();
+        replacement["resume"] = "shared-provider".into();
+        let open = attach_message("", None, &replacement.to_string());
+        let error = open_chat(&mut client, open.clone(), Some("own-token"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::AlreadyExists);
+        assert_eq!(error.message(), "This chat is already open in another tab");
+        assert_eq!(saved_chat_records(root.path())[0]["chat_id"], old);
+
+        drop(commands);
+        drop(stream);
+        wait_for_attached(&registry, 0).await;
+        let error = open_chat(&mut client, open.clone(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::AlreadyExists);
+
+        let (events, mut process_commands) = {
+            let mut launches = spawned.lock().unwrap();
+            (
+                launches[0].0.clone(),
+                std::mem::replace(&mut launches[0].1, tokio::sync::mpsc::unbounded_channel().1),
+            )
+        };
+        let reaped = async {
+            let command =
+                tokio::time::timeout(std::time::Duration::from_secs(5), process_commands.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(command, HarnessCommand::Shutdown);
+            events
+                .send(HarnessEvent::ProcessExited { code: Some(0) })
+                .unwrap();
+        };
+        let (opened, ()) = tokio::join!(open_chat(&mut client, open, Some("own-token")), reaped);
+        let (_commands, mut rebound) = opened.unwrap();
+        let id = next_message(&mut rebound).await.opened.unwrap().chat_id;
+        assert_ne!(id, old);
+        assert!(registry.get(&old).is_none());
+        let records = saved_chat_records(root.path());
+        assert_eq!(records.as_array().unwrap().len(), 1);
+        assert_eq!(records[0]["chat_id"], id);
+        assert_eq!(records[0]["start"]["session_uid"], "gpui-123-2");
+        assert_eq!(records[0]["start"]["workspace_uid"], workspace);
+        assert_eq!(records[0]["start"]["workspace"], "Moved");
+        assert_eq!(records[0]["start"]["resume"], "shared-provider");
+        let launches = spawned.lock().unwrap();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[1].2.resume.as_deref(), Some("shared-provider"));
+        assert_eq!(launches[1].2.model.as_deref(), Some("sonnet"));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn claude_chat_open_reserves_uid_and_retries_across_restart() {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().to_str().unwrap();
@@ -3882,8 +4037,8 @@ mod tests {
                 max_bytes: 1,
             }))
             .await
-            .err()
-            .expect("file read requires a host workspace");
+            .map(drop)
+            .expect_err("file read requires a host workspace");
         for error in [git, directory, terminal, read] {
             assert_eq!(error.code(), tonic::Code::FailedPrecondition);
             assert_eq!(error.message(), "This folder needs a workspace on Mini");

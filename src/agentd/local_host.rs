@@ -3,9 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-use super::claude_chats::{
-    Chat, ChatActivity, ChatAttachment, ClaudeChatRegistry, DeliveryAdmission,
-};
+use super::claude_chats::{ChatActivity, ChatAttachment, ClaudeChatRegistry, DeliveryAdmission};
 use super::mcp_proxy::{validate_hello, AppConnection, AppLink, McpProxy};
 use super::protocol::v6::{
     task_host_event, ChatRegistered, ChatState, ChatUnregistered, DeliveryResult, TaskHostDeliver,
@@ -20,6 +18,7 @@ use gitterm_core::remote::phone::claude_chats::{
     ChatEventWatcher, ChatMetadata, ICED_PROBE_FAILED, ICED_RESUME_BLOCKED, UNCONFIRMED_LAUNCH,
 };
 use gitterm_core::remote::phone::settings::{admit_start_mode, StartReceipt, StartSelection};
+#[cfg(any(not(target_os = "macos"), test))]
 use gitterm_core::state_lock::StateLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -137,21 +136,21 @@ fn prune_closed(closed: &mut HashMap<String, u64>, now: u64) -> bool {
     }
     closed.len() != before
 }
-fn legacy_resume_gate(root: &Path) -> (Option<&'static str>, Option<StateLock>) {
+fn legacy_resume_gate(root: &Path) -> Option<&'static str> {
     #[cfg(all(target_os = "macos", not(test)))]
-    let probe = crate::iced_retirement::probe_iced(root);
+    let probe = crate::iced_retirement::iced_running(root);
     // Tests model an Iced owner with an isolated lifetime lock. Platforms
     // without the retirement inventory also treat a busy lock conservatively.
     #[cfg(any(not(target_os = "macos"), test))]
     let probe = StateLock::try_acquire(root, gitterm_core::state_lock::LOCK_FILE)
-        .map(|lock| (lock.is_none(), lock))
+        .map(|lock| lock.is_none())
         .map_err(|error| error.to_string());
     match probe {
-        Ok((false, lock)) => (None, lock),
-        Ok((true, _)) => (Some(ICED_RESUME_BLOCKED), None),
+        Ok(false) => None,
+        Ok(true) => Some(ICED_RESUME_BLOCKED),
         Err(error) => {
             eprintln!("[agent] check Iced lifetime at {}: {error}", root.display());
-            (Some(ICED_PROBE_FAILED), None)
+            Some(ICED_PROBE_FAILED)
         }
     }
 }
@@ -714,112 +713,148 @@ impl LocalHost {
         self.start_recorded(start, after, false, local)
     }
 
+    // Run on a blocking worker: rebinding may wait for the detached provider to exit.
     #[allow(clippy::result_large_err)]
     pub(super) fn open_durable(
         &self,
-        start: RemoteClaudeChatStart,
+        mut start: RemoteClaudeChatStart,
         after: Option<u64>,
         snapshots: Option<ClaudeSnapshots>,
         launch: bool,
         iced_root: &Path,
+        local: bool,
     ) -> Result<ChatAttachment, Status> {
         let chats = self
             .chats
             .upgrade()
             .ok_or_else(|| Status::unavailable("agent shutting down"))?;
-        let link = self.link.lock().expect("task link poisoned");
-        let mut records = self.records.lock().expect("registry poisoned");
-        if self
-            .closed
-            .lock()
-            .expect("requested closes poisoned")
-            .contains_key(&start.session_uid)
-        {
-            return Err(Status::not_found("saved Claude chat was closed"));
-        }
-        if let Some(record) = records
-            .values_mut()
-            .find(|r| r.start.session_uid == start.session_uid && !r.is_phone_terminal())
-        {
-            let same_workspace = if record.is_durable() {
-                record.start.workspace_uid == start.workspace_uid
-            } else {
-                record.start.workspace == start.workspace
-            };
-            let same_checkout = if record.is_durable() {
-                record.start.cwd == start.cwd
-            } else {
-                super::server::canonical_dir(&record.start.cwd, "registered cwd")?
-                    == Path::new(&start.cwd)
-            };
-            if !record.start.persist
-                || !same_workspace
-                || !same_checkout
-                || start
-                    .resume
-                    .as_ref()
-                    .is_some_and(|resume| record.start.resume.as_ref() != Some(resume))
+        let (link, mut records, previous_id) = loop {
+            let link = self.link.lock().expect("task link poisoned");
+            let mut records = self.records.lock().expect("registry poisoned");
+            if self
+                .closed
+                .lock()
+                .expect("requested closes poisoned")
+                .contains_key(&start.session_uid)
             {
-                return Err(Status::already_exists(
-                    "session_uid already belongs to another Claude chat",
-                ));
+                return Err(Status::not_found("saved Claude chat was closed"));
             }
-            let id = record.chat_id.clone();
-            if !record.is_durable() {
-                if !record.is_confirmed() {
-                    return Err(Status::failed_precondition(
-                        "wait for the existing Claude launch to confirm",
+            if let Some(record) = records
+                .values_mut()
+                .find(|r| r.start.session_uid == start.session_uid && !r.is_phone_terminal())
+            {
+                let same_workspace = if record.is_durable() {
+                    record.start.workspace_uid == start.workspace_uid
+                } else {
+                    record.start.workspace == start.workspace
+                };
+                let same_checkout = if record.is_durable() {
+                    record.start.cwd == start.cwd
+                } else {
+                    super::server::canonical_dir(&record.start.cwd, "registered cwd")?
+                        == Path::new(&start.cwd)
+                };
+                if !record.start.persist
+                    || !same_workspace
+                    || !same_checkout
+                    || start
+                        .resume
+                        .as_ref()
+                        .is_some_and(|resume| record.start.resume.as_ref() != Some(resume))
+                {
+                    return Err(Status::already_exists(
+                        "session_uid already belongs to another Claude chat",
                     ));
                 }
-                let previous = record.clone();
-                record.start.workspace_uid = start.workspace_uid;
-                record.start.cwd = start.cwd;
-                if let Err(error) = self.write_records(&records) {
-                    records.insert(id, previous);
-                    return Err(Status::internal(error));
+                let id = record.chat_id.clone();
+                if !record.is_durable() {
+                    if !record.is_confirmed() {
+                        return Err(Status::failed_precondition(
+                            "wait for the existing Claude launch to confirm",
+                        ));
+                    }
+                    let previous = record.clone();
+                    record.start.workspace_uid = start.workspace_uid;
+                    record.start.cwd = start.cwd;
+                    if let Err(error) = self.write_records(&records) {
+                        records.insert(id, previous);
+                        return Err(Status::internal(error));
+                    }
+                    if let Some(chat) = chats.get(&id) {
+                        chat.require_durable_identity();
+                    }
                 }
-                if let Some(chat) = chats.get(&id) {
-                    chat.require_durable_identity();
+                drop(records);
+                drop(link);
+                self.restore_missing(&id)?;
+                self.admit_legacy_resume(&id, iced_root)?;
+                if let (Some(chat), Some(snapshots)) = (chats.get(&id), snapshots) {
+                    chat.set_snapshots(snapshots);
                 }
+                return chats
+                    .open_reserved(&id, after, true, launch)
+                    .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
             }
-            drop(records);
-            drop(link);
-            self.restore_missing(&id)?;
-            let _iced_lease = self.admit_legacy_resume(&id, iced_root)?;
-            if let (Some(chat), Some(snapshots)) = (chats.get(&id), snapshots) {
-                chat.set_snapshots(snapshots);
-            }
-            return chats
-                .open_reserved(&id, after, true, launch)
-                .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
-        }
 
-        if records.values().any(|record| {
-            record.start.session_uid == start.session_uid
-                && record.is_phone_terminal()
-                && !(record.start.resume.is_some() && record.start.resume == start.resume)
-        }) {
-            return Err(Status::already_exists(
-                "session_uid already belongs to a phone start",
-            ));
-        }
+            if records.values().any(|record| {
+                record.start.session_uid == start.session_uid
+                    && record.is_phone_terminal()
+                    && !(record.start.resume.is_some() && record.start.resume == start.resume)
+            }) {
+                return Err(Status::already_exists(
+                    "session_uid already belongs to a phone start",
+                ));
+            }
+            let previous_id = resumable_chat_id(&records, start.resume.as_deref());
+            if let Some(id) = &previous_id {
+                if !local {
+                    return Err(Status::already_exists(
+                        "Claude provider identity belongs to another registration",
+                    ));
+                }
+                if let Some(chat) = chats.get(id) {
+                    drop(records);
+                    drop(link);
+                    let detached = tokio::runtime::Handle::current()
+                        .block_on(chat.stop_for_rebind())
+                        .map_err(Status::unavailable)?;
+                    if !detached {
+                        return Err(Status::already_exists(
+                            "This chat is already open in another tab",
+                        ));
+                    }
+                    // Recheck ownership after exit. Another opener may have won the race.
+                    continue;
+                }
+            }
+            break (link, records, previous_id);
+        };
+        let previous = previous_id.as_ref().map(|id| records[id].clone());
         let legacy = start.resume.is_some();
-        if resumable_chat_id(&records, start.resume.as_deref()).is_some() {
-            return Err(Status::already_exists(
-                "Claude provider identity belongs to another registration",
-            ));
-        }
-        let (read_only, _iced_lock) = if legacy {
+        let read_only = if legacy && previous.as_ref().is_none_or(|r| r.legacy_pending) {
             legacy_resume_gate(iced_root)
         } else {
-            (None, None)
+            None
         };
+        if let Some(previous) = &previous {
+            start.model.clone_from(&previous.start.model);
+            start
+                .permission_mode
+                .clone_from(&previous.start.permission_mode);
+            start.effort.clone_from(&previous.start.effort);
+        }
         let legacy_pending = read_only.is_some();
         let allowed = self.owns_tasks() || !start.gitterm_tools || link.sender.is_none();
         let id = uuid::Uuid::new_v4().to_string();
         let mut config = self.config_at(&start, PathBuf::from(&start.cwd));
         config.snapshot_facts_dir = snapshots;
         let identity = metadata(&start);
+        if let Some(previous) = &previous {
+            records.remove(&previous.chat_id);
+            if let Some(terminal) = previous.phone_terminal() {
+                records.insert(terminal.chat_id.clone(), terminal);
+            }
+        }
         records.insert(
             id.clone(),
             Record {
@@ -834,42 +869,48 @@ impl LocalHost {
         );
         if let Err(error) = self.write_records(&records) {
             records.remove(&id);
+            if let Some(previous) = previous {
+                records.insert(previous.chat_id.clone(), previous);
+            }
             return Err(Status::internal(error));
         }
         if let Err(error) =
             chats.restore_registered(id.clone(), config, identity, allowed, read_only)
         {
             records.remove(&id);
+            if let Some(previous) = previous {
+                records.insert(previous.chat_id.clone(), previous);
+            }
             self.write_records(&records).map_err(Status::internal)?;
             return Err(Status::already_exists(error));
         }
+        // A replacement gets a new stream id so an in-flight attach authorized for
+        // the old workspace cannot use its old chat id to reach this registration.
+        let attachment = chats
+            .open_reserved(&id, after, false, false)
+            .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))?;
         drop(records);
         drop(link);
-        // Registration is durable before the provider can start.
-        let attachment = chats
-            .open_reserved(&id, after, false, launch)
-            .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))?;
+        if launch {
+            attachment.chat.request_launch();
+        }
         self.registered(&id);
         Ok(attachment)
     }
 
     #[allow(clippy::result_large_err)]
-    pub(super) fn admit_legacy_resume(
-        &self,
-        id: &str,
-        iced_root: &Path,
-    ) -> Result<Option<StateLock>, Status> {
+    pub(super) fn admit_legacy_resume(&self, id: &str, iced_root: &Path) -> Result<(), Status> {
         let mut records = self.records.lock().expect("registry poisoned");
         if !records.get(id).is_some_and(|record| record.legacy_pending) {
-            return Ok(None);
+            return Ok(());
         }
-        let (reason, lock) = legacy_resume_gate(iced_root);
+        let reason = legacy_resume_gate(iced_root);
         let chat = self.chats.upgrade().and_then(|chats| chats.get(id));
         if reason.is_some() {
             if let Some(chat) = chat {
                 chat.set_legacy_resume_reason(reason);
             }
-            return Ok(None);
+            return Ok(());
         }
         records
             .get_mut(id)
@@ -885,7 +926,7 @@ impl LocalHost {
         if let Some(chat) = chat {
             chat.set_legacy_resume_reason(None);
         }
-        Ok(lock)
+        Ok(())
     }
 
     pub(super) fn durable_start(&self, chat_id: &str) -> Option<RemoteClaudeChatStart> {
@@ -1460,27 +1501,27 @@ impl LocalHost {
     // Preserve the gRPC status code for the RPC boundary.
     #[allow(clippy::result_large_err)]
     pub fn deliver(self: &Arc<Self>, request: TaskHostDeliver) -> Result<(), Status> {
-        self.start_delivery(request, None, DeliveryAdmission::IdleOnly)
+        self.start_delivery(request, DeliveryAdmission::IdleOnly)
     }
 
-    pub(super) fn delivery_chat(&self, uid: &str) -> Option<Arc<Chat>> {
-        self.chats.upgrade()?.get(&self.delivery_chat_id(uid)?)
-    }
-
-    fn delivery_chat_id(&self, uid: &str) -> Option<String> {
-        self.records
-            .lock()
-            .expect("registry poisoned")
+    // A known target can be unavailable while its saved registration is read-only.
+    pub(super) fn delivery_target(&self, uid: &str) -> Option<(String, Option<ChatActivity>)> {
+        let records = self.records.lock().expect("registry poisoned");
+        let record = records
             .values()
-            .find(|r| r.start.session_uid == uid && r.start.gitterm_tools)
-            .map(|r| r.chat_id.clone())
+            .find(|record| record.start.session_uid == uid && record.start.gitterm_tools)?;
+        let activity = match self.chats.upgrade()?.get(&record.chat_id) {
+            Some(chat) => chat.delivery_activity(uid),
+            None if record.is_confirmed() && !record.legacy_pending => Some(ChatActivity::Idle),
+            None => None,
+        };
+        Some((record.chat_id.clone(), activity))
     }
 
     #[allow(clippy::result_large_err)]
     pub(super) fn start_delivery(
         self: &Arc<Self>,
         request: TaskHostDeliver,
-        chat: Option<Arc<Chat>>,
         admission: DeliveryAdmission,
     ) -> Result<(), Status> {
         if uuid::Uuid::parse_str(&request.id).is_err()
@@ -1503,6 +1544,8 @@ impl LocalHost {
             self.emit(task_host_event::Message::DeliveryResult(result));
             return Ok(());
         }
+        // Keep the chosen registration even if the tab is rebound before submission.
+        let chat_id = self.delivery_target(&request.session_uid).map(|(id, _)| id);
         link.deliveries.insert(
             request.id.clone(),
             LoggedDelivery {
@@ -1520,7 +1563,9 @@ impl LocalHost {
         drop(link);
         let host = self.clone();
         tokio::spawn(async move {
-            let mut result = host.deliver_inner(&request, chat, admission).await;
+            let mut result = host
+                .deliver_inner(&request, chat_id.as_deref(), admission)
+                .await;
             let mut link = host.link.lock().expect("task link poisoned");
             let row = link
                 .deliveries
@@ -1554,7 +1599,7 @@ impl LocalHost {
     async fn deliver_inner(
         &self,
         request: &TaskHostDeliver,
-        chat: Option<Arc<Chat>>,
+        chat_id: Option<&str>,
         admission: DeliveryAdmission,
     ) -> DeliveryResult {
         let failure = |detail: String| DeliveryResult {
@@ -1562,23 +1607,17 @@ impl LocalHost {
             status: "failed".into(),
             detail,
         };
-        let chat = match chat {
-            Some(chat) => chat,
-            None => {
-                let Some(chats) = self.chats.upgrade() else {
-                    return failure("agent shutting down".into());
-                };
-                let Some(id) = self.delivery_chat_id(&request.session_uid) else {
-                    return failure("unknown agent chat session_uid".into());
-                };
-                if let Err(e) = self.restore_missing(&id) {
-                    return failure(e.message().into());
-                }
-                let Some(chat) = chats.get(&id) else {
-                    return failure("chat is not running".into());
-                };
-                chat
-            }
+        let Some(chats) = self.chats.upgrade() else {
+            return failure("agent shutting down".into());
+        };
+        let Some(id) = chat_id else {
+            return failure("unknown agent chat session_uid".into());
+        };
+        if let Err(error) = self.restore_missing(id) {
+            return failure(error.message().into());
+        }
+        let Some(chat) = chats.get(id) else {
+            return failure("chat is not running".into());
         };
         let (held, receipt) = chat.deliver_with(
             crate::harness::UserPrompt {
@@ -1649,19 +1688,24 @@ fn metadata(start: &RemoteClaudeChatStart) -> ChatMetadata {
     }
 }
 impl ChatEventWatcher for LocalHost {
-    fn confirm_identity(&self, chat_id: &str, session_id: &str) -> Result<(), String> {
+    fn confirm_identity(
+        &self,
+        chat_id: &str,
+        session_id: &str,
+        after_reset: bool,
+    ) -> Result<(), String> {
         let mut rows = self.records.lock().expect("registry poisoned");
         let Some(record) = rows.get_mut(chat_id).filter(|record| record.is_durable()) else {
             return Ok(());
         };
-        record.recovery_required = true;
         super::server::validate_claude_session_id(session_id)
             .map_err(|error| error.message().to_owned())?;
+        record.recovery_required = true;
         if let Some(recorded) = &record.start.resume {
-            if recorded != session_id {
+            if recorded != session_id && !(after_reset && record.is_confirmed()) {
                 return Err("Claude reported an identity different from its registration".into());
             }
-            if record.is_confirmed() {
+            if recorded == session_id && record.is_confirmed() {
                 return Ok(());
             }
         }
@@ -3001,7 +3045,7 @@ mod tests {
         host.snapshot();
         host.ready().unwrap();
         assert_eq!(
-            host.register(hello(), tx).err().unwrap().message(),
+            host.register(hello(), tx).map(drop).unwrap_err().message(),
             "another GitTerm app is linked"
         );
         let attachment = host.start(start(root.path()), None, true).unwrap();
@@ -3516,6 +3560,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_provider_identity_does_not_mark_an_unconfirmed_row_for_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::default());
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let mut start = start(&root.path().canonicalize().unwrap());
+        start.workspace_uid = Some("10000000-0000-4000-8000-000000000002".into());
+        let attachment = host
+            .open_durable(start, None, None, false, root.path(), true)
+            .unwrap();
+        let id = &attachment.opened.chat_id;
+        assert!(host.confirm_identity(id, "../invalid", false).is_err());
+        assert!(!host.records.lock().unwrap()[id].recovery_required);
+        host.observe(id, &HarnessEvent::ProcessExited { code: None });
+        assert!(!host.records.lock().unwrap().contains_key(id));
+    }
+
+    #[tokio::test]
+    async fn durable_identity_only_changes_on_reset_and_cannot_claim_another_record() {
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::default());
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let mut first = start(&root.path().canonicalize().unwrap());
+        first.workspace_uid = Some("10000000-0000-4000-8000-000000000002".into());
+        first.resume = Some("first-id".into());
+        let mut second = first.clone();
+        second.session_uid = "gpui-123-2".into();
+        second.resume = Some("second-id".into());
+        let first = host
+            .open_durable(first, None, None, false, root.path(), true)
+            .unwrap();
+        let _second = host
+            .open_durable(second, None, None, false, root.path(), true)
+            .unwrap();
+        let id = &first.opened.chat_id;
+        assert!(host.confirm_identity(id, "unexpected-id", false).is_err());
+        assert!(host.confirm_identity(id, "second-id", true).is_err());
+        assert_eq!(
+            host.durable_start(id).unwrap().resume.as_deref(),
+            Some("first-id")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_restores_a_missing_agent_chat_and_writes_once() {
+        use crate::agentd::task_host::AgentDeliverySink;
+        use gitterm_core::task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus};
+
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        let mut start = start(&root.path().canonicalize().unwrap());
+        start.workspace_uid = Some("10000000-0000-4000-8000-000000000002".into());
+        start.resume = Some("saved-id".into());
+        let request = DeliveryRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_uid: start.session_uid.clone(),
+            prompt: "worker result".into(),
+        };
+        let iced = StateLock::acquire(root.path()).unwrap();
+        let blocked = host
+            .open_durable(start.clone(), None, None, true, root.path(), true)
+            .unwrap();
+        let id = blocked.opened.chat_id.clone();
+        let sink = AgentDeliverySink(Arc::downgrade(&host));
+        assert!(sink.chat_state(&request.session_uid).unwrap().is_none());
+        assert_eq!(
+            sink.deliver(request.clone()).await.unwrap(),
+            DeliveryStatus::Held
+        );
+        assert!(sink.receipt(&request.id).unwrap().is_none());
+        assert!(state.lock().unwrap().configs.is_empty());
+        drop(iced);
+        host.admit_legacy_resume(&id, root.path()).unwrap();
+        blocked.chat.send(HarnessCommand::Shutdown).unwrap();
+        drop(blocked);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chats.get(&id).is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(state.lock().unwrap().configs.is_empty());
+        assert!(!sink.chat_state(&request.session_uid).unwrap().unwrap().busy);
+
+        sink.deliver(request.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sink.receipt(&request.id).unwrap() != Some(DeliveryStatus::Delivered) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sink.deliver(request.clone()).await.unwrap(),
+            DeliveryStatus::Delivered
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.configs.len(), 1);
+        assert_eq!(state.configs[0].resume.as_deref(), Some("saved-id"));
+        assert!(
+            matches!(&state.commands[..], [HarnessCommand::SendUserMessage(prompt)] if prompt.id.as_ref() == Some(&request.id))
+        );
+    }
+
+    #[tokio::test]
     async fn delivered_ids_survive_restart_and_unknown_ids_are_never_resubmitted() {
         let root = tempfile::tempdir().unwrap();
         let state = Arc::new(Mutex::new(Spawned::default()));
@@ -3527,7 +3679,7 @@ mod tests {
         start.workspace_uid = Some("10000000-0000-4000-8000-000000000002".into());
         let session_uid = start.session_uid.clone();
         let _chat = host
-            .open_durable(start, None, None, true, root.path())
+            .open_durable(start, None, None, true, root.path(), true)
             .unwrap();
         event(
             &state,
@@ -3725,8 +3877,8 @@ mod tests {
         std::fs::write(&path, "malformed registry").unwrap();
         let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
         assert!(LocalHost::new(&chats, root.path(), "fixture".into())
-            .err()
-            .unwrap()
+            .map(drop)
+            .unwrap_err()
             .contains("invalid JSON"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "malformed registry");
     }

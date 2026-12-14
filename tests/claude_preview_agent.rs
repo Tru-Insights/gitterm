@@ -3,7 +3,7 @@
 use gitterm_core::{
     chat::types::{HarnessCommand, HarnessEvent},
     remote::{
-        preview_chat::{PreviewEndpoint, PreviewTools},
+        preview_chat::{PreviewStartup, PreviewTools},
         protocol::v6::{
             claude_chat_client_message::Message, git_term_agent_client::GitTermAgentClient,
             ClaudeChatAttach, ClaudeChatClientMessage, ListWorkspacesRequest,
@@ -80,7 +80,7 @@ esac
         fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
         Self {
             root,
-            cwd,
+            cwd: cwd.canonicalize().unwrap(),
             preview,
             provider,
         }
@@ -142,16 +142,35 @@ fn read_trace(dir: &Path, agent_pid: u32, names: &[&str]) {
 
 #[tokio::test]
 async fn preview_agent_owns_probes_launch_and_parent_shutdown() {
-    exercise(true).await;
+    exercise(PreviewFixture::new(true), true).await;
 }
 
 #[tokio::test]
 async fn preview_agent_signed_out_launches_zero_chats() {
-    exercise(false).await;
+    exercise(PreviewFixture::new(false), false).await;
 }
 
-async fn exercise(signed_in: bool) {
-    let fixture = PreviewFixture::new(signed_in);
+#[tokio::test]
+async fn preview_agent_accepts_a_symlinked_root() {
+    let mut fixture = PreviewFixture::new(true);
+    let alias = fixture.root.path().join("linked-preview");
+    std::os::unix::fs::symlink(&fixture.preview, &alias).unwrap();
+    fixture.preview = alias;
+    exercise(fixture, true).await;
+}
+
+#[tokio::test]
+async fn preview_agent_accepts_a_case_variant_on_case_insensitive_volumes() {
+    let mut fixture = PreviewFixture::new(true);
+    let alias = fixture.preview.with_file_name("PREVIEW");
+    if !alias.try_exists().unwrap() {
+        return;
+    }
+    fixture.preview = alias;
+    exercise(fixture, true).await;
+}
+
+async fn exercise(fixture: PreviewFixture, signed_in: bool) {
     let mut agent = fixture.serve();
     let agent_pid = agent.id().unwrap();
     let stdout = agent.stdout.take().unwrap();
@@ -167,8 +186,14 @@ async fn exercise(signed_in: bool) {
     .unwrap()
     .unwrap()
     .expect("Preview agent didn't announce readiness");
-    let endpoint: PreviewEndpoint = serde_json::from_str(&greeting).unwrap();
+    let endpoint = match serde_json::from_str::<PreviewStartup>(&greeting).unwrap() {
+        PreviewStartup::Ready(endpoint) => endpoint,
+        PreviewStartup::Failed { error } => panic!("Preview agent startup failed: {error}"),
+    };
     assert!(endpoint.addr.ip().is_loopback());
+    assert!(endpoint
+        .token_file
+        .starts_with(fixture.preview.canonicalize().unwrap()));
     let token = fs::read_to_string(endpoint.token_file).unwrap();
     let mut client = GitTermAgentClient::connect(format!("http://{}", endpoint.addr))
         .await
