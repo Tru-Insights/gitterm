@@ -59,6 +59,9 @@ impl LiveDelivery {
             .read_with(cx, |owner, _| owner.chats[&self.parent].clone())
     }
     fn result(&self, id: &str, cx: &mut TestAppContext) {
+        self.insert_result(self.completed_result(id), cx);
+    }
+    fn completed_result(&self, id: &str) -> Delegation {
         let mut d = worker_delegation(id, "worker", &format!("child-{id}"));
         d.parent.session_uid = self.parent.clone();
         d.parent.chat_session_id = Some("placeholder-chat".into());
@@ -76,7 +79,7 @@ impl LiveDelivery {
             findings: None,
             reviewed: None,
         });
-        self.insert_result(d, cx);
+        d
     }
     fn insert_result(&self, mut d: Delegation, cx: &mut TestAppContext) {
         let result = d.result.take().unwrap();
@@ -307,7 +310,7 @@ fn live_delivery_restores_unstarted_background_parent_without_selecting_it(
     if child("live_delivery_restores_unstarted_background_parent_without_selecting_it") {
         return;
     }
-    deliver_to_restored_unstarted_parent(false, false, cx);
+    deliver_to_restored_unstarted_parent(false, false, false, cx);
 }
 
 #[gpui::test]
@@ -316,7 +319,7 @@ fn live_card_send_launches_restored_unstarted_parent(cx: &mut TestAppContext) {
     if child("live_card_send_launches_restored_unstarted_parent") {
         return;
     }
-    deliver_to_restored_unstarted_parent(true, false, cx);
+    deliver_to_restored_unstarted_parent(true, false, false, cx);
 }
 
 #[gpui::test]
@@ -325,20 +328,34 @@ fn safe_mode_keeps_held_restored_parent_result_undelivered(cx: &mut TestAppConte
     if child("safe_mode_keeps_held_restored_parent_result_undelivered") {
         return;
     }
-    deliver_to_restored_unstarted_parent(false, true, cx);
+    deliver_to_restored_unstarted_parent(false, true, false, cx);
 }
 
-fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestAppContext) {
+#[gpui::test]
+fn closing_agent_pane_during_save_releases_delivery_reservations(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    if child("closing_agent_pane_during_save_releases_delivery_reservations") {
+        return;
+    }
+    deliver_to_restored_unstarted_parent(true, false, true, cx);
+}
+
+fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_save: bool, cx: &mut TestAppContext) {
     let mut d = LiveDelivery::new(cx);
-    d.result("background-restart", cx);
+    let mut result = d.completed_result("background-restart");
+    result.parent.chat_session_id = None;
+    result.parent.workspace = "Background".into();
+    d.insert_result(result, cx);
     // Persist two open chats, with a different chat selected in another workspace.
     let tab = |uid: &str| crate::chat::resume::tab(&d.git.repo, uid.into(), None);
     std::fs::write(
         d.fixture.iced.join("workspaces.json"),
         serde_json::to_vec(&json!({"active_workspace": 0, "workspaces": [
             {"name":"Selected", "abbrev":"S", "dir":d.git.repo, "color":"blue",
-             "active_tab":0, "tabs":[tab("selected-caller")]},
+             "workspace_uid":"51000000-0000-4000-8000-000000000001",
+             "active_tab":0, "tabs":[tab("gpui-510-1")]},
             {"name":"Background", "abbrev":"B", "dir":d.git.repo, "color":"green",
+             "workspace_uid":"51000000-0000-4000-8000-000000000002",
              "active_tab":0, "tabs":[tab(&d.parent)]}
         ]}))
         .unwrap(),
@@ -357,6 +374,8 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
         crate::chat::policy::install_live(services, cx).unwrap();
         cx.set_global(crate::task_host::GpuiTaskHost(d.owner.clone()));
     });
+    let desktop = d.owner.read_with(cx, |owner, _| owner.fixture_desktop());
+    cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
     let mut store = crate::preview::tests::guarded_store(&d.fixture.roots.root().join("shell"));
     let model = crate::workspace_config::load_iced_workspaces_from(&mut store, &d.fixture.iced);
     let layout = store.guard.as_ref().unwrap().preview().layout();
@@ -382,9 +401,26 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
         .expect("restored background parent must be registered before any selection");
     // Leave the restored pane unstarted. Delivery must launch it while the
     // task host is leased, then acknowledge only the accepted prompt.
-    let program = super::delivery_tests::fake_claude(d.fixture.iced.parent().unwrap());
-    let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin/claude");
+    let temporary = d.fixture.iced.parent().unwrap();
+    let program = super::delivery_tests::fake_claude(temporary);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let bin = home.join(".local/bin/claude");
     std::fs::copy(program, bin).unwrap();
+    let agent = crate::chat::agent_fixture::AgentFixture::start(&home, &d.fixture.iced, temporary);
+    let connect = |agent: &crate::chat::agent_fixture::AgentFixture, cx: &mut gpui::VisualTestContext| {
+        let config = agent.config.clone();
+        d.owner.update(cx, |owner, cx| owner.start_fixture_agent_link(config, cx));
+        let timeout = Instant::now() + Duration::from_secs(8);
+        while !cx.update(|_, cx| crate::local_agent::ready_binding(cx).is_some()) {
+            assert!(Instant::now() < timeout, "fixture task-host link failed to become ready");
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    if !safe {
+        connect(&agent, cx);
+    }
     assert!(!pane.read_with(cx, |pane, _| pane.runtime_ready()));
     let tab = pane.read_with(cx, |pane, _| pane.target().tab_id);
     let chats = vec![
@@ -409,6 +445,37 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
             assert!(owner.host().delivery_held(tab, "background-restart"));
         }
     });
+    if close_during_save {
+        let uid = pane.read_with(cx, |pane, _| pane.target().session_uid);
+        let mut idle = chats.clone();
+        idle[0].streaming = false;
+        let reserve = |owner: &mut TaskHostOwner| {
+            owner.host_mut().send_delegation(&idle, tab, "background-restart", &[], true)
+                .into_iter().find_map(|effect| match effect {
+                    DeliveryEffect::Submit(submission) => Some(submission),
+                    _ => None,
+                }).expect("reserve delivery")
+        };
+        d.owner.update(cx, |owner, cx| {
+            let first = reserve(owner);
+            assert!(owner.submit_to_agent(&first, cx));
+            assert!(owner.test_pending_agent_open(&uid));
+            // The core can issue a replacement reservation before the old
+            // open has finished. The frontend must complete that replacement.
+            assert_eq!(
+                owner.host_mut().delivery_completed(tab, first.delivery, DeliveryCompletion::Rejected),
+                DeliveryReceipt::NotSubmitted
+            );
+            let second = reserve(owner);
+            assert!(owner.submit_to_agent(&second, cx));
+            assert!(!owner.host().delivery_pending(tab, second.delivery));
+        });
+        assert!(pane.update(cx, |pane, cx| pane.close(cx)));
+        assert!(!d.owner.read_with(cx, |owner, _| owner.test_pending_agent_open(&uid)));
+        assert!(!d.record("background-restart", cx).is_delivered());
+        d.stop(cx);
+        return;
+    }
     if manual {
         d.owner.update(cx, |owner, cx| {
             owner.card_action(
@@ -450,15 +517,33 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
         }));
         // A normal launch uses the unchanged path and delivers the same held report.
         cx.update(|_, cx| cx.set_global(crate::safe_mode::SafeMode(false)));
+        connect(&agent, cx);
         d.tick(cx);
     }
-    assert!(d.record("background-restart", cx).is_delivered());
+    wait_until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        d.record("background-restart", cx).is_delivered()
+    });
     for _ in 0..3 {
         d.tick(cx);
     }
     wait_until(cx, |_| d.git.repo.join("prompts.jsonl").exists());
     assert!(d.record("background-restart", cx).is_delivered());
-    assert_eq!(pane.read_with(cx, |pane, _| pane.user_prompts().len()), 1);
+    let delivery_echoes = |cx: &mut TestAppContext| {
+        use gitterm_core::chat::{state::AgentEvent, types::HarnessEvent};
+        pane.read_with(cx, |pane, _| {
+            pane.conversation_events()
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    AgentEvent::Harness(HarnessEvent::UserMessageEcho { text, .. })
+                        if text.contains("Finished background-restart")
+                ))
+                .count()
+        })
+    };
+    wait_until(cx, |cx| delivery_echoes(cx) > 0);
+    assert_eq!(delivery_echoes(cx), 1);
     assert_eq!(
         std::fs::read_to_string(d.git.repo.join("prompts.jsonl"))
             .unwrap()
@@ -481,6 +566,7 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, cx: &mut TestA
     );
     pane.update(cx, |pane, cx| pane.close(cx));
     d.stop(cx);
+    drop(agent);
 }
 
 #[gpui::test]
@@ -1081,6 +1167,8 @@ fn tru150_busy_manual_agent_send_is_durable_with_auto_delivery_off(cx: &mut Test
                 session_uid: uid.clone(),
                 busy: true,
                 turn_ended: false,
+                acp_attention: None,
+                acp_awaiting_input: None,
                 rate_limit_json: None,
             },
             cx,
@@ -1131,6 +1219,29 @@ fn tru150_busy_manual_agent_send_is_durable_with_auto_delivery_off(cx: &mut Test
         )
     });
     assert!(!d.record("manual-agent", cx).is_delivered());
+    d.owner.update(cx, |owner, cx| {
+        owner.agent_disconnected(cx);
+        owner.agent_event(
+            generation,
+            Event::DeliveryResult {
+                id: first.id.clone(),
+                status: "delivered".into(),
+                detail: "late receipt on disconnected link".into(),
+            },
+            cx,
+        );
+    });
+    d.tick(cx);
+    assert!(!d.record("manual-agent", cx).is_delivered());
+    let saved = TaskStore::load(d.fixture.source()).unwrap();
+    assert_eq!(
+        saved.pending_agent_deliveries()
+            .iter()
+            .map(|delivery| &delivery.id)
+            .collect::<Vec<_>>(),
+        [&first.id],
+        "the outbox retains exactly the unresolved receipt"
+    );
     d.owner.update(cx, |owner, cx| {
         owner.test_restart_agent_delivery(d.sender.clone(), cx)
     });

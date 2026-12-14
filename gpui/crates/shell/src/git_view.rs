@@ -2118,8 +2118,8 @@ mod action_tests {
                 assert!(
                     shell
                         .adopt_worktree(&resolution, "Placeholder", &linked, cx)
-                        .err()
-                        .unwrap()
+                        .map(drop)
+                        .unwrap_err()
                         .contains("No persisted anchor")
                 );
                 shell.workspaces[0].store.terminals.as_mut().unwrap().push(

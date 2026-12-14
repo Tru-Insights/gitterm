@@ -29,6 +29,9 @@ pub trait PhoneHost: Send + Sync {
     }
     fn history(&self, session_id: &str) -> Result<Option<Vec<Value>>, String>;
     fn attach(&self, chat_id: &str, after_seq: Option<u64>) -> Option<ChatAttachment>;
+    fn attach_for_command(&self, chat_id: &str) -> Option<ChatAttachment> {
+        self.attach(chat_id, None)
+    }
     fn capabilities(&self) -> &[&str] {
         &[]
     }

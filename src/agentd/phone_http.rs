@@ -393,9 +393,20 @@ mod tests {
         assert!(!host.serving.load(Ordering::Relaxed));
         assert!(host.status(None).unwrap().address.is_empty());
         assert!(!Config::load(&dir.path().join("desktop")).unwrap().enabled);
-        // Dropping the server aborts its accept task; yield so it releases the fd.
-        tokio::task::yield_now().await;
-        assert!(std::net::TcpListener::bind(address).is_ok());
+        // Aborting the accept task only closes its listener once Tokio polls it.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match std::net::TcpListener::bind(address) {
+                    Ok(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("rebind the disabled phone listener: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("disabled phone listener did not release its port");
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ pub(crate) struct ChatAttention {
     reason: Option<AttentionReason>,
     front: bool,
     pending: HashSet<String>,
+    acp: Option<(bool, bool)>,
     since: Option<Instant>,
     pub(crate) wake: Option<WakeReason>,
 }
@@ -74,6 +75,45 @@ impl ChatAttention {
             self.working();
         }
     }
+    pub(crate) fn acp_busy(&self) -> Option<bool> {
+        self.acp.map(|(busy, _)| busy)
+    }
+
+    pub(crate) fn acp_state(
+        &mut self,
+        busy: bool,
+        awaiting: bool,
+        attention: Option<AttentionReason>,
+        hidden: bool,
+    ) -> bool {
+        let old = self.acp.replace((busy, awaiting));
+        let before = self.reason;
+        if awaiting {
+            let reason = AttentionReason::HumanInputRequired;
+            if self.wake.is_none() {
+                self.wake = WakeReason::for_attention(reason);
+            }
+            self.set(reason);
+        } else {
+            if old.is_some_and(|(_, awaiting)| awaiting) {
+                self.pending.clear();
+                self.working();
+            }
+        }
+        if hidden && let Some(reason) = attention {
+            if self.wake.is_none() {
+                self.wake = WakeReason::for_attention(reason);
+            }
+            if reason == AttentionReason::CompletedUnread && self.front {
+                self.reason = None;
+                self.since = None;
+            } else {
+                self.set(reason);
+            }
+        }
+        before != self.reason || (hidden && old.unwrap_or_default() != (busy, awaiting))
+    }
+
     fn set(&mut self, reason: AttentionReason) {
         if self.reason != Some(reason) {
             self.since = Some(Instant::now());
@@ -179,7 +219,9 @@ fn live_attention(pane: &Pane, cx: &App) -> SessionAttention {
             let attention = &chat.notification_attention;
             SessionAttention {
                 kind: attention.reason.map(kind),
-                pending: attention.pending.len(),
+                pending: attention.pending.len().max(usize::from(
+                    attention.acp.is_some_and(|(_, awaiting)| awaiting),
+                )),
                 running: chat.is_working(),
                 reason: attention.reason,
                 waiting: attention
@@ -477,8 +519,44 @@ impl Shell {
                     _ => None,
                 };
                 let weak_pane = pane.downgrade();
+                let front =
+                    active == Some(state.workspace.id) && state.active_session == Some(session.id);
                 let attention = chat.map(|chat| {
-                    cx.observe(&chat, move |_, _, cx| {
+                    chat.update(cx, |chat, _| {
+                        chat.notification_attention.front = front;
+                        if front {
+                            chat.notification_attention.visit();
+                        }
+                    });
+                    let status = |chat: &crate::chat::ChatPane| {
+                        let attention = &chat.notification_attention;
+                        (
+                            attention.reason,
+                            attention.pending.len(),
+                            attention.since,
+                            attention.wake,
+                            chat.is_working(),
+                        )
+                    };
+                    let mut previous = status(chat.read(cx));
+                    let mut find_revision = chat.read(cx).find_revision;
+                    cx.observe(&chat, move |shell, chat, cx| {
+                        let chat = chat.read(cx);
+                        let current = status(chat);
+                        let find_changed = find_revision != chat.find_revision;
+                        find_revision = chat.find_revision;
+                        if current == previous {
+                            if find_changed && shell.active_workspace(cx).is_some() {
+                                let regions = &shell.active(cx).store.regions;
+                                if regions.sidebar_mode == crate::SidebarMode::Find
+                                    && !regions.sidebar_collapsed
+                                {
+                                    cx.notify();
+                                }
+                            }
+                            return;
+                        }
+                        previous = current;
                         // The dock's pane observer has the window needed to return
                         // a running park; delivery follows the chat's update.
                         if let Some(pane) = weak_pane.upgrade() {
@@ -492,25 +570,7 @@ impl Shell {
                     _attention: attention,
                     pane: pane.downgrade(),
                     repo_title: repo_title.clone(),
-                    front: active == Some(state.workspace.id)
-                        && state.active_session == Some(session.id),
-                });
-            }
-        }
-        for entry in &panes {
-            let chat = entry
-                .pane
-                .upgrade()
-                .and_then(|pane| match &pane.read(cx).content {
-                    PaneContent::PreviewChat(chat) => Some(chat.clone()),
-                    _ => None,
-                });
-            if let Some(chat) = chat {
-                chat.update(cx, |chat, _| {
-                    chat.notification_attention.front = entry.front;
-                    if entry.front {
-                        chat.notification_attention.visit();
-                    }
+                    front,
                 });
             }
         }

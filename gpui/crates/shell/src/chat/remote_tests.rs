@@ -47,6 +47,13 @@ impl RemoteChatTransport for Transport {
         &self.config
     }
     async fn handshake(&self) -> std::result::Result<RemoteAgentHandshake, RemoteAgentClientError> {
+        let mut capabilities = vec!["local_host".into(), "claude_chat".into()];
+        if self.persistent {
+            capabilities.extend([
+                "claude_chat_persistent".into(),
+                remote_chat::CLAUDE_DURABLE_OPEN_CAPABILITY.into(),
+            ]);
+        }
         Ok(RemoteAgentHandshake {
             owns_tasks: false,
             task_host_error: String::new(),
@@ -55,15 +62,7 @@ impl RemoteChatTransport for Transport {
             agent_name: "Placeholder".into(),
             agent_version: "fixture".into(),
             protocol_version: 1,
-            capabilities: vec![
-                "local_host".into(),
-                if self.persistent {
-                    "claude_chat_persistent"
-                } else {
-                    "claude_chat"
-                }
-                .into(),
-            ],
+            capabilities,
             home_dir: "/remote/home".into(),
         })
     }
@@ -124,17 +123,18 @@ impl crate::remote_client::RemoteClient for Client {
         attach: Option<String>,
     ) -> std::result::Result<(Session, channel::UnboundedReceiver<HarnessEvent>), String> {
         self.0.local_opens.lock().unwrap().push(attach.clone());
-        let start = remote_chat::RemoteClaudeChatStart::from_local_config(
+        let mut request = remote_chat::RemoteClaudeChatStart::from_local_config(
             &config,
             start.workspace,
             start.session_uid,
             start.persist,
             start.allowed_tools,
         )?;
+        request.workspace_uid = start.workspace_uid;
         Ok(remote_chat::spawn_local(
             Transport(self.0.clone()),
             config,
-            start,
+            request,
             attach,
         ))
     }
@@ -311,7 +311,11 @@ impl Fixture {
         window: &mut Window,
         cx: &mut Context<ChatPane>,
     ) -> ChatPane {
-        let agent_local = crate::local_agent::is_agent_tab(&tab);
+        let agent_local = tab
+            .extra
+            .get(crate::local_agent::TAB_FLAG)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         let mut pane = ChatPane::resume(
             self.shutdown.clone(),
             self.preview.clone(),
@@ -360,11 +364,13 @@ fn call(f: &Fixture, cx: &mut gpui::VisualTestContext) -> Call {
 fn opened(call: &Call, head: u64, gap: bool) {
     call.frames
         .send(Ok(ClaudeChatFrame::Opened(ClaudeChatOpened {
+            runtime_generation: None,
             chat_id: "placeholder-chat".into(),
             attached: true,
             claude_session_id: "placeholder-session".into(),
             head_seq: head,
             gap,
+            read_only_reason: None,
         })))
         .unwrap();
 }
@@ -599,14 +605,16 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
     );
     wait(cx, |cx| {
         pane.read_with(cx, |pane, _| {
-            pane.saved.records.iter().any(
+            pane.project_records().iter().any(
                 |r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "once"),
             )
         })
     });
-    assert!(pane.read_with(cx, |pane, _| !pane.saved.records.iter().any(
-        |r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "duplicate")
-    )));
+    assert!(
+        pane.read_with(cx, |pane, _| !pane.project_records().iter().any(
+            |r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "duplicate")
+        ))
+    );
     drop(stream);
     let reconnect = call(&f, cx);
     assert_eq!(
@@ -630,9 +638,9 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
         false,
     );
     wait(cx, |cx| {
-        pane.read_with(cx, |pane, _| pane.saved.records.iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s.contains("after reconnect"))))
+        pane.read_with(cx, |pane, _| pane.project_records().iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s.contains("after reconnect"))))
     });
-    assert!(pane.read_with(cx, |pane, _| !pane.saved.records.iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s.contains("reconnect duplicate")))));
+    assert!(pane.read_with(cx, |pane, _| !pane.project_records().iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s.contains("reconnect duplicate")))));
     drop(reconnect);
     let reconnect = call(&f, cx);
     assert_eq!(
@@ -657,9 +665,9 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
         false,
     );
     wait(cx, |cx| {
-        pane.read_with(cx, |pane, _| pane.user_prompts() == ["repaired history"] && pane.saved.records.iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "new event")))
+        pane.read_with(cx, |pane, _| pane.user_prompts() == ["repaired history"] && pane.project_records().iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "new event")))
     });
-    assert!(pane.read_with(cx, |pane, _| !pane.saved.records.iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "too old" || s == "once"))));
+    assert!(pane.read_with(cx, |pane, _| !pane.project_records().iter().any(|r| matches!(&r.entry, Entry::Harness(HarnessEvent::TextDelta(s)) if s == "too old" || s == "once"))));
     // Save actual confirmed Iced DTOs, detach, then reconstruct from disk.
     pane.update(cx, |pane, cx| {
         pane.persist_live_tab(cx).unwrap();
@@ -694,6 +702,111 @@ fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui
 #[gpui::test]
 fn tru150_mirrored_session_picker_new_chat_uses_remote_claude(cx: &mut gpui::TestAppContext) {
     picker_new_remote_chat(cx, true);
+}
+
+#[gpui::test]
+fn legacy_ssh_claude_opens_through_the_configured_agents_durable_path(
+    cx: &mut gpui::TestAppContext,
+) {
+    let f = Fixture::new(cx, true);
+    let host_uid = "39000000-0000-4000-8000-000000000001";
+    let agent_id = f.agent.id.clone();
+    f.store
+        .transact_workspaces(move |file| {
+            let row = &mut file.workspaces[0];
+            row.location = None;
+            row.remote_session = Some(
+                serde_json::from_value(serde_json::json!({
+                    "label": "Fixture",
+                    "host_name": agent_id,
+                    "ssh_target": "fixture.invalid",
+                    "identity_file": "/tmp/fixture-key",
+                    "session_name": "fixture",
+                    "remote_dir": "/remote/project"
+                }))
+                .unwrap(),
+            );
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    let mut store = crate::preview::tests::guarded_store(f.preview.root());
+    let model = crate::workspace_config::load_iced_workspaces_from(&mut store, f.store.root());
+    let layout = store.guard.as_ref().unwrap().preview().layout();
+    let settings = crate::workspace_config::load_iced_settings_from(f.store.root());
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
+        let mut shell = crate::Shell::with_owner_settings(
+            Rc::new(crate::data::LocalData(owner.clone())),
+            owner,
+            &layout,
+            true,
+            &settings,
+            window,
+            cx,
+        )
+        .unwrap();
+        shell.set_remote_client(Arc::new(Client(f.fake.clone())));
+        shell.remote.mirrors.catalogs.insert(
+            f.agent.id.clone(),
+            Ok(vec![AgentWorkspace {
+                name: "fixture".into(),
+                dir: "/remote/project".into(),
+                repos: vec![],
+                color: "blue".into(),
+                agent_enabled: false,
+                workspace_uid: Some(host_uid.into()),
+            }]),
+        );
+        shell
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_remote_session_terminal(
+            gitterm_core::remote::launch::SessionKind::Claude,
+            window,
+            cx,
+        );
+    });
+    let pane = shell.read_with(cx, |shell, cx| {
+        let owner = shell.owner.read(cx);
+        assert!(owner.error.is_none(), "{:?}", owner.error);
+        owner.chats.values().next().unwrap().clone()
+    });
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| pane.durable_open_saved)
+    });
+    assert!(
+        f.calls.try_recv().is_err(),
+        "mounting a draft must not launch Claude"
+    );
+    let uid = pane.read_with(cx, |pane, _| pane.target().session_uid);
+    let saved = || -> gitterm_core::workspace_config::WorkspaceTabConfig {
+        let bytes = std::fs::read(f.store.root().join("workspaces.json")).unwrap();
+        let file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_slice(&bytes).unwrap();
+        file.workspaces[0].tabs[0].clone()
+    };
+    assert_eq!(saved().session_uid.as_deref(), Some(uid.as_str()));
+    send(&pane, cx);
+    let mut stream = call(&f, cx);
+    let ClaudeChatOpen::Start { start_json } = &stream.open else {
+        panic!("Expected durable open");
+    };
+    let request: remote_chat::RemoteClaudeChatStart = serde_json::from_str(start_json).unwrap();
+    assert_eq!(request.session_uid, uid);
+    assert_eq!(request.workspace_uid.as_deref(), Some(host_uid));
+    assert_eq!(request.cwd, "/remote/project");
+    opened(&stream, 0, false);
+    receive_command(&mut stream, cx);
+    wait(cx, |_| {
+        saved()
+            .extra
+            .get(crate::local_agent::CHAT_ID)
+            .and_then(serde_json::Value::as_str)
+            == Some("placeholder-chat")
+    });
+    assert!(f.calls.try_recv().is_err());
+    detach(&pane, stream, &f, cx);
 }
 
 #[gpui::test]
@@ -754,7 +867,11 @@ fn picker_new_remote_chat(cx: &mut gpui::TestAppContext, mirrored: bool) {
                 );
                 file.workspaces[0]
                     .extra
-                    .insert("agent_enabled".into(), serde_json::json!(true));
+                    .insert("agent_enabled".into(), serde_json::json!(false));
+                file.workspaces[0].extra.insert(
+                    crate::local_agent::HOST_WORKSPACE_UID.into(),
+                    "39000000-0000-4000-8000-000000000001".into(),
+                );
             })
             .wait()
             .unwrap();
@@ -833,6 +950,22 @@ fn picker_new_remote_chat(cx: &mut gpui::TestAppContext, mirrored: bool) {
                     .is_empty()
             );
         });
+        wait(cx, |cx| {
+            pane.read_with(cx, |pane, _| pane.durable_open_saved)
+        });
+        send(&pane, cx);
+        let mut stream = call(&f, cx);
+        let ClaudeChatOpen::Start { start_json } = &stream.open else {
+            panic!("Expected a registered mirror open");
+        };
+        let start: remote_chat::RemoteClaudeChatStart = serde_json::from_str(start_json).unwrap();
+        assert_eq!(
+            start.workspace_uid.as_deref(),
+            Some("39000000-0000-4000-8000-000000000001")
+        );
+        opened(&stream, 0, false);
+        receive_command(&mut stream, cx);
+        detach(&pane, stream, &f, cx);
         return;
     }
     send(&pane, cx);
@@ -1219,6 +1352,62 @@ fn tru274_w6a_bg33_d26_unselected_remote_close_still_stops(cx: &mut gpui::TestAp
 }
 
 #[gpui::test]
+fn registered_remote_draft_closes_without_loading_history(cx: &mut gpui::TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let mut tab = resume::tab(
+        PathBuf::from(&f.workspace.dir).as_path(),
+        "caller".into(),
+        None,
+    );
+    tab.extra.insert(
+        crate::local_agent::HOST_WORKSPACE_UID.into(),
+        "39000000-0000-4000-8000-000000000001".into(),
+    );
+    tab.extra.insert(
+        crate::local_agent::CHAT_ID.into(),
+        "placeholder-chat".into(),
+    );
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        ChatPane::resume(
+            f.shutdown.clone(),
+            f.preview.clone(),
+            f.workspace.clone(),
+            tab,
+            Some(remote::Binding {
+                agent_local: false,
+                tools_workspace: None,
+                agent: f.agent.clone(),
+                client: Arc::new(Client(f.fake.clone())),
+                running_chats: Default::default(),
+            }),
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    pane.update(cx, |pane, cx| {
+        assert!(pane.deferred_history.is_none());
+        assert!(pane.controller.runtime.is_none());
+        pane.close(cx);
+    });
+    let mut stream = call(&f, cx);
+    assert_eq!(
+        stream.open,
+        ClaudeChatOpen::Chat {
+            chat_id: "placeholder-chat".into(),
+            after_seq: None,
+        }
+    );
+    opened(&stream, 0, false);
+    assert_eq!(
+        receive_command(&mut stream, cx),
+        serde_json::to_value(HarnessCommand::CloseTab).unwrap()
+    );
+    drop(stream);
+    f.shutdown.drain().unwrap();
+}
+
+#[gpui::test]
 fn tru150_agent_local_restore_only_attaches_and_close_stops(cx: &mut gpui::TestAppContext) {
     let f = Fixture::new(cx, true);
     let mut tab = resume::tab(
@@ -1457,11 +1646,13 @@ fn agent_hosted_reopen_places_late_roster_without_an_app_task_store(cx: &mut gpu
     stream
         .frames
         .send(Ok(ClaudeChatFrame::Opened(ClaudeChatOpened {
+            runtime_generation: None,
             chat_id: "late-roster-agent-handle".into(),
             attached: true,
             claude_session_id: "late-roster-session".into(),
             head_seq: 0,
             gap: false,
+            read_only_reason: None,
         })))
         .unwrap();
     wait(cx, |cx| pane.read_with(cx, |pane, _| !pane.history_loading));

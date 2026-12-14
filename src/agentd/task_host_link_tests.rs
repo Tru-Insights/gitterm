@@ -521,7 +521,7 @@ async fn wildcard_agent_bind_accepts_its_own_local_link() {
             "{reason}"
         );
         assert!(
-            reason.contains("Deliver requires UUID id, UUID session_uid and prompt"),
+            reason.contains("Deliver requires a UUID id, a valid session_uid and a prompt"),
             "{reason}"
         );
         assert!(

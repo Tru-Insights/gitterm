@@ -65,14 +65,93 @@ pub fn recorded_launch_is_live(identity: &LaunchIdentity) -> Result<bool, String
         if unsafe { libc::killpg(identity.pid as i32, 0) } == 0 {
             return Ok(true);
         }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(format!("inspect worker group {}: {error}", identity.pid));
-        }
+        return vanished_leader_group(identity.pid, std::io::Error::last_os_error());
     }
     Ok(false)
 }
 
+#[cfg(unix)]
+fn vanished_leader_group(pid: u32, error: std::io::Error) -> Result<bool, String> {
+    match error.raw_os_error() {
+        // A group we cannot signal after losing the leader is not ours.
+        Some(libc::ESRCH | libc::EPERM) => Ok(false),
+        _ => Err(format!("inspect worker group {pid}: {error}")),
+    }
+}
+
+/// A process identity that can survive an agent crash and a machine reboot.
+#[cfg(feature = "acp-host")]
+pub fn capture_recoverable_child(pid: u32) -> Result<LaunchIdentity, String> {
+    recoverable_child(pid)?
+        .ok_or_else(|| format!("child process {pid} vanished before registration"))
+}
+
+#[cfg(feature = "acp-host")]
+fn recoverable_child(pid: u32) -> Result<Option<LaunchIdentity>, String> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Err(format!("refuse invalid child PID {pid}"));
+    }
+    #[cfg(target_os = "macos")]
+    let birth = macos::recorded_launch_info(pid)?.map(|process| process.start_us.to_string());
+    #[cfg(target_os = "linux")]
+    let birth = linux_process(pid)?
+        .map(|process| {
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .map(|boot| format!("{}:{}", boot.trim(), process.birth))
+                .map_err(|error| format!("read kernel boot identity: {error}"))
+        })
+        .transpose()?;
+    #[cfg(windows)]
+    let birth = windows_child::inspect(pid, None)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let birth = SystemProcesses.current(pid)?.map(|process| process.birth);
+    Ok(birth.map(|birth| LaunchIdentity { pid, birth }))
+}
+
+/// Recover an ACP child after the host lost its own wait handle. A stale PID
+/// never grants authority to signal an unrelated process.
+#[cfg(feature = "acp-host")]
+pub fn reap_recorded_child(child: &LaunchIdentity, grouped: bool) -> Result<(), String> {
+    if recoverable_child(child.pid)?.as_ref() != Some(child) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if grouped {
+        let pid = child.pid as libc::pid_t;
+        // SAFETY: this is the validated positive PID of the recorded leader.
+        let pgid = unsafe { libc::getpgid(pid) };
+        if recoverable_child(child.pid)?.as_ref() != Some(child) {
+            return Ok(());
+        }
+        if pgid != pid {
+            return Err(format!("ACP child {pid} no longer leads its process group"));
+        }
+        // SAFETY: the recorded child still leads the process group created at spawn.
+        if unsafe { libc::killpg(pid, libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(format!("kill ACP child group {pid}: {error}"));
+            }
+        }
+    } else {
+        signal_unix(child.pid, Signal::Kill)?;
+    }
+    #[cfg(not(unix))]
+    let _ = grouped;
+    #[cfg(windows)]
+    windows_child::inspect(child.pid, Some(&child.birth))?;
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while recoverable_child(child.pid)?.as_ref() == Some(child) {
+        if std::time::Instant::now() >= until {
+            return Err(format!("ACP child {} has not exited", child.pid));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "acp-host", windows))]
+mod windows_child;
 /// A missing or reused PID never grants signal authority.
 pub fn verify_identity(identity: &LaunchIdentity) -> Result<(), String> {
     let current = capture_identity(identity.pid)?;

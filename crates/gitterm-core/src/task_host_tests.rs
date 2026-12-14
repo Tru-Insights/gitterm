@@ -284,8 +284,8 @@ fn failed_publish_drops_the_unpublished_child_and_saves_nothing() {
         let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
         let error = host
             .publish_launch(ticket("absent"), session(), Child(dropped.clone()))
-            .err()
-            .unwrap();
+            .map(drop)
+            .unwrap_err();
         assert!(dropped.get(), "{error}");
         if with_store {
             assert!(error.contains("task absent does not exist"), "{error}");

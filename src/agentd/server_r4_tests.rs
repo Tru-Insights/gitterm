@@ -165,6 +165,7 @@ for line in sys.stdin:
         local: None,
         workspace_config_root: Some(config.clone()),
         task_status: Arc::default(),
+        preview_session: None,
         summary_reads: Arc::default(),
     }
     .with_local_host(&agent, "own-token".into())
@@ -256,6 +257,7 @@ for line in sys.stdin:
                 chat_id: String::new(),
                 start_json: json,
                 after_seq: None,
+                runtime_generation: None,
             })
         } else {
             claude_chat_client_message::Message::StartJson(json)

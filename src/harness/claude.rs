@@ -181,9 +181,18 @@ fn local_launch(
     let snapshots = crate::turn_snapshots::Recorder::new(
         config.cwd.clone(),
         config.resume.clone(),
-        config.snapshot_facts_dir.clone(),
+        config
+            .snapshot_facts_dir
+            .as_ref()
+            .map(|snapshots| snapshots.facts_dir.clone()),
     )
-    .with_close_token(token);
+    .with_close_token(token)
+    .with_checkout_grants(
+        config
+            .snapshot_facts_dir
+            .as_ref()
+            .and_then(|snapshots| snapshots.checkout_grants.clone()),
+    );
     gitterm_core::harness::local_launch::local_launch(config, program, Box::new(snapshots))
 }
 
@@ -230,7 +239,10 @@ async fn run_session_program(
     let snapshots = crate::turn_snapshots::Recorder::new(
         root.clone(),
         config.resume.clone(),
-        config.snapshot_facts_dir.clone(),
+        config
+            .snapshot_facts_dir
+            .as_ref()
+            .map(|snapshots| snapshots.facts_dir.clone()),
     )
     .with_close_token(token.clone());
     let launch = Launch {
@@ -565,7 +577,7 @@ for line in sys.stdin:
         let task = tokio::spawn(run_session_program(
             ClaudeSessionConfig {
                 cwd: repo.path().into(),
-                snapshot_facts_dir: Some(facts.path().into()),
+                snapshot_facts_dir: Some(facts.path().to_path_buf().into()),
                 model: None,
                 permission_mode: "default".into(),
                 effort: None,

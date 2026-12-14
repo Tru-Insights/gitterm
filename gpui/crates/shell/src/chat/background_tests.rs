@@ -26,6 +26,10 @@ fn isolated(name: &str) -> bool {
             "--nocapture",
         ])
         .env_clear()
+        .env(
+            "GITTERM_V6_FIXTURE_AGENT",
+            super::agent_fixture::fixture_binary(),
+        )
         .env("TRU274_BACKGROUND_ROOT", root.path())
         .env("HOME", root.path().join("home"))
         .env("GITTERM_V6_CONFIG_DIR", root.path().join("config"))
@@ -204,14 +208,15 @@ fn shell_with_chats(
     let base = root();
     let config = base.join("config");
     let repo = base.join("repo");
-    std::fs::write(config.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","abbrev":"P","color":"blue","dir":repo,"chats":chats,"tabs":[{"dir":repo.join("nested"),"repo_dir":repo,"tab_kind":"agent","session_uid":"placeholder-caller","agent_config":{"backend":"claude","model":"default","permission_mode":"default"}}]}]}).to_string()).unwrap();
+    std::fs::write(config.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","abbrev":"P","color":"blue","dir":repo,"workspace_uid":"50000000-0000-4000-8000-000000000001","chats":chats,"tabs":[{"dir":repo.join("nested"),"repo_dir":repo,"tab_kind":"agent","session_uid":"gpui-500-1","agent_config":{"backend":"claude","model":"default","permission_mode":"default"}}]}]}).to_string()).unwrap();
     if peer {
         let path = config.join("workspaces.json");
         let mut file: gitterm_core::workspace_config::WorkspacesFile =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let mut peer = file.workspaces[0].clone();
         peer.name = "Peer".into();
-        peer.tabs[0].session_uid = Some("placeholder-peer".into());
+        peer.workspace_uid = Some("50000000-0000-4000-8000-000000000002".into());
+        peer.tabs[0].session_uid = Some("gpui-500-2".into());
         file.workspaces.push(peer);
         std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
     }
@@ -249,6 +254,11 @@ fn shell_with_chats(
         policy::install_live((*services).clone(), cx).unwrap();
         host
     });
+    std::fs::create_dir_all(base.join("home/.local/bin")).unwrap();
+    std::fs::copy(base.join("bin/claude"), base.join("home/.local/bin/claude")).unwrap();
+    let agent = super::agent_fixture::AgentFixture::start(&base.join("home"), &config, &base);
+    let agent_config = agent.config.clone();
+    cx.update(|cx| cx.set_global(super::agent_fixture::AgentFixtureOwner { _process: agent }));
     let mut store = crate::preview::tests::guarded_store(&base.join("preview"));
     let model = crate::workspace_config::load_iced_workspaces_from(&mut store, &config);
     let (shell, cx) = cx.add_window_view(|window, cx| {
@@ -264,7 +274,12 @@ fn shell_with_chats(
         .unwrap()
     });
     shell.update(cx, |shell, _| shell.find_home = Some(base.join("home")));
-    cx.run_until_parked();
+    host.update(cx, |host, cx| {
+        host.start_fixture_agent_link(agent_config, cx)
+    });
+    wait(cx, |cx| {
+        cx.update(|_, cx| crate::local_agent::ready_binding(cx).is_some())
+    });
     (shell, host, cx)
 }
 fn active(shell: &Entity<crate::Shell>, cx: &mut gpui::VisualTestContext) -> Entity<ChatPane> {
@@ -291,6 +306,7 @@ fn wait(
             "background effect did not arrive"
         );
         std::thread::sleep(Duration::from_millis(10));
+        cx.executor().advance_clock(Duration::from_millis(10));
     }
 }
 
@@ -348,7 +364,7 @@ fn tru274_first_provider_ack_confirms_mounted_live_chat(cx: &mut gpui::TestAppCo
     assert_eq!(file.workspaces[0].tabs.len(), 1);
     assert_eq!(
         file.workspaces[0].tabs[0].session_uid.as_deref(),
-        Some("placeholder-caller")
+        Some("gpui-500-1")
     );
     assert_eq!(
         file.workspaces[0].tabs[0].chat_session_id.as_deref(),
@@ -359,15 +375,46 @@ fn tru274_first_provider_ack_confirms_mounted_live_chat(cx: &mut gpui::TestAppCo
         ["earlier-chat", "placeholder-turn-chat"]
     );
     shell.read_with(cx, |shell, cx| {
-        assert_eq!(&shell.owner.read(cx).chats["placeholder-caller"], &pane);
+        assert_eq!(&shell.owner.read(cx).chats["gpui-500-1"], &pane);
         assert!(shell.owner.read(cx).error.is_none());
     });
     pane.update(cx, |pane, cx| pane.close(cx));
 }
 
 #[gpui::test]
-fn row26_exit_keeps_composer_writable_and_next_send_resumes(cx: &mut gpui::TestAppContext) {
-    if isolated("row26_exit_keeps_composer_writable_and_next_send_resumes") {
+fn first_live_send_waits_for_durable_save_then_dispatches(cx: &mut gpui::TestAppContext) {
+    if isolated("first_live_send_waits_for_durable_save_then_dispatches") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    repo();
+    let (shell, _host, cx) = shell(cx);
+    let pane = active(&shell, cx);
+    pane.update(cx, |pane, cx| {
+        pane.durable_open_saved = false;
+        let receipt = pane.submit_prompt("Send while saving".into(), cx);
+        assert_eq!(
+            receipt.state,
+            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+        );
+        assert!(pane.send_after_save.is_some());
+        assert!(pane.controller.runtime.is_none());
+    });
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, _| {
+            pane.user_prompts().len() == 1 && !pane.is_working()
+        })
+    });
+    pane.update(cx, |pane, cx| {
+        assert!(pane.durable_open_saved);
+        assert!(pane.send_after_save.is_none());
+        assert!(pane.close(cx));
+    });
+}
+
+#[gpui::test]
+fn row26_exit_preserves_history_and_resumes_owned_chat(cx: &mut gpui::TestAppContext) {
+    if isolated("row26_exit_preserves_history_and_resumes_owned_chat") {
         return;
     }
     let _cleanup = crate::test_app::Cleanup::new(cx);
@@ -402,6 +449,7 @@ fn row26_exit_keeps_composer_writable_and_next_send_resumes(cx: &mut gpui::TestA
     );
     let cwd = pane.read_with(cx, |p, _| p.cwd().to_path_buf());
     let old = pane.read_with(cx, |p, _| p.runtime_source());
+    let uid = pane.read_with(cx, |p, _| p.saved.uid.clone());
     view.update(cx, |_, cx| {
         assert_eq!(
             callback(
@@ -413,66 +461,45 @@ fn row26_exit_keeps_composer_writable_and_next_send_resumes(cx: &mut gpui::TestA
             )
             .state,
             gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
-        )
+        );
     });
     wait(cx, |cx| {
-        std::fs::read_to_string(cwd.join("counter")).ok().as_deref() == Some("2")
-            && pane.read_with(cx, |p, _| !p.is_working())
+        pane.read_with(cx, |p, _| p.user_prompts().len() == 2 && !p.is_working())
     });
-    let launch: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(cwd.join("launch.json")).unwrap()).unwrap();
-    assert!(
-        launch["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v.as_str() == Some("--resume=placeholder-turn-chat"))
-    );
+    assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "2");
     pane.update(cx, |pane, cx| {
+        assert!(pane.resume_error.is_none(), "{:?}", pane.resume_error);
+        assert_eq!(pane.saved.uid, uid);
+        assert_eq!(
+            pane.saved.session_id.as_deref(),
+            Some("placeholder-turn-chat")
+        );
         assert_ne!(old, pane.runtime_source());
         pane.receive_runtime_event(
             &old,
             RuntimeEvent::Harness(HarnessEvent::TextDelta("stale".into())),
             cx,
         );
-        assert_eq!(pane.user_prompts().len(), 2);
-        // Exiting before a resumed turn starts must also leave retry available.
-        pane.awaiting_resume = true;
-        pane.controller
-            .runtime
-            .as_ref()
-            .unwrap()
-            .send(HarnessCommand::Shutdown)
-            .unwrap();
+        assert!(!pane.controller.adapter.state().conversation.iter().any(|event| {
+            matches!(event, AgentEvent::Harness(HarnessEvent::TextDelta(text)) if text == "stale")
+        }));
     });
+    pane.update(cx, |pane, cx| pane.stop_agent_chat(cx));
     wait(cx, |cx| {
-        pane.read_with(cx, |p, _| p.controller.runtime.is_none())
+        pane.read_with(cx, |pane, _| pane.controller.runtime.is_none())
     });
-    pane.read_with(cx, |p, _| assert!(p.resume_error.is_none()));
-    std::fs::remove_file(
-        root().join("home/.claude/projects/placeholder/placeholder-turn-chat.jsonl"),
-    )
-    .unwrap();
     pane.update(cx, |pane, cx| {
         assert_eq!(
-            pane.submit_prompt("fresh after missing transcript".into(), cx)
-                .state,
+            pane.submit_prompt("Continue after Stop".into(), cx).state,
             gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
-        )
+        );
     });
     wait(cx, |cx| {
-        std::fs::read_to_string(cwd.join("counter")).ok().as_deref() == Some("3")
-            && pane.read_with(cx, |p, _| !p.is_working())
+        pane.read_with(cx, |pane, _| {
+            pane.user_prompts().len() == 3 && !pane.is_working()
+        })
     });
-    let launch: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(cwd.join("launch.json")).unwrap()).unwrap();
-    assert!(
-        !launch["argv"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.starts_with("--resume")))
-    );
+    assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "3");
     pane.update(cx, |pane, cx| pane.close(cx));
 }
 
@@ -540,7 +567,7 @@ fn row16_live_facts_persist_core_store_child_links(cx: &mut gpui::TestAppContext
     let (shell, host, cx) = shell(cx);
     let pane = active(&shell, cx);
     host.update(cx, |host, _| {
-        let delegation = serde_json::from_value(serde_json::json!({"delegation_id":"placeholder-review","kind":"review","parent":{"session_uid":"placeholder-caller","chat_session_id":"placeholder-turn-chat","workspace":"Placeholder","cwd":root().join("repo")},"child":{"runner":"codex_review","thread_id":"placeholder-child"},"brief":"Placeholder review brief","status":{"state":"running"},"created_at":"2026-11-29T00:00:00Z","updated_at":"2026-11-29T00:00:00Z"})).unwrap();
+        let delegation = serde_json::from_value(serde_json::json!({"delegation_id":"placeholder-review","kind":"review","parent":{"session_uid":"gpui-500-1","chat_session_id":"placeholder-turn-chat","workspace":"Placeholder","cwd":root().join("repo")},"child":{"runner":"codex_review","thread_id":"placeholder-child"},"brief":"Placeholder review brief","status":{"state":"running"},"created_at":"2026-11-29T00:00:00Z","updated_at":"2026-11-29T00:00:00Z"})).unwrap();
         host.host_mut().store_mut().as_mut().unwrap().insert_delegation(delegation).unwrap();
     });
     pane.update(cx, |pane, cx| {
@@ -680,6 +707,12 @@ fn f1_quit_preserves_snapshots_and_close_removes_only_its_chat(cx: &mut gpui::Te
     );
     pane.update(cx, |p, cx| p.close(cx));
     shutdown.drain().unwrap();
+    assert!(
+        root()
+            .join("home/.config/gitterm-v6-agent/closed-chats.json")
+            .is_file(),
+        "closing a detached pane must also close its agent registration"
+    );
     assert_eq!(snapshot_count(&repo, "placeholder-turn-chat"), 0);
     assert_eq!(snapshot_count(&repo, "placeholder-other"), 1);
 }
@@ -884,6 +917,7 @@ fn f4_fresh_conversation_invalidates_previous_title(cx: &mut gpui::TestAppContex
             .unwrap()
             .title = "Previous conversation title".into();
     });
+    start_explicit_fresh_chat(&chat, cx);
     send_turn(&chat, cx);
     wait(cx, |cx| {
         shell.read_with(cx, |s, cx| {
@@ -990,11 +1024,7 @@ fn early_done(cx: &mut gpui::TestAppContext, close: bool) {
         assert!(shell.owner.read(cx).error.is_none())
     });
     shutdown.drain().unwrap();
-    assert_eq!(
-        snapshot_count(&repo, "placeholder-turn-chat"),
-        0,
-        "Close/Done must cancel the owned recorder without a provider ID"
-    );
+    wait(cx, |_| snapshot_count(&repo, "placeholder-turn-chat") == 0);
     assert_eq!(snapshot_count(&repo, "placeholder-other"), 1);
 }
 #[gpui::test]
@@ -1037,7 +1067,7 @@ fn rereview_f3_fresh_conversation_resets_strip_to_folder(cx: &mut gpui::TestAppC
             }
         }
     });
-    send_turn(&chat, cx);
+    start_explicit_fresh_chat(&chat, cx);
     cx.run_until_parked();
     shell.read_with(cx, |shell, cx| {
         let pane = shell.active_chat_pane(cx).unwrap().read(cx);
@@ -1052,4 +1082,18 @@ fn rereview_f3_fresh_conversation_resets_strip_to_folder(cx: &mut gpui::TestAppC
         assert_eq!(session.title, "nested");
     });
     chat.update(cx, |chat, cx| chat.close(cx));
+}
+
+fn start_explicit_fresh_chat(chat: &Entity<ChatPane>, cx: &mut gpui::VisualTestContext) {
+    let (uid, cwd) = chat.read_with(cx, |p, _| (p.saved.uid.clone(), p.saved.cwd.clone()));
+    assert!(!cwd.join("launch.json").exists());
+    chat.update(cx, |chat, cx| {
+        chat.resume_failed("Saved transcript was unavailable".into(), cx);
+        assert_eq!(chat.saved.uid, uid);
+        chat.fresh_chat(cx);
+        assert_ne!(chat.saved.uid, uid);
+        assert!(chat.saved.session_id.is_none());
+        chat.save_durable_open(cx).unwrap();
+    });
+    wait(cx, |cx| chat.read_with(cx, |p, _| p.durable_open_saved));
 }

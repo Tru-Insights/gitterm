@@ -438,7 +438,7 @@ fn uncorrelated_ports_refuse_send_stop_permission_question_and_stale_stamps() {
     ));
     assert_eq!(
         receipt.state,
-        ReceiptState::Rejected("correlated writes require Session::spawn_runtime".into())
+        ReceiptState::Rejected("correlated writes require a native Claude host".into())
     );
     assert!(receipt.state.label().contains("Rejected"));
     assert!(commands.try_recv().is_err());
@@ -452,7 +452,7 @@ fn uncorrelated_ports_refuse_send_stop_permission_question_and_stale_stamps() {
     let (receipt, _) = controller.dispatch(bound(&controller, ChatIntent::Stop));
     assert_eq!(
         receipt.state,
-        ReceiptState::Rejected("correlated writes require Session::spawn_runtime".into())
+        ReceiptState::Rejected("correlated writes require a native Claude host".into())
     );
     assert!(commands.try_recv().is_err());
     event(
@@ -478,7 +478,7 @@ fn uncorrelated_ports_refuse_send_stop_permission_question_and_stale_stamps() {
     ));
     assert_eq!(
         receipt.state,
-        ReceiptState::Rejected("correlated writes require Session::spawn_runtime".into())
+        ReceiptState::Rejected("correlated writes require a native Claude host".into())
     );
     assert!(commands.try_recv().is_err());
     event(
@@ -503,7 +503,7 @@ fn uncorrelated_ports_refuse_send_stop_permission_question_and_stale_stamps() {
     ));
     assert_eq!(
         receipt.state,
-        ReceiptState::Rejected("correlated writes require Session::spawn_runtime".into())
+        ReceiptState::Rejected("correlated writes require a native Claude host".into())
     );
     assert!(commands.try_recv().is_err());
     let stale = controller.source.clone();
@@ -566,7 +566,7 @@ fn pane_owns_one_receiver_projects_adapter_and_saves_only_accepted_events(
         );
         assert_eq!(
             receipt.state,
-            ReceiptState::Rejected("correlated writes require Session::spawn_runtime".into())
+            ReceiptState::Rejected("correlated writes require a native Claude host".into())
         );
     });
     pane.update(cx, |pane, _| {
@@ -1978,10 +1978,10 @@ fn facts_capture_uses_the_leased_task_host(cx: &mut gpui::TestAppContext) {
         pane.live_tab = Some(resume::LiveTab {
             services,
             workspace_name: "Facts".into(),
+            workspace_uid: None,
             workspace_dir: dir.path().display().to_string(),
             location: None,
             legacy_session: None,
-            previous_uid: None,
             tab: resume::tab(dir.path(), "facts-caller".into(), Some("facts-chat".into())),
         });
         pane.controller.chat_facts.request_catch_up();

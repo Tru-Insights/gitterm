@@ -1,4 +1,6 @@
 pub mod claude_chats;
+#[cfg(unix)]
+mod claude_preview;
 pub mod client;
 pub mod config;
 pub mod git;

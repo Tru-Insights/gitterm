@@ -175,7 +175,7 @@ Rules for that code:
   ```
   D=$HOME/.config/gitterm-v6-<purpose>
   mkdir -p "$D" && cp ~/.config/gitterm-v6/{workspaces.json,tasks.json,profiles.json} "$D"/ 2>/dev/null
-  GITTERM_V6_CONFIG_DIR="$D" cargo run
+  GITTERM_V6_CONFIG_DIR="$D" cargo run --bin gitterm-v6  # legacy Iced test only
   ```
 
   An isolated instance skips the V5 import unless `GITTERM_V5_CONFIG_DIR`
@@ -206,13 +206,14 @@ Rules for that code:
 
 ### Build & Bundling
 
-- Debug: `cargo run`. Log server defaults on.
+- The root default executable is the agent. Run GPUI in Preview with
+  `scripts/cargo.sh run --manifest-path gpui/Cargo.toml -- --preview`.
 - Voice is enabled by default (the `stt` default feature pulls `whisper-rs` +
   `cpal`). Use `--no-default-features` only for a build without voice.
-- macOS bundle: `cargo bundle --release` produces
-  `target/release/bundle/osx/GitTerm V6.app`. The custom bundle script produces
-  `target/GitTerm V6.app`. Install via `cp -R` to
-  `/Applications/`.
+- `scripts/bundle.sh` builds the macOS GPUI and agent bundle at
+  `gpui/target/GitTerm GPUI.app`, or in `CARGO_TARGET_DIR` when set.
+  `scripts/install-gpui.sh` installs the bundle and retires the old macOS
+  launch paths. Windows and Linux continue to ship the explicit Iced target.
 - Excalidraw is an optional feature: add `--features excalidraw` to enable.
 
 ### CI Gates

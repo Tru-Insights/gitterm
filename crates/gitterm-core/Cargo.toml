@@ -6,6 +6,7 @@ description = "Plain workspace and Git status types and workspace ordering for G
 
 [features]
 default = []
+acp-host = ["runtime"]
 stt = ["dep:whisper-rs", "dep:cpal"]
 runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:tokio-util", "dep:tokio", "dep:git2", "dep:warp", "dep:dirs", "dep:tonic", "dep:prost", "dep:tokio-stream", "dep:tonic-build", "dep:protoc-bin-vendored", "dep:axum", "dep:rmcp"]
 
@@ -13,6 +14,7 @@ runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:tok
 agent-host = ["runtime"]
 
 excalidraw = []
+claude-native-host = ["runtime"]
 
 # Codex trust parsing. The root workspace pins toml =0.8.2 in its own
 # Cargo.toml; GPUI resolves a later 0.8.x (its transitive requirement), and

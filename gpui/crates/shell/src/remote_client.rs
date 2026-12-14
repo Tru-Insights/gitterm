@@ -101,6 +101,29 @@ pub trait RemoteClient: Send + Sync {
     > {
         Err("Remote chat unavailable".into())
     }
+    fn acp_chat_runtime(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _start: gitterm_core::harness::remote_chat::RemoteAcpChatStart,
+        _persist: gitterm_core::desktop_store::Receipt<()>,
+        _visible: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<
+        (
+            gitterm_core::chat::runtime::Session,
+            tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessEvent>,
+        ),
+        String,
+    > {
+        Err("Agent ACP chat unavailable".into())
+    }
+    fn stop_acp_chat(
+        &self,
+        _remote: &RemoteAgentConfig,
+        _session_uid: String,
+        _close_tab: bool,
+    ) -> Result<(), String> {
+        Err("Agent ACP chat unavailable".into())
+    }
     fn local_chat_runtime(
         &self,
         _remote: &RemoteAgentConfig,
@@ -350,6 +373,35 @@ impl RemoteClient for AgentClient {
             None => gitterm_core::harness::remote_chat::spawn_remote(backend, config),
         })
     }
+    fn acp_chat_runtime(
+        &self,
+        remote: &RemoteAgentConfig,
+        start: gitterm_core::harness::remote_chat::RemoteAcpChatStart,
+        persist: gitterm_core::desktop_store::Receipt<()>,
+        visible: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<
+        (
+            gitterm_core::chat::runtime::Session,
+            tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessEvent>,
+        ),
+        String,
+    > {
+        gitterm_core::harness::remote_chat::spawn_acp(
+            PreviewSourceHost::backend_local(remote.clone()),
+            start,
+            move || persist.wait(),
+            visible,
+        )
+    }
+    fn stop_acp_chat(
+        &self,
+        remote: &RemoteAgentConfig,
+        session_uid: String,
+        close_tab: bool,
+    ) -> Result<(), String> {
+        let backend = PreviewSourceHost::backend_local(remote.clone());
+        block_on(backend.stop_acp_chat(session_uid, close_tab))?.map_err(|e| e.to_string())
+    }
     fn local_chat_runtime(
         &self,
         remote: &RemoteAgentConfig,
@@ -364,15 +416,17 @@ impl RemoteClient for AgentClient {
         String,
     > {
         let backend = PreviewSourceHost::backend_local(remote.clone());
-        let start = gitterm_core::harness::remote_chat::RemoteClaudeChatStart::from_local_config(
-            &config,
-            start.workspace,
-            start.session_uid,
-            start.persist,
-            start.allowed_tools,
-        )?;
+        let mut request =
+            gitterm_core::harness::remote_chat::RemoteClaudeChatStart::from_local_config(
+                &config,
+                start.workspace,
+                start.session_uid,
+                start.persist,
+                start.allowed_tools,
+            )?;
+        request.workspace_uid = start.workspace_uid;
         Ok(gitterm_core::harness::remote_chat::spawn_local(
-            backend, config, start, attach,
+            backend, config, request, attach,
         ))
     }
     fn chat_history(

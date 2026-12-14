@@ -394,8 +394,8 @@ fn remote_parity_preview_refuses_files_status_and_diff(cx: &mut TestAppContext) 
     owner.read_with(cx, |o, cx| {
         assert!(
             o.remote_source(workspace, cx)
-                .err()
-                .unwrap()
+                .map(drop)
+                .unwrap_err()
                 .contains("not available in preview")
         )
     });
