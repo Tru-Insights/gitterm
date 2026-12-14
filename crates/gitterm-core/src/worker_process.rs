@@ -293,6 +293,14 @@ impl<C: GroupChild> OwnedProcessGroup<C> {
             Ok(())
         } else {
             let error = std::io::Error::last_os_error();
+            #[cfg(target_os = "macos")]
+            if error.raw_os_error() == Some(libc::EPERM)
+                && child_exit_status(self.pid)?.is_some()
+                && matches!(macos::group_has_live_members(self.pid), Ok(false))
+            {
+                // Darwin can refuse a kill for a zombie-only group.
+                return Ok(());
+            }
             if error.raw_os_error() == Some(libc::ESRCH) {
                 Ok(())
             } else {

@@ -221,7 +221,7 @@ fn review_f3_park_separates_bottom_cwds_and_excludes_run_panes(cx: &mut TestAppC
             "bottom_terminals":[{"dir":"/fixture/stale"}]
         }]),
     );
-    cx.update(|window, cx| {
+    let bottom_uid = cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
             let main = shell.workspaces[0].sessions[0].id;
             shell.new_terminal_at(
@@ -233,6 +233,13 @@ fn review_f3_park_separates_bottom_cwds_and_excludes_run_panes(cx: &mut TestAppC
             let id = crate::session_pane_id(shell.workspaces[0].sessions.last().unwrap().id);
             shell.workspaces[0].panes[&id]
                 .update(cx, |pane, _| pane.terminal_cwd = Some(bottom.clone()));
+            let bottom_uid = shell.workspaces[0].panes[&id]
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .session_uid
+                .clone();
             shell.new_terminal_at(
                 gpui_component::dock::DockPlacement::Bottom,
                 Some(cwd.path().into()),
@@ -254,6 +261,7 @@ fn review_f3_park_separates_bottom_cwds_and_excludes_run_panes(cx: &mut TestAppC
             state.active_session = Some(main);
             let target = state.park_target(cx);
             shell.park_workspace(&target, Mode::Stop, window, cx);
+            bottom_uid
         })
     });
     cx.run_until_parked();
@@ -270,5 +278,8 @@ fn review_f3_park_separates_bottom_cwds_and_excludes_run_panes(cx: &mut TestAppC
     assert_eq!(workspace["tabs"].as_array().unwrap().len(), 1);
     assert_eq!(workspace["tabs"][0]["session_uid"], "main-caller");
     assert_eq!(workspace["active_tab"], 0);
-    assert_eq!(workspace["bottom_terminals"], json!([{"dir":bottom}]));
+    assert_eq!(
+        workspace["bottom_terminals"],
+        json!([{"dir":bottom,"session_uid":bottom_uid}])
+    );
 }

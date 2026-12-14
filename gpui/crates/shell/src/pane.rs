@@ -6,6 +6,7 @@ use crate::{
 use gitterm_gpui_chat::{ChatView, events::parse_fixture};
 use gitterm_terminal::{TerminalLaunch, TerminalView};
 use gpui::*;
+use gpui_component::button::Button;
 use gpui_component::dock::{BasePanel, Panel, PanelEvent, PanelInfo, PanelState};
 use std::rc::Rc;
 
@@ -17,8 +18,8 @@ pub const PANEL_NAME: &str = "GitTermShellPane";
 pub enum PaneKind {
     IcedSession(String),
     Terminal,
-    CenterTerminal(std::path::PathBuf, Option<String>),
-    BottomTerminal(std::path::PathBuf),
+    CenterTerminal(std::path::PathBuf, Option<(String, bool)>),
+    BottomTerminal(std::path::PathBuf, Option<(String, bool)>),
     StoppedTerminal(std::path::PathBuf, bool),
     Chat,
     PreviewChat(Entity<crate::chat::ChatPane>),
@@ -46,16 +47,22 @@ pub enum PaneContent {
     Review(Entity<gitterm_gpui_review::ReviewView>),
     Error(String),
 }
+
+enum PlainTerminalStart {
+    Agent(gitterm_terminal::AgentTerminal),
+    #[cfg(test)]
+    Desktop(TerminalLaunch),
+}
 pub struct Pane {
     pub(crate) session: Option<gitterm_core::session::Target>,
-    runtime_session: Option<crate::SessionId>,
+    pub(crate) runtime_session: Option<crate::SessionId>,
     pub id: String,
     pub title: String,
     pub(crate) notification_chat_title: Option<String>,
     pub content: PaneContent,
     /// Imported DTO owned by this runtime pane, including unmounted native agents.
     pub(crate) imported_tab: Option<gitterm_core::workspace_config::WorkspaceTabConfig>,
-    pub(crate) bottom_terminal_fields: serde_json::Map<String, serde_json::Value>,
+    pub(crate) bottom_extra: Option<serde_json::Map<String, serde_json::Value>>,
     pub(crate) startup_command: Option<String>,
     pub(crate) chat_session_id: Option<String>,
     pub(crate) terminal_title: Option<String>,
@@ -63,6 +70,7 @@ pub struct Pane {
     center_terminal: bool,
     /// This terminal owns an attach bridge, not the task worker.
     pub(crate) worker_attach: bool,
+    pub(crate) transient_terminal: bool,
     pub(crate) exited: bool,
     pub(crate) exit_pending: bool,
     pub(crate) terminal_cwd: Option<std::path::PathBuf>,
@@ -178,23 +186,27 @@ impl Pane {
     ) -> Self {
         let session = matches!(
             kind,
-            PaneKind::Terminal | PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(_)
+            PaneKind::Terminal | PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(..)
         )
         .then(|| {
             let mut target = crate::sessions::fresh_target();
             // Restore the caller before launch env and callbacks capture it.
-            if let PaneKind::CenterTerminal(_, Some(uid)) = &kind {
+            if let PaneKind::CenterTerminal(_, Some((uid, _)))
+            | PaneKind::BottomTerminal(_, Some((uid, _))) = &kind
+            {
                 target.session_uid = uid.clone();
+            } else {
+                target.session_uid = terminal_setup::fresh_terminal_uid();
             }
             target
         });
         let content = match kind.clone() {
             PaneKind::IcedSession(text) => PaneContent::IcedSession(text),
             PaneKind::StoppedTerminal(..) => PaneContent::Error("Terminal stopped".into()),
-            PaneKind::Terminal | PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(_) => {
+            PaneKind::Terminal | PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(..) => {
                 let launch = TerminalLaunch {
                     cwd: match &kind {
-                        PaneKind::CenterTerminal(cwd, _) | PaneKind::BottomTerminal(cwd) => {
+                        PaneKind::CenterTerminal(cwd, _) | PaneKind::BottomTerminal(cwd, _) => {
                             Some(cwd.clone())
                         }
                         _ => data.terminal_cwd(workspace, cx).or_else(dirs::home_dir),
@@ -228,7 +240,7 @@ impl Pane {
                         launch.cwd.as_deref().expect("local cwd"),
                         None,
                         session.as_ref().expect("terminal identity"),
-                        matches!(kind, PaneKind::BottomTerminal(_)),
+                        matches!(kind, PaneKind::BottomTerminal(..)),
                         cx,
                     ) {
                         Ok(launch) => launch,
@@ -268,35 +280,97 @@ impl Pane {
                     let title_target = session.clone();
                     let exit_target = session.clone();
                     let cwd_target = session.clone();
+                    let (workspace_name, workspace_uid) = data
+                        .local_owner()
+                        .and_then(|owner| {
+                            let saved = owner.read(cx).iced_workspace(workspace)?;
+                            Some((saved.name.clone(), saved.workspace_uid.clone()))
+                        })
+                        .unwrap_or_else(|| (format!("gpui-workspace-{}", workspace.token()), None));
+                    let uid = &session.as_ref().expect("terminal identity").session_uid;
+                    let start_agent = |launch| {
+                        let catalog_workspace = workspace_uid.is_some()
+                            && cx
+                                .try_global::<crate::workspace_config::LiveWorkspaces>()
+                                .is_some_and(|live| live.0.uses_agent_catalog());
+                        terminal_setup::managed_start(
+                            launch,
+                            workspace_uid.unwrap_or(workspace_name),
+                            uid.clone(),
+                            "shell".into(),
+                            matches!(
+                                kind,
+                                PaneKind::CenterTerminal(_, Some((_, true)))
+                                    | PaneKind::BottomTerminal(_, Some((_, true)))
+                            ),
+                            catalog_workspace,
+                        )
+                        .map(|source| {
+                            PlainTerminalStart::Agent(terminal_setup::local_pty(source, cx))
+                        })
+                    };
+                    #[cfg(test)]
+                    let view = if cx
+                        .try_global::<terminal_setup::ExerciseAgentShell>()
+                        .is_some()
+                    {
+                        start_agent(launch)
+                    } else {
+                        Ok(PlainTerminalStart::Desktop(launch))
+                    };
+                    #[cfg(not(test))]
+                    let view = start_agent(launch);
+                    let view = match view {
+                        Ok(view) => view,
+                        Err(error) => {
+                            return Self::new(
+                                id,
+                                title,
+                                PaneKind::IcedSession(format!("Terminal: {error}")),
+                                workspace,
+                                data,
+                                window,
+                                cx,
+                            );
+                        }
+                    };
                     PaneContent::Terminal(cx.new(|cx| {
-                        terminal_setup::launch(launch, Placement::Main, cx)
-                            .with_title_callback(move |_, cx, title| {
-                                let _ = pane.update(cx, |pane, cx| {
-                                    if pane.session != title_target {
-                                        return;
-                                    }
-                                    pane.terminal_title_changed(title, cx);
-                                    cx.notify();
-                                });
-                            })
-                            .with_exit_callback(move |_, cx| {
-                                _ = exit_pane.update(cx, |pane, cx| {
-                                    if pane.session != exit_target {
-                                        return;
-                                    }
-                                    pane.mark_exited(cx);
-                                    cx.notify();
-                                });
-                            })
-                            .with_cwd_callback(move |_, cx, cwd| {
-                                let _ = cwd_pane.update(cx, |pane, cx| {
-                                    if pane.session != cwd_target {
-                                        return;
-                                    }
-                                    pane.terminal_directory_changed(cwd, cx);
-                                    cx.notify();
-                                });
-                            })
+                        match view {
+                            PlainTerminalStart::Agent(terminal) => {
+                                terminal_setup::launch_agent(terminal, Placement::Main, cx)
+                            }
+                            #[cfg(test)]
+                            PlainTerminalStart::Desktop(launch) => {
+                                terminal_setup::launch(launch, Placement::Main, cx)
+                            }
+                        }
+                        .with_title_callback(move |_, cx, title| {
+                            let _ = pane.update(cx, |pane, cx| {
+                                if pane.session != title_target {
+                                    return;
+                                }
+                                pane.terminal_title_changed(title, cx);
+                                cx.notify();
+                            });
+                        })
+                        .with_exit_callback(move |_, cx| {
+                            _ = exit_pane.update(cx, |pane, cx| {
+                                if pane.session != exit_target {
+                                    return;
+                                }
+                                pane.mark_exited(cx);
+                                cx.notify();
+                            });
+                        })
+                        .with_cwd_callback(move |_, cx, cwd| {
+                            let _ = cwd_pane.update(cx, |pane, cx| {
+                                if pane.session != cwd_target {
+                                    return;
+                                }
+                                pane.terminal_directory_changed(cwd, cx);
+                                cx.notify();
+                            });
+                        })
                     }))
                 }
             }
@@ -316,7 +390,7 @@ impl Pane {
         };
         let terminal_cwd = match &kind {
             PaneKind::CenterTerminal(cwd, _)
-            | PaneKind::BottomTerminal(cwd)
+            | PaneKind::BottomTerminal(cwd, _)
             | PaneKind::StoppedTerminal(cwd, _) => Some(cwd.clone()),
             PaneKind::Terminal => data.terminal_cwd(workspace, cx).or_else(dirs::home_dir),
             _ => None,
@@ -329,7 +403,7 @@ impl Pane {
         }
         let terminal_events = if matches!(
             kind,
-            PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(_) | PaneKind::Terminal
+            PaneKind::CenterTerminal(..) | PaneKind::BottomTerminal(..) | PaneKind::Terminal
         ) {
             if let PaneContent::Terminal(view) = &content {
                 Some(cx.observe_in(view, window, |_, view, window, cx| {
@@ -345,6 +419,17 @@ impl Pane {
         } else {
             None
         };
+        let bottom_extra = matches!(kind, PaneKind::BottomTerminal(..)).then(|| {
+            serde_json::Map::from_iter([(
+                "session_uid".to_owned(),
+                session
+                    .as_ref()
+                    .expect("bottom terminal identity")
+                    .session_uid
+                    .clone()
+                    .into(),
+            )])
+        });
         Self {
             runtime_session: None,
             session: match &kind {
@@ -358,16 +443,29 @@ impl Pane {
                 if let Some(barrier) = cx.try_global::<crate::lifetime::Barrier>().cloned()
                     && let PaneContent::Terminal(view) = &pane.content
                 {
-                    let backend = view.update(cx, |view, _| {
-                        std::mem::replace(
-                            view.backend_mut(),
-                            gitterm_terminal::Backend::new_deferred(Default::default()),
-                        )
-                    });
-                    barrier.register("terminal-pty", move || {
-                        drop(backend);
-                        Ok(())
-                    });
+                    if pane.transient_terminal {
+                        if let Some(completion) =
+                            view.update(cx, |view, _| view.backend_mut().close_for_shutdown())
+                        {
+                            barrier.register("run-terminal", move || {
+                                completion
+                                    .recv_timeout(std::time::Duration::from_secs(10))?
+                                    .map_err(anyhow::Error::msg)?;
+                                Ok(())
+                            });
+                        }
+                    } else {
+                        let backend = view.update(cx, |view, _| {
+                            std::mem::replace(
+                                view.backend_mut(),
+                                gitterm_terminal::Backend::empty(),
+                            )
+                        });
+                        barrier.register("terminal-pty", move || {
+                            drop(backend);
+                            Ok(())
+                        });
+                    }
                 }
                 std::future::ready(())
             }),
@@ -377,7 +475,7 @@ impl Pane {
             terminal_title: None,
             terminal_input_answered: false,
             imported_tab: None,
-            bottom_terminal_fields: Default::default(),
+            bottom_extra,
             startup_command: None,
             chat_session_id: None,
             notification_chat_title: None,
@@ -386,13 +484,14 @@ impl Pane {
                 PaneKind::CenterTerminal(..) | PaneKind::StoppedTerminal(_, true)
             ),
             worker_attach: false,
-            exited: false,
+            transient_terminal: false,
+            exited: matches!(kind, PaneKind::StoppedTerminal(..)),
             exit_pending: false,
             terminal_cwd,
             terminal_saved_dir: None,
             cwd_dirty: false,
             browser_owner_label: match &kind {
-                PaneKind::BottomTerminal(cwd) => Some(crate::browser::bottom_label(cwd)),
+                PaneKind::BottomTerminal(cwd, _) => Some(crate::browser::bottom_label(cwd)),
                 _ => None,
             },
             workspace,
@@ -490,32 +589,89 @@ impl Pane {
                 }
             });
         }
-        self.close_terminal(cx);
+        if detach && let PaneContent::Terminal(view) = &self.content {
+            self.revoke_caller(cx);
+            view.update(cx, |view, _| view.backend_mut().detach());
+        } else {
+            self.close_terminal(cx);
+        }
         self.session = None;
         self.content = PaneContent::Error("Terminal stopped".into());
         self._terminal_events = None;
         self.exited = true;
     }
-    pub(crate) fn resume_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn resume_terminal(
+        &mut self,
+        restore: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(cwd) = self.terminal_cwd.clone() else {
             return;
         };
-        if self.session.is_some() {
+        if (restore && self.session.is_some())
+            || (!restore
+                && (!self.exited
+                    || self.transient_terminal
+                    || self
+                        .session
+                        .as_ref()
+                        .is_some_and(|target| target.task_id.is_some())))
+        {
             return;
         }
+        if !restore {
+            self.close_terminal(cx);
+        }
+        let mut bottom_extra = self.bottom_extra.take();
+        let runtime_session = self.runtime_session;
         *self = Self::new(
             self.id.clone(),
             self.title.clone(),
             if self.center_terminal {
                 PaneKind::CenterTerminal(cwd, None)
             } else {
-                PaneKind::BottomTerminal(cwd)
+                let saved_uid = bottom_extra
+                    .as_ref()
+                    .and_then(|extra| extra.get("session_uid"))
+                    .and_then(serde_json::Value::as_str);
+                let target = saved_uid.filter(|_| restore).map(|uid| (uid.into(), true));
+                PaneKind::BottomTerminal(cwd, target)
             },
             self.workspace,
             self.data.clone(),
             window,
             cx,
         );
+        self.runtime_session = runtime_session;
+        if let Some(target) = &self.session
+            && let Some(extra) = &mut bottom_extra
+        {
+            extra.insert("session_uid".into(), target.session_uid.clone().into());
+        }
+        if bottom_extra.is_some() {
+            self.bottom_extra = bottom_extra;
+        }
+    }
+    pub(crate) fn bottom_terminal_config(
+        &self,
+        cx: &App,
+    ) -> Option<gitterm_core::workspace_config::BottomTerminalConfig> {
+        let dir = self.task_folder(cx)?;
+        let mut extra = self.bottom_extra.clone().unwrap_or_default();
+        if let Some(target) = &self.session {
+            extra.insert("session_uid".into(), target.session_uid.clone().into());
+            // Only older caller IDs need a separate record that the agent
+            // has taken ownership. New IDs already encode that provenance.
+            if !target.session_uid.starts_with("pty-") && !target.session_uid.starts_with("bottom-")
+            {
+                extra.insert("agent_pty".into(), true.into());
+            }
+        }
+        Some(gitterm_core::workspace_config::BottomTerminalConfig {
+            extra,
+            dir: dir.to_string_lossy().into_owned(),
+        })
     }
     #[cfg(test)]
     pub(crate) fn status_view(&self, cx: &App) -> crate::data::GitStatus {
@@ -559,11 +715,11 @@ impl Focusable for Pane {
     }
 }
 impl EventEmitter<PanelEvent> for Pane {}
-impl EventEmitter<crate::sessions::Removed> for Pane {}
+impl EventEmitter<crate::sessions::PaneAction> for Pane {}
 impl BasePanel for Pane {
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(target) = &self.session {
-            cx.emit(crate::sessions::Removed(target.clone()));
+            cx.emit(crate::sessions::PaneAction::Removed(target.clone()));
         }
     }
     fn panel_name(&self) -> &'static str {
@@ -602,6 +758,20 @@ impl Render for Pane {
             .gap_2()
             .bg(rgb(p.base))
             .text_color(rgb(p.text));
+        let resume = (self.exited
+            && !self.transient_terminal
+            && self.terminal_cwd.is_some()
+            && !matches!(&self.content, PaneContent::Terminal(view)
+                if matches!(view.read(cx).backend().state(), gitterm_terminal::SessionState::ReadOnly(_)))
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|target| target.task_id.is_none()))
+        .then(|| {
+            Button::new("resume-terminal")
+                .label("Resume")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(crate::sessions::PaneAction::Resume)))
+        });
         match &self.content {
             PaneContent::Terminal(view) => div()
                 .id(SharedString::from(self.id.clone()))
@@ -611,7 +781,16 @@ impl Render for Pane {
                 })
                 .size_full()
                 .min_h_0()
-                .child(view.clone()),
+                .child(match resume {
+                    None => view.clone().into_any_element(),
+                    Some(resume) => div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(resume)
+                        .child(div().flex_1().min_h_0().child(view.clone()))
+                        .into_any_element(),
+                }),
             PaneContent::PreviewChat(view) => div()
                 .id("preview-chat-pane")
                 .size_full()
@@ -635,7 +814,10 @@ impl Render for Pane {
                 crate::content::window::ContentWindow::body(view, &self.id, cx),
             ),
             PaneContent::IcedSession(text) => body.child(text.clone()),
-            PaneContent::Error(error) => body.text_color(rgb(p.red)).child(error.clone()),
+            PaneContent::Error(error) => body
+                .text_color(rgb(p.red))
+                .child(error.clone())
+                .children(resume),
             PaneContent::Git => div()
                 .id("git-left-view")
                 .size_full()

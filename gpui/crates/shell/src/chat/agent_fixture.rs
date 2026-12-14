@@ -485,6 +485,7 @@ fn retained_agent_terminal_exit_wakes_workspace_with_no_desktop_connected() {
             env: Vec::new(),
             cols: 80,
             rows: 24,
+            adopt_codex_session_id: None,
         };
         let mut outside = launch.clone();
         outside.cwd = root.to_string_lossy().into_owned();

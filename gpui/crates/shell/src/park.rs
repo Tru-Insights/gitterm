@@ -213,8 +213,9 @@ impl Shell {
                     .map(|session| session.session_uid);
                 let bottom_catalog_tab = pane
                     .read(cx)
-                    .bottom_terminal_fields
-                    .get(gitterm_core::remote::catalog::CATALOG_TAB_ID)
+                    .bottom_extra
+                    .as_ref()
+                    .and_then(|extra| extra.get(gitterm_core::remote::catalog::CATALOG_TAB_ID))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned);
                 let Some((workspace_uid, park_id, session_uid)) = saved
@@ -584,7 +585,7 @@ impl Shell {
                 // Only explicit resume can create fresh ordinary terminals. There
                 // are no stored commands, objectives, agent or worker identities.
                 for pane in state.panes.values() {
-                    pane.update(cx, |pane, cx| pane.resume_terminal(window, cx));
+                    pane.update(cx, |pane, cx| pane.resume_terminal(false, window, cx));
                 }
                 for session in &state.sessions {
                     let pane = state.panes[&crate::session_pane_id(session.id)].clone();

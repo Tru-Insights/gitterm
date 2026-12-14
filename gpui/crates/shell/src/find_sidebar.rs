@@ -3636,6 +3636,17 @@ impl crate::Shell {
                 }
                 Effect::LoadPreview(stamp) => {
                     let source = stamp.clone();
+                    let local_codex_agent = if source.chat.remote_id.is_none()
+                        && source.backend == ChatBackend::Codex
+                        && self.live_chat_enabled(cx)
+                    {
+                        cx.try_global::<crate::local_agent::Access>()
+                            .and_then(|access| access.0.as_ref())
+                            .filter(|(binding, _)| binding.agent_local)
+                            .map(|(binding, _)| binding.clone())
+                    } else {
+                        None
+                    };
                     let remote = source.chat.remote_id.as_ref().map(|id| {
                         self.configured_remotes()
                             .iter()
@@ -3659,6 +3670,24 @@ impl crate::Shell {
                                         }
                                     }
                                     return Ok(data);
+                                }
+                                if let Some(binding) = local_codex_agent {
+                                    return match binding.client.chat_preview(
+                                        &binding.agent,
+                                        &source.path,
+                                        ChatBackend::Codex,
+                                    ) {
+                                        Ok(history) => Ok(PreviewData::from(history)),
+                                        Err(agent_error) => load_preview_data(
+                                            &source.path,
+                                            ChatBackend::Codex,
+                                        )
+                                        .map_err(|read_error| {
+                                            format!(
+                                                "Agent history unavailable: {agent_error}. {read_error}"
+                                            )
+                                        }),
+                                    };
                                 }
                                 load_preview_data(&source.path, source.backend)
                             })

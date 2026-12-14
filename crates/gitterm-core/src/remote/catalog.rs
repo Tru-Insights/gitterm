@@ -436,11 +436,13 @@ impl RemoteAgentBackend {
             replace_catalog_id,
         });
         self.authorize(&mut request)?;
-        WorkspaceCatalogClient::new(connect_long_lived_channel(&self.config().endpoint).await?)
-            .activate(request)
-            .await
-            .map(tonic::Response::into_inner)
-            .map_err(|err| catalog_error("activate workspace catalog", err))
+        WorkspaceCatalogClient::new(
+            connect_long_lived_channel(&self.config().endpoint, None).await?,
+        )
+        .activate(request)
+        .await
+        .map(tonic::Response::into_inner)
+        .map_err(|err| catalog_error("activate workspace catalog", err))
     }
 
     pub async fn catalog_snapshot(&self) -> Result<CatalogDocument, RemoteAgentClientError> {
@@ -458,11 +460,13 @@ impl RemoteAgentBackend {
     ) -> Result<tonic::Streaming<CatalogWatchEvent>, RemoteAgentClientError> {
         let mut request = Request::new(CatalogSnapshotRequest {});
         self.authorize(&mut request)?;
-        WorkspaceCatalogClient::new(connect_long_lived_channel(&self.config().endpoint).await?)
-            .watch(request)
-            .await
-            .map(tonic::Response::into_inner)
-            .map_err(|err| catalog_error("watch workspace catalog", err))
+        WorkspaceCatalogClient::new(
+            connect_long_lived_channel(&self.config().endpoint, None).await?,
+        )
+        .watch(request)
+        .await
+        .map(tonic::Response::into_inner)
+        .map_err(|err| catalog_error("watch workspace catalog", err))
     }
 
     pub async fn mutate_catalog(

@@ -33,7 +33,10 @@ pub enum SessionState {
     #[default]
     Running,
     Exited(Option<i32>),
+    AgentRestarted,
+    TerminalEnded,
     Error(String),
+    ReadOnly(String),
     Cancelled,
 }
 impl SessionState {
@@ -42,9 +45,12 @@ impl SessionState {
             Self::Running => None,
             Self::Exited(Some(code)) => Some(format!("Shell exited (status {code})")),
             Self::Exited(None) => Some("Shell exited (signal / status unavailable)".into()),
+            Self::TerminalEnded => Some("Terminal ended".into()),
+            Self::AgentRestarted => Some("Terminal exited: agent restarted".into()),
             Self::Error(error) => {
                 Some(format!("Terminal error: {error} (exit status unavailable)"))
             }
+            Self::ReadOnly(notice) => Some(notice.clone()),
             Self::Cancelled => Some("Session closed".into()),
         }
     }
@@ -58,6 +64,7 @@ struct Shared {
     dirty: AtomicBool,
     notification_pending: AtomicBool,
     effects_dirty: AtomicBool,
+    replaying: AtomicBool,
     output_ready: AtomicBool,
     revision: AtomicU64,
     output_revision: AtomicU64,
@@ -73,6 +80,7 @@ impl EventProxy {
         self.queue_effect(|pending| pending.cwd = Some(cwd));
         self.mark_dirty();
     }
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub fn set_startup(&self, command: String) {
         let mut startup = self.0.startup.lock();
         let mut bytes = command
@@ -107,14 +115,18 @@ impl EventProxy {
         self.0.state.lock().clone()
     }
     pub fn set_state(&self, state: SessionState) {
+        if self.transition_state(state) {
+            self.queue_effect(|pending| pending.exited = true);
+            self.mark_dirty();
+        }
+    }
+    fn transition_state(&self, state: SessionState) -> bool {
         let mut current = self.0.state.lock();
         if *current != SessionState::Running {
-            return;
+            return false;
         }
         *current = state;
-        drop(current);
-        self.queue_effect(|pending| pending.exited = true);
-        self.mark_dirty();
+        true
     }
     pub fn reject_input(&self, rejected: bool) {
         self.0.input_rejected.store(rejected, Ordering::Release);
@@ -157,6 +169,18 @@ impl EventProxy {
     }
     pub fn record_error(&self, error: String) {
         self.set_state(SessionState::Error(error.clone()));
+        self.record_failure(error);
+    }
+    pub(crate) fn record_agent_error(&self, error: String) {
+        // An RPC failure can leave a live session for Close to stop.
+        self.set_state(SessionState::Error(error.clone()));
+        self.queue_effect(|pending| pending.error = Some(error));
+        self.mark_dirty();
+    }
+    pub(crate) fn set_replaying(&self, replaying: bool) {
+        self.0.replaying.store(replaying, Ordering::Relaxed);
+    }
+    fn record_failure(&self, error: String) {
         if let Some(control) = self.0.control.get() {
             control.stop();
         }
@@ -180,6 +204,11 @@ impl EventListener for EventProxy {
         // Called under the terminal lock, including on the parser thread. Replies
         // bypass UI delivery entirely, so hiding/pausing the view cannot lose them.
         match event {
+            Event::PtyWrite(_) | Event::Bell | Event::ClipboardStore(..)
+                if self.0.replaying.load(Ordering::Relaxed) =>
+            {
+                return;
+            }
             Event::PtyWrite(text) => {
                 if let Some(control) = self.0.control.get() {
                     if !control.input(text.into_bytes().into(), true)

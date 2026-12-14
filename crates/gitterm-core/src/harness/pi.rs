@@ -80,5 +80,5 @@ mod tests {
     }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "legacy-iced-host")]
 pub mod runtime;

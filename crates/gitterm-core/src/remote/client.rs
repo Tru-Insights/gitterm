@@ -221,6 +221,13 @@ pub struct RemoteAgentSession {
     pub running: bool,
     pub exit_code: i32,
     pub created_unix_secs: u64,
+    pub read_only: Option<TerminalReadOnly>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalReadOnly {
+    pub notice: String,
+    pub history: Vec<crate::chats::ChatPreviewMessage>,
 }
 
 /// An attached session: the input/resize sender plus the live output
@@ -242,8 +249,36 @@ pub enum TerminalSend {
 /// Output events received from an attached session.
 #[derive(Debug, Clone)]
 pub enum TerminalRecv {
-    Data(Vec<u8>),
+    Data(prost::bytes::Bytes),
+    Replay {
+        data: prost::bytes::Bytes,
+        modes: prost::bytes::Bytes,
+        agent_instance: String,
+        position: Option<super::protocol::v6::TerminalOutputPosition>,
+    },
     Exited(i32),
+}
+
+/// Share one terminal connection per endpoint on the caller's I/O runtime.
+/// The last attachment dropping also releases its connection.
+#[derive(Default)]
+pub struct TerminalChannels {
+    channels: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Channel>>>,
+}
+
+impl TerminalChannels {
+    fn channel(&self, endpoint: &str) -> Result<std::sync::Arc<Channel>, RemoteAgentClientError> {
+        let mut channels = self.channels.lock().expect("terminal channels poisoned");
+        if let Some(channel) = channels.get(endpoint).and_then(std::sync::Weak::upgrade) {
+            return Ok(channel);
+        }
+        channels.retain(|_, channel| channel.strong_count() != 0);
+        let endpoint_config = long_lived_endpoint(endpoint, Some(1024 * 1024))?
+            .initial_connection_window_size(16 * 1024 * 1024);
+        let channel = std::sync::Arc::new(endpoint_config.connect_lazy());
+        channels.insert(endpoint.to_owned(), std::sync::Arc::downgrade(&channel));
+        Ok(channel)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -835,7 +870,7 @@ impl RemoteAgentBackend {
         cols: u16,
         rows: u16,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
-        self.start_terminal(
+        self.start_unmanaged_terminal(
             workspace_id,
             crate::remote::launch::AgentSessionLaunch {
                 cwd,
@@ -844,6 +879,7 @@ impl RemoteAgentBackend {
                 env,
                 cols,
                 rows,
+                adopt_codex_session_id: None,
             },
             false,
         )
@@ -855,28 +891,99 @@ impl RemoteAgentBackend {
         workspace_uid: String,
         launch: crate::remote::launch::AgentSessionLaunch,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
-        self.start_terminal(workspace_uid, launch, true).await
+        self.start_unmanaged_terminal(workspace_uid, launch, true)
+            .await
     }
 
-    async fn start_terminal(
+    async fn start_unmanaged_terminal(
         &self,
         workspace_id: String,
-        launch: crate::remote::launch::AgentSessionLaunch,
+        launch: super::launch::AgentSessionLaunch,
         use_workspace_uid: bool,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
-        let mut request = Request::new(StartSessionRequest {
-            workspace_id,
-            cwd: launch.cwd,
-            kind: launch.kind,
-            command: launch.command,
-            env: launch
-                .env
-                .into_iter()
-                .map(|(name, value)| EnvVar { name, value })
-                .collect(),
-            cols: launch.cols as u32,
-            rows: launch.rows as u32,
-        });
+        self.start_terminal_request(
+            StartSessionRequest {
+                workspace_id,
+                cwd: launch.cwd,
+                kind: launch.kind,
+                command: launch.command,
+                env: launch
+                    .env
+                    .into_iter()
+                    .map(|(name, value)| EnvVar { name, value })
+                    .collect(),
+                cols: launch.cols.into(),
+                rows: launch.rows.into(),
+                terminal_uid: String::new(),
+                adopt_codex_session_id: None,
+            },
+            use_workspace_uid,
+        )
+        .await
+    }
+
+    pub async fn start_managed_terminal(
+        &self,
+        workspace_id: String,
+        launch: super::launch::AgentSessionLaunch,
+        terminal_uid: String,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        self.start_managed_terminal_for(workspace_id, launch, terminal_uid, false)
+            .await
+    }
+
+    pub async fn start_managed_terminal_for(
+        &self,
+        workspace_id: String,
+        launch: super::launch::AgentSessionLaunch,
+        terminal_uid: String,
+        use_workspace_uid: bool,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        let capabilities = self.handshake().await?.capabilities;
+        if !capabilities
+            .iter()
+            .any(|capability| capability == super::launch::MANAGED_TERMINAL_CAPABILITY)
+        {
+            return Err(RemoteAgentClientError::new(
+                "Update the GitTerm agent to open desktop terminals",
+            ));
+        }
+        if launch.adopt_codex_session_id.is_some()
+            && !capabilities
+                .iter()
+                .any(|capability| capability == super::launch::ADOPT_CODEX_CAPABILITY)
+        {
+            return Err(RemoteAgentClientError::new(
+                super::launch::ICED_PROBE_ERROR_NOTICE,
+            ));
+        }
+        self.start_terminal_request(
+            StartSessionRequest {
+                workspace_id,
+                cwd: launch.cwd,
+                kind: launch.kind,
+                command: launch.command,
+                env: launch
+                    .env
+                    .into_iter()
+                    .map(|(name, value)| EnvVar { name, value })
+                    .collect(),
+                cols: launch.cols.into(),
+                rows: launch.rows.into(),
+                terminal_uid,
+                adopt_codex_session_id: launch.adopt_codex_session_id,
+            },
+            use_workspace_uid,
+        )
+        .await
+    }
+
+    async fn start_terminal_request(
+        &self,
+        request: StartSessionRequest,
+        use_workspace_uid: bool,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        let mut request = Request::new(request);
         self.authorize(&mut request)?;
         if use_workspace_uid {
             request.metadata_mut().insert(
@@ -900,7 +1007,13 @@ impl RemoteAgentBackend {
         let response = GitTermAgentClient::new(channel)
             .stop_session(request)
             .await
-            .map_err(|err| rpc_failed("stop_session", err))?
+            .map_err(|err| {
+                if err.code() == tonic::Code::NotFound {
+                    RemoteAgentClientError::not_found(err.message().to_owned())
+                } else {
+                    rpc_failed("stop_session", err)
+                }
+            })?
             .into_inner();
         Ok(response.stopped)
     }
@@ -914,18 +1027,57 @@ impl RemoteAgentBackend {
         cols: u16,
         rows: u16,
     ) -> Result<TerminalAttachment, RemoteAgentClientError> {
+        self.attach_terminal_inner(
+            AttachRequest {
+                session_id,
+                cols: cols.into(),
+                rows: rows.into(),
+                safe_replay: false,
+                expected_launch: None,
+                live_from_start: false,
+            },
+            None,
+        )
+        .await
+    }
+
+    pub async fn attach_terminal_replay(
+        &self,
+        channels: &TerminalChannels,
+        session_id: String,
+        expected_launch: Option<super::protocol::v6::TerminalLaunchIdentity>,
+        live_from_start: bool,
+    ) -> Result<TerminalAttachment, RemoteAgentClientError> {
+        self.attach_terminal_inner(
+            AttachRequest {
+                session_id,
+                cols: 0,
+                rows: 0,
+                safe_replay: true,
+                expected_launch,
+                live_from_start,
+            },
+            Some(channels.channel(&self.config.endpoint)?),
+        )
+        .await
+    }
+
+    async fn attach_terminal_inner(
+        &self,
+        attach: AttachRequest,
+        shared: Option<std::sync::Arc<Channel>>,
+    ) -> Result<TerminalAttachment, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
 
         let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        let channel = match &shared {
+            Some(channel) => Channel::clone(channel),
+            None => connect_long_lived_channel(&self.config.endpoint, Some(1024 * 1024)).await?,
+        };
 
         let (input_tx, input_rx) = tokio::sync::mpsc::channel::<TerminalSend>(64);
         let attach = TerminalInput {
-            input: Some(terminal_input::Input::Attach(AttachRequest {
-                session_id,
-                cols: cols as u32,
-                rows: rows as u32,
-            })),
+            input: Some(terminal_input::Input::Attach(attach)),
         };
         let outbound = tokio_stream::once(attach).chain(
             tokio_stream::wrappers::ReceiverStream::new(input_rx).map(|send| match send {
@@ -950,18 +1102,45 @@ impl RemoteAgentBackend {
         let stream = GitTermAgentClient::new(channel)
             .attach_terminal(request)
             .await
-            .map_err(|err| rpc_failed("attach_terminal", err))?
+            .map_err(|err| {
+                if err.code() == tonic::Code::NotFound {
+                    let mut error = RemoteAgentClientError::not_found(err.message().to_owned());
+                    error.terminal_instance = uuid::Uuid::try_parse_ascii(err.details())
+                        .ok()
+                        .map(|id| id.to_string());
+                    error
+                } else {
+                    let retryable = matches!(
+                        err.code(),
+                        tonic::Code::Cancelled
+                            | tonic::Code::DeadlineExceeded
+                            | tonic::Code::Unavailable
+                            | tonic::Code::Unknown
+                    );
+                    let mut error = rpc_failed("attach_terminal", err);
+                    error.transport_unavailable = retryable;
+                    error
+                }
+            })?
             .into_inner();
 
         use super::protocol::v6::terminal_output;
-        let output = stream.map(|item| {
+        let output = stream.map(move |item| {
+            // Retain the shared channel for as long as this attachment exists.
+            let _channel = &shared;
             item.map_err(|err| RemoteAgentClientError::new(format!("attach stream: {err:?}")))
                 .map(|out| match out.output {
                     Some(terminal_output::Output::Data(data)) => TerminalRecv::Data(data),
                     Some(terminal_output::Output::Exited(exited)) => {
                         TerminalRecv::Exited(exited.exit_code)
                     }
-                    None => TerminalRecv::Data(Vec::new()),
+                    Some(terminal_output::Output::Replay(replay)) => TerminalRecv::Replay {
+                        data: replay.data,
+                        modes: replay.modes,
+                        agent_instance: replay.agent_instance,
+                        position: replay.position,
+                    },
+                    None => TerminalRecv::Data(prost::bytes::Bytes::new()),
                 })
         });
 
@@ -974,7 +1153,7 @@ impl RemoteAgentBackend {
         &self,
         messages: tokio::sync::mpsc::UnboundedReceiver<super::protocol::v6::TaskHostRequest>,
     ) -> Result<tonic::Streaming<super::protocol::v6::TaskHostEvent>, RemoteAgentClientError> {
-        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        let channel = connect_long_lived_channel(&self.config.endpoint, None).await?;
         let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
             messages,
         ));
@@ -1000,7 +1179,7 @@ impl RemoteAgentBackend {
     ) -> Result<ClaudeChatEventStream, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
 
-        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        let channel = connect_long_lived_channel(&self.config.endpoint, None).await?;
         let start = ClaudeChatClientMessage {
             message: Some(claude_chat_client_message::Message::StartJson(start_json)),
         };
@@ -1072,7 +1251,7 @@ impl RemoteAgentBackend {
     ) -> Result<ClaudeChatFrameStream, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
 
-        let channel = connect_long_lived_channel(&self.config.endpoint).await?;
+        let channel = connect_long_lived_channel(&self.config.endpoint, None).await?;
         let attach = match open {
             ClaudeChatOpen::Chat { chat_id, after_seq } => ClaudeChatAttach {
                 chat_id,
@@ -1273,6 +1452,17 @@ fn session_from_proto(session: super::protocol::v6::Session) -> RemoteAgentSessi
         running: session.running,
         exit_code: session.exit_code,
         created_unix_secs: session.created_unix_secs,
+        read_only: session.read_only.map(|read_only| TerminalReadOnly {
+            notice: read_only.notice,
+            history: read_only
+                .history
+                .into_iter()
+                .map(|message| crate::chats::ChatPreviewMessage {
+                    is_user: message.is_user,
+                    text: message.text,
+                })
+                .collect(),
+        }),
     }
 }
 
@@ -1305,23 +1495,35 @@ pub async fn connect_channel(endpoint: &str) -> Result<Channel, RemoteAgentClien
 /// network changed) so a chat can reconnect.
 pub(super) async fn connect_long_lived_channel(
     endpoint: &str,
+    receive_window: Option<u32>,
 ) -> Result<Channel, RemoteAgentClientError> {
+    long_lived_endpoint(endpoint, receive_window)?
+        .connect()
+        .await
+        .map_err(|err| {
+            RemoteAgentClientError::new(format!("could not connect to {endpoint}: {err:?}"))
+        })
+}
+
+fn long_lived_endpoint(
+    endpoint: &str,
+    receive_window: Option<u32>,
+) -> Result<Endpoint, RemoteAgentClientError> {
     let builder = Endpoint::from_shared(endpoint.to_string())
         .map_err(|err| RemoteAgentClientError::new(format!("invalid endpoint {endpoint}: {err}")))?
         .connect_timeout(Duration::from_secs(5))
         .http2_keep_alive_interval(Duration::from_secs(20))
         .keep_alive_timeout(Duration::from_secs(20))
-        .keep_alive_while_idle(true);
-    let builder = if endpoint.starts_with("https://") {
+        .keep_alive_while_idle(true)
+        .initial_stream_window_size(receive_window)
+        .initial_connection_window_size(receive_window);
+    if endpoint.starts_with("https://") {
         builder
             .tls_config(ClientTlsConfig::new().with_enabled_roots())
-            .map_err(|err| RemoteAgentClientError::new(format!("invalid TLS config: {err}")))?
+            .map_err(|err| RemoteAgentClientError::new(format!("invalid TLS config: {err}")))
     } else {
-        builder
-    };
-    builder.connect().await.map_err(|err| {
-        RemoteAgentClientError::new(format!("could not connect to {endpoint}: {err:?}"))
-    })
+        Ok(builder)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1333,6 +1535,7 @@ pub struct RemoteAgentClientError {
     catalog_inactive: bool,
     transport_unavailable: bool,
     authentication: bool,
+    terminal_instance: Option<String>,
 }
 
 /// What an older agent answers a V6 desktop with: its gRPC router has no
@@ -1393,6 +1596,7 @@ impl RemoteAgentClientError {
             catalog_inactive: false,
             transport_unavailable: false,
             authentication: false,
+            terminal_instance: None,
         }
     }
 
@@ -1405,6 +1609,7 @@ impl RemoteAgentClientError {
             catalog_inactive: false,
             transport_unavailable: false,
             authentication: false,
+            terminal_instance: None,
         }
     }
 
@@ -1428,6 +1633,10 @@ impl RemoteAgentClientError {
 
     /// The agent answered, and what was asked for does not exist there
     /// (as opposed to a transport or auth failure).
+    pub fn terminal_instance(&self) -> Option<&str> {
+        self.terminal_instance.as_deref()
+    }
+
     pub fn is_not_found(&self) -> bool {
         self.not_found
     }

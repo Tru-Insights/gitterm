@@ -1,4 +1,5 @@
 //! Application launch contract, separate from the low-level backend settings.
+#[cfg(any(test, feature = "test-local-pty"))]
 use crate::{Backend, BackendSettings};
 use std::{collections::HashMap, io, path::PathBuf};
 
@@ -57,6 +58,7 @@ impl TerminalLaunch {
     }
 
     /// Failures remain renderable terminal states, including invalid cwd/program.
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub fn start(self) -> Backend {
         let size = (self.cols, self.rows);
         let command = self.startup_command.clone();
@@ -70,12 +72,13 @@ impl TerminalLaunch {
         }) {
             Ok(backend) => backend,
             Err(error) => {
-                let mut backend = Backend::new_deferred(BackendSettings::default());
+                let mut backend = Backend::empty();
                 backend.fail_launch(format!("launch terminal: {error}"));
                 backend
             }
         }
     }
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub(crate) fn prepare(self) -> io::Result<(BackendSettings, Option<tempfile::TempDir>)> {
         let cwd = self
             .cwd
@@ -295,12 +298,14 @@ unset GITTERM_GPUI_HAS_ZDOTDIR GITTERM_GPUI_USER_ZDOTDIR GITTERM_GPUI_INTEGRATIO
         Ok((settings, integration))
     }
 }
+#[cfg(any(test, feature = "test-local-pty"))]
 fn executable(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+#[cfg(any(test, feature = "test-local-pty"))]
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }

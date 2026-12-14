@@ -106,6 +106,17 @@ pub(crate) struct FinalWorkerClose {
 }
 impl gpui::EventEmitter<FinalWorkerClose> for TaskHostOwner {}
 
+fn opens_saved_codex(command: &str) -> bool {
+    provider_for_command(command) == WorkerProvider::Codex
+        && shell_words::split(command).is_ok_and(|words| {
+            words
+                .iter()
+                .skip(1)
+                .take_while(|word| word.as_str() != "--")
+                .any(|word| matches!(word.as_str(), "resume" | "--resume" | "--last"))
+        })
+}
+
 /// Saved commands without chat_session_id still select an explicit conversation.
 fn terminal_conversation_id(command: &str) -> Option<String> {
     let words = shell_words::split(command).ok()?;
@@ -122,6 +133,51 @@ fn terminal_conversation_id(command: &str) -> Option<String> {
     };
     let at = words.iter().position(|word| word == flag)?;
     words.get(at + 1).filter(|id| !id.starts_with('-')).cloned()
+}
+
+/// Carry the recorded conversation even when the old tab saved only a base
+/// command. The agent receives the identity separately from the shell flags.
+pub(crate) fn prepare_saved_codex(
+    command: &str,
+    recorded: Option<&str>,
+    restore: bool,
+) -> Result<Option<(String, String)>, String> {
+    use gitterm_core::chats::{ChatBackend, ChatBackendResume};
+
+    if provider_for_command(command) != WorkerProvider::Codex {
+        return Ok(None);
+    }
+    let resumes = opens_saved_codex(command);
+    let command_id = terminal_conversation_id(command);
+    let id = recorded.or(command_id.as_deref());
+    let prepared = match id {
+        Some(id) if !resumes => ChatBackend::Codex.resume_command(command, id)?,
+        Some(id) if command_id.as_deref() != Some(id) => {
+            // A saved tab can retain a picker/--last command even after the
+            // PTY reported which conversation it opened. Resume that ID.
+            ChatBackend::Codex.resume_command("codex", id)?;
+            let mut words = shell_words::split(command).map_err(|error| error.to_string())?;
+            let selection = words
+                .iter()
+                .position(|word| matches!(word.as_str(), "resume" | "--resume" | "--last"))
+                .expect("validated Codex resume command");
+            words[selection] = "resume".into();
+            if command_id.is_some() {
+                words[selection + 1] = id.into();
+            } else {
+                if words
+                    .get(selection + 1)
+                    .is_some_and(|word| word == "--last")
+                {
+                    words.remove(selection + 1);
+                }
+                words.insert(selection + 1, id.into());
+            }
+            shell_words::join(words)
+        }
+        _ => command.to_owned(),
+    };
+    Ok((resumes || restore || id.is_some()).then(|| (prepared, id.unwrap_or_default().to_owned())))
 }
 
 /// A launched terminal the host still owns. Dropping it kills the child's
@@ -1454,43 +1510,40 @@ impl TaskHostOwner {
             .map_err(|error| error.notice().to_string())
     }
 
-    /// A remote attach is an ordinary Iced terminal bridge. Never infer a
-    /// local harness or rewrite the saved command into a fresh remote launch.
+    /// Mount the owning agent's PTY without executing the saved bridge command.
     pub(crate) fn open_remote_terminal(
         &mut self,
-        workspace: &str,
         tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
         cwd: PathBuf,
+        source: gitterm_terminal::AgentTerminal,
         cx: &mut Context<Self>,
     ) -> Result<TerminalLaunched, String> {
-        if !self.is_live() {
-            return Err(preview_notice("Remote terminal"));
-        }
+        self.authorize_remote_session()?;
         let target = session::Target {
             session_uid: tab
                 .session_identity()
-                .open(|| crate::sessions::fresh_target().session_uid)
+                .open(crate::terminal_setup::fresh_terminal_uid)
                 .identity
                 .session_uid,
             ..crate::sessions::fresh_target()
         };
         let session_id = target.session_uid.clone();
-        let authorized = self.authorize_process("Launch session", std::slice::from_ref(&cwd))?;
-        let env = self.live_terminal_env(workspace, &cwd, &session_id)?;
-        self.host
-            .services()
-            .recheck(&authorized)
-            .map_err(|error| error.notice().to_string())?;
-        let terminal = self.spawn_live_terminal(
-            &cwd,
-            tab.startup_command.as_deref(),
-            env,
+        let view = make_host_terminal(
+            |cx| {
+                crate::terminal_setup::launch_agent(
+                    source,
+                    crate::terminal_setup::Placement::Main,
+                    cx,
+                )
+            },
+            cx.weak_entity(),
             &session_id,
             &Arc::new(AtomicBool::new(false)),
             cx,
-        )?;
+        );
         self.host.issue_caller(&session_id);
-        self.terminals.insert(session_id.clone(), terminal);
+        self.terminals
+            .insert(session_id.clone(), HostTerminal { view, group: None });
         Ok(TerminalLaunched {
             worker_attach: false,
             focus: true,
@@ -1503,6 +1556,37 @@ impl TaskHostOwner {
         })
     }
 
+    pub(crate) fn resume_live_terminal(
+        &mut self,
+        workspace: &str,
+        mut tab: gitterm_core::workspace_config::WorkspaceTabConfig,
+        replacing: Option<&Entity<TerminalView>>,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
+        use gitterm_core::chats::{ChatBackend, ChatBackendResume};
+
+        tab.session_uid = None;
+        if let (Some(command), Some(id)) = (&tab.startup_command, &tab.chat_session_id)
+            && preset_backend("", command) == Some(HarnessConversationBackend::Pi)
+            && terminal_conversation_id(command).as_ref() != Some(id)
+        {
+            let mut words = shell_words::split(command).map_err(|error| error.to_string())?;
+            if let Some(flag) = words.iter().position(|word| word == "--session") {
+                if words
+                    .get(flag + 1)
+                    .is_some_and(|word| !word.starts_with('-'))
+                {
+                    words.remove(flag + 1);
+                }
+                words.remove(flag);
+            }
+            words.retain(|word| !matches!(word.as_str(), "--resume" | "--continue" | "-r" | "-c"));
+            tab.startup_command =
+                Some(ChatBackend::Pi.resume_command(&shell_words::join(words), id)?);
+        }
+        self.open_live_terminal_replacing(workspace, &tab, false, replacing, cx)
+    }
+
     /// A new CLI preset or Iced saved tab. Restart creates a new recorder;
     /// saved process identities never grant authority over an old process.
     pub(crate) fn open_live_terminal(
@@ -1510,6 +1594,17 @@ impl TaskHostOwner {
         workspace: &str,
         tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
         restore: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
+        self.open_live_terminal_replacing(workspace, tab, restore, None, cx)
+    }
+
+    fn open_live_terminal_replacing(
+        &mut self,
+        workspace: &str,
+        tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        restore: bool,
+        replacing: Option<&Entity<TerminalView>>,
         cx: &mut Context<Self>,
     ) -> Result<TerminalLaunched, String> {
         if !self.is_live() {
@@ -1561,9 +1656,40 @@ impl TaskHostOwner {
                 .or_else(|| task.as_ref()?.worktree.path.clone())
                 .unwrap_or(cwd);
         }
+        let preset_kind = tab.startup_command.as_deref().and_then(|command| {
+            if provider_for_command(command) == WorkerProvider::Codex {
+                Some("codex")
+            } else if preset_backend("", command) == Some(HarnessConversationBackend::Pi) {
+                Some("pi")
+            } else {
+                None
+            }
+        });
+        #[cfg(test)]
+        let use_agent = preset_kind.is_some()
+            || cx
+                .try_global::<crate::terminal_setup::ExerciseAgentShell>()
+                .is_some();
+        #[cfg(not(test))]
+        let use_agent = true;
+        let agent_kind = if tab.task_id.is_none() && use_agent {
+            Some(preset_kind.unwrap_or(if tab.startup_command.is_some() {
+                "command"
+            } else {
+                "shell"
+            }))
+        } else {
+            None
+        };
         let identity = tab
             .session_identity()
-            .open(|| crate::sessions::fresh_target().session_uid)
+            .open(|| {
+                if agent_kind.is_some() {
+                    crate::terminal_setup::fresh_terminal_uid()
+                } else {
+                    crate::sessions::fresh_target().session_uid
+                }
+            })
             .identity;
         let task_session = tab.task_id.as_ref().map(|_| {
             tab.task_session_id
@@ -1624,18 +1750,44 @@ impl TaskHostOwner {
                 chat_session_id: tab.chat_session_id.clone(),
             }
         };
-        let command = restored.startup_command;
+        let mut command = restored.startup_command;
+        let mut chat_session_id = restored.chat_session_id;
+        // The UID identifies a PTY that this desktop reserved in the agent.
+        // Looking up that PTY cannot adopt a conversation in the Codex home.
+        let reattach_terminal = restore
+            && agent_kind.is_some()
+            && tab
+                .session_uid
+                .as_deref()
+                .and_then(|uid| uid.strip_prefix("pty-"))
+                .is_some_and(|uid| uuid::Uuid::parse_str(uid).is_ok());
+        let adoption = match (&command, agent_kind) {
+            (Some(command), Some("codex")) => prepare_saved_codex(
+                command,
+                chat_session_id.as_deref(),
+                restore && !reattach_terminal,
+            )?,
+            _ => None,
+        };
+        let adopt_codex_session_id = adoption.map(|(prepared, id)| {
+            command = Some(prepared);
+            if !id.is_empty() {
+                chat_session_id = Some(id.clone());
+            }
+            id
+        });
         // Iced filters conversations open elsewhere when reopening workspaces.
         // Startup duplicates also need a reservation before either PTY starts.
         let conversation = command
             .as_deref()
             .and_then(terminal_conversation_id)
-            .or_else(|| restored.chat_session_id.clone());
+            .or_else(|| chat_session_id.clone());
         if let Some(id) = &conversation
             && self
                 .terminal_conversations
                 .get(id)
-                .is_some_and(|view| view.upgrade().is_some())
+                .and_then(|view| view.upgrade())
+                .is_some_and(|view| Some(&view) != replacing)
         {
             return Err(format!(
                 "Conversation {id} is already open in another terminal"
@@ -1692,8 +1844,56 @@ impl TaskHostOwner {
             })
             .map_err(|e| e.notice().to_string())?;
         let needs_input = Arc::new(AtomicBool::new(false));
-        let terminal =
-            self.spawn_live_terminal(&cwd, runtime.as_deref(), env, &session_id, &needs_input, cx)?;
+        let terminal = if let Some(kind) = agent_kind {
+            use gitterm_terminal::AgentTerminalSource;
+            let source = if reattach_terminal
+                && matches!(kind, "codex" | "pi")
+                && adopt_codex_session_id.is_none()
+            {
+                AgentTerminalSource::Attach {
+                    session_id: gitterm_core::remote::launch::managed_terminal_id(&session_id)?,
+                    stop_on_close: true,
+                }
+            } else {
+                let launch = self.live_launch_spec(&cwd, runtime.as_deref(), &env)?;
+                let workspace_uid = saved_workspace(workspace, cx)
+                    .and_then(|workspace| workspace.workspace_uid.clone());
+                let catalog_workspace = workspace_uid.is_some()
+                    && self
+                        .workspace_catalog
+                        .as_ref()
+                        .is_some_and(|store| store.uses_agent_catalog());
+                let mut source = crate::terminal_setup::managed_start(
+                    launch,
+                    workspace_uid.unwrap_or_else(|| workspace.to_owned()),
+                    session_id.clone(),
+                    kind.into(),
+                    reattach_terminal,
+                    catalog_workspace,
+                )?;
+                if let AgentTerminalSource::Start { launch, .. } = &mut source {
+                    launch.adopt_codex_session_id = adopt_codex_session_id;
+                }
+                source
+            };
+            let terminal = crate::terminal_setup::local_pty(source, cx);
+            let view = make_host_terminal(
+                |cx| {
+                    crate::terminal_setup::launch_agent(
+                        terminal,
+                        crate::terminal_setup::Placement::Main,
+                        cx,
+                    )
+                },
+                cx.weak_entity(),
+                &session_id,
+                &needs_input,
+                cx,
+            );
+            HostTerminal { view, group: None }
+        } else {
+            self.spawn_live_terminal(&cwd, runtime.as_deref(), env, &session_id, &needs_input, cx)?
+        };
         if let Some(id) = conversation {
             self.terminal_conversations
                 .insert(id, terminal.view.downgrade());
@@ -1730,7 +1930,7 @@ impl TaskHostOwner {
                 .map_or_else(|| "Terminal".into(), |t| t.title.clone()),
             cwd,
             startup_command: command,
-            chat_session_id: restored.chat_session_id,
+            chat_session_id,
             target,
         })
     }
@@ -2531,10 +2731,7 @@ impl TaskHostOwner {
                 terminal.kill();
                 let view = terminal.release();
                 view.update(cx, |view, _| {
-                    std::mem::replace(
-                        view.backend_mut(),
-                        gitterm_terminal::Backend::new_deferred(Default::default()),
-                    )
+                    std::mem::replace(view.backend_mut(), gitterm_terminal::Backend::empty())
                 })
             })
             .collect()
@@ -2583,6 +2780,7 @@ fn spawn_terminal(
     spawn_terminal_launch(cwd, launch, owner, session_id, needs_input, cx)
 }
 
+#[cfg(test)]
 fn spawn_terminal_launch(
     cwd: &Path,
     launch: TerminalLaunch,
@@ -2591,6 +2789,46 @@ fn spawn_terminal_launch(
     needs_input: &Arc<AtomicBool>,
     cx: &mut App,
 ) -> Result<HostTerminal, String> {
+    let view = make_host_terminal(
+        |cx| crate::terminal_setup::launch(launch, crate::terminal_setup::Placement::Main, cx),
+        owner,
+        session_id,
+        needs_input,
+        cx,
+    );
+    let backend = view.read(cx).backend();
+    if backend.child_pid().is_none() {
+        let error = backend
+            .status_message()
+            .unwrap_or_else(|| "the task terminal did not start".into());
+        return Err(format!(
+            "Prepared {}, but the agent terminal could not start: {error}",
+            cwd.display()
+        ));
+    }
+    let group = backend.child_group().cloned();
+    Ok(HostTerminal { view, group })
+}
+
+#[cfg(not(test))]
+fn spawn_terminal_launch(
+    _cwd: &Path,
+    _launch: TerminalLaunch,
+    _owner: gpui::WeakEntity<TaskHostOwner>,
+    _session_id: &str,
+    _needs_input: &Arc<AtomicBool>,
+    _cx: &mut App,
+) -> Result<HostTerminal, String> {
+    Err("Task terminals require the owning GitTerm agent".into())
+}
+
+fn make_host_terminal(
+    open: impl FnOnce(&mut Context<TerminalView>) -> TerminalView,
+    owner: gpui::WeakEntity<TaskHostOwner>,
+    session_id: &str,
+    needs_input: &Arc<AtomicBool>,
+    cx: &mut App,
+) -> Entity<TerminalView> {
     // The pane that adopts the terminal delivers its events, so the exit
     // reaches the host once adopted. Deferred: the host reads the view.
     // shortcut: an unadopted terminal's exit is not seen (nothing delivers
@@ -2616,8 +2854,8 @@ fn spawn_terminal_launch(
     .detach();
     let title_owner = owner.clone();
     let title_session = session_id.clone();
-    let view = cx.new(|cx| {
-        crate::terminal_setup::launch(launch, crate::terminal_setup::Placement::Main, cx)
+    cx.new(|cx| {
+        open(cx)
             .with_exit_callback(move |_, cx| {
                 let owner = owner.clone();
                 let session_id = session_id.clone();
@@ -2637,19 +2875,7 @@ fn spawn_terminal_launch(
                 typed.store(false, Ordering::Relaxed);
                 _ = input.send(());
             })
-    });
-    let backend = view.read(cx).backend();
-    if backend.child_pid().is_none() {
-        let error = backend
-            .status_message()
-            .unwrap_or_else(|| "the task terminal did not start".into());
-        return Err(format!(
-            "Prepared {}, but the agent terminal could not start: {error}",
-            cwd.display()
-        ));
-    }
-    let group = backend.child_group().cloned();
-    Ok(HostTerminal { view, group })
+    })
 }
 
 /// The saved entry of workspace `name` in Iced's workspaces file.

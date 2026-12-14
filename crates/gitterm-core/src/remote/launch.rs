@@ -1,5 +1,4 @@
-//! Iced's remote terminal launch contract. Saved commands are replayed verbatim;
-//! attaching is a local PTY bridge, never a request to start another agent session.
+//! Remote terminal launch contracts and compatibility with Iced's saved commands.
 use super::{
     config::{RemoteAgentAuthConfig, RemoteAgentConfig, WorkspaceLocationConfig},
     ssh_sessions::RemoteHostConfig,
@@ -59,12 +58,14 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-pub fn remote_attach_command(
+/// Shell code that runs on the remote host, either over SSH in Iced or in an
+/// agent PTY in GPUI. An existing named tmux session keeps its workload.
+pub fn tmux_session_script(
     session: &RemoteSessionDefinition,
     tmux_session_name: &str,
     startup_command: &str,
 ) -> String {
-    let remote_script = format!(
+    format!(
         "SESSION={}; DIR={}; {} has-session -t \"$SESSION\" 2>/dev/null || {} new-session -d -s \"$SESSION\" -c \"$DIR\" {}; {} set-option -t \"$SESSION\" mouse on >/dev/null 2>&1 || true; exec {} attach -t \"$SESSION\"",
         shell_quote(tmux_session_name),
         shell_quote(&session.remote_dir),
@@ -73,8 +74,15 @@ pub fn remote_attach_command(
         shell_quote(startup_command),
         shell_quote(&session.host.tmux_path),
         shell_quote(&session.host.tmux_path),
-    );
+    )
+}
 
+pub fn remote_attach_command(
+    session: &RemoteSessionDefinition,
+    tmux_session_name: &str,
+    startup_command: &str,
+) -> String {
+    let remote_script = tmux_session_script(session, tmux_session_name, startup_command);
     format!(
         "exec ssh -t -i {} -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 {} {}",
         shell_quote(session.host.identity_file.to_string_lossy().as_ref()),
@@ -156,6 +164,26 @@ pub struct AgentSessionLaunch {
     pub env: Vec<(String, String)>,
     pub cols: u16,
     pub rows: u16,
+    pub adopt_codex_session_id: Option<String>,
+}
+
+pub const MANAGED_TERMINAL_CAPABILITY: &str = "managed_terminal_uid";
+pub const ADOPT_CODEX_CAPABILITY: &str = "adopt_saved_codex";
+pub const ICED_RUNNING_NOTICE: &str = "Close the old GitTerm (Iced) to continue this chat here";
+pub const ICED_PROBE_ERROR_NOTICE: &str = "Could not check whether the old GitTerm is running";
+
+/// A desktop supplies its saved terminal UUID before launch so it can find
+/// the same PTY after a lost acknowledgement or a desktop restart.
+pub fn managed_terminal_id(uid: &str) -> Result<String, &'static str> {
+    if uid.is_empty()
+        || uid.len() > 128
+        || !uid
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("Invalid desktop terminal UID");
+    }
+    Ok(format!("term-{uid}"))
 }
 
 /// A browser path is supplied only when it belongs to the remote source.
@@ -202,6 +230,7 @@ pub fn agent_session_launch(
         env: Vec::new(),
         cols: 120,
         rows: 32,
+        adopt_codex_session_id: None,
     }
 }
 
@@ -371,7 +400,8 @@ mod tests {
                 command: vec!["/bin/sh".into(), "-lc".into(), "/bin/bash -il".into()],
                 env: vec![],
                 cols: 120,
-                rows: 32
+                rows: 32,
+                adopt_codex_session_id: None,
             }
         );
         let claude = agent_session_launch(

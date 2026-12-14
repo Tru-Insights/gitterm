@@ -254,12 +254,7 @@ impl TaskHostOwner {
             "chat_session_id": worker.conversation_id,
         }))
         .map_err(|error| error.to_string())?;
-        let launched = self.attach_mirror_worker_terminal(
-            &tab,
-            &worker.workspace,
-            &worker.agent_session_id,
-            cx,
-        )?;
+        let launched = self.attach_mirror_worker_terminal(&tab, &worker.agent_session_id, cx)?;
         cx.emit(launched);
         Ok(())
     }
@@ -693,8 +688,8 @@ impl TaskHostOwner {
             .cloned()
     }
 
-    /// The PTY here owns only the bridge. It must never enter `launched`,
-    /// whose close/exit/quit paths manage locally owned workers.
+    /// This view attaches to the worker's PTY. The worker remains owned by
+    /// the agent when this view closes.
     pub(super) fn open_mirror_worker_terminal(
         &mut self,
         tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
@@ -706,33 +701,27 @@ impl TaskHostOwner {
             .and_then(|session| self.mirror_worker(session))
             .filter(|worker| Some(&worker.task_id) == tab.task_id.as_ref())
             .ok_or("Agent worker session is unavailable")?;
-        self.attach_mirror_worker_terminal(tab, &worker.workspace, &worker.agent_session_id, cx)
+        self.attach_mirror_worker_terminal(tab, &worker.agent_session_id, cx)
     }
 
     fn attach_mirror_worker_terminal(
         &mut self,
         tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
-        workspace: &str,
         agent_session_id: &str,
         cx: &mut Context<Self>,
     ) -> Result<TerminalLaunched, String> {
         if agent_session_id.is_empty() {
             return Err("Agent worker has no attachable terminal".into());
         }
-        let config = self.agent.config()?;
-        let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
-        let exe =
-            std::env::current_exe().map_err(|error| format!("Locate desktop binary: {error}"))?;
-        let binary = crate::local_agent::attach_binary(&exe, &home);
-        let command = gitterm_core::remote::launch::remote_session_attach_command(
-            &binary.to_string_lossy(),
-            config,
-            agent_session_id,
+        let terminal = crate::terminal_setup::remote_pty(
+            gitterm_terminal::AgentTerminalSource::Attach {
+                session_id: agent_session_id.to_owned(),
+                stop_on_close: false,
+            },
+            self.agent.config()?.clone(),
         );
         let cwd = PathBuf::from(&tab.dir);
-        let mut bridge = tab.clone();
-        bridge.startup_command = Some(command);
-        let mut launched = self.open_remote_terminal(workspace, &bridge, cwd, cx)?;
+        let mut launched = self.open_remote_terminal(tab, cwd, terminal, cx)?;
         launched.target.task_id = tab.task_id.clone();
         launched.target.task_session_id = tab.task_session_id.clone();
         launched.worker_attach = true;

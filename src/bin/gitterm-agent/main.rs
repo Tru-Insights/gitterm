@@ -105,6 +105,10 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
         Some("acp-worker") => acp_worker::run(args).await,
         Some("serve") => {
+            #[cfg(unix)]
+            if let Err(error) = gitterm_core::raise_open_file_limit() {
+                eprintln!("Raise terminal open-file limit: {error}");
+            }
             let args: Vec<_> = args.collect();
             #[cfg(unix)]
             if let [mode, root, cwd, uid] = args.as_slice() {

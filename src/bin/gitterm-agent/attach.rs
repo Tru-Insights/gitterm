@@ -213,6 +213,9 @@ pub async fn run(
                 stdout.write_all(&data)?;
                 stdout.flush()?;
             }
+            Ok(TerminalRecv::Replay { .. }) => {
+                return Err("Unexpected replay on a raw terminal attachment".into());
+            }
             Ok(TerminalRecv::Exited(code)) => {
                 exit_code = code;
                 break;

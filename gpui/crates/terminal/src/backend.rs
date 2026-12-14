@@ -2,9 +2,12 @@
 use crate::events::SessionState;
 use crate::events::{Action, EventProxy};
 use crate::session::Session;
+#[cfg(any(test, feature = "test-local-pty"))]
 use crate::settings::BackendSettings;
 use crate::settings::LayoutSize as Size;
-use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
+#[cfg(any(test, feature = "test-local-pty"))]
+use alacritty_terminal::event::OnResize;
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{BidirectionalIterator, Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
@@ -13,10 +16,12 @@ use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{
     self, Term, TermMode, cell::Cell, test::TermSize, viewport_to_point,
 };
+#[cfg(any(test, feature = "test-local-pty"))]
 use alacritty_terminal::tty;
 use gpui_kit::Modifiers;
 use std::borrow::Cow;
 use std::cmp::min;
+#[cfg(any(test, feature = "test-local-pty"))]
 use std::io::Result;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -196,6 +201,7 @@ impl From<TerminalSize> for WindowSize {
 
 pub struct Backend {
     pub(crate) term: Arc<FairMutex<Term<EventProxy>>>,
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub(crate) integration: Option<tempfile::TempDir>,
     size: TerminalSize,
     applied_size: TerminalSize,
@@ -206,6 +212,7 @@ pub struct Backend {
     child_identity: Option<gitterm_core::worker_process::LaunchIdentity>,
     #[cfg(unix)]
     child_group: Option<crate::TerminalProcessGroup>,
+    #[cfg(any(test, feature = "test-local-pty"))]
     pending_settings: Option<BackendSettings>,
     startup_output_pending: bool,
     deferred_resize: Option<(usize, usize)>,
@@ -226,11 +233,41 @@ pub struct Backend {
 }
 
 impl Backend {
+    pub fn agent_terminal(terminal: crate::AgentTerminal, config: &crate::TerminalConfig) -> Self {
+        let mut backend = Self::empty();
+        let size = TerminalSize::for_grid(config.cols, config.rows, 1, 1);
+        let term_config = term::Config {
+            scrolling_history: config.scrollback,
+            ..Default::default()
+        };
+        *backend.term.lock_unfair() = Term::new(term_config, &size, backend.events.clone());
+        backend.size = size;
+        backend.applied_size = size;
+        backend
+            .last_content
+            .sync_from(&backend.term.lock_unfair(), size);
+        match Session::start_agent(
+            backend.term.clone(),
+            backend.events.clone(),
+            terminal,
+            size.into(),
+            config.scrollback,
+        ) {
+            Ok(session) => backend.session = Some(session),
+            Err(error) => backend
+                .events
+                .record_error(format!("Start agent terminal client: {error}")),
+        }
+        backend
+    }
+
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub fn new(settings: BackendSettings) -> Result<Self> {
         Self::new_sized(settings, 80, 50, 1, 1)
     }
 
     /// Spawn a shell with the geometry measured from its first view layout.
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub(crate) fn new_sized(
         settings: BackendSettings,
         cols: usize,
@@ -275,7 +312,15 @@ impl Backend {
 
     /// Construct the terminal state without starting a shell. The view starts
     /// the PTY once it has measured its first real layout.
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub fn new_deferred(settings: BackendSettings) -> Self {
+        let mut backend = Self::empty();
+        backend.pending_settings = Some(settings);
+        backend
+    }
+
+    /// A renderable placeholder without a terminal transport.
+    pub fn empty() -> Self {
         let size = TerminalSize::default();
         let events = EventProxy::default();
         let term = Term::new(term::Config::default(), &size, events.clone());
@@ -290,8 +335,10 @@ impl Backend {
             child_identity: None,
             #[cfg(unix)]
             child_group: None,
+            #[cfg(any(test, feature = "test-local-pty"))]
             integration: None,
-            pending_settings: Some(settings),
+            #[cfg(any(test, feature = "test-local-pty"))]
+            pending_settings: None,
             startup_output_pending: false,
             deferred_resize: None,
             events,
@@ -311,6 +358,7 @@ impl Backend {
         }
     }
 
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub(crate) fn initialize_deferred(
         &mut self,
         cols: usize,
@@ -367,15 +415,18 @@ impl Backend {
         Ok(true)
     }
 
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub(crate) fn is_deferred(&self) -> bool {
         self.pending_settings.is_some()
     }
 
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub(crate) fn fail_launch(&mut self, error: String) {
         self.pending_settings = None;
         self.record_error(error);
     }
 
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub(crate) fn record_error(&self, error: String) {
         self.events.record_error(error);
     }
@@ -388,6 +439,7 @@ impl Backend {
         Self::with_pty_sized(settings, pty, TerminalSize::default())
     }
 
+    #[cfg(any(test, feature = "test-local-pty"))]
     fn with_pty_sized<T>(settings: BackendSettings, pty: T, size: TerminalSize) -> Result<Self>
     where
         T: tty::EventedPty + OnResize + Send + 'static,
@@ -448,6 +500,7 @@ impl Backend {
     pub fn set_history_limit(&mut self, lines: usize) {
         // A first render may synchronize the grid before starting the deferred PTY.
         // Keep the startup settings in sync so startup cannot restore the old limit.
+        #[cfg(any(test, feature = "test-local-pty"))]
         if let Some(settings) = &mut self.pending_settings {
             settings.scrollback_lines = lines;
         }
@@ -973,10 +1026,31 @@ impl Backend {
 
     /// Idempotent: stops and joins the reader, and reaps the owned child.
     pub fn cancel(&mut self) {
-        self.pending_settings = None;
+        drop(self.close_for_shutdown());
+    }
+
+    /// Starts closing the terminal and returns the agent acknowledgement for shutdown.
+    pub fn close_for_shutdown(
+        &mut self,
+    ) -> Option<std::sync::mpsc::Receiver<std::result::Result<(), String>>> {
+        #[cfg(any(test, feature = "test-local-pty"))]
+        {
+            self.pending_settings = None;
+        }
+        self.events.set_state(SessionState::Cancelled);
+        let mut session = self.session.take()?;
+        session.cancel();
+        session.completion.take()
+    }
+
+    pub fn detach(&mut self) {
+        #[cfg(any(test, feature = "test-local-pty"))]
+        {
+            self.pending_settings = None;
+        }
         self.events.set_state(SessionState::Cancelled);
         if let Some(mut session) = self.session.take() {
-            session.cancel();
+            session.detach();
         }
     }
 
@@ -1395,7 +1469,7 @@ mod tests {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        self.cancel();
+        self.detach();
     }
 }
 

@@ -90,8 +90,7 @@ fn launch_adapters_report_preview_error_without_creating_sessions(cx: &mut TestA
     let (_root, shell, cx) = h7_tests::fixture(cx);
     let count = cx.read(|cx| shell.read(cx).active(cx).sessions.len());
     for action in [
-        Box::new(DebugSpawnAgentTab) as Box<dyn gpui::Action>,
-        Box::new(LaunchAgentPreset { index: 0 }),
+        Box::new(LaunchAgentPreset { index: 0 }) as Box<dyn gpui::Action>,
         Box::new(TaskChildLaunchPreset { index: 0 }),
     ] {
         cx.update(|window, cx| window.dispatch_action(action, cx));

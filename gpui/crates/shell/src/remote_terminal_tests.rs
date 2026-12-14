@@ -93,120 +93,78 @@ fn golive19_stop(shell: &Entity<crate::Shell>, cx: &mut gpui::VisualTestContext)
     });
 }
 
+fn golive19_attached_terminals(
+    state: &crate::WorkspaceDock,
+    cx: &gpui::App,
+) -> usize {
+    state.panes.values().filter(|pane| {
+        let pane = pane.read(cx);
+        let crate::pane::PaneContent::Terminal(view) = &pane.content else { return false; };
+        pane.startup_command.as_deref().is_some_and(|command| command.contains(" attach --endpoint "))
+            && view.read(cx).backend().child_pid().is_none()
+    }).count()
+}
+
 #[gpui::test]
-fn golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes(cx: &mut TestAppContext) {
-    if child("golive19_live_ssh_routes_deduplicate_and_restore_saved_bytes") {
+fn legacy_ssh_routes_keep_saved_rows_and_require_a_configured_agent(cx: &mut TestAppContext) {
+    if child("legacy_ssh_routes_keep_saved_rows_and_require_a_configured_agent") {
         return;
     }
     cx.background_executor.allow_parking();
     let (fixture, _) = fixture();
-    let remote = json!({"label":"Placeholder","host_name":"Remote","ssh_target":"user@remote.example","identity_file":"/tmp/placeholder key's file","tmux_path":"/opt/tmux bin/tmux","session_name":"placeholder-session","remote_dir":"/srv/project's folder","shell_command":"/bin/zsh -il","codex_command":"/opt/agent/codex --model placeholder","claude_command":"claude --model placeholder"});
-    let document = json!({"active_workspace":0,"workspaces":[{"name":"Remote:Placeholder","abbrev":"RP","dir":"/srv/project's folder","color":"blue","remote_session":remote,"tabs":[]}]});
+    let remote = json!({"label":"Placeholder","host_name":"Remote","ssh_target":"user@remote.example","identity_file":"/tmp/fixture key","tmux_path":"/opt/tmux bin/tmux","session_name":"fixture-session","remote_dir":"/srv/project","shell_command":"/bin/zsh -il","codex_command":"codex --model fixture","claude_command":"claude --model fixture"});
+    use gitterm_core::remote::launch::{self, SessionKind};
+    let definition = launch::RemoteSessionDefinition::from(
+        &serde_json::from_value::<gitterm_core::workspace_config::RemoteSessionConfig>(remote.clone())
+            .unwrap(),
+    );
+    let kinds = [(SessionKind::Shell, "Shell"), (SessionKind::Codex, "Codex"), (SessionKind::Claude, "Claude")];
+    let tabs = kinds.iter().map(|(kind, title)| {
+        let (name, command, _) = launch::session_command(&definition, *kind).unwrap();
+        json!({"dir":"/srv/project","startup_command":launch::remote_attach_command(&definition, &name, &command),"session_uid":title,"unknown_metadata":title})
+    }).collect::<Vec<_>>();
+    let document = json!({"active_workspace":0,"workspaces":[{"name":"Remote:Placeholder","abbrev":"RP","dir":"/srv/project","color":"blue","remote_session":remote,"tabs":tabs}]});
+    review19_write(&fixture, &document);
     std::fs::write(
-        fixture.iced.join("workspaces.json"),
-        serde_json::to_vec(&document).unwrap(),
+        fixture.iced.join("settings.json"),
+        br#"{"agent_presets":[{"name":"Fixture CLI","command":"printf fixture-cli"}]}"#,
     )
     .unwrap();
     let (host, _) = golive19_start(&fixture, cx);
     let specs = golive19_capture(&host, cx);
     let (shell, vcx) = golive19_shell(&fixture, &host, cx);
-    use gitterm_core::remote::launch::{self, SessionKind};
-    for kind in [
-        SessionKind::Shell,
-        SessionKind::Codex,
-        SessionKind::Claude,
-        SessionKind::Shell,
-    ] {
-        shell.update_in(vcx, |shell, window, cx| {
-            shell.open_remote_session_terminal(kind, window, cx)
-        });
-        wait_until(vcx, |cx| {
-            !shell.read_with(cx, |shell, cx| shell.owner.read(cx).workspace_save_pending)
-        });
-    }
-    assert_eq!(
-        specs.borrow().len(),
-        2,
-        "Claude requires an agent and reopening Shell reuses its tab"
-    );
-    let definition = launch::RemoteSessionDefinition::from(
-        &serde_json::from_value::<gitterm_core::workspace_config::RemoteSessionConfig>(remote)
-            .unwrap(),
-    );
-    for (spec, kind) in
-        specs
-            .borrow()
-            .iter()
-            .zip([SessionKind::Shell, SessionKind::Codex])
-    {
-        let (name, command, _) = launch::session_command(&definition, kind).unwrap();
-        assert_eq!(
-            spec.env["GITTERM_STARTUP_CMD"],
-            launch::remote_attach_command(&definition, &name, &command)
-        );
-        assert_eq!(spec.cwd, PathBuf::from(std::env::var_os("HOME").unwrap()));
-    }
-    shell.read_with(vcx, |shell, cx| {
-        assert!(shell.owner.read(cx).error.as_deref().unwrap().contains("no configured agent"));
-        assert_eq!(shell.active(cx).sessions.len(), 2);
-    });
-    let closed = shell.read_with(vcx, |shell, cx| {
-        shell
-            .active(cx)
-            .panes
-            .values()
-            .find_map(|p| {
-                (p.read(cx).title == "Codex").then(|| p.read(cx).session.clone().unwrap())
-            })
-            .unwrap()
-    });
     shell.update_in(vcx, |shell, window, cx| {
-        shell.close_target(&closed, window, cx)
+        for (kind, label) in kinds {
+            shell.open_remote_session_terminal(kind, window, cx);
+            let expected = if matches!(kind, SessionKind::Claude) {
+                "Open remote Claude chat: This remote workspace has no configured agent for Claude chats".to_string()
+            } else {
+                format!("Configure a GitTerm agent for this host to open {label}")
+            };
+            assert_eq!(shell.owner.read(cx).error.as_deref(), Some(expected.as_str()));
+        }
+        let state = shell.active(cx);
+        let id = state.active_session.unwrap();
+        state.panes[&crate::session_pane_id(id)].update(cx, |pane, _| {
+            pane.terminal_cwd = Some(fixture.iced.clone());
+        });
+        shell.launch_agent_preset(0, window, cx);
+        assert_eq!(shell.owner.read(cx).error.as_deref(), Some("Configure a GitTerm agent for this host to open Fixture CLI"));
+        let state = shell.active(cx);
+        assert_eq!(state.sessions.len(), 3);
+        let saved = shell.live_workspace_tabs(state.runtime_uid, cx);
+        for (actual, original) in saved.iter().zip(&tabs) {
+            assert_eq!(actual.startup_command.as_deref(), original["startup_command"].as_str());
+            assert_eq!(actual.extra["unknown_metadata"], original["unknown_metadata"]);
+        }
+        let codex = state.panes[&crate::session_pane_id(state.sessions[1].id)].read(cx);
+        assert!(matches!(&codex.content, crate::pane::PaneContent::Error(error)
+            if error.contains("Configure a GitTerm agent for this host")));
     });
-    wait_until(vcx, |cx| {
-        !shell.read_with(cx, |shell, cx| shell.owner.read(cx).workspace_save_pending)
-    });
-    shell.read_with(vcx, |shell, cx| {
-        assert_eq!(shell.active(cx).sessions.len(), 1)
-    });
-    let mut saved = golive19_disk_tabs(&fixture);
-    assert_eq!(saved.len(), 1, "close removes the saved remote tab");
-    let (name, command, _) = launch::session_command(&definition, SessionKind::Claude).unwrap();
-    let mut legacy_claude = saved[0].clone();
-    legacy_claude.session_uid = None;
-    legacy_claude.startup_command = Some(launch::remote_attach_command(&definition, &name, &command));
-    saved.push(legacy_claude);
-    golive19_stop(&shell, vcx);
+    assert!(specs.borrow().is_empty(), "the legacy route must not start a desktop SSH bridge");
+    let disk = golive19_disk_tabs(&fixture);
+    assert_eq!(disk.len(), 3);
     host.update(vcx, |host, cx| host.quit(cx));
-    let path = fixture.iced.join("workspaces.json");
-    let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    document["workspaces"][0]["tabs"] = serde_json::to_value(&saved).unwrap();
-    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-    vcx.update(|_, cx| {
-        cx.remove_global::<crate::workspace_config::LiveWorkspaces>();
-    });
-    let (restored_host, _) = golive19_start(&fixture, vcx);
-    let restored_specs = golive19_capture(&restored_host, vcx);
-    let (restored_shell, vcx) = golive19_shell(&fixture, &restored_host, vcx);
-    assert_eq!(restored_specs.borrow().len(), 1);
-    assert!(restored_shell.read_with(vcx, |shell, cx| {
-        shell.active(cx).panes.values().any(|pane| {
-            matches!(&pane.read(cx).content, crate::pane::PaneContent::Error(message) if message.contains("SSH tab is read-only"))
-        })
-    }));
-    for (tab, spec) in saved.iter().zip(restored_specs.borrow().iter()) {
-        assert_eq!(
-            tab.startup_command.as_deref(),
-            Some(spec.env["GITTERM_STARTUP_CMD"].as_str())
-        );
-    }
-    restored_shell.update_in(vcx, |shell, window, cx| {
-        let id = shell.active(cx).workspace.id;
-        shell.restore_live_workspace(id, false, window, cx);
-    });
-    assert_eq!(restored_specs.borrow().len(), 1, "mount only once");
-    golive19_stop(&restored_shell, vcx);
-    restored_host.update(vcx, |host, cx| host.quit(cx));
 }
 
 #[derive(Default)]
@@ -306,8 +264,8 @@ fn golive19_live_agent_preset_cwd_and_restart_only_attach(cx: &mut TestAppContex
     });
     wait_until(vcx, |cx| {
         cx.executor().advance_clock(Duration::from_millis(20));
-        specs.borrow().len() == 2
-            && !shell.read_with(cx, |shell, cx| shell.owner.read(cx).workspace_save_pending)
+        shell.read_with(cx, |shell, cx| golive19_attached_terminals(shell.active(cx), cx) == 2
+            && !shell.owner.read(cx).workspace_save_pending)
     });
     {
         let calls = remote.starts.lock().unwrap();
@@ -331,8 +289,8 @@ fn golive19_live_agent_preset_cwd_and_restart_only_attach(cx: &mut TestAppContex
     }
     shell.update_in(vcx, |shell, window, cx| shell.new_terminal(window, cx));
     wait_until(vcx, |cx| {
-        specs.borrow().len() == 3
-            && !shell.read_with(cx, |shell, cx| shell.owner.read(cx).workspace_save_pending)
+        shell.read_with(cx, |shell, cx| golive19_attached_terminals(shell.active(cx), cx) == 3
+            && !shell.owner.read(cx).workspace_save_pending)
     });
     {
         let calls = remote.starts.lock().unwrap();
@@ -379,14 +337,10 @@ fn golive19_live_agent_preset_cwd_and_restart_only_attach(cx: &mut TestAppContex
         3,
         "restart never calls start_session"
     );
-    assert_eq!(restored_specs.borrow().len(), 3);
-    for (spec, tab) in restored_specs.borrow().iter().zip(&saved[1..]) {
-        assert_eq!(
-            Some(&spec.env["GITTERM_STARTUP_CMD"]),
-            tab.startup_command.as_ref()
-        );
-        assert_eq!(spec.cwd, PathBuf::from(std::env::var_os("HOME").unwrap()));
-    }
+    assert!(specs.borrow().is_empty() && restored_specs.borrow().is_empty());
+    restored_shell.read_with(vcx, |shell, cx| {
+        assert_eq!(golive19_attached_terminals(shell.active(cx), cx), 3);
+    });
     let again = restored_shell.read_with(vcx, |shell, cx| {
         shell.live_workspace_tabs(shell.active(cx).runtime_uid, cx)
     });
@@ -529,6 +483,7 @@ fn tru150_remote_session_picker_matches_iced_and_routes_terminal_and_cli(cx: &mu
             &["session-picker-row-1", "session-picker-row-1"][..],
         ] {
             let previous_specs = specs.borrow().len();
+            let previous = shell.read_with(vcx, |shell, cx| golive19_attached_terminals(shell.active(cx), cx));
             tru150_pick_session(&shell, vcx, rows);
             let expected = index * 2 + if rows.len() == 1 { 1 } else { 2 };
             wait_until(vcx, |cx| {
@@ -540,8 +495,8 @@ fn tru150_remote_session_picker_matches_iced_and_routes_terminal_and_cli(cx: &mu
                         shell.owner.read(cx).error
                     );
                 });
-                specs.borrow().len() == previous_specs + 1
-                    && !shell.read_with(cx, |s, cx| s.owner.read(cx).workspace_save_pending)
+                shell.read_with(cx, |shell, cx| golive19_attached_terminals(shell.active(cx), cx) == previous + 1
+                    && !shell.owner.read(cx).workspace_save_pending)
             });
             let calls = remote.starts.lock().unwrap();
             assert_eq!(calls.len(), expected);
@@ -556,10 +511,7 @@ fn tru150_remote_session_picker_matches_iced_and_routes_terminal_and_cli(cx: &mu
             );
             assert_eq!(launch.cwd, "/srv/root");
             assert_eq!(launch.kind, if rows.len() == 1 { "shell" } else { "codex" });
-            assert!(
-                specs.borrow().last().unwrap().env["GITTERM_STARTUP_CMD"]
-                    .contains(" attach --endpoint ")
-            );
+            assert_eq!(specs.borrow().len(), previous_specs);
             shell.read_with(vcx, |shell, cx| {
                 assert!(shell.owner.read(cx).chats.is_empty());
                 assert!(
@@ -623,13 +575,29 @@ fn review19_f1_legacy_close_keeps_unmounted_claude_fields(cx: &mut TestAppContex
 
 #[gpui::test]
 fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
     if child("review19_f2_parked_running_keeps_inflight_completion") {
         return;
     }
     cx.background_executor.allow_parking();
     let (fixture, _) = fixture();
+    // Hold the PTY transport at connection setup while the fake launch RPC
+    // completes. A terminal error would wake the parked workspace.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let token = fixture.iced.join("parked-terminal-token");
+    std::fs::write(&token, "fixture-parked-terminal").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let token_ref = format!("file:{}", token.display());
     let mut document = review19_document();
-    document["workspaces"][0]["tabs"] = json!([{"dir":std::env::var("HOME").unwrap(),"startup_command":"placeholder-existing-attach","session_uid":"placeholder-existing"}]);
+    document["remote_agents"][0]["endpoint"] = json!(endpoint);
+    document["remote_agents"][0]["auth"]["token_ref"] = json!(token_ref);
+    document["workspaces"][0]["workspace_uid"] = json!("fixture-parked-remote");
+    document["workspaces"][0]["tabs"] = json!([{
+        "dir":std::env::var("HOME").unwrap(),
+        "startup_command":format!("gitterm-v6-agent attach --endpoint '{endpoint}' --token-ref '{token_ref}' --session 'placeholder-existing'"),
+        "session_uid":"placeholder-existing"
+    }]);
     document["workspaces"].as_array_mut().unwrap().push(json!({"name":"Other","abbrev":"O","dir":std::env::var("HOME").unwrap(),"color":"blue","location":{"kind":"remote_agent","remote_id":"placeholder","workspace_id":"other","root":"/srv/other"},"tabs":[]}));
     review19_write(&fixture, &document);
     let (host, _) = golive19_start(&fixture, cx);
@@ -697,8 +665,8 @@ fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext)
     });
     wait_until(vcx, |cx| {
         cx.executor().advance_clock(Duration::from_millis(20));
-        specs.borrow().len() == 2
-            && !shell.read_with(cx, |s, cx| s.owner.read(cx).workspace_save_pending)
+        shell.read_with(cx, |shell, cx| golive19_attached_terminals(shell.workspace(workspace), cx) == 2
+            && !shell.owner.read(cx).workspace_save_pending)
     });
     let disk: gitterm_core::workspace_config::WorkspacesFile =
         serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap())
@@ -751,7 +719,7 @@ fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext)
         1,
         "resume never starts a second agent"
     );
-    assert_eq!(specs.borrow().len(), 2, "resume keeps the existing bridges");
+    assert!(specs.borrow().is_empty(), "resume must only attach to existing agent terminals");
     golive19_stop(&shell, vcx);
     host.update(vcx, |host, cx| host.quit(cx));
 }
@@ -858,19 +826,14 @@ fn review19_f5_legacy_agent_host_infers_launch_source(cx: &mut TestAppContext) {
         });
         wait_until(vcx, |cx| {
             cx.executor().advance_clock(Duration::from_millis(20));
-            specs.borrow().len() == index + 1
-                && !shell.read_with(cx, |s, cx| s.owner.read(cx).workspace_save_pending)
+            shell.read_with(cx, |shell, cx| golive19_attached_terminals(shell.active(cx), cx) == 1
+                && !shell.owner.read(cx).workspace_save_pending)
         });
         let calls = remote.starts.lock().unwrap();
         assert_eq!(calls[index].0, *workspace_id);
         assert_eq!(calls[index].1.cwd, "/srv/legacy");
     }
-    assert!(
-        specs
-            .borrow()
-            .iter()
-            .all(|s| s.env["GITTERM_STARTUP_CMD"].contains(" attach --endpoint "))
-    );
+    assert!(specs.borrow().is_empty());
     let disk: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixture.iced.join("workspaces.json")).unwrap())
             .unwrap();
@@ -949,7 +912,7 @@ fn remote_resume_case(case: &str, cx: &mut TestAppContext) {
     specs.borrow_mut().clear();
     let client = Arc::new(Golive19Remote::default());
     if matches!(case, "running" | "running-failure-known") { *client.running.lock().unwrap() = Some("placeholder-running".into()); }
-    let backend = if matches!(case, "chat" | "claude-session" | "running" | "errors" | "running-failure-known" | "running-failure-unknown") { ChatBackend::Claude } else if case == "pi" { ChatBackend::Pi } else { ChatBackend::Codex };
+    let backend = if matches!(case, "chat" | "claude-session" | "running" | "errors" | "running-failure-known" | "running-failure-unknown") { ChatBackend::Claude } else { ChatBackend::Pi };
     let machine = if case == "same-machines" { "remote-b" } else { "remote-mac" };
     let mut id = ChatRef::new(Some(machine), "00000000-0000-0000-0000-000000000001");
     let mut entry = sidebar_entry(&id.id, Path::new("/srv/worktrees/placeholder/nested"), backend);
@@ -1025,7 +988,7 @@ fn remote_resume_case(case: &str, cx: &mut TestAppContext) {
     wait_until(vcx, |cx| {
         cx.executor().advance_clock(Duration::from_millis(20));
         shell.read_with(cx, |s, cx| assert!(s.owner.read(cx).error.is_none(), "{:?}", s.owner.read(cx).error));
-        (if native { !client.histories.lock().unwrap().is_empty() } else { specs.borrow().len() == 1 })
+        (if native { !client.histories.lock().unwrap().is_empty() } else { shell.read_with(cx, |shell, cx| golive19_attached_terminals(shell.active(cx), cx) >= 1) })
             && !shell.read_with(cx, |s, cx| s.owner.read(cx).workspace_save_pending)
     });
     shell.update_in(vcx, |shell, window, cx| {
@@ -1076,18 +1039,18 @@ fn remote_resume_case(case: &str, cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn remote_resume_codex_session_creates_owning_workspace(cx: &mut TestAppContext) {
-    if child("remote_resume_codex_session_creates_owning_workspace") { return; }
+fn remote_resume_pi_session_creates_owning_workspace(cx: &mut TestAppContext) {
+    if child("remote_resume_pi_session_creates_owning_workspace") { return; }
     remote_resume_case("create", cx);
 }
 #[gpui::test]
-fn remote_resume_codex_session_reuses_deepest_open_workspace(cx: &mut TestAppContext) {
-    if child("remote_resume_codex_session_reuses_deepest_open_workspace") { return; }
+fn remote_resume_pi_session_reuses_deepest_open_workspace(cx: &mut TestAppContext) {
+    if child("remote_resume_pi_session_reuses_deepest_open_workspace") { return; }
     remote_resume_case("reuse", cx);
 }
 #[gpui::test]
-fn remote_resume_codex_session_reopens_closed_workspace(cx: &mut TestAppContext) {
-    if child("remote_resume_codex_session_reopens_closed_workspace") { return; }
+fn remote_resume_pi_session_reopens_closed_workspace(cx: &mut TestAppContext) {
+    if child("remote_resume_pi_session_reopens_closed_workspace") { return; }
     remote_resume_case("reopen", cx);
 }
 #[gpui::test]

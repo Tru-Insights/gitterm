@@ -28,16 +28,16 @@ fn find_sidebar_live_resume_session_chat_and_rescue_match_iced(cx: &mut TestAppC
     golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
     let host = sidebar_review_start(&fixture, cx);
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
-    let entries = vec![sidebar_entry("placeholder-cli", &cwd, ChatBackend::Codex), sidebar_entry("placeholder-chat", &cwd, ChatBackend::Claude), sidebar_entry("placeholder-rescue", &rescue, ChatBackend::Claude)];
+    let entries = vec![sidebar_entry("placeholder-cli", &cwd, ChatBackend::Claude), sidebar_entry("placeholder-chat", &cwd, ChatBackend::Claude), sidebar_entry("placeholder-rescue", &rescue, ChatBackend::Claude)];
     shell.update_in(vcx, |shell, window, cx| {
         sidebar_index(shell, entries);
         let owner = shell.find_owner(cx);
-        shell.find_outcome(&owner, &FindOutcome::Open { id: ChatRef::local("placeholder-cli") }, window, cx);
+        shell.find_outcome(&owner, &FindOutcome::Resume { id: ChatRef::local("placeholder-cli"), mode: ResumeMode::Session }, window, cx);
         assert!(shell.owner.read(cx).error.is_none(), "{:?}", shell.owner.read(cx).error);
     });
     wait_until(vcx, |_| fake.file("ready", 1).exists());
     assert_eq!(fake.text("pwd", 1).trim(), cwd.to_str().unwrap());
-    assert!(fake.text("args", 1).lines().collect::<Vec<_>>().windows(2).any(|args| args == ["resume", "placeholder-cli"]));
+    assert!(fake.text("args", 1).lines().collect::<Vec<_>>().windows(2).any(|args| args == ["--resume", "placeholder-cli"]));
     assert!(fake.text("env", 1).contains("PLACEHOLDER_ENV=workspace"));
     assert!(fake.text("env", 1).contains("PLACEHOLDER_REPO=yes"));
     shell.update_in(vcx, |shell, window, cx| {
