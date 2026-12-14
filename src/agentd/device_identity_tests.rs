@@ -1149,3 +1149,76 @@ async fn copied_root_handshake_requires_setup_then_advertises_a_new_installation
         .into_inner();
     assert_eq!(rebound.device_id, receipt.device_id);
 }
+
+/// Slice 2 part C, item 1: the desktop half of enrollment, as the app runs
+/// it (core `stage4_client`) against a real local-owner listener.
+#[tokio::test]
+async fn desktop_enrollment_client() {
+    use gitterm_core::remote::stage4_client::{
+        self, DeviceVault, LocalAgent, MemoryVault, Stage4Error, TRUSTED_ACCOUNT,
+    };
+    let os = Arc::new(MemoryBinding::default());
+    let agent = agent(&os).await;
+    // The agent down: no address file.
+    let empty = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        LocalAgent::read(empty.path()),
+        Err(Stage4Error::AgentDown(_))
+    ));
+    std::fs::write(agent.records().join(stage4_client::TOKEN_FILE), TOKEN).unwrap();
+    let local = LocalAgent::read(agent.records()).unwrap();
+    let vault = MemoryVault::default();
+    let first = stage4_client::open(&local, &vault, &[], false, "desk")
+        .await
+        .unwrap();
+    assert!(!first.device_id.is_empty());
+    assert_eq!(
+        vault.read(TRUSTED_ACCOUNT).unwrap().unwrap(),
+        first.installation_id.as_bytes()
+    );
+    // The device proof is accepted on a device-proof RPC.
+    let mut status = first.watch_device().await.unwrap();
+    assert!(status.message().await.unwrap().is_some());
+
+    // A second launch reuses the saved device.
+    let again = stage4_client::open(&local, &vault, &[], false, "desk")
+        .await
+        .unwrap();
+    assert_eq!(again.device_id, first.device_id);
+
+    // A lost enrollment reply: the saved request and secret are retried and
+    // the agent returns the original receipt, not a second device.
+    let saved = vault.read(&first.installation_id).unwrap().unwrap();
+    let mut pending: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    pending["device_id"] = "".into();
+    vault
+        .write(
+            &first.installation_id,
+            &serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+    let retried = stage4_client::open(&local, &vault, &[], false, "desk")
+        .await
+        .unwrap();
+    assert_eq!(retried.device_id, first.device_id);
+
+    // Another installation is refused before any device credential is sent,
+    // until the owner trusts it.
+    vault
+        .write(TRUSTED_ACCOUNT, b"another-installation")
+        .unwrap();
+    assert!(matches!(
+        stage4_client::open(&local, &vault, &[], false, "desk").await,
+        Err(Stage4Error::NewInstallation { .. })
+    ));
+    let trusted = stage4_client::open(&local, &vault, &[], true, "desk")
+        .await
+        .unwrap();
+    assert_eq!(trusted.installation_id, first.installation_id);
+    // A wrong owner token never connects.
+    let wrong = LocalAgent::new(local.address, "guessed".into());
+    assert!(matches!(
+        stage4_client::open(&wrong, &vault, &[], false, "desk").await,
+        Err(Stage4Error::AgentDown(_))
+    ));
+}

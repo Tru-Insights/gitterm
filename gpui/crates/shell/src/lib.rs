@@ -6673,6 +6673,18 @@ pub fn run(
             open(None, cx);
             return;
         };
+        // Stage 4: a build that does not name every active handoff mounts
+        // nothing Live, even with the agent down.
+        if let Some(refusal) = live_catalog_startup::live_agent_root()
+            .and_then(|root| live_catalog_startup::floor_refusal(&root))
+        {
+            if live_requested {
+                startup_failure::show(cx, &refusal);
+            } else {
+                open(None, cx);
+            }
+            return;
+        }
         let result = live_catalog_startup::connect_window(
             cx,
             {

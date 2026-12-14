@@ -20,6 +20,8 @@ pub mod protocol;
 pub mod source;
 #[cfg(feature = "runtime")]
 pub mod ssh_sessions;
+#[cfg(feature = "runtime")]
+pub mod stage4_client;
 pub mod state;
 #[cfg(feature = "runtime")]
 pub mod token;
