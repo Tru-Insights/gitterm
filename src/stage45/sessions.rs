@@ -738,13 +738,17 @@ fn stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order() {
     let mut closed = app.workspace_config(&app.workspaces[0]);
     closed.name = "Filtered closed workspace".into();
     closed.active = false;
+    closed.parked = Some(ParkedInfo {
+        note: "Keep this parked row".into(),
+        parked_at: "2026-01-01T00:00:00Z".into(),
+    });
     let mut retained = closed.clone();
     retained.name = "Retained closed workspace".into();
     retained.dir = "/fixture/closed".into();
     app.closed_workspace_configs.extend([closed, retained]);
-    let dropped_slot = config::WorkspaceUidSlot::default();
+    let shared_dir_slot = config::WorkspaceUidSlot::default();
     let retained_slot = config::WorkspaceUidSlot::default();
-    app.closed_workspace_uid_slots = vec![(0, dropped_slot.clone()), (1, retained_slot.clone())];
+    app.closed_workspace_uid_slots = vec![(0, shared_dir_slot.clone()), (1, retained_slot.clone())];
     let path = WorkspacesFile::file_path();
     let lock = || {
         gitterm_core::state_lock::StateLock::acquire_named(
@@ -779,12 +783,26 @@ fn stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order() {
     assert_eq!(second_open.dir, saved.workspaces[0].dir);
     let second_open_uid = second_open.workspace_uid.as_deref().unwrap();
     assert_ne!(second_open_uid, live_uid);
-    assert_eq!(saved.workspaces.len(), app.workspaces.len() + 1);
-    let closed = saved.workspaces.iter().find(|row| !row.active).unwrap();
-    assert_eq!(closed.name, "Retained closed workspace");
+    assert_eq!(saved.workspaces.len(), app.workspaces.len() + 2);
+    let shared_dir_closed = saved
+        .workspaces
+        .iter()
+        .find(|row| !row.active && row.name == "Filtered closed workspace")
+        .unwrap();
+    assert_eq!(shared_dir_closed.dir, saved.workspaces[0].dir);
+    let shared_dir_closed_uid = shared_dir_closed.workspace_uid.as_deref().unwrap();
+    assert_ne!(shared_dir_closed_uid, live_uid);
+    assert_eq!(
+        shared_dir_slot.get().map(String::as_str),
+        Some(shared_dir_closed_uid)
+    );
+    let closed = saved
+        .workspaces
+        .iter()
+        .find(|row| row.name == "Retained closed workspace")
+        .unwrap();
     let closed_uid = closed.workspace_uid.as_deref().unwrap();
     assert_ne!(closed_uid, live_uid);
-    assert!(dropped_slot.get().is_none());
     assert_eq!(retained_slot.get().map(String::as_str), Some(closed_uid));
 
     let guard = lock();
@@ -822,7 +840,7 @@ fn stage_a_iced_background_saves_and_shutdown_flush_follow_capture_order() {
     let closed = final_save
         .workspaces
         .iter()
-        .find(|row| !row.active)
+        .find(|row| row.name == "Retained closed workspace")
         .unwrap();
     assert_eq!(closed.workspace_uid.as_deref(), Some(closed_uid));
     gitterm::shutdown::activate_desktop();
@@ -878,6 +896,8 @@ fn workspace_uid_iced_survives_rename_and_park_during_first_save() {
     assert_eq!(parked.workspace_uid.as_deref(), Some(first_uid.as_str()));
 
     let reopened = app.reopen_closed_local_workspace(0);
+    assert_eq!(app.closed_workspace_configs.len(), 0);
+    assert_eq!(app.workspaces.len(), 3);
     app.workspaces[reopened].name = "Renamed after reopen".into();
     let saved = app.save_workspaces().unwrap().blocking_recv().unwrap();
     assert_eq!(saved, Ok(None));
