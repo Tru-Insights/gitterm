@@ -708,6 +708,27 @@ fn require_capability(state: &PhoneState, header: Option<&str>, key: &str) -> Re
     }
 }
 
+/// warp hands over path segments still percent-encoded; a workspace id is a
+/// catalog uid or, from older clients, a name, so clients encode spaces and
+/// non-ASCII. Malformed escapes or non-UTF-8 bytes are a 400, never passed
+/// through raw.
+fn decode_path_segment(segment: &str) -> Result<String, ApiError> {
+    let bytes = segment.as_bytes();
+    let malformed = bytes.iter().enumerate().any(|(i, b)| {
+        *b == b'%'
+            && !matches!(bytes.get(i + 1..i + 3), Some([a, b]) if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
+    });
+    if malformed {
+        return Err(ApiError::BadRequest(
+            "invalid percent-encoding in path".into(),
+        ));
+    }
+    percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .map(|decoded| decoded.into_owned())
+        .map_err(|_| ApiError::BadRequest("path is not valid UTF-8".into()))
+}
+
 fn status_response(status: tonic::Status) -> Response<Body> {
     use tonic::Code;
     let code = match status.code() {
@@ -795,6 +816,7 @@ async fn handle_launch_options(
     let result = async {
         let phone = state.authorize(authorization.as_deref(), client_ip(remote))?;
         require_capability(&state, capabilities.as_deref(), START_CAPABILITY)?;
+        let workspace = decode_path_segment(&workspace)?;
         let options = tokio::task::spawn_blocking(move || {
             state
                 .host
@@ -823,6 +845,7 @@ async fn handle_start_chat(
     let result = async {
         let phone = state.authorize(authorization.as_deref(), client_ip(remote))?;
         require_capability(&state, capabilities.as_deref(), START_CAPABILITY)?;
+        let workspace = decode_path_segment(&workspace)?;
         let request = serde_json::from_slice(&body)
             .map_err(|e| ApiError::BadRequest(format!("invalid chat start: {e}")))?;
         let receipt = tokio::task::spawn_blocking(move || {
@@ -3288,6 +3311,79 @@ mod tests {
         assert_eq!(body["workspaces"], json!([{"id":2,"name":"Example"}]));
         assert_eq!(body["running"][0]["workspace"], body["workspaces"][0]);
         assert_eq!(body["recent"][0]["workspace"], body["workspaces"][0]);
+    }
+
+    #[tokio::test]
+    async fn workspace_path_segments_are_percent_decoded_and_bad_encoding_is_400() {
+        struct Recorder(Mutex<Vec<String>>);
+        impl super::super::PhoneHost for Recorder {
+            fn list_chats(&self) -> Result<(Vec<Value>, Vec<Value>), String> {
+                Ok((vec![], vec![]))
+            }
+            fn history(&self, _: &str) -> Result<Option<Vec<Value>>, String> {
+                Ok(None)
+            }
+            fn attach(&self, _: &str, _: Option<u64>) -> Option<ChatAttachment> {
+                None
+            }
+            fn capabilities(&self) -> &[&str] {
+                &[START_CAPABILITY]
+            }
+            fn launch_options(
+                &self,
+                _: &PhoneInfo,
+                workspace: &str,
+            ) -> Result<Value, tonic::Status> {
+                self.0.lock().unwrap().push(workspace.to_string());
+                Ok(json!({}))
+            }
+            fn start_chat(
+                &self,
+                _: &PhoneRegistry,
+                _: &str,
+                workspace: &str,
+                _: settings::StartRequest,
+            ) -> Result<settings::StartReceipt, tonic::Status> {
+                self.0.lock().unwrap().push(workspace.to_string());
+                Err(tonic::Status::aborted("recorded"))
+            }
+        }
+        let fx = fixture();
+        let recorder = Arc::new(Recorder(Mutex::default()));
+        let mut state = fx.state.clone();
+        state.host = recorder.clone();
+        let filters = routes(state);
+        let (token, _) = paired_token(&fx.phones, PhoneScope::Act);
+        let uid = "11111111-1111-4111-8111-111111111111";
+        let call = |post: bool, segment: &str, suffix: &str| {
+            let builder = warp::test::request()
+                .method(if post { "POST" } else { "GET" })
+                .path(&format!("/api/workspaces/{segment}/{suffix}"))
+                .header("authorization", format!("Bearer {token}"))
+                .header(CAPABILITIES_HEADER, START_CAPABILITY);
+            if post {
+                builder.json(&json!({"session_uid": uid}))
+            } else {
+                builder
+            }
+        };
+        for name in ["Example Space Name", "Caf\u{e9} \u{65e5}\u{672c}", "Plain"] {
+            let encoded: String =
+                percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string();
+            let response = call(false, &encoded, "chat-options").reply(&filters).await;
+            assert_eq!(response.status(), 200, "{name}");
+            call(true, &encoded, "chats").reply(&filters).await;
+            let seen = std::mem::take(&mut *recorder.0.lock().unwrap());
+            assert_eq!(seen, [name, name], "{name}");
+        }
+        for bad in ["bad%zz", "bad%2", "bad%", "bad%ff%fe"] {
+            for (post, suffix) in [(false, "chat-options"), (true, "chats")] {
+                let response = call(post, bad, suffix).reply(&filters).await;
+                assert_eq!(response.status(), 400, "{bad} {suffix}");
+            }
+        }
+        assert!(recorder.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

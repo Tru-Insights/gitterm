@@ -37,6 +37,10 @@ struct Record {
     legacy_pending: bool,
     #[serde(skip)]
     recovery_required: bool,
+    /// The app rejected this caller: `start.gitterm_tools` is off in memory for
+    /// this agent run only, and the saved record keeps its tools.
+    #[serde(skip)]
+    tools_rejected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp: Option<acp::Registration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,7 +90,28 @@ impl Record {
         let mut terminal = self.clone();
         terminal.phone_start.as_mut()?.terminal = true;
         terminal.start.gitterm_tools = false;
+        terminal.tools_rejected = false;
         Some(terminal)
+    }
+
+    /// Every start that reaches this registry has GitTerm tools except a phone
+    /// terminal and a closed ACP chat. Claude Preview chats, the only other
+    /// tools-off start, live in their isolated agent's own registry.
+    fn stripped_by_rejection(&self) -> bool {
+        !self.start.gitterm_tools
+            && !self.is_phone_terminal()
+            && self.acp.as_ref().is_none_or(|acp| !acp.is_closed())
+    }
+
+    /// The saved form: a rejection never reaches disk.
+    fn stored(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.tools_rejected {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut stored = self.clone();
+        stored.start.gitterm_tools = true;
+        stored.tools_rejected = false;
+        std::borrow::Cow::Owned(stored)
     }
 }
 #[derive(Default)]
@@ -239,14 +264,17 @@ impl LocalHost {
         root: &Path,
         machine: String,
     ) -> Result<Arc<Self>, String> {
-        Self::new_with_workspace_root(chats, root, machine, None)
+        Self::new_with_workspace_root(chats, root, machine, None, true)
     }
 
+    /// `repair_tools` is false only for the isolated Claude Preview agent,
+    /// whose chat is started without GitTerm tools.
     pub(super) fn new_with_workspace_root(
         chats: &Arc<ClaudeChatRegistry>,
         root: &Path,
         machine: String,
         workspace_root: Option<PathBuf>,
+        repair_tools: bool,
     ) -> Result<Arc<Self>, String> {
         let path = root.join("chats.json");
         let acp_path = root.join("acp-chats.json");
@@ -368,7 +396,18 @@ impl LocalHost {
         });
         let mut uids = HashSet::new();
         let mut ids = HashSet::new();
+        let mut repaired_acp = false;
         for mut record in records.into_iter().chain(acp_records) {
+            // Earlier agents saved a rejection's tools-off into the record, so
+            // the chat started without tools on every later agent start.
+            if repair_tools && record.stripped_by_rejection() {
+                eprintln!(
+                    "[agent] GitTerm tools restored for chat {} (caller {}), saved off by an earlier rejection",
+                    record.chat_id, record.start.session_uid
+                );
+                record.start.gitterm_tools = true;
+                repaired_acp |= record.acp.is_some();
+            }
             super::server::validate_claude_session_id(&record.chat_id)
                 .map_err(|e| e.message().to_owned())?;
             if !ids.insert(record.chat_id.clone())
@@ -402,6 +441,9 @@ impl LocalHost {
                 .insert(record.chat_id.clone(), record);
         }
         host.save()?;
+        if repaired_acp {
+            host.write_acp_records(&host.records.lock().expect("registry poisoned"))?;
+        }
         host.save_deliveries(&host.link.lock().expect("task link poisoned"))?;
         Ok(host)
     }
@@ -983,6 +1025,7 @@ impl LocalHost {
                 acp: None,
                 legacy_pending,
                 recovery_required: false,
+                tools_rejected: false,
                 phone_start: None,
             },
         );
@@ -1229,6 +1272,7 @@ impl LocalHost {
             acp: None,
             legacy_pending: false,
             recovery_required: false,
+            tools_rejected: false,
             phone_start: Some(PhoneStartRecord {
                 pairing: request.pairing.to_owned(),
                 selection: request.selection,
@@ -1462,6 +1506,7 @@ impl LocalHost {
                         acp: None,
                         legacy_pending: false,
                         recovery_required: false,
+                        tools_rejected: false,
                         phone_start: None,
                     })
                     .is_persistable()
@@ -1726,12 +1771,10 @@ impl LocalHost {
             .ok_or_else(|| Status::not_found("unknown GitTerm tools caller"))?;
         let id = record.chat_id.clone();
         if without_tools {
+            // Only this run loses the tools; the saved record keeps them, so
+            // the next agent start launches the chat with tools again.
             record.start.gitterm_tools = false;
-            if record.acp.is_some() {
-                self.write_acp_records(&records).map_err(Status::internal)?;
-            } else {
-                self.write_records(&records).map_err(Status::internal)?;
-            }
+            record.tools_rejected = true;
         }
         drop(records);
         if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(&id)) {
@@ -2063,7 +2106,7 @@ fn write_records_to<'a>(
     path: &Path,
     records: impl Iterator<Item = &'a Record>,
 ) -> Result<(), String> {
-    let rows: Vec<_> = records.collect();
+    let rows: Vec<_> = records.map(Record::stored).collect();
     let bytes =
         serde_json::to_vec_pretty(&rows).map_err(|e| format!("encode chat registry: {e}"))?;
     atomic_write(path, &bytes)
@@ -2607,6 +2650,7 @@ mod tests {
                         allowed_tools_set: true,
                         legacy_pending: false,
                         recovery_required: false,
+                        tools_rejected: false,
                         phone_start: None,
                         acp: None,
                     },
@@ -3691,6 +3735,7 @@ mod tests {
                 acp: None,
                 legacy_pending: false,
                 recovery_required: false,
+                tools_rejected: false,
                 phone_start: None,
             }])
             .unwrap(),
@@ -4144,6 +4189,237 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reject_keeps_saved_tools_and_restart_launches_with_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        chats.add_watcher(host.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let guard = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        assert!(matches!(
+            rx.recv().await.unwrap().unwrap().message,
+            Some(task_host_event::Message::ReplayDone(_))
+        ));
+        host.ready().unwrap();
+        let attachment = host.start(start(root.path()), None, true).unwrap();
+        let id = attachment.opened.chat_id.clone();
+        host.reject("10000000-0000-4000-8000-000000000001", "pane collision")
+            .unwrap();
+        assert!(
+            state.lock().unwrap().configs[0].mcp_servers.is_empty(),
+            "the running session has no tools"
+        );
+        event(
+            &state,
+            HarnessEvent::Ready {
+                session_id: None,
+                permission_mode: None,
+                models: vec![],
+                modes: vec![],
+                commands: vec![],
+            },
+        );
+        event(
+            &state,
+            HarnessEvent::TurnStarted {
+                session_id: Some("rejected-session".into()),
+                model: None,
+            },
+        );
+        settle().await;
+        event(&state, turn_end());
+        settle().await;
+        drop(attachment);
+        drop(guard);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("chats.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved[0]["start"]["resume"], "rejected-session");
+        assert_eq!(
+            saved[0]["start"]["gitterm_tools"], true,
+            "a rejection is never saved"
+        );
+        // A new registry/host models the agent restarting.
+        let restarted_state = Arc::new(Mutex::new(Spawned::default()));
+        let restarted_chats = registry(&restarted_state);
+        let restarted_host =
+            LocalHost::new(&restarted_chats, root.path(), "fixture".into()).unwrap();
+        restarted_chats.add_watcher(restarted_host.clone());
+        let _attached = restarted_chats.attach(&id, None).unwrap();
+        let config = restarted_state.lock().unwrap().configs[0].clone();
+        assert!(config.args().contains(&"--resume=rejected-session".into()));
+        assert_eq!(
+            config.mcp_servers[0].allowed_tools,
+            ["mcp__gitterm_tasks__task_get"]
+        );
+    }
+
+    /// Records saved tools-off by an earlier rejection get their tools back
+    /// once; chats that never had tools keep none.
+    #[tokio::test]
+    async fn load_restores_tools_stripped_by_rejection_only() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let workspace_uid = "30000000-0000-4000-8000-000000000001";
+        // The shape a GPUI durable open saves, after an old rejection dropped
+        // `gitterm_tools` (false is not serialized).
+        let owner = json!({
+            "chat_id": "owner-chat",
+            "start": {"cwd": dir, "workspace": "Work", "workspace_uid": workspace_uid,
+                "session_uid": "30000000-0000-4000-8000-000000000002", "persist": true,
+                "allowed_tools": ["mcp__gitterm_tasks__task_get"], "model": "opus",
+                "permission_mode": "default", "effort": null, "resume": "owner-conversation",
+                "chrome": false},
+            "confirmed": true,
+            "allowed_tools_set": true,
+        });
+        let mut terminal_start = start(dir);
+        terminal_start.session_uid = "30000000-0000-4000-8000-000000000003".into();
+        terminal_start.resume = Some("terminal-conversation".into());
+        let settings = ClaudeLaunchSettings {
+            model: None,
+            effort: None,
+            permission_mode: "default".into(),
+        };
+        let terminal = Record {
+            chat_id: "phone-chat".into(),
+            start: terminal_start,
+            confirmed: true,
+            allowed_tools_set: true,
+            legacy_pending: false,
+            recovery_required: false,
+            tools_rejected: false,
+            acp: None,
+            phone_start: Some(PhoneStartRecord {
+                pairing: "fixture-pairing".into(),
+                selection: StartSelection::Explicit(settings.clone()),
+                settings,
+                workspace_uid: None,
+                terminal: false,
+            }),
+        }
+        .phone_terminal()
+        .unwrap();
+        std::fs::write(
+            dir.join("chats.json"),
+            serde_json::to_vec(&json!([owner, terminal])).unwrap(),
+        )
+        .unwrap();
+        let acp = |uid: &str, closed: bool| {
+            json!({
+                "chat_id": format!("acp-{uid}"),
+                "start": {"cwd": dir, "workspace": "Work", "session_uid": uid, "persist": true,
+                    "model": null, "permission_mode": "default", "effort": null,
+                    "resume": format!("provider-{uid}"), "chrome": false},
+                "confirmed": true,
+                "acp": {"workspace_uid": workspace_uid, "agent": "antigravity", "unreaped": false,
+                    "adopted_legacy": false, "closed": closed,
+                    "closed_at": closed.then(close_time)},
+            })
+        };
+        let open_acp = "30000000-0000-4000-8000-000000000004";
+        let closed_acp = "30000000-0000-4000-8000-000000000005";
+        std::fs::write(
+            dir.join("acp-chats.json"),
+            serde_json::to_vec(&json!([acp(open_acp, false), acp(closed_acp, true)])).unwrap(),
+        )
+        .unwrap();
+        let tools = |file: &str| -> HashMap<String, bool> {
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap();
+            rows.iter()
+                .map(|row| {
+                    (
+                        row["chat_id"].as_str().unwrap().to_owned(),
+                        row["start"]["gitterm_tools"] == true,
+                    )
+                })
+                .collect()
+        };
+
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let host = LocalHost::new(&chats, dir, "fixture".into()).unwrap();
+        let saved = tools("chats.json");
+        assert!(saved["owner-chat"], "the owner's chat regains its tools");
+        assert!(!saved["phone-chat"], "a phone terminal keeps none");
+        let saved = tools("acp-chats.json");
+        assert!(saved[&format!("acp-{open_acp}")]);
+        assert!(
+            !saved[&format!("acp-{closed_acp}")],
+            "a closed ACP chat keeps none"
+        );
+        chats.get("owner-chat").unwrap().request_launch();
+        settle().await;
+        assert_eq!(
+            state.lock().unwrap().configs[0].mcp_servers[0].allowed_tools,
+            ["mcp__gitterm_tasks__task_get"],
+            "the restored chat launches with tools"
+        );
+        drop(host);
+        drop(chats);
+
+        // Idempotent: a later load finds nothing to repair and leaves the
+        // ACP registry as it is (written compactly here to detect a rewrite).
+        let compact = serde_json::to_vec(
+            &serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(dir.join("acp-chats.json")).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("acp-chats.json"), &compact).unwrap();
+        let again = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let _host = LocalHost::new(&again, dir, "fixture".into()).unwrap();
+        assert_eq!(std::fs::read(dir.join("acp-chats.json")).unwrap(), compact);
+        assert!(tools("chats.json")["owner-chat"]);
+    }
+
+    /// The isolated Claude Preview agent starts its chat without tools; its
+    /// record is never repaired.
+    #[tokio::test]
+    async fn preview_agent_load_keeps_its_chat_without_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let mut preview = start(root.path());
+        preview.workspace = "Preview".into();
+        preview.workspace_uid = Some("30000000-0000-4000-8000-000000000006".into());
+        preview.gitterm_tools = false;
+        preview.allowed_tools = vec![];
+        let record = Record {
+            chat_id: "preview-chat".into(),
+            start: preview,
+            confirmed: false,
+            allowed_tools_set: true,
+            legacy_pending: false,
+            recovery_required: false,
+            tools_rejected: false,
+            acp: None,
+            phone_start: None,
+        };
+        std::fs::write(
+            root.path().join("chats.json"),
+            serde_json::to_vec(&vec![record]).unwrap(),
+        )
+        .unwrap();
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host =
+            LocalHost::new_with_workspace_root(&chats, root.path(), "fixture".into(), None, false)
+                .unwrap();
+        assert!(
+            !host.records.lock().unwrap()["preview-chat"]
+                .start
+                .gitterm_tools
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("chats.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved[0]["chat_id"], "preview-chat");
+        assert!(saved[0]["start"].get("gitterm_tools").is_none());
+    }
+
+    #[tokio::test]
     async fn invalid_provider_identity_does_not_mark_an_unconfirmed_row_for_recovery() {
         let root = tempfile::tempdir().unwrap();
         let chats = registry(&Arc::default());
@@ -4428,6 +4704,7 @@ mod tests {
                 acp: None,
                 legacy_pending: false,
                 recovery_required: false,
+                tools_rejected: false,
                 phone_start: None,
             }])
             .unwrap(),
