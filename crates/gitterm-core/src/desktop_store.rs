@@ -630,6 +630,10 @@ impl Drop for Claim {
     }
 }
 
+pub fn read_settings(root: &Path) -> LoadState<DesktopSettings> {
+    load(&root.join("settings.json")).loaded
+}
+
 fn load<T: DeserializeOwned + Serialize + Clone>(path: &Path) -> FileState<T> {
     let mut unknown = serde_json::Map::new();
     let mut damage = None;

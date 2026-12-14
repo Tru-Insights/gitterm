@@ -938,6 +938,7 @@ async fn closed_queue_waits_for_reserved_command_and_rejects_it_once() {
         .send(RuntimeCommand {
             command: HarnessCommand::Interrupt,
             correlation: Some(CommandCorrelation(1)),
+            confirm_setting: false,
         })
         .await
         .unwrap();
@@ -957,6 +958,7 @@ async fn closed_queue_waits_for_reserved_command_and_rejects_it_once() {
     permit.send(RuntimeCommand {
         command: HarnessCommand::Interrupt,
         correlation: Some(CommandCorrelation(2)),
+        confirm_setting: false,
     });
     tokio::time::timeout(Duration::from_secs(1), drain)
         .await
@@ -975,6 +977,7 @@ async fn closed_queue_waits_for_reserved_command_and_rejects_it_once() {
         .send(RuntimeCommand {
             command: HarnessCommand::Interrupt,
             correlation: Some(CommandCorrelation(3)),
+            confirm_setting: false,
         })
         .await
         .is_err());

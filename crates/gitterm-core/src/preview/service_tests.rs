@@ -666,6 +666,7 @@ fn phone_create_and_revoke_are_outside_and_denied_in_preview() {
     let create = PhoneRequest::Create {
         device_name: "iPhone".into(),
         scope: "act",
+        chat_start_grant: false,
     };
     let revoke = PhoneRequest::Revoke { id: "p1".into() };
     assert_preview(

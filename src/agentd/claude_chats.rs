@@ -17,7 +17,16 @@ impl ChatProcess for ClaudeSession {
         command: HarnessCommand,
         correlation: CommandCorrelation,
     ) -> Result<(), String> {
-        self.send_chat(command, correlation).map(|_| ())
+        if matches!(
+            command,
+            HarnessCommand::SetPermissionMode(_)
+                | HarnessCommand::SetModel(_)
+                | HarnessCommand::SetEffort(_)
+        ) {
+            self.send_chat_setting(command, correlation)
+        } else {
+            self.send_chat(command, correlation).map(|_| ())
+        }
     }
 }
 pub struct ClaudeChatRegistry(Arc<Registry>);
