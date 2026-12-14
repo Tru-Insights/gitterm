@@ -2435,6 +2435,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::result_large_err)] // The phone host callbacks return tonic::Status.
     async fn device_token_continues_confirmed_and_saved_modes_without_an_override() {
         use gitterm_core::remote::phone::{
             agent_host::{AgentPhoneHost, CONTINUE_CAPABILITY},
