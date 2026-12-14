@@ -440,22 +440,13 @@ pub fn record_handoff(
         )?
     };
     store
-        .update_handoff(task_id, handoff.clone(), timestamp)
+        .update_handoff_and_report(
+            task_id,
+            handoff,
+            timestamp,
+            report_to.as_deref().map(|id| (id, status)),
+        )
         .map_err(|error| error.to_string())?;
-    if let Some(delegation_id) = &report_to {
-        let result = worker_result(handoff);
-        let stored = if status == HandoffStatus::Done {
-            store.complete_delegation(delegation_id, result, timestamp)
-        } else {
-            store.block_delegation(delegation_id, result, timestamp)
-        };
-        stored.map_err(|error| {
-            format!(
-                "the handoff was saved on task {task_id}, but delegation {delegation_id} could \
-                 not record it: {error}"
-            )
-        })?;
-    }
     Ok(report_to)
 }
 
@@ -1296,6 +1287,9 @@ pub fn delegation_summary(delegation: &Delegation) -> Value {
     }
     if delegation.time_limit_reached_at.is_some() {
         row["outcome"] = Value::String("stopped at the time limit".to_string());
+    }
+    if delegation.worker_recovery_required {
+        row["worker_recovery_required"] = json!(true);
     }
     row["delivered"] = json!(delegation.is_delivered());
     if let Some(delivered_at) = &delegation.delivered_at {

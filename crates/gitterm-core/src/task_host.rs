@@ -49,12 +49,14 @@ use tokio_stream::Stream;
 pub mod command;
 mod create;
 mod delivery;
+#[cfg(any(feature = "agent-host", test))]
 pub mod exec;
 mod final_worker;
 mod launch;
 mod live;
 mod restore;
 mod runner;
+pub use create::task_workspace_gh_account;
 pub use create::{
     assemble_task_create, canonical_task_workspace_directory, saved_task_worktree_root,
     stopping_boundary_from_control, AssembledTaskCreate,
@@ -68,16 +70,18 @@ pub use final_worker::{
     worker_session_is_working, WorkerSession,
 };
 pub use launch::{
-    cancel_queued_worker_launch, launch_provider, update_queued_task_request, AwaitingWorker,
-    LaunchAdmission, LaunchPolicy, LaunchRequest, LaunchTicket, LaunchedSession, Promotion,
-    QueuedTaskLaunch,
+    cancel_queued_worker_launch, launch_provider, restore_task_launch_queue,
+    update_queued_task_request, AwaitingWorker, LaunchAdmission, LaunchPolicy, LaunchRequest,
+    LaunchTicket, LaunchedSession, Promotion, QueuedTaskLaunch,
 };
 pub use live::{
     aggregate_task_live_states, input_resumes_waiting, task_session_signal, LinkedSession,
     TaskSessionLiveState, TaskSessionOutcome,
 };
+#[cfg(any(feature = "agent-host", test))]
+pub use restore::load_task_store_for_startup;
 pub use restore::{
-    conversation_resume_command, load_task_store_for_startup, prune_phantom_claude_conversations,
+    claude_transcript_exists, conversation_resume_command, prune_phantom_claude_conversations,
     restored_startup, resume_for_preassigned_claude_launch, RestoredStartup,
 };
 pub use runner::RunnerCapacity;
@@ -202,7 +206,16 @@ pub struct TaskHost {
 impl TaskHost {
     /// `commands` is the sender of the ingress whose receiver
     /// [`command_stream`] (or a fixture) feeds to [`Self::dispatch`].
+    #[cfg(any(feature = "agent-host", test))]
     pub fn new(
+        store: Option<TaskStore>,
+        services: ServiceContext,
+        commands: TaskControlSender,
+    ) -> Self {
+        Self::with_store(store, services, commands)
+    }
+
+    fn with_store(
         store: Option<TaskStore>,
         services: ServiceContext,
         commands: TaskControlSender,
@@ -226,7 +239,7 @@ impl TaskHost {
         services: ServiceContext,
         commands: TaskControlSender,
     ) -> Self {
-        let mut view = Self::new(None, services, commands);
+        let mut view = Self::with_store(None, services, commands);
         view.read_only = true;
         view.read_only_store = store;
         view

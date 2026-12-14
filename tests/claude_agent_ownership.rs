@@ -209,18 +209,24 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     let token_file = store.join("token");
     fs::write(&token_file, &token).unwrap();
     fs::set_permissions(token_file, fs::Permissions::from_mode(0o600)).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let loopback = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback();
+    let task_mcp = loopback();
+    let browser_mcp = loopback();
     let address = listener.local_addr().unwrap();
-    drop(listener);
+    fs::write(
+        store.join("config.json"),
+        json!({
+            "task_mcp_bind_addr": task_mcp.local_addr().unwrap().to_string(),
+            "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    drop((listener, task_mcp, browser_mcp));
     let trace = root.path().join("agent-launch.log");
     let mut agent = Command::new(env!("CARGO_BIN_EXE_gitterm-v6-agent"))
-        .args([
-            "serve",
-            "--addr",
-            &address.to_string(),
-            "--phone-addr",
-            "off",
-        ])
+        .args(["serve", "--addr", &address.to_string()])
         .env_clear()
         .env("HOME", root.path())
         .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))

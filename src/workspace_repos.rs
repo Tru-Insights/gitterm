@@ -373,6 +373,7 @@ mod tests {
             },
             time_limit_reached_at: None,
             time_limit_deadline_unix_ms: None,
+            worker_recovery_required: false,
         };
         assert_eq!(
             delegation_targets(&[&chat], std::slice::from_ref(&delegation), &[]),

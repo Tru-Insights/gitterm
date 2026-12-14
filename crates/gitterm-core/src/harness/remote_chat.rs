@@ -34,6 +34,12 @@ pub struct RemoteAcpChatStart {
 }
 pub const CLAUDE_DURABLE_OPEN_CAPABILITY: &str = "claude_durable_open";
 
+// Durable-open responses carry these reasons verbatim for client recovery actions.
+pub const ICED_PROBE_FAILED: &str = "Could not check whether the old GitTerm is running";
+pub const ICED_RESUME_BLOCKED: &str = "Close the old GitTerm (Iced) to continue this chat here";
+pub const UNCONFIRMED_LAUNCH: &str =
+    "Claude launch identity was not confirmed; this session requires recovery";
+
 /// The first message of a remote chat stream: the session config minus
 /// what cannot cross machines. MCP servers point at this Mac's GitTerm and
 /// the wire log is a local directory, so neither travels.

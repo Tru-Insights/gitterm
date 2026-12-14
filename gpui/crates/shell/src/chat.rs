@@ -18,7 +18,6 @@ mod lease;
 #[cfg(test)]
 mod managed;
 mod navigation;
-mod phone;
 pub(crate) mod policy;
 #[cfg(unix)]
 mod preview_agent;
@@ -91,7 +90,6 @@ struct Controller {
     live: bool,
     remote: bool,
     message: u64,
-    phone_message_id: Option<String>,
     chat_facts: gitterm_core::chat_facts::runtime::LiveFacts,
     correlations: HashMap<CommandCorrelation, AttemptId>,
     config: gitterm_core::chat::types::AgentBackendConfig,
@@ -112,7 +110,6 @@ impl Controller {
             live: false,
             remote: false,
             message: 0,
-            phone_message_id: None,
             chat_facts: Default::default(),
             correlations: HashMap::new(),
             config: resume::default_config(),
@@ -203,10 +200,7 @@ impl Controller {
             config: self.config.clone(),
             process_running: (self.ready || self.live) && self.runtime.is_some(),
             just_spawned: self.live && self.just_spawned,
-            message_id: self
-                .phone_message_id
-                .take()
-                .unwrap_or_else(|| self.next_message_id()),
+            message_id: self.next_message_id(),
         };
         let prepared = match self.adapter.admit(intent, facts) {
             Ok(prepared) => prepared,
@@ -540,7 +534,6 @@ pub(crate) struct ChatPane {
     _review_context_load: Option<gpui::Task<()>>,
     created_prs: gitterm_core::work::pr_created::CreatedPrs,
     pub(crate) find_revision: u64,
-    phone: Option<phone::Binding>,
 }
 /// The provider finished a turn (Iced's `HarnessEvent::TurnCompleted`).
 #[derive(Clone, Debug)]
@@ -574,7 +567,6 @@ impl ChatPane {
     ) {
         if self.tab_context != Some((workspace, session)) {
             self.tab_context = Some((workspace, session));
-            self.sync_phone(cx);
             cx.notify();
         }
     }
@@ -733,7 +725,6 @@ impl ChatPane {
             _review_context_load: None,
             created_prs: Default::default(),
             find_revision: 0,
-            phone: None,
         };
         if pane.controller.live {
             pane.init_live_tab(cx);
@@ -1010,12 +1001,7 @@ impl ChatPane {
             }
         }
         let sending = matches!(&intent, ChatIntent::Send { .. });
-        let answered = match &intent {
-            ChatIntent::Answer { identity, .. } => Some(identity.clone()),
-            _ => None,
-        };
         let (receipt, update) = self.controller.dispatch_from(intent, source);
-        self.note_phone_answer(answered, &receipt);
         if sending && receipt.state == gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted {
             self.notification_attention.working();
         }
@@ -1310,7 +1296,6 @@ impl ChatPane {
             _review_context_load: None,
             created_prs: Default::default(),
             find_revision: 0,
-            phone: None,
         }
     }
     pub(crate) fn set_roster(&mut self, projection: RosterProjection, cx: &mut Context<Self>) {
@@ -1620,7 +1605,6 @@ impl ChatPane {
         self.enqueue_shutdown();
     }
     fn enqueue_shutdown(&mut self) {
-        self.phone = None;
         self.controller.ready = false;
         if let Some(mut runtime) = self.controller.runtime.take() {
             if self.controller.remote {
@@ -1643,7 +1627,6 @@ impl ChatPane {
         }
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
-        self.sync_phone(cx);
         self.find_revision = self.find_revision.wrapping_add(1);
         if let Some(id) = self.controller.adapter.state().session_id.clone() {
             self.saved.session_id = Some(id);
@@ -1874,8 +1857,6 @@ impl ChatPane {
                 .detach();
             }
         }
-        self.sync_phone(cx);
-        let phone_event = self.phone.as_ref().map(|_| event.clone());
         let attention_event = match &event {
             RuntimeEvent::Harness(
                 event @ (HarnessEvent::RuntimeRequest { .. }
@@ -1926,9 +1907,6 @@ impl ChatPane {
                     event,
                     self.controller.adapter.state().has_pending_requests(),
                 );
-            }
-            if let Some(event) = &phone_event {
-                self.ingest_phone_event(event, cx);
             }
             self.changed(cx);
         }
@@ -2613,7 +2591,7 @@ impl Render for ChatPane {
                     .debug_selector(|| "resume-failure-recovery".into())
                     .p_2()
                     .child(match (reason, legacy_resume_retry_label(reason)) {
-                        (gitterm_core::remote::phone::claude_chats::UNCONFIRMED_LAUNCH, _) => {
+                        (gitterm_core::harness::remote_chat::UNCONFIRMED_LAUNCH, _) => {
                             gpui_component::button::Button::new("discard-unconfirmed-launch")
                                 .label("Discard unconfirmed launch")
                                 .on_click(
@@ -2638,7 +2616,7 @@ impl Render for ChatPane {
     }
 }
 fn legacy_resume_retry_label(reason: &str) -> Option<&'static str> {
-    use gitterm_core::remote::phone::claude_chats::{ICED_PROBE_FAILED, ICED_RESUME_BLOCKED};
+    use gitterm_core::harness::remote_chat::{ICED_PROBE_FAILED, ICED_RESUME_BLOCKED};
     match reason {
         ICED_RESUME_BLOCKED => Some("Retry after closing Iced"),
         ICED_PROBE_FAILED => Some("Retry"),
@@ -2649,7 +2627,7 @@ fn legacy_resume_retry_label(reason: &str) -> Option<&'static str> {
 #[cfg(test)]
 #[test]
 fn iced_probe_failures_have_the_legacy_resume_retry_action() {
-    use gitterm_core::remote::phone::claude_chats::{ICED_PROBE_FAILED, ICED_RESUME_BLOCKED};
+    use gitterm_core::harness::remote_chat::{ICED_PROBE_FAILED, ICED_RESUME_BLOCKED};
     assert_eq!(legacy_resume_retry_label(ICED_PROBE_FAILED), Some("Retry"));
     assert_eq!(
         legacy_resume_retry_label(ICED_RESUME_BLOCKED),

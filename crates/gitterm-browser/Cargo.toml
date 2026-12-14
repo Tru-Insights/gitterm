@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "GitTerm's managed browser controller, agent-browser engine and browser MCP server"
 
+[features]
+agent-host = ["gitterm-core/agent-host"]
+
 [dependencies]
 gitterm-core = { path = "../gitterm-core", features = ["runtime"] }
 dirs = "5.0"
@@ -24,6 +27,7 @@ rmcp = { version = "2.2", features = ["server", "transport-streamable-http-serve
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
+gitterm-core = { path = "../gitterm-core", features = ["agent-host"] }
 tempfile = "3"
 rmcp = { version = "2.2", features = ["client", "transport-streamable-http-client-reqwest"] }
 # Drive the ten-minute recording deadline without waiting in real time.

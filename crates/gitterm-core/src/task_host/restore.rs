@@ -11,6 +11,7 @@ use crate::tasks::{HarnessConversationBackend, HarnessConversationRef, HarnessKi
 
 /// Load and reconcile the durable store before either frontend restores its
 /// cards. Finished, undelivered reports survive; saved Codex runs never launch.
+#[cfg(any(feature = "agent-host", test))]
 pub fn load_task_store_for_startup(
     path: std::path::PathBuf,
     timestamp: &str,
@@ -213,7 +214,7 @@ pub fn prune_phantom_claude_conversations(
 /// history. Derived from the task store alone: the Chats index is only built
 /// when the Chats panel opens, so resume must not depend on it.
 pub fn conversation_resume_command(conversation: &HarnessConversationRef) -> String {
-    let id = &conversation.session_id;
+    let id = shell_words::quote(&conversation.session_id);
     match conversation.backend {
         HarnessConversationBackend::Claude => format!("claude --resume {id}"),
         HarnessConversationBackend::Codex => format!("codex resume {id}"),
@@ -257,6 +258,26 @@ pub fn resume_for_preassigned_claude_launch(
     out.push("--resume");
     out.push(id);
     Some((out.join(" "), id.to_string()))
+}
+
+/// Iced's `claude_session_exists`, under the fixture child's Claude
+/// `projects` dir instead of ~/.claude: Claude writes
+/// `<projects>/<cwd-slug>/<id>.jsonl` on the first message. An id that is
+/// not a plain name never names a file.
+pub fn claude_transcript_exists(projects: &std::path::Path, session_id: &str) -> bool {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return false;
+    }
+    let file = format!("{session_id}.jsonl");
+    std::fs::read_dir(projects).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.path().join(&file).is_file())
+    })
 }
 
 #[cfg(test)]

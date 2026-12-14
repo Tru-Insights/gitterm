@@ -373,6 +373,13 @@ impl TaskHostOwner {
                 self.deliver_to_pane(delivery, cx);
                 return;
             }
+            Event::TaskRecoveryNotice(notice) => {
+                if self.notice.as_deref() != Some(&notice) {
+                    self.notice = Some(notice.clone());
+                    cx.emit(super::TaskNotice(notice));
+                }
+                return;
+            }
             Event::TaskMcp {
                 url,
                 token,

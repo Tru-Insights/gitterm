@@ -1,12 +1,22 @@
 use super::*;
+use gitterm_core::state_lock::{StateLock, TASK_LOCK_FILE};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 fn reserve_ports() -> (TcpListener, TcpListener, TcpListener) {
     // These fixtures check real rebinds, so their addresses must stay out of
     // the default ephemeral range even after the listeners are closed. Keep a
     // third port bound so parallel test processes choose a different pair.
-    for port in (16_000..16_255).step_by(3) {
+    // Never hand out a group twice in one process: a group another test just
+    // shut down can still have connections in TIME_WAIT, which the agent's
+    // own bind refuses even though these probe binds succeed.
+    static NEXT: AtomicU16 = AtomicU16::new(16_000);
+    loop {
+        let port = NEXT.fetch_add(3, Ordering::Relaxed);
+        if port > 16_252 {
+            break;
+        }
         let bind = || -> io::Result<_> {
             Ok((
                 TcpListener::bind((Ipv4Addr::LOCALHOST, port))?,
@@ -27,7 +37,6 @@ fn write_config(agent: &Path, task: SocketAddr, browser: SocketAddr) {
     std::fs::write(
         agent.join("config.json"),
         serde_json::to_vec(&serde_json::json!({
-            "agent_owns_tasks": true,
             "task_mcp_bind_addr": task.to_string(),
             "browser_mcp_bind_addr": browser.to_string(),
         }))
@@ -111,7 +120,6 @@ async fn tru150_fixed_endpoints_and_credentials_survive_two_host_starts() {
             Arc::new(SessionManager::default()),
             &local,
         )
-        .unwrap()
         .unwrap()
     };
     drop((task, browser));
@@ -248,7 +256,7 @@ async fn tru150_either_occupied_port_refuses_without_recovery_or_partial_server(
             assert!(TcpListener::bind(task).is_ok());
         }
         drop(busy);
-        let retry = start().unwrap().unwrap();
+        let retry = start().unwrap();
         assert_eq!(endpoints(&retry).0, format!("http://{task}/mcp"));
         assert_eq!(endpoints(&retry).2, format!("http://{browser}/mcp"));
         retry.shutdown().await.unwrap();

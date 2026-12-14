@@ -3226,12 +3226,15 @@ impl crate::Shell {
 }
 
 impl crate::Shell {
-    /// Iced `ChatFactsBackfill`: one bounded local Claude batch, off the UI thread.
     pub(crate) fn index_older_chats(
         &mut self,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        use gitterm_core::{
+            chat_facts::runtime::BackfillReport,
+            remote::client::{HostAction, IndexOlderChatsAction},
+        };
         if !self.live_chat_enabled(cx) {
             self.owner.update(cx, |owner, cx| {
                 owner.error = Some("Index older chats · not available in preview".into());
@@ -3239,97 +3242,89 @@ impl crate::Shell {
             });
             return;
         }
-        if !crate::pr_live::LivePrs::local_fact_writes(cx) {
-            self.owner.update(cx, |owner, cx| {
-                owner.error = Some("PR facts are owned by the agent".into());
-                cx.notify();
-            });
-            return;
-        }
         if self.chat_backfill_running {
             return;
         }
-        let Some(store) = cx
-            .try_global::<crate::workspace_config::LiveWorkspaces>()
-            .map(|live| live.0.clone())
-        else {
-            self.owner.update(cx, |owner, cx| {
-                owner.error =
-                    Some("Index older chats: Live workspace persistence owner unavailable".into());
-                cx.notify();
-            });
-            return;
+        let link = cx
+            .try_global::<crate::task_host::GpuiTaskHost>()
+            .ok_or_else(|| "Agent task host unavailable".to_string())
+            .and_then(|host| host.0.read(cx).mirror_link());
+        let link = match link {
+            Ok(link) => link,
+            Err(error) => {
+                self.finish_chat_backfill(Err(error), window, cx);
+                return;
+            }
         };
-        let Some(catalog) = self.owner.read(cx).iced_catalog().cloned() else {
-            return;
-        };
-        let config = store.root().to_owned();
-        let tasks = crate::data::TaskSource::resolve(&config, cx);
-        #[cfg(test)]
-        let home = self.find_home.clone();
-        #[cfg(not(test))]
-        let home = dirs::home_dir();
-        let hosted: std::collections::HashSet<_> = self
-            .workspaces
-            .iter()
-            .filter(|w| w.on_bar() || w.parked.as_ref().is_some_and(|p| p.running))
-            .flat_map(|w| w.panes.values())
-            .filter_map(|pane| {
-                let pane = pane.read(cx);
-                if let crate::pane::PaneContent::PreviewChat(chat) = &pane.content {
-                    chat.read(cx).chat_session_id()
-                } else {
-                    None
-                }
-            })
-            .chain(
-                catalog
-                    .workspaces()
-                    .iter()
-                    .filter(|w| {
-                        w.active && !w.is_legacy_remote() && w.location.as_ref().is_none_or(|l| {
-                            matches!(
-                                l,
-                                gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }
-                            )
-                        })
-                    })
-                    .flat_map(|w| &w.tabs)
-                    .filter(|t| {
-                        t.tab_kind.as_deref() == Some("agent")
-                            && t.agent_config.as_ref().is_some_and(|c| {
-                                c.backend() == gitterm_core::chat::types::AgentBackend::Claude
-                            })
-                    })
-                    .filter_map(|t| t.chat_session_id.clone()),
-            )
-            .collect();
         self.chat_backfill_running = true;
         self.chat_backfill_note = None;
         self.owner.update(cx, |owner, cx| {
-            owner.error = None;
+            owner.error = Some("Indexing older chats…".into());
             cx.notify();
         });
+        let job = cx.background_executor().spawn(async move {
+            let reply = link.host_action(HostAction::IndexOlderChats(IndexOlderChatsAction {}))?;
+            serde_json::from_value::<BackfillReport>(reply)
+                .map_err(|e| format!("Read agent backfill result: {e}"))
+        });
         cx.spawn_in(window, async move |shell, cx| {
-            let result = cx.background_executor().spawn(async move {
-                use gitterm_core::{chat_facts::runtime as facts, chats::ChatBackend};
-                let home = home.ok_or_else(|| "Cannot locate local transcript source".to_string())?;
-                let targets = gitterm_core::find::shared_local_index(&home).refresh()?.entries.as_ref().clone().into_iter().filter(|e| e.backend == ChatBackend::Claude).map(|e| facts::BackfillTarget { id: e.id, path: e.path, mtime: e.mtime }).collect();
-                let task_store = tasks.load().map_err(|error| error.to_string())?;
-                let links = crate::data::iced_chat_links(catalog.workspaces(), &task_store);
-                let repos: Vec<_> = catalog.repos.iter().filter(|r| r.location.as_ref().is_none_or(|l| matches!(l, gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }))).map(|r| std::path::PathBuf::from(&r.dir)).collect();
-                Ok::<_, String>(facts::backfill_claude(targets, &facts::facts_dir(&config), &hosted, &links, facts::BACKFILL_BATCH, facts::FactPaths { home: Some(&home), repos: &repos }))
-            }).await;
+            let result = job.await;
             _ = shell.update_in(cx, |shell, window, cx| {
-                shell.chat_backfill_running = false;
-                let note = match result { Ok(report) => report.summary(), Err(error) => format!("Indexing failed: {error}") };
-                shell.chat_backfill_note = Some(note.clone());
-                shell.owner.update(cx, |owner, cx| { owner.error = Some(note); cx.notify(); });
-                shell.reduce_find(gitterm_core::find::state::Intent::LoadIndex { machine: None, now: std::time::Instant::now(), force: true }, window, cx);
-                for sidebar in shell.work_sidebars.values() { sidebar.update(cx, |sidebar, cx| sidebar.load(true, cx)); }
-                cx.notify();
+                shell.finish_chat_backfill(result, window, cx);
             });
-        }).detach();
+        })
+        .detach();
+    }
+
+    fn finish_chat_backfill(
+        &mut self,
+        result: Result<gitterm_core::chat_facts::runtime::BackfillReport, String>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.chat_backfill_running = false;
+        let changed = result.as_ref().is_ok_and(|report| report.scanned > 0);
+        let note = match result {
+            Ok(report) => report.summary(),
+            Err(error) => format!("Indexing failed: {error}"),
+        };
+        self.chat_backfill_note = Some(note.clone());
+        self.owner.update(cx, |owner, cx| {
+            owner.error = Some(note);
+            cx.notify();
+        });
+        if changed {
+            self.find_state.borrow_mut().invalidate_local_index();
+            let active_sidebar = self.active_workspace(cx).and_then(|id| {
+                let regions = &self.workspace(id).store.regions;
+                (!regions.sidebar_collapsed).then_some((id, regions.sidebar_mode))
+            });
+            if matches!(active_sidebar, Some((_, crate::SidebarMode::Find))) {
+                self.reduce_find(
+                    gitterm_core::find::state::Intent::LoadIndex {
+                        machine: None,
+                        now: std::time::Instant::now(),
+                        force: true,
+                    },
+                    window,
+                    cx,
+                );
+            } else {
+                self.work_state.borrow_mut().reduce(
+                    gitterm_core::work::state::Intent::IndexChanged {
+                        visible: None,
+                        wall_time: std::time::SystemTime::now(),
+                    },
+                );
+                if let Some((id, crate::SidebarMode::Work)) = active_sidebar
+                    && let Some(sidebar) = self.work_sidebars.get(&id)
+                {
+                    sidebar.update(cx, |sidebar, cx| sidebar.load(true, cx));
+                }
+            }
+        }
+        self.refresh_find(window, cx);
+        cx.notify();
     }
 }
 

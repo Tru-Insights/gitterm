@@ -37,6 +37,7 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     // Every rendered PR field. The transcript index and links feed these
     // projections, but their stamps and other discovery bookkeeping do not render.
+    #[cfg(test)]
     fn rendered_eq(&self, other: &Self) -> bool {
         self.groups == other.groups
             && self.watch == other.watch
@@ -47,6 +48,7 @@ impl Snapshot {
             && self.error == other.error
     }
 
+    #[cfg(test)]
     fn poll_due(&self) -> bool {
         let now = chrono::Utc::now();
         self.groups
@@ -78,6 +80,7 @@ impl Snapshot {
 }
 // Only this worker owns discovery. Fast follow-ups reuse it; wakeups mark it
 // dirty independently so a request arriving during a read survives publication.
+#[cfg(test)]
 use gitterm_core::work::pr_discovery::Discovery;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,6 +101,7 @@ pub(crate) struct LivePrs {
         Option<tokio::sync::mpsc::UnboundedSender<gitterm_core::work::pr_watch::Command>>,
     read_cache: Arc<gitterm_core::file_read_cache::ReadCache>,
     pub root: PathBuf,
+    #[cfg(test)]
     home: Option<PathBuf>,
     pub services: Arc<gitterm_core::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -110,7 +114,9 @@ pub(crate) struct LivePrs {
     wake: Arc<tokio::sync::Notify>,
     refresh_requested: Arc<AtomicBool>,
     discovery_dirty: Arc<AtomicBool>,
+    #[cfg(test)]
     discovery: Arc<Mutex<Option<Discovery>>>,
+    #[cfg(test)]
     branches_started: Arc<AtomicBool>,
     branches_pending: Arc<Mutex<VecDeque<gitterm_core::work::pr_discovery::TaskBranch>>>,
     focused: Arc<Mutex<FocusRefreshes>>,
@@ -121,6 +127,7 @@ pub(crate) struct LivePrs {
 pub(crate) type ClientFactory =
     Arc<dyn Fn() -> Result<Box<dyn Github<Credential = String> + Send>, String> + Send + Sync>;
 
+#[cfg(test)]
 fn read_pr_index(
     config: &std::path::Path,
     workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
@@ -158,13 +165,8 @@ fn read_pr_index(
     chat_facts::resolve_tree(&mut index, links);
     index
 }
-#[cfg(not(test))]
 fn default_client() -> ClientFactory {
-    Arc::new(|| Ok(Box::new(gitterm_core::work::pr_live::Gh::new()?)))
-}
-#[cfg(test)]
-fn default_client() -> ClientFactory {
-    Arc::new(|| Err("PR client not supplied by test".into()))
+    Arc::new(|| Err("GPUI does not own the PR watch client".into()))
 }
 impl Global for LivePrs {}
 impl LivePrs {
@@ -175,6 +177,8 @@ impl LivePrs {
         cx: &mut App,
     ) {
         assert!(!services.is_preview());
+        #[cfg(not(test))]
+        let mirror = Some(mirror.unwrap_or_else(|| Err("Agent PR watch is unavailable".into())));
         let mirror_commands = mirror
             .as_ref()
             .and_then(|link| link.as_ref().ok())
@@ -184,8 +188,6 @@ impl LivePrs {
             mirror_commands,
             read_cache: Default::default(),
             root: services.state_root().into(),
-            #[cfg(not(test))]
-            home: dirs::home_dir(),
             #[cfg(test)]
             home: Some(services.state_root().join("home")),
             services,
@@ -197,7 +199,9 @@ impl LivePrs {
             wake: Default::default(),
             refresh_requested: Default::default(),
             discovery_dirty: Default::default(),
+            #[cfg(test)]
             discovery: Default::default(),
+            #[cfg(test)]
             branches_started: Default::default(),
             branches_pending: Default::default(),
             focused: Default::default(),
@@ -205,16 +209,23 @@ impl LivePrs {
             auto_tell,
             pending_told: Default::default(),
         };
-        if let Some(link) = &this.mirror {
-            this.snapshot.lock().expect("new PR snapshot").error = Some(
-                link.as_ref()
-                    .err()
-                    .cloned()
-                    .unwrap_or("Waiting for agent PR watch".into()),
-            );
-            cx.set_global(this);
+        #[cfg(test)]
+        if this.mirror.is_none() {
+            Self::start_fixture_watch(this, cx);
             return;
         }
+        let link = this.mirror.as_ref().expect("PR watch mirrors the agent");
+        this.snapshot.lock().expect("new PR snapshot").error = Some(
+            link.as_ref()
+                .err()
+                .cloned()
+                .unwrap_or("Waiting for agent PR watch".into()),
+        );
+        cx.set_global(this);
+    }
+
+    #[cfg(test)]
+    fn start_fixture_watch(this: Self, cx: &mut App) {
         let drain = this.clone();
         if let Some(barrier) = cx.try_global::<crate::lifetime::Barrier>() {
             barrier.register("pr-watch", move || drain.finish());
@@ -299,6 +310,7 @@ impl LivePrs {
     }
     // Snapshot cloning, errors and rendered equality all stay on the worker.
     // The main thread receives only the notification decision.
+    #[cfg(test)]
     fn refresh_for_publish(&self) -> bool {
         let before = self.snapshot();
         if let Err(error) = self.refresh() {
@@ -309,9 +321,11 @@ impl LivePrs {
         }
         self.read(|after| !after.rendered_eq(&before))
     }
+    #[cfg(test)]
     pub(crate) fn refresh(&self) -> Result<(), String> {
         self.read_cache.scope(|| self.refresh_cached())
     }
+    #[cfg(test)]
     fn refresh_cached(&self) -> Result<(), String> {
         if self.mirror.is_some() {
             return self
@@ -536,6 +550,7 @@ impl LivePrs {
         }
         result.map(|_| ())
     }
+    #[cfg(test)]
     fn discover(
         &self,
         snapshot: &mut Snapshot,
@@ -543,7 +558,7 @@ impl LivePrs {
     ) -> Result<Discovery, String> {
         let catalog = crate::workspace_config::IcedCatalog::read(&self.root)
             .map_err(|e| format!("PR workspaces: {e:#}"))?;
-        let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
+        let store = gitterm_core::tasks::TaskStore::load_read_only(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
             .workspaces()
@@ -552,10 +567,6 @@ impl LivePrs {
             .cloned()
             .collect();
         let links = crate::data::iced_chat_links(&workspaces, &store);
-        #[cfg(not(test))]
-        if let Some(home) = dirs::home_dir() {
-            self.scan_workers(&store, &workspaces, &home, chrono::Utc::now());
-        }
         let facts = chat_facts::facts_dir(&self.root);
         if explicit_refresh && let Some(home) = &self.home {
             crate::data::clear_local_chat_repo_roots(home);
@@ -765,7 +776,7 @@ impl LivePrs {
         }
         let catalog =
             crate::workspace_config::IcedCatalog::read(&self.root).map_err(|e| e.to_string())?;
-        let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
+        let store = gitterm_core::tasks::TaskStore::load_read_only(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let all: Vec<_> = catalog
             .all()
@@ -968,6 +979,7 @@ impl LivePrs {
     /// Quit: stop new rounds and save told notifications. Like Iced's
     /// periodic_task, the PR and worker-PR polls are not waited for; only
     /// user-started writes are.
+    #[cfg(test)]
     fn finish(&self) -> anyhow::Result<()> {
         self.stopped.store(true, Ordering::SeqCst);
         let _user = self
@@ -1084,6 +1096,7 @@ struct FocusRefreshes {
     due: HashSet<String>,
 }
 impl FocusRefreshes {
+    #[cfg(test)]
     fn delay(&self, now: Instant) -> Duration {
         self.deferred
             .values()
@@ -1106,6 +1119,7 @@ impl FocusRefreshes {
             self.due.insert(id);
         }
     }
+    #[cfg(test)]
     fn take_due(&mut self, now: Instant) -> HashSet<String> {
         let due: Vec<_> = self
             .deferred
@@ -2188,6 +2202,7 @@ pub(crate) mod tests {
     }
 }
 
+#[cfg(test)]
 fn prune_unlisted(
     watch: &mut prs::WatchFile,
     listed: &HashSet<String>,
@@ -2552,7 +2567,7 @@ impl LivePrs {
         drop(crate::lock(&self.snapshot, "Read PR snapshot")?);
         let catalog = crate::workspace_config::IcedCatalog::read(&self.root)
             .map_err(|e| format!("PR workspaces: {e:#}"))?;
-        let store = gitterm_core::tasks::TaskStore::load(self.root.join("tasks.json"))
+        let store = gitterm_core::tasks::TaskStore::load_read_only(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
             .workspaces()
