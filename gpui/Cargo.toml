@@ -29,6 +29,9 @@ gpui-pre = "=0.3.14"
 
 gitterm-terminal = { path = "crates/terminal" }
 
+[dev-dependencies]
+gitterm-browser = { path = "../crates/gitterm-browser" }
+
 [profile.dev]
 debug = 0
 

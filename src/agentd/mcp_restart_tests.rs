@@ -1,21 +1,48 @@
 use super::*;
-use std::net::TcpListener;
+use gitterm_core::state_lock::{StateLock, TASK_LOCK_FILE};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicU16, Ordering};
 
-fn addresses(agent: &Path) -> (std::net::SocketAddr, std::net::SocketAddr) {
-    let task = TcpListener::bind("127.0.0.1:0").unwrap();
-    let browser = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addresses = (task.local_addr().unwrap(), browser.local_addr().unwrap());
+fn reserve_ports() -> (TcpListener, TcpListener, TcpListener) {
+    // These fixtures check real rebinds, so their addresses must stay out of
+    // the default ephemeral range even after the listeners are closed. Keep a
+    // third port bound so parallel test processes choose a different pair.
+    // Never hand out a group twice in one process: a group another test just
+    // shut down can still have connections in TIME_WAIT, which the agent's
+    // own bind refuses even though these probe binds succeed.
+    static NEXT: AtomicU16 = AtomicU16::new(16_000);
+    loop {
+        let port = NEXT.fetch_add(3, Ordering::Relaxed);
+        if port > 16_252 {
+            break;
+        }
+        let bind = || -> io::Result<_> {
+            Ok((
+                TcpListener::bind((Ipv4Addr::LOCALHOST, port))?,
+                TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1))?,
+                TcpListener::bind((Ipv4Addr::LOCALHOST, port + 2))?,
+            ))
+        };
+        match bind() {
+            Ok(ports) => return ports,
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("reserve MCP restart test ports at {port}: {error}"),
+        }
+    }
+    panic!("no free MCP restart test port group");
+}
+
+fn write_config(agent: &Path, task: SocketAddr, browser: SocketAddr) {
     std::fs::write(
         agent.join("config.json"),
         serde_json::to_vec(&serde_json::json!({
-            "agent_owns_tasks": true,
-            "task_mcp_bind_addr": addresses.0.to_string(),
-            "browser_mcp_bind_addr": addresses.1.to_string(),
+            "task_mcp_bind_addr": task.to_string(),
+            "browser_mcp_bind_addr": browser.to_string(),
         }))
         .unwrap(),
     )
     .unwrap();
-    addresses
 }
 
 fn local(agent: &Path) -> Arc<LocalHost> {
@@ -79,7 +106,12 @@ fn initialize() -> Value {
 async fn tru150_fixed_endpoints_and_credentials_survive_two_host_starts() {
     let root = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
-    addresses(agent.path());
+    let (_lease, task, browser) = reserve_ports();
+    write_config(
+        agent.path(),
+        task.local_addr().unwrap(),
+        browser.local_addr().unwrap(),
+    );
     let local = local(agent.path());
     let start = || {
         AgentTaskHost::start(
@@ -89,8 +121,8 @@ async fn tru150_fixed_endpoints_and_credentials_survive_two_host_starts() {
             &local,
         )
         .unwrap()
-        .unwrap()
     };
+    drop((task, browser));
     let first = start();
     let before = endpoints(&first);
     assert!(before.1 != before.3);
@@ -191,9 +223,15 @@ async fn tru150_either_occupied_port_refuses_without_recovery_or_partial_server(
     for browser_busy in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let agent = tempfile::tempdir().unwrap();
-        let (task, browser) = addresses(agent.path());
-        let busy_addr = if browser_busy { browser } else { task };
-        let busy = TcpListener::bind(busy_addr).unwrap();
+        let (_lease, task_port, browser_port) = reserve_ports();
+        let task = task_port.local_addr().unwrap();
+        let browser = browser_port.local_addr().unwrap();
+        write_config(agent.path(), task, browser);
+        let (busy_addr, busy, available) = if browser_busy {
+            (browser, browser_port, task_port)
+        } else {
+            (task, task_port, browser_port)
+        };
         let os_error = TcpListener::bind(busy_addr).unwrap_err().to_string();
         let local = local(agent.path());
         let start = || {
@@ -204,6 +242,7 @@ async fn tru150_either_occupied_port_refuses_without_recovery_or_partial_server(
                 &local,
             )
         };
+        drop(available);
         let error = start().map(drop).unwrap_err().to_string();
         assert!(error.contains(&busy_addr.to_string()), "{error}");
         assert!(error.contains(&os_error), "{error}");
@@ -217,7 +256,7 @@ async fn tru150_either_occupied_port_refuses_without_recovery_or_partial_server(
             assert!(TcpListener::bind(task).is_ok());
         }
         drop(busy);
-        let retry = start().unwrap().unwrap();
+        let retry = start().unwrap();
         assert_eq!(endpoints(&retry).0, format!("http://{task}/mcp"));
         assert_eq!(endpoints(&retry).2, format!("http://{browser}/mcp"));
         retry.shutdown().await.unwrap();

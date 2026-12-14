@@ -276,7 +276,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         if self.effects.shut_down {
             return Err(SHUT_DOWN.into());
         }
-        let expected = TaskStore::path_for_config_root(self.host.services().state_root());
+        let expected = TaskStore::path_for_config_root(&self.task_store_root);
         if self.host.services().is_preview() {
             self.preview_roots()?
                 .scoped(&expected)

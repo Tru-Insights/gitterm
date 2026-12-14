@@ -127,6 +127,7 @@ pub enum Event {
     ReplayDone {
         task_host_error: String,
     },
+    TaskRecoveryNotice(String),
     /// The agent owns tasks: pane chats use this task MCP endpoint + bearer.
     TaskMcp {
         url: String,
@@ -288,6 +289,7 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
         Message::ReplayDone(m) => Event::ReplayDone {
             task_host_error: m.task_host_error,
         },
+        Message::TaskRecoveryNotice(notice) => Event::TaskRecoveryNotice(notice),
         Message::TaskMcp(m) => Event::TaskMcp {
             url: m.url,
             token: m.token,

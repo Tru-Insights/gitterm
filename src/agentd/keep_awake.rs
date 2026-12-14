@@ -6,7 +6,7 @@ use gitterm_core::remote::phone::claude_chats::ChatActivity;
 
 pub(super) async fn maintain(
     chats: Arc<ClaudeChatRegistry>,
-    tasks: Option<Arc<AgentTaskHost>>,
+    tasks: impl Fn() -> Option<Arc<AgentTaskHost>>,
     phone_serving: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) {
     let mut awake = KeepAwake { assertion: None };
@@ -20,9 +20,13 @@ pub(super) async fn maintain(
         let chat_busy = hosted_chats
             .iter()
             .any(|chat| chat.activity != ChatActivity::Idle);
-        let active_work = match &tasks {
-            Some(tasks) if !phone_serving && !chat_busy => tasks.has_active_work().await,
-            _ => false,
+        let active_work = if !phone_serving && !chat_busy {
+            match tasks() {
+                Some(tasks) => tasks.has_active_work().await,
+                None => false,
+            }
+        } else {
+            false
         };
         awake.update(
             hosted_chats.iter().map(|chat| chat.activity),

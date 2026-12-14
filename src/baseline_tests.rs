@@ -75,6 +75,7 @@ fn headless(fixture: &Path) -> App {
         selection: SelectionState::default(),
         next_tab_id: 0,
         task_host: production_task_host(None, task_mcp::command_sender()),
+        tasks_moved_to_agent: false,
         task_snapshot_loading: false,
         missing_task_worktrees_logged: HashSet::new(),
         review_config: config.review.clone(),

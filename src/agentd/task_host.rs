@@ -1,12 +1,9 @@
-//! Opt-in task owner. The kernel lock outlives ingress and the worker barrier.
+//! Agent task owner. The kernel leases outlive ingress and the worker barrier.
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{hash_map::DefaultHasher, HashSet},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, Weak,
-    },
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -15,7 +12,6 @@ use gitterm_core::{
     delegations::CallerTab,
     preview::service::ServiceContext,
     session,
-    state_lock::{StateLock, TASK_LOCK_FILE},
     task_commands::runtime::command_channel,
     task_host::{exec::*, TaskHost},
     task_mcp::{TaskControlOperation, TaskControlSender, TaskMcpConnection},
@@ -30,6 +26,7 @@ use super::{
     local_host::LocalHost,
     protocol::v6::{HostActionRequest, TaskWorkerRow, WatchTasksEvent},
     sessions::SessionManager,
+    task_store_handoff::TaskLeases,
     worker_terminals::AgentWorkerTerminals,
 };
 
@@ -39,6 +36,7 @@ const CRASH_MARKER: &str = ".task-host-running";
 #[derive(Debug)]
 pub enum TaskHostStartError {
     Ownership(String),
+    LockBusy { message: String, desktop: bool },
     McpStartup(String),
 }
 
@@ -52,6 +50,7 @@ impl std::fmt::Display for TaskHostStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ownership(error) | Self::McpStartup(error) => f.write_str(error),
+            Self::LockBusy { message, .. } => f.write_str(message),
         }
     }
 }
@@ -63,9 +62,8 @@ pub struct AgentTaskHost {
     prs: Arc<gitterm_core::work::pr_watch::LivePrs>,
     commands: TaskControlSender,
     actions: mpsc::UnboundedSender<super::task_executor::ActionRequest>,
-    lock: Mutex<Option<Arc<StateLock>>>,
+    lock: Mutex<Option<Arc<TaskLeases>>>,
     marker: PathBuf,
-    store_revision: AtomicU64,
     local: Weak<LocalHost>,
     runtime: Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>,
     connection: Mutex<Option<TaskMcpConnection>>,
@@ -75,61 +73,58 @@ pub struct AgentTaskHost {
 }
 
 impl AgentTaskHost {
-    /// Called only after the switch is read. Busy/live ownership is a refusal,
-    /// never permission to reconcile a store somebody else may still write.
+    /// Busy/live ownership is a refusal. Both leases survive the worker barrier.
     pub fn start(
         root: &Path,
         agent_root: &Path,
         sessions: Arc<SessionManager>,
         local: &Arc<LocalHost>,
-    ) -> Result<Option<Arc<Self>>, TaskHostStartError> {
-        gitterm_core::state_lock::separate_agent_root(agent_root, root)
-            .map_err(|e| e.to_string())?;
-        let path = TaskStore::path_for_config_root(root);
-        refuse_live_launches(&TaskStore::load(&path).map_err(|e| e.to_string())?)?;
-        let Some(lock) = StateLock::try_acquire(root, TASK_LOCK_FILE).map_err(|e| e.to_string())?
-        else {
-            eprintln!("[agent] task ownership refused: task lock is busy");
-            return Ok(None);
-        };
-        // Re-read under the lock before any backup/reconciliation write.
-        refuse_live_launches(&TaskStore::load(&path).map_err(|e| e.to_string())?)?;
-        std::fs::create_dir_all(agent_root)
-            .map_err(|e| format!("create task agent directory: {e}"))?;
-        let config =
-            super::config::AgentConfigFile::load_from_path(&agent_root.join("config.json"))
-                .map_err(TaskHostStartError::McpStartup)?
-                .unwrap_or_default();
-        let (task, browser) = config
-            .mcp_addresses()
-            .map_err(TaskHostStartError::McpStartup)?;
-        #[cfg(test)]
-        let binds = if config.task_mcp_bind_addr.is_none() && config.browser_mcp_bind_addr.is_none()
-        {
-            (
-                gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
-                gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
-            )
-        } else {
-            (
+    ) -> Result<Arc<Self>, TaskHostStartError> {
+        let prepare_listeners = || {
+            let config =
+                super::config::AgentConfigFile::load_from_path(&agent_root.join("config.json"))
+                    .map_err(TaskHostStartError::McpStartup)?
+                    .unwrap_or_default();
+            let (task, browser) = config
+                .mcp_addresses()
+                .map_err(TaskHostStartError::McpStartup)?;
+            #[cfg(test)]
+            let binds =
+                if config.task_mcp_bind_addr.is_none() && config.browser_mcp_bind_addr.is_none() {
+                    (
+                        gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+                        gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+                    )
+                } else {
+                    (
+                        gitterm_core::loopback::ListenerBind::Addr(task),
+                        gitterm_core::loopback::ListenerBind::Addr(browser),
+                    )
+                };
+            #[cfg(not(test))]
+            let binds = (
                 gitterm_core::loopback::ListenerBind::Addr(task),
                 gitterm_core::loopback::ListenerBind::Addr(browser),
-            )
+            );
+            let bind = |kind, address: gitterm_core::loopback::ListenerBind| {
+                address.bind().map_err(|e| {
+                    TaskHostStartError::McpStartup(format!(
+                        "bind agent {kind} MCP {address:?}: {e}"
+                    ))
+                })
+            };
+            Ok((bind("task", binds.0)?, bind("browser", binds.1)?))
         };
-        #[cfg(not(test))]
-        let binds = (
-            gitterm_core::loopback::ListenerBind::Addr(task),
-            gitterm_core::loopback::ListenerBind::Addr(browser),
-        );
+        let (mut lock, mut store, (task_listener, browser_listener)) =
+            TaskLeases::open(root, agent_root, prepare_listeners, refuse_live_launches)?;
+        let recovery_notice = lock.recovery_notice.take();
+        let task_store_path = store.path().to_path_buf();
+        let wire_store_path = task_store_path
+            .to_str()
+            .ok_or_else(|| "Agent task store path is not UTF-8".to_string())?
+            .to_owned();
         let tokens = super::mcp_credentials::Tokens::load_or_create(agent_root)
             .map_err(TaskHostStartError::McpStartup)?;
-        let bind = |kind, address: gitterm_core::loopback::ListenerBind| {
-            address.bind().map_err(|e| {
-                TaskHostStartError::McpStartup(format!("bind agent {kind} MCP {address:?}: {e}"))
-            })
-        };
-        let task_listener = bind("task", binds.0)?;
-        let browser_listener = bind("browser", binds.1)?;
         let services = ServiceContext::production(root, format!("agent-{}", std::process::id()))
             .map_err(|e| e.to_string())?;
         let (commands, mut input) = command_channel();
@@ -159,34 +154,37 @@ impl AgentTaskHost {
                 "[agent] prior task host stopped uncleanly; reconciling without PID adoption"
             );
         }
-        if path
-            .try_exists()
-            .map_err(|e| format!("inspect tasks backup source: {e}"))?
-        {
-            let backup = agent_root.join(format!(
-                "tasks-{}-{}.json.bak",
-                chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ"),
-                uuid::Uuid::new_v4()
-            ));
-            let bytes =
-                std::fs::read(&path).map_err(|e| format!("read tasks backup source: {e}"))?;
-            super::local_host::atomic_write(&backup, &bytes)?;
-        }
+        lock.backup()?;
         // Publish before restore: a failed restore must retain recovery evidence.
         super::local_host::atomic_write(&marker, b"agent task host running\n")?;
-        let (store, _) = gitterm_core::task_host::load_task_store_for_startup(
-            path,
-            &chrono::Utc::now().to_rfc3339(),
-        )
-        .map_err(|e| e.to_string())?;
+        store
+            .reconcile_agent_after_restart(
+                &chrono::Utc::now().to_rfc3339(),
+                gitterm_core::worker_process::recorded_launch_is_live,
+            )
+            .map_err(|error| error.to_string())?;
+        let queue = if store
+            .tasks()
+            .iter()
+            .any(|task| task.lifecycle == gitterm_core::tasks::TaskLifecycle::Queued)
+        {
+            let settings = super::task_executor::read_settings(root)?;
+            gitterm_core::task_host::restore_task_launch_queue(&mut store, &settings.agent_presets)
+                .map_err(|error| format!("Restore queued workers: {error}"))?
+        } else {
+            Vec::new()
+        };
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
         let terminals = AgentWorkerTerminals::new(sessions);
+        let mut task_host = TaskHost::new(Some(store), services.as_ref().clone(), commands.clone());
+        task_host.restore_launch_queue(queue);
         let mut executor = Executor::new(
-            TaskHost::new(Some(store), services.as_ref().clone(), commands.clone()),
+            task_host,
             terminals,
             WorkerResultSink(AgentDeliverySink(Arc::downgrade(local))),
             callers.clone(),
-        );
+        )
+        .with_task_store_lock(lock.destination());
         executor.initialize_workers()?;
         #[cfg(not(test))]
         let pr_client: gitterm_core::work::pr_watch::ClientFactory =
@@ -198,11 +196,10 @@ impl AgentTaskHost {
         let pr_home = dirs::home_dir();
         #[cfg(test)]
         let pr_home = None;
-        let prs = Arc::new(gitterm_core::work::pr_watch::LivePrs::new(
-            services.clone(),
-            pr_home,
-            pr_client,
-        ));
+        let prs = Arc::new(
+            gitterm_core::work::pr_watch::LivePrs::new(services.clone(), pr_home, pr_client)
+                .with_task_store_path(task_store_path),
+        );
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
         let browser = super::browser_host::BrowserHost::start(
@@ -221,6 +218,8 @@ impl AgentTaskHost {
             revision: 1,
             workers: Vec::new(),
             pr_watch_json: None,
+            store_path: wire_store_path,
+            store_revision: 0,
         });
         let owner = Arc::new(Self {
             executor: executor.clone(),
@@ -229,7 +228,6 @@ impl AgentTaskHost {
             actions,
             lock: Mutex::new(Some(Arc::new(lock))),
             marker,
-            store_revision: AtomicU64::new(0),
             local: Arc::downgrade(local),
             runtime: Mutex::new(Vec::new()),
             connection: Mutex::new(Some(connection)),
@@ -245,6 +243,8 @@ impl AgentTaskHost {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
             let mut runs = super::task_executor::Runs::default();
+            let mut publishes = super::task_panel::Publishes::default();
+            let mut cleanups = super::task_panel::Cleanups::default();
             loop {
                 tokio::select! {
                     envelope = input.recv() => {
@@ -252,10 +252,20 @@ impl AgentTaskHost {
                         let mut exec = executor.lock().await;
                         super::task_executor::dispatch(&mut exec, envelope, &inputs, &mut runs).await;
                     }
-                    Some((action, reply)) = action_rx.recv() => {
+                    Some((action, conversation, reply)) = action_rx.recv() => {
                         let mut exec = executor.lock().await;
-                        let result = super::task_executor::action(&mut exec, action, &inputs, &mut runs).await;
-                        let _ = reply.send(result);
+                        use super::protocol::v6::host_action_request::Action;
+                        match action.action {
+                            Some(Action::PublishTask(action)) => publishes.start(&exec, action, reply),
+                            Some(Action::CleanupTaskWorktree(ref cleanup)) if publishes.busy(&cleanup.task_id) => {
+                                let _ = reply.send(Err("Wait for this task's publish to finish before cleaning up its worktree".into()));
+                            }
+                            Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply),
+                            _ => {
+                                let result = super::task_executor::action(&mut exec, action, conversation, &inputs, &mut runs).await;
+                                let _ = reply.send(result);
+                            }
+                        }
                     }
                     Some(state) = event_rx.recv() => {
                         let mut exec = executor.lock().await;
@@ -264,6 +274,14 @@ impl AgentTaskHost {
                     Some(event) = runs.events.recv() => {
                         let mut exec = executor.lock().await;
                         runs.event(&mut exec, event, &inputs).await;
+                    }
+                    Some(event) = publishes.next() => {
+                        let mut exec = executor.lock().await;
+                        publishes.finish(&mut exec, event);
+                    }
+                    Some(event) = cleanups.next() => {
+                        let mut exec = executor.lock().await;
+                        cleanups.finish(&mut exec, event, false);
                     }
                     _ = tick.tick() => {
                         let mut exec = executor.lock().await;
@@ -284,7 +302,25 @@ impl AgentTaskHost {
             // Also covers an owner dropped without the explicit clean barrier:
             // detached runtime drains accepted IO and reaps before unlocking.
             executor.lock().await.stop_effects();
-            runs.shutdown().await;
+            let drain_publishes = async {
+                let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Some(event) = publishes.next().await {
+                        let mut exec = executor.lock().await;
+                        publishes.finish(&mut exec, event);
+                    }
+                })
+                .await;
+                if drained.is_err() {
+                    publishes.stop_waiting();
+                }
+            };
+            let drain_cleanups = async {
+                while let Some(event) = cleanups.next().await {
+                    let mut exec = executor.lock().await;
+                    cleanups.finish(&mut exec, event, true);
+                }
+            };
+            tokio::join!(runs.shutdown(), drain_publishes, drain_cleanups);
             if let Err(error) = executor.lock().await.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
                 std::mem::forget(lock);
@@ -332,11 +368,18 @@ impl AgentTaskHost {
             token,
             callers,
         }));
-        Ok(Some(owner))
+        if let Some(notice) = recovery_notice {
+            local.set_task_recovery_notice(notice);
+        }
+        Ok(owner)
     }
 
     pub fn recordings_dir(&self) -> PathBuf {
         self.browser.recordings.clone()
+    }
+
+    pub(super) fn task_store_path(&self) -> PathBuf {
+        PathBuf::from(&self.snapshots.borrow().store_path)
     }
 
     pub async fn browser_ui(
@@ -422,20 +465,54 @@ impl AgentTaskHost {
     }
 
     pub async fn action(&self, request: HostActionRequest) -> Result<Value, String> {
-        if let Some(super::protocol::v6::host_action_request::Action::PrWatch(action)) =
-            &request.action
-        {
-            let command = serde_json::from_str(&action.command_json)
-                .map_err(|e| format!("Read PR watch command: {e}"))?;
-            let prs = self.prs.clone();
-            return tokio::task::spawn_blocking(move || prs.command(command))
+        use super::protocol::v6::host_action_request::Action;
+        match &request.action {
+            Some(Action::PrWatch(action)) => {
+                let command = serde_json::from_str(&action.command_json)
+                    .map_err(|e| format!("Read PR watch command: {e}"))?;
+                let prs = self.prs.clone();
+                return tokio::task::spawn_blocking(move || prs.command(command))
+                    .await
+                    .map_err(|e| format!("PR action worker: {e}"))?;
+            }
+            Some(Action::IndexOlderChats(_)) => {
+                let prs = self.prs.clone();
+                let local = self.local.upgrade().ok_or("Local chat host stopped")?;
+                return tokio::task::spawn_blocking(move || {
+                    let report = prs.index_older_chats(local.hosted_claude_sessions())?;
+                    serde_json::to_value(report).map_err(|e| format!("Encode backfill result: {e}"))
+                })
                 .await
-                .map_err(|e| format!("PR action worker: {e}"))?;
+                .map_err(|e| format!("Index older chats worker: {e}"))?;
+            }
+            _ => {}
         }
 
+        let conversation =
+            if let Some(super::protocol::v6::host_action_request::Action::ResumeTaskWorker(
+                action,
+            )) = &request.action
+            {
+                let home = dirs::home_dir().ok_or("worker resume requires a home directory")?;
+                let id = action.conversation_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let index = gitterm_core::find::shared_local_index(&home).refresh()?;
+                    Ok::<_, String>(index.entries.iter().find(|entry| entry.id == id).map(
+                        |entry| gitterm_core::task_commands::TaskConversationFact {
+                            chat_id: entry.id.clone(),
+                            cwd: entry.cwd.clone(),
+                            remote: false,
+                        },
+                    ))
+                })
+                .await
+                .map_err(|error| format!("Join task conversation lookup: {error}"))??
+            } else {
+                None
+            };
         let (reply, result) = tokio::sync::oneshot::channel();
         self.actions
-            .send((request, reply))
+            .send((request, conversation, reply))
             .map_err(|_| "task host stopped")?;
         result.await.map_err(|_| "task host stopped")?
     }
@@ -466,13 +543,13 @@ impl AgentTaskHost {
             })
             .collect();
         let revision = exec.host.store().as_ref().map_or(0, TaskStore::revision);
-        let changed = self.store_revision.swap(revision, Ordering::Relaxed) != revision;
         self.snapshots.send_if_modified(|snapshot| {
-            if snapshot.workers == workers && !changed {
+            if snapshot.workers == workers && snapshot.store_revision == revision {
                 false
             } else {
                 snapshot.revision += 1;
                 snapshot.workers = workers;
+                snapshot.store_revision = revision;
                 true
             }
         });
@@ -537,11 +614,36 @@ impl Drop for AgentTaskHost {
     }
 }
 
-fn refuse_live_launches(store: &TaskStore) -> Result<(), String> {
+pub(super) fn refuse_live_launches(
+    store: &TaskStore,
+    permit_delegate_recovery: bool,
+) -> Result<(), String> {
+    use gitterm_core::tasks::DelegationChild;
+    // A delegated session has a durable checkout fence during recovery.
+    // Other saved launches have no such fence and must already be drained.
+    let recovering: HashSet<_> = store
+        .delegations()
+        .iter()
+        .filter_map(|delegation| match &delegation.child {
+            DelegationChild::TaskSession {
+                task_id,
+                task_session_id: Some(session),
+                ..
+            } if permit_delegate_recovery
+                && (delegation.status.is_active() || delegation.worker_recovery_required) =>
+            {
+                Some((task_id.as_str(), session.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
     for task in store.tasks() {
         for session in &task.sessions {
+            if recovering.contains(&(task.task_id.as_str(), session.task_session_id.as_str())) {
+                continue;
+            }
             if let Some(identity) = &session.launch_identity {
-                let live = launch_is_live(identity)?;
+                let live = gitterm_core::worker_process::recorded_launch_is_live(identity)?;
                 if live {
                     return Err(format!(
                         "task ownership refused: live launch in task {}, session {}",
@@ -552,21 +654,6 @@ fn refuse_live_launches(store: &TaskStore) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn launch_is_live(identity: &gitterm_core::tasks::model::LaunchIdentity) -> Result<bool, String> {
-    Ok(
-        gitterm_core::worker_process::macos::recorded_launch_info(identity.pid)?
-            .is_some_and(|process| process.start_us.to_string() == identity.birth),
-    )
-}
-#[cfg(not(target_os = "macos"))]
-fn launch_is_live(identity: &gitterm_core::tasks::model::LaunchIdentity) -> Result<bool, String> {
-    Err(format!(
-        "cannot inspect prior launch identity {} on this platform",
-        identity.pid
-    ))
 }
 
 pub(super) struct AgentDeliverySink(pub(super) Weak<LocalHost>);
@@ -903,7 +990,6 @@ mod tests {
             Arc::new(SessionManager::default()),
             &local,
         )
-        .unwrap()
         .unwrap();
         let id = {
             let exec = owner.executor.lock().await;
@@ -953,9 +1039,12 @@ mod tests {
             WorkerState::Exited { .. }
         ));
         assert!(gitterm_core::worker_process::verify_identity(&identity).is_err());
-        assert!(StateLock::try_acquire(root.path(), TASK_LOCK_FILE)
-            .unwrap()
-            .is_some());
+        assert!(gitterm_core::state_lock::StateLock::try_acquire(
+            root.path(),
+            gitterm_core::state_lock::TASK_LOCK_FILE
+        )
+        .unwrap()
+        .is_some());
     }
 }
 

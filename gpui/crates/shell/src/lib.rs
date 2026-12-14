@@ -96,7 +96,6 @@ mod pane;
 mod park;
 pub mod park_sheet;
 pub mod phone;
-mod phone_host;
 mod plans_viewer;
 mod pr_confirm;
 mod pr_live;
@@ -584,7 +583,6 @@ impl Shell {
                     }
                 }
                 shell.refresh_saved_facts_if_catalog_changed(cx);
-                shell.sync_phone_workspaces(cx);
                 shell.sync_task_panes(cx);
                 cx.notify();
             },
@@ -747,7 +745,6 @@ impl Shell {
         subscriptions.push(cx.observe_self(|shell, cx| shell.sync_task_panes(cx)));
         subscriptions.push(cx.observe_self(|shell, cx| {
             shell.render_dirty = true;
-            shell.sync_phone_workspaces(cx);
             shell.sync_task_directories(cx);
             shell
                 .chrome
@@ -876,7 +873,6 @@ impl Shell {
             #[cfg(test)]
             dock_fixture: false,
         };
-        shell.sync_phone_workspaces(cx);
         cx.spawn_in(window, async move |shell, cx| {
             loop {
                 cx.background_executor()
@@ -5698,6 +5694,61 @@ impl Shell {
             );
         }
     }
+    fn change_routing_pin(
+        &mut self,
+        pin: Option<gitterm_core::plan_limits::RoutingPin>,
+        cx: &mut Context<Self>,
+    ) {
+        use gitterm_core::remote::client::{HostAction, SetRoutingPinAction};
+        if self.usage_input.pin_saving {
+            return;
+        }
+        self.usage_input.pin_error = None;
+        let Some(host) = cx
+            .try_global::<task_host::GpuiTaskHost>()
+            .map(|host| host.0.clone())
+        else {
+            self.usage_input.pin_error = Some("Routing host unavailable".into());
+            return;
+        };
+        if !host.read(cx).tasks_read_only() {
+            match host.update(cx, |host, cx| host.routing_pin_changed(pin, cx)) {
+                Some(file) => self.usage_input.plan_limits = file,
+                None => self.usage_input.pin_error = Some("Routing host unavailable".into()),
+            }
+            return;
+        }
+        let link = match host.read(cx).mirror_link() {
+            Ok(link) => link,
+            Err(error) => {
+                self.usage_input.pin_error = Some(format!("Could not save routing pin: {error}"));
+                return;
+            }
+        };
+        self.usage_input.pin_saving = true;
+        let job = cx.background_spawn(async move {
+            let pin_json = serde_json::to_string(&pin).map_err(|e| e.to_string())?;
+            let saved =
+                link.host_action(HostAction::SetRoutingPin(SetRoutingPinAction { pin_json }))?;
+            serde_json::from_value(saved).map_err(|e| format!("Read saved plan limits: {e}"))
+        });
+        cx.spawn(async move |shell, cx| {
+            let result = job.await;
+            _ = shell.update(cx, |shell, cx| {
+                shell.usage_input.pin_saving = false;
+                match result {
+                    Ok(saved) => shell.usage_input.plan_limits = saved,
+                    Err(error) => {
+                        shell.usage_input.pin_error =
+                            Some(format!("Could not save routing pin: {error}"))
+                    }
+                }
+                shell.sync_usage(cx);
+            });
+        })
+        .detach();
+    }
+
     fn usage_intent(&mut self, intent: usage::UsageIntent, cx: &mut Context<Self>) {
         use usage::UsageIntent as I;
         match intent {
@@ -5718,20 +5769,8 @@ impl Shell {
             I::PinChanged(pin) => {
                 if !crate::chat::policy::is_live(cx) {
                     self.preview_unavailable("Routing pin", cx);
-                } else if let Some(host) = cx
-                    .try_global::<task_host::GpuiTaskHost>()
-                    .map(|host| host.0.clone())
-                {
-                    if let Some(file) =
-                        host.update(cx, |host, cx| host.routing_pin_changed(pin, cx))
-                    {
-                        self.usage_input.plan_limits = file;
-                    }
                 } else {
-                    self.owner.update(cx, |owner, cx| {
-                        owner.error = Some("Routing pin: Live routing host unavailable".into());
-                        cx.notify();
-                    });
+                    self.change_routing_pin(pin, cx);
                 }
             }
         }
@@ -6498,12 +6537,6 @@ pub fn run(mode: launch::LaunchMode, folders: Vec<std::path::PathBuf>, sample: b
                     startup_failure::show(cx, &format!("start GPUI task host: {error:#}"));
                     return;
                 }
-            }
-            if let Some(services) = &chat_services
-                && let Err(error) =
-                    phone_host::Service::install(services.state_root().to_path_buf(), cx)
-            {
-                eprintln!("Phone access unavailable: {error}");
             }
             if let Some(services) = chat_services
                 && let Err(error) = chat::policy::install_live(services, cx)

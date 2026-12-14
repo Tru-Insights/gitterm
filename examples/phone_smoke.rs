@@ -222,20 +222,23 @@ async fn main() {
     std::env::set_var(TOKEN_ENV, &token);
     let agent_addr = free_port();
     let phone_addr = free_port();
-    tokio::spawn(server::serve(AgentServerConfig {
-        bind_addr: agent_addr,
-        auth_token: token.clone(),
-        store_dir: store.path().to_path_buf(),
-        agent_name: "phone-smoke".into(),
-        claude_chat_limits: Default::default(),
-        phone: Some(PhoneServerConfig {
-            app_config_root: None,
-            bind_addr: phone_addr,
-            store_dir: store.path().to_path_buf(),
-            required: true,
-            apns: None,
-        }),
-    }));
+    tokio::spawn(server::serve_at(
+        AgentServerConfig {
+            bind_addr: agent_addr,
+            auth_token: token.clone(),
+            store_dir: store.path().join("agent"),
+            agent_name: "phone-smoke".into(),
+            claude_chat_limits: Default::default(),
+            phone: Some(PhoneServerConfig {
+                app_config_root: None,
+                bind_addr: phone_addr,
+                store_dir: store.path().join("agent"),
+                required: true,
+                apns: None,
+            }),
+        },
+        store.path().join("desktop"),
+    ));
     let backend = RemoteAgentBackend::new(RemoteAgentClientConfig {
         remote_id: "phone-smoke".into(),
         name: "phone-smoke".into(),

@@ -22,7 +22,7 @@ pub mod state;
 #[cfg(feature = "runtime")]
 pub mod token;
 
-#[cfg(feature = "runtime")]
+#[cfg(any(feature = "agent-host", all(test, feature = "runtime")))]
 pub mod phone;
 
 #[cfg(feature = "runtime")]

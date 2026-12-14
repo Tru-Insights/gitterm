@@ -1,0 +1,41 @@
+#!/bin/bash
+# Use the shipped GPUI features, then enable the host APIs as a control.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+fixture=(--manifest-path gpui/Cargo.toml --locked -p gitterm-gpui --example agent_host_boundary)
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+scripts/cargo.sh check "${fixture[@]}"
+
+reject_host_apis() {
+    local probe=$1
+    shift
+    if scripts/cargo.sh rustc "${fixture[@]}" -- --cfg "$probe" >"$log" 2>&1; then
+        echo "GPUI can compile agent-only host APIs ($probe)" >&2
+        exit 1
+    fi
+    for diagnostic in "$@"; do
+        if ! grep -Fq "$diagnostic" "$log"; then
+            cat "$log" >&2
+            exit 1
+        fi
+    done
+}
+
+reject_host_apis gitterm_compile_host_imports \
+    'no `prepare_scoped_with_token` in `browser_mcp`' \
+    'could not find `phone` in `remote`' 'could not find `exec` in `task_host`' \
+    'no `prepare_listener` in `task_mcp`'
+# Rust stops before checking inherent methods when another import fails.
+reject_host_apis gitterm_compile_pr_host_import \
+    'error[E0599]' 'named `new` found for struct `LivePrs`'
+reject_host_apis gitterm_compile_task_constructor \
+    'error[E0599]' 'named `new` found for struct `TaskHost`'
+reject_host_apis gitterm_compile_worker_constructor \
+    'error[E0599]' 'named `new` found for struct `WorkerProcess`'
+reject_host_apis gitterm_compile_writable_store \
+    'error[E0599]' 'named `load` found for struct `TaskStore`'
+scripts/cargo.sh rustc "${fixture[@]}" --features gitterm-browser/agent-host -- \
+    --cfg gitterm_compile_host_imports --cfg gitterm_compile_pr_host_import \
+    --cfg gitterm_compile_task_constructor --cfg gitterm_compile_worker_constructor \
+    --cfg gitterm_compile_writable_store

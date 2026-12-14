@@ -2622,6 +2622,7 @@ name = "gitterm-gpui"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "gitterm-browser",
  "gitterm-core",
  "gitterm-gpui-chat",
  "gitterm-gpui-review",

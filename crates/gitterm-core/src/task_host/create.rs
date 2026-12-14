@@ -74,6 +74,65 @@ pub fn canonical_task_workspace_directory(store: Option<&TaskStore>, directory: 
     canonical
 }
 
+pub fn task_workspace_gh_account(
+    root: &Path,
+    store: &crate::tasks::TaskStore,
+    task_id: &str,
+) -> Result<Option<String>, String> {
+    let task = store
+        .get(task_id)
+        .ok_or("Task is no longer in the task store")?;
+    let path = root.join("workspaces.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "read task workspace environment {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    let mut file: crate::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    file.normalize_repos();
+    let main = (task
+        .repository
+        .common_dir
+        .file_name()
+        .is_some_and(|n| n == ".git"))
+    .then(|| task.repository.common_dir.parent().map(Path::to_path_buf))
+    .flatten();
+    let workspace = file.workspaces.iter().find(|workspace| {
+        let crate::tasks::WorkspaceLocationIdentity::Local { directory } = &task.workspace.location
+        else {
+            return false;
+        };
+        let directory =
+            crate::task_host::canonical_task_workspace_directory(Some(store), directory);
+        let root = match &workspace.location {
+            Some(crate::remote::config::WorkspaceLocationConfig::Local { root }) => Path::new(root),
+            Some(crate::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }) => {
+                return false
+            }
+            None if workspace.is_legacy_remote() => return false,
+            None => Path::new(workspace.home_dir()),
+        };
+        let same = |path: &Path| {
+            directory == std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        same(root) || same(Path::new(&workspace.dir))
+    });
+    let Some(workspace) = workspace else {
+        return Ok(None);
+    };
+    Ok(file
+        .workspace_env(&workspace.name, main.as_deref())
+        .remove(crate::gh_identity::GH_ACCOUNT_ENV_KEY)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
 /// What a create prepares: everything but the pending launch's frontend state.
 #[derive(Debug, Clone)]
 pub struct AssembledTaskCreate {

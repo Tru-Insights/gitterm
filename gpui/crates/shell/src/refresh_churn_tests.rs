@@ -228,6 +228,7 @@ fn refresh_churn_child() {
             },
             time_limit_reached_at: None,
             time_limit_deadline_unix_ms: None,
+            worker_recovery_required: false,
         });
     }
     std::fs::write(
@@ -344,6 +345,7 @@ fn refresh_churn_child() {
     assert!(
         crate::workspace_config::sync_index_repos(
             &desktop,
+            &TaskSource::iced(desktop.root()),
             &indexed,
             &[crate::workspace_config::SavedWorkspaceTarget::of(saved)]
         )

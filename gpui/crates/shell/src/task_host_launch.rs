@@ -715,6 +715,9 @@ impl TaskHostOwner {
         };
         let owner = cx.weak_entity();
         let needs_input = Arc::new(AtomicBool::new(false));
+        #[cfg(not(test))]
+        let process: Option<gitterm_core::worker_process::WorkerProcess> = None;
+        #[cfg(test)]
         let process = if self.is_live() && launched_agent {
             match gitterm_core::worker_process::WorkerProcess::new() {
                 Ok(process) => Some(process),
@@ -1643,6 +1646,9 @@ impl TaskHostOwner {
             targets.push(worktree);
         }
         let authorized = self.authorize_process("Launch session", &targets)?;
+        #[cfg(not(test))]
+        let process: Option<gitterm_core::worker_process::WorkerProcess> = None;
+        #[cfg(test)]
         let process = (task.is_some() && command.is_some())
             .then(gitterm_core::worker_process::WorkerProcess::new)
             .transpose()?;
@@ -2850,25 +2856,7 @@ fn is_gpui_codex_notify(value: &str, task_id: &str, session_id: &str) -> bool {
     })
 }
 
-/// Iced's `claude_session_exists`, under the fixture child's Claude
-/// `projects` dir instead of ~/.claude: Claude writes
-/// `<projects>/<cwd-slug>/<id>.jsonl` on the first message. An id that is
-/// not a plain name never names a file.
-pub(super) fn claude_transcript_exists(projects: &Path, session_id: &str) -> bool {
-    if session_id.is_empty()
-        || !session_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return false;
-    }
-    let file = format!("{session_id}.jsonl");
-    std::fs::read_dir(projects).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|entry| entry.path().join(&file).is_file())
-    })
-}
+pub(super) use gitterm_core::task_host::claude_transcript_exists;
 
 /// Iced's `preset_conversation_backend`.
 pub(super) fn preset_backend(name: &str, command: &str) -> Option<HarnessConversationBackend> {
@@ -3011,52 +2999,11 @@ impl TaskHostOwner {
     }
 }
 
-/// Iced main.rs:4411/20817: restore oldest queued tasks, fail missing presets.
 pub(super) fn restore_task_launch_queue(host: &mut TaskHost, config: &Path) -> Result<()> {
-    let presets = crate::workspace_config::load_iced_settings_from(config).agent_presets;
+    let settings = crate::workspace_config::load_iced_settings_from(config);
     let store = host.store_mut().as_mut().context(STORE_UNAVAILABLE)?;
-    if !presets.iter().any(|preset| preset.name == "Gemini") {
-        store.migrate_queued_gemini_presets()?;
-    }
-    let mut queued: Vec<_> = store
-        .tasks()
-        .iter()
-        .filter(|task| task.lifecycle == TaskLifecycle::Queued)
-        .map(|task| {
-            (
-                task.task_id.clone(),
-                task.updated_at.clone(),
-                task.harness.clone(),
-            )
-        })
-        .collect();
-    queued.sort_by(|a, b| a.1.cmp(&b.1));
-    let mut launches = Vec::new();
-    for (task_id, _, harness) in queued {
-        let index = match harness.as_ref().map(|harness| &harness.kind) {
-            Some(HarnessKind::TerminalPreset { preset_name }) => presets.iter()
-                .position(|preset| &preset.name == preset_name)
-                .ok_or_else(|| format!("Queued task agent preset {preset_name:?} is unavailable; select an agent to restart it")),
-            _ => Err("Queued task has no supported terminal preset; select an agent to restart it".into()),
-        };
-        match index {
-            Ok(index) => launches.push(gitterm_core::task_host::QueuedTaskLaunch {
-                task_id,
-                preset_idx: Some(index),
-                origin: TaskLaunchOrigin::Agent,
-                user_model_choice: false,
-            }),
-            Err(error) => {
-                store.record_lifecycle_signal(
-                    &task_id,
-                    TaskLifecycle::Failed,
-                    Some(error),
-                    &chrono::Utc::now().to_rfc3339(),
-                )?;
-            }
-        }
-    }
-    host.restore_launch_queue(launches);
+    let queue = gitterm_core::task_host::restore_task_launch_queue(store, &settings.agent_presets)?;
+    host.restore_launch_queue(queue);
     Ok(())
 }
 
