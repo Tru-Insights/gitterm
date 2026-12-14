@@ -167,6 +167,7 @@ for line in sys.stdin:
         tasks: None,
         task_host_error: String::new(),
         preview_session: None,
+        desktop: None,
         summary_reads: Arc::default(),
     }
     .with_local_host(&agent, "own-token".into())

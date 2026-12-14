@@ -1,0 +1,795 @@
+//! Device identity part 1 regressions (design: regression tests 1-3 for
+//! admission, plus the old-client contract). Each denial has a positive
+//! control on the same agent so a missing route cannot pass.
+
+use super::*;
+use crate::agentd::protocol::v6::desktop_identity_client::DesktopIdentityClient;
+use crate::agentd::protocol::v6::git_term_agent_client::GitTermAgentClient;
+use crate::agentd::protocol::v6::{
+    BrowserUiRequest, EnrollDeviceRequest, HandshakeRequest, InitializeInstallationRequest,
+    ListRecoverableDevicesRequest, RebindDeviceRequest, RevokeDeviceRequest, RotateDeviceRequest,
+    WatchDeviceRequest,
+};
+use crate::agentd::server::{GitTermAgentService, PROTOCOL_VERSION};
+use gitterm_core::remote::local_owner::{
+    self, device_proof, DESKTOP_IDENTITY_CAPABILITY, DESKTOP_IDENTITY_SETUP_CAPABILITY,
+    DEVICE_METADATA,
+};
+use std::net::SocketAddr;
+use tonic::transport::Channel;
+use tonic::Request;
+
+const TOKEN: &str = "owner-token-fixture-0123456789";
+
+fn owner() -> OwnerProof {
+    OwnerProof::from_local_owner_connection()
+}
+
+fn identity(root: &Path, os: &Arc<MemoryBinding>) -> Arc<DesktopIdentity> {
+    DesktopIdentity::new(root, os.clone() as Arc<dyn OsBinding>)
+}
+
+fn installation(identity: &DesktopIdentity) -> String {
+    match identity.status() {
+        InstallationStatus::Verified(id) => id,
+        other => panic!("installation not verified: {other:?}"),
+    }
+}
+
+fn enroll(identity: &DesktopIdentity, request: &str, secret: [u8; 32]) -> DeviceReceipt {
+    identity
+        .enroll(&owner(), request, &secret, "laptop")
+        .unwrap()
+}
+
+fn proof(receipt: &DeviceReceipt, secret: [u8; 32]) -> String {
+    device_proof(&receipt.device_id, &secret)
+}
+
+#[test]
+fn lost_enrollment_reply_retried_with_same_request_gets_the_same_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let first = enroll(&identity, "req-1", [1; 32]);
+    assert_eq!(first.generation, 1);
+    assert_eq!(first.installation_id, installation(&identity));
+    // The reply was lost: the same request and secret return the same ID.
+    assert_eq!(enroll(&identity, "req-1", [1; 32]), first);
+    // After a restart too (receipts are durable).
+    let restarted = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    assert_eq!(enroll(&restarted, "req-1", [1; 32]), first);
+    // Without the pending secret the retry learns nothing.
+    let status = restarted
+        .enroll(&owner(), "req-1", &[2; 32], "laptop")
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::AlreadyExists);
+    // A second device is a separate request and a separate ID.
+    let second = enroll(&restarted, "req-2", [2; 32]);
+    assert_ne!(second.device_id, first.device_id);
+    // A duplicate credential is refused.
+    let status = restarted
+        .enroll(&owner(), "req-3", &[2; 32], "")
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::AlreadyExists);
+    // Revocation is rechecked before any receipt is returned.
+    restarted
+        .revoke(&owner(), Some(&proof(&second, [2; 32])), &first.device_id)
+        .unwrap();
+    let status = restarted
+        .enroll(&owner(), "req-1", &[1; 32], "laptop")
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+}
+
+#[test]
+fn device_proofs_select_only_their_own_record() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let a = enroll(&identity, "a", [1; 32]);
+    let b = enroll(&identity, "b", [2; 32]);
+    assert_eq!(
+        identity
+            .authenticate(Some(&proof(&a, [1; 32])))
+            .unwrap()
+            .device_id,
+        a.device_id
+    );
+    for bad in [
+        None,
+        Some(a.device_id.clone()),                  // a bare ID
+        Some(device_proof(&a.device_id, &[2; 32])), // another device's secret
+        Some(device_proof(&b.device_id, &[1; 32])), // a cross-device selector
+        Some(format!("Bearer {TOKEN}")),            // the owner/shared bearer
+    ] {
+        let status = identity.authenticate(bad.as_deref()).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unauthenticated, "{bad:?}");
+    }
+}
+
+#[test]
+fn revoked_device_is_refused_and_stays_refused_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let admin = enroll(&identity, "admin", [9; 32]);
+    let target = enroll(&identity, "target", [1; 32]);
+    let target_proof = proof(&target, [1; 32]);
+    let (_, mut signal) = identity.watch(Some(&target_proof)).unwrap();
+    assert!(identity
+        .revoke(&owner(), Some(&proof(&admin, [9; 32])), &target.device_id)
+        .unwrap());
+    // Its open stream sees the revocation, and its next request is refused.
+    assert!(signal.has_changed().unwrap());
+    assert!(signal.borrow_and_update().revoked);
+    assert_eq!(
+        identity
+            .authenticate(Some(&target_proof))
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    assert!(identity.watch(Some(&target_proof)).is_err());
+    let restarted = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    assert!(restarted.authenticate(Some(&target_proof)).is_err());
+    // Positive control: the other device still works.
+    assert!(restarted
+        .authenticate(Some(&proof(&admin, [9; 32])))
+        .is_ok());
+    // Revoke needs a device proof as well as the owner proof.
+    let status = restarted
+        .revoke(&owner(), None, &admin.device_id)
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+}
+
+#[test]
+fn failed_durable_revoke_denies_now_and_is_retried_until_saved() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let admin = enroll(&identity, "admin", [9; 32]);
+    let target = enroll(&identity, "target", [1; 32]);
+    let admin_proof = proof(&admin, [9; 32]);
+    identity.set_fail_writes(true);
+    let status = identity
+        .revoke(&owner(), Some(&admin_proof), &target.device_id)
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(status.message().contains("revoke it again"));
+    // Denied in the running service at once.
+    assert!(identity
+        .authenticate(Some(&proof(&target, [1; 32])))
+        .is_err());
+    // Not yet durable: a restart now would forget it.
+    let unsaved = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    assert!(unsaved.authenticate(Some(&proof(&target, [1; 32]))).is_ok());
+    // A retry while storage still fails keeps reporting it.
+    assert!(identity
+        .revoke(&owner(), Some(&admin_proof), &target.device_id)
+        .is_err());
+    identity.set_fail_writes(false);
+    assert!(identity
+        .revoke(&owner(), Some(&admin_proof), &target.device_id)
+        .unwrap());
+    let restarted = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    assert!(restarted
+        .authenticate(Some(&proof(&target, [1; 32])))
+        .is_err());
+    // Already durable: a further revoke is a no-op.
+    assert!(!restarted
+        .revoke(&owner(), Some(&admin_proof), &target.device_id)
+        .unwrap());
+}
+
+#[test]
+fn rotation_with_a_lost_reply_keeps_the_id_and_ends_the_old_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let device = enroll(&identity, "enroll", [1; 32]);
+    let old = proof(&device, [1; 32]);
+    let (_, mut signal) = identity.watch(Some(&old)).unwrap();
+    let rotated = identity.rotate(Some(&old), "rot-1", &[2; 32]).unwrap();
+    assert_eq!(rotated.device_id, device.device_id);
+    assert_eq!(rotated.generation, 2);
+    assert_eq!(signal.borrow_and_update().generation, 2);
+    // The reply was lost: the old proof no longer works, the new one
+    // retrieves the same receipt.
+    assert!(identity.rotate(Some(&old), "rot-1", &[2; 32]).is_err());
+    let new = proof(&device, [2; 32]);
+    assert_eq!(
+        identity.rotate(Some(&new), "rot-1", &[2; 32]).unwrap(),
+        rotated
+    );
+    assert!(identity.authenticate(Some(&old)).is_err());
+    assert_eq!(identity.authenticate(Some(&new)).unwrap().generation, 2);
+}
+
+#[test]
+fn owner_rebind_after_credential_loss_has_one_winner_and_survives_retries() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let device = enroll(&identity, "enroll", [1; 32]);
+    // The credential is lost (Keychain reset, re-signed app).
+    let listed = identity.list_recoverable(&owner()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, "active");
+    let generation = listed[0].generation;
+    let won = identity
+        .rebind(
+            &owner(),
+            "rb-1",
+            &device.device_id,
+            generation,
+            &[2; 32],
+            "",
+        )
+        .unwrap();
+    assert_eq!(won.device_id, device.device_id);
+    // A concurrent attempt from the same listing loses.
+    let lost = identity
+        .rebind(
+            &owner(),
+            "rb-2",
+            &device.device_id,
+            generation,
+            &[3; 32],
+            "",
+        )
+        .unwrap_err();
+    assert_eq!(lost.code(), tonic::Code::Aborted);
+    // The winner's lost reply is retrieved with its own secret only.
+    assert_eq!(
+        identity
+            .rebind(
+                &owner(),
+                "rb-1",
+                &device.device_id,
+                generation,
+                &[2; 32],
+                ""
+            )
+            .unwrap(),
+        won
+    );
+    assert!(identity
+        .rebind(
+            &owner(),
+            "rb-1",
+            &device.device_id,
+            generation,
+            &[3; 32],
+            ""
+        )
+        .is_err());
+    assert!(identity
+        .authenticate(Some(&proof(&device, [1; 32])))
+        .is_err());
+    assert!(identity
+        .authenticate(Some(&proof(&device, [2; 32])))
+        .is_ok());
+    // A plain enrollment stays available and gets its own record.
+    let fresh = enroll(&identity, "fresh", [4; 32]);
+    assert_ne!(fresh.device_id, device.device_id);
+}
+
+#[test]
+fn copied_root_loses_desktop_admission_until_fresh_setup() {
+    let original = tempfile::tempdir().unwrap();
+    let host = Arc::new(MemoryBinding::default());
+    let identity = identity(original.path(), &host);
+    let first_id = installation(&identity);
+    let device = enroll(&identity, "enroll", [1; 32]);
+    let device_proof = proof(&device, [1; 32]);
+    // An already-paired phone, under the existing registry contract.
+    let phones = crate::agentd::phones::PhoneRegistry::load(original.path()).unwrap();
+    let code = phones
+        .create_pairing("phone", crate::agentd::phones::PhoneScope::View)
+        .unwrap();
+    let paired = phones.redeem(&code.code).unwrap();
+
+    let copy_root = |into: &Path| {
+        for name in [INSTALLATION_FILE, DEVICES_FILE, "phones.json"] {
+            std::fs::copy(original.path().join(name), into.join(name)).unwrap();
+        }
+    };
+    // A second root on the same host, and the same root on another host.
+    let same_host = tempfile::tempdir().unwrap();
+    copy_root(same_host.path());
+    let other_host = tempfile::tempdir().unwrap();
+    copy_root(other_host.path());
+    for (root, os) in [
+        (same_host.path(), host.clone()),
+        (other_host.path(), Arc::new(MemoryBinding::default())),
+    ] {
+        let copy = super::DesktopIdentity::new(root, os.clone() as Arc<dyn OsBinding>);
+        assert_eq!(copy.status(), InstallationStatus::SetupRequired);
+        assert_eq!(
+            copy.authenticate(Some(&device_proof)).unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(copy.enroll(&owner(), "x", &[5; 32], "").is_err());
+        // The phone keeps its ID, token and scope on the copied registry.
+        let copied_phones = crate::agentd::phones::PhoneRegistry::load(root).unwrap();
+        let phone = copied_phones.authenticate(&paired.token).unwrap();
+        assert_eq!(phone.id, paired.phone.id);
+        assert_eq!(phone.scope, paired.phone.scope);
+
+        // Explicit setup: a new ID, the old proof denied, the old device
+        // recoverable only by owner-approved rebind to a fresh ID.
+        let (new_id, quarantined) = copy.initialize(&owner()).unwrap();
+        assert_ne!(new_id, first_id);
+        assert_eq!(quarantined, 1);
+        assert_eq!(copy.status(), InstallationStatus::Verified(new_id.clone()));
+        assert!(copy.authenticate(Some(&device_proof)).is_err());
+        let listed = copy.list_recoverable(&owner()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, "quarantined");
+        let recovered = copy
+            .rebind(&owner(), "rb", &device.device_id, 0, &[6; 32], "")
+            .unwrap();
+        assert_ne!(recovered.device_id, device.device_id);
+        assert_eq!(recovered.installation_id, new_id);
+        let second = copy
+            .rebind(&owner(), "rb-again", &device.device_id, 0, &[7; 32], "")
+            .unwrap_err();
+        assert_eq!(second.code(), tonic::Code::Aborted);
+        // Phone revocation still behaves as shipped.
+        assert!(copied_phones.revoke(&paired.phone.id).unwrap());
+        assert!(copied_phones.authenticate(&paired.token).is_none());
+    }
+    // The original, still holding its binding, keeps its identity.
+    let restored = super::DesktopIdentity::new(original.path(), host.clone() as Arc<dyn OsBinding>);
+    assert_eq!(installation(&restored), first_id);
+    assert!(restored.authenticate(Some(&device_proof)).is_ok());
+    assert_eq!(
+        restored.initialize(&owner()).unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+}
+
+#[test]
+fn transient_credential_store_error_leaves_admission_unavailable_then_retries() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let first = installation(&identity(root.path(), &os));
+    os.fail_reads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let identity = identity(root.path(), &os);
+    assert_eq!(identity.status(), InstallationStatus::Unavailable);
+    assert_eq!(
+        identity
+            .enroll(&owner(), "r", &[1; 32], "")
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+    os.fail_reads
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(identity.status(), InstallationStatus::Verified(first));
+}
+
+#[test]
+fn unknown_store_fields_round_trip_and_verifiers_stay_private() {
+    let root = tempfile::tempdir().unwrap();
+    let os = Arc::new(MemoryBinding::default());
+    let identity = identity(root.path(), &os);
+    let device = enroll(&identity, "r", [1; 32]);
+    let path = root.path().join(DEVICES_FILE);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    value["future_root"] = serde_json::json!(1);
+    value["devices"][0]["future_device"] = serde_json::json!("kept");
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let restarted = super::DesktopIdentity::new(root.path(), os.clone() as Arc<dyn OsBinding>);
+    restarted
+        .rotate(Some(&proof(&device, [1; 32])), "rot", &[2; 32])
+        .unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["future_root"], 1);
+    assert_eq!(saved["devices"][0]["future_device"], "kept");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    // No response carries a verifier or secret.
+    let listed = format!("{:?}", restarted.list_recoverable(&owner()).unwrap());
+    assert!(!listed.contains(saved["devices"][0]["verifier"].as_str().unwrap()));
+}
+
+// --- End to end over the real listeners ---
+
+struct Agent {
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    local_owner: SocketAddr,
+    legacy: SocketAddr,
+}
+
+async fn agent(os: &Arc<MemoryBinding>) -> Agent {
+    let records = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config.path().join("workspaces.json"),
+        r#"{"active_workspace":0,"workspaces":[]}"#,
+    )
+    .unwrap();
+    let identity = super::DesktopIdentity::new(records.path(), os.clone() as Arc<dyn OsBinding>);
+    let service = GitTermAgentService::new("fixture".into())
+        .with_workspace_config_root(config.path().to_path_buf())
+        .with_local_host(records.path(), TOKEN.into())
+        .unwrap()
+        .with_desktop_identity(identity.clone());
+    let listener = crate::agentd::local_owner_server::bind(records.path())
+        .await
+        .unwrap();
+    let local_owner: SocketAddr =
+        std::fs::read_to_string(records.path().join(local_owner::ADDRESS_FILE))
+            .unwrap()
+            .parse()
+            .unwrap();
+    tokio::spawn(crate::agentd::local_owner_server::serve(
+        service.clone(),
+        identity,
+        Arc::new(TOKEN.into()),
+        listener,
+    ));
+    // The legacy listener exactly as `serve` runs it.
+    let legacy = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap()
+    };
+    tokio::spawn(crate::agentd::server::serve_address(
+        service,
+        Arc::new("shared-bearer".into()),
+        Arc::new(TOKEN.into()),
+        legacy,
+    ));
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(legacy).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Agent {
+        _dirs: (records, config),
+        local_owner,
+        legacy,
+    }
+}
+
+fn with_device<T>(message: T, proof: &str) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert(DEVICE_METADATA, proof.parse().unwrap());
+    request
+}
+
+fn with_bearer<T>(message: T, token: &str) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+fn handshake_request() -> HandshakeRequest {
+    HandshakeRequest {
+        client_name: "test".into(),
+        client_version: "0".into(),
+        protocol_version: PROTOCOL_VERSION,
+    }
+}
+
+async fn owner_channel(agent: &Agent) -> Channel {
+    local_owner::channel(agent.local_owner, TOKEN.into(), None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn old_client_without_enrollment_keeps_v6_behaviour() {
+    let os = Arc::new(MemoryBinding::default());
+    let agent = agent(&os).await;
+    let legacy = tonic::transport::Endpoint::from_shared(format!("http://{}", agent.legacy))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut old = GitTermAgentClient::new(legacy.clone());
+    let handshake = old
+        .handshake(with_bearer(handshake_request(), TOKEN))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(handshake.installation_id.is_empty());
+    assert!(!handshake
+        .capabilities
+        .iter()
+        .any(|c| c.starts_with("desktop_identity")));
+    // Owner operations still pass the legacy owner check: the browser host
+    // is simply not installed (PermissionDenied would mean refused).
+    let owner_op = old
+        .browser_ui(with_bearer(BrowserUiRequest::default(), TOKEN))
+        .await
+        .unwrap_err();
+    assert_eq!(owner_op.code(), tonic::Code::Unimplemented);
+    // The shared bearer is admitted but is not the local owner.
+    let shared = old
+        .browser_ui(with_bearer(BrowserUiRequest::default(), "shared-bearer"))
+        .await
+        .unwrap_err();
+    assert_eq!(shared.code(), tonic::Code::PermissionDenied);
+    // Desktop identity is not served on the legacy listener at all, and no
+    // Keychain binding was made for an old client.
+    let enrolled = DesktopIdentityClient::new(legacy)
+        .enroll_device(with_bearer(
+            EnrollDeviceRequest {
+                request_id: "r".into(),
+                secret: vec![1; 32],
+                label: String::new(),
+            },
+            TOKEN,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(enrolled.code(), tonic::Code::Unimplemented);
+    assert!(os.items.lock().unwrap().is_empty());
+
+    // Positive control: the new client on the local-owner listener sees the
+    // installation and the capability, and the same owner operation.
+    let mut new = GitTermAgentClient::new(owner_channel(&agent).await);
+    let handshake = new
+        .handshake(handshake_request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!handshake.installation_id.is_empty());
+    assert!(handshake
+        .capabilities
+        .iter()
+        .any(|c| c == DESKTOP_IDENTITY_CAPABILITY));
+    assert_eq!(
+        new.browser_ui(BrowserUiRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unimplemented
+    );
+}
+
+#[tokio::test]
+async fn local_owner_listener_refuses_a_wrong_token_and_plain_grpc() {
+    let os = Arc::new(MemoryBinding::default());
+    let agent = agent(&os).await;
+    assert!(
+        local_owner::channel(agent.local_owner, "guessed".into(), None)
+            .await
+            .is_err()
+    );
+    let plain = tonic::transport::Endpoint::from_shared(format!("http://{}", agent.local_owner))
+        .unwrap()
+        .connect()
+        .await;
+    if let Ok(plain) = plain {
+        assert!(GitTermAgentClient::new(plain)
+            .handshake(with_bearer(handshake_request(), TOKEN))
+            .await
+            .is_err());
+    }
+    // Positive control.
+    assert!(GitTermAgentClient::new(owner_channel(&agent).await)
+        .handshake(handshake_request())
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn revoked_device_stream_ends_and_next_request_is_refused_end_to_end() {
+    let os = Arc::new(MemoryBinding::default());
+    let agent = agent(&os).await;
+    let channel = owner_channel(&agent).await;
+    let mut client = DesktopIdentityClient::new(channel);
+    let enroll = |request_id: &str, secret: u8| EnrollDeviceRequest {
+        request_id: request_id.into(),
+        secret: vec![secret; 32],
+        label: "laptop".into(),
+    };
+    let admin = client
+        .enroll_device(enroll("admin", 9))
+        .await
+        .unwrap()
+        .into_inner();
+    let target = client
+        .enroll_device(enroll("target", 1))
+        .await
+        .unwrap()
+        .into_inner();
+    // A lost reply retried end to end returns the same receipt.
+    assert_eq!(
+        client
+            .enroll_device(enroll("target", 1))
+            .await
+            .unwrap()
+            .into_inner(),
+        target
+    );
+    let target_proof = device_proof(&target.device_id, &[1; 32]);
+    // An owner-token-only caller has no device stream.
+    assert_eq!(
+        client
+            .watch_device(WatchDeviceRequest {})
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let mut stream = client
+        .watch_device(with_device(WatchDeviceRequest {}, &target_proof))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = stream.message().await.unwrap().unwrap();
+    assert_eq!(first.device_id, target.device_id);
+    let revoked = client
+        .revoke_device(with_device(
+            RevokeDeviceRequest {
+                device_id: target.device_id.clone(),
+            },
+            &device_proof(&admin.device_id, &[9; 32]),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(revoked.revoked);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), stream.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(ended.code(), tonic::Code::Unauthenticated);
+    for status in [
+        client
+            .watch_device(with_device(WatchDeviceRequest {}, &target_proof))
+            .await
+            .unwrap_err(),
+        client
+            .rotate_device(with_device(
+                RotateDeviceRequest {
+                    request_id: "rot".into(),
+                    new_secret: vec![3; 32],
+                },
+                &target_proof,
+            ))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    }
+    // Positive control: the admin device's stream still opens.
+    assert!(client
+        .watch_device(with_device(
+            WatchDeviceRequest {},
+            &device_proof(&admin.device_id, &[9; 32])
+        ))
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn copied_root_handshake_requires_setup_then_advertises_a_new_installation() {
+    // An agent on a root whose installation file is bound nowhere: copied
+    // from another host, or restored without its OS binding.
+    let copy = tempfile::tempdir().unwrap();
+    let other_host = Arc::new(MemoryBinding::default());
+    let identity =
+        super::DesktopIdentity::new(copy.path(), other_host.clone() as Arc<dyn OsBinding>);
+    // Seed the copy with an installation file bound nowhere.
+    std::fs::write(
+        copy.path().join(INSTALLATION_FILE),
+        r#"{"version":1,"installation_id":"copied","created_unix_secs":1}"#,
+    )
+    .unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let service = GitTermAgentService::new("copy".into())
+        .with_workspace_config_root(config.path().to_path_buf())
+        .with_local_host(copy.path(), TOKEN.into())
+        .unwrap()
+        .with_desktop_identity(identity.clone());
+    let listener = crate::agentd::local_owner_server::bind(copy.path())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(crate::agentd::local_owner_server::serve(
+        service,
+        identity,
+        Arc::new(TOKEN.into()),
+        listener,
+    ));
+    let channel = local_owner::channel(address, TOKEN.into(), None)
+        .await
+        .unwrap();
+    let handshake = GitTermAgentClient::new(channel.clone())
+        .handshake(handshake_request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(handshake.installation_id.is_empty());
+    assert!(handshake
+        .capabilities
+        .iter()
+        .any(|c| c == DESKTOP_IDENTITY_SETUP_CAPABILITY));
+    let mut client = DesktopIdentityClient::new(channel);
+    assert_eq!(
+        client
+            .enroll_device(EnrollDeviceRequest {
+                request_id: "r".into(),
+                secret: vec![1; 32],
+                label: String::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    let initialized = client
+        .initialize_installation(InitializeInstallationRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(initialized.installation_id, "copied");
+    // A client that saved the old installation refuses the new one before
+    // presenting any device credential; a fresh trust setup accepts it.
+    assert!(
+        local_owner::channel(address, TOKEN.into(), Some("copied".into()))
+            .await
+            .is_err()
+    );
+    let trusted = local_owner::channel(
+        address,
+        TOKEN.into(),
+        Some(initialized.installation_id.clone()),
+    )
+    .await
+    .unwrap();
+    let handshake = GitTermAgentClient::new(trusted.clone())
+        .handshake(handshake_request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(handshake.installation_id, initialized.installation_id);
+    let mut client = DesktopIdentityClient::new(trusted);
+    assert!(client
+        .list_recoverable_devices(ListRecoverableDevicesRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .devices
+        .is_empty());
+    let receipt = client
+        .enroll_device(EnrollDeviceRequest {
+            request_id: "r".into(),
+            secret: vec![1; 32],
+            label: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(receipt.installation_id, initialized.installation_id);
+    let rebound = client
+        .rebind_device(RebindDeviceRequest {
+            request_id: "rb".into(),
+            device_id: receipt.device_id.clone(),
+            generation: receipt.generation,
+            new_secret: vec![2; 32],
+            label: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rebound.device_id, receipt.device_id);
+}

@@ -111,6 +111,7 @@ impl git_term_agent_server::GitTermAgent for Fixture {
             owns_tasks: self.task_activity > 0,
             task_host_error: String::new(),
             task_activity: self.task_activity,
+            installation_id: String::new(),
         }))
     }
     async fn list_dir(
