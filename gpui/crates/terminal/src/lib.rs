@@ -7,7 +7,7 @@ mod glyphs;
 mod input;
 mod launch;
 mod mouse;
-#[cfg(unix)]
+#[cfg(all(unix, any(test, feature = "test-local-pty")))]
 mod pty;
 pub mod render;
 mod reports;

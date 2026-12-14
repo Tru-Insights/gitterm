@@ -1,33 +1,42 @@
 //! Per-session I/O ownership. Parsing and nonblocking PTY writes never run on GPUI.
-use crate::events::{EventProxy, SessionState};
+use crate::events::EventProxy;
+#[cfg(any(test, feature = "test-local-pty"))]
+use crate::events::SessionState;
+use alacritty_terminal::{event::WindowSize, sync::FairMutex, term::Term};
+#[cfg(any(test, feature = "test-local-pty"))]
 use alacritty_terminal::{
-    event::{Event, EventListener, OnResize, WindowSize},
-    sync::FairMutex,
-    term::Term,
+    event::{Event, EventListener, OnResize},
     tty::{self, EventedPty},
     vte::ansi::Processor,
 };
 use gitterm_core::remote::client::TerminalSend;
 use parking_lot::Mutex;
+#[cfg(any(test, feature = "test-local-pty"))]
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 use std::{
     borrow::Cow,
     collections::VecDeque,
-    io::{self, Read, Write},
+    io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+};
+#[cfg(any(test, feature = "test-local-pty"))]
+use std::{
+    io::{Read, Write},
     thread::JoinHandle,
     time::Duration,
 };
 
 pub(crate) const INPUT_LIMIT: usize = 1024 * 1024;
 const REPLY_RESERVE: usize = 64 * 1024;
+#[cfg(any(test, feature = "test-local-pty"))]
 const IO_BUDGET: usize = 64 * 1024;
 
 struct Input {
     bytes: Cow<'static, [u8]>,
+    #[cfg(any(test, feature = "test-local-pty"))]
     offset: usize,
 }
 #[derive(Default)]
@@ -46,6 +55,7 @@ pub(crate) struct IoControl {
 }
 
 enum Wake {
+    #[cfg(any(test, feature = "test-local-pty"))]
     Poll(Arc<Poller>),
     Agent(tokio::sync::Notify),
 }
@@ -67,7 +77,11 @@ impl IoControl {
             return true;
         }
         queue.bytes += bytes.len();
-        queue.input.push_back(Input { bytes, offset: 0 });
+        queue.input.push_back(Input {
+            bytes,
+            #[cfg(any(test, feature = "test-local-pty"))]
+            offset: 0,
+        });
         drop(queue);
         self.notify();
         true
@@ -86,6 +100,7 @@ impl IoControl {
     }
     fn notify(&self) {
         match &self.wake {
+            #[cfg(any(test, feature = "test-local-pty"))]
             Wake::Poll(poll) => {
                 let _ = poll.notify();
             }
@@ -99,10 +114,11 @@ impl IoControl {
         self.close_requested.load(Ordering::Acquire)
     }
     pub(crate) async fn changed(&self) {
-        let Wake::Agent(notify) = &self.wake else {
-            unreachable!("agent I/O wake")
-        };
-        notify.notified().await;
+        match &self.wake {
+            Wake::Agent(notify) => notify.notified().await,
+            #[cfg(any(test, feature = "test-local-pty"))]
+            Wake::Poll(_) => unreachable!("agent I/O wake"),
+        }
     }
     pub(crate) fn has_send(&self) -> bool {
         let queue = self.queue.lock();
@@ -135,6 +151,7 @@ impl IoControl {
 pub(crate) struct Session {
     pub control: Arc<IoControl>,
     pub completion: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    #[cfg(any(test, feature = "test-local-pty"))]
     worker: Option<JoinHandle<()>>,
 }
 impl Session {
@@ -165,10 +182,12 @@ impl Session {
         Ok(Self {
             control,
             completion: Some(completion),
+            #[cfg(any(test, feature = "test-local-pty"))]
             worker: None,
         })
     }
 
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub fn start<T>(
         term: Arc<FairMutex<Term<EventProxy>>>,
         events: EventProxy,
@@ -213,6 +232,7 @@ impl Session {
     }
     pub(crate) fn detach(&mut self) {
         self.control.stop();
+        #[cfg(any(test, feature = "test-local-pty"))]
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -224,6 +244,7 @@ impl Drop for Session {
     }
 }
 
+#[cfg(any(test, feature = "test-local-pty"))]
 fn run<T: EventedPty + OnResize>(
     mut pty: T,
     term: &FairMutex<Term<EventProxy>>,
@@ -241,6 +262,7 @@ fn run<T: EventedPty + OnResize>(
     result.and(deregister)
 }
 
+#[cfg(any(test, feature = "test-local-pty"))]
 fn drive<T: EventedPty + OnResize>(
     pty: &mut T,
     term: &FairMutex<Term<EventProxy>>,
@@ -366,7 +388,7 @@ fn drive<T: EventedPty + OnResize>(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, feature = "test-local-pty")))]
 pub(crate) use crate::pty::OwnedPty;
 
 #[cfg(test)]

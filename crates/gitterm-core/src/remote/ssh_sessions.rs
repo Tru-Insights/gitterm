@@ -39,6 +39,7 @@ pub struct RemoteSessionsSnapshot {
 
 /// List `host`'s tmux sessions over ssh (blocking; batch mode, so it never
 /// prompts). Failures come back in `error`, never as an empty success.
+#[cfg(feature = "legacy-iced-host")]
 pub fn collect_remote_sessions(host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
     let mut snapshot = RemoteSessionsSnapshot {
         host_name: host.name.clone(),

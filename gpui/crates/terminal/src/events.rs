@@ -73,6 +73,7 @@ impl EventProxy {
         self.queue_effect(|pending| pending.cwd = Some(cwd));
         self.mark_dirty();
     }
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub fn set_startup(&self, command: String) {
         let mut startup = self.0.startup.lock();
         let mut bytes = command

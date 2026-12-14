@@ -61,5 +61,8 @@ jobs:
         scripts/cargo.sh clippy --manifest-path gpui/Cargo.toml --workspace --locked --all-targets -- -D warnings
         scripts/bundle-gpui.sh
 
+    - name: GPUI terminal host boundary (macOS only)
+      run: scripts/check-gpui-terminal-host.sh
+
     - name: GPUI tests (macOS only)
       run: scripts/cargo.sh test --manifest-path gpui/Cargo.toml --workspace --locked

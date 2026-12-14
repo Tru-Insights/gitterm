@@ -17,6 +17,22 @@ printf 'name = "gitterm-v6"\n' > Cargo.lock
 printf 'name = "gitterm-gpui"\n' > gpui/Cargo.lock
 scripts/check-gpui-deps.sh
 
+printf 'gitterm-core v0.1.0 codex-trust,legacy-iced-host,runtime\n' >> gpui-tree.txt
+if scripts/check-gpui-deps.sh > result.log 2>&1; then
+    echo "Boundary accepted the legacy Iced host feature in GPUI" >&2
+    exit 1
+fi
+grep -q 'Legacy Iced host feature leaked into gitterm-gpui' result.log
+printf 'gpui-pre v0.3.14\ngpui-kit v0.11.0\n' > gpui-tree.txt
+
+printf 'gitterm-terminal v0.0.0 test-local-pty\n' >> gpui-tree.txt
+if scripts/check-gpui-deps.sh > result.log 2>&1; then
+    echo "Boundary accepted the local PTY fixture feature in GPUI" >&2
+    exit 1
+fi
+grep -q 'Local PTY fixture feature leaked into gitterm-gpui' result.log
+printf 'gpui-pre v0.3.14\ngpui-kit v0.11.0\n' > gpui-tree.txt
+
 printf 'name = "iced_core"\n' >> gpui/Cargo.lock
 if scripts/check-gpui-deps.sh > result.log 2>&1; then
     echo "Boundary accepted Iced in the GPUI lockfile" >&2

@@ -437,10 +437,7 @@ impl Pane {
                     && let PaneContent::Terminal(view) = &pane.content
                 {
                     let backend = view.update(cx, |view, _| {
-                        std::mem::replace(
-                            view.backend_mut(),
-                            gitterm_terminal::Backend::new_deferred(Default::default()),
-                        )
+                        std::mem::replace(view.backend_mut(), gitterm_terminal::Backend::empty())
                     });
                     barrier.register("terminal-pty", move || {
                         drop(backend);

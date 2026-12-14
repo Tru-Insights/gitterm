@@ -144,6 +144,7 @@ pub(crate) fn sync_workspace_insets(state: &crate::WorkspaceDock, cx: &mut App) 
     }
 }
 
+#[cfg(test)]
 pub(crate) fn launch(
     launch: TerminalLaunch,
     placement: Placement,

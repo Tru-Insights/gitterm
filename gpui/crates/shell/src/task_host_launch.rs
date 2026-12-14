@@ -2633,10 +2633,7 @@ impl TaskHostOwner {
                 terminal.kill();
                 let view = terminal.release();
                 view.update(cx, |view, _| {
-                    std::mem::replace(
-                        view.backend_mut(),
-                        gitterm_terminal::Backend::new_deferred(Default::default()),
-                    )
+                    std::mem::replace(view.backend_mut(), gitterm_terminal::Backend::empty())
                 })
             })
             .collect()
@@ -2685,6 +2682,7 @@ fn spawn_terminal(
     spawn_terminal_launch(cwd, launch, owner, session_id, needs_input, cx)
 }
 
+#[cfg(test)]
 fn spawn_terminal_launch(
     cwd: &Path,
     launch: TerminalLaunch,
@@ -2712,6 +2710,18 @@ fn spawn_terminal_launch(
     }
     let group = backend.child_group().cloned();
     Ok(HostTerminal { view, group })
+}
+
+#[cfg(not(test))]
+fn spawn_terminal_launch(
+    _cwd: &Path,
+    _launch: TerminalLaunch,
+    _owner: gpui::WeakEntity<TaskHostOwner>,
+    _session_id: &str,
+    _needs_input: &Arc<AtomicBool>,
+    _cx: &mut App,
+) -> Result<HostTerminal, String> {
+    Err("Task terminals require the owning GitTerm agent".into())
 }
 
 fn make_host_terminal(

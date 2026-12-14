@@ -175,6 +175,7 @@ fn should_defer_text_input_to_ime(event: &KeyDownEvent) -> bool {
 }
 
 impl TerminalView {
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub fn launch(
         launch: crate::TerminalLaunch,
         config: TerminalConfig,
@@ -195,6 +196,7 @@ impl TerminalView {
         self.cwd_callback = Some(Box::new(callback));
         self
     }
+    #[cfg(any(test, feature = "test-local-pty"))]
     pub fn new_deferred(
         settings: crate::BackendSettings,
         config: TerminalConfig,
@@ -1349,6 +1351,7 @@ impl Render for TerminalView {
                             callback(cols, rows);
                         }
                         entity.update(cx, |view, _| {
+                            #[cfg(any(test, feature = "test-local-pty"))]
                             if view.backend.is_deferred() {
                                 if let Err(error) = view.backend.initialize_deferred(
                                     cols,
@@ -1360,9 +1363,9 @@ impl Render for TerminalView {
                                         "initial terminal PTY startup: {error}"
                                     ));
                                 }
-                            } else {
-                                view.backend.resize_cells(cols, rows);
+                                return;
                             }
+                            view.backend.resize_cells(cols, rows);
                         });
 
                         let origin = Point {
