@@ -609,7 +609,7 @@ fn measure_worker_commit_edges_on_copied_store() {
 }
 
 #[test]
-fn final_live_guard_sets_task_outcome_regardless_of_attempt_owner() {
+fn attempt_owners_guard_sets_the_task_outcome_in_both_exit_orders() {
     for exits in [["owner", "sibling"], ["sibling", "owner"]] {
         let root = tempfile::tempdir().unwrap();
         let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
@@ -633,6 +633,11 @@ fn final_live_guard_sets_task_outcome_regardless_of_attempt_owner() {
         row.attempts.last_mut().unwrap().session_ref = Some("owner".into());
         store.replace(row).unwrap();
         for (index, id) in exits.into_iter().enumerate() {
+            let disposition = if id == "owner" {
+                WorkerExitDisposition::Stopped
+            } else {
+                WorkerExitDisposition::LaunchFailed
+            };
             store
                 .record_guarded_exit(
                     "task",
@@ -642,34 +647,31 @@ fn final_live_guard_sets_task_outcome_regardless_of_attempt_owner() {
                             pid: 41,
                             birth: "1".into(),
                         },
-                        disposition: if index == 0 {
-                            WorkerExitDisposition::Stopped
-                        } else {
-                            WorkerExitDisposition::LaunchFailed
-                        },
+                        disposition,
                         code: Some(1),
                     },
                     RESTART,
                 )
                 .unwrap();
             let row = store.get("task").unwrap();
-            if index == 0 {
-                assert_eq!(row.lifecycle, TaskLifecycle::Running);
-                assert_eq!(
-                    row.attempts.last().unwrap().session_ref.as_deref(),
-                    Some("owner")
-                );
-            } else {
-                assert_eq!(row.lifecycle, TaskLifecycle::Failed);
-                assert_eq!(
-                    row.last_error.as_deref(),
-                    Some("Worker provider failed to launch")
-                );
-                assert_eq!(
-                    row.attention.reason,
-                    Some(TaskAttentionReason::ExecutionFailed)
-                );
+            let session = row
+                .sessions
+                .iter()
+                .find(|session| session.task_session_id == id)
+                .unwrap();
+            assert_eq!(session.worker.as_ref().unwrap().exit, Some(disposition));
+            let attempt = row.attempts.last().unwrap();
+            assert_eq!(attempt.session_ref.as_deref(), Some("owner"));
+            if index == 1 {
+                assert_eq!(row.lifecycle, TaskLifecycle::Stopped);
+                assert_eq!(attempt.state, AttemptState::Stopped);
+                assert_eq!(row.last_error, None);
+                assert_eq!(attempt.failure, None);
                 assert!(row.active_attempt_id.is_none());
+            } else {
+                assert_eq!(row.lifecycle, TaskLifecycle::Running);
+                assert_eq!(attempt.state, AttemptState::Running);
+                store = TaskStore::load(store.path().to_path_buf()).unwrap();
             }
         }
     }

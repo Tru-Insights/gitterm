@@ -538,6 +538,24 @@ pub(super) async fn release_worker_folder(
         let actor = format!("local-owner:uid:{}", unsafe { libc::geteuid() });
         #[cfg(not(unix))]
         let actor = "local-owner".to_string();
+        if fence.reason == gitterm_core::tasks::WorkerRecoveryReason::InspectionUnavailable {
+            let session = store.get(&request.task_id).and_then(|task| {
+                task.sessions.iter().find(|session| {
+                    Some(session.task_session_id.as_str()) == fence.session_id.as_deref()
+                })
+            });
+            if session.is_some_and(|session| {
+                session.launch_identity.as_ref().is_some_and(|identity| {
+                    let guarded = session.worker.as_ref().is_some_and(|worker| worker.guarded);
+                    super::worker_recovery::inspect_launch(identity, guarded) == Ok(true)
+                })
+            }) {
+                return (
+                    store,
+                    Err("A worker still owns this task's checkout".into()),
+                );
+            }
+        }
         let result = store
             .attest_worker_folder(
                 &request.task_id,

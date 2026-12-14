@@ -12,9 +12,8 @@ pub struct WorkerRecoveryTarget {
     pub delegation_id: Option<String>,
     pub identity: Option<LaunchIdentity>,
     pub guarded: bool,
-    // Legacy reports have no drain marker. Probe their exact launch once and
-    // keep their history untouched if it already drained.
-    legacy_report_only: bool,
+    // An otherwise settled session needs a fence only when drain is unproven.
+    fence_if_unproven: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +86,7 @@ impl TaskStore {
             delegation_id,
             identity: session.launch_identity.clone(),
             guarded: true,
-            legacy_report_only: false,
+            fence_if_unproven: false,
         })
     }
 
@@ -139,7 +138,7 @@ impl TaskStore {
                     delegation_id: delegation_id.map(str::to_owned),
                     identity: None,
                     guarded: false,
-                    legacy_report_only: false,
+                    fence_if_unproven: false,
                 };
 
             for session in &task.sessions {
@@ -199,14 +198,14 @@ impl TaskStore {
                             .is_some_and(|session| session.launch_identity.is_some())
                     {
                         let mut reported = target(session, Some(&delegation.delegation_id));
-                        reported.legacy_report_only = !report_matches_active(session);
+                        reported.fence_if_unproven = !report_matches_active(session);
                         by_session.insert(session, targets.len());
                         targets.push(reported);
                     }
                 }
             }
             if legacy
-                && !targets[start..].iter().any(|item| !item.legacy_report_only)
+                && !targets[start..].iter().any(|item| !item.fence_if_unproven)
                 && !verified_unstarted_queue(task)
                 && (task.lifecycle.is_active()
                     || task.last_error.as_deref() == Some(LEGACY_RESTARTED))
@@ -251,8 +250,29 @@ impl TaskStore {
                         && !by_session.contains_key(&Some(*id))
                 }) {
                     let mut reported = target(Some(id), None);
-                    reported.legacy_report_only = !report_matches_active(Some(id));
+                    reported.fence_if_unproven = !report_matches_active(Some(id));
+                    by_session.insert(Some(id), targets.len());
                     targets.push(reported);
+                }
+            }
+            let released: HashSet<_> = task
+                .worker_folder_releases
+                .iter()
+                .filter_map(|release| release.fence.session_id.as_deref())
+                .collect();
+            for session in &task.sessions {
+                let id = session.task_session_id.as_str();
+                if session.launch_identity.is_some()
+                    && session
+                        .worker
+                        .as_ref()
+                        .is_none_or(|worker| worker.exit.is_none())
+                    && !by_session.contains_key(&Some(id))
+                    && !released.contains(id)
+                {
+                    let mut saved = target(Some(id), None);
+                    saved.fence_if_unproven = true;
+                    targets.push(saved);
                 }
             }
             for item in &mut targets[start..] {
@@ -341,7 +361,7 @@ impl TaskStore {
                     .iter()
                     .find(|fence| same_fence(fence, target));
                 if prior.is_none()
-                    && target.legacy_report_only
+                    && target.fence_if_unproven
                     && matches!(evidence, WorkerRecoveryEvidence::Drained(_))
                 {
                     return None;
@@ -463,6 +483,36 @@ fn verified_unstarted_queue(task: &TaskRecord) -> bool {
         })
 }
 
+fn worker_exit_reason(disposition: Option<WorkerExitDisposition>) -> &'static str {
+    match disposition {
+        Some(WorkerExitDisposition::Exited) => "Worker exited before reporting",
+        Some(WorkerExitDisposition::Stopped) => "Worker stopped before reporting",
+        Some(WorkerExitDisposition::TimedOut) => "Worker stopped at its time limit",
+        Some(WorkerExitDisposition::Interrupted) => RESTARTED,
+        Some(WorkerExitDisposition::LaunchFailed) => "Worker provider failed to launch",
+        Some(WorkerExitDisposition::GuardFailed) => {
+            "Worker guard failed before the worker reported"
+        }
+        Some(WorkerExitDisposition::DrainFailed) => {
+            "Worker guard could not drain the worker session"
+        }
+        None => "Folder released by local owner attestation",
+    }
+}
+
+fn handoff_report(task: &TaskRecord, session_id: Option<&str>) -> Option<WorkerReportStatus> {
+    task.handoff
+        .as_ref()
+        .filter(|handoff| {
+            session_id.is_some() && handoff.updated_by_session_id.as_deref() == session_id
+        })
+        .and(match task.lifecycle {
+            TaskLifecycle::Completed => Some(WorkerReportStatus::Done),
+            TaskLifecycle::WaitingForInput => Some(WorkerReportStatus::Blocked),
+            _ => None,
+        })
+}
+
 pub(super) fn resolve_worker(
     task: &mut TaskRecord,
     session_id: Option<&str>,
@@ -485,46 +535,16 @@ pub(super) fn resolve_worker(
     } else {
         disposition
     };
-    let reason = match disposition {
-        Some(WorkerExitDisposition::Exited) => "Worker exited before reporting",
-        Some(WorkerExitDisposition::Stopped) => "Worker stopped before reporting",
-        Some(WorkerExitDisposition::TimedOut) => "Worker stopped at its time limit",
-        Some(WorkerExitDisposition::Interrupted) => RESTARTED,
-        Some(WorkerExitDisposition::LaunchFailed) => "Worker provider failed to launch",
-        Some(WorkerExitDisposition::GuardFailed) => {
-            "Worker guard failed before the worker reported"
-        }
-        Some(WorkerExitDisposition::DrainFailed) => {
-            "Worker guard could not drain the worker session"
-        }
-        None => "Folder released by local owner attestation",
-    };
-    let failed = matches!(
-        disposition,
-        Some(
-            WorkerExitDisposition::LaunchFailed
-                | WorkerExitDisposition::GuardFailed
-                | WorkerExitDisposition::DrainFailed
-        )
-    );
-    let interrupted = matches!(disposition, Some(WorkerExitDisposition::Interrupted) | None);
-    let mut final_status = task
-        .handoff
-        .as_ref()
-        .filter(|handoff| {
-            session_id.is_some() && handoff.updated_by_session_id.as_deref() == session_id
-        })
-        .and(match task.lifecycle {
-            TaskLifecycle::Completed => Some(WorkerReportStatus::Done),
-            TaskLifecycle::WaitingForInput => Some(WorkerReportStatus::Blocked),
-            _ => None,
-        });
+    let reason = worker_exit_reason(disposition);
+    let mut final_status = handoff_report(task, session_id);
+    let mut resolving_guard = false;
     if let Some(session) = task
         .sessions
         .iter_mut()
         .find(|session| Some(session.task_session_id.as_str()) == session_id)
     {
         let worker = session.worker.get_or_insert_with(Default::default);
+        resolving_guard = worker.guarded;
         if let Some(disposition) = disposition {
             worker.exit = Some(disposition);
         }
@@ -545,13 +565,14 @@ pub(super) fn resolve_worker(
         } else if delegation.status.is_active()
             || delegation.status == DelegationStatus::Interrupted
         {
-            delegation.status = if interrupted {
-                DelegationStatus::Interrupted
-            } else {
-                DelegationStatus::Failed {
-                    message: reason.to_string(),
-                }
-            };
+            delegation.status =
+                if matches!(disposition, Some(WorkerExitDisposition::Interrupted) | None) {
+                    DelegationStatus::Interrupted
+                } else {
+                    DelegationStatus::Failed {
+                        message: reason.to_string(),
+                    }
+                };
             delegation.result = Some(crate::delegations::worker_result(TaskHandoff {
                 summary: reason.to_string(),
                 decisions: Vec::new(),
@@ -564,85 +585,99 @@ pub(super) fn resolve_worker(
         }
         delegation.worker_recovery_required = false;
     }
-    let lifecycle = match final_status {
-        Some(WorkerReportStatus::Done) => TaskLifecycle::Completed,
-        Some(WorkerReportStatus::Blocked) => TaskLifecycle::WaitingForInput,
-        None if interrupted => TaskLifecycle::Interrupted,
-        None if failed => TaskLifecycle::Failed,
-        None => TaskLifecycle::Stopped,
-    };
-    let guarded = |session: &TaskSessionRecord| {
-        session
-            .worker
-            .as_ref()
-            .filter(|worker| worker.guarded)
-            .map(|worker| worker.exit)
-    };
-    let released = |session: &TaskSessionRecord| {
-        task.worker_folder_releases.iter().any(|release| {
-            release.fence.session_id.as_deref() == Some(session.task_session_id.as_str())
-        })
-    };
-    let resolving_guard = session_id.is_some_and(|id| {
-        task.sessions
+    let released = |id| {
+        task.worker_folder_releases
             .iter()
-            .any(|session| session.task_session_id == id && guarded(session).is_some())
-    });
+            .any(|release| release.fence.session_id.as_deref() == Some(id))
+    };
     let another_guard_live = task.sessions.iter().any(|session| {
-        Some(session.task_session_id.as_str()) != session_id
-            && guarded(session) == Some(None)
-            && !released(session)
+        let id = session.task_session_id.as_str();
+        Some(id) != session_id
+            && session
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.guarded && worker.exit.is_none())
+            && !released(id)
     });
-    let active_matches = task.attempts.iter().any(|attempt| {
-        Some(attempt.attempt_id.as_str()) == task.active_attempt_id.as_deref()
-            && attempt.session_ref.as_deref().is_none_or(|id| {
-                Some(id) == session_id
-                    || (resolving_guard
-                        && task.sessions.iter().any(|session| {
-                            session.task_session_id == id
-                                && guarded(session).is_some()
-                                && (guarded(session).flatten().is_some() || released(session))
-                        }))
-            })
-    });
-    // The final live guarded session closes the task even if an earlier
-    // session owns the attempt. Each session and delegation keeps its own outcome.
-    if task.lifecycle.is_active()
-        && !another_guard_live
-        && (active_matches || task.active_attempt_id.is_none())
-    {
-        task.lifecycle = lifecycle;
-        task.last_error = matches!(
-            lifecycle,
-            TaskLifecycle::Failed | TaskLifecycle::Interrupted
-        )
-        .then(|| reason.to_string());
-        if let Some(attention) = match lifecycle {
-            TaskLifecycle::Interrupted => Some(TaskAttentionReason::Interrupted),
-            TaskLifecycle::Failed => Some(TaskAttentionReason::ExecutionFailed),
-            _ => None,
-        } {
-            task.attention = TaskAttention::raised(attention, &task.attention, timestamp);
-        }
-        if let Some(index) = task.active_attempt_id.as_ref().and_then(|id| {
-            task.attempts
-                .iter()
-                .position(|attempt| &attempt.attempt_id == id)
-        }) {
-            let attempt = &mut task.attempts[index];
-            if attempt.session_ref.is_none() {
-                attempt.session_ref = session_id.map(str::to_owned);
-            }
-            attempt.state =
-                AttemptState::for_lifecycle(lifecycle).expect("recovered worker lifecycle");
-            if !attempt.state.is_active() {
-                attempt.ended_at = Some(timestamp.to_string());
-                attempt.failure.clone_from(&task.last_error);
-                task.active_attempt_id = None;
-            }
-        }
-        task.updated_at = timestamp.into();
+    if !task.lifecycle.is_active() || another_guard_live {
+        return;
     }
+    let active_index = task.active_attempt_id.as_ref().and_then(|id| {
+        task.attempts
+            .iter()
+            .position(|attempt| &attempt.attempt_id == id)
+    });
+    if task.active_attempt_id.is_some() && active_index.is_none() {
+        return;
+    }
+    let other_owner = active_index
+        .and_then(|index| task.attempts[index].session_ref.as_deref())
+        .filter(|id| Some(*id) != session_id);
+    // The last guard releases the checkout. The attempt owner's durable
+    // outcome determines how the task settles, even after a restart.
+    let (disposition, final_status) = if let Some(owner) = other_owner {
+        let Some(worker) = task
+            .sessions
+            .iter()
+            .find(|session| session.task_session_id == owner)
+            .and_then(|session| session.worker.as_ref())
+            .filter(|worker| {
+                resolving_guard && worker.guarded && (worker.exit.is_some() || released(owner))
+            })
+        else {
+            return;
+        };
+        (
+            worker.exit,
+            worker
+                .report
+                .as_ref()
+                .map(|report| report.status)
+                .or_else(|| handoff_report(task, Some(owner))),
+        )
+    } else {
+        (disposition, final_status)
+    };
+    let lifecycle = match (final_status, disposition) {
+        (Some(WorkerReportStatus::Done), _) => TaskLifecycle::Completed,
+        (Some(WorkerReportStatus::Blocked), _) => TaskLifecycle::WaitingForInput,
+        (None, Some(WorkerExitDisposition::Interrupted) | None) => TaskLifecycle::Interrupted,
+        (
+            None,
+            Some(
+                WorkerExitDisposition::LaunchFailed
+                | WorkerExitDisposition::GuardFailed
+                | WorkerExitDisposition::DrainFailed,
+            ),
+        ) => TaskLifecycle::Failed,
+        (None, _) => TaskLifecycle::Stopped,
+    };
+    task.lifecycle = lifecycle;
+    task.last_error = matches!(
+        lifecycle,
+        TaskLifecycle::Failed | TaskLifecycle::Interrupted
+    )
+    .then(|| worker_exit_reason(disposition).to_string());
+    if let Some(attention) = match lifecycle {
+        TaskLifecycle::Interrupted => Some(TaskAttentionReason::Interrupted),
+        TaskLifecycle::Failed => Some(TaskAttentionReason::ExecutionFailed),
+        _ => None,
+    } {
+        task.attention = TaskAttention::raised(attention, &task.attention, timestamp);
+    }
+    if let Some(index) = active_index {
+        let attempt = &mut task.attempts[index];
+        if attempt.session_ref.is_none() {
+            attempt.session_ref = session_id.map(str::to_owned);
+        }
+        attempt.state = AttemptState::for_lifecycle(lifecycle).expect("recovered worker lifecycle");
+        if !attempt.state.is_active() {
+            attempt.ended_at = Some(timestamp.to_string());
+            attempt.failure.clone_from(&task.last_error);
+            task.active_attempt_id = None;
+        }
+    }
+    task.updated_at = timestamp.into();
 }
 
 impl TaskStore {
@@ -698,11 +733,13 @@ impl TaskStore {
                 "task {task_id} still has an active or queued launch"
             )));
         }
-        if expected.session_id.as_ref().is_some_and(|id| {
-            task.sessions
-                .iter()
-                .any(|session| session.task_session_id == *id && session.launch_identity.is_some())
-        }) {
+        if expected.reason != WorkerRecoveryReason::InspectionUnavailable
+            && expected.session_id.as_ref().is_some_and(|id| {
+                task.sessions.iter().any(|session| {
+                    session.task_session_id == *id && session.launch_identity.is_some()
+                })
+            })
+        {
             return Err(error(format!(
                 "task {task_id} now has a launch identity to verify"
             )));

@@ -44,6 +44,7 @@ pub struct AgentWorkerTerminals {
 struct WorkerRegistry {
     ids: HashSet<WorkerId>,
     stopped: bool,
+    guard_shutdown_deadline: Option<Instant>,
 }
 
 impl AgentWorkerTerminals {
@@ -119,10 +120,19 @@ impl AgentWorkerTerminals {
 
     /// Fence new launches before waiting for every owned child to be reaped.
     pub(super) async fn shutdown(&self) -> Result<(), String> {
-        self.workers.lock().expect("workers poisoned").stopped = true;
+        let guard_deadline = {
+            let mut workers = self.workers.lock().expect("workers poisoned");
+            workers.stopped = true;
+            // Both the driver and the host can join shutdown.
+            self.guard_stop_budget().map(|budget| {
+                *workers
+                    .guard_shutdown_deadline
+                    .get_or_insert_with(|| Instant::now() + budget)
+            })
+        };
         let mut errors = Vec::new();
         let ids = self.ids();
-        if self.receipt_dir.is_some() {
+        if guard_deadline.is_some() {
             // Signal all guards before joining. Their grace periods overlap.
             for id in &ids {
                 if let Ok(worker) = self.worker(id) {
@@ -133,8 +143,16 @@ impl AgentWorkerTerminals {
         for id in ids {
             match self.child_identity(&id) {
                 Ok(Some(identity)) => {
-                    if let Err(error) = self.terminate(&id, &identity, Duration::from_secs(2)).await
-                    {
+                    let result = match self.termination(
+                        &id,
+                        &identity,
+                        Duration::from_secs(2),
+                        guard_deadline,
+                    ) {
+                        Ok(wait) => wait.await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
                         errors.push(format!("stop worker {id}: {error}"));
                     }
                 }
@@ -149,25 +167,29 @@ impl AgentWorkerTerminals {
         }
     }
 
+    fn guard_stop_budget(&self) -> Option<Duration> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.receipt_dir.is_some() {
+            return Some(super::worker_guard::STOP_DEADLINE);
+        }
+        None
+    }
+
     fn termination(
         &self,
         id: &str,
         expected: &LaunchIdentity,
         grace: Duration,
+        shared_deadline: Option<Instant>,
     ) -> Result<ExecFuture<'static, ()>, String> {
         let worker = self.worker(id)?;
         let sessions = self.sessions.clone();
         let expected = expected.clone();
         let id = id.to_owned();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let budget = if self.receipt_dir.is_some() {
-            super::worker_guard::STOP_DEADLINE
-        } else {
-            grace + Duration::from_secs(5)
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let budget = grace + Duration::from_secs(5);
-        let deadline = Instant::now() + budget;
+        let budget = self
+            .guard_stop_budget()
+            .unwrap_or(grace + Duration::from_secs(5));
+        let deadline = shared_deadline.unwrap_or_else(|| Instant::now() + budget);
         Ok(Box::pin(async move {
             let wait = async {
                 tokio::task::spawn_blocking(move || worker.terminate(&expected, grace, deadline))
@@ -379,7 +401,7 @@ impl WorkerTerminals for AgentWorkerTerminals {
         expected: &'a LaunchIdentity,
         grace: Duration,
     ) -> ExecFuture<'a, ()> {
-        match self.termination(id, expected, grace) {
+        match self.termination(id, expected, grace, None) {
             Ok(wait) => wait,
             Err(error) => Box::pin(async move { Err(error) }),
         }
@@ -390,7 +412,7 @@ impl WorkerTerminals for AgentWorkerTerminals {
         id: &str,
         expected: &LaunchIdentity,
     ) -> Result<ExecFuture<'static, ()>, String> {
-        self.termination(id, expected, Duration::from_secs(2))
+        self.termination(id, expected, Duration::from_secs(2), None)
     }
 
     fn take_exit_events(&self) -> Result<mpsc::UnboundedReceiver<WorkerExit>, String> {
@@ -810,7 +832,8 @@ impl ChildState {
         #[cfg(target_os = "macos")]
         if error.raw_os_error() == Some(libc::EPERM)
             && child_exited(self.pid)?
-            && !macos_group_has_live_members(self.pid)?
+            && !gitterm_core::worker_process::macos::group_has_live_members(self.pid, None)
+                .map_err(|error| format!("inspect worker group {}: {error}", self.pid))?
         {
             // Darwin can report EPERM for an unreaped, zombie-only group.
             // The child still reserves its PGID. Prove no live member remains;
@@ -838,61 +861,6 @@ impl ChildState {
     #[cfg(not(unix))]
     fn signal(&self, _signal: i32) -> Result<(), String> {
         Err("worker group signalling is unsupported on this platform".into())
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_group_has_live_members(leader: u32) -> Result<bool, String> {
-    let mut capacity = 64;
-    loop {
-        let mut pids = vec![0 as libc::pid_t; capacity];
-        // Like proc_listchildpids in core, this convenience API returns a count.
-        let count = unsafe {
-            // libproc maps syscall failure to zero; clear errno so zero
-            // members cannot conceal a failed group inspection.
-            *libc::__error() = 0;
-            libc::proc_listpgrppids(
-                leader as libc::pid_t,
-                pids.as_mut_ptr().cast(),
-                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
-            )
-        };
-        if count < 0 || (count == 0 && std::io::Error::last_os_error().raw_os_error() != Some(0)) {
-            return Err(format!(
-                "inspect worker group {leader}: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if count as usize >= capacity {
-            capacity *= 4;
-            if capacity > 1 << 16 {
-                return Err(format!("worker group {leader} has too many members"));
-            }
-            continue;
-        }
-        for pid in pids
-            .into_iter()
-            .take(count as usize)
-            .filter(|p| *p > 0 && *p as u32 != leader)
-        {
-            // A disappearing/reused PID outside the pinned group confers no
-            // signal authority. An uninspectable member must remain an error.
-            if gitterm_core::worker_process::macos::info(pid as u32)?.is_none() {
-                continue;
-            }
-            let group = unsafe { libc::getpgid(pid) };
-            if group < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ESRCH) {
-                    continue;
-                }
-                return Err(format!("inspect worker group member {pid}: {error}"));
-            }
-            if group == leader as libc::pid_t {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
     }
 }
 
@@ -1132,7 +1100,10 @@ mod tests {
         assert_eq!(pids.len(), 2, "{text:?}");
         let identity = workers.child_identity(&id).unwrap().unwrap();
         #[cfg(target_os = "macos")]
-        assert!(macos_group_has_live_members(identity.pid).unwrap());
+        assert!(
+            gitterm_core::worker_process::macos::group_has_live_members(identity.pid, None)
+                .unwrap()
+        );
         for pid in &pids {
             assert_eq!(unsafe { libc::getpgid(*pid as i32) }, identity.pid as i32);
         }
@@ -1323,6 +1294,48 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn stuck_guards_share_one_shutdown_deadline() {
+        let mut workers = AgentWorkerTerminals::new(Arc::new(SessionManager::default()));
+        let mut exits = workers.take_exit_events().unwrap();
+        let mut ids = Vec::new();
+        for session in ["stuck-one", "stuck-two"] {
+            let id = workers
+                .spawn(command("exec sleep 60"), session.into())
+                .await
+                .unwrap();
+            let worker = workers.worker(&id).unwrap();
+            worker.child.lock().unwrap().guard = Some(GuardControl {
+                pipe: None,
+                started: true,
+            });
+            ids.push(id);
+        }
+        let root = tempfile::tempdir().unwrap();
+        workers.receipt_dir = Some(root.path().into());
+
+        let result = tokio::time::timeout(
+            super::super::worker_guard::STOP_DEADLINE + Duration::from_secs(4),
+            async { (workers.shutdown().await, workers.shutdown().await) },
+        )
+        .await;
+
+        for id in &ids {
+            let worker = workers.worker(id).unwrap();
+            let mut state = worker.child.lock().unwrap();
+            state.child.as_mut().unwrap().kill().unwrap();
+        }
+        exit(&mut exits).await;
+        exit(&mut exits).await;
+        let (driver, host) = result.expect("shutdown must finish within one budget");
+        for errors in [driver.unwrap_err(), host.unwrap_err()] {
+            for id in &ids {
+                assert!(errors.contains(&format!("stop worker {id}:")), "{errors}");
+            }
+        }
     }
 
     #[tokio::test]

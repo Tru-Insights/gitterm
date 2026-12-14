@@ -176,6 +176,48 @@ pub fn short_info(pid: u32) -> std::io::Result<Option<ShortProcInfo>> {
     }
 }
 
+pub fn group_has_live_members(pgid: u32, uid: Option<libc::uid_t>) -> std::io::Result<bool> {
+    let mut pids = vec![0 as libc::pid_t; 64];
+    loop {
+        let bytes = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+        // libproc uses zero for both errors and empty groups.
+        let count = unsafe {
+            *libc::__error() = 0;
+            libc::proc_listpgrppids(pgid as libc::pid_t, pids.as_mut_ptr().cast(), bytes)
+        };
+        if count == 0 {
+            let error = errno();
+            return match error.raw_os_error() {
+                Some(0) | Some(libc::ESRCH) | None => Ok(false),
+                _ => Err(error),
+            };
+        }
+        if count < 0 {
+            return Err(errno());
+        }
+        let count = count as usize;
+        if count >= pids.len() {
+            if pids.len() >= 1 << 16 {
+                return Err(std::io::Error::other("too many worker group members"));
+            }
+            pids.resize(pids.len() * 2, 0);
+            continue;
+        }
+        for &pid in &pids[..count] {
+            if pid > 0
+                && short_info(pid as u32)?.is_some_and(|info| {
+                    info.pgid == pgid
+                        && !info.is_zombie()
+                        && uid.is_none_or(|uid| info.uid == uid || info.ruid == uid)
+                })
+            {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+}
+
 pub fn child_info(parent: u32, pid: u32) -> Result<Option<ProcInfo>, String> {
     // The enumerated pid may have exited and been reused before info().
     Ok(info(pid)?.filter(|child| child.ppid == parent))

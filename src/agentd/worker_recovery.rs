@@ -36,9 +36,9 @@ pub(super) fn reconcile(
             WorkerRecoveryEvidence::Drained(_) => {
                 consume_committed_receipt(store, receipts, &target)
             }
-            WorkerRecoveryEvidence::Fenced(reason)
-                if !reason.owner_release_allowed() && store.has_worker_recovery_fence(&target) =>
-            {
+            WorkerRecoveryEvidence::Fenced(
+                WorkerRecoveryReason::LiveWorker | WorkerRecoveryReason::InspectionUnavailable,
+            ) if store.has_worker_recovery_fence(&target) => {
                 pending.push(target);
             }
             WorkerRecoveryEvidence::Fenced(_) => (),
@@ -80,15 +80,7 @@ pub(super) fn inspect(
             _ => (),
         }
     }
-    let live = if target.guarded {
-        recorded_launch_matches(identity).and_then(|leader| match leader {
-            Some(matches) => Ok(matches),
-            None => guarded_session_live(identity.pid),
-        })
-    } else {
-        recorded_launch_is_live(identity)
-    };
-    match live {
+    match inspect_launch(identity, target.guarded) {
         Ok(false) => WorkerRecoveryEvidence::Drained(disposition),
         Ok(true) => WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::LiveWorker),
         Err(error) => {
@@ -97,6 +89,20 @@ pub(super) fn inspect(
             }
             WorkerRecoveryEvidence::Fenced(WorkerRecoveryReason::InspectionUnavailable)
         }
+    }
+}
+
+pub(super) fn inspect_launch(
+    identity: &gitterm_core::tasks::LaunchIdentity,
+    guarded: bool,
+) -> Result<bool, String> {
+    if guarded {
+        recorded_launch_matches(identity).and_then(|leader| match leader {
+            Some(matches) => Ok(matches),
+            None => guarded_session_live(identity.pid),
+        })
+    } else {
+        recorded_launch_is_live(identity)
     }
 }
 

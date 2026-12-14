@@ -5,9 +5,38 @@ use std::cell::RefCell;
 #[test]
 fn vanished_leader_requires_affirmative_proof_for_a_missing_group() {
     let probe = |errno| vanished_leader_group(27, std::io::Error::from_raw_os_error(errno));
-    assert!(probe(libc::EPERM).unwrap_err().contains("worker group 27"));
     assert_eq!(probe(libc::ESRCH), Ok(false));
     assert!(probe(libc::EINVAL).unwrap_err().contains("worker group 27"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn zombie_only_group_is_not_live_even_if_killpg_reports_eperm() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read line"])
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let identity = capture_identity(child.id());
+    let denied = || std::io::Error::from_raw_os_error(libc::EPERM);
+    let live = vanished_leader_group(child.id(), denied());
+    drop(child.stdin.take());
+    // Leave the exited child unreaped while probing the reserved group.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while child_exit_status(child.id()).unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "child did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let zombie = vanished_leader_group(child.id(), denied());
+    let recorded = recorded_launch_is_live(&identity.unwrap());
+    child.wait().unwrap();
+    assert_eq!(live, Ok(true));
+    assert_eq!(zombie, Ok(false));
+    assert_eq!(recorded, Ok(false));
 }
 
 #[test]

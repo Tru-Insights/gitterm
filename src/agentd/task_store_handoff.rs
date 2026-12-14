@@ -716,6 +716,108 @@ mod tests {
     }
 
     #[test]
+    fn imports_an_uninspectable_session_and_allows_owner_release() {
+        use gitterm_core::tasks::*;
+        let desktop = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let old = "2026-12-13T00:00:00Z";
+        let new = "2026-12-14T00:00:00Z";
+        let mut source = TaskStore::load(TaskStore::path_for_config_root(desktop.path())).unwrap();
+        for (id, birth) in [("uninspectable", "invalid"), ("healthy", "1")] {
+            let mut task = TaskRecord::new_draft(
+                NewTaskRecord {
+                    task_id: id.into(),
+                    title: id.into(),
+                    objective: "Reopen a saved checkout".into(),
+                    workspace: WorkspaceIdentity {
+                        name: "fixture".into(),
+                        location: WorkspaceLocationIdentity::Local {
+                            directory: desktop.path().into(),
+                        },
+                    },
+                    repository: RepositoryIdentity {
+                        common_dir: desktop.path().join(".git"),
+                        remote_url: None,
+                    },
+                    issue: None,
+                    base: GitBase {
+                        reference: "main".into(),
+                        commit: "a".repeat(40),
+                    },
+                    branch: format!("task/{id}"),
+                    executor: ExecutorTarget::Local,
+                    harness: None,
+                    stopping_boundary: StoppingBoundary::PlanOnly,
+                },
+                old,
+            );
+            task.worktree = TaskWorktree {
+                state: TaskWorktreeState::Ready,
+                path: Some(desktop.path().join(id)),
+            };
+            task.sessions.push(TaskSessionRecord {
+                task_session_id: id.into(),
+                label: id.into(),
+                harness: None,
+                conversation: None,
+                objective_delivery: Default::default(),
+                worker: None,
+                extra: Default::default(),
+                launch_identity: Some(LaunchIdentity {
+                    pid: 1,
+                    birth: birth.into(),
+                }),
+                created_at: old.into(),
+                updated_at: old.into(),
+            });
+            source.insert(task).unwrap();
+        }
+        let (leases, mut store) = open_store(desktop.path(), agent.path(), |store| {
+            super::super::task_host::refuse_live_launches(store, false)
+        })
+        .unwrap();
+        let targets = store.worker_recovery_targets();
+        let pending = super::super::worker_recovery::reconcile(
+            &mut store,
+            targets,
+            agent.path(),
+            &leases,
+            true,
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(store
+            .get("healthy")
+            .unwrap()
+            .worker_recovery_fences
+            .is_empty());
+        let row = store.get("uninspectable").unwrap();
+        let [fence] = row.worker_recovery_fences.as_slice() else {
+            panic!("expected one checkout fence");
+        };
+        assert_eq!(fence.reason, WorkerRecoveryReason::InspectionUnavailable);
+        assert!(store
+            .attest_worker_folder(
+                "uninspectable",
+                &desktop.path().join("uninspectable"),
+                &row.updated_at.clone(),
+                &fence.clone(),
+                "local-owner",
+                new,
+            )
+            .unwrap());
+        assert!(store
+            .get("uninspectable")
+            .unwrap()
+            .worker_recovery_fences
+            .is_empty());
+        assert!(!store
+            .worker_recovery_targets()
+            .iter()
+            .any(|target| target.task_id == "uninspectable"));
+    }
+
+    #[test]
     fn restores_a_copied_handoff_and_rotates_agent_start_backups() {
         let desktop = tempfile::tempdir().unwrap();
         let agent = tempfile::tempdir().unwrap();

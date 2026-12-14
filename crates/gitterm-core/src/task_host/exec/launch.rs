@@ -1047,34 +1047,34 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             self.host.revoke_caller(&event.session_id);
             let finished = if self.terminals.uses_worker_guard() {
                 self.finish_worker_guard_exit(&task, &event.session_id)
-                    .map(|_| ())
             } else if live.is_some() {
                 self.apply_worker_session_signal(&task, Some((TaskLifecycle::Stopped, None)))
+                    .map(|_| false)
             } else {
-                Ok(())
+                Ok(false)
             };
-            if let Err(error) = finished {
-                self.workers
-                    .launched
-                    .get_mut(&event.session_id)
-                    .unwrap()
-                    .live = live;
-                self.workers.pending_exits.push_front(event);
-                return Err(error);
+            let worker = self.workers.launched.get_mut(&event.session_id).unwrap();
+            match finished {
+                Err(error) => {
+                    worker.live = live;
+                    self.workers.pending_exits.push_front(event);
+                    return Err(error);
+                }
+                Ok(true)
+                    if worker.shutdown_refused
+                        && !self.workers.guard_stops.contains_key(&event.session_id) =>
+                {
+                    self.workers.launched.remove(&event.session_id);
+                }
+                Ok(_) => worker.exited = true,
             }
-            self.workers
-                .launched
-                .get_mut(&event.session_id)
-                .unwrap()
-                .exited = true;
             count += 1;
         }
         Ok(count)
     }
 
-    fn finish_worker_guard_exit(&mut self, task: &str, session: &str) -> Result<bool, String> {
-        let recorded_exit = self
-            .host
+    fn guard_exit_recorded(&self, task: &str, session: &str) -> bool {
+        self.host
             .store()
             .as_ref()
             .and_then(|store| store.get(task))
@@ -1084,8 +1084,22 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                     .find(|worker| worker.task_session_id == session)
             })
             .and_then(|session| session.worker.as_ref())
-            .is_some_and(|worker| worker.exit.is_some());
-        if recorded_exit {
+            .is_some_and(|worker| worker.exit.is_some())
+    }
+
+    pub fn forget_refused_guard_with_recorded_exit(&mut self, task: &str, session: &str) {
+        if !self.workers.guard_stops.contains_key(session)
+            && self.workers.launched.get(session).is_some_and(|worker| {
+                worker.task_id == task && worker.exited && worker.shutdown_refused
+            })
+            && self.guard_exit_recorded(task, session)
+        {
+            self.workers.launched.remove(session);
+        }
+    }
+
+    fn finish_worker_guard_exit(&mut self, task: &str, session: &str) -> Result<bool, String> {
+        if self.guard_exit_recorded(task, session) {
             return Ok(true);
         }
         let receipt = match self.terminals.guarded_exit_receipt(session) {
@@ -1247,8 +1261,8 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 closing.push(session.clone());
             }
         }
-        // Guarded task outcomes are committed with drain evidence, after
-        // the last guarded session settles.
+        // Guarded task outcomes use the attempt owner's durable exit once
+        // all guarded sessions have drained.
         if !self.terminals.uses_worker_guard() {
             for (task, state) in crate::task_host::closed_worker_task_outcomes(store, &closing) {
                 if !self.workers.launched.values().any(|worker| {
@@ -1360,13 +1374,22 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 .guard_stops
                 .remove(&session)
                 .expect("finished stop");
+            let worker = &self.workers.launched[&session];
+            let task = worker.task_id.clone();
+            let exited = worker.exited;
             let result = stop
                 .job
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
+                .or_else(|error| {
+                    if exited && self.guard_exit_recorded(&task, &session) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })
                 .and_then(|()| {
-                    let task = self.workers.launched[&session].task_id.clone();
                     if !self.finish_worker_guard_exit(&task, &session)? {
                         return Err("worker exited without proof its session drained".into());
                     }

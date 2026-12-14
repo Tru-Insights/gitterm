@@ -452,7 +452,10 @@ impl WorkerRecoveryReason {
     }
 
     pub fn owner_release_allowed(self) -> bool {
-        matches!(self, Self::MissingIdentity | Self::MissingSession)
+        matches!(
+            self,
+            Self::InspectionUnavailable | Self::MissingIdentity | Self::MissingSession
+        )
     }
 }
 

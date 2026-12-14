@@ -325,7 +325,14 @@ impl AgentTaskHost {
                             .unwrap_or_else(std::sync::PoisonError::into_inner).take();
                         let result = result.map_err(|error| error.to_string()).and_then(|result| result);
                         match result {
-                            Ok(pending) => recovery_pending = pending,
+                            Ok(pending) => {
+                                for target in &recovery_pending {
+                                    if let Some(session) = target.session_id.as_deref() {
+                                        exec.forget_refused_guard_with_recorded_exit(&target.task_id, session);
+                                    }
+                                }
+                                recovery_pending = pending;
+                            }
                             Err(error) => eprintln!("[agent] recheck worker recovery: {error}"),
                         }
                     }
@@ -673,14 +680,15 @@ pub(super) fn refuse_live_launches(
             if recovering.contains(&(task.task_id.as_str(), session.task_session_id.as_str())) {
                 continue;
             }
-            if let Some(identity) = &session.launch_identity {
-                let live = gitterm_core::worker_process::recorded_launch_is_live(identity)?;
-                if live {
-                    return Err(format!(
-                        "task ownership refused: live launch in task {}, session {}",
-                        task.task_id, session.task_session_id
-                    ));
-                }
+            // Startup recovery fences inspection failures on the affected
+            // checkout. Confirmed live legacy launches still bar cutover.
+            if session.launch_identity.as_ref().is_some_and(|identity| {
+                gitterm_core::worker_process::recorded_launch_is_live(identity) == Ok(true)
+            }) {
+                return Err(format!(
+                    "task ownership refused: live launch in task {}, session {}",
+                    task.task_id, session.task_session_id
+                ));
             }
         }
     }

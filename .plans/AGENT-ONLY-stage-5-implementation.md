@@ -33,7 +33,9 @@ seconds, sends KILL to surviving groups in its session, reaps the provider
 and verifies the session has drained. Stop, deadline and close-after-report
 wait outside the task executor. The stop returns a shutdown refusal if the
 guard and PTY cannot finish within eight seconds. The executor services
-reports and other task actions during that wait. Normal worker exit drains the session too. A descendant
+reports and other task actions during that wait. Orderly `serve` shutdown
+interrupts all guards before joining them against one eight-second deadline.
+Normal worker exit drains the session too. A descendant
 that calls `setsid` can leave the session and is outside this guarantee.
 
 Put the provider in its own foreground process group within the guard's
@@ -68,18 +70,17 @@ Use the latest task, session and delegation associations available after 1(b).
 | Evidence | Action |
 | --- | --- |
 | Matching durable receipt proves drain | Apply it to that attempt. Preserve an accepted final report. Otherwise commit the interruption or the known stop or timeout. Release that attempt's checkout reservation. |
-| Recorded leader PID has a different birth time, or is absent and the launch scope is proven empty | For a legacy group use `killpg(pid, 0)` and require `ESRCH`. For a guarded launch use the recorded SID and require no surviving groups in the session. Commit **Interrupted** if there is no accepted final report, and release the reservation. |
+| Recorded leader PID has a different birth time, or is absent and the launch scope is proven empty | For a legacy group use `killpg(pid, 0)`. On `EPERM`, inspect group membership and require no live process owned by the agent's user. For a guarded launch use the recorded SID and require no surviving groups in the session. Commit **Interrupted** if there is no accepted final report, and release the reservation. |
 | Live same-birth leader, or absent leader with a group that may still be live | Keep a per-checkout recovery fence. The startup pass sends no signals. A current guard can finish its drain and supply proof. For a live legacy worker, retry after verified exit. |
 | Verified unstarted queue ticket | Keep the FIFO position and cancellation rules. |
-| A previously active row without a launch identity, or a sessionless row without a verified queued ticket | Keep the reservation and show **Recovery required** with the reason and **Release folder**. |
-| Host unavailable, unsupported probe or ambiguous association | Show the last known outcome as unverified and retain the affected fence until the owning agent has evidence or the row qualifies for owner release. |
+| A saved launch with unavailable process inspection, a previously active row without a launch identity, or a sessionless row without a verified queued ticket | Keep the affected reservation and show **Recovery required** with the reason and **Release folder**. Import and startup continue for other rows. |
+| Host unavailable or ambiguous association | Show the last known outcome as unverified and retain the affected fence until the owning agent has evidence or the row qualifies for owner release. |
 
 Per round 4 item 1, a birth lookup's `EPERM` for a positively identified
 foreign-user PID means the PID was reused. The unresolved December-shaped
 rows for 1156, 12785, 17107, 19140 and 68605 must reach **Interrupted**.
-A bare `killpg` `EPERM` or generic inspection error leaves a legacy group
-fenced. On macOS an unreaped child can produce `EPERM` on its old group
-even after BSD lookup stops returning it. A guarded launch checks live
+Zombies and other users' processes do not count as live members of a legacy
+worker group. An inspection error leaves that checkout fenced. A guarded launch checks live
 session membership after the leader is gone and can therefore settle
 while the dead leader is still awaiting reap.
 In the 23,767,548-byte rehearsal copy, the exact sessions for 1156, 17107,
@@ -88,8 +89,10 @@ The 68605 task has a separate, later running session, which needs its own
 launch proof. Exercise all five PID values with unresolved fixture rows.
 
 When two guarded sessions share a task, settle each session and delegation
-separately. The task follows the last live session while its active attempt
-retains its original session reference.
+separately. The session on the attempt sets both the task and attempt outcome.
+A sibling's launch failure updates its own session and delegation only. A
+surviving sibling holds the checkout reservation until it drains, at which
+point the task settles using the owner's recorded outcome.
 
 Commit the interruption, matching delegation result and existing notice/delivery
 identity before releasing the checkout. Repeated startup keeps the same

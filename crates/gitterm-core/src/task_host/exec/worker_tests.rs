@@ -29,10 +29,28 @@ struct FakeState {
     exit_on_spawn: bool,
     publication_block: Option<PathBuf>,
     revoke_on_spawn: Option<Arc<AtomicBool>>,
+    guarded: bool,
+    receipt: Option<crate::tasks::WorkerExitReceipt>,
 }
 #[derive(Default)]
 struct FakeTerminals(Mutex<FakeState>);
 impl WorkerTerminals for FakeTerminals {
+    fn uses_worker_guard(&self) -> bool {
+        self.0.lock().unwrap().guarded
+    }
+    fn guarded_exit_receipt(
+        &self,
+        session: &str,
+    ) -> Result<Option<crate::tasks::WorkerExitReceipt>, String> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .receipt
+            .as_ref()
+            .filter(|receipt| receipt.session_id == session)
+            .cloned())
+    }
     fn take_exit_events(&self) -> Result<tokio::sync::mpsc::UnboundedReceiver<WorkerExit>, String> {
         let mut state = self.0.lock().unwrap();
         if state.sender.is_some() {
@@ -493,6 +511,49 @@ async fn terminate_uses_original_identity_and_refuses_replacement() {
     );
     assert!(executor.workers.launched[&session].shutdown_refused);
     assert!(!executor.workers.launched[&session].closing);
+}
+
+#[tokio::test]
+async fn refused_guard_stop_is_forgotten_after_its_exit_is_committed() {
+    use crate::tasks::{WorkerExitDisposition, WorkerExitReceipt};
+
+    let (root, mut executor, settings) = fixture();
+    executor.terminals.0.lock().unwrap().guarded = true;
+    let session = launch(&mut executor, root.path(), &settings, "first").await;
+    assert!(executor.request_guarded_stop(&session).is_err());
+    let worker = &executor.workers.launched[&session];
+    assert!(worker.shutdown_refused);
+    let mut state = executor.terminals.0.lock().unwrap();
+    state.receipt = Some(WorkerExitReceipt {
+        session_id: session.clone(),
+        leader: worker.identity.clone().unwrap(),
+        disposition: WorkerExitDisposition::Stopped,
+        code: Some(0),
+    });
+    state
+        .sender
+        .as_ref()
+        .unwrap()
+        .send(WorkerExit {
+            id: worker.id.clone(),
+            session_id: session.clone(),
+            code: Some(0),
+        })
+        .unwrap();
+    drop(state);
+    assert_eq!(executor.drain_worker_exits().unwrap(), 1);
+    assert!(!executor.workers.launched.contains_key(&session));
+    let row = executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap();
+    assert_eq!(
+        row.sessions[0].worker.as_ref().unwrap().exit,
+        Some(WorkerExitDisposition::Stopped)
+    );
 }
 
 #[tokio::test]
