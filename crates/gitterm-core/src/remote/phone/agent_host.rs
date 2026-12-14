@@ -67,8 +67,19 @@ fn agent_workspaces(
         .filter(move |workspace| exposure[workspace.name.as_str()])
 }
 
+fn is_registered_claude_tab(tab: &WorkspaceTabConfig) -> bool {
+    tab.extra.get("agent_local").and_then(Value::as_bool) != Some(false)
+        && (tab
+            .extra
+            .get("agent_chat_session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+            || tab.extra.get("agent_chat_ended").and_then(Value::as_bool) == Some(true))
+}
+
 fn is_agent_claude_tab(tab: &WorkspaceTabConfig) -> bool {
-    tab.extra.get("agent_local").and_then(Value::as_bool) == Some(true)
+    (tab.extra.get("agent_local").and_then(Value::as_bool) == Some(true)
+        || is_registered_claude_tab(tab))
         && tab.tab_kind.as_deref() == Some("agent")
         && matches!(tab.agent_config, Some(AgentBackendConfig::Claude { .. }))
 }
@@ -164,6 +175,11 @@ fn resolve_saved_claude_start(
     Ok(Some(RemoteClaudeChatStart {
         cwd,
         workspace: workspace.name.clone(),
+        workspace_uid: if is_registered_claude_tab(tab) {
+            workspace.workspace_uid.clone()
+        } else {
+            None
+        },
         session_uid,
         gitterm_tools: true,
         persist: true,
@@ -217,6 +233,10 @@ pub(super) fn has_wake_mode(mode: &str) -> bool {
 
 #[allow(clippy::result_large_err)]
 impl PhoneWake<'_> {
+    pub fn workspace_root(&self) -> &Path {
+        self.root
+    }
+
     pub fn admit_checkout(&self, workspace: &str, cwd: &str) -> Result<(), Status> {
         let phone = self
             .phones
@@ -303,6 +323,7 @@ impl PhoneStart<'_> {
         Ok(RemoteClaudeChatStart {
             cwd,
             workspace: workspace.name.clone(),
+            workspace_uid: None,
             session_uid: self.session_uid.clone(),
             gitterm_tools: true,
             persist: true,
@@ -780,6 +801,9 @@ mod tests {
             std::fs::write(project.join(format!("{id}.jsonl")), transcript).unwrap();
         }
         let tab = |id: &str| json!({"dir": root.path(), "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":id, "agent_local":true, "session_uid":uuid::Uuid::new_v4().to_string()});
+        let mut registered = tab("saved");
+        registered.as_object_mut().unwrap().remove("agent_local");
+        registered["agent_chat_session_id"] = json!("registered-handle");
         let mut missing_uid = tab("missing-uid");
         missing_uid.as_object_mut().unwrap().remove("session_uid");
         let mut outside_tab = tab("outside-root");
@@ -791,7 +815,7 @@ mod tests {
         mirror_tab["agent_chat_session_id"] = json!("foreign-handle");
         let file = json!({"active_workspace":0, "workspaces":[
             {"name":"Second", "abbrev":"S", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]},
-            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[tab("saved"), missing_uid, outside_tab, app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
+            {"name":"First", "abbrev":"F", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[registered, missing_uid, outside_tab, app_tab, mirror_tab, {"dir":root.path(), "chat_session_id":"terminal"}]},
             {"name":"Disabled", "abbrev":"D", "color":"blue", "dir":root.path(), "tabs":[tab("disabled")]},
             {"name":"Remote", "abbrev":"R", "color":"blue", "dir":"/fixture", "run_chats_in_agent":true, "location":{"kind":"remote_agent", "remote_id":"elsewhere", "workspace_id":"remote", "root":"/fixture"}, "tabs":[tab("foreign")]}
         ]});
@@ -806,9 +830,14 @@ mod tests {
             ("running", "Second"),
             ("unowned", ""),
             ("hidden", "Disabled"),
+            ("owner-outside", "First"),
         ] {
             let config = ClaudeSessionConfig {
-                cwd: root.path().into(),
+                cwd: if id == "owner-outside" {
+                    outside.path().into()
+                } else {
+                    root.path().into()
+                },
                 resume: Some(id.into()),
                 snapshot_facts_dir: None,
                 model: None,
@@ -846,6 +875,7 @@ mod tests {
         );
         let running = listing["running"].as_array().unwrap();
         assert_eq!(running.len(), 2);
+        assert!(host.attach("owner-outside", None).is_none());
         for (chat, workspace) in [("running", "Second"), ("hidden", "Disabled")] {
             assert!(running
                 .iter()

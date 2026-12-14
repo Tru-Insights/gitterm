@@ -22,6 +22,13 @@ use crate::remote::client::{
 pub const CLAUDE_CHAT_PERSISTENT_CAPABILITY: &str = "claude_chat_persistent";
 
 pub const LOCAL_HOST_CAPABILITY: &str = "local_host";
+pub const CLAUDE_DURABLE_OPEN_CAPABILITY: &str = "claude_durable_open";
+
+// Durable-open responses carry these reasons verbatim for client recovery actions.
+pub const ICED_PROBE_FAILED: &str = "Could not check whether the old GitTerm is running";
+pub const ICED_RESUME_BLOCKED: &str = "Close the old GitTerm (Iced) to continue this chat here";
+pub const UNCONFIRMED_LAUNCH: &str =
+    "Claude launch identity was not confirmed; this session requires recovery";
 
 /// The first message of a remote chat stream: the session config minus
 /// what cannot cross machines. MCP servers point at this Mac's GitTerm and
@@ -32,6 +39,9 @@ pub struct RemoteClaudeChatStart {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace: String,
+    /// Stable identity assigned by the owning host's workspace document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_uid: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_uid: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -100,6 +110,7 @@ impl RemoteClaudeChatStart {
         Ok(Self {
             cwd: config.cwd.to_string_lossy().into_owned(),
             workspace: String::new(),
+            workspace_uid: None,
             session_uid: String::new(),
             gitterm_tools: false,
             persist: false,
@@ -280,17 +291,6 @@ impl RemoteChatTransport for RemoteAgentBackend {
 /// Relay one remote chat: commands out as JSON, events back from JSON.
 /// Picks the agent's protocol from its handshake. `chat_id`: attach to
 /// that running chat instead of starting (or attaching by resume id).
-#[cfg(test)]
-async fn run_remote_session(
-    backend: impl RemoteChatTransport,
-    config: ClaudeSessionConfig,
-    chat_id: Option<String>,
-    commands: mpsc::UnboundedReceiver<HarnessCommand>,
-    events: mpsc::UnboundedSender<HarnessEvent>,
-) {
-    run_agent_session(backend, config, chat_id, None, commands, events).await;
-}
-
 async fn run_agent_session(
     backend: impl RemoteChatTransport,
     config: ClaudeSessionConfig,
@@ -300,11 +300,18 @@ async fn run_agent_session(
     events: mpsc::UnboundedSender<HarnessEvent>,
 ) {
     let local = local_start.is_some();
+    let durable_open = local_start
+        .as_ref()
+        .is_some_and(|start| start.workspace_uid.is_some());
     let client = backend.config();
     let remote = format!("{} ({})", client.name, client.endpoint);
     let fail = |msg: String| {
         remote_log(&msg);
-        let _ = events.send(HarnessEvent::Error(msg));
+        let _ = events.send(if durable_open {
+            HarnessEvent::RemoteChatOpenFailed { reason: msg }
+        } else {
+            HarnessEvent::Error(msg)
+        });
         let _ = events.send(HarnessEvent::ProcessExited { code: None });
     };
     let start = match local_start
@@ -325,6 +332,16 @@ async fn run_agent_session(
     let machine = client.name.clone();
     let persistent = match backend.handshake().await {
         Ok(handshake) => {
+            if start.workspace_uid.is_some()
+                && !handshake
+                    .capabilities
+                    .iter()
+                    .any(|c| c == CLAUDE_DURABLE_OPEN_CAPABILITY)
+            {
+                return fail(format!(
+                    "{remote} needs an update to open registered Claude chats"
+                ));
+            }
             if local
                 && !handshake
                     .capabilities
@@ -350,6 +367,8 @@ async fn run_agent_session(
             events,
             chat_id,
             attached_once: false,
+            durable_open,
+            read_only_reason: None,
             last_seq: 0,
             replay_only: false,
             open_requests: std::collections::HashSet::new(),
@@ -403,6 +422,8 @@ struct RemoteChatLink<B> {
     /// The agent has answered an attach on this link; later opens resume
     /// after `last_seq`.
     attached_once: bool,
+    durable_open: bool,
+    read_only_reason: Option<String>,
     /// The last sequenced event forwarded to the tab.
     last_seq: u64,
     /// The current stream resumed without a gap: the tab already has every
@@ -462,6 +483,23 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                     StreamEnd::Lost(error) => error,
                 },
                 Err(e) if e.is_not_found() => {
+                    if self.durable_open && !self.attached_once && self.chat_id.is_some() {
+                        while let Ok(command) = self.commands.try_recv() {
+                            self.remember_shutdown(&command);
+                            self.queued.push_back(command);
+                        }
+                        // Retry a send after an unconfirmed provider released its
+                        // reservation. Attaching just to stop a chat must not launch it.
+                        if self.shutdown_requested.is_none()
+                            && self
+                                .queued
+                                .iter()
+                                .any(|cmd| matches!(cmd, HarnessCommand::SendUserMessage(_)))
+                        {
+                            self.chat_id = None;
+                            continue;
+                        }
+                    }
                     if self.handle_dropped {
                         remote_log(&format!("{}: the chat has already stopped", self.remote));
                         return;
@@ -471,7 +509,13 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                         self.machine
                     );
                     remote_log(&msg);
-                    let _ = self.events.send(HarnessEvent::Error(msg));
+                    let _ = self
+                        .events
+                        .send(if self.durable_open && !self.attached_once {
+                            HarnessEvent::RemoteChatOpenFailed { reason: msg }
+                        } else {
+                            HarnessEvent::Error(msg)
+                        });
                     let _ = self.events.send(HarnessEvent::ProcessExited { code: None });
                     return;
                 }
@@ -479,13 +523,34 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                     if !self.attached_once {
                         let msg = format!("could not start Claude on {}: {e}", self.remote);
                         remote_log(&msg);
-                        let _ = self.events.send(HarnessEvent::Error(msg));
+                        let error = if let Some(reason) = e
+                            .failed_precondition_message()
+                            .filter(|_| self.durable_open)
+                        {
+                            HarnessEvent::RemoteChatRecoveryRequired {
+                                reason: reason.into(),
+                            }
+                        } else if self.durable_open {
+                            HarnessEvent::RemoteChatOpenFailed { reason: msg }
+                        } else {
+                            HarnessEvent::Error(msg)
+                        };
+                        let _ = self.events.send(error);
                         let _ = self.events.send(HarnessEvent::ProcessExited { code: None });
                         return;
                     }
                     e.to_string()
                 }
             };
+            if self.durable_open && !self.attached_once {
+                let reason = format!("could not open Claude on {}: {error}", self.remote);
+                remote_log(&reason);
+                let _ = self
+                    .events
+                    .send(HarnessEvent::RemoteChatOpenFailed { reason });
+                let _ = self.events.send(HarnessEvent::ProcessExited { code: None });
+                return;
+            }
             if self.handle_dropped && self.shutdown_requested.is_none() {
                 remote_log(&format!(
                     "{}: connection lost ({error}) after the handle was dropped; detached",
@@ -559,6 +624,12 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
         out_tx: &mpsc::UnboundedSender<String>,
         cmd: HarnessCommand,
     ) -> bool {
+        if !matches!(cmd, HarnessCommand::Shutdown | HarnessCommand::CloseTab) {
+            if let Some(reason) = &self.read_only_reason {
+                let _ = self.events.send(HarnessEvent::Error(reason.clone()));
+                return true;
+            }
+        }
         self.remember_shutdown(&cmd);
         match serde_json::to_string(&cmd) {
             Ok(json) => {
@@ -678,6 +749,29 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
             info.head_seq,
             info.gap
         ));
+        let recovery_changed = self.read_only_reason != info.read_only_reason;
+        if ((first && self.durable_open) || (recovery_changed && info.read_only_reason.is_none()))
+            && self
+                .events
+                .send(HarnessEvent::RemoteChatRegistered {
+                    chat_id: info.chat_id.clone(),
+                })
+                .is_err()
+        {
+            return false;
+        }
+        if recovery_changed {
+            self.read_only_reason = info.read_only_reason;
+            if self.read_only_reason.as_ref().is_some_and(|reason| {
+                self.events
+                    .send(HarnessEvent::RemoteChatRecoveryRequired {
+                        reason: reason.clone(),
+                    })
+                    .is_err()
+            }) {
+                return false;
+            }
+        }
         self.chat_id = Some(info.chat_id);
         self.backoff = RECONNECT_FIRST_DELAY;
         // From the head on, unless the agent is replaying what we missed.

@@ -20,6 +20,8 @@ pub(crate) struct Status {
     pub offer: Option<&'static str>,
     pub detail: String,
     attempted: bool,
+    start_attempted: bool,
+    stopped: bool,
 }
 impl Status {
     fn is_busy(&self) -> bool {
@@ -52,6 +54,7 @@ trait Platform {
     fn probe(&self) -> Result<Status, String>;
     fn bundled_version(&self) -> Result<String, String>;
     fn install(&self) -> Result<(), String>;
+    fn start_installed(&self) -> Result<(), String>;
 }
 struct System {
     home: PathBuf,
@@ -77,7 +80,7 @@ impl Platform for System {
         if !self.home.join(".config/gitterm-v6-agent/token").exists() {
             return Ok(Status {
                 address,
-                offer: Some("Install the GitTerm agent"),
+                offer: Some("Install and start agent"),
                 detail: "The agent is not installed on this Mac.".into(),
                 ..Default::default()
             });
@@ -89,44 +92,58 @@ impl Platform for System {
         let result = runtime.block_on(async {
             let backend = crate::remote_client::PreviewSourceHost::backend_local(agent);
             tokio::time::timeout(Duration::from_secs(5), async {
-                let (handshake, workers) = backend
-                    .handshake_with_task_activity()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if handshake.protocol_version != gitterm_core::remote::client::PROTOCOL_VERSION {
-                    return Err("Local agent protocol is incompatible with this app".into());
+                let (handshake, workers) = backend.handshake_with_task_activity().await?;
+                if handshake.protocol_version != gitterm_core::remote::client::PROTOCOL_VERSION
+                    || !handshake.capabilities.iter().any(|capability| {
+                        capability == gitterm_core::harness::remote_chat::CLAUDE_DURABLE_OPEN_CAPABILITY
+                    })
+                {
+                    return Ok(Status {
+                        address: address.clone(),
+                        detail: "This Mac's agent needs an update for Claude chats.".into(),
+                        offer: Some("Update the GitTerm agent"),
+                        ..Default::default()
+                    });
                 }
                 // An authenticated listing verifies health and includes chats without an app link.
-                let chats = backend
-                    .list_claude_chats()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(Status {
+                let chats = backend.list_claude_chats().await?;
+                Ok::<_, gitterm_core::remote::client::RemoteAgentClientError>(Status {
                     version: Some(handshake.agent_version),
                     running: true,
                     address: address.clone(),
                     chats: chats.len(),
                     workers,
-                    busy: chats
-                        .iter()
-                        .filter(|chat| chat.state != RunningClaudeChatState::Idle)
-                        .count(),
+                    busy: chats.iter().filter(|chat| chat.state != RunningClaudeChatState::Idle).count(),
                     ..Default::default()
                 })
             })
             .await
-            .map_err(|_| "Local agent health check timed out".to_string())?
         });
         match result {
-            Ok(status) => Ok(status),
-            Err(error) => Ok(Status {
+            Ok(Ok(status)) => Ok(status),
+            Err(_) => Ok(stopped_status(
                 address,
-                detail: error,
-                offer: Some("Repair the GitTerm agent"),
-                ..Default::default()
-            }),
+                "The local agent did not answer in time.",
+            )),
+            Ok(Err(error)) if error.is_transport_unavailable() => {
+                Ok(stopped_status(address, &error.to_string()))
+            }
+            Ok(Err(error)) => {
+                let label = if error.is_unauthenticated() {
+                    "This Mac's agent rejected its credential"
+                } else {
+                    "Claude agent connection failed"
+                };
+                Ok(Status {
+                    address,
+                    detail: format!("{label}. {error}"),
+                    offer: Some("Retry connection"),
+                    ..Default::default()
+                })
+            }
         }
     }
+
     fn bundled_version(&self) -> Result<String, String> {
         let output = std::process::Command::new(&self.binary)
             .arg("--version")
@@ -145,6 +162,9 @@ impl Platform for System {
     fn install(&self) -> Result<(), String> {
         install_binary(&self.binary, &self.home)
     }
+    fn start_installed(&self) -> Result<(), String> {
+        start_installed(&self.home)
+    }
 }
 fn install_binary(binary: &Path, home: &Path) -> Result<(), String> {
     let output = std::process::Command::new(binary)
@@ -161,6 +181,58 @@ fn install_binary(binary: &Path, home: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
+}
+
+fn stopped_status(address: String, detail: &str) -> Status {
+    Status {
+        address,
+        detail: format!("Agent unavailable on this Mac. {detail}"),
+        offer: Some("Start agent"),
+        stopped: true,
+        ..Default::default()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_installed(home: &Path) -> Result<(), String> {
+    const LABEL: &str = "com.cree8.gitterm.v6.agent";
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let service = format!("{domain}/{LABEL}");
+    let launchctl = |args: &[&str]| {
+        std::process::Command::new("/bin/launchctl")
+            .args(args)
+            .output()
+            .map_err(|error| format!("Run launchctl: {error}"))
+    };
+    if !launchctl(&["print", &service])?.status.success() {
+        let plist = home
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist"));
+        let plist = plist
+            .to_str()
+            .ok_or("Local agent launchd path must be UTF-8")?;
+        let started = launchctl(&["bootstrap", &domain, plist])?;
+        if !started.status.success() && !launchctl(&["print", &service])?.status.success() {
+            return Err(format!(
+                "Start agent launchd job: {}",
+                String::from_utf8_lossy(&started.stderr).trim()
+            ));
+        }
+    }
+    let started = launchctl(&["kickstart", &service])?;
+    if started.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Start agent launchd job: {}",
+            String::from_utf8_lossy(&started.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_installed(_home: &Path) -> Result<(), String> {
+    Err("Start the configured GitTerm agent with the host service supervisor.".into())
 }
 
 // Bundle versions use package+source_epoch.hash; equal source revisions never restart.
@@ -187,7 +259,13 @@ fn older_than(status: &Status, bundled: &str) -> bool {
             .zip(version_key(bundled))
             .is_some_and(|(installed, bundled)| installed < bundled)
 }
-fn check(live: bool, approved: bool, automatic: bool, platform: &dyn Platform) -> Status {
+fn check(
+    live: bool,
+    approved: bool,
+    automatic: bool,
+    may_start: bool,
+    platform: &dyn Platform,
+) -> Status {
     if !live {
         return Status {
             detail: "Preview never installs or updates the agent.".into(),
@@ -202,6 +280,19 @@ fn check(live: bool, approved: bool, automatic: bool, platform: &dyn Platform) -
             ..Default::default()
         },
     };
+    if status.stopped {
+        if approved || may_start {
+            status.start_attempted = true;
+            match platform.start_installed() {
+                Ok(()) => status.detail = "Starting agent on this Mac".into(),
+                Err(error) => status.detail = format!("Agent unavailable on this Mac. {error}"),
+            }
+        }
+        return status;
+    }
+    if status.offer == Some("Retry connection") {
+        return status;
+    }
     let bundled = match platform.bundled_version() {
         Ok(version) => version,
         Err(error) => {
@@ -260,13 +351,19 @@ pub(crate) fn request(cx: &mut App) {
         return;
     }
     if let Some(state) = cx.try_global::<State>()
-        && state.status.offer.is_some()
+        && let Some(action) = state.status.offer
         && !state.checking
     {
         cx.update_global::<State, _>(|state, _| {
             state.requested = true;
             state.status.offer = None;
-            state.status.detail = "Installing the GitTerm agent…".into();
+            state.status.detail = match action {
+                "Retry connection" => "Reconnecting to agent on this Mac…",
+                "Start agent" => "Starting agent on this Mac…",
+                "Install and start agent" => "Installing the GitTerm agent…",
+                _ => "Updating the GitTerm agent…",
+            }
+            .into();
         });
     }
 }
@@ -280,15 +377,20 @@ pub(crate) fn start(cx: &mut Context<crate::task_host::TaskHostOwner>) -> gpui::
     cx.set_global(State::default());
     cx.spawn(async move |owner, cx| {
         let mut automatic = true;
+        let mut may_start = true;
         loop {
             let Ok(Some(approved)) = owner.update(cx, |owner, cx| {
                 if !owner.is_live() || owner.is_shut_down() || crate::safe_mode::active(cx) {
                     return None;
                 }
-                Some(cx.update_global::<State, _>(|state, _| {
-                    state.checking = true;
-                    std::mem::take(&mut state.requested)
-                }))
+                let approved = cx.global::<State>().requested;
+                if approved {
+                    cx.update_global::<State, _>(|state, _| {
+                        state.checking = true;
+                        state.requested = false;
+                    });
+                }
+                Some(approved)
             }) else {
                 break;
             };
@@ -296,7 +398,7 @@ pub(crate) fn start(cx: &mut Context<crate::task_host::TaskHostOwner>) -> gpui::
                 .background_executor()
                 .spawn(async move {
                     match System::new() {
-                        Ok(system) => check(true, approved, automatic, &system),
+                        Ok(system) => check(true, approved, automatic, may_start, &system),
                         Err(error) => Status {
                             detail: error,
                             ..Default::default()
@@ -307,12 +409,20 @@ pub(crate) fn start(cx: &mut Context<crate::task_host::TaskHostOwner>) -> gpui::
             if status.attempted {
                 automatic = false;
             }
+            if status.running {
+                may_start = true;
+            } else if status.start_attempted {
+                may_start = false;
+            }
             if owner
                 .update(cx, |_, cx| {
-                    cx.update_global::<State, _>(|state, _| {
-                        state.status = status;
-                        state.checking = false;
-                    });
+                    let state = cx.global::<State>();
+                    if state.status != status || state.checking {
+                        cx.update_global::<State, _>(|state, _| {
+                            state.status = status;
+                            state.checking = false;
+                        });
+                    }
                 })
                 .is_err()
             {
@@ -384,6 +494,7 @@ mod tests {
         snapshots: RefCell<VecDeque<Status>>,
         probes: Cell<usize>,
         installs: Cell<usize>,
+        starts: Cell<usize>,
     }
     impl Fake {
         fn new(snapshots: Vec<Status>) -> Self {
@@ -391,6 +502,7 @@ mod tests {
                 snapshots: RefCell::new(snapshots.into()),
                 probes: Cell::new(0),
                 installs: Cell::new(0),
+                starts: Cell::new(0),
             }
         }
     }
@@ -410,6 +522,10 @@ mod tests {
             self.installs.set(self.installs.get() + 1);
             Ok(())
         }
+        fn start_installed(&self) -> Result<(), String> {
+            self.starts.set(self.starts.get() + 1);
+            Ok(())
+        }
     }
     fn running(busy: usize) -> Status {
         Status {
@@ -421,6 +537,22 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn stopped_agent_starts_once_until_the_next_outage_or_explicit_request() {
+        let stopped =
+            || stopped_status("http://127.0.0.1:4321".into(), "fixture connection refused");
+        let fake = Fake::new(vec![stopped(), stopped(), stopped()]);
+        let first = check(true, false, false, true, &fake);
+        assert!(first.start_attempted);
+        assert!(first.detail.contains("Starting agent"));
+        let second = check(true, false, false, !first.start_attempted, &fake);
+        assert!(!second.start_attempted);
+        assert!(second.detail.contains("Agent unavailable"));
+        assert!(check(true, true, false, false, &fake).start_attempted);
+        assert_eq!(fake.starts.get(), 2);
+        assert_eq!(fake.installs.get(), 0);
+    }
+
     #[test]
     fn isolated_live_instances_do_not_manage_the_user_service() {
         assert!(manages_root(
@@ -486,20 +618,20 @@ mod tests {
             ..Default::default()
         };
         let fake = Fake::new(vec![missing.clone(), missing]);
-        let status = check(true, false, true, &fake);
+        let status = check(true, false, true, false, &fake);
         assert_eq!(status.offer, Some("Install the GitTerm agent"));
         assert_eq!(fake.installs.get(), 0);
-        assert!(check(true, true, true, &fake).attempted);
+        assert!(check(true, true, true, false, &fake).attempted);
         assert_eq!(fake.installs.get(), 1);
     }
     #[test]
     fn automatic_update_requires_two_idle_health_checks() {
         let fake = Fake::new(vec![running(0), running(0)]);
-        assert!(check(true, false, true, &fake).attempted);
+        assert!(check(true, false, true, false, &fake).attempted);
         assert_eq!(fake.probes.get(), 2);
         assert_eq!(fake.installs.get(), 1);
         let fake = Fake::new(vec![running(0), running(1)]);
-        assert!(!check(true, false, true, &fake).attempted);
+        assert!(!check(true, false, true, false, &fake).attempted);
         assert_eq!(fake.installs.get(), 0);
     }
     #[test]
@@ -509,23 +641,23 @@ mod tests {
             ..running(0)
         };
         let fake = Fake::new(vec![busy.clone()]);
-        let status = check(true, false, true, &fake);
+        let status = check(true, false, true, false, &fake);
         assert!(!status.attempted);
         assert!(status.detail.contains("0 chats and 3 workers are busy"));
         assert_eq!(fake.installs.get(), 0);
 
         let fake = Fake::new(vec![running(0), busy.clone()]);
-        let status = check(true, false, true, &fake);
+        let status = check(true, false, true, false, &fake);
         assert!(!status.attempted);
         assert!(status.detail.contains("0 chats and 3 workers are busy"));
         assert_eq!(fake.installs.get(), 0);
 
         let fake = Fake::new(vec![running(0), running(0)]);
-        assert!(check(true, false, true, &fake).attempted);
+        assert!(check(true, false, true, false, &fake).attempted);
         assert_eq!(fake.installs.get(), 1);
 
         let fake = Fake::new(vec![busy]);
-        assert!(check(true, true, true, &fake).attempted);
+        assert!(check(true, true, true, false, &fake).attempted);
         assert_eq!(fake.probes.get(), 1);
         assert_eq!(fake.installs.get(), 1);
     }
@@ -538,26 +670,26 @@ mod tests {
                 ..running(0)
             },
         ]);
-        assert!(!check(true, false, true, &fake).attempted);
+        assert!(!check(true, false, true, false, &fake).attempted);
         assert_eq!(fake.installs.get(), 0);
     }
     #[test]
     fn busy_and_awaiting_input_chats_offer_update_until_idle_or_approved() {
         let fake = Fake::new(vec![running(1), running(1)]);
         assert!(
-            check(true, false, true, &fake)
+            check(true, false, true, false, &fake)
                 .offer
                 .unwrap()
                 .contains("Update")
         );
         assert_eq!(fake.installs.get(), 0);
-        check(true, true, true, &fake);
+        check(true, true, true, false, &fake);
         assert_eq!(fake.installs.get(), 1);
     }
     #[test]
     fn preview_never_probes_installs_or_updates_even_with_approval() {
         let fake = Fake::new(vec![]);
-        let status = check(false, true, true, &fake);
+        let status = check(false, true, true, false, &fake);
         assert!(status.offer.is_none());
         assert_eq!(fake.probes.get(), 0);
         assert_eq!(fake.installs.get(), 0);
@@ -574,11 +706,11 @@ mod tests {
                 version: Some(version.into()),
                 ..running(0)
             }]);
-            check(true, false, true, &fake);
+            check(true, false, true, false, &fake);
             assert_eq!(fake.installs.get(), 0, "{version}");
         }
         let fake = Fake::new(vec![running(0)]);
-        assert!(!check(true, false, false, &fake).attempted);
+        assert!(!check(true, false, false, false, &fake).attempted);
     }
     #[test]
     fn settings_status_contains_version_running_address_and_chat_count() {

@@ -165,6 +165,7 @@ for line in sys.stdin:
         local: None,
         workspace_config_root: Some(config.clone()),
         task_status: Arc::default(),
+        preview_session: None,
         summary_reads: Arc::default(),
     }
     .with_local_host(&agent, "own-token".into())

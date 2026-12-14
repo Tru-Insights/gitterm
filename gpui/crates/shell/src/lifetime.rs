@@ -498,8 +498,8 @@ mod tests {
             return;
         }
         let error = Lifetime::acquire(&roots)
-            .err()
-            .expect("replacement started")
+            .map(drop)
+            .expect_err("replacement started")
             .to_string();
         assert!(
             error.contains("already in use") || error.contains("unresolved prior shutdown"),
@@ -669,7 +669,7 @@ mod tests {
         lifetime.active = false; // Simulate process death, bypassing clean Drop.
         drop(lifetime);
         replacement(dir.path());
-        let error = Lifetime::acquire(&roots).err().unwrap().to_string();
+        let error = Lifetime::acquire(&roots).map(drop).unwrap_err().to_string();
         assert!(
             error.contains(&format!("PID {} is still alive", survivor.id())),
             "{error}"

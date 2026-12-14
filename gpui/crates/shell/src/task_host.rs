@@ -516,6 +516,21 @@ impl TaskHostOwner {
         Self::start_with(config, Vec::new(), Some(lock), Some(services), startup, cx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_desktop(&self) -> gitterm_core::desktop_store::DesktopStore {
+        gitterm_core::desktop_store::DesktopStore::with_lock(self.lock.clone().unwrap()).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_fixture_agent_link(
+        &mut self,
+        agent: gitterm_core::remote::config::RemoteAgentConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self._agent_link =
+            self.start_agent_link(Arc::new(crate::local_agent::FixtureLink(agent)), cx);
+    }
+
     /// Start live services in tests while keeping each local listener on an
     /// OS-assigned port. Production startup continues to use the V6 bands.
     #[cfg(test)]
@@ -1076,6 +1091,28 @@ impl TaskHostOwner {
     ) -> Vec<gitterm_core::harness::claude::ClaudeMcpServer> {
         self.host.issue_caller(caller);
         self.claude_mcp_tools(caller)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn preview_claude_tools(
+        &self,
+        caller: &str,
+    ) -> gitterm_core::remote::preview_chat::PreviewTools {
+        use gitterm_core::remote::preview_chat::{PreviewTools, ToolEndpoint};
+        if self.is_live() {
+            return PreviewTools::default();
+        }
+        self.host.issue_caller(caller);
+        let descriptor =
+            |[(_, endpoint), (_, token)]: [(String, String); 2]| ToolEndpoint { endpoint, token };
+        PreviewTools {
+            task: self
+                .task_connection()
+                .map(|connection| descriptor(connection.terminal_environment(None))),
+            browser: self
+                .browser_connection()
+                .map(|connection| descriptor(connection.terminal_environment(None))),
+        }
     }
 
     /// Construct allowed tools without granting authority to an agent pane.

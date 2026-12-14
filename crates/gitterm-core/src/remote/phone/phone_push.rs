@@ -772,13 +772,13 @@ mod tests {
         std::fs::write(&path, "not a key").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(ApnsSender::new(config(path.clone()))
-            .err()
-            .unwrap()
+            .map(drop)
+            .unwrap_err()
             .contains("0600"));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(ApnsSender::new(config(path.clone()))
-            .err()
-            .unwrap()
+            .map(drop)
+            .unwrap_err()
             .contains("PKCS#8"));
         let generated =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())

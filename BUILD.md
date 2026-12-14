@@ -6,9 +6,9 @@ The Iced app builds with any current stable Rust. The GPUI app (`gpui/`) needs
 instead of plain `cargo`; it calls rustup by absolute path and does not install
 or update a toolchain. Bundle scripts and macOS CI use this selection too.
 
-The root workspace contains only the Iced app, including on Windows. The macOS
-GPUI app has a separate workspace, lockfile, executable and app bundle under
-`gpui/`; see [`gpui/README.md`](gpui/README.md).
+The root workspace contains the GitTerm agent, shared crates and the legacy
+Iced desktop for Windows and Linux. The macOS GPUI desktop has a separate
+workspace and lockfile under `gpui/`. See [`gpui/README.md`](gpui/README.md).
 
 ## First-Time Setup (Any Platform)
 
@@ -25,19 +25,23 @@ This is a per-clone setting; you don't need to commit it.
 ## macOS (Local Build)
 
 ### Development Build
+
 ```bash
-cargo build
-cargo run
+scripts/cargo.sh run --manifest-path gpui/Cargo.toml -- --preview
+scripts/cargo.sh run -- --help  # agent CLI
 ```
 
-### Release Build & App Bundle
+### Release Build and Installation
+
 ```bash
-./scripts/bundle.sh
+scripts/bundle.sh
+scripts/install-gpui.sh 'gpui/target/GitTerm GPUI.app'
+open "$HOME/Applications/GitTerm GPUI.app"
 ```
 
-This creates `target/GitTerm V6.app` which you can:
-- Copy to Applications: `cp -R "target/GitTerm V6.app" /Applications/`
-- Or open directly: `open "target/GitTerm V6.app"`
+The app includes the agent. If `CARGO_TARGET_DIR` is set, the bundler
+writes the app there instead. See [agent installation](docs/AGENT_INSTALL.md)
+for the local service.
 
 ## Linux (Local Build)
 
@@ -79,7 +83,7 @@ GitTerm depends on a custom `iced_term` fork that needs to be cloned alongside i
 git clone https://github.com/Tru-Insights/gitterm.git
 git clone https://github.com/Tru-Insights/iced_term.git iced_term_fork
 cd gitterm
-cargo build --release
+cargo build --release --bin gitterm-v6
 ```
 
 Binary at: `target/release/gitterm-v6`
@@ -87,7 +91,6 @@ Binary at: `target/release/gitterm-v6`
 Feature flags:
 - `stt` — voice (whisper-rs + cpal). Required for shipping.
 - `excalidraw` — diagram viewer surface. Optional.
-- `./scripts/bundle.sh` builds with both (`stt excalidraw`).
 
 ### Running
 
@@ -102,7 +105,7 @@ GitHub Actions builds run on:
 - Tag push (e.g. `v1.0.0`) — also creates a Release with attached binaries
 - Manual workflow dispatch
 
-**Platforms built:** macOS (x86_64 + aarch64) `.app`, Windows `.exe`, Linux binary.
+**Release assets:** the arm64 macOS GitTerm GPUI app zip (bundled agent), the legacy Windows x86_64 exe, and the legacy Linux x86_64 binary.
 
 ### Before triggering CI
 
@@ -143,7 +146,7 @@ git push origin master          # if it's not
 
 2. **Build**
    ```bash
-   cargo build --release --target x86_64-pc-windows-gnu
+   cargo build --release --bin gitterm-v6 --target x86_64-pc-windows-gnu
    ```
 
    Binary at: `target/x86_64-pc-windows-gnu/release/gitterm-v6.exe`
@@ -158,7 +161,7 @@ git push origin master          # if it's not
 
 2. **Build**
    ```bash
-   cargo build --release --target x86_64-unknown-linux-gnu
+   cargo build --release --bin gitterm-v6 --target x86_64-unknown-linux-gnu
    ```
 
    Binary at: `target/x86_64-unknown-linux-gnu/release/gitterm-v6`

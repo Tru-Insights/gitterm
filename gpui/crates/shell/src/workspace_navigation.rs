@@ -794,7 +794,7 @@ mod tests {
                 state.slide.scroll(
                     f32::from(bounds.size.width) * fraction,
                     count,
-                    Instant::now(),
+                    SLIDE_TIME.get().unwrap_or_else(Instant::now),
                 );
                 cx.notify();
             });
@@ -843,6 +843,8 @@ mod tests {
         assert_eq!(sidebar.size.width, px(240.));
         assert_eq!(main.origin.x, divider.right());
         assert!(cx.debug_bounds("workspace-sidebar-2").is_none());
+        // Drawing can drain filesystem work past the swipe debounce.
+        let _clock = SlideClock::new();
         scroll_panel(cx, &shell, 0.25);
         let shift = host.size.width * 0.25;
         assert_x(cx, "sidebar", sidebar.origin.x - shift);
@@ -940,6 +942,8 @@ mod tests {
         let host = cx.debug_bounds("workspace-slide-host").unwrap();
         let close = cx.debug_bounds("close-file-viewer").unwrap();
         let main = cx.debug_bounds("workspace-main-1").unwrap();
+        // Drawing can drain filesystem work past the swipe debounce.
+        let _clock = SlideClock::new();
         scroll_panel(cx, &shell, 0.25);
         assert_x(
             cx,

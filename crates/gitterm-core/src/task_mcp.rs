@@ -1563,8 +1563,8 @@ mod tests {
             refused_html_preview(),
             TEST_SERVER_VERSION,
         )
-        .err()
-        .unwrap();
+        .map(drop)
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 

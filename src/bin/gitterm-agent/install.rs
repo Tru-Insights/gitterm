@@ -32,7 +32,10 @@ impl Launchctl for SystemLaunchctl {
     }
 }
 
-pub(super) fn run(launchctl: &dyn Launchctl) -> Result<()> {
+pub(super) fn run(
+    launchctl: &dyn Launchctl,
+    #[cfg(target_os = "macos")] probe: impl FnOnce() -> std::result::Result<(), String>,
+) -> Result<()> {
     if !cfg!(target_os = "macos") {
         return Err("install is supported only on macOS".into());
     }
@@ -41,6 +44,8 @@ pub(super) fn run(launchctl: &dyn Launchctl) -> Result<()> {
     // SAFETY: getuid has no preconditions and does not modify process state.
     let uid = unsafe { libc::getuid() };
     install(home, &std::env::current_exe()?, uid, launchctl)?;
+    #[cfg(target_os = "macos")]
+    super::desktop_install::retire_if_iced_closed(home, None, probe);
     println!(
         "Installed {}",
         home.join(".local/bin/gitterm-v6-agent").display()
@@ -423,12 +428,18 @@ mod tests {
             let Ok(role) = std::env::var(ROLE) else {
                 return;
             };
-            if role == "install" {
+            if role.starts_with("install") {
                 let ctl = FakeLaunchctl {
                     loaded: true,
                     ..Default::default()
                 };
-                run(&ctl).unwrap();
+                run(&ctl, || match role.as_str() {
+                    "install" => Ok(()),
+                    "install-running" => Err("Iced PID 601 is still running".into()),
+                    "install-unverifiable" => Err("unrecognized process inventory row".into()),
+                    _ => panic!("unexpected fixture role {role}"),
+                })
+                .unwrap();
                 let ops: Vec<_> = ctl
                     .calls
                     .into_inner()
@@ -454,6 +465,41 @@ mod tests {
             println!("\nREADY");
             io::stdout().flush().unwrap();
             io::stdin().read_line(&mut String::new()).unwrap();
+        }
+
+        #[test]
+        fn plain_install_only_retires_after_a_successful_exit_probe() {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(".config/gitterm-v6");
+            let app = home.path().join("Applications/GitTerm V6.app");
+            fs::create_dir_all(app.join("Contents")).unwrap();
+            let mut info = plist::Dictionary::new();
+            info.insert("CFBundleIdentifier".into(), "com.cree8.gitterm.v6".into());
+            info.insert("CFBundleExecutable".into(), "gitterm-v6".into());
+            plist::Value::Dictionary(info)
+                .to_file_xml(app.join("Contents/Info.plist"))
+                .unwrap();
+
+            for role in ["install-running", "install-unverifiable", "install"] {
+                let output = fixture(home.path(), &root, role).output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{role}: {stderr}");
+                assert!(home.path().join(".local/bin/gitterm-v6-agent").is_file());
+                assert!(!root.exists());
+                if role == "install" {
+                    assert!(!app.exists());
+                    assert!(app
+                        .with_extension("retired")
+                        .join("RetiredContents/Info.plist")
+                        .is_file());
+                } else {
+                    assert!(app.join("Contents/Info.plist").is_file());
+                    assert!(
+                        stderr.contains("close GitTerm V6 to finish retiring it"),
+                        "{stderr}"
+                    );
+                }
+            }
         }
 
         #[test]

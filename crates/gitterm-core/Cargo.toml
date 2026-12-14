@@ -13,6 +13,7 @@ runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:tok
 agent-host = ["runtime"]
 
 excalidraw = []
+claude-native-host = ["runtime"]
 
 # Codex trust parsing. The root workspace pins toml =0.8.2 in its own
 # Cargo.toml; GPUI resolves a later 0.8.x (its transitive requirement), and
