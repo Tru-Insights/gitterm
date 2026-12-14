@@ -1,0 +1,196 @@
+use serde_json::json;
+
+use super::*;
+
+fn activation(root: &Path) -> Activation {
+    Activation {
+        source: root.join("historical-source"),
+        source_identity: Some((41, 42)),
+        backup: Some(root.join("fixture-backup")),
+    }
+}
+
+fn fixture() -> Map<String, Value> {
+    let rows: Vec<_> = (0..43)
+        .map(|index| {
+            json!({
+                "workspace_uid": format!("row-{index}"),
+                "name": format!("Workspace {index}"),
+                "abbrev": "ws",
+                "dir": format!("/fixture/{}", index % 10),
+                "color": "Blue",
+                "active": index % 3 == 0,
+                "parked": (index % 3 == 1).then_some(json!({
+                    "note": "waiting", "parked_at": "2026-12-01T00:00:00Z", "opaque_wake_rule": {}
+                })),
+                "tabs": [{
+                    "dir": "/fixture",
+                    "session_uid": format!("tab-{index}"),
+                    "opaque_tab": {"history": [1, 2, 3]}
+                }],
+                "active_tab": 0,
+                "opaque_row": true
+            })
+        })
+        .collect();
+    let mut document = json!({
+        "active_workspace": 3,
+        "workspaces": rows,
+        "opaque_document": {"welcome": true}
+    });
+    document["workspaces"][42]
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_uid");
+    document.as_object().unwrap().clone()
+}
+
+fn open(uid: &str, active: bool) -> SetOpen {
+    SetOpen {
+        workspace_uid: uid.to_owned(),
+        active,
+    }
+}
+
+fn patch(id: &str, chat: &str) -> TabMetadata {
+    TabMetadata {
+        workspace_uid: format!("row-{id}"),
+        session_uid: format!("tab-{id}"),
+        chat_session_id: Some(ChatSessionPatch::Set(chat.into())),
+        worker_shutdown_refused: None,
+    }
+}
+
+#[tokio::test]
+async fn publishes_only_committed_rows_and_replays_same_intent() {
+    let root = tempfile::tempdir().unwrap();
+    let first = initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    let mut events = writer.subscribe();
+    let receipt = writer
+        .set_open("owner".into(), "close".into(), 1, open("row-0", false))
+        .await
+        .unwrap();
+    let event = events.try_recv().unwrap();
+    assert_eq!((event.from_revision, event.revision), (1, 2));
+    assert_eq!(receipt.revision, 2);
+    assert_eq!(event.rows.len(), 1);
+    assert_eq!(event.rows[0].index, 0);
+    assert_eq!(event.rows[0].row["active"], false);
+    assert_eq!(
+        event.rows[0].row["tabs"][0]["opaque_tab"]["history"],
+        json!([1, 2, 3])
+    );
+    assert_eq!(
+        writer
+            .set_open("owner".into(), "close".into(), 1, open("row-0", false))
+            .await,
+        Ok(receipt.clone())
+    );
+    assert!(matches!(
+        writer
+            .set_open("owner".into(), "close".into(), 2, open("row-15", false))
+            .await,
+        Err(CatalogError::Invalid(_))
+    ));
+    assert_eq!(
+        writer
+            .set_open(
+                "another-owner".into(),
+                "close".into(),
+                1,
+                open("row-15", false)
+            )
+            .await,
+        Err(CatalogError::Conflict { revision: 2 })
+    );
+    assert!(events.try_recv().is_err());
+    let last = writer.snapshot().await.unwrap();
+    assert_eq!(last.catalog_id, first.catalog_id);
+    for index in 1..43 {
+        assert_eq!(
+            last.document["workspaces"][index],
+            first.document["workspaces"][index]
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_writer_and_exact_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let mut document = fixture();
+    document.get_mut("workspaces").unwrap()[1]["workspace_uid"] = json!("row-0");
+    initialize(root.path(), activation(root.path()), document).unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    assert!(matches!(
+        CatalogWriter::start(root.path().into()).await,
+        Err(CatalogError::Busy)
+    ));
+    assert_eq!(
+        writer
+            .set_open("owner".into(), "ambiguous".into(), 1, open("row-0", false))
+            .await,
+        Err(CatalogError::Target),
+    );
+    // A different row on the same checkout is still an addressable row.
+    assert!(writer
+        .set_open("owner".into(), "unique".into(), 1, open("row-10", true))
+        .await
+        .is_ok());
+    assert_eq!(
+        writer.snapshot().await.unwrap().document["workspaces"][1]["workspace_uid"],
+        "row-0"
+    );
+}
+
+#[test]
+fn coalesces_pending_metadata_with_a_durable_ordering_barrier() {
+    use std::thread;
+
+    let root = tempfile::tempdir().unwrap();
+    initialize(root.path(), activation(root.path()), fixture()).unwrap();
+    let lock = StateLock::acquire_named_in_existing_root(root.path(), WRITER_LOCK).unwrap();
+    let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
+    let (deltas, mut events) = broadcast::channel(QUEUE_CAPACITY);
+    let enqueue = |expected, patch| {
+        let (reply, receipt) = oneshot::channel();
+        assert!(queue
+            .try_send(Command::TabMetadata(MetadataRequest {
+                expected,
+                patch,
+                reply
+            }))
+            .is_ok());
+        receipt
+    };
+    let first = enqueue(1, patch("0", "first"));
+    let second = enqueue(1, patch("0", "second"));
+    let (reply, closed) = oneshot::channel();
+    assert!(queue
+        .try_send(Command::SetOpen {
+            principal: "owner".into(),
+            intent: "close".into(),
+            expected: 2,
+            operation: open("row-0", false),
+            reply,
+        })
+        .is_ok());
+    let last = enqueue(3, patch("0", "second"));
+    drop(queue);
+    thread::spawn(move || run(&lock, receiver, deltas))
+        .join()
+        .unwrap();
+
+    assert_eq!(first.blocking_recv().unwrap().unwrap().revision, 2);
+    assert_eq!(second.blocking_recv().unwrap().unwrap().revision, 2);
+    assert_eq!(closed.blocking_recv().unwrap().unwrap().revision, 3);
+    assert_eq!(last.blocking_recv().unwrap().unwrap().revision, 3);
+    let patched = events.try_recv().unwrap();
+    assert_eq!(patched.rows.len(), 1);
+    assert_eq!(patched.rows[0].row["tabs"][0]["chat_session_id"], "second");
+    assert_eq!(patched.rows[0].row["active"], true);
+    let closed = events.try_recv().unwrap();
+    assert_eq!(closed.rows.len(), 1);
+    assert_eq!(closed.rows[0].row["active"], false);
+    assert!(events.try_recv().is_err());
+}

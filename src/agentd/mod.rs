@@ -20,3 +20,5 @@ mod pr_watch;
 pub mod task_host;
 
 mod task_executor;
+
+pub mod workspace_catalog;
