@@ -1,4 +1,4 @@
-use super::super::log;
+use super::super::{log, macos_shell};
 use super::{process_info, snapshot, Pid, MARKER_ENV};
 use gitterm_core::tasks::WorkerRecoveryReason;
 use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path, ptr};
@@ -6,6 +6,7 @@ use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path, ptr};
 pub(super) struct Environment {
     buffer: Vec<u8>,
     marker: String,
+    argv0_marker: String,
 }
 
 impl Environment {
@@ -33,6 +34,7 @@ impl Environment {
         Ok(Self {
             buffer: vec![0; max as usize],
             marker: format!("{MARKER_ENV}={marker}"),
+            argv0_marker: format!("{}{marker}/zsh", macos_shell::ARGV0_PREFIX),
         })
     }
 
@@ -60,16 +62,26 @@ impl Environment {
                 _ => Err(error),
             };
         }
-        Ok(has_marker(&self.buffer[..size], self.marker.as_bytes()))
+        Ok(has_marker(
+            &self.buffer[..size],
+            self.marker.as_bytes(),
+            self.argv0_marker.as_bytes(),
+        ))
     }
 }
 
-fn has_marker(args: &[u8], marker: &[u8]) -> bool {
+fn has_marker(args: &[u8], marker: &[u8], argv0_marker: &[u8]) -> bool {
     let Some((&argc, data)) = args.split_first_chunk::<{ std::mem::size_of::<i32>() }>() else {
         return false;
     };
     // XNU returns argc, the executable path, alignment NULs, argv, then envp.
     let Some(end) = data.iter().position(|&byte| byte == 0) else {
+        return false;
+    };
+    let Some(remaining_args) = usize::try_from(i32::from_ne_bytes(argc))
+        .ok()
+        .and_then(|argc| argc.checked_sub(1))
+    else {
         return false;
     };
     let argv = &data[end..];
@@ -79,10 +91,16 @@ fn has_marker(args: &[u8], marker: &[u8]) -> bool {
     let Some(last) = argv.iter().rposition(|&byte| byte == 0) else {
         return false;
     };
-    argv.get(start..last)
+    let mut entries = argv
+        .get(start..last)
         .unwrap_or_default()
-        .split(|&byte| byte == 0)
-        .skip(i32::from_ne_bytes(argc) as usize)
+        .split(|&byte| byte == 0);
+    let argv0 = entries.next();
+    if &data[..end] == macos_shell::SYSTEM_ZSH.as_bytes() && argv0 == Some(argv0_marker) {
+        return true;
+    }
+    entries
+        .skip(remaining_args)
         .take_while(|entry| !entry.is_empty())
         .any(|entry| entry == marker)
 }
@@ -97,7 +115,11 @@ pub(in crate::agentd) fn checkout_process(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    for process in snapshot(None)?.into_iter().filter(|process| process.live) {
+    let mut processes = snapshot(None)?;
+    // Start with the oldest cwd holder so unrelated work in other groups
+    // does not replace an existing shell as its children come and go.
+    processes.sort_unstable_by_key(|process| (process.birth.unwrap_or(u64::MAX), process.pid));
+    for process in processes.iter().filter(|process| process.live) {
         let pid = process.pid;
         match cwd_inside(pid, &checkout) {
             Ok(true) => (),
@@ -109,12 +131,34 @@ pub(in crate::agentd) fn checkout_process(
                 continue;
             }
         }
-        let command = command_name(pid);
         match process_info(pid) {
             Ok(Some(now)) if now.live && now.birth == process.birth => {
+                let occupant = processes
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.live
+                            && candidate.group > 1
+                            && candidate.group == now.group
+                            && candidate.session == now.session
+                            && candidate.session > 0
+                    })
+                    .find_map(|candidate| {
+                        process_info(candidate.pid)
+                            .ok()
+                            .flatten()
+                            .filter(|current| {
+                                current.live
+                                    && current.birth.is_some()
+                                    && current.birth == candidate.birth
+                                    && current.group == now.group
+                                    && current.session == now.session
+                            })
+                    })
+                    .unwrap_or(now);
                 return Ok(Some(WorkerRecoveryReason::CheckoutInUse {
-                    pid: pid as u32,
-                    command,
+                    pid: occupant.pid as u32,
+                    command: command_name(occupant.pid),
+                    birth: occupant.birth,
                 }));
             }
             Ok(_) => (),
@@ -183,8 +227,29 @@ mod tests {
             b"/bin/tool\0\0tool\0WORKER=expected\0WORKER=expected-extra\0\0",
         ]
         .concat();
-        assert!(!has_marker(&args, b"WORKER=expected"));
-        assert!(has_marker(&args, b"WORKER=expected-extra"));
-        assert!(!has_marker(&args[..3], b"WORKER=expected-extra"));
+        assert!(!has_marker(&args, b"WORKER=expected", b"tool"));
+        assert!(has_marker(&args, b"WORKER=expected-extra", b"tool"));
+        assert!(!has_marker(&args[..3], b"WORKER=expected-extra", b"tool"));
+    }
+
+    #[test]
+    fn protected_zsh_uses_only_the_exact_argv0_marker() {
+        let marker = b"/gitterm-worker/attempt/zsh";
+        let argv0 = [
+            1i32.to_ne_bytes().as_slice(),
+            b"/bin/zsh\0\0",
+            marker,
+            b"\0",
+        ]
+        .concat();
+        assert!(has_marker(&argv0, b"unused", marker));
+        let argv1 = [
+            2i32.to_ne_bytes().as_slice(),
+            b"/bin/zsh\0\0zsh\0",
+            marker,
+            b"\0",
+        ]
+        .concat();
+        assert!(!has_marker(&argv1, b"unused", marker));
     }
 }

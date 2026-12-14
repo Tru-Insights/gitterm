@@ -161,7 +161,15 @@ impl AgentTaskHost {
         let terminals = AgentWorkerTerminals::new(sessions);
         #[cfg(not(test))]
         let terminals = AgentWorkerTerminals::with_guard(sessions, agent_root)?;
-        let targets = store.worker_recovery_targets();
+        use super::worker_recovery::RecoveryCheck;
+        let targets = store
+            .worker_recovery_targets()
+            .into_iter()
+            .map(|target| RecoveryCheck {
+                target,
+                after_restart: true,
+            })
+            .collect();
         let mut recovery_pending =
             super::worker_recovery::reconcile(&mut store, targets, &receipt_root, &lock, true)?;
         if let Err(error) = super::worker_recovery::sweep_orphan_receipts(&store, &receipt_root) {
@@ -302,7 +310,8 @@ impl AgentTaskHost {
                     _ = tick.tick() => {
                         let mut exec = executor.lock().await;
                         super::task_executor::tick(&mut exec, &inputs, &mut runs).await;
-                        recovery_new.extend(exec.take_worker_guard_rechecks());
+                        recovery_new.extend(exec.take_worker_guard_rechecks().into_iter()
+                            .map(|target| RecoveryCheck { target, after_restart: false }));
                     }
                     _ = tokio::time::sleep_until(if recovery_new.is_empty() {
                         recovery_at
@@ -340,7 +349,7 @@ impl AgentTaskHost {
                         let result = result.map_err(|error| error.to_string()).and_then(|result| result);
                         match result {
                             Ok(pending) => {
-                                for target in &targets {
+                                for RecoveryCheck { target, .. } in &targets {
                                     if let Some(session) = target.session_id.as_deref() {
                                         exec.forget_refused_guard_with_recorded_exit(&target.task_id, session);
                                     }

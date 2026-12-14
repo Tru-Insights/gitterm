@@ -2531,7 +2531,7 @@ pub(crate) fn overview_view(
     for (index, fence) in task.worker_recovery_fences.iter().enumerate() {
         details = details.child(value_row(
             "RECOVERY REQUIRED",
-            fence.reason.summary().into_owned().into(),
+            fence.reason.summary().into_owned(),
         ));
         if can_attest
             && fence.reason.owner_release_allowed()

@@ -992,7 +992,7 @@ async fn verify_killed_guard_folder_release(
     guard: &gitterm_core::tasks::LaunchIdentity,
     trace: &Value,
 ) {
-    use gitterm_core::tasks::WorkerRecoveryReason::{CheckoutInUse, TrackedGroupsLive};
+    use gitterm_core::tasks::WorkerRecoveryReason::CheckoutInUse;
     use gitterm_core::worker_process::{
         capture_identity, recorded_launch_matches, verify_identity,
     };
@@ -1019,28 +1019,18 @@ async fn verify_killed_guard_folder_release(
             attested_safe: true,
         })
     };
-    let while_marked = stage5_wait("killed guard left live workers", || {
-        action_with_reason(TrackedGroupsLive)
-    })
-    .await;
-    let error = rpc
-        .host_action(HostAction::ReleaseWorkerFolder(while_marked))
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("worker still owns"), "{error}");
-    for worker in workers {
-        if recorded_launch_matches(&worker) == Ok(Some(true)) {
-            assert_eq!(unsafe { libc::kill(worker.pid as i32, libc::SIGKILL) }, 0);
-        }
-    }
-
+    let birth = capture_identity(pid).unwrap().birth.parse().unwrap();
     let with_occupant = stage5_wait("killed guard fenced with named checkout occupant", || {
         action_with_reason(CheckoutInUse {
             pid,
             command: "sleep".into(),
+            birth: Some(birth),
         })
     })
     .await;
+    for worker in workers {
+        assert_ne!(recorded_launch_matches(&worker), Ok(Some(true)));
+    }
     let unconfirmed = ReleaseWorkerFolderAction {
         attested_safe: false,
         ..with_occupant.clone()
@@ -1067,13 +1057,21 @@ async fn verify_killed_guard_folder_release(
 }
 
 fn checkout_occupant(checkout: &Path) -> tokio::process::Child {
-    Command::new("/bin/sleep")
+    let mut command = Command::new("/bin/sleep");
+    command
         .arg("90")
         .current_dir(checkout)
         .env_remove("GITTERM_V6_WORKER_ATTEMPT")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
+        .kill_on_drop(true);
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn().unwrap()
 }
 
 #[tokio::test]
@@ -1340,8 +1338,15 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         "export PATH=\"$HOME/..:$PATH\"\n",
     )
     .unwrap();
+    let fast_orphan = cfg!(target_os = "macos") && !use_launchd && !deadline;
+    let worker_env = if fast_orphan {
+        json!({"CLAUDE_CODE_SHELL":"/bin/zsh"})
+    } else {
+        json!({})
+    };
     std::fs::write(desktop.join("workspaces.json"), json!({"active_workspace":0,"workspaces":[{
         "name":"Fixture","abbrev":"F","dir":repo,"repos":[repo],"color":"blue","guidelines_off":true,
+        "env_overrides":worker_env,
         "tabs":[{"dir":repo,"tab_kind":"agent","agent_local":true,"chat_session_id":"stage5-parent",
                  "session_uid":parent,"agent_config":{"backend":"claude","model":"opus","permission_mode":"auto"}}]
     }]}).to_string()).unwrap();
@@ -1414,7 +1419,6 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         .env("GITTERM_V6_AGENT_CONFIG_DIR", &agent)
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let fast_orphan = cfg!(target_os = "macos") && !use_launchd && !deadline;
     if fast_orphan {
         std::fs::write(root.join("fast-orphan"), []).unwrap();
     }
@@ -1467,6 +1471,37 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         Stage5Serve::Child(command.spawn().unwrap())
     };
     let first_pid = serve.pid().await;
+    let paused_original = if fast_orphan {
+        let identity = stage5_wait("original guard ready for the detached writer", || {
+            root.join("detach-ready").is_file().then_some(())?;
+            read()?
+                .get(task_id)?
+                .sessions
+                .last()?
+                .launch_identity
+                .clone()
+        })
+        .await;
+        let paused = PausedFixtureGuard::pause(identity.clone());
+        stage5_wait(
+            "original guard suspended before detaching the writer",
+            || {
+                let status = std::process::Command::new("/bin/ps")
+                    .args(["-o", "state=", "-p", &identity.pid.to_string()])
+                    .output()
+                    .ok()?;
+                String::from_utf8_lossy(&status.stdout)
+                    .trim_start()
+                    .starts_with('T')
+                    .then_some(())
+            },
+        )
+        .await;
+        std::fs::write(root.join("detach-writer"), []).unwrap();
+        Some(paused)
+    } else {
+        None
+    };
     let original = stage5_wait("worker and descendant launched", || trace("launch.json")).await;
     let reporter = stage5_wait("delegated reporter launched", || {
         trace("reported-launch.json")
@@ -1490,6 +1525,18 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     )
     .unwrap();
     let descendant = original["child"].as_i64().unwrap() as i32;
+    let descendant_birth =
+        gitterm_core::worker_process::capture_identity(descendant as u32).unwrap();
+    struct WriterCleanup(gitterm_core::tasks::LaunchIdentity);
+    impl Drop for WriterCleanup {
+        fn drop(&mut self) {
+            use gitterm_core::worker_process::recorded_launch_matches;
+            if recorded_launch_matches(&self.0) == Ok(Some(true)) {
+                unsafe { libc::kill(self.0.pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+    let _writer_cleanup = WriterCleanup(descendant_birth.clone());
     let original_session = read()
         .unwrap()
         .get(task_id)
@@ -1517,6 +1564,14 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     assert_eq!(unsafe { libc::getpgid(descendant) }, descendant_group);
     if fast_orphan {
         assert_eq!(original["parent"], 1);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            gitterm_core::worker_process::macos::info(descendant as u32)
+                .unwrap()
+                .unwrap()
+                .ppid,
+            1,
+        );
         assert_ne!(descendant_group, descendant);
         let tracking = std::fs::read_dir(agent.join("worker-exit-receipts"))
             .unwrap()
@@ -1691,7 +1746,7 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     );
     // launchd can start the replacement after the guard's grace has already
     // elapsed. Hold the recorded guard so this run must exercise a late receipt.
-    let paused = use_launchd.then(|| PausedFixtureGuard::pause(guard_identity));
+    let paused = use_launchd.then(|| PausedFixtureGuard::pause(guard_identity.clone()));
     // The persisted launch must win even if the named preset is edited later.
     std::fs::write(
         desktop.join("settings.json"),
@@ -1701,18 +1756,52 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     let restarted_at = std::time::Instant::now();
     if let Stage5Serve::Child(child) = &mut serve {
         child.kill().await.unwrap();
+        if let Some(paused) = paused_original {
+            assert_eq!(unsafe { libc::kill(guard as i32, libc::SIGKILL) }, 0);
+            stage5_wait("isolated guard died after SIGKILL", || {
+                use gitterm_core::worker_process::recorded_launch_matches;
+                (recorded_launch_matches(&guard_identity) == Ok(None)).then_some(())
+            })
+            .await;
+            drop(paused);
+        }
         let receipt = stage5_wait("guard published while serve was down", || {
             std::fs::read_dir(agent.join("worker-exit-receipts"))
                 .ok()?
                 .filter_map(Result::ok)
-                .filter_map(|item| std::fs::read(item.path()).ok())
-                .filter_map(|bytes| {
-                    serde_json::from_slice::<gitterm_core::tasks::WorkerExitReceipt>(&bytes).ok()
+                .filter_map(|item| {
+                    let path = item.path();
+                    let bytes = std::fs::read(&path).ok()?;
+                    let receipt =
+                        serde_json::from_slice::<gitterm_core::tasks::WorkerExitReceipt>(&bytes)
+                            .ok()?;
+                    Some((path, receipt))
                 })
-                .find(|receipt| receipt.session_id == original_session && receipt.code.is_some())
+                .find(|(_, receipt)| {
+                    receipt.session_id == original_session
+                        && (fast_orphan || receipt.code.is_some())
+                })
         })
         .await;
-        assert!(receipt.tracking.unwrap().groups.is_empty());
+        let (path, mut receipt) = receipt;
+        if fast_orphan {
+            assert!(receipt.code.is_none());
+            let groups = &mut receipt.tracking.as_mut().unwrap().groups;
+            assert!(!groups.contains_key(&(descendant_group as u32)));
+            // Reproduce the rehearsal receipt, where even the provider's group
+            // had not been recorded. The orphan was never in the real receipt.
+            groups.clear();
+            receipt.code = Some(137);
+            receipt.tracking_failed = true;
+            receipt.checkout_busy = true;
+            std::fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            assert_eq!(
+                gitterm_core::worker_process::recorded_launch_matches(&descendant_birth),
+                Ok(Some(true)),
+            );
+        } else {
+            assert!(receipt.tracking.unwrap().groups.is_empty());
+        }
         let response = hyper::Client::new()
             .request(
                 hyper::Request::post(original["url"].as_str().unwrap())
@@ -1773,6 +1862,11 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
             .then_some(())
     })
     .await;
+    assert_ne!(
+        gitterm_core::worker_process::recorded_launch_matches(&descendant_birth),
+        Ok(Some(true)),
+        "recovery released the checkout while the detached writer was alive",
+    );
     assert_eq!(
         gitterm_core::worker_process::recorded_group_is_live(descendant_group as u32),
         Ok(false)
@@ -1813,6 +1907,19 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
     })
     .await;
     let recovered = read().unwrap();
+    assert_eq!(
+        recovered
+            .delegation(&first_round)
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .handoff
+            .as_ref()
+            .unwrap()
+            .summary,
+        "Agent restarted while this worker was active",
+    );
     assert_eq!(
         recovered
             .delegation(&report_round)

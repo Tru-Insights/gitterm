@@ -610,7 +610,7 @@ pub(super) async fn release_worker_folder(
             .and_then(|task| task.worktree.path.as_deref())
         {
             match super::worker_recovery::checkout_process(checkout) {
-                Ok(Some(reason)) if reason != fence.reason => {
+                Ok(Some(reason)) if !reason.same_observation(&fence.reason) => {
                     return (
                         store,
                         Err(format!(

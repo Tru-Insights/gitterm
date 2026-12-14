@@ -55,7 +55,12 @@ if detach_between_scans:
         return False
     while not watched():
         time.sleep(0.005)
+    open(os.path.join(root, "detach-ready"), "w").close()
+    while not os.path.exists(os.path.join(root, "detach-writer")):
+        time.sleep(0.005)
 child = os.fork()
+pid_file = os.path.join(root, "orphan-writer")
+filename = os.path.join(checkout, stage + "-writes.txt")
 if child == 0:
     if escaped:
         os.setsid()
@@ -64,23 +69,31 @@ if child == 0:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     if detach_between_scans:
-        intermediate = os.getpid()
-        if os.fork() != 0:
-            os._exit(0)
-        while os.getppid() == intermediate:
-            time.sleep(0.001)
         os.chdir(root)
+        shell = os.environ.get("CLAUDE_CODE_SHELL", "zsh")
+        os.execvp(shell, ["zsh", "-fc", 'exec zsh "$@"', "tool", "-fc", '''
+            zmodload zsh/system
+            (
+                printf '%s\n%s\n' "$sysparams[pid]" "$GITTERM_V6_WORKER_ATTEMPT" > "$1"
+                for ((i = 0; i < 1800; i++)); do
+                    print worker write >> "$2"
+                    /bin/sleep 0.05
+                done
+            ) </dev/null >/dev/null 2>&1 &
+        ''', "worker", pid_file, filename])
+def write_trace(pid, parent, group):
     prefix = "" if kind == "checkout" else kind + "-"
     path = os.path.join(root, prefix + stage + ".json")
     with open(path + ".tmp", "w") as out:
-        json.dump({"child":os.getpid(), "provider":provider, "parent":os.getppid(),
-                   "group":os.getpgrp(), "conversation":conversation,
+        json.dump({"child":pid, "provider":provider, "parent":parent,
+                   "group":group, "conversation":conversation,
                    "executable":sys.argv[0], "argv":argv,
                    "url":os.environ["GITTERM_V6_TASK_MCP_URL"],
                    "token":os.environ["GITTERM_V6_TASK_MCP_TOKEN"]},out)
     os.rename(path + ".tmp", path)
+if child == 0:
+    write_trace(os.getpid(), os.getppid(), os.getpgrp())
     if escaped:
-        filename = os.path.join(checkout, stage + "-writes.txt")
         until = time.monotonic() + 90
         while time.monotonic() < until:
             with open(filename, "a") as out:
@@ -91,5 +104,14 @@ if child == 0:
         signal.pause()
 if detach_between_scans:
     os.waitpid(child, 0)
+    while True:
+        try:
+            with open(pid_file) as file:
+                pid, inherited = file.read().splitlines()
+            assert inherited == marker
+            break
+        except (FileNotFoundError, ValueError):
+            time.sleep(0.005)
+    write_trace(int(pid), 1, child)
 while True:
     signal.pause()

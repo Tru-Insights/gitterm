@@ -28,10 +28,14 @@ const STOP: u8 = b's';
 const GO: u8 = b'g';
 pub const ENTRY: &str = "--internal-worker-guard";
 
+#[cfg(target_os = "macos")]
+mod macos_shell;
 mod processes;
 #[cfg(target_os = "macos")]
 pub(super) use processes::checkout_process;
-pub(super) use processes::{marker_has_live_members, session_has_live_members};
+pub(super) use processes::{
+    marker_has_live_members, session_has_live_members, stop_marked_workers,
+};
 use processes::{Snapshot, TrackedGroups, MARKER_ENV};
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
@@ -82,7 +86,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
     };
     // Recovery needs the marker even if SIGKILL arrives before the first scan.
     write_receipt(&guard.path, &guard.receipt)?;
-    let (disposition, code) = guard_provider(parent, program, args, &mut guard);
+    let (disposition, code) = guard_provider(parent, program, args, &root, &mut guard);
     guard.receipt.disposition = disposition;
     guard.receipt.code = code;
     guard.receipt.tracking_failed = guard.tracked.tracking_failed;
@@ -133,6 +137,7 @@ fn guard_provider(
     parent: libc::pid_t,
     program: String,
     args: impl Iterator<Item = String>,
+    root: &Path,
     guard: &mut Guard,
 ) -> (WorkerExitDisposition, Option<i32>) {
     use WorkerExitDisposition::{
@@ -141,7 +146,7 @@ fn guard_provider(
     let mut input = io::stdin().lock();
     let admission = install_handlers().and_then(|()| command(&mut input, parent, -1));
     let mut provider = match admission {
-        Ok(Control::Go) => match spawn_provider(program, args, guard.marker()) {
+        Ok(Control::Go) => match spawn_provider(program, args, guard.marker(), root) {
             Ok(provider) => provider,
             Err(error) => {
                 log(format_args!(
@@ -295,6 +300,7 @@ fn spawn_provider(
     program: String,
     args: impl Iterator<Item = String>,
     marker: &str,
+    _root: &Path,
 ) -> io::Result<Child> {
     // The guard uses stdin for control. Its stdout is the read/write PTY slave.
     let fd = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
@@ -307,6 +313,8 @@ fn spawn_provider(
         .args(args)
         .env(MARKER_ENV, marker)
         .stdin(Stdio::from(slave));
+    #[cfg(target_os = "macos")]
+    macos_shell::configure(&mut child, _root, marker)?;
     // SAFETY: only signal/setpgid/terminal ioctls, all without allocation
     // or locks, run in the forked child. Ignore TTOU until foreground handoff.
     unsafe {
@@ -390,7 +398,7 @@ fn drain(provider: &mut Child, guard: &mut Guard) -> io::Result<Option<i32>> {
                     } else {
                         libc::SIGTERM
                     };
-                    if let Err(error) = snapshot.signal(guard.tracked.guard, signal) {
+                    if let Err(error) = snapshot.signal(Some(guard.tracked.guard), signal) {
                         log(format_args!(
                             "[worker guard] signal worker descendants: {error}"
                         ));

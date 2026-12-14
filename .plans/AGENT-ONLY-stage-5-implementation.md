@@ -46,20 +46,31 @@ leader's birth when available. The final write records the exit disposition
 and whether the guard could verify drain. Recovery independently checks
 surviving groups, the marker and the checkout when the guard is killed before
 that write. Consume the receipt after committing the matching exit or recovery.
-Startup sweeps files that no unresolved guarded row owns and uses zero-signal
-probes only. A newer guarded row with no receipt requires independent proof
-before checkout reuse.
+Startup sweeps files that no unresolved guarded row owns. While the recorded
+guard lives, it retains drain authority. After it dies, recovery stops workers
+whose attempt marker and birth it verifies, and rechecks until they are gone.
+A newer guarded row with no receipt requires independent proof before checkout
+reuse.
 
 On macOS, a drain or recovery sweep checks same-user processes with
 `KERN_PROCARGS2` for the attempt marker. After a lost guard, a failed drain,
 or an inspection failure, the checkout sweep uses `PROC_PIDVNODEPATHINFO`
 to keep the row fenced when a live process has its working directory in the
-checkout. The owner sees that process's PID and command with **Release folder**.
-A process whose environment is unavailable or cleared, or whose argv or
-environment area has been overwritten, can escape attribution. Jobs started
-through `launchctl` or `open` can also escape attribution. Shared daemons a
-worker starts first, such as a tmux server, an ssh ControlMaster or sccache,
-inherit the worker marker and are stopped during drain. [Darwin process-arguments implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c)
+checkout. It names the oldest live member of the occupant's process group, so
+a rotating child leaves the fence and the task file unchanged. The owner sees
+the PID and command with **Release folder**.
+
+The detached system zsh in the round 7 fixture inherited the environment
+marker, and Darwin returned only its arguments. Guarded launches mark the
+system zsh in its first argument when it is invoked directly by the guard,
+resolved through the worker's PATH, or selected as Claude Code's system zsh.
+The sweep checks that exact argument on the system executable as well as
+complete environment entries. A descendant that explicitly executes an
+unmarked protected binary, clears the environment, or overwrites its
+arguments can escape attribution. Jobs started through `launchctl` or `open`
+can also escape attribution. Shared daemons a worker starts first, such as a
+tmux server, an ssh ControlMaster or sccache, inherit the worker marker and
+are stopped during drain. [Darwin process-arguments implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c#L1307)
 
 Fold the launch link and guard's native identity (PID and birth, with PID
 equal to SID) into the existing launch commit before acknowledging or
@@ -79,7 +90,7 @@ Use the latest task, session and delegation associations available after 1(b).
 | --- | --- |
 | Matching durable receipt proves drain | Apply it after checking for surviving tracked groups and, during recovery, the marker. Preserve an accepted final report. Otherwise commit the interruption or the known stop or timeout and release the reservation. |
 | Recorded leader PID has a different birth time, or is absent and the launch scope is proven empty | For a legacy group use `killpg(pid, 0)`. On `EPERM`, inspect group membership and require no live process owned by the agent's user. Check the recorded SID for surviving session members and use any persisted group and marker data for a guarded launch. Commit **Interrupted** if there is no accepted final report, and release the reservation when the checkout is clear. |
-| Live same-birth leader, or absent leader with a group that may still be live | Keep a per-checkout recovery fence. The startup pass sends no signals. A current guard can finish its drain and supply proof. For a live legacy worker, retry after verified exit. |
+| Live same-birth guard, or absent guard with surviving members | Keep a per-checkout recovery fence. A current guard can finish its drain and supply proof. When drain is uncertain and the guard has died, signal matching birth-checked marked PIDs and recheck with backoff. A successful empty marker, group, session and cwd check releases the reservation. |
 | Verified unstarted queue ticket | Keep the FIFO position and cancellation rules. |
 | A saved launch with unavailable process inspection, a previously active row without a launch identity, or a sessionless row without a verified queued ticket | Keep the affected reservation and show **Recovery required** with the reason and **Release folder**. Import and startup continue for other rows. |
 | Host unavailable or ambiguous association | Show the last known outcome as unverified and retain the affected fence until the owning agent has evidence or the row qualifies for owner release. |
@@ -247,6 +258,9 @@ transcript reads at 70 panes or 10,000 events.
   in the guard once per second per live worker, with writes only when tracking
   changes. The marker sweep runs during drain and recovery. The cwd sweep
   runs during uncertain recovery and owner confirmation, outside the UI.
+  The round 7 native scan at 1,219 processes averaged 28.4 ms with the
+  marker and 8.6 ms for the cwd sweep. A recheck with the same occupant
+  leaves the task store revision and its view notifications unchanged.
   At 70 panes and a 10,000-event chat, recovery adds no per-event transcript
   scan, all-pane notify or hidden-view work. Check the affected task row,
   worker view and parent card, and the standing

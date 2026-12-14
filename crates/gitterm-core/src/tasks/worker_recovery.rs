@@ -388,7 +388,7 @@ impl TaskStore {
                     return None;
                 }
                 if let WorkerRecoveryEvidence::Fenced(reason) = evidence {
-                    if prior.is_some_and(|prior| prior.reason == *reason) {
+                    if prior.is_some_and(|prior| prior.reason.same_observation(reason)) {
                         return None;
                     }
                 }

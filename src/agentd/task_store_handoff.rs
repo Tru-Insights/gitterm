@@ -776,7 +776,14 @@ mod tests {
             super::super::task_host::refuse_live_launches(store, false)
         })
         .unwrap();
-        let targets = store.worker_recovery_targets();
+        let targets = store
+            .worker_recovery_targets()
+            .into_iter()
+            .map(|target| super::super::worker_recovery::RecoveryCheck {
+                target,
+                after_restart: true,
+            })
+            .collect();
         let pending = super::super::worker_recovery::reconcile(
             &mut store,
             targets,

@@ -140,7 +140,7 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn signal(&self, guard: Pid, signal: libc::c_int) -> io::Result<()> {
+    pub(super) fn signal(&self, guard: Option<Pid>, signal: libc::c_int) -> io::Result<()> {
         let mut signalled = HashSet::new();
         for process in &self.owned {
             if process.birth.is_none() || signalled.contains(&process.group) {
@@ -157,12 +157,14 @@ impl Snapshot {
                 continue;
             }
             // A detached process could share a group with unrelated processes.
-            let result = if process.session != guard || process.group == guard || process.group <= 1
+            let result = if Some(process.session) == guard
+                && Some(process.group) != guard
+                && process.group > 1
             {
-                unsafe { libc::kill(process.pid, signal) }
-            } else {
                 signalled.insert(process.group);
                 unsafe { libc::killpg(process.group, signal) }
+            } else {
+                unsafe { libc::kill(process.pid, signal) }
             };
             if result == -1 {
                 let error = io::Error::last_os_error();
@@ -179,6 +181,24 @@ impl Snapshot {
 
 pub(in crate::agentd) fn marker_has_live_members(marker: &str) -> io::Result<bool> {
     Ok(!snapshot_with_marker(marker)?.1.is_empty())
+}
+
+pub(in crate::agentd) fn stop_marked_workers(marker: &str) -> io::Result<bool> {
+    let (processes, marked) = snapshot_with_marker(marker)?;
+    if marked.is_empty() {
+        return Ok(false);
+    }
+    let owned = processes
+        .into_iter()
+        .filter(|process| marked.contains(&process.pid))
+        .collect();
+    // With no guard, signal only the birth-checked PIDs that exposed the marker.
+    Snapshot {
+        owned,
+        clear: false,
+    }
+    .signal(None, libc::SIGKILL)?;
+    Ok(true)
 }
 
 fn snapshot_with_marker(marker: &str) -> io::Result<(Vec<Process>, HashSet<Pid>)> {

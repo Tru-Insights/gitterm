@@ -439,19 +439,44 @@ pub struct WorkerRecoveryFence {
 pub enum WorkerRecoveryReason {
     LiveWorker,
     TrackedGroupsLive,
-    CheckoutInUse { pid: u32, command: String },
+    CheckoutInUse {
+        pid: u32,
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        birth: Option<u64>,
+    },
     InspectionUnavailable,
     MissingIdentity,
     MissingSession,
 }
 
 impl WorkerRecoveryReason {
+    pub fn same_observation(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::CheckoutInUse {
+                    pid,
+                    birth: Some(birth),
+                    ..
+                },
+                Self::CheckoutInUse {
+                    pid: other_pid,
+                    birth: Some(other_birth),
+                    ..
+                },
+            ) => (pid, birth) == (other_pid, other_birth),
+            _ => self == other,
+        }
+    }
+
     pub fn summary(&self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::LiveWorker => "The recorded worker or its process group may still be live",
             Self::TrackedGroupsLive => "A tracked worker process group is still live",
-            Self::CheckoutInUse { pid, command } => {
-                return format!("Process {pid} ({command}) is using this folder").into();
+            Self::CheckoutInUse { pid, command, .. } => {
+                return format!(
+                    "Process {pid} ({command}) or a member of its process group is using this folder"
+                ).into();
             }
             Self::InspectionUnavailable => "The owning agent could not verify process exit",
             Self::MissingIdentity => "The worker has no recorded launch identity",
