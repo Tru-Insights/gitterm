@@ -17,6 +17,57 @@ pub(crate) fn fresh_terminal_uid() -> String {
     format!("pty-{}", uuid::Uuid::new_v4())
 }
 
+pub fn standalone_terminal(mode: crate::launch::LaunchMode) -> Result<AgentTerminal, String> {
+    let cwd = std::env::current_dir().map_err(|error| format!("Terminal directory: {error}"))?;
+    let source = managed_start(
+        TerminalLaunch {
+            cwd: Some(cwd),
+            args: Vec::new(),
+            ..Default::default()
+        },
+        "standalone-terminal".into(),
+        fresh_terminal_uid(),
+        "shell".into(),
+        false,
+    )?;
+    Ok(AgentTerminal {
+        backend: Box::new(move || {
+            let config = configured_terminal_agent(mode)?;
+            Ok(crate::remote_client::PreviewSourceHost::backend_local(
+                config,
+            ))
+        }),
+        source,
+    })
+}
+
+fn configured_terminal_agent(
+    mode: crate::launch::LaunchMode,
+) -> Result<gitterm_core::remote::config::RemoteAgentConfig, String> {
+    let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+    let installed = home.join(".config/gitterm-v6-agent");
+    let override_dir =
+        std::env::var_os("GITTERM_V6_AGENT_CONFIG_DIR").map(std::path::PathBuf::from);
+    let root = match mode {
+        crate::launch::LaunchMode::Live => override_dir.unwrap_or(installed),
+        crate::launch::LaunchMode::Preview => {
+            let root = override_dir.ok_or(
+                "Set GITTERM_V6_AGENT_CONFIG_DIR to an isolated agent for Preview terminals",
+            )?;
+            let protected = gitterm_core::preview::ProtectedRoots::new(&home, [installed])
+                .map_err(|error| error.to_string())?;
+            for path in [&root, &root.join("config.json"), &root.join("token")] {
+                protected.check(path).map_err(|error| error.to_string())?;
+            }
+            root
+        }
+    };
+    if !root.is_absolute() {
+        return Err("Terminal agent config directory must be absolute".into());
+    }
+    crate::local_agent::agent_from_config_dir(&root)
+}
+
 pub(crate) fn bottom_terminal_uid(
     workspace_key: &str,
     index: usize,
@@ -118,16 +169,18 @@ pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal 
         .filter(|(binding, _)| binding.agent_local)
         .map(|(binding, _)| binding.agent.clone());
     #[cfg(not(test))]
-    let live = crate::chat::policy::is_live(cx);
+    let mode = if crate::chat::policy::is_live(cx) {
+        crate::launch::LaunchMode::Live
+    } else {
+        crate::launch::LaunchMode::Preview
+    };
     AgentTerminal {
         backend: Box::new(move || {
             let config = match bound {
                 Some(config) => config,
                 #[cfg(not(test))]
-                None if live => {
-                    let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
-                    crate::local_agent::agent_under(&home)?
-                }
+                None => configured_terminal_agent(mode)?,
+                #[cfg(test)]
                 None => return Err("Local agent unavailable".into()),
             };
             Ok(crate::remote_client::PreviewSourceHost::backend_local(

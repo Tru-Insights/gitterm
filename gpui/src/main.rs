@@ -139,7 +139,7 @@ fn run() -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             gitterm_gpui_chat::run(records);
         }
-        launch::Launch::Terminal => macos::run(),
+        launch::Launch::Terminal => macos::run(gitterm_gpui_shell::standalone_terminal(mode)?),
         launch::Launch::Review(args) => gitterm_gpui_review::run_fixture(args),
         launch::Launch::ReviewRepo(path) => gitterm_gpui_review::run_repo(path),
         launch::Launch::Shell { folders, sample } => {

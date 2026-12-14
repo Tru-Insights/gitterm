@@ -134,6 +134,7 @@ impl IoControl {
 
 pub(crate) struct Session {
     pub control: Arc<IoControl>,
+    pub completion: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     worker: Option<JoinHandle<()>>,
 }
 impl Session {
@@ -152,14 +153,18 @@ impl Session {
         });
         events.set_control(control.clone());
         let io = control.clone();
+        let (complete, completion) = std::sync::mpsc::channel();
         crate::agent::runtime()?.spawn(async move {
-            if let Err(error) = terminal.run(term, &events, &io, size).await {
-                events.record_transport_error(error);
+            let result = terminal.run(term, &events, &io, size).await;
+            if let Err(error) = &result {
+                events.record_transport_error(error.clone());
             }
             io.finish();
+            let _ = complete.send(result);
         });
         Ok(Self {
             control,
+            completion: Some(completion),
             worker: None,
         })
     }
@@ -198,6 +203,7 @@ impl Session {
             })?;
         Ok(Self {
             control,
+            completion: None,
             worker: Some(worker),
         })
     }

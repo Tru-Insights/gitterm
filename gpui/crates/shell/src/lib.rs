@@ -63,6 +63,7 @@ mod startup_failure;
 mod view_preferences;
 pub use live::launch_mode;
 pub use startup_failure::show_startup_failure;
+pub use terminal_setup::standalone_terminal;
 mod chrome_cache;
 #[cfg(test)]
 mod idle_redraw_tests;
@@ -4620,11 +4621,6 @@ impl Shell {
         }
         #[cfg(test)]
         let use_agent = self.live_chat_enabled(cx);
-        #[cfg(not(test))]
-        if !self.live_chat_enabled(cx) {
-            self.preview_unavailable("Run terminal", cx);
-            return;
-        }
         let mut runtime_target = sessions::fresh_target();
         runtime_target.session_uid = terminal_setup::fresh_terminal_uid();
         let host = cx
@@ -4658,7 +4654,33 @@ impl Shell {
                 }
             }
         } else {
-            launch
+            #[cfg(test)]
+            {
+                launch
+            }
+            #[cfg(not(test))]
+            {
+                if let Some(cwd) = &launch.cwd {
+                    let env = launch
+                        .env
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            value.as_deref().map(|value| (key.as_str(), value))
+                        })
+                        .collect::<Vec<_>>();
+                    gitterm_terminal::TerminalLaunch::from_command(
+                        gitterm_core::task_host::command::terminal_command(
+                            cwd,
+                            launch.startup_command.as_deref(),
+                            &env,
+                            &self.config_dir,
+                            gitterm_browser::browser_mcp::configure_browser_command,
+                        ),
+                    )
+                } else {
+                    launch
+                }
+            }
         };
         pane.update(cx, |pane, cx| {
             pane.close_terminal(cx);

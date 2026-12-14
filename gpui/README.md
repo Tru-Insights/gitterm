@@ -367,11 +367,10 @@ claimed. See the TRU-275 task handoff for commands and complete exit codes.
 
 ## Terminal route prototype (TRU-278)
 
-`gitterm-gpui --terminal` opens a real `$SHELL` PTY in the new
-[`gitterm-terminal`](crates/terminal/README.md) workspace member. It reuses the
-committed iced_term fork backend without Iced, and adapts gpui_xterm's render
-path to bounded snapshots. See [ROUTE.md](crates/terminal/ROUTE.md) for the
-Route A recommendation, automated gates and remaining stage-3 work.
+`gitterm-gpui --terminal` opens an agent-owned `$SHELL` PTY and displays its
+output through [`gitterm-terminal`](crates/terminal/README.md). In Preview, set
+`GITTERM_V6_AGENT_CONFIG_DIR` to the configuration directory of a running
+isolated agent.
 
 Build/test/lint from this workspace now include that member by default; use
 `fmt --manifest-path gpui/Cargo.toml --all -- --check` to include its sources.

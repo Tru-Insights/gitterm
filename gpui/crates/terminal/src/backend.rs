@@ -1001,11 +1001,18 @@ impl Backend {
 
     /// Idempotent: stops and joins the reader, and reaps the owned child.
     pub fn cancel(&mut self) {
+        drop(self.close_for_shutdown());
+    }
+
+    /// Starts closing the terminal and returns the agent acknowledgement for shutdown.
+    pub fn close_for_shutdown(
+        &mut self,
+    ) -> Option<std::sync::mpsc::Receiver<std::result::Result<(), String>>> {
         self.pending_settings = None;
         self.events.set_state(SessionState::Cancelled);
-        if let Some(mut session) = self.session.take() {
-            session.cancel();
-        }
+        let mut session = self.session.take()?;
+        session.cancel();
+        session.completion.take()
     }
 
     pub fn detach(&mut self) {

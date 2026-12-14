@@ -203,11 +203,14 @@ mod tests {
 /// Read only the agent's own configuration. Never send its token to a saved
 /// remote, hostname, wildcard, or non-loopback address.
 pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, String> {
+    agent_from_config_dir(&home.join(".config/gitterm-v6-agent"))
+}
+
+pub(crate) fn agent_from_config_dir(root: &std::path::Path) -> Result<RemoteAgentConfig, String> {
     #[derive(serde::Deserialize)]
     struct Config {
         bind_addr: Option<String>,
     }
-    let root = home.join(".config/gitterm-v6-agent");
     let path = root.join("config.json");
     let addr = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Config>(&bytes)
