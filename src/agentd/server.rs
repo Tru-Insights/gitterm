@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use gitterm_core::workspace_config::WorkspaceConfig;
 use tonic::metadata::MetadataMap;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
@@ -26,6 +27,9 @@ use super::protocol::v6::{
     StartSessionRequest, StopSessionRequest, StopSessionResponse, TerminalInput, TerminalOutput,
 };
 use super::sessions::{SessionManager, SessionOutput};
+#[cfg(target_os = "macos")]
+use super::workspace_catalog::rpc::CatalogService;
+
 use crate::harness::claude::{ClaudeSessionConfig, RemoteClaudeChatStart};
 use crate::harness::{HarnessCommand, HarnessEvent};
 pub(super) use gitterm_core::remote::phone::agent_host::canonical_dir;
@@ -86,8 +90,10 @@ pub struct GitTermAgentService {
     phone_host: Option<Arc<super::phone_http::AgentPhoneController>>,
     local: Option<(Arc<super::local_host::LocalHost>, Arc<String>)>,
     workspace_config_root: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    catalog: Option<CatalogService>,
     task_status: Arc<RwLock<TaskHostStatus>>,
-    preview_session: Option<(String, String)>,
+    preview_session: Option<PreviewSession>,
     /// Local desktop identity (TRU-150), served on the local-owner listener.
     desktop: Option<Arc<super::device_identity::DesktopIdentity>>,
     /// The local-owner listener is serving, for the legacy Handshake's
@@ -95,6 +101,13 @@ pub struct GitTermAgentService {
     desktop_listener: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     summary_reads: Arc<worker_summaries::SummaryReads>,
+}
+
+#[derive(Clone)]
+struct PreviewSession {
+    caller: String,
+    workspace_uid: String,
+    workspaces: Arc<[WorkspaceConfig<String>]>,
 }
 
 #[derive(Default)]
@@ -129,6 +142,8 @@ impl GitTermAgentService {
             phone_host: None,
             local: None,
             workspace_config_root: None,
+            #[cfg(target_os = "macos")]
+            catalog: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,
@@ -158,6 +173,12 @@ impl GitTermAgentService {
         self
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_catalog_fixture(mut self, catalog: CatalogService) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
     #[allow(clippy::result_large_err)]
     fn workspace_config_root(&self) -> Result<&Path, Status> {
         match &self.workspace_config_root {
@@ -168,22 +189,63 @@ impl GitTermAgentService {
     }
 
     #[allow(clippy::result_large_err)]
+    fn require_workspace_client(&self, _supported: bool) -> Result<(), Status> {
+        #[cfg(target_os = "macos")]
+        if let Some(catalog) = &self.catalog {
+            catalog.require_workspace_client(_supported)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn check_workspace_request<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        self.require_workspace_client(has_workspace_capability(request.metadata()))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::result_large_err)]
+    fn workspace_catalog(&self) -> Result<&CatalogService, Status> {
+        self.catalog
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("workspace catalog unavailable"))
+    }
+
+    #[allow(clippy::result_large_err)]
     fn host_workspaces(&self) -> Result<Vec<super::protocol::v6::AgentWorkspace>, Status> {
-        use gitterm_core::remote::phone::agent_host::{local_workspaces, workspace_exposure};
-        let workspaces =
-            local_workspaces(self.workspace_config_root()?).map_err(Status::internal)?;
-        let exposure = workspace_exposure(&workspaces);
-        Ok(workspaces
-            .iter()
-            .map(|workspace| super::protocol::v6::AgentWorkspace {
-                workspace_uid: workspace.workspace_uid.clone(),
-                agent_enabled: exposure[workspace.name.as_str()],
-                name: workspace.name.clone(),
-                dir: workspace.dir.clone(),
-                repos: workspace.repos.clone(),
-                color: workspace.color.clone(),
-            })
-            .collect())
+        #[cfg(target_os = "macos")]
+        {
+            Ok(self
+                .workspace_catalog()?
+                .host_rows()?
+                .into_iter()
+                .map(|workspace| super::protocol::v6::AgentWorkspace {
+                    workspace_uid: Some(workspace.workspace_uid),
+                    agent_enabled: true,
+                    name: workspace.name,
+                    dir: workspace.dir,
+                    repos: workspace.repos,
+                    color: workspace.color,
+                })
+                .collect())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            use gitterm_core::remote::phone::agent_host::workspace_exposure;
+
+            let workspaces = self.local_workspaces()?;
+            let exposure = workspace_exposure(&workspaces);
+            Ok(workspaces
+                .iter()
+                .map(|workspace| super::protocol::v6::AgentWorkspace {
+                    workspace_uid: workspace.workspace_uid.clone(),
+                    agent_enabled: exposure[workspace.name.as_str()],
+                    name: workspace.name.clone(),
+                    dir: workspace.dir.clone(),
+                    repos: workspace.repos.clone(),
+                    color: workspace.color.clone(),
+                })
+                .collect())
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -219,9 +281,7 @@ impl GitTermAgentService {
                     .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
             }
             // Use the saved mode and workspace identity. A wake is not a phone mode selection.
-            let Some(start) =
-                gitterm_core::remote::phone::agent_host::saved_claude_start(root, &resume)?
-            else {
+            let Some(start) = service.saved_claude_start(root, &resume)? else {
                 return Ok(None);
             };
             if start.workspace_uid.is_some() {
@@ -234,6 +294,26 @@ impl GitTermAgentService {
         })
         .await
         .map_err(|error| Status::internal(format!("resolve saved Claude chat: {error}")))?
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn saved_claude_start(
+        &self,
+        root: &Path,
+        resume: &str,
+    ) -> Result<Option<RemoteClaudeChatStart>, Status> {
+        use gitterm_core::remote::phone::agent_host;
+
+        #[cfg(target_os = "macos")]
+        {
+            let rows = self.workspace_catalog()?.phone_rows()?;
+            agent_host::saved_catalog_claude_start(root, resume, &rows)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let rows = self.local_workspaces()?;
+            agent_host::saved_legacy_claude_start(root, resume, &rows)
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -271,11 +351,22 @@ impl GitTermAgentService {
     }
 
     #[allow(clippy::result_large_err)]
-    fn local_workspaces(
-        &self,
-    ) -> Result<Vec<gitterm_core::workspace_config::WorkspaceConfig<String>>, Status> {
-        gitterm_core::remote::phone::agent_host::local_workspaces(self.workspace_config_root()?)
+    fn local_workspaces(&self) -> Result<Arc<[WorkspaceConfig<String>]>, Status> {
+        if let Some(preview) = &self.preview_session {
+            return Ok(preview.workspaces.clone());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.workspace_catalog()?.phone_rows()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            gitterm_core::workspace_document::read_legacy_local_workspaces(
+                self.workspace_config_root()?,
+            )
+            .map(Arc::from)
             .map_err(Status::internal)
+        }
     }
 
     #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
@@ -284,10 +375,13 @@ impl GitTermAgentService {
         matches_selector: impl Fn(&gitterm_core::workspace_config::WorkspaceConfig<String>) -> bool,
     ) -> Result<gitterm_core::workspace_config::WorkspaceConfig<String>, Status> {
         let workspaces = self.local_workspaces()?;
-        let mut matches = workspaces.into_iter().filter(matches_selector);
+        let mut matches = workspaces
+            .iter()
+            .filter(|workspace| matches_selector(workspace));
         matches
             .next()
             .filter(|_| matches.next().is_none())
+            .cloned()
             .ok_or_else(|| {
                 Status::permission_denied("workspace is missing or ambiguous on this host")
             })
@@ -711,26 +805,49 @@ impl GitTermAgentService {
             .0
             .clone();
         let wake_host = local.clone();
+        let phone_local = local.clone();
+        #[cfg(target_os = "macos")]
+        let policy_catalog = self.catalog.clone();
         let policy_path = config.store_dir.join("config.json");
-        let host = Arc::new(
-            super::phone_http::AgentPhoneHost::new(
-                (*self.claude_chats()).clone(),
-                recordings,
-                root.clone(),
-                transcript_home,
+        let host = super::phone_http::AgentPhoneHost::new(
+            (*self.claude_chats()).clone(),
+            recordings,
+            root.clone(),
+            transcript_home,
+        )
+        .with_phone_settings(
+            move |request| phone_local.start_phone(request),
+            move || {
+                #[cfg(target_os = "macos")]
+                if let Some(enabled) = policy_catalog
+                    .as_ref()
+                    .and_then(CatalogService::phone_allows_auto)
+                {
+                    return enabled;
+                }
+                super::config::AgentConfigFile::phone_allows_auto(&policy_path)
+            },
+        )
+        .with_phone_wake(move |wake| wake_host.continue_phone(wake));
+        #[cfg(target_os = "macos")]
+        let host = if let Some(catalog) = self.catalog.clone() {
+            host.with_catalog_workspaces(
+                move || catalog.phone_rows(),
+                move |chat| local.phone_workspace_uid(chat),
             )
-            .with_phone_settings(
-                move |request| local.start_phone(request),
-                move || super::config::AgentConfigFile::phone_allows_auto(&policy_path),
-            )
-            .with_phone_wake(move |wake| wake_host.continue_phone(wake)),
-        );
+        } else {
+            host
+        };
         let controller = super::phone_http::AgentPhoneController::new(
             config,
             root.clone(),
             self.agent_name.clone(),
-            host,
+            Arc::new(host),
         )?;
+        #[cfg(target_os = "macos")]
+        if let Some(catalog) = self.catalog.take() {
+            self.catalog = Some(catalog.with_phones(controller.phones.clone()));
+        }
         if let Some(apns) = &config.apns {
             let sender = super::phone_push::ApnsSender::new(apns.clone())?;
             self.claude_chats.add_watcher(super::phone_push::start(
@@ -779,6 +896,7 @@ impl GitTermAgent for GitTermAgentService {
                 "TaskControl requires local owner token",
             ));
         }
+        self.check_workspace_request(&request)?;
         let request = request.into_inner();
         let operation = serde_json::from_str(&request.operation_json)
             .map_err(|_| Status::invalid_argument("invalid task operation JSON"))?;
@@ -804,6 +922,7 @@ impl GitTermAgent for GitTermAgentService {
                 "HostAction requires local owner token",
             ));
         }
+        self.check_workspace_request(&request)?;
         let result = host
             .action(request.into_inner())
             .await
@@ -869,6 +988,7 @@ impl GitTermAgent for GitTermAgentService {
         Result<super::protocol::v6::TaskHostEvent, Status>,
     >;
 
+    #[allow(clippy::result_large_err)] // Preserve Tonic status codes in the command stream.
     async fn task_host_link(
         &self,
         request: Request<tonic::Streaming<super::protocol::v6::TaskHostRequest>>,
@@ -879,6 +999,7 @@ impl GitTermAgent for GitTermAgentService {
                 "TaskHostLink requires loopback plus the agent's own token file",
             ));
         }
+        let workspace_client = has_workspace_capability(request.metadata());
         let host = self.local.as_ref().expect("local host checked").0.clone();
         let mut input = request.into_inner();
         let hello = match input.message().await?.and_then(|message| message.message) {
@@ -892,6 +1013,7 @@ impl GitTermAgent for GitTermAgentService {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let guard = host.register(hello, tx.clone())?;
         host.snapshot();
+        let service = self.clone();
         tokio::spawn(async move {
             let _guard = guard;
             loop {
@@ -902,7 +1024,9 @@ impl GitTermAgent for GitTermAgentService {
                             Ok(Some(message)) => match message.message {
                                 Some(Message::PaneChats(panes)) if host.owns_tasks() => host.set_pane_chats(panes),
                                 Some(Message::PaneDeliveryResult(result)) if host.owns_tasks() => host.pane_delivery_result(result),
-                                Some(Message::Deliver(delivery)) => host.deliver(delivery),
+                                Some(Message::Deliver(delivery)) => super::local_host::LocalHost::validate_deliver_request(&delivery)
+                                    .and_then(|()| service.require_workspace_client(workspace_client))
+                                    .and_then(|()| host.deliver(delivery)),
                                 Some(Message::Ready(_)) => host.ready(),
                                 Some(Message::Ack(ack)) => host.ack(&ack.session_uid),
                                 Some(Message::Reject(reject)) => host.reject(&reject.session_uid, &reject.reason),
@@ -963,6 +1087,11 @@ impl GitTermAgent for GitTermAgentService {
             CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
             gitterm_core::harness::remote_chat::LOCAL_HOST_CAPABILITY.to_string(),
         ];
+        #[cfg(target_os = "macos")]
+        if let Some(catalog) = &self.catalog {
+            capabilities.push(gitterm_core::remote::catalog::CAPABILITY.into());
+            capabilities.extend(catalog.source_notices().await);
+        }
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
             capabilities.push(gitterm_core::remote::client::AGENT_TASK_STORE_CAPABILITY.into());
@@ -1042,8 +1171,9 @@ impl GitTermAgent for GitTermAgentService {
 
     async fn list_workspaces(
         &self,
-        _request: Request<super::protocol::v6::ListWorkspacesRequest>,
+        request: Request<super::protocol::v6::ListWorkspacesRequest>,
     ) -> Result<Response<super::protocol::v6::ListWorkspacesResponse>, Status> {
+        self.check_workspace_request(&request)?;
         Ok(Response::new(super::protocol::v6::ListWorkspacesResponse {
             workspaces: self.host_workspaces()?,
         }))
@@ -1054,6 +1184,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<super::protocol::v6::ListWorkerSummariesRequest>,
     ) -> Result<Response<super::protocol::v6::ListWorkerSummariesResponse>, Status> {
+        self.check_workspace_request(&request)?;
         let service = self.clone();
         // Decode and project the entire batch off the RPC executor.
         let response = tokio::task::spawn_blocking(move || {
@@ -1069,6 +1200,9 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ListDirRequest>,
     ) -> Result<Response<ListDirResponse>, Status> {
+        if Path::new(&request.get_ref().workspace_id).is_absolute() {
+            self.check_workspace_request(&request)?;
+        }
         let mut request = request.into_inner();
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -1089,6 +1223,9 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
+        if Path::new(&request.get_ref().workspace_id).is_absolute() {
+            self.check_workspace_request(&request)?;
+        }
         let mut request = request.into_inner();
         let service = self.clone();
         let (path, total_size, read_limit) = tokio::task::spawn_blocking(move || {
@@ -1155,6 +1292,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<GitStatusRequest>,
     ) -> Result<Response<GitStatusResponse>, Status> {
+        self.check_workspace_request(&request)?;
         let request = request.into_inner();
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
@@ -1203,6 +1341,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<GitDiffRequest>,
     ) -> Result<Response<GitDiffResponse>, Status> {
+        self.check_workspace_request(&request)?;
         let request = request.into_inner();
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
@@ -1259,6 +1398,9 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ListSessionsRequest>,
     ) -> Result<Response<ListSessionsResponse>, Status> {
+        if !request.get_ref().workspace_id.is_empty() {
+            self.check_workspace_request(&request)?;
+        }
         let request = request.into_inner();
         let sessions = self
             .sessions
@@ -1321,22 +1463,47 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<StartSessionRequest>,
     ) -> Result<Response<Session>, Status> {
+        self.check_workspace_request(&request)?;
+        let catalog_workspace = request
+            .metadata()
+            .get(gitterm_core::remote::catalog::WORKSPACE_UID_SELECTOR)
+            .is_some_and(|value| value.as_encoded_bytes() == b"1");
+        #[cfg(target_os = "macos")]
+        if catalog_workspace && self.catalog.is_none() {
+            return Err(Status::failed_precondition(
+                "The owning agent's workspace catalog is unavailable",
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if catalog_workspace {
+            return Err(Status::failed_precondition(
+                "This host does not support the workspace catalog",
+            ));
+        }
         let mut request = request.into_inner();
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
         }
-        if Path::new(&request.workspace_id).is_absolute() {
+        let path_workspace = Path::new(&request.workspace_id).is_absolute();
+        if path_workspace || catalog_workspace {
             let service = self.clone();
             let workspace_id = request.workspace_id.clone();
             let cwd = request.cwd;
             request.cwd = tokio::task::spawn_blocking(move || {
-                service.authorize_legacy_path(&workspace_id, &cwd)
+                if path_workspace && !catalog_workspace {
+                    return service
+                        .authorize_legacy_path(&workspace_id, &cwd)?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"));
+                }
+                let workspace = service.admitted_workspace(|row| {
+                    row.workspace_uid.as_deref() == Some(workspace_id.as_str())
+                })?;
+                workspace_cwd(&cwd, &workspace.dir, &workspace.repos)
             })
             .await
-            .map_err(|error| Status::internal(format!("admit remote terminal: {error}")))??
-            .into_os_string()
-            .into_string()
-            .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"))?;
+            .map_err(|error| Status::internal(format!("admit remote terminal: {error}")))??;
         }
         let desktop_root = request
             .adopt_codex_session_id
@@ -1348,25 +1515,31 @@ impl GitTermAgent for GitTermAgentService {
                 .adopt_codex_session_id
                 .as_ref()
                 .and_then(|_| dirs::home_dir());
-            start_terminal_request(&sessions, request, home.as_deref(), || {
-                let root = match &desktop_root {
-                    Some(root) => root.as_path(),
-                    None => gitterm_core::config_paths::desktop_config_dir()
-                        .map_err(|error| error.to_string())?,
-                };
-                #[cfg(target_os = "macos")]
-                {
-                    crate::iced_retirement::try_iced_lifetime_lease(root)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    gitterm_core::state_lock::StateLock::try_acquire_shared_in_existing_root(
-                        root,
-                        gitterm_core::state_lock::LOCK_FILE,
-                    )
-                    .map_err(|error| error.to_string())
-                }
-            })
+            start_terminal_request(
+                &sessions,
+                request,
+                catalog_workspace,
+                home.as_deref(),
+                || {
+                    let root = match &desktop_root {
+                        Some(root) => root.as_path(),
+                        None => gitterm_core::config_paths::desktop_config_dir()
+                            .map_err(|error| error.to_string())?,
+                    };
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::iced_retirement::try_iced_lifetime_lease(root)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        gitterm_core::state_lock::StateLock::try_acquire_shared_in_existing_root(
+                            root,
+                            gitterm_core::state_lock::LOCK_FILE,
+                        )
+                        .map_err(|error| error.to_string())
+                    }
+                },
+            )
         })
         .await
         .map_err(|error| Status::internal(format!("terminal launch worker: {error}")))?
@@ -1559,6 +1732,7 @@ impl GitTermAgent for GitTermAgentService {
         request: Request<tonic::Streaming<ClaudeChatClientMessage>>,
     ) -> Result<Response<Self::ClaudeChatStream>, Status> {
         let local = self.is_local(&request);
+        let workspace_client = has_workspace_capability(request.metadata());
         let mut input = request.into_inner();
         let first = input.message().await?;
         let local_start = match first.as_ref().and_then(|message| message.message.as_ref()) {
@@ -1575,9 +1749,16 @@ impl GitTermAgent for GitTermAgentService {
         let local_attachment = if let Some((json, after, sequenced)) = local_start {
             let mut start: RemoteClaudeChatStart = serde_json::from_str(json)
                 .map_err(|_| Status::invalid_argument("invalid chat start JSON"))?;
-            if let Some((caller, workspace)) = &self.preview_session {
-                if start.session_uid != *caller
-                    || start.workspace_uid.as_ref() != Some(workspace)
+            if start.workspace_uid.is_some()
+                || !start.workspace.is_empty()
+                || start.resume.is_some()
+                || local
+            {
+                self.require_workspace_client(workspace_client)?;
+            }
+            if let Some(preview) = &self.preview_session {
+                if start.session_uid != preview.caller
+                    || start.workspace_uid.as_ref() != Some(&preview.workspace_uid)
                     || start.resume.is_some()
                     || !start.persist
                 {
@@ -1630,6 +1811,9 @@ impl GitTermAgent for GitTermAgentService {
                 ChatOpening::Attach { chat_id, after_seq } => {
                     if let Some((host, _)) = &self.local {
                         let start = host.durable_start(&chat_id);
+                        if start.is_some() {
+                            self.require_workspace_client(workspace_client)?;
+                        }
                         let host = host.clone();
                         let service = self.clone();
                         let id = chat_id.clone();
@@ -2408,6 +2592,7 @@ fn chat_entry_to_proto(entry: crate::chats::ChatIndexEntry) -> ChatEntry {
 fn start_terminal_request<Lease>(
     sessions: &SessionManager,
     request: StartSessionRequest,
+    catalog_workspace: bool,
     home: Option<&Path>,
     probe: impl FnOnce() -> Result<Option<Lease>, String>,
 ) -> Result<Session, String> {
@@ -2430,36 +2615,37 @@ fn start_terminal_request<Lease>(
             return Ok(codex_read_only(notice, conversation, home));
         }
     }
-    let env = request
-        .env
-        .into_iter()
-        .map(|var| (var.name, var.value))
-        .collect();
-    let cols = request.cols.min(u16::MAX as u32) as u16;
-    let rows = request.rows.min(u16::MAX as u32) as u16;
-    let info = if request.terminal_uid.is_empty() {
-        sessions.start_session(
-            request.workspace_id,
-            request.cwd,
-            request.kind,
-            request.command,
-            env,
-            cols,
-            rows,
-        )
-    } else {
+    let launch = gitterm_core::remote::launch::AgentSessionLaunch {
+        cwd: request.cwd,
+        kind: request.kind,
+        command: request.command,
+        env: request
+            .env
+            .into_iter()
+            .map(|var| (var.name, var.value))
+            .collect(),
+        cols: request.cols.min(u16::MAX as u32) as u16,
+        rows: request.rows.min(u16::MAX as u32) as u16,
+        adopt_codex_session_id: request.adopt_codex_session_id,
+    };
+    let info = if !request.terminal_uid.is_empty() {
         sessions.start_managed_terminal(
             request.workspace_id,
-            gitterm_core::remote::launch::AgentSessionLaunch {
-                cwd: request.cwd,
-                kind: request.kind,
-                command: request.command,
-                env,
-                cols,
-                rows,
-                adopt_codex_session_id: request.adopt_codex_session_id,
-            },
+            launch,
             &request.terminal_uid,
+            catalog_workspace,
+        )
+    } else if catalog_workspace {
+        sessions.start_catalog_terminal(request.workspace_id, launch)
+    } else {
+        sessions.start_session(
+            request.workspace_id,
+            launch.cwd,
+            launch.kind,
+            launch.command,
+            launch.env,
+            launch.cols,
+            launch.rows,
         )
     };
     drop(iced_lease);
@@ -2833,19 +3019,17 @@ pub async fn serve_claude_preview(
     let records = base.join("service");
     preview.create_private_dir(&catalog)?;
     preview.create_private_dir(&records)?;
-    super::local_host::atomic_write(
-        &catalog.join("workspaces.json"),
-        &serde_json::to_vec(&serde_json::json!({
-            "active_workspace": 0,
-            "workspaces": [{
-                "workspace_uid": workspace_uid, "name": "Preview", "abbrev": "P", "color": "blue",
-                "dir": cwd, "tabs": [], "guidelines_off": true
-            }]
-        }))?,
-    )?;
+    let workspace = serde_json::from_value(serde_json::json!({
+        "workspace_uid": workspace_uid, "name": "Preview", "abbrev": "P", "color": "blue",
+        "dir": cwd, "tabs": [], "guidelines_off": true
+    }))?;
     let token = super::local_host::own_token(&records)?;
     let mut service = GitTermAgentService::new("Claude Preview".into());
-    service.preview_session = Some((uid.into(), workspace_uid.clone()));
+    service.preview_session = Some(PreviewSession {
+        caller: uid.into(),
+        workspace_uid: workspace_uid.clone(),
+        workspaces: Arc::from([workspace]),
+    });
     let runtime = PreviewRuntime::default();
     let process = runtime.clone();
     let closing = tokio_util::sync::CancellationToken::new();
@@ -2967,12 +3151,49 @@ pub async fn serve_at(
         config.agent_name.clone(),
         config.claude_chat_limits,
     )
-    .with_workspace_config_root(desktop_root.clone())
+    .with_workspace_config_root(
+        config
+            .phone
+            .as_ref()
+            .and_then(|phone| phone.app_config_root.clone())
+            .unwrap_or_else(|| desktop_root.clone()),
+    )
     .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?;
+    #[cfg(target_os = "macos")]
+    {
+        service.catalog = Some(
+            CatalogService::for_agent(
+                &config.store_dir,
+                service.workspace_config_root()?,
+                expected_token.clone(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| format!("start workspace catalog: {error:?}"))?,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((catalog, (local, _))) = service.catalog.as_ref().zip(service.local.as_ref()) {
+        local.install_workspace_catalog(catalog.writer());
+        service.sessions.install_workspace_catalog(catalog.writer());
+    }
     let task_root = config.store_dir.clone();
     service = tokio::task::spawn_blocking(move || service.with_task_host(&task_root))
         .await
         .map_err(|error| format!("start task handoff: {error}"))??;
+    #[cfg(target_os = "macos")]
+    if let Some(catalog) = service.catalog.take() {
+        let status = service.task_status.clone();
+        service.catalog =
+            Some(catalog.with_task_host(move || status.read().unwrap().owner.clone()));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(catalog) = &service.catalog {
+        for notice in catalog.source_notices().await {
+            eprintln!("[workspace catalog] {notice}");
+        }
+    }
     let task_service = service.clone();
     if let Some(phone_config) = &config.phone {
         service = service.with_phone_listener(
@@ -2991,10 +3212,10 @@ pub async fn serve_at(
             claude_chats.reap_idle();
         }
     });
-    let terminals = service.sessions.clone();
     let stopping = tokio_util::sync::CancellationToken::new();
     let task_retry =
         tokio::spawn(task_service.retry_task_host(config.store_dir.clone(), stopping.clone()));
+    let terminals = service.sessions.clone();
     let awake_chats = service.claude_chats.clone();
     let phone_serving = service.phone_host.as_ref().map(|host| host.serving.clone());
     let phone_host = service.phone_host.clone();
@@ -3115,6 +3336,11 @@ pub(super) async fn serve_address(
     own: Arc<String>,
     address: SocketAddr,
 ) -> Result<(), tonic::transport::Error> {
+    #[cfg(target_os = "macos")]
+    let catalog = service
+        .catalog
+        .clone()
+        .map(super::protocol::v6::workspace_catalog_server::WorkspaceCatalogServer::new);
     let authenticated_service =
         GitTermAgentServer::with_interceptor(service, move |request: Request<()>| {
             if is_authorized_metadata(request.metadata(), &expected)
@@ -3128,12 +3354,21 @@ pub(super) async fn serve_address(
                 Err(Status::unauthenticated("missing or invalid bearer token"))
             }
         });
-    Server::builder()
+    let mut server = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
-        .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
-        .add_service(authenticated_service)
-        .serve(address)
-        .await
+        .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT));
+    let router = server.add_service(authenticated_service);
+    #[cfg(target_os = "macos")]
+    let router = router.add_optional_service(catalog);
+    router.serve(address).await
+}
+
+fn has_workspace_capability(metadata: &MetadataMap) -> bool {
+    use gitterm_core::remote::catalog::{CAPABILITY, REQUEST_CAPABILITY};
+    metadata
+        .get(REQUEST_CAPABILITY)
+        .and_then(|value| value.to_str().ok())
+        == Some(CAPABILITY)
 }
 
 pub fn is_authorized_metadata(metadata: &MetadataMap, expected_token: &str) -> bool {
@@ -3153,6 +3388,163 @@ pub fn is_authorized_metadata(metadata: &MetadataMap, expected_token: &str) -> b
 mod tests {
     use super::super::protocol::v6::git_term_agent_client::GitTermAgentClient;
     use super::*;
+
+    pub(super) fn catalog_capable<T>(value: T) -> Request<T> {
+        use gitterm_core::remote::catalog::{CAPABILITY, REQUEST_CAPABILITY};
+        let mut request = Request::new(value);
+        request
+            .metadata_mut()
+            .insert(REQUEST_CAPABILITY, CAPABILITY.parse().unwrap());
+        request
+    }
+
+    pub(super) async fn workspace_test_service(
+        service: GitTermAgentService,
+        source: &Path,
+    ) -> GitTermAgentService {
+        let service = service.with_workspace_config_root(source.into());
+        #[cfg(target_os = "macos")]
+        let service = {
+            use crate::agentd::workspace_catalog::{import::ImportPaths, initialize, Activation};
+            let source = source.canonicalize().unwrap();
+            let root = source.join(format!("catalog-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let document = match std::fs::read(source.join("workspaces.json")) {
+                Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    serde_json::json!({"active_workspace": 0, "workspaces": []})
+                        .as_object()
+                        .unwrap()
+                        .clone()
+                }
+                Err(error) => panic!("Read fixture workspaces: {error}"),
+            };
+            initialize(
+                &root,
+                Activation {
+                    source: source.clone(),
+                    source_identity: None,
+                    backup: None,
+                    source_file: None,
+                    replaces: None,
+                },
+                document,
+            )
+            .unwrap();
+            let catalog = CatalogService::start(
+                ImportPaths {
+                    agent: root.clone(),
+                    source,
+                    legacy_live_record: root.join("fixture-activation"),
+                    backups: root.join("fixture-backups"),
+                },
+                Arc::new("fixture-catalog-owner".into()),
+                Arc::new("fixture-shared".into()),
+                None,
+            )
+            .await
+            .unwrap();
+            if let Some((local, _)) = &service.local {
+                local.install_workspace_catalog(catalog.writer());
+            }
+            GitTermAgentService {
+                catalog: Some(catalog),
+                ..service
+            }
+        };
+        service
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn workspace_rpcs_do_not_fall_back_to_a_legacy_file_when_the_catalog_is_missing() {
+        let source = tempfile::tempdir().unwrap();
+        write_saved_claude(source.path(), &[], vec![]);
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(source.path().into());
+        for error in [
+            service.host_workspaces().unwrap_err(),
+            service.local_workspaces().unwrap_err(),
+            service
+                .saved_claude_start(source.path(), "old-session")
+                .map(drop)
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+            assert_eq!(error.message(), "workspace catalog unavailable");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn workspace_requests_require_activation_then_the_catalog_capability() {
+        use crate::agentd::workspace_catalog::{import::ImportPaths, initialize, Activation};
+        use gitterm_core::remote::{catalog, client::rpc_failed};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let source = root.join("source");
+        let inactive = root.join("inactive");
+        let active = root.join("active");
+        for path in [&source, &inactive, &active] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let catalog_service = |agent| {
+            CatalogService::start(
+                ImportPaths {
+                    agent,
+                    source: source.clone(),
+                    legacy_live_record: root.join("legacy-record"),
+                    backups: root.join("backups"),
+                },
+                Arc::new("fixture-owner".into()),
+                Arc::new("fixture-shared".into()),
+                None,
+            )
+        };
+        let request = || {
+            Request::new(ListSessionsRequest {
+                workspace_id: "saved-workspace".into(),
+            })
+        };
+        let mut service = GitTermAgentService::new("fixture".into());
+        service.catalog = Some(catalog_service(inactive).await.unwrap());
+        let error = service.list_sessions(request()).await.unwrap_err();
+        assert_eq!(error.details(), catalog::INACTIVE_STATUS.as_bytes());
+        assert!(rpc_failed("list sessions", error).is_catalog_inactive());
+
+        initialize(
+            &active,
+            Activation {
+                source: source.clone(),
+                source_identity: None,
+                backup: None,
+                source_file: None,
+                replaces: None,
+            },
+            serde_json::json!({"active_workspace": 0, "workspaces": []})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        service.catalog = Some(catalog_service(active).await.unwrap());
+        let error = service.list_sessions(request()).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("Update GitTerm"));
+        let mut current = request();
+        current.metadata_mut().insert(
+            catalog::REQUEST_CAPABILITY,
+            catalog::CAPABILITY.parse().unwrap(),
+        );
+        assert!(service
+            .list_sessions(current)
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions
+            .is_empty());
+    }
     use tokio_stream::wrappers::TcpListenerStream;
 
     fn workspace_fixture(root: &Path, entries: &[serde_json::Value]) {
@@ -3211,7 +3603,7 @@ mod tests {
             ..Default::default()
         };
         let start = |terminal_uid| {
-            start_terminal_request(&manager, request(terminal_uid), Some(root), || {
+            start_terminal_request(&manager, request(terminal_uid), false, Some(root), || {
                 StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string())
             })
             .unwrap()
@@ -3230,7 +3622,7 @@ mod tests {
         assert_eq!(manager.list_sessions("ws").len(), 1);
         assert_eq!(start("second").session_id, "term-second");
 
-        let error = start_terminal_request(&manager, request("third"), Some(root), || {
+        let error = start_terminal_request(&manager, request("third"), false, Some(root), || {
             Err::<Option<StateLock>, _>("fixture probe error".into())
         })
         .unwrap();
@@ -3325,8 +3717,8 @@ mod tests {
         );
         let path = root.path().join("workspaces.json");
         let before = std::fs::read(&path).unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
+        let service =
+            workspace_test_service(GitTermAgentService::new("fixture".into()), root.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let served = service.clone();
@@ -3364,9 +3756,15 @@ mod tests {
         assert_eq!(workspaces[0].repos, [root.path().to_string_lossy()]);
         assert_eq!(std::fs::read(&path).unwrap(), before);
         std::fs::write(&path, b"invalid").unwrap();
+        #[cfg(not(target_os = "macos"))]
         assert!(service.host_workspaces().is_err());
+        #[cfg(target_os = "macos")]
+        assert_eq!(service.host_workspaces().unwrap().len(), workspaces.len());
         std::fs::remove_file(path).unwrap();
+        #[cfg(not(target_os = "macos"))]
         assert!(service.host_workspaces().unwrap().is_empty());
+        #[cfg(target_os = "macos")]
+        assert_eq!(service.host_workspaces().unwrap().len(), workspaces.len());
     }
 
     #[tokio::test]
@@ -3376,6 +3774,7 @@ mod tests {
         let service = GitTermAgentService::new("fixture".into())
             .with_local_host(root.path(), "own-token".into())
             .unwrap();
+        let service = workspace_test_service(service, root.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -3430,7 +3829,7 @@ mod tests {
         );
         // A loopback connection carrying a remote/shared credential cannot enable tools.
         let start = serde_json::json!({"cwd":root.path(),"workspace":"fixture","session_uid":"uid","gitterm_tools":true,"persist":true,"permission_mode":"default","chrome":false});
-        let mut request = Request::new(tokio_stream::once(ClaudeChatClientMessage {
+        let mut request = catalog_capable(tokio_stream::once(ClaudeChatClientMessage {
             message: Some(claude_chat_client_message::Message::StartJson(
                 start.to_string(),
             )),
@@ -3499,7 +3898,11 @@ mod tests {
             !matches!(&before, Err(status) if status.message().contains("Preview")),
             "{before:?}"
         );
-        service.preview_session = Some(("preview".into(), "workspace".into()));
+        service.preview_session = Some(PreviewSession {
+            caller: "preview".into(),
+            workspace_uid: "workspace".into(),
+            workspaces: Arc::from([]),
+        });
         let status = service.stop_acp_chat(local_stop()).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
         assert_eq!(status.message(), "a Preview agent does not host ACP chats");
@@ -3704,10 +4107,13 @@ mod tests {
                 "name": "workspace", "dir": root.path(),
             })],
         );
-        let service = GitTermAgentService::new("test-agent".to_string())
-            .with_workspace_config_root(fixture.path().into());
+        let service = workspace_test_service(
+            GitTermAgentService::new("test-agent".into()),
+            fixture.path(),
+        )
+        .await;
         let response = service
-            .git_status(Request::new(GitStatusRequest {
+            .git_status(catalog_capable(GitStatusRequest {
                 workspace_id: "workspace".to_string(),
                 root: root.path().to_string_lossy().to_string(),
             }))
@@ -3740,10 +4146,13 @@ mod tests {
                 serde_json::json!({"name": "Other", "dir": repo.path(), "repos": []}),
             ],
         );
-        let service = GitTermAgentService::new("test-agent".into())
-            .with_workspace_config_root(fixture.path().into());
+        let service = workspace_test_service(
+            GitTermAgentService::new("test-agent".into()),
+            fixture.path(),
+        )
+        .await;
         let request = |path: &Path| {
-            Request::new(GitStatusRequest {
+            catalog_capable(GitStatusRequest {
                 workspace_id: "Scoped".into(),
                 root: path.to_string_lossy().into_owned(),
             })
@@ -4002,6 +4411,8 @@ mod tests {
             phone_host: None,
             local: None,
             workspace_config_root: None,
+            #[cfg(target_os = "macos")]
+            catalog: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,
@@ -4020,6 +4431,19 @@ mod tests {
         Arc<std::sync::Mutex<Vec<FakeChat>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        let (client, registry, spawned, server, _) = fake_chat_agent_and_service(local_root).await;
+        (client, registry, spawned, server)
+    }
+
+    async fn fake_chat_agent_and_service(
+        local_root: Option<&Path>,
+    ) -> (
+        GitTermAgentClient<tonic::transport::Channel>,
+        Arc<ClaudeChatRegistry>,
+        Arc<std::sync::Mutex<Vec<FakeChat>>>,
+        tokio::task::JoinHandle<()>,
+        GitTermAgentService,
+    ) {
         let (mut service, spawned) = fake_chat_service();
         let registry = service.claude_chats();
         if let Some(root) = local_root {
@@ -4027,12 +4451,14 @@ mod tests {
                 .with_workspace_config_root(root.into())
                 .with_local_host(root, "own-token".into())
                 .unwrap();
+            service = workspace_test_service(service, root).await;
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let served = service.clone();
         let server = tokio::spawn(async move {
             Server::builder()
-                .add_service(GitTermAgentServer::new(service))
+                .add_service(GitTermAgentServer::new(served))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -4042,7 +4468,13 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        (GitTermAgentClient::new(channel), registry, spawned, server)
+        (
+            GitTermAgentClient::new(channel),
+            registry,
+            spawned,
+            server,
+            service,
+        )
     }
 
     // Tonic exposes `Status` directly as the RPC error type.
@@ -4060,7 +4492,7 @@ mod tests {
     > {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(first).unwrap();
-        let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+        let mut request = catalog_capable(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
         if let Some(token) = token {
             request
                 .metadata_mut()
@@ -4116,6 +4548,53 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn apply_fixture_workspace_rows(service: &GitTermAgentService, source: &Path) {
+        use gitterm_core::remote::catalog::{ChangedRow, Mutation, OwnerWorkspaceEdit};
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(source.join("workspaces.json")).unwrap())
+                .unwrap();
+        let workspaces = document["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| ChangedRow {
+                workspace_uid: row["workspace_uid"].as_str().unwrap().into(),
+                row: row.clone(),
+            })
+            .collect();
+        let writer = service.catalog.as_ref().unwrap().writer();
+        let snapshot = writer.snapshot().unwrap();
+        writer
+            .mutate(
+                Some(snapshot.catalog_id.clone()),
+                "fixture-owner".into(),
+                uuid::Uuid::new_v4().to_string(),
+                snapshot.revision,
+                Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+                    workspaces,
+                    closed: vec![],
+                    order: None,
+                    active_workspace: None,
+                    repos: None,
+                    collapsed_repo_groups: None,
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn update_saved_claude_fixture(
+        _service: &GitTermAgentService,
+        root: &Path,
+        repos: &[&Path],
+        tabs: Vec<serde_json::Value>,
+    ) {
+        write_saved_claude(root, repos, tabs);
+        #[cfg(target_os = "macos")]
+        apply_fixture_workspace_rows(_service, root).await;
     }
 
     fn saved_chat_records(root: &Path) -> serde_json::Value {
@@ -4644,8 +5123,8 @@ mod tests {
             )
         };
         // Check per-chat command admission, including remembered answers, without a pending provider request.
-        let service = GitTermAgentService::new("mirror".into())
-            .with_workspace_config_root(root.path().into());
+        let service =
+            workspace_test_service(GitTermAgentService::new("mirror".into()), root.path()).await;
         let mut start: RemoteClaudeChatStart = serde_json::from_value(start).unwrap();
         start.cwd = root.path().canonicalize().unwrap().to_str().unwrap().into();
         let answer = HarnessCommand::Answer {
@@ -4674,8 +5153,8 @@ mod tests {
         server.abort();
     }
 
-    #[test]
-    fn old_git_workspace_path_selects_exactly_one_canonical_grant() {
+    #[tokio::test]
+    async fn old_git_workspace_path_selects_exactly_one_canonical_grant() {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("checkout");
         std::fs::create_dir(&cwd).unwrap();
@@ -4683,8 +5162,7 @@ mod tests {
         let config = root.path().join("config");
         std::fs::create_dir(&config).unwrap();
         write_saved_claude(&config, &[&cwd], vec![]);
-        let service =
-            GitTermAgentService::new("git".into()).with_workspace_config_root(config.clone());
+        let service = workspace_test_service(GitTermAgentService::new("git".into()), &config).await;
         let path = cwd.to_str().unwrap();
         let canonical = cwd.canonicalize().unwrap();
         assert_eq!(
@@ -4700,7 +5178,9 @@ mod tests {
             .unwrap()
             .push(second);
         workspaces["workspaces"][1]["name"] = "Other".into();
+        workspaces["workspaces"][1]["workspace_uid"] = uuid::Uuid::new_v4().to_string().into();
         std::fs::write(file, workspaces.to_string()).unwrap();
+        let service = workspace_test_service(GitTermAgentService::new("git".into()), &config).await;
         assert_eq!(
             service
                 .admitted_git_checkout(path, path)
@@ -4718,17 +5198,17 @@ mod tests {
         let outside = folder.path().to_str().unwrap().to_owned();
         let config = tempfile::tempdir().unwrap();
         workspace_fixture(config.path(), &[]);
-        let service = GitTermAgentService::new("Mini".into())
-            .with_workspace_config_root(config.path().to_path_buf());
+        let service =
+            workspace_test_service(GitTermAgentService::new("Mini".into()), config.path()).await;
         let git = service
-            .git_status(Request::new(GitStatusRequest {
+            .git_status(catalog_capable(GitStatusRequest {
                 workspace_id: outside.clone(),
                 root: outside.clone(),
             }))
             .await
             .unwrap_err();
         let directory = service
-            .list_dir(Request::new(ListDirRequest {
+            .list_dir(catalog_capable(ListDirRequest {
                 workspace_id: outside.clone(),
                 root: outside.clone(),
                 current_dir: outside.clone(),
@@ -4737,7 +5217,7 @@ mod tests {
             .await
             .unwrap_err();
         let terminal = service
-            .start_session(Request::new(StartSessionRequest {
+            .start_session(catalog_capable(StartSessionRequest {
                 workspace_id: outside.clone(),
                 cwd: outside.clone(),
                 kind: "terminal".into(),
@@ -4746,7 +5226,7 @@ mod tests {
             .await
             .unwrap_err();
         let read = service
-            .read_file(Request::new(ReadFileRequest {
+            .read_file(catalog_capable(ReadFileRequest {
                 workspace_id: outside.clone(),
                 root: outside,
                 path: folder.path().join("sample").to_string_lossy().into_owned(),
@@ -4817,7 +5297,9 @@ mod tests {
         };
         let session = "saved-session";
         let uid = uuid::Uuid::new_v4().to_string();
-        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, registry, spawned, server, service) =
+            fake_chat_agent_and_service(Some(root.path())).await;
         let mut anonymous_start = start_json(anonymous_cwd);
         anonymous_start["resume"] = session.into();
         let (_anonymous_commands, mut anonymous) = open_chat(
@@ -4863,7 +5345,13 @@ mod tests {
             Some(task_host_event::Message::ReplayDone(_))
         ));
 
-        write_saved_claude(root.path(), &[], vec![saved_claude_tab(cwd, session, &uid)]);
+        update_saved_claude_fixture(
+            &service,
+            root.path(),
+            &[],
+            vec![saved_claude_tab(cwd, session, &uid)],
+        )
+        .await;
         let mut desktop_start = start_json(cwd);
         desktop_start["resume"] = session.into();
         desktop_start["workspace"] = "Example".into();
@@ -4975,7 +5463,8 @@ mod tests {
         let tab_dir = outside.path().to_path_buf();
         let tab = saved_claude_tab(tab_dir.to_str().unwrap(), session, &uid);
         write_saved_claude(root.path(), &[], vec![tab.clone()]);
-        let (mut client, registry, spawned, server) = fake_chat_agent(Some(root.path())).await;
+        let (mut client, registry, spawned, server, service) =
+            fake_chat_agent_and_service(Some(root.path())).await;
         let mut start = start_json(root.path().to_str().unwrap());
         start["resume"] = session.into();
         let open = attach_message("", None, &start.to_string());
@@ -4987,7 +5476,7 @@ mod tests {
         assert!(spawned.lock().unwrap().is_empty());
         assert_eq!(saved_chat_records(root.path()), serde_json::json!([]));
 
-        write_saved_claude(root.path(), &[outside.path()], vec![tab]);
+        update_saved_claude_fixture(&service, root.path(), &[outside.path()], vec![tab]).await;
         let (_commands, mut stream) = open_chat(&mut client, open, None).await.unwrap();
         next_message(&mut stream).await.opened.unwrap();
         assert_eq!(
@@ -5144,9 +5633,9 @@ mod tests {
         let cwd = dir.path().to_str().unwrap();
         let uid = uuid::Uuid::new_v4().to_string();
         let session = "saved-session";
-        let (mut client, registry, spawned, server) = fake_chat_agent(Some(dir.path())).await;
         // The desktop saved the tab, but the agent has no confirmed launch to restore.
         write_saved_claude(dir.path(), &[], vec![saved_claude_tab(cwd, session, &uid)]);
+        let (mut client, registry, spawned, server) = fake_chat_agent(Some(dir.path())).await;
         assert!(registry.list().is_empty());
         let mut phone_start = start_json(cwd);
         phone_start["resume"] = session.into();
@@ -5554,6 +6043,7 @@ mod tests {
         request
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn agent_phone_listener_requires_local_grant_and_starts_from_host_defaults() {
         use gitterm_core::remote::phone::{
@@ -5581,9 +6071,43 @@ mod tests {
         };
         std::fs::create_dir(&config.store_dir).unwrap();
         let (service, spawned) = fake_chat_service();
-        let service = service
+        let mut service = service
             .with_local_host(&config.store_dir, "own-token".into())
-            .unwrap()
+            .unwrap();
+        let local = &service.local.as_ref().unwrap().0;
+        let root = dir.path().canonicalize().unwrap();
+        let paths = super::super::workspace_catalog::import::ImportPaths {
+            source: desktop.canonicalize().unwrap(),
+            agent: config.store_dir.canonicalize().unwrap(),
+            legacy_live_record: root.join("unused-activation"),
+            backups: root.join("unused-backups"),
+        };
+        let document =
+            serde_json::from_slice(&std::fs::read(desktop.join("workspaces.json")).unwrap())
+                .unwrap();
+        super::super::workspace_catalog::initialize(
+            &paths.agent,
+            super::super::workspace_catalog::Activation {
+                source: paths.source.clone(),
+                source_identity: None,
+                backup: None,
+                source_file: None,
+                replaces: None,
+            },
+            document,
+        )
+        .unwrap();
+        let catalog = CatalogService::start(
+            paths,
+            Arc::new("catalog-owner".into()),
+            Arc::new("remote-token".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        local.install_workspace_catalog(catalog.writer());
+        service.catalog = Some(catalog);
+        let service = service
             .with_phone_listener(&config, desktop, dir.path().join("home"))
             .unwrap();
 
@@ -5649,10 +6173,11 @@ mod tests {
                 .contains(&json!(capability)));
         }
 
+        let workspace_uid = listing["workspaces"][0]["id"].as_str().unwrap();
         let session_uid = uuid::Uuid::new_v4().to_string();
         let body = json!({"session_uid": session_uid, "launch_overrides": {}});
         let post = || {
-            hyper::Request::post(format!("{base}/api/workspaces/fixture/chats"))
+            hyper::Request::post(format!("{base}/api/workspaces/{workspace_uid}/chats"))
                 .header("authorization", &authorization)
                 .header(CAPABILITIES_HEADER, START_CAPABILITY)
                 .body(Body::from(body.to_string()))

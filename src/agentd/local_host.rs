@@ -222,6 +222,8 @@ pub struct LocalHost {
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
     browser_generation: std::sync::atomic::AtomicU64,
     task_host_error: Mutex<String>,
+    #[cfg(target_os = "macos")]
+    workspace_catalog: std::sync::OnceLock<super::workspace_catalog::CatalogWriter>,
     task_recovery_notice: Mutex<Option<String>>,
 }
 
@@ -388,6 +390,8 @@ impl LocalHost {
             task_events: Mutex::default(),
             browser_generation: std::sync::atomic::AtomicU64::new(1),
             task_host_error: Mutex::new(String::new()),
+            #[cfg(target_os = "macos")]
+            workspace_catalog: std::sync::OnceLock::new(),
             task_recovery_notice: Mutex::new(None),
         });
         let mut uids = HashSet::new();
@@ -1106,6 +1110,74 @@ impl LocalHost {
         self.start_recorded(start, after, true, false, None)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_workspace_catalog(
+        &self,
+        writer: super::workspace_catalog::CatalogWriter,
+    ) {
+        assert!(
+            self.workspace_catalog.set(writer).is_ok(),
+            "catalog already installed"
+        );
+    }
+
+    #[cfg(test)]
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_catalog_fixture(&self, source: &Path, agent: &Path) {
+        use super::workspace_catalog::{initialize, Activation, CatalogWriter};
+
+        let document = match std::fs::read(source.join("workspaces.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                serde_json::from_value(serde_json::json!({"active_workspace": 0, "workspaces": []}))
+                    .unwrap()
+            }
+            Err(error) => panic!("Read fixture workspaces: {error}"),
+        };
+        let writer = std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    initialize(
+                        agent,
+                        Activation {
+                            source: source.canonicalize().unwrap(),
+                            source_identity: None,
+                            backup: None,
+                            source_file: None,
+                            replaces: None,
+                        },
+                        document,
+                    )
+                    .unwrap();
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(CatalogWriter::start(agent.to_owned()))
+                        .unwrap()
+                })
+                .join()
+                .unwrap()
+        });
+        self.install_workspace_catalog(writer);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn workspace_catalog(&self) -> Option<&super::workspace_catalog::CatalogWriter> {
+        self.workspace_catalog.get()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn phone_workspace_uid(&self, chat_id: &str) -> Option<String> {
+        let records = self.records.lock().expect("registry poisoned");
+        let record = records.get(chat_id)?;
+        record
+            .start
+            .workspace_uid
+            .clone()
+            .or_else(|| record.phone_start.as_ref()?.workspace_uid.clone())
+    }
+
     #[allow(clippy::result_large_err)]
     pub(super) fn start_phone(&self, request: PhoneStart<'_>) -> Result<StartReceipt, Status> {
         let chats = self
@@ -1139,11 +1211,10 @@ impl LocalHost {
                         .as_ref()
                         .filter(|start| {
                             start.pairing == request.pairing
-                                && record.start.workspace == request.workspace
-                                && start
-                                    .workspace_uid
-                                    .as_ref()
-                                    .is_none_or(|id| workspace.workspace_uid.as_ref() == Some(id))
+                                && start.workspace_uid.as_ref().map_or_else(
+                                    || record.start.workspace == workspace.name,
+                                    |id| workspace.workspace_uid.as_ref() == Some(id),
+                                )
                                 && start.selection == request.selection
                         })
                         .ok_or_else(|| {
@@ -1314,7 +1385,14 @@ impl LocalHost {
             let info = chat
                 .info()
                 .ok_or_else(|| Status::not_found("chat is unavailable"))?;
-            wake.admit_checkout(&info.workspace, &info.cwd)?;
+            let workspace_uid = records.get(&info.chat_id).and_then(|record| {
+                record
+                    .start
+                    .workspace_uid
+                    .as_deref()
+                    .or_else(|| record.phone_start.as_ref()?.workspace_uid.as_deref())
+            });
+            wake.admit_checkout(&info.workspace, workspace_uid, &info.cwd)?;
             return chat.attach_phone(None).map(Some).ok_or_else(|| {
                 Status::failed_precondition("chat has no host-owned permission mode")
             });
@@ -1819,11 +1897,7 @@ impl LocalHost {
     }
 
     #[allow(clippy::result_large_err)]
-    pub(super) fn start_delivery(
-        self: &Arc<Self>,
-        request: TaskHostDeliver,
-        admission: DeliveryAdmission,
-    ) -> Result<(), Status> {
+    pub(super) fn validate_deliver_request(request: &TaskHostDeliver) -> Result<(), Status> {
         if uuid::Uuid::parse_str(&request.id).is_err()
             || !valid_task_host_uid(&request.session_uid)
             || request.prompt.is_empty()
@@ -1832,6 +1906,16 @@ impl LocalHost {
                 "Deliver requires a UUID id, a valid session_uid and a prompt",
             ));
         }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn start_delivery(
+        self: &Arc<Self>,
+        request: TaskHostDeliver,
+        admission: DeliveryAdmission,
+    ) -> Result<(), Status> {
+        Self::validate_deliver_request(&request)?;
         let mut link = self.link.lock().expect("task link poisoned");
         if let Some(previous) = link.deliveries.get(&request.id) {
             if previous.session_uid != request.session_uid || previous.prompt != request.prompt {
@@ -2115,10 +2199,23 @@ impl ChatEventWatcher for LocalHost {
                 | HarnessEvent::TurnCompleted { .. }
                 | HarnessEvent::RuntimeRequest { .. }
                 | HarnessEvent::RuntimeRequestResolved { .. }
+                | HarnessEvent::Error(_)
                 | HarnessEvent::ProcessExited { .. }
         ) {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let wake_reason = {
+            use gitterm_core::{attention::harness_event_attention_reason, park::WakeReason};
+            match event {
+                HarnessEvent::ProcessExited { code } => Some(if *code == Some(0) {
+                    WakeReason::Finished
+                } else {
+                    WakeReason::Failed
+                }),
+                _ => harness_event_attention_reason(event).and_then(WakeReason::for_attention),
+            }
+        };
         let mut rows = self.records.lock().expect("registry poisoned");
         let Some(record) = rows.get_mut(chat_id) else {
             return;
@@ -2165,6 +2262,11 @@ impl ChatEventWatcher for LocalHost {
             _ => {}
         }
         let uid = record.start.session_uid.clone();
+        #[cfg(target_os = "macos")]
+        let wake = wake_reason
+            .filter(|_| record.phone_start.is_none())
+            .zip(record.start.workspace_uid.as_deref())
+            .map(|(reason, workspace_uid)| (reason, workspace_uid.to_owned()));
         let tools = record.start.gitterm_tools;
         let persistable = record.is_persistable();
         let phone_start = record.phone_start.is_some();
@@ -2183,6 +2285,10 @@ impl ChatEventWatcher for LocalHost {
             rows.insert(chat_id.into(), record);
         }
         drop(rows);
+        #[cfg(target_os = "macos")]
+        if let Some((catalog, (reason, workspace_uid))) = self.workspace_catalog().zip(wake) {
+            catalog.wake_parked_session(&workspace_uid, &uid, reason);
+        }
         if let Some(error) = write_error {
             eprintln!("[agent] {error}");
             if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(chat_id)) {
@@ -2352,9 +2458,13 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn own_token(root: &Path) -> Result<String, String> {
+    host_token(root, "token")
+}
+
+pub(super) fn host_token(root: &Path, file_name: &str) -> Result<String, String> {
     std::fs::create_dir_all(root)
         .map_err(|e| format!("create agent root {}: {e}", root.display()))?;
-    let path = root.join("token");
+    let path = root.join(file_name);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
             if !meta.is_file() {
@@ -2555,7 +2665,16 @@ mod tests {
             let view = pair(PhoneScope::View);
             let start_host = local.clone();
             let wake_host = local.clone();
+            let fixture = dir.to_path_buf();
             let host = AgentPhoneHost::new((**chats).clone(), dir.into(), dir.into(), dir.into())
+                .with_catalog_workspaces(
+                    move || {
+                        gitterm_core::workspace_document::read_legacy_local_workspaces(&fixture)
+                            .map(Arc::from)
+                            .map_err(Status::internal)
+                    },
+                    |_| None,
+                )
                 .with_phone_settings(move |request| start_host.start_phone(request), || false)
                 .with_phone_wake(move |wake| wake_host.continue_phone(wake));
             let http =
@@ -2672,11 +2791,20 @@ mod tests {
             let policy_path = policy_path.clone();
             let watcher = local.clone();
             let check_retry_locks = check_retry_locks.clone();
+            let fixture = directory.to_path_buf();
             let host = AgentPhoneHost::new(
                 (**chats).clone(),
                 directory.into(),
                 directory.into(),
                 directory.into(),
+            )
+            .with_catalog_workspaces(
+                move || {
+                    gitterm_core::workspace_document::read_legacy_local_workspaces(&fixture)
+                        .map(Arc::from)
+                        .map_err(Status::internal)
+                },
+                |_| None,
             )
             .with_phone_settings(
                 move |request| local.start_phone(request),
@@ -3220,6 +3348,7 @@ mod tests {
         cdp.abort();
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn owned_browser_without_app_scopes_targets_and_ignores_app_backend() {
         use crate::agentd::task_host::AgentTaskHost;
@@ -3230,6 +3359,7 @@ mod tests {
         let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
         chats.add_watcher(host.clone());
         std::fs::write(desktop.path().join("workspaces.json"), json!({"workspaces":[{"name":"fixture","abbrev":"fx","dir":root.path(),"repos":[],"color":"Blue","tabs":[]}],"active_workspace":0}).to_string()).unwrap();
+        host.install_catalog_fixture(desktop.path(), root.path());
         let owner = AgentTaskHost::start(
             desktop.path(),
             root.path(),
@@ -3337,10 +3467,14 @@ mod tests {
         owner.shutdown().await.unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn owned_sink_delivers_once_without_any_app_and_reuses_p2_ledger() {
         use crate::agentd::task_host::{AgentDeliverySink, AgentTaskHost};
-        use gitterm_core::task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus};
+        use gitterm_core::{
+            remote::catalog::Mutation,
+            task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus},
+        };
         let root = tempfile::tempdir().unwrap();
         let desktop = tempfile::tempdir().unwrap();
         let state = Arc::new(Mutex::new(Spawned::default()));
@@ -3353,6 +3487,7 @@ mod tests {
             workspace.to_string(),
         )
         .unwrap();
+        host.install_catalog_fixture(desktop.path(), root.path());
         let owner = AgentTaskHost::start(
             desktop.path(),
             root.path(),
@@ -3440,9 +3575,24 @@ mod tests {
         assert_eq!(rows[0]["id"], request.id);
         assert_eq!(rows[0]["status"], "delivered");
         // Caller roots are resolved afresh and closure revokes authority.
-        let mut changed = workspace;
-        changed["workspaces"][0]["repos"] = json!([]);
-        std::fs::write(desktop.path().join("workspaces.json"), changed.to_string()).unwrap();
+        let catalog = host.workspace_catalog().unwrap();
+        let snapshot = catalog.snapshot().unwrap();
+        let workspace_uid = snapshot.document["workspaces"][0]["workspace_uid"]
+            .as_str()
+            .unwrap();
+        catalog
+            .mutate(
+                Some(snapshot.catalog_id.clone()),
+                "local-owner".into(),
+                "remove-fixture-repos".into(),
+                snapshot.revision,
+                Mutation::PatchWorkspace {
+                    workspace_uid: workspace_uid.into(),
+                    fields: [("repos".into(), json!([]))].into_iter().collect(),
+                },
+            )
+            .await
+            .unwrap();
         let current = host
             .app
             .tasks

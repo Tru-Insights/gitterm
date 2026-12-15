@@ -65,7 +65,7 @@ pub(super) fn fixture(
     cx.update(|cx| theme::apply_settings(&settings, None, cx));
     let (shell, cx) = cx.add_window_view(|window, cx| {
         let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
-        Shell::with_owner_settings(
+        let mut shell = Shell::with_owner_settings(
             Rc::new(data::LocalData(owner.clone())),
             owner,
             &layout,
@@ -74,12 +74,29 @@ pub(super) fn fixture(
             window,
             cx,
         )
-        .unwrap()
+        .unwrap();
+        shell.usage_home = Some(root.path().to_path_buf());
+        shell.usage_settings_root = Some(source.clone());
+        shell
     });
     cx.simulate_resize(size(px(1400.), px(800.)));
     cx.update(|window, cx| shell.focus_handle(cx).focus(window, cx));
     draw(cx);
     (root, shell, cx)
+}
+
+#[gpui::test]
+fn workspace_shell_fixture_resolves_usage_settings_inside_the_fixture(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = fixture(cx);
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(
+            shell.usage_settings_root().unwrap(),
+            root.path().join("iced")
+        );
+        assert_eq!(shell.usage_home.as_deref(), Some(root.path()));
+    });
 }
 
 #[gpui::test]

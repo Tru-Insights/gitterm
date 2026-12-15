@@ -708,9 +708,10 @@ fn require_capability(state: &PhoneState, header: Option<&str>, key: &str) -> Re
     }
 }
 
-/// warp hands over path segments still percent-encoded; workspace ids are
-/// names, so clients encode spaces and non-ASCII. Malformed escapes or
-/// non-UTF-8 bytes are a 400, never passed through raw.
+/// warp hands over path segments still percent-encoded; a workspace id is a
+/// catalog uid or, from older clients, a name, so clients encode spaces and
+/// non-ASCII. Malformed escapes or non-UTF-8 bytes are a 400, never passed
+/// through raw.
 fn decode_path_segment(segment: &str) -> Result<String, ApiError> {
     let bytes = segment.as_bytes();
     let malformed = bytes.iter().enumerate().any(|(i, b)| {
@@ -2217,11 +2218,14 @@ mod tests {
             modes: vec![],
             commands: vec![],
         });
-        fx.state.host = Arc::new(super::super::agent_host::AgentPhoneHost::new(
-            fx.chats.clone(),
-            fx._dir.path().join("recordings"),
-            fx._dir.path().into(),
-            fx._dir.path().into(),
+        fx.state.host = Arc::new(super::super::agent_host::tests::use_fixture_catalog(
+            super::super::agent_host::AgentPhoneHost::new(
+                fx.chats.clone(),
+                fx._dir.path().join("recordings"),
+                fx._dir.path().into(),
+                fx._dir.path().into(),
+            ),
+            fx._dir.path(),
         ));
         fx
     }
@@ -2455,7 +2459,7 @@ mod tests {
     #[allow(clippy::result_large_err)]
     fn agent_fixture_with_settings() -> Fixture {
         let mut fx = agent_fixture();
-        fx.state.host = Arc::new(
+        fx.state.host = Arc::new(super::super::agent_host::tests::use_fixture_catalog(
             super::super::agent_host::AgentPhoneHost::new(
                 fx.chats.clone(),
                 fx._dir.path().join("recordings"),
@@ -2466,7 +2470,8 @@ mod tests {
                 |_| Err(tonic::Status::unimplemented("fixture starts")),
                 || false,
             ),
-        );
+            fx._dir.path(),
+        ));
         fx
     }
 
@@ -3921,6 +3926,21 @@ mod tests {
             .send_text(hello(&token, "00000000-0000-0000-0000-000000000000"))
             .await;
         assert_eq!(recv_json(&mut client).await["type"], "not_running");
+    }
+
+    // Moved from the root chat_page tests when the Iced chat tab went
+    // (stage 2(c)): the phone serves the same page.
+    #[test]
+    fn the_phone_chat_page_renders_edit_cards_and_inlines_its_renderers() {
+        let html = phone_chat_html().unwrap();
+        // Edit, MultiEdit and Write; the rest keep their JSON.
+        assert!(html.contains("function lineDiff(a, b)"));
+        assert!(html.contains("function editsOf(name, input)"));
+        // Tool text only ever reaches the page as text.
+        assert!(html.contains("el('span', 'ed-text', r.text === '' ? '\\u200b' : r.text)"));
+        // The card's Open in review posts the absolute path to Rust.
+        assert!(html.contains("postIpc({ type: 'open_review', path });"));
+        assert!(!html.contains("/*__VENDOR_JS__*/"));
     }
 
     #[test]

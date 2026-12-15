@@ -24,7 +24,8 @@ use std::sync::{Arc, Condvar, Mutex};
 /// Installed only after Live admission, while the host retains its root lease.
 #[derive(Clone)]
 pub(crate) struct LiveConnectRoot {
-    lease: Arc<gitterm_core::state_lock::StateLock>,
+    _lease: Arc<gitterm_core::state_lock::StateLock>,
+    source: std::path::PathBuf,
     queue: Arc<(Mutex<SaveQueue>, Condvar)>,
     serial: Arc<Mutex<()>>,
 }
@@ -57,15 +58,25 @@ impl ConnectSave {
 }
 impl gpui::Global for LiveConnectRoot {}
 impl LiveConnectRoot {
+    #[cfg(test)]
     pub(crate) fn new(lease: Arc<gitterm_core::state_lock::StateLock>) -> Self {
+        let source = lease.root().to_path_buf();
+        Self::with_source(lease, source)
+    }
+
+    pub(crate) fn with_source(
+        lease: Arc<gitterm_core::state_lock::StateLock>,
+        source: std::path::PathBuf,
+    ) -> Self {
         Self {
-            lease,
+            _lease: lease,
+            source,
             queue: Arc::new((Mutex::new(SaveQueue::default()), Condvar::new())),
             serial: Arc::new(Mutex::new(())),
         }
     }
     pub(crate) fn root(&self) -> &std::path::Path {
-        self.lease.root()
+        &self.source
     }
     pub(crate) fn close(&self) -> Result<(), String> {
         let (state, drained) = &*self.queue;

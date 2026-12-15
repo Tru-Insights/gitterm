@@ -289,6 +289,10 @@ impl Pane {
                         .unwrap_or_else(|| (format!("gpui-workspace-{}", workspace.token()), None));
                     let uid = &session.as_ref().expect("terminal identity").session_uid;
                     let start_agent = |launch| {
+                        let catalog_workspace = workspace_uid.is_some()
+                            && cx
+                                .try_global::<crate::workspace_config::LiveWorkspaces>()
+                                .is_some_and(|live| live.0.uses_agent_catalog());
                         terminal_setup::managed_start(
                             launch,
                             workspace_uid.unwrap_or(workspace_name),
@@ -299,6 +303,7 @@ impl Pane {
                                 PaneKind::CenterTerminal(_, Some((_, true)))
                                     | PaneKind::BottomTerminal(_, Some((_, true)))
                             ),
+                            catalog_workspace,
                         )
                         .map(|source| {
                             PlainTerminalStart::Agent(terminal_setup::local_pty(source, cx))

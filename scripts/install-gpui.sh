@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stage GPUI before replacing it. Request normal Quit from the old Iced runtime.
+# Stage GPUI before replacing it. Request normal Quit from installed runtimes.
 set -euo pipefail
 shopt -s nullglob
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -42,14 +42,33 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-refuse_running() {
+gpui_processes() {
     local processes
     processes=$(ps -axww -o comm=) || die "Cannot inspect running processes; refusing replacement"
-    # comm includes the executable path (and no argv), avoiding matches on this
-    # script's arguments. Also catch a GPUI executable outside the install dir.
-    if printf '%s\n' "$processes" | grep -E '(^|[[:space:]]|/)gitterm-gpui$|GitTerm GPUI[^/]*\.app/Contents/MacOS/' > /dev/null; then
-        die "GitTerm GPUI is running; quit it before installing or rolling back"
-    fi
+    # comm includes the executable path and excludes argv.
+    printf '%s\n' "$processes" | grep -E '(^|[[:space:]]|/)gitterm-gpui$|GitTerm GPUI[^/]*\.app/Contents/MacOS/' || true
+}
+quit_installed_gpui() {
+    local processes installed="$CURRENT/Contents/MacOS/gitterm-gpui"
+    processes=$(gpui_processes) || exit 1
+    [ -n "$processes" ] || return 0
+    [ "$processes" = "$installed" ] || die "GitTerm GPUI is running outside this installation; quit it before installing or rolling back"
+    /usr/bin/osascript - "$CURRENT" <<'APPLESCRIPT' || die "Could not request normal Quit from GitTerm GPUI"
+on run arguments
+    set installedApp to item 1 of arguments
+    if application installedApp is running then
+        tell application installedApp to quit
+    end if
+end run
+APPLESCRIPT
+    local deadline=$((SECONDS + 20))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        processes=$(gpui_processes) || exit 1
+        [ -n "$processes" ] || return 0
+        [ "$processes" = "$installed" ] || die "GitTerm GPUI is running outside this installation; refusing replacement"
+        sleep 0.25
+    done
+    die "GitTerm GPUI is running; finish its normal Quit before replacing the bundle"
 }
 version() {
     /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Contents/Info.plist"
@@ -68,7 +87,6 @@ backups() {
     BACKUPS=()
     while IFS= read -r app; do BACKUPS[${#BACKUPS[@]}]=$app; done <<< "$sorted"
 }
-refuse_running
 backups
 ROLLBACK=
 if [ "$1" = --rollback ]; then
@@ -106,10 +124,12 @@ fi
 STAGE=$(mktemp -d "$INSTALL_DIR/.gitterm-gpui-stage.XXXXXX")
 ditto "$SOURCE" "$STAGE/GitTerm GPUI.app"
 verify_candidate "$STAGE/GitTerm GPUI.app"
+quit_installed_gpui
 if [ -z "$ROLLBACK" ]; then
     "$STAGE/GitTerm GPUI.app/Contents/MacOS/gitterm-v6-agent" quit-iced-for-install
 fi
-refuse_running
+processes=$(gpui_processes)
+[ -z "$processes" ] || die "GitTerm GPUI is running; refusing replacement"
 if [ "$HAD_CURRENT" = true ]; then
     DEST="$INSTALL_DIR/GitTerm GPUI.prev-$OLD_VERSION.app"
     # Reinstalling the same version must never overwrite an existing backup.

@@ -1859,14 +1859,19 @@ impl TaskHostOwner {
             } else {
                 let launch = self.live_launch_spec(&cwd, runtime.as_deref(), &env)?;
                 let workspace_uid = saved_workspace(workspace, cx)
-                    .and_then(|workspace| workspace.workspace_uid.clone())
-                    .unwrap_or_else(|| workspace.to_owned());
+                    .and_then(|workspace| workspace.workspace_uid.clone());
+                let catalog_workspace = workspace_uid.is_some()
+                    && self
+                        .workspace_catalog
+                        .as_ref()
+                        .is_some_and(|store| store.uses_agent_catalog());
                 let mut source = crate::terminal_setup::managed_start(
                     launch,
-                    workspace_uid,
+                    workspace_uid.unwrap_or_else(|| workspace.to_owned()),
                     session_id.clone(),
                     kind.into(),
                     reattach_terminal,
+                    catalog_workspace,
                 )?;
                 if let AgentTerminalSource::Start { launch, .. } = &mut source {
                     launch.adopt_codex_session_id = adopt_codex_session_id;
@@ -1948,29 +1953,22 @@ impl TaskHostOwner {
         browser_caller: &str,
         task_caller: Option<&str>,
     ) -> Result<Vec<(OsString, OsString)>, String> {
-        let file = self.process_root().join("workspaces.json");
-        let mut env: Vec<(OsString, OsString)> = match std::fs::read(&file) {
-            Ok(bytes) => {
-                let mut file = serde_json::from_slice::<
-                    gitterm_core::workspace_config::WorkspacesFile,
-                >(&bytes)
-                .map_err(|error| {
-                    format!("read workspace environment {}: {error}", file.display())
-                })?;
-                file.normalize_repos();
-                file.workspace_env(workspace, Some(cwd))
-                    .into_iter()
-                    .map(|(k, v)| (k.into(), v.into()))
-                    .collect()
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => {
-                return Err(format!(
-                    "read workspace environment {}: {error}",
-                    file.display()
-                ));
-            }
-        };
+        let file = self.workspace_document()?;
+        let resolved = file
+            .workspaces
+            .iter()
+            .find(|row| row.workspace_uid.as_deref() == Some(workspace))
+            .or_else(|| {
+                let mut candidates = file.workspaces.iter().filter(|row| row.name == workspace);
+                let row = candidates.next()?;
+                candidates.next().is_none().then_some(row)
+            });
+        let mut env: Vec<(OsString, OsString)> = resolved
+            .map(|row| file.env_for_workspace(row, Some(cwd)))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
         let servers = self.servers.as_ref().ok_or(SHUT_DOWN)?;
         if let Some(browser) = self.browser_connection() {
             env.extend(

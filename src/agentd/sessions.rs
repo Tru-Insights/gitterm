@@ -510,6 +510,8 @@ pub(crate) struct SessionHandle {
     closing: AtomicBool,
     registry: Weak<Mutex<HashMap<String, Arc<SessionHandle>>>>,
     runtime: Option<tokio::runtime::Handle>,
+    #[cfg(target_os = "macos")]
+    workspace_catalog: Option<super::workspace_catalog::CatalogWriter>,
     #[cfg(unix)]
     group: Option<i32>,
     #[cfg(unix)]
@@ -521,6 +523,8 @@ pub struct SessionManager {
     sessions: Arc<Mutex<HashMap<String, Arc<SessionHandle>>>>,
     pending_terminals: Mutex<HashSet<String>>,
     shutting_down: AtomicBool,
+    #[cfg(target_os = "macos")]
+    workspace_catalog: std::sync::OnceLock<super::workspace_catalog::CatalogWriter>,
     #[cfg(all(test, unix))]
     worker_start_delay: Option<std::time::Duration>,
 }
@@ -533,11 +537,20 @@ pub struct AttachHandles {
 }
 
 impl SessionManager {
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_workspace_catalog(
+        &self,
+        catalog: super::workspace_catalog::CatalogWriter,
+    ) {
+        let _ = self.workspace_catalog.set(catalog);
+    }
+
     pub(crate) fn start_managed_terminal(
         &self,
         workspace_id: String,
         mut launch: AgentSessionLaunch,
         uid: &str,
+        catalog_workspace: bool,
     ) -> Result<SessionInfo, String> {
         let id = managed_terminal_id(uid)?;
         let cwd = std::path::Path::new(&launch.cwd);
@@ -596,6 +609,7 @@ impl SessionManager {
             None,
             id.clone(),
             Some(spec),
+            catalog_workspace,
         );
         self.pending_terminals
             .lock()
@@ -650,6 +664,27 @@ impl SessionManager {
             worker_launch,
             id,
             None,
+            false,
+        )
+    }
+
+    pub(crate) fn start_catalog_terminal(
+        &self,
+        workspace_id: String,
+        launch: AgentSessionLaunch,
+    ) -> Result<SessionInfo, String> {
+        self.spawn_session(
+            workspace_id,
+            launch.cwd,
+            launch.kind,
+            launch.command,
+            launch.env,
+            launch.cols,
+            launch.rows,
+            None,
+            format!("sess-{}", uuid::Uuid::new_v4()),
+            None,
+            true,
         )
     }
 
@@ -666,6 +701,7 @@ impl SessionManager {
         worker_launch: Option<WorkerLaunch>,
         id: String,
         managed_launch: Option<AgentSessionLaunch>,
+        _catalog_workspace: bool,
     ) -> Result<SessionInfo, String> {
         if worker_launch.is_none() && self.shutting_down.load(Ordering::Acquire) {
             return Err("Terminal host is shutting down".into());
@@ -802,6 +838,12 @@ impl SessionManager {
             closing: AtomicBool::new(false),
             registry: Arc::downgrade(&self.sessions),
             runtime: tokio::runtime::Handle::try_current().ok(),
+            #[cfg(target_os = "macos")]
+            workspace_catalog: self
+                .workspace_catalog
+                .get()
+                .filter(|_| _catalog_workspace && worker.is_none())
+                .cloned(),
             #[cfg(unix)]
             group,
             #[cfg(unix)]
@@ -1175,6 +1217,23 @@ impl SessionHandle {
             });
         }
         self.output.finish(code);
+        #[cfg(target_os = "macos")]
+        if let Some((catalog, runtime)) = self.workspace_catalog.as_ref().zip(self.runtime.as_ref())
+        {
+            let _entered = runtime.enter();
+            catalog.wake_parked_session(
+                &self.info.workspace_id,
+                self.managed_launch
+                    .as_ref()
+                    .and_then(|_| self.info.session_id.strip_prefix("term-"))
+                    .unwrap_or(&self.info.session_id),
+                if code == 0 {
+                    gitterm_core::park::WakeReason::Finished
+                } else {
+                    gitterm_core::park::WakeReason::Failed
+                },
+            );
+        }
     }
 
     pub(crate) fn matches_launch(
@@ -1785,7 +1844,7 @@ mod tests {
         };
         let uid = "pty-placeholder";
         let started = manager
-            .start_managed_terminal("ws".into(), launch.clone(), uid)
+            .start_managed_terminal("ws".into(), launch.clone(), uid, false)
             .unwrap();
         let attach = manager.attach(&started.session_id, 80, 24).unwrap();
         drop(attach);
@@ -1797,12 +1856,13 @@ mod tests {
                     ..launch.clone()
                 },
                 uid,
+                false,
             )
             .unwrap();
         assert_eq!(retry.session_id, started.session_id);
         assert_eq!(manager.list_sessions("ws").len(), 1);
         assert!(manager
-            .start_managed_terminal("another workspace".into(), launch.clone(), uid)
+            .start_managed_terminal("another workspace".into(), launch.clone(), uid, false)
             .is_err());
         assert!(manager
             .start_managed_terminal(
@@ -1811,7 +1871,8 @@ mod tests {
                     command: vec!["/bin/false".into()],
                     ..launch.clone()
                 },
-                uid
+                uid,
+                false,
             )
             .is_err());
 
@@ -1848,7 +1909,7 @@ mod tests {
         assert!(output.contains("35 104\r\nfinished"), "{output:?}");
         assert!(
             !manager
-                .start_managed_terminal("ws".into(), launch, uid)
+                .start_managed_terminal("ws".into(), launch, uid, false)
                 .unwrap()
                 .running
         );

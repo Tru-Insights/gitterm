@@ -365,6 +365,22 @@ esac
         .env("FIXTURE_LAUNCH_TRACE", &trace)
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(target_os = "macos")]
+    {
+        use gitterm::agentd::workspace_catalog::import::{activate, ImportPaths};
+        let root = root.canonicalize().unwrap();
+        activate(
+            &ImportPaths {
+                source: desktop.canonicalize().unwrap(),
+                agent: agent.canonicalize().unwrap(),
+                legacy_live_record: root.join("fixture-live-record.json"),
+                backups: root.join("fixture-backups"),
+            },
+            &Default::default(),
+            |_, _, _, _| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    }
     drop(rpc);
     drop(phone_port);
     drop(task_mcp);
@@ -1441,6 +1457,24 @@ async fn run_worker_restart_fixture(use_launchd: bool, deadline: bool) {
         .env("GITTERM_V6_AGENT_CONFIG_DIR", &agent)
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    // The agent owns the workspace catalog on macOS; activate it from the
+    // fixture's workspaces.json before the first serve.
+    #[cfg(target_os = "macos")]
+    {
+        use gitterm::agentd::workspace_catalog::import::{activate, ImportPaths};
+        let root = root.canonicalize().unwrap();
+        activate(
+            &ImportPaths {
+                source: desktop.canonicalize().unwrap(),
+                agent: agent.canonicalize().unwrap(),
+                legacy_live_record: root.join("fixture-live-record.json"),
+                backups: root.join("fixture-backups"),
+            },
+            &Default::default(),
+            |_, _, _, _| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    }
     if fast_orphan {
         std::fs::write(root.join("fast-orphan"), []).unwrap();
     }

@@ -162,6 +162,19 @@ pub trait CallerFacts: Send + Sync {
     /// `session::State` of every open non-worker chat (agent chats and
     /// app-reported pane chats). Worker sessions come from `WorkersState`.
     fn chat_sessions(&self) -> Vec<session::State>;
+    /// The owning agent supplies its immutable workspace document after activation.
+    fn workspace_document(
+        &self,
+    ) -> Option<Result<Arc<crate::workspace_config::WorkspacesFile>, String>> {
+        #[cfg(test)]
+        {
+            Some(Ok(Arc::new(Default::default())))
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
     /// The open sessions the task tools list (the shell's `labelled_panes`):
     /// label already resolved (folder name once read, else title) and whether
     /// a frontend shows it as active. Agent chats have no window, so they are

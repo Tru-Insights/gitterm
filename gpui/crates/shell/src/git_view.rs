@@ -1797,9 +1797,11 @@ mod action_tests {
             "linked",
             linked.to_str().unwrap(),
         ]);
-        let desktop =
-            gitterm_core::desktop_store::DesktopStore::open(&root.path().join("iced")).unwrap();
-        cx.update(|_, cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
+        let source = root.path().join("iced");
+        let historical = std::fs::read(source.join("workspaces.json")).unwrap();
+        let (_agent, desktop) =
+            crate::chat::agent_fixture::AgentFixture::desktop(root.path(), &source);
+        cx.update(|_, cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop.clone())));
         let id = cx.read(|cx| shell.read(cx).active_workspace(cx).unwrap());
         for _ in 0..2 {
             cx.update(|window, cx| {
@@ -1858,13 +1860,17 @@ mod action_tests {
                     .session_uid,
                 saved.tabs[0].session_uid.as_deref().unwrap()
             );
-            let disk: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(
-                &std::fs::read(root.path().join("iced/workspaces.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(disk.workspaces[0].tabs.len(), 1);
-            assert_eq!(disk.workspaces[0].tabs[0].dir, linked.to_string_lossy());
+            let committed = desktop.latest_catalog().unwrap();
+            assert_eq!(committed.workspaces[0].tabs.len(), 1);
+            assert_eq!(
+                committed.workspaces[0].tabs[0].dir,
+                linked.to_string_lossy()
+            );
         });
+        assert_eq!(
+            std::fs::read(source.join("workspaces.json")).unwrap(),
+            historical
+        );
     }
 
     #[test]
@@ -1965,10 +1971,14 @@ mod action_tests {
         cx.update(gpui_component::init);
         let (root, _, linked) = saved_worktree_fixture();
         let source = root.path().join("iced");
-        let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+        let (_agent, desktop) =
+            crate::chat::agent_fixture::AgentFixture::desktop(root.path(), &source);
+        let file = desktop.committed_workspaces().wait().unwrap();
         cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
         let mut store = crate::preview::tests::guarded_store(&root.path().join("preview"));
-        let model = crate::workspace_config::load_iced_workspaces_from(&mut store, &source);
+        let catalog = crate::workspace_config::IcedCatalog::from_document(&source, file);
+        let model = crate::WorkspaceStatus::from_iced(&catalog);
+        store.iced = Some(catalog);
         let layout = store.guard.as_ref().unwrap().preview().layout();
         let (shell, cx) = cx.add_window_view(|window, cx| {
             let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
@@ -2038,10 +2048,14 @@ mod action_tests {
         cx.update(gpui_component::init);
         let (root, main, linked) = saved_worktree_fixture();
         let source = root.path().join("iced");
-        let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
+        let (_agent, desktop) =
+            crate::chat::agent_fixture::AgentFixture::desktop(root.path(), &source);
+        let file = desktop.committed_workspaces().wait().unwrap();
         cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
         let mut store = crate::preview::tests::guarded_store(&root.path().join("preview"));
-        let model = crate::workspace_config::load_iced_workspaces_from(&mut store, &source);
+        let catalog = crate::workspace_config::IcedCatalog::from_document(&source, file);
+        let model = crate::WorkspaceStatus::from_iced(&catalog);
+        store.iced = Some(catalog);
         let roots = store.guard.as_ref().unwrap().preview().clone();
         let layout = roots.layout();
         let (sender, receiver) = gitterm_core::task_commands::runtime::command_channel();

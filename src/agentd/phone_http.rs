@@ -281,6 +281,7 @@ impl AgentPhoneController {
 mod tests {
     use super::*;
     use gitterm_core::remote::phone::{claude_chats::ClaudeChatRegistry, phones::PhoneScope};
+    use gitterm_core::workspace_config::WorkspaceConfig;
 
     fn controller(root: &std::path::Path, addr: SocketAddr) -> Arc<AgentPhoneController> {
         controller_at(root, Some(addr))
@@ -290,6 +291,11 @@ mod tests {
         root: &std::path::Path,
         addr: Option<SocketAddr>,
     ) -> Arc<AgentPhoneController> {
+        #[allow(clippy::result_large_err)] // The phone catalog reader uses tonic Status.
+        fn empty_catalog() -> Result<Arc<[WorkspaceConfig<String>]>, tonic::Status> {
+            Ok(Arc::from([]))
+        }
+
         let desktop = root.join("desktop");
         let config = PhoneServerConfig {
             bind_addr: addr.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap()),
@@ -298,16 +304,19 @@ mod tests {
             apns: None,
             app_config_root: addr.is_none().then(|| desktop.clone()),
         };
-        let host = Arc::new(AgentPhoneHost::new(
-            ClaudeChatRegistry::with_parts(
-                Default::default(),
-                Arc::new(|_| panic!("fixture must not launch Claude")),
-                Arc::new(std::time::SystemTime::now),
-            ),
-            root.join("recordings"),
-            desktop.clone(),
-            root.join("home"),
-        ));
+        let host = Arc::new(
+            AgentPhoneHost::new(
+                ClaudeChatRegistry::with_parts(
+                    Default::default(),
+                    Arc::new(|_| panic!("fixture must not launch Claude")),
+                    Arc::new(std::time::SystemTime::now),
+                ),
+                root.join("recordings"),
+                desktop.clone(),
+                root.join("home"),
+            )
+            .with_catalog_workspaces(empty_catalog, |_| None),
+        );
         AgentPhoneController::new(&config, desktop, "fixture".into(), host).unwrap()
     }
 

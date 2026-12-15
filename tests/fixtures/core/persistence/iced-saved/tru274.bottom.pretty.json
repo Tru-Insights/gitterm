@@ -1,0 +1,59 @@
+{
+  "workspaces": [
+    {
+      "workspace_uid": "fixture-first",
+      "collapsed_issue_groups": [
+        "done"
+      ],
+      "name": "First",
+      "abbrev": "F",
+      "dir": "/fixture/first",
+      "color": "blue",
+      "active_tab": 1,
+      "tabs": [
+        {
+          "dir": "/fixture/first",
+          "repo_dir": "/fixture/first",
+          "session_uid": "first"
+        },
+        {
+          "dir": "/fixture/first/sub",
+          "repo_dir": "/fixture/first/sub",
+          "startup_command": "placeholder-cli --example",
+          "chat_session_id": "placeholder-chat",
+          "session_uid": "new-terminal"
+        }
+      ],
+      "run_command": null,
+      "bottom_terminals": [
+        {
+          "dir": "/fixture/first"
+        }
+      ],
+      "active": true
+    },
+    {
+      "workspace_uid": "fixture-second",
+      "collapsed_issue_groups": [
+        "done"
+      ],
+      "name": "Second",
+      "abbrev": "S",
+      "dir": "/fixture/second",
+      "color": "green",
+      "active_tab": 0,
+      "tabs": [
+        {
+          "dir": "/fixture/second",
+          "repo_dir": "/fixture/second",
+          "session_uid": "second"
+        }
+      ],
+      "run_command": null,
+      "bottom_terminals": [],
+      "active": true
+    }
+  ],
+  "active_workspace": 0,
+  "remote_sessions": []
+}

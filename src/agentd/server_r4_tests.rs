@@ -1,4 +1,5 @@
 use super::super::protocol::v6::{git_term_agent_client::GitTermAgentClient, *};
+use super::tests::{catalog_capable, workspace_test_service};
 use super::*;
 use gitterm_core::chat::runtime::{CommandCorrelation, Session as CoreSession};
 use gitterm_core::harness::claude::{Launch, LaunchFlags, SnapshotFuture, SnapshotRecorder};
@@ -54,10 +55,12 @@ impl super::super::claude_chats::ChatProcess for FakeClaude {
 }
 fn write_workspaces(root: &Path, dir: &Path, repo: &Path, enabled: bool, duplicate: bool) {
     let mut workspaces = vec![
-        json!({"name":"work","abbrev":"W","dir":dir,"color":"blue","repos":[repo],"tabs":[],"run_chats_in_agent":enabled}),
+        json!({"workspace_uid":"10000000-0000-4000-8000-000000000001","name":"work","abbrev":"W","dir":dir,"color":"blue","repos":[repo],"tabs":[],"run_chats_in_agent":enabled}),
     ];
     if duplicate {
-        workspaces.push(workspaces[0].clone());
+        let mut duplicate = workspaces[0].clone();
+        duplicate["workspace_uid"] = "10000000-0000-4000-8000-000000000002".into();
+        workspaces.push(duplicate);
     }
     std::fs::write(
         root.join("workspaces.json"),
@@ -69,7 +72,7 @@ fn start(cwd: &Path) -> RemoteClaudeChatStart {
     serde_json::from_value(json!({"cwd":cwd,"workspace":"work","session_uid":uuid::Uuid::new_v4().to_string(),"gitterm_tools":true,"persist":true,"permission_mode":"default","chrome":false,"allowed_tools":["mcp__gitterm_tasks__task_get"]})).unwrap()
 }
 fn req<T>(message: T, token: &str) -> Request<T> {
-    let mut r = Request::new(message);
+    let mut r = catalog_capable(message);
     r.metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     r
@@ -164,6 +167,8 @@ for line in sys.stdin:
         phone_host: None,
         local: None,
         workspace_config_root: Some(config.clone()),
+        #[cfg(target_os = "macos")]
+        catalog: None,
         task_status: Arc::default(),
         preview_session: None,
         desktop: None,
@@ -172,6 +177,9 @@ for line in sys.stdin:
     }
     .with_local_host(&agent, "own-token".into())
     .unwrap();
+    let service = workspace_test_service(service, &config).await;
+    #[cfg(target_os = "macos")]
+    let fixture_service = service.clone();
     let host = service.local.as_ref().unwrap().0.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -370,6 +378,8 @@ for line in sys.stdin:
         );
     }
     write_workspaces(&config, &cwd, &repo, true, true);
+    #[cfg(target_os = "macos")]
+    super::tests::apply_fixture_workspace_rows(&fixture_service, &config).await;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tx.send(ClaudeChatClientMessage {
         message: Some(claude_chat_client_message::Message::StartJson(
@@ -419,8 +429,8 @@ for line in sys.stdin:
     }
 }
 
-#[test]
-fn containment_accepts_any_resolved_root() {
+#[tokio::test]
+async fn containment_accepts_any_resolved_root() {
     let fixture = tempfile::tempdir().unwrap();
     let config = fixture.path().join("desktop");
     let dir = fixture.path().join("work");
@@ -429,10 +439,10 @@ fn containment_accepts_any_resolved_root() {
     for root in [&config, &dir, &repo] {
         std::fs::create_dir(root).unwrap();
     }
-    let service =
-        GitTermAgentService::new("fixture".into()).with_workspace_config_root(config.clone());
-    write_workspaces(&config, &dir, &missing, true, false);
-    service.admit_remote_start(&mut start(&dir)).unwrap();
-    write_workspaces(&config, &missing, &repo, true, false);
-    service.admit_remote_start(&mut start(&repo)).unwrap();
+    for (workspace, repository, cwd) in [(&dir, &missing, &dir), (&missing, &repo, &repo)] {
+        write_workspaces(&config, workspace, repository, true, false);
+        let service =
+            workspace_test_service(GitTermAgentService::new("fixture".into()), &config).await;
+        service.admit_remote_start(&mut start(cwd)).unwrap();
+    }
 }

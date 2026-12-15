@@ -21,6 +21,35 @@ fn start(dir: &Path) -> RemoteAcpChatStart {
     .unwrap()
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn acp_refuses_the_legacy_workspace_when_the_catalog_is_inactive() {
+    let root = tempfile::tempdir().unwrap();
+    let desktop = root.path().join("desktop");
+    let agent = root.path().join("agent");
+    fs::create_dir(&desktop).unwrap();
+    fs::create_dir(&agent).unwrap();
+    fs::write(
+        desktop.join("workspaces.json"),
+        json!({"active_workspace": 0, "workspaces": [workspace(&desktop)]}).to_string(),
+    )
+    .unwrap();
+    let chats = ClaudeChatRegistry::new(Default::default());
+    let local = LocalHost::new(&chats, &agent, "fixture".into()).unwrap();
+    let writer =
+        crate::agentd::workspace_catalog::CatalogWriter::start(agent.canonicalize().unwrap())
+            .await
+            .unwrap();
+    local.install_workspace_catalog(writer);
+    let error = local
+        .open_durable_acp(desktop.clone(), start(&desktop), None, None)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(error.message(), "workspace catalog unavailable");
+    assert!(local.records.lock().unwrap().is_empty());
+}
+
 #[test]
 fn startup_clears_pre_identity_reap_flags_in_the_registry() {
     let root = tempfile::tempdir().unwrap();
@@ -175,6 +204,8 @@ async fn delegation_result_restores_an_idle_reaped_acp_provider_once() {
         true,
     )
     .unwrap();
+    #[cfg(target_os = "macos")]
+    host.install_catalog_fixture(&desktop, &store);
     Arc::get_mut(&mut host).unwrap().acp_test_probe = Some(|root| {
         if root.join("probe-error").exists() {
             return Err("unrecognized process inventory row".into());

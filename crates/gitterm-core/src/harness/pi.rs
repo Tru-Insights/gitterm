@@ -79,6 +79,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(feature = "legacy-iced-host")]
-pub mod runtime;

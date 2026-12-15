@@ -427,6 +427,32 @@ impl RemoteAgentBackend {
     pub async fn handshake_with_task_activity(
         &self,
     ) -> Result<(RemoteAgentHandshake, u64), RemoteAgentClientError> {
+        self.handshake_inner(None).await
+    }
+
+    pub async fn handshake_from_local_desktop(
+        &self,
+    ) -> Result<RemoteAgentHandshake, RemoteAgentClientError> {
+        if !self
+            .config
+            .endpoint
+            .strip_prefix("http://")
+            .and_then(|endpoint| endpoint.parse::<std::net::SocketAddr>().ok())
+            .is_some_and(|endpoint| endpoint.ip().is_loopback())
+        {
+            return Err(RemoteAgentClientError::new(
+                "Local desktop handshake requires a loopback agent",
+            ));
+        }
+        self.handshake_inner(Some(std::process::id()))
+            .await
+            .map(|(handshake, _)| handshake)
+    }
+
+    async fn handshake_inner(
+        &self,
+        desktop_pid: Option<u32>,
+    ) -> Result<(RemoteAgentHandshake, u64), RemoteAgentClientError> {
         let token = (self.resolve_token_ref)(&self.config.token_ref)?;
         let channel = connect_channel(&self.config.endpoint).await?;
         let mut client = GitTermAgentClient::new(channel);
@@ -441,6 +467,14 @@ impl RemoteAgentBackend {
             .parse()
             .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
         request.metadata_mut().insert("authorization", auth_value);
+        if let Some(pid) = desktop_pid {
+            request.metadata_mut().insert(
+                crate::remote::catalog::LOCAL_DESKTOP_PID,
+                pid.to_string()
+                    .parse()
+                    .expect("PID is valid ASCII metadata"),
+            );
+        }
 
         let response = client
             .handshake(request)
@@ -876,20 +910,55 @@ impl RemoteAgentBackend {
         cols: u16,
         rows: u16,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
-        self.start_terminal_request(StartSessionRequest {
+        self.start_unmanaged_terminal(
             workspace_id,
-            cwd,
-            kind,
-            command,
-            env: env
-                .into_iter()
-                .map(|(name, value)| EnvVar { name, value })
-                .collect(),
-            cols: cols as u32,
-            rows: rows as u32,
-            terminal_uid: String::new(),
-            adopt_codex_session_id: None,
-        })
+            crate::remote::launch::AgentSessionLaunch {
+                cwd,
+                kind,
+                command,
+                env,
+                cols,
+                rows,
+                adopt_codex_session_id: None,
+            },
+            false,
+        )
+        .await
+    }
+
+    pub async fn start_workspace_terminal(
+        &self,
+        workspace_uid: String,
+        launch: crate::remote::launch::AgentSessionLaunch,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        self.start_unmanaged_terminal(workspace_uid, launch, true)
+            .await
+    }
+
+    async fn start_unmanaged_terminal(
+        &self,
+        workspace_id: String,
+        launch: super::launch::AgentSessionLaunch,
+        use_workspace_uid: bool,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        self.start_terminal_request(
+            StartSessionRequest {
+                workspace_id,
+                cwd: launch.cwd,
+                kind: launch.kind,
+                command: launch.command,
+                env: launch
+                    .env
+                    .into_iter()
+                    .map(|(name, value)| EnvVar { name, value })
+                    .collect(),
+                cols: launch.cols.into(),
+                rows: launch.rows.into(),
+                terminal_uid: String::new(),
+                adopt_codex_session_id: None,
+            },
+            use_workspace_uid,
+        )
         .await
     }
 
@@ -898,6 +967,17 @@ impl RemoteAgentBackend {
         workspace_id: String,
         launch: super::launch::AgentSessionLaunch,
         terminal_uid: String,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        self.start_managed_terminal_for(workspace_id, launch, terminal_uid, false)
+            .await
+    }
+
+    pub async fn start_managed_terminal_for(
+        &self,
+        workspace_id: String,
+        launch: super::launch::AgentSessionLaunch,
+        terminal_uid: String,
+        use_workspace_uid: bool,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
         let capabilities = self.handshake().await?.capabilities;
         if !capabilities
@@ -917,30 +997,40 @@ impl RemoteAgentBackend {
                 super::launch::ICED_PROBE_ERROR_NOTICE,
             ));
         }
-        self.start_terminal_request(StartSessionRequest {
-            workspace_id,
-            cwd: launch.cwd,
-            kind: launch.kind,
-            command: launch.command,
-            env: launch
-                .env
-                .into_iter()
-                .map(|(name, value)| EnvVar { name, value })
-                .collect(),
-            cols: launch.cols.into(),
-            rows: launch.rows.into(),
-            terminal_uid,
-            adopt_codex_session_id: launch.adopt_codex_session_id,
-        })
+        self.start_terminal_request(
+            StartSessionRequest {
+                workspace_id,
+                cwd: launch.cwd,
+                kind: launch.kind,
+                command: launch.command,
+                env: launch
+                    .env
+                    .into_iter()
+                    .map(|(name, value)| EnvVar { name, value })
+                    .collect(),
+                cols: launch.cols.into(),
+                rows: launch.rows.into(),
+                terminal_uid,
+                adopt_codex_session_id: launch.adopt_codex_session_id,
+            },
+            use_workspace_uid,
+        )
         .await
     }
 
     async fn start_terminal_request(
         &self,
         request: StartSessionRequest,
+        use_workspace_uid: bool,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
         let mut request = Request::new(request);
         self.authorize(&mut request)?;
+        if use_workspace_uid {
+            request.metadata_mut().insert(
+                crate::remote::catalog::WORKSPACE_UID_SELECTOR,
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+        }
         let channel = connect_channel(&self.config.endpoint).await?;
         let response = GitTermAgentClient::new(channel)
             .start_session(request)
@@ -1358,6 +1448,10 @@ impl RemoteAgentBackend {
             .parse()
             .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
         request.metadata_mut().insert("authorization", auth_value);
+        request.metadata_mut().insert(
+            super::catalog::REQUEST_CAPABILITY,
+            tonic::metadata::MetadataValue::from_static(super::catalog::CAPABILITY),
+        );
         Ok(())
     }
 }
@@ -1439,7 +1533,7 @@ pub async fn connect_channel(endpoint: &str) -> Result<Channel, RemoteAgentClien
 /// connect timeout but no per-request timeout. HTTP/2 pings, even while
 /// idle, notice a connection that died silently (the Mac slept, the
 /// network changed) so a chat can reconnect.
-async fn connect_long_lived_channel(
+pub(super) async fn connect_long_lived_channel(
     endpoint: &str,
     receive_window: Option<u32>,
 ) -> Result<Channel, RemoteAgentClientError> {
@@ -1478,6 +1572,7 @@ pub struct RemoteAgentClientError {
     not_found: bool,
     failed_precondition: Option<String>,
     workspace_required: bool,
+    catalog_inactive: bool,
     transport_unavailable: bool,
     authentication: bool,
     terminal_instance: Option<String>,
@@ -1504,6 +1599,8 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
         (status.code() == tonic::Code::FailedPrecondition).then(|| status.message().to_owned());
     error.workspace_required = error.failed_precondition.is_some()
         && status.details() == super::protocol::WORKSPACE_REQUIRED;
+    error.catalog_inactive = error.failed_precondition.is_some()
+        && status.details() == super::catalog::INACTIVE_STATUS.as_bytes();
     error.authentication = status.code() == tonic::Code::Unauthenticated;
     error.transport_unavailable = status.code() == tonic::Code::Unavailable;
     error
@@ -1526,12 +1623,17 @@ impl RemoteAgentClientError {
         self.workspace_required
     }
 
+    pub fn is_catalog_inactive(&self) -> bool {
+        self.catalog_inactive
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             not_found: false,
             failed_precondition: None,
             workspace_required: false,
+            catalog_inactive: false,
             transport_unavailable: false,
             authentication: false,
             terminal_instance: None,
@@ -1544,6 +1646,7 @@ impl RemoteAgentClientError {
             not_found: true,
             failed_precondition: None,
             workspace_required: false,
+            catalog_inactive: false,
             transport_unavailable: false,
             authentication: false,
             terminal_instance: None,

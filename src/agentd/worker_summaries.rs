@@ -259,6 +259,12 @@ fn safe_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::workspace_test_service;
+
+    async fn fixture_service(root: &Path) -> GitTermAgentService {
+        workspace_test_service(GitTermAgentService::new("fixture".into()), root).await
+    }
+
     use super::*;
     use gitterm_core::remote::protocol::v6::{
         ListWorkerSummariesRequest, ListWorkerSummariesResponse,
@@ -371,8 +377,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fifty_workspace_batch_reads_catalog_and_store_once_and_scans_once() {
+    #[tokio::test]
+    async fn fifty_workspace_batch_reads_catalog_and_store_once_and_scans_once() {
         use std::sync::atomic::Ordering::Relaxed;
         let root = tempfile::tempdir().unwrap();
         let rows = (0..50).map(|i| json!({
@@ -402,8 +408,7 @@ mod tests {
             serde_json::to_vec(&document).unwrap(),
         )
         .unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
+        let service = fixture_service(root.path()).await;
         for count in [5, 50] {
             let response = service
                 .worker_summary_response(ListWorkerSummariesRequest {
@@ -438,14 +443,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn invalid_batches_are_rejected_before_loading_tasks() {
+    #[tokio::test]
+    async fn invalid_batches_are_rejected_before_loading_tasks() {
         use std::sync::atomic::Ordering::Relaxed;
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), true, false);
         std::fs::write(root.path().join("tasks.json"), "invalid").unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
+        let service = fixture_service(root.path()).await;
         for request in [
             ListWorkerSummariesRequest::default(),
             ListWorkerSummariesRequest {
@@ -472,6 +476,7 @@ mod tests {
         }
         for (duplicate, names) in [(false, vec!["Orchard", "Missing"]), (true, vec!["Orchard"])] {
             workspace(root.path(), false, duplicate);
+            let service = fixture_service(root.path()).await;
             assert_eq!(
                 service
                     .worker_summary_response(ListWorkerSummariesRequest {
@@ -482,9 +487,11 @@ mod tests {
                     .code(),
                 tonic::Code::PermissionDenied
             );
+            assert_eq!(service.summary_reads.stores.load(Relaxed), 0);
         }
         assert_eq!(service.summary_reads.stores.load(Relaxed), 0);
         workspace(root.path(), false, false);
+        let service = fixture_service(root.path()).await;
         assert_eq!(
             service
                 .worker_summary_response(ListWorkerSummariesRequest {
@@ -515,8 +522,8 @@ mod tests {
         assert_eq!(safe_text("task/orchard"), "task/orchard");
     }
 
-    #[test]
-    fn worker_summaries_scope_projection_and_read_only_store() {
+    #[tokio::test]
+    async fn worker_summaries_scope_projection_and_read_only_store() {
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), true, false);
         let path = root.path().join("tasks.json");
@@ -531,8 +538,8 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
+        let service = fixture_service(root.path()).await;
+        let before_entries = std::fs::read_dir(root.path()).unwrap().count();
         let rows = service.worker_summaries("Orchard").unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].task_id, "orchard-task");
@@ -571,11 +578,14 @@ mod tests {
         )
         .unwrap()
         .is_none());
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 3);
+        assert_eq!(
+            std::fs::read_dir(root.path()).unwrap().count(),
+            before_entries
+        );
     }
 
-    #[test]
-    fn worker_summaries_never_export_task_or_delegation_handoff_text() {
+    #[tokio::test]
+    async fn worker_summaries_never_export_task_or_delegation_handoff_text() {
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), true, false);
         let mut document = document();
@@ -595,8 +605,7 @@ mod tests {
             serde_json::to_vec(&document).unwrap(),
         )
         .unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
+        let service = fixture_service(root.path()).await;
         let rows = service.worker_summaries("Orchard").unwrap();
         assert_eq!(rows.len(), 3);
         for row in rows {
@@ -607,8 +616,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn worker_summaries_reject_reused_workspace_name_with_wrong_parent_provenance() {
+    #[tokio::test]
+    async fn worker_summaries_reject_reused_workspace_name_with_wrong_parent_provenance() {
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), true, false);
         let mut document = document();
@@ -639,8 +648,7 @@ mod tests {
             serde_json::to_vec(&document).unwrap(),
         )
         .unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
+        let service = fixture_service(root.path()).await;
         let rows = service.worker_summaries("Orchard").unwrap();
         assert_eq!(
             rows.iter()
@@ -652,8 +660,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn worker_summaries_reject_symlink_parent_escape() {
+    #[tokio::test]
+    async fn worker_summaries_reject_symlink_parent_escape() {
         let root = tempfile::tempdir().unwrap();
         let workspace_dir = root.path().join("workspace");
         let outside = root.path().join("outside/nested");
@@ -689,15 +697,14 @@ mod tests {
             serde_json::to_vec(&document).unwrap(),
         )
         .unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
+        let service = fixture_service(root.path()).await;
         let rows = service.worker_summaries("Orchard").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].delegation_id, "0");
     }
 
-    #[test]
-    fn worker_summaries_resolve_admitted_child_from_full_store_only() {
+    #[tokio::test]
+    async fn worker_summaries_resolve_admitted_child_from_full_store_only() {
         let root = tempfile::tempdir().unwrap();
         workspace(root.path(), true, false);
         let mut document = document();
@@ -712,8 +719,7 @@ mod tests {
             serde_json::to_vec(&document).unwrap(),
         )
         .unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
+        let service = fixture_service(root.path()).await;
         let rows = service.worker_summaries("Orchard").unwrap();
         assert_eq!(
             rows.iter()
@@ -762,17 +768,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn worker_summaries_refuse_ambiguous_missing_and_invalid_store() {
+    #[tokio::test]
+    async fn worker_summaries_refuse_ambiguous_missing_and_invalid_store() {
         let root = tempfile::tempdir().unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
         workspace(root.path(), true, true);
+        let service = fixture_service(root.path()).await;
         assert_eq!(
             service.worker_summaries("Orchard").unwrap_err().code(),
             tonic::Code::PermissionDenied
         );
         workspace(root.path(), false, false);
+        let service = fixture_service(root.path()).await;
         assert_eq!(
             service.worker_summaries("Other").unwrap_err().code(),
             tonic::Code::PermissionDenied
@@ -795,8 +801,7 @@ mod tests {
             serde_json::to_vec(&document()).unwrap(),
         )
         .unwrap();
-        let service = GitTermAgentService::new("fixture".into())
-            .with_workspace_config_root(root.path().into());
+        let service = fixture_service(root.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

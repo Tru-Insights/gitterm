@@ -607,6 +607,7 @@ impl TaskHostOwner {
             .store()
             .as_ref()
             .ok_or("GitTerm's task store is unavailable")?;
-        gitterm_core::task_host::task_workspace_gh_account(self.process_root(), store, task_id)
+        let file = self.workspace_document()?;
+        gitterm_core::task_host::task_workspace_gh_account(&file, store, task_id)
     }
 }

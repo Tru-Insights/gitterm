@@ -393,7 +393,7 @@ impl AgentTaskHost {
         } else {
             Vec::new()
         };
-        let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local), root.into()));
+        let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local)));
         let mut task_host = TaskHost::new(Some(store), services.as_ref().clone(), commands.clone());
         task_host.restore_launch_queue(queue);
         let mut executor = Executor::new(
@@ -414,10 +414,22 @@ impl AgentTaskHost {
         let pr_home = dirs::home_dir();
         #[cfg(test)]
         let pr_home = None;
-        let prs = Arc::new(
-            gitterm_core::work::pr_watch::LivePrs::new(services.clone(), pr_home, pr_client)
-                .with_task_store_path(task_store_path),
-        );
+        let prs = gitterm_core::work::pr_watch::LivePrs::new(services.clone(), pr_home, pr_client)
+            .with_task_store_path(task_store_path);
+        #[cfg(target_os = "macos")]
+        let prs = if let Some(catalog) = local.workspace_catalog().cloned() {
+            prs.with_catalog_source(move || {
+                catalog
+                    .snapshot()
+                    .and_then(|snapshot| snapshot.task_workspaces.clone())
+                    .map_err(|error| format!("workspace catalog unavailable: {error:?}"))
+            })
+        } else {
+            prs
+        };
+        #[cfg(not(target_os = "macos"))]
+        let prs = watch_legacy_workspaces(prs, root);
+        let prs = Arc::new(prs);
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
         let browser = super::browser_host::BrowserHost::start(
@@ -666,6 +678,28 @@ impl AgentTaskHost {
         self.lock.lock().unwrap().is_some()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) async fn catalog_worker_identities(
+        &self,
+    ) -> std::collections::HashSet<crate::iced_retirement::OwnedWorker> {
+        let executor = self.executor.lock().await;
+        if !self.owns_tasks() {
+            return Default::default();
+        }
+        executor
+            .workers
+            .launch_identities()
+            .map(
+                |(task_id, session_id, identity)| crate::iced_retirement::OwnedWorker {
+                    task_id: task_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    pid: identity.pid,
+                    birth: identity.birth.clone(),
+                },
+            )
+            .collect()
+    }
+
     /// Read under the same lock as launches and completions, never a stale UI snapshot.
     pub async fn task_activity(&self) -> u64 {
         let exec = self.executor.lock().await;
@@ -860,6 +894,24 @@ impl AgentTaskHost {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn watch_legacy_workspaces(
+    prs: gitterm_core::work::pr_watch::LivePrs,
+    root: &Path,
+) -> gitterm_core::work::pr_watch::LivePrs {
+    use gitterm_core::workspace_config::WorkspacesFile;
+
+    let path = root.join(gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE);
+    prs.with_catalog_source(move || {
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("Read workspaces {}: {error}", path.display()))?;
+        let mut file: WorkspacesFile = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Read workspaces {}: {error}", path.display()))?;
+        file.normalize_repos();
+        Ok(Arc::new(file))
+    })
+}
+
 impl Drop for AgentTaskHost {
     fn drop(&mut self) {
         self.commands.close();
@@ -1031,11 +1083,28 @@ impl DeliverySink for WorkerResultSink {
 
 pub struct AgentCallerFacts {
     local: Weak<LocalHost>,
-    root: PathBuf,
 }
 impl AgentCallerFacts {
-    pub(super) fn new(local: Weak<LocalHost>, root: PathBuf) -> Self {
-        Self { local, root }
+    pub(super) fn new(local: Weak<LocalHost>) -> Self {
+        Self { local }
+    }
+}
+type ChatWorkspaces = (
+    Arc<[gitterm_core::workspace_config::WorkspaceConfig<String>]>,
+    Option<String>,
+);
+
+impl AgentCallerFacts {
+    fn chat_workspaces(&self, _local: &LocalHost, _chat: &str) -> Result<ChatWorkspaces, String> {
+        #[cfg(target_os = "macos")]
+        if let Some(writer) = _local.workspace_catalog() {
+            let rows = writer
+                .snapshot()
+                .and_then(|snapshot| snapshot.phone_rows.clone())
+                .map_err(|error| format!("workspace catalog unavailable: {error:?}"))?;
+            return Ok((rows, _local.phone_workspace_uid(_chat)));
+        }
+        Err("workspace catalog unavailable".into())
     }
 }
 fn identity_hash(value: impl Hash) -> u64 {
@@ -1044,6 +1113,20 @@ fn identity_hash(value: impl Hash) -> u64 {
     hash.finish()
 }
 impl CallerFacts for AgentCallerFacts {
+    #[cfg(target_os = "macos")]
+    fn workspace_document(
+        &self,
+    ) -> Option<Result<Arc<gitterm_core::workspace_config::WorkspacesFile>, String>> {
+        let local = self.local.upgrade()?;
+        let writer = local.workspace_catalog()?;
+        Some(
+            writer
+                .snapshot()
+                .and_then(|snapshot| snapshot.task_workspaces.clone())
+                .map_err(|error| format!("workspace catalog unavailable: {error:?}")),
+        )
+    }
+
     fn caller(&self, uid: &str) -> Result<Caller, String> {
         let local = self.local.upgrade().ok_or("agent shutting down")?;
         if let Some(chat) = local
@@ -1051,23 +1134,12 @@ impl CallerFacts for AgentCallerFacts {
             .into_iter()
             .find(|c| c.session_uid == uid)
         {
-            // Read the current workspace's roots on every call. Saved chat IDs
-            // alone never widen the set of allowed delegation directories.
-            let path = self.root.join("workspaces.json");
-            let file: gitterm_core::workspace_config::WorkspacesFile<String> =
-                serde_json::from_slice(
-                    &std::fs::read(&path).map_err(|e| format!("read caller workspaces: {e}"))?,
-                )
-                .map_err(|e| format!("parse caller workspaces: {e}"))?;
-            let mut matches = file.workspaces.into_iter().filter(|w| {
-                w.active
-                    && w.name == chat.workspace
-                    && w.remote_session.is_none()
-                    && matches!(
-                        w.location,
-                        None | Some(
-                            gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }
-                        )
+            let (workspaces, workspace_uid) = self.chat_workspaces(&local, &chat.chat_id)?;
+            let mut matches = workspaces.iter().filter(|workspace| {
+                workspace.active
+                    && workspace_uid.as_ref().map_or_else(
+                        || workspace.name == chat.workspace,
+                        |uid| workspace.workspace_uid.as_ref() == Some(uid),
                     )
             });
             let workspace = matches
@@ -1091,12 +1163,15 @@ impl CallerFacts for AgentCallerFacts {
                     task_id: None,
                     task_session_id: None,
                 },
-                workspace_uid: identity_hash((&workspace.name, &home, &repos)),
+                workspace_uid: workspace.workspace_uid.as_ref().map_or_else(
+                    || identity_hash((&workspace.name, &home, &repos)),
+                    identity_hash,
+                ),
                 local_root: Some(home.clone()),
                 tab: CallerTab {
                     session_uid: uid.into(),
                     chat_session_id: chat.claude_session_id,
-                    workspace: chat.workspace,
+                    workspace: workspace.name.clone(),
                     cwd: chat.cwd.into(),
                     remote: false,
                     home,
@@ -1194,6 +1269,33 @@ fn activity_count<'a>(
     live_workers(workers)
         + runs as u64
         + delegations.filter(|status| !status.is_final()).count() as u64
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn legacy_pr_watch_reads_current_workspaces_for_workers_and_older_chats() {
+    use gitterm_core::work::pr_watch::LivePrs;
+
+    let root = tempfile::tempdir().unwrap();
+    let services = Arc::new(ServiceContext::production(root.path(), "legacy-pr-test").unwrap());
+    let watch = watch_legacy_workspaces(
+        LivePrs::new(
+            services,
+            Some(root.path().into()),
+            Arc::new(|| Err("PR client not supplied by test".into())),
+        ),
+        root.path(),
+    );
+    let path = root
+        .path()
+        .join(gitterm_core::workspace_document::LEGACY_WORKSPACES_FILE);
+    assert!(watch
+        .poll_worker_jobs()
+        .unwrap_err()
+        .contains("workspaces.json"));
+    std::fs::write(path, r#"{"active_workspace":0,"workspaces":[]}"#).unwrap();
+    watch.poll_worker_jobs().unwrap();
+    assert_eq!(watch.index_older_chats(HashSet::new()).unwrap().scanned, 0);
 }
 
 #[cfg(all(test, unix))]
@@ -1541,6 +1643,8 @@ mod tests {
         let agent = tempfile::tempdir().unwrap();
         let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
         let local = LocalHost::new(&chats, agent.path(), "fixture".into()).unwrap();
+        #[cfg(target_os = "macos")]
+        local.install_catalog_fixture(root.path(), agent.path());
         let owner = AgentTaskHost::start(
             root.path(),
             agent.path(),

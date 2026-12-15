@@ -1,5 +1,7 @@
 # TRU-284: Iced baseline before shared-core extraction
 
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `iced-final-v6` tag. The fixtures stay; core and GPUI tests read them.
+
 Pinned behavior: `282d0f3eba6ebdfe96269d20995b848d336783f5`.
 All paths, names, IDs, model names and content added here are synthetic.
 `CALLERS.md` pins the production caller inventory to that base.

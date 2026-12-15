@@ -18,6 +18,7 @@ async fn agent_host_lists_workspace_owned_claude_chats_over_protocol_one() {
             phone_http::{routes, PhoneState},
             phones::{PhoneRegistry, PhoneScope},
         },
+        workspace_config::WorkspaceConfig,
     };
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join(".claude/projects/fixture");
@@ -25,10 +26,12 @@ async fn agent_host_lists_workspace_owned_claude_chats_over_protocol_one() {
     for id in ["owned", "unrelated"] {
         std::fs::write(project.join(format!("{id}.jsonl")), format!("{}\n{}\n", json!({"type":"user", "cwd":root.path(), "message":{"role":"user","content":"Fixture prompt"}}), json!({"type":"assistant", "message":{"role":"assistant","content":[{"type":"text","text":"Workspace reply"}]}}))).unwrap();
     }
-    std::fs::write(root.path().join("workspaces.json"), json!({"active_workspace":0, "workspaces":[
-        {"name":"Example", "abbrev":"E", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]},
-        {"name":"Empty", "abbrev":"M", "color":"blue", "dir":root.path(), "run_chats_in_agent":true, "tabs":[]}
-    ]}).to_string()).unwrap();
+    let catalog: Arc<[WorkspaceConfig<String>]> = serde_json::from_value::<Vec<_>>(json!([
+        {"workspace_uid":"workspace-example", "name":"Example", "abbrev":"E", "color":"blue", "dir":root.path(), "active":true, "tabs":[]},
+        {"workspace_uid":"workspace-empty", "name":"Empty", "abbrev":"M", "color":"blue", "dir":root.path(), "tabs":[]}
+    ]))
+    .unwrap()
+    .into();
     let registry = ClaudeChatRegistry::with_parts(
         Default::default(),
         Arc::new(|_| panic!("must remain lazy")),
@@ -69,7 +72,12 @@ async fn agent_host_lists_workspace_owned_claude_chats_over_protocol_one() {
         b"fixture recording",
     )
     .unwrap();
-    let host = AgentPhoneHost::new(registry, recordings, root.path().into(), root.path().into());
+    #[allow(clippy::result_large_err)] // Catalog sources return tonic::Status.
+    let read_catalog = move || Ok(Arc::clone(&catalog));
+    let host = AgentPhoneHost::new(registry, recordings, root.path().into(), root.path().into())
+        .with_catalog_workspaces(read_catalog, |chat| {
+            (chat == "chat-owned").then(|| "workspace-example".into())
+        });
     let state = PhoneState::new("Configured agent".into(), phones, Arc::new(host)).unwrap();
     let (shutdown, stop) = tokio::sync::oneshot::channel();
     let (address, server) = warp::serve(routes(state)).bind_with_graceful_shutdown(
@@ -105,7 +113,10 @@ async fn agent_host_lists_workspace_owned_claude_chats_over_protocol_one() {
             .iter()
             .map(|g| (&*g.id, &*g.name))
             .collect::<Vec<_>>(),
-        [("Example", "Example"), ("Empty", "Empty")]
+        [
+            ("workspace-example", "Example"),
+            ("workspace-empty", "Empty")
+        ]
     );
     assert_eq!(groups[0].open.len(), 1);
     assert!(groups[1].open.is_empty());

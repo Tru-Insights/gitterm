@@ -20,13 +20,6 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Checkout iced_term_fork (sibling directory)
-      run: |
-        cd ..
-        if [ ! -d "iced_term_fork" ]; then
-          git clone https://github.com/Tru-Insights/iced_term.git iced_term_fork
-        fi
-
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
       with:

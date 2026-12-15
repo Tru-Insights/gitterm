@@ -166,6 +166,7 @@ impl DeliverySink for Sink {
 struct Callers {
     caller: Option<Caller>,
     revoked: Arc<AtomicBool>,
+    catalog_unavailable: bool,
 }
 impl CallerFacts for Callers {
     fn caller(&self, _: &str) -> Result<Caller, String> {
@@ -176,6 +177,11 @@ impl CallerFacts for Callers {
     }
     fn chat_sessions(&self) -> Vec<session::State> {
         Vec::new()
+    }
+    fn workspace_document(
+        &self,
+    ) -> Option<Result<Arc<crate::workspace_config::WorkspacesFile>, String>> {
+        (!self.catalog_unavailable).then(|| Ok(Arc::new(Default::default())))
     }
 }
 type TestExecutor = Executor<FakeTerminals, Sink>;
@@ -345,6 +351,30 @@ async fn progress_handoff_resets_prompt_watch_without_releasing_the_worker() {
     assert!(!worker.needs_input);
     assert!(!worker.prompt.observe(screen, at + Duration::from_secs(60)));
     assert_eq!(executor.worker_slot_holders(), vec!["first"]);
+}
+
+#[tokio::test]
+async fn unavailable_workspace_catalog_prevents_spawning_or_publishing_a_worker() {
+    let (root, mut executor, settings) = fixture();
+    executor.callers = Arc::new(Callers {
+        catalog_unavailable: true,
+        ..Default::default()
+    });
+    let error = executor
+        .launch_worker(&request("first"), &context(root.path(), &settings, &[]))
+        .await
+        .unwrap_err();
+    assert_eq!(error, "workspace catalog unavailable");
+    assert!(executor.terminals.0.lock().unwrap().commands.is_empty());
+    assert!(executor
+        .host
+        .store()
+        .as_ref()
+        .unwrap()
+        .get("first")
+        .unwrap()
+        .sessions
+        .is_empty());
 }
 
 #[tokio::test]
@@ -831,6 +861,7 @@ async fn revoked_caller_after_spawn_stops_unpublished_worker_and_saves_nothing()
     executor.callers = Arc::new(Callers {
         caller: Some(caller),
         revoked: revoked.clone(),
+        ..Default::default()
     });
     executor.terminals.0.lock().unwrap().revoke_on_spawn = Some(revoked);
     let env = [("HOME".into(), root.path().to_string_lossy().into_owned())];

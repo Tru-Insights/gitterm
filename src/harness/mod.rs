@@ -76,6 +76,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // Moved from the root html_render facade (stage 2(c)).
+    #[test]
+    fn legacy_harness_event_still_deserializes() {
+        let legacy = json!({"type":"text_delta","data":"old conversation"});
+        assert!(serde_json::from_value::<HarnessEvent>(legacy).is_ok());
+    }
+
     #[test]
     fn user_message_echo_serializes_for_the_page() {
         let echo = HarnessEvent::UserMessageEcho {

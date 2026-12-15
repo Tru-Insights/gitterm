@@ -518,7 +518,7 @@ impl TaskHostOwner {
         }
         .context("bind task MCP after ownership changed")?;
         // The task lock is held before startup reconciliation can save anything.
-        let store = direct_store(self.lock.as_ref().context(SHUT_DOWN)?)?;
+        let store = direct_store_at(lock.root())?;
         self.host.replace_store(Some(store));
         launch::restore_task_launch_queue(&mut self.host, &self.iced_config)?;
         self.agent = agent::AgentHost::recover(&self.host)?;

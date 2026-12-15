@@ -47,7 +47,9 @@ pub(crate) fn fixture() -> (tempfile::TempDir, LivePrs) {
     let services = Arc::new(
         crate::preview::service::ServiceContext::production(root, "pr-watch-test").unwrap(),
     );
-    let live = LivePrs::new(services, None, Arc::new(|| Ok(Box::new(FakeGh))));
+    let catalog_path = root.join("workspaces.json");
+    let live = LivePrs::new(services, None, Arc::new(|| Ok(Box::new(FakeGh))))
+        .with_catalog_source(move || read_fixture_catalog(&catalog_path));
     (dir, live)
 }
 pub(crate) fn news(live: &LivePrs, key: &str) {
@@ -599,12 +601,9 @@ fn fast_passes_reuse_discovery_and_facts_refresh_invalidates_it() {
     assert!(live.refresh().unwrap_err().contains("PR workspaces"));
     std::fs::write(&path, catalog).unwrap();
     live.refresh().unwrap();
-    live.discovery.lock().unwrap().as_mut().unwrap().at = Instant::now() - Duration::from_secs(6);
     std::fs::write(&path, "invalid catalog").unwrap();
-    assert!(
-        live.refresh().unwrap_err().contains("PR workspaces"),
-        "five-second discovery bound"
-    );
+    live.catalog_changed();
+    assert!(live.refresh().unwrap_err().contains("PR workspaces"));
 }
 
 #[test]
@@ -800,7 +799,6 @@ fn tru150_discovery_reuses_unchanged_inputs_and_shared_tasks_reparse_changes() {
     // Every discovery input has an independent stamp, including directory membership.
     for path in [
         dir.path().join("github-accounts.json"),
-        dir.path().join("workspaces.json"),
         chat_facts::facts_dir(dir.path()).join("fixture.json"),
         merge_plan::plans_dir(dir.path()).join("fixture.json"),
     ] {
@@ -1168,6 +1166,7 @@ fn atomic_config_and_fact_plan_writes_bypass_floor_without_unrelated_index_walk(
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         file["workspaces"][0]["name"] = serde_json::json!(format!("Example {n}"));
         crate::atomic_file::write_atomically(&path, &serde_json::to_vec(&file).unwrap()).unwrap();
+        live.catalog_changed();
         live.refresh_background().unwrap();
         live.poll_worker_jobs().unwrap();
         assert_eq!(owner.passes_started(), passes);
@@ -1202,11 +1201,12 @@ fn atomic_config_and_fact_plan_writes_bypass_floor_without_unrelated_index_walk(
     live.finish().unwrap();
 }
 #[test]
-fn failed_background_input_keeps_error_and_token_without_busy_retry_then_local_write_recovers() {
+fn failed_catalog_input_keeps_error_and_token_until_the_next_publication() {
     let (root, live) = background_fixture();
     let path = root.path().join("workspaces.json");
     let valid = std::fs::read(&path).unwrap();
     crate::atomic_file::write_atomically(&path, b"{bad").unwrap();
+    live.catalog_changed();
     assert!(live.refresh_background().is_err());
     let reads = live.input_gates.lock().unwrap().validation_reads;
     for _ in 0..70 {
@@ -1214,6 +1214,7 @@ fn failed_background_input_keeps_error_and_token_without_busy_retry_then_local_w
     }
     assert_eq!(live.input_gates.lock().unwrap().validation_reads, reads);
     crate::atomic_file::write_atomically(&path, &valid).unwrap();
+    live.catalog_changed();
     live.refresh_background().unwrap();
     assert_eq!(live.input_gates.lock().unwrap().validation_reads, reads + 1);
     live.finish().unwrap();
@@ -1269,6 +1270,7 @@ fn publication_failure_retries_after_floor_or_new_local_ingress_without_acknowle
     fail.store(false, Ordering::SeqCst);
     let path = root.path().join("workspaces.json");
     crate::atomic_file::write_atomically(&path, &std::fs::read(&path).unwrap()).unwrap();
+    live.catalog_changed();
     live.refresh_background().unwrap();
     assert_eq!(live.input_gates.lock().unwrap().validation_reads, reads + 1);
     live.finish().unwrap();
@@ -1437,12 +1439,19 @@ fn discovery_and_worker_admission_stamp_the_agent_task_store() {
     live.register_background().unwrap();
     let (_, before) = live.admit_workers().unwrap();
     let before = before.unwrap();
-    assert_eq!(
-        before.files[0],
-        crate::file_read_cache::stamp(&path).unwrap()
-    );
+    assert_eq!(before.input, crate::file_read_cache::stamp(&path).unwrap());
     let discovery = DiscoveryInputs::read(&desktop, &path, 0, &[]).unwrap();
     assert!(discovery.files.contains_key(&path));
     assert!(!discovery.files.contains_key(&desktop.join("tasks.json")));
     live.finish().unwrap();
+}
+
+fn read_fixture_catalog(
+    path: &std::path::Path,
+) -> Result<Arc<crate::workspace_config::WorkspacesFile>, String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let mut file: crate::workspace_config::WorkspacesFile =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    file.normalize_repos();
+    Ok(Arc::new(file))
 }

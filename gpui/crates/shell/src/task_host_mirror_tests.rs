@@ -39,7 +39,7 @@ impl MirrorLink for MirrorFake {
             owns_tasks: !self.not_owner && self.task_host_error.is_empty(),
             task_host_error: self.task_host_error.clone(),
             remote_id: "fixture".into(),
-            endpoint: "http://127.0.0.1:8797".into(),
+            endpoint: "http://127.0.0.1:1".into(),
             agent_name: "fixture".into(),
             agent_version: "fixture".into(),
             protocol_version: gitterm_core::remote::client::PROTOCOL_VERSION,
@@ -99,11 +99,13 @@ struct MirrorPeer {
 fn mirror_peer(fake: &MirrorFake, fixture: &Fixture) -> MirrorPeer {
     let (commands, output) = tokio::sync::mpsc::unbounded_channel();
     let (events, input) = tokio::sync::mpsc::unbounded_channel();
+    let mut agent = crate::local_agent::agent_under(&fixture.iced).unwrap();
+    agent.endpoint = "http://127.0.0.1:1".into();
     fake.connections
         .lock()
         .unwrap()
         .push_back(MirrorConnection {
-            agent: crate::local_agent::agent_under(&fixture.iced).unwrap(),
+            agent,
             client: Arc::new(crate::remote_client::Offline),
             commands,
             events: input,
