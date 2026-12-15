@@ -45,12 +45,24 @@ pub struct SessionInfo {
 struct SessionHandle {
     info: SessionInfo,
     worker: Option<Arc<WorkerSession>>,
-    writer: Mutex<Box<dyn Write + Send>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    // Both hold the PTY master; `release_pty` drops them when the session ends.
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     ring: Arc<Mutex<VecDeque<u8>>>,
     output_tx: broadcast::Sender<SessionOutput>,
     exit: Arc<Mutex<Option<i32>>>,
+}
+
+impl SessionHandle {
+    /// Close this session's PTY master descriptors. Finished sessions stay
+    /// listed (exit code, replay) but must not hold a PTY once the child is
+    /// reaped and the reader has drained, or a long-lived agent runs out of
+    /// descriptors.
+    fn release_pty(&self) {
+        drop(self.writer.lock().expect("writer poisoned").take());
+        drop(self.master.lock().expect("master poisoned").take());
+    }
 }
 
 #[derive(Default)]
@@ -199,8 +211,8 @@ impl SessionManager {
         let handle = Arc::new(SessionHandle {
             info: info.clone(),
             worker: worker.clone(),
-            writer: Mutex::new(writer),
-            master: Mutex::new(pty.master),
+            writer: Mutex::new(Some(writer)),
+            master: Mutex::new(Some(pty.master)),
             killer: Mutex::new(killer),
             ring: ring.clone(),
             output_tx: output_tx.clone(),
@@ -214,13 +226,19 @@ impl SessionManager {
         let read_worker = worker.clone();
         // Pins the master descriptor used by poll until this reader finishes.
         let read_handle = worker.as_ref().map(|_| handle.clone());
+        let ordinary_handle = ordinary_child.as_ref().map(|_| handle.clone());
         let read_thread = std::thread::Builder::new()
             .name(format!("pty-read-{id}"))
             .spawn(move || {
                 #[cfg(unix)]
-                let reader_fd = read_handle
-                    .as_ref()
-                    .and_then(|handle| handle.master.lock().expect("master poisoned").as_raw_fd());
+                let reader_fd = read_handle.as_ref().and_then(|handle| {
+                    handle
+                        .master
+                        .lock()
+                        .expect("master poisoned")
+                        .as_ref()
+                        .and_then(|master| master.as_raw_fd())
+                });
                 #[cfg(not(unix))]
                 let reader_fd = None;
                 let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
@@ -273,6 +291,9 @@ impl SessionManager {
                         .wait()
                         .map(|status| status.exit_code() as i32)
                         .unwrap_or(-1);
+                    if let Some(handle) = ordinary_handle {
+                        handle.release_pty();
+                    }
                     *read_exit.lock().expect("exit slot poisoned") = Some(code);
                     let _ = read_output.send(SessionOutput::Exited(code));
                 }
@@ -297,6 +318,7 @@ impl SessionManager {
                 return Err(error);
             }
             let reaper = worker.clone();
+            let reaped_handle = handle.clone();
             let worker_id = id.clone();
             std::thread::Builder::new()
                 .name(format!("worker-wait-{id}"))
@@ -306,6 +328,7 @@ impl SessionManager {
                     if read_thread.join().is_err() {
                         eprintln!("[worker] PTY reader {worker_id} panicked");
                     }
+                    reaped_handle.release_pty();
                     *exit.lock().expect("exit slot poisoned") = Some(code.unwrap_or(-1));
                     let _ = output_tx.send(SessionOutput::Exited(code.unwrap_or(-1)));
                     let _ = launch
@@ -434,6 +457,9 @@ impl SessionManager {
             return Err(format!("unknown session {session_id}"));
         };
         let mut writer = handle.writer.lock().expect("writer poisoned");
+        let writer = writer
+            .as_mut()
+            .ok_or_else(|| format!("session {session_id} has exited"))?;
         writer
             .write_all(data)
             .and_then(|_| writer.flush())
@@ -452,17 +478,17 @@ impl SessionManager {
             .worker
             .as_ref()
             .map(|worker| worker.screen.lock().expect("worker screen poisoned"));
-        let result = handle
-            .master
-            .lock()
-            .expect("master poisoned")
-            .resize(PtySize {
-                rows: rows.max(2),
-                cols: cols.max(2),
-                pixel_width: 0,
-                pixel_height: 0,
-            });
-        result.map_err(|err| format!("resize of {session_id} failed: {err}"))?;
+        // An exited session has no PTY left; its worker screen still resizes.
+        if let Some(master) = handle.master.lock().expect("master poisoned").as_ref() {
+            master
+                .resize(PtySize {
+                    rows: rows.max(2),
+                    cols: cols.max(2),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|err| format!("resize of {session_id} failed: {err}"))?;
+        }
         if let Some(screen) = &mut screen {
             screen.resize(alacritty_terminal::term::test::TermSize::new(
                 cols.max(2) as usize,
