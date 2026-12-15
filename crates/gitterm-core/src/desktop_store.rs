@@ -1517,8 +1517,10 @@ mod tests {
             store.snapshot().wait().unwrap().settings.loaded,
             LoadState::Missing
         ));
-        let mut agent = DesktopSettings::default();
-        agent.theme = "agent".into();
+        let agent = DesktopSettings {
+            theme: "agent".into(),
+            ..Default::default()
+        };
         crate::host_view::publish(
             &root,
             crate::host_view::HostView {

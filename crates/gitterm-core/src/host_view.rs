@@ -58,8 +58,10 @@ mod tests {
     fn published_view_replaces_the_file_for_that_root_only() {
         let held = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        let mut settings = DesktopSettings::default();
-        settings.scrollback_lines = 42;
+        let settings = DesktopSettings {
+            scrollback_lines: 42,
+            ..Default::default()
+        };
         publish(
             held.path(),
             HostView {
