@@ -141,25 +141,17 @@ fn outcome(shell: &Entity<crate::Shell>, outcome: Outcome, cx: &mut VisualTestCo
     });
     draw(cx);
 }
-fn menu_action(
-    shell: &Entity<crate::Shell>,
-    machine: &str,
-    label: &str,
-    cx: &mut VisualTestContext,
-) {
-    let (position, index) = shell.read_with(cx, |shell, cx| {
-        let input = shell.bar_input(cx);
-        let machines = input.machines();
-        let position = machines.iter().position(|m| m.key == machine).unwrap();
-        let index = input
-            .repo_actions(&machines[position], true)
+fn menu_action(shell: &Entity<crate::Shell>, label: &str, cx: &mut VisualTestContext) {
+    let index = shell.read_with(cx, |shell, cx| {
+        shell
+            .bar_input(cx)
+            .workspace_actions(true)
             .iter()
-            .position(|l| l == label)
-            .unwrap();
-        (position, index)
+            .position(|(name, _)| name == label)
+            .unwrap()
     });
-    click("pstrip-repos", cx);
-    click(&format!("pstrip-repo-action-{position}-{index}"), cx);
+    click("pstrip-all-workspaces", cx);
+    click(&format!("pstrip-repo-action-0-{index}"), cx);
 }
 
 #[gpui::test]
@@ -172,7 +164,7 @@ fn workspace_bar_live_add_repo_reuses_work_picker_and_iced_repo_fields(cx: &mut 
     let path = root.path().join("added-repo");
     std::fs::create_dir(&path).unwrap();
     let before = saved(root.path());
-    menu_action(&shell, "local", "Add a repo to Folder…", cx);
+    menu_action(&shell, "Add a repo to Folder…", cx);
     let picker = shell.read_with(cx, |shell, _| {
         shell
             .folder_picker()
@@ -222,7 +214,7 @@ fn workspace_bar_live_hide_show_saves_iced_collapsed_group(cx: &mut TestAppConte
         ),
         ("Show repos on the bar too", vec!["agent:example"]),
     ] {
-        menu_action(&shell, "local", label, cx);
+        menu_action(&shell, label, cx);
         let mut expected = before.clone();
         expected["collapsed_repo_groups"] = serde_json::json!(groups);
         assert_eq!(serde_json::to_value(saved(root.path())).unwrap(), expected);
@@ -240,14 +232,16 @@ fn workspace_bar_live_reconnect_retries_handshake_without_ssh_or_writes(cx: &mut
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (root, shell, client, cx) = fixture(cx, true, false);
     let before = crate::remote_shell_tests::snapshot(&root.path().join("iced"));
-    shell.update(cx, |shell, _| {
+    shell.update(cx, |shell, cx| {
         shell.remote.connections.insert(
             "example".into(),
             crate::remote_shell::Connection::Unreachable,
         );
+        cx.notify();
     });
+    draw(cx);
     let count = client.0.calls().len();
-    menu_action(&shell, "agent:example", "Reconnect…", cx);
+    click("pstrip-machine-status-agent:example", cx);
     assert_eq!(client.0.calls()[count..], ["handshake example"]);
     shell.read_with(cx, |shell, _| {
         assert!(matches!(
@@ -270,7 +264,7 @@ fn workspace_bar_live_remote_session_opens_and_requires_agent(cx: &mut TestAppCo
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (root, shell, _, cx) = fixture(cx, true, false);
     let before = serde_json::to_value(saved(root.path())).unwrap();
-    click("pstrip-repos", cx);
+    click("pstrip-all-workspaces", cx);
     click("pstrip-remote-workspace-0", cx);
     let after = saved(root.path());
     let new = &after.workspaces[2];
@@ -320,7 +314,7 @@ fn workspace_bar_live_remote_reopens_saved_settings_like_iced(cx: &mut TestAppCo
     }
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (root, shell, _, cx) = fixture(cx, true, true);
-    click("pstrip-repos", cx);
+    click("pstrip-all-workspaces", cx);
     click("pstrip-remote-workspace-0", cx);
     let file = saved(root.path());
     let saved = &file.workspaces[2];

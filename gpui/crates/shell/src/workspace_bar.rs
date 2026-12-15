@@ -5,7 +5,7 @@
 //! emit)`. Project the owner roster in catalog order, using
 //! `work::catalog::is_work` for BarChip::work. Resolve outcome IDs against the
 //! current owner; selection uses the existing selection reducer, NewWork opens
-//! the named-work sheet, and OpenReposMenu toggles the host's Repos popup.
+//! the named-work sheet, and the host tracks the All workspaces popover.
 //! Native GPUI tooltips replace Iced's delayed overlay hints; their placement
 //! and rasterization are framework-specific. Live repo actions below reuse the
 //! host picker, serialized desktop owner and remote connection/attachment paths.
@@ -14,6 +14,7 @@ use std::rc::Rc;
 use gitterm_core::{park::WakeReason, settings::WorkspaceColor, workspace};
 use gpui::{App, Div, SharedString, Stateful, Window, div, prelude::*, px, rgb};
 use gpui_component::{
+    Sizable as _,
     button::{Button, ButtonVariants},
     popover::Popover,
     tooltip::Tooltip,
@@ -30,7 +31,6 @@ pub(crate) struct SavedFacts {
     pub parked: usize,
     pub attention_counts: std::collections::HashMap<WorkspaceId, usize>,
     pub news: std::collections::HashMap<WorkspaceId, News>,
-    pub machines: Vec<News>,
     pub repo_machines: Vec<Machine>,
     pub remote_workspaces: Vec<RemoteWorkspace>,
     /// Iced's Ready list: each home with a next-to-merge PR or open news.
@@ -94,7 +94,6 @@ impl SavedFacts {
                 serves_phones: false,
             })
             .collect();
-        result.machines = machine_news(&result.repo_machines);
         result.remote_workspaces = catalog
             .remote_sessions
             .iter()
@@ -326,19 +325,6 @@ fn iced_tab_attention_counts<'a>(
         }
     }
     counts
-}
-
-/// The bar's machine news: each machine with a status, by name and word.
-pub(crate) fn machine_news(machines: &[Machine]) -> Vec<News> {
-    machines
-        .iter()
-        .filter_map(|machine| {
-            machine.status.as_ref().map(|status| News {
-                label: format!("{} {}", machine.name, status.label),
-                color: status.color,
-            })
-        })
-        .collect()
 }
 
 #[derive(Default)]
@@ -662,8 +648,8 @@ pub struct Input {
     pub workspaces: Vec<Workspace>,
     pub active: Option<WorkspaceId>,
     pub repos_on_bar: bool,
-    pub repos_open: bool,
-    pub machine_news: Vec<News>,
+    pub all_workspaces_open: bool,
+    pub facts_error: Option<News>,
     pub repo_machines: Vec<Machine>,
     pub remote_workspaces: Vec<RemoteWorkspace>,
     pub pulse_bright: bool,
@@ -699,6 +685,64 @@ pub struct Machine {
     pub serves_phones: bool,
 }
 
+impl Machine {
+    pub(crate) fn local() -> Self {
+        Self {
+            key: workspace::LOCAL_GROUP.into(),
+            name: "this Mac".into(),
+            status: None,
+            connected: true,
+            serves_phones: false,
+        }
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        self.key == workspace::LOCAL_GROUP
+    }
+
+    fn show_status_pill(&self) -> bool {
+        !self.is_local() && !self.connected
+    }
+
+    pub(crate) fn reconnect(&self) -> Option<Outcome> {
+        (self.key.starts_with("agent:") && !self.connected)
+            .then(|| Outcome::Reconnect(self.key.clone()))
+    }
+}
+
+pub(crate) fn ordered_machines<'a>(
+    groups: impl IntoIterator<Item = &'a str>,
+    configured: &'a [Machine],
+    fallback_color: u32,
+) -> Vec<Machine> {
+    let mut machines = vec![Machine::local()];
+    let mut seen = std::collections::HashSet::from([workspace::LOCAL_GROUP]);
+    for key in groups
+        .into_iter()
+        .chain(configured.iter().map(|m| m.key.as_str()))
+    {
+        if seen.insert(key) {
+            machines.push(
+                configured
+                    .iter()
+                    .find(|m| m.key == key)
+                    .cloned()
+                    .unwrap_or_else(|| Machine {
+                        name: key.split_once(':').map_or(key, |(_, name)| name).into(),
+                        status: key.starts_with("agent:").then(|| News {
+                            label: "not connected".into(),
+                            color: fallback_color,
+                        }),
+                        key: key.into(),
+                        connected: false,
+                        serves_phones: false,
+                    }),
+            );
+        }
+    }
+    machines
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserAction {
     Open,
@@ -708,7 +752,7 @@ pub enum BrowserAction {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
-    Repos,
+    AllWorkspaces,
     More,
 }
 #[derive(Clone, Debug)]
@@ -720,7 +764,6 @@ pub struct MenuChanged {
 pub enum Outcome {
     SelectWorkspace(WorkspaceId),
     OpenSettings(WorkspaceId),
-    OpenReposMenu,
     NewWork,
     OpenReady,
     OpenParked,
@@ -744,7 +787,6 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Workspace(usize),
-    Repos,
     NewWork,
 }
 impl Input {
@@ -761,50 +803,33 @@ impl Input {
             .unwrap_or(usize::MAX);
         workspace::bar_layout(&chips, active, self.repos_on_bar)
     }
+    #[cfg(test)]
     pub fn items(&self) -> Vec<Item> {
-        let layout = self.layout();
+        Self::strip_items(self.layout()).collect()
+    }
+    fn strip_items(layout: workspace::BarLayout) -> impl Iterator<Item = Item> {
         layout
             .work
             .into_iter()
+            .chain(layout.after)
             .map(Item::Workspace)
-            .chain([Item::Repos])
-            .chain(layout.after.into_iter().map(Item::Workspace))
             .chain([Item::NewWork])
-            .collect()
     }
+    #[cfg(test)]
     pub fn hidden_news(&self) -> bool {
-        self.layout().hidden.into_iter().any(|i| {
+        self.has_hidden_news(&self.layout().hidden)
+    }
+    fn has_hidden_news(&self, hidden: &[usize]) -> bool {
+        hidden.iter().any(|&i| {
             let w = &self.workspaces[i];
             w.attention().is_some() || w.pr_news.is_some()
         })
     }
-    pub fn repos_hint(&self) -> String {
-        let mut parts = vec!["Repos and machines".to_string()];
-        parts.extend(self.machines().iter().skip(1).map(|machine| {
-            format!(
-                "{} {}",
-                machine.name,
-                machine
-                    .status
-                    .as_ref()
-                    .map_or("remote session", |status| status.label.as_str())
-            )
-        }));
-        if self.hidden_news() {
-            parts.push("news inside".into());
-        }
-        for news in &self.machine_news {
-            if !parts.contains(&news.label) {
-                parts.push(news.label.clone());
-            }
-        }
-        parts.join(" · ")
-    }
-    pub fn repos_label(&self) -> &'static str {
-        if self.repos_open {
-            "Repos ▴"
+    fn all_workspaces_label(&self) -> &'static str {
+        if self.all_workspaces_open {
+            "All workspaces ▴"
         } else {
-            "Repos ▾"
+            "All workspaces ▾"
         }
     }
     pub fn more_entries(&self) -> Vec<&'static str> {
@@ -819,111 +844,27 @@ impl Input {
         }
         entries
     }
-    fn machines(&self) -> Vec<Machine> {
-        let mut machines = vec![Machine {
-            key: workspace::LOCAL_GROUP.into(),
-            name: "this Mac".into(),
-            status: None,
-            connected: true,
-            serves_phones: false,
-        }];
-        for key in self
-            .layout()
-            .sections
-            .into_iter()
-            .map(|s| s.key)
-            .chain(self.repo_machines.iter().map(|m| m.key.clone()))
-        {
-            if machines.iter().any(|m| m.key == key) {
-                continue;
-            }
-            machines.push(
-                self.repo_machines
-                    .iter()
-                    .find(|m| m.key == key)
-                    .cloned()
-                    .unwrap_or_else(|| Machine {
-                        name: key
-                            .split_once(':')
-                            .map_or(key.as_str(), |(_, name)| name)
-                            .into(),
-                        status: key.starts_with("agent:").then(|| News {
-                            label: "not connected".into(),
-                            color: self.browser.color,
-                        }),
-                        key,
-                        connected: false,
-                        serves_phones: false,
-                    }),
-            );
+    fn workspace_actions(&self, has_workspaces: bool) -> Vec<(String, Outcome)> {
+        let mut entries = vec![("Open a workspace…".into(), Outcome::NewWork)];
+        if let Some(workspace) = self.workspaces.iter().find(|workspace| {
+            Some(workspace.id) == self.active && workspace.placement.group == workspace::LOCAL_GROUP
+        }) {
+            entries.push((
+                format!("Add a repo to {}…", workspace.name),
+                Outcome::AddRepo,
+            ));
         }
-        machines
-    }
-    /// The outcome a repo-menu action emits; None is a preview notice.
-    fn repo_action_outcome(&self, machine: &Machine, label: &str) -> Option<Outcome> {
-        if label == "Open a workspace…" && machine.key == workspace::LOCAL_GROUP {
-            // The bar `+` opens the same sheet.
-            Some(Outcome::NewWork)
-        } else if machine.key == workspace::LOCAL_GROUP
-            && self.workspaces.iter().any(|w| {
-                Some(w.id) == self.active
-                    && w.placement.group == workspace::LOCAL_GROUP
-                    && label == format!("Add a repo to {}…", w.name)
-            })
-        {
-            Some(Outcome::AddRepo)
-        } else if machine.key == workspace::LOCAL_GROUP
-            && matches!(
-                label,
-                "Keep repos in this menu only" | "Show repos on the bar too"
-            )
-        {
-            Some(Outcome::ToggleReposZone(machine.key.clone()))
-        } else if label == "Reconnect…" && machine.key.starts_with("agent:") {
-            Some(Outcome::Reconnect(machine.key.clone()))
-        } else if label == "Open a repo…" {
-            Some(Outcome::OpenFolder)
-        } else if label == format!("Show {} chats", machine.name) {
-            Some(Outcome::ShowMachineChats(machine.key.clone()))
-        } else if label == "Pair a phone…" {
-            Some(Outcome::PairPhone(machine.key.clone()))
-        } else {
-            None
-        }
-    }
-    fn repo_actions(&self, machine: &Machine, has_workspaces: bool) -> Vec<String> {
-        let mut entries = vec![];
-        if machine.key == workspace::LOCAL_GROUP {
-            entries.push("Open a workspace…".into());
-            if let Some(workspace) = self.workspaces.iter().find(|workspace| {
-                Some(workspace.id) == self.active
-                    && workspace.placement.group == workspace::LOCAL_GROUP
-            }) {
-                entries.push(format!("Add a repo to {}…", workspace.name));
-            }
-            entries.push("Open a repo…".into());
-            if has_workspaces {
-                entries.push(
-                    if self.repos_on_bar {
-                        "Keep repos in this menu only"
-                    } else {
-                        "Show repos on the bar too"
-                    }
-                    .into(),
-                );
-            }
-        }
-        entries.push(format!("Show {} chats", machine.name));
-        if machine.key == workspace::LOCAL_GROUP {
-            entries.push("Pair a phone…".into());
-        }
-        if machine.key.starts_with("agent:") {
-            if !machine.connected {
-                entries.push("Reconnect…".into());
-            }
-            if machine.serves_phones {
-                entries.push("Pair a phone…".into());
-            }
+        entries.push(("Open a repo…".into(), Outcome::OpenFolder));
+        if has_workspaces {
+            entries.push((
+                if self.repos_on_bar {
+                    "Keep repos in this menu only"
+                } else {
+                    "Show repos on the bar too"
+                }
+                .into(),
+                Outcome::ToggleReposZone(workspace::LOCAL_GROUP.into()),
+            ));
         }
         entries
     }
@@ -1006,35 +947,247 @@ fn menu_control(
     .debug_selector(move || selector.clone())
 }
 
-fn preview_control(
-    id: String,
-    label: String,
+fn all_workspaces_menu(
+    input: &Input,
+    layout: &workspace::BarLayout,
+    machines: &[Machine],
+    hidden_news: bool,
     colors: Colors,
-    cx: &mut gpui::Context<gpui_component::popover::PopoverState>,
-) -> Stateful<Div> {
-    let weak = cx.entity().downgrade();
-    let selector = id.clone();
-    control(
-        id,
-        label.clone(),
-        label.clone(),
-        colors.muted,
-        colors,
-        (),
-        Rc::new(move |_, window, cx| {
-            let _ = weak.update(cx, |state, cx| state.dismiss(window, cx));
-            window.dispatch_action(
-                Box::new(crate::app_menus::PreviewUnavailable {
-                    label: label.clone(),
-                }),
+    menu_emit: Handler<Outcome>,
+    menus: Handler<MenuChanged>,
+) -> Popover {
+    let error = input.facts_error.as_ref();
+    let hint = match (hidden_news, error) {
+        (true, Some(error)) => format!("All workspaces · news inside · {}", error.label),
+        (true, None) => "All workspaces · news inside".into(),
+        (false, Some(error)) => format!("All workspaces · {}", error.label),
+        (false, None) => "All workspaces".into(),
+    };
+    let button = Button::new("pstrip-all-workspaces")
+        .ghost()
+        .xsmall()
+        .label(input.all_workspaces_label())
+        .tooltip(hint)
+        .font_family(crate::theme::LABEL_FONT)
+        .text_color(rgb(if input.all_workspaces_open {
+            colors.text
+        } else {
+            colors.muted
+        }))
+        .when(input.all_workspaces_open, |s| s.bg(rgb(colors.surface0)))
+        .h(px(27.))
+        .px(px(6.))
+        .flex_none()
+        .debug_selector(|| "pstrip-all-workspaces".into())
+        .when(hidden_news, |button| {
+            button.child(
+                dot(colors.peach, 6., 6.).debug_selector(|| "pstrip-all-workspaces-news".into()),
+            )
+        })
+        .when_some(error, |button, error| {
+            button.child(dot(error.color, 5., 5.))
+        });
+    let menu_input = input.clone();
+    let machines = machines.to_vec();
+    let sections = layout.sections.clone();
+    Popover::new("pstrip-all-workspaces-menu")
+        .anchor(gpui::Anchor::BottomRight)
+        .open(input.all_workspaces_open)
+        .on_open_change(move |open, window, cx| {
+            menus(
+                MenuChanged {
+                    menu: Menu::AllWorkspaces,
+                    open: *open,
+                },
+                window,
                 cx,
-            );
-        }),
-    )
-    .debug_selector(move || selector.clone())
+            )
+        })
+        .trigger(button)
+        .content(move |_, _, cx| {
+            let mut menu = div()
+                .id("pstrip-all-workspaces-list")
+                .debug_selector(|| "pstrip-all-workspaces-list".into())
+                .flex()
+                .flex_col()
+                .w(px(280.))
+                .max_h(px(420.))
+                .overflow_y_scroll()
+                .font_family(crate::theme::LABEL_FONT)
+                .text_size(px(11.));
+            let mut sections = sections.iter().peekable();
+            for (position, machine) in machines.iter().enumerate() {
+                let mut header = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .child(machine.name.to_uppercase());
+                if let Some(status) = &machine.status {
+                    header = header.child(dot(status.color, 6., 6.)).child(
+                        div()
+                            .text_color(rgb(colors.muted))
+                            .child(status.label.clone()),
+                    );
+                }
+                header = header.child(div().flex_1());
+                if machine.key == workspace::LOCAL_GROUP || machine.key.starts_with("agent:") {
+                    header = header.child(menu_control(
+                        format!("pstrip-machine-add-{position}"),
+                        "+".into(),
+                        Outcome::AddWorkspace(machine.key.clone()),
+                        colors,
+                        menu_emit.clone(),
+                        cx,
+                    ));
+                }
+                menu = menu.child(header);
+                if let Some(id) = machine.key.strip_prefix("agent:") {
+                    menu = menu.child(menu_control(
+                        format!("pstrip-machine-open-{position}"),
+                        format!("Open a {} workspace…", machine.name),
+                        Outcome::OpenMachineWorkspace(id.into()),
+                        colors,
+                        menu_emit.clone(),
+                        cx,
+                    ));
+                }
+
+                let indices = sections
+                    .next_if(|section| section.key == machine.key)
+                    .map(|section| section.workspaces.as_slice())
+                    .unwrap_or_default();
+                for &index in indices {
+                    let workspace = &menu_input.workspaces[index];
+                    let id = workspace.id;
+                    let weak = cx.entity().downgrade();
+                    let emit = menu_emit.clone();
+                    menu = menu.child(
+                        control(
+                            format!("pstrip-repo-{}", id.token()),
+                            "",
+                            workspace.hint(),
+                            colors.text,
+                            colors,
+                            Outcome::SelectWorkspace(id),
+                            Rc::new(move |outcome, window, cx| {
+                                let _ = weak.update(cx, |state, cx| state.dismiss(window, cx));
+                                emit(outcome, window, cx);
+                            }),
+                        )
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(dot(
+                                    if workspace.attention().is_some() {
+                                        colors.peach
+                                    } else if menu_input.active == Some(id) {
+                                        colors.workspace(workspace.color)
+                                    } else {
+                                        colors.surface2
+                                    },
+                                    6.,
+                                    6.,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_color(rgb(if menu_input.active == Some(id) {
+                                            colors.workspace(workspace.color)
+                                        } else {
+                                            colors.text
+                                        }))
+                                        .child(workspace.name.clone()),
+                                )
+                                .children(
+                                    workspace
+                                        .attention()
+                                        .map(|attention| div().child(attention.count.to_string())),
+                                ),
+                        )
+                        .debug_selector(move || format!("pstrip-repo-{}", id.token())),
+                    );
+                }
+                if machine.is_local() {
+                    for (index, (label, outcome)) in menu_input
+                        .workspace_actions(!indices.is_empty())
+                        .into_iter()
+                        .enumerate()
+                    {
+                        menu = menu.child(menu_control(
+                            format!("pstrip-repo-action-{position}-{index}"),
+                            label,
+                            outcome,
+                            colors,
+                            menu_emit.clone(),
+                            cx,
+                        ));
+                    }
+                }
+            }
+            if !menu_input.remote_workspaces.is_empty() {
+                menu = menu.child(div().px(px(8.)).py(px(4.)).child("REMOTE SESSIONS"));
+                for (index, remote) in menu_input.remote_workspaces.iter().enumerate() {
+                    menu = menu.child(menu_control(
+                        format!("pstrip-remote-workspace-{index}"),
+                        format!("+ {}", remote.name),
+                        Outcome::OpenRemoteWorkspace(remote.session_name.clone()),
+                        colors,
+                        menu_emit.clone(),
+                        cx,
+                    ));
+                }
+            }
+            menu
+        })
 }
 
-/// 28px including its top separator; fixed controls stay outside the scroller.
+fn machine_pill(machine: &Machine, colors: Colors, emit: Handler<Outcome>) -> impl IntoElement {
+    let (status, color) = machine
+        .status
+        .as_ref()
+        .map_or(("remote session", colors.overlay0), |status| {
+            (status.label.as_str(), status.color)
+        });
+    let label = format!("{} {status}", machine.name);
+    let hint = format!("{label} · Other actions are in the Machines menu");
+    let selector = format!("pstrip-machine-status-{}", machine.key);
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(5.))
+        .px(px(8.))
+        .h(px(27.))
+        .text_color(rgb(colors.muted))
+        .tooltip(move |window, cx| {
+            Tooltip::new(hint.clone())
+                .font_family(crate::theme::LABEL_FONT)
+                .build(window, cx)
+        })
+        .when_some(machine.reconnect(), |pill, outcome| {
+            pill.role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .cursor_pointer()
+                .hover(move |pill| pill.bg(rgb(colors.surface0)))
+                .on_click(move |_, window, cx| emit(outcome.clone(), window, cx))
+        })
+        .child(dot(color, 5., 5.))
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(label),
+        )
+}
+
 pub fn render(
     input: &Input,
     colors: Colors,
@@ -1050,7 +1203,23 @@ pub fn render(
         .min_w_0()
         .overflow_x_scroll()
         .px(px(4.));
-    for (position, item) in input.items().into_iter().enumerate() {
+    let layout = input.layout();
+    let hidden_news = input.has_hidden_news(&layout.hidden);
+    let machines = ordered_machines(
+        layout.sections.iter().map(|section| section.key.as_str()),
+        &input.repo_machines,
+        input.browser.color,
+    );
+    let all_workspaces = all_workspaces_menu(
+        input,
+        &layout,
+        &machines,
+        hidden_news,
+        colors,
+        emit.clone(),
+        menus.clone(),
+    );
+    for (position, item) in Input::strip_items(layout).enumerate() {
         if position > 0 && item != Item::NewWork {
             chips = chips.child(
                 div()
@@ -1159,221 +1328,6 @@ pub fn render(
                     );
                 }
                 chips = chips.child(chip);
-            }
-            Item::Repos => {
-                let mut repos = Button::new("pstrip-repos")
-                    .ghost()
-                    .label(input.repos_label())
-                    .tooltip(input.repos_hint())
-                    .font_family(crate::theme::LABEL_FONT)
-                    .text_size(px(11.))
-                    .text_color(rgb(if input.repos_open {
-                        colors.text
-                    } else {
-                        colors.muted
-                    }))
-                    .when(input.repos_open, |s| s.bg(rgb(colors.surface0)))
-                    .h(px(27.))
-                    .px(px(12.))
-                    .flex_none()
-                    .debug_selector(|| "pstrip-repos".into());
-                if input.hidden_news() {
-                    repos = repos.child(
-                        dot(colors.peach, 6., 6.).debug_selector(|| "pstrip-repos-news".into()),
-                    );
-                }
-                for (index, machine) in input.machines().iter().skip(1).enumerate() {
-                    let color = machine
-                        .status
-                        .as_ref()
-                        .map_or(colors.overlay0, |status| status.color);
-                    repos = repos.child(
-                        dot(color, 5., 5.)
-                            .debug_selector(move || format!("pstrip-machine-dot-{index}")),
-                    );
-                }
-                for news in &input.machine_news {
-                    if !input.machines().iter().any(|machine| {
-                        machine.status.as_ref().is_some_and(|status| {
-                            news.label == format!("{} {}", machine.name, status.label)
-                        })
-                    }) {
-                        repos = repos.child(dot(news.color, 5., 5.));
-                    }
-                }
-                let menu_input = input.clone();
-                let menu_emit = emit.clone();
-                let on_change = menus.clone();
-                chips = chips.child(
-                    Popover::new("pstrip-repos-menu")
-                        .anchor(gpui::Anchor::BottomLeft)
-                        .open(input.repos_open)
-                        .on_open_change(move |open, window, cx| {
-                            on_change(
-                                MenuChanged {
-                                    menu: Menu::Repos,
-                                    open: *open,
-                                },
-                                window,
-                                cx,
-                            )
-                        })
-                        .trigger(repos)
-                        .content(move |_, _, cx| {
-                            let mut menu = div()
-                                .id("pstrip-repos-list")
-                                .debug_selector(|| "pstrip-repos-list".into())
-                                .flex()
-                                .flex_col()
-                                .w(px(280.))
-                                .max_h(px(420.))
-                                .overflow_y_scroll()
-                                .font_family(crate::theme::LABEL_FONT)
-                                .text_size(px(11.));
-                            for (position, machine) in menu_input.machines().iter().enumerate() {
-                                let mut header = div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .child(machine.name.to_uppercase());
-                                if let Some(status) = &machine.status {
-                                    header = header.child(dot(status.color, 6., 6.)).child(
-                                        div()
-                                            .text_color(rgb(colors.muted))
-                                            .child(status.label.clone()),
-                                    );
-                                }
-                                header = header.child(div().flex_1());
-                                if machine.key == workspace::LOCAL_GROUP
-                                    || machine.key.starts_with("agent:")
-                                {
-                                    header = header.child(menu_control(
-                                        format!("pstrip-machine-add-{position}"),
-                                        "+".into(),
-                                        Outcome::AddWorkspace(machine.key.clone()),
-                                        colors,
-                                        menu_emit.clone(),
-                                        cx,
-                                    ));
-                                }
-                                menu = menu.child(header);
-                                if let Some(id) = machine.key.strip_prefix("agent:") {
-                                    menu = menu.child(menu_control(
-                                        format!("pstrip-machine-open-{position}"),
-                                        format!("Open a {} workspace…", machine.name),
-                                        Outcome::OpenMachineWorkspace(id.into()),
-                                        colors,
-                                        menu_emit.clone(),
-                                        cx,
-                                    ));
-                                }
-
-                                let section = menu_input
-                                    .layout()
-                                    .sections
-                                    .into_iter()
-                                    .find(|s| s.key == machine.key);
-                                let indices = section.map(|s| s.workspaces).unwrap_or_default();
-                                for &index in &indices {
-                                    let workspace = &menu_input.workspaces[index];
-                                    let id = workspace.id;
-                                    let weak = cx.entity().downgrade();
-                                    let emit = menu_emit.clone();
-                                    menu = menu.child(
-                                        control(
-                                            format!("pstrip-repo-{}", id.token()),
-                                            "",
-                                            workspace.hint(),
-                                            colors.text,
-                                            colors,
-                                            Outcome::SelectWorkspace(id),
-                                            Rc::new(move |outcome, window, cx| {
-                                                let _ = weak.update(cx, |state, cx| {
-                                                    state.dismiss(window, cx)
-                                                });
-                                                emit(outcome, window, cx);
-                                            }),
-                                        )
-                                        .w_full()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .child(dot(
-                                                    if workspace.attention().is_some() {
-                                                        colors.peach
-                                                    } else if menu_input.active == Some(id) {
-                                                        colors.workspace(workspace.color)
-                                                    } else {
-                                                        colors.surface2
-                                                    },
-                                                    6.,
-                                                    6.,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .text_color(rgb(
-                                                            if menu_input.active == Some(id) {
-                                                                colors.workspace(workspace.color)
-                                                            } else {
-                                                                colors.text
-                                                            },
-                                                        ))
-                                                        .child(workspace.name.clone()),
-                                                )
-                                                .children(workspace.attention().map(|attention| {
-                                                    div().child(attention.count.to_string())
-                                                })),
-                                        )
-                                        .debug_selector(
-                                            move || format!("pstrip-repo-{}", id.token()),
-                                        ),
-                                    );
-                                }
-                                for (index, label) in menu_input
-                                    .repo_actions(machine, !indices.is_empty())
-                                    .into_iter()
-                                    .enumerate()
-                                {
-                                    let id = format!("pstrip-repo-action-{position}-{index}");
-                                    menu = menu.child(
-                                        match menu_input.repo_action_outcome(machine, &label) {
-                                            Some(outcome) => menu_control(
-                                                id,
-                                                label,
-                                                outcome,
-                                                colors,
-                                                menu_emit.clone(),
-                                                cx,
-                                            ),
-                                            None => preview_control(id, label, colors, cx),
-                                        },
-                                    );
-                                }
-                            }
-                            if !menu_input.remote_workspaces.is_empty() {
-                                menu = menu
-                                    .child(div().px(px(8.)).py(px(4.)).child("REMOTE SESSIONS"));
-                                for (index, remote) in
-                                    menu_input.remote_workspaces.iter().enumerate()
-                                {
-                                    menu = menu.child(menu_control(
-                                        format!("pstrip-remote-workspace-{index}"),
-                                        format!("+ {}", remote.name),
-                                        Outcome::OpenRemoteWorkspace(remote.session_name.clone()),
-                                        colors,
-                                        menu_emit.clone(),
-                                        cx,
-                                    ));
-                                }
-                            }
-                            menu
-                        }),
-                );
             }
             Item::NewWork => {
                 chips = chips.child(
@@ -1587,6 +1541,15 @@ pub fn render(
         .border_t_1()
         .border_color(rgb(colors.surface0))
         .child(chips)
+        .child(
+            div().flex().min_w_0().overflow_hidden().children(
+                machines
+                    .iter()
+                    .filter(|machine| machine.show_status_pill())
+                    .map(|machine| machine_pill(machine, colors, emit.clone())),
+            ),
+        )
+        .child(div().flex_none().child(all_workspaces))
         .child(right)
 }
 
@@ -1818,8 +1781,8 @@ pub(crate) mod tests {
             ],
             active: Some(WorkspaceId::fixture(2)),
             repos_on_bar: false,
-            repos_open: false,
-            machine_news: vec![],
+            all_workspaces_open: false,
+            facts_error: None,
             repo_machines: vec![],
             remote_workspaces: vec![],
             pulse_bright: false,
@@ -1883,19 +1846,15 @@ pub(crate) mod tests {
         assert!(w.hint().contains("Agent failed"));
     }
     #[test]
-    fn core_orders_work_repos_folders_and_pinned_remote() {
+    fn core_orders_work_then_folders_then_pinned_remote() {
         let mut i = input();
-        assert_eq!(
-            i.items(),
-            vec![Item::Workspace(1), Item::Repos, Item::NewWork]
-        );
+        assert_eq!(i.items(), vec![Item::Workspace(1), Item::NewWork]);
         i.repos_on_bar = true;
         i.active = Some(WorkspaceId::fixture(3));
         assert_eq!(
             i.items(),
             vec![
                 Item::Workspace(1),
-                Item::Repos,
                 Item::Workspace(0),
                 Item::Workspace(2),
                 Item::NewWork
@@ -1938,12 +1897,12 @@ pub(crate) mod tests {
         assert_eq!(right_side_labels(&i), [">_", "Browser", "⋯"]);
     }
     #[test]
-    fn more_repos_and_terminal_states_match_iced() {
+    fn more_all_workspaces_and_terminal_states() {
         let mut i = input();
         let c = Colors::new(true);
-        assert_eq!(i.repos_label(), "Repos ▾");
-        i.repos_open = true;
-        assert_eq!(i.repos_label(), "Repos ▴");
+        assert_eq!(i.all_workspaces_label(), "All workspaces ▾");
+        i.all_workspaces_open = true;
+        assert_eq!(i.all_workspaces_label(), "All workspaces ▴");
         assert_eq!(i.more_entries(), ["Keyboard shortcuts", "Open browser"]);
         i.browser.action = Some(BrowserAction::Focus);
         i.browser.has_evidence = true;
@@ -1965,37 +1924,24 @@ pub(crate) mod tests {
         assert_eq!(i.terminal_color(c), c.green);
         i.terminal_expanded = true;
         assert_eq!(i.terminal_color(c), c.blue);
-        let machines = i.machines();
+        let actions = i.workspace_actions(true);
         assert_eq!(
-            i.repo_actions(&machines[0], true),
+            actions
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
             [
                 "Open a workspace…",
                 "Add a repo to Docs and the release…",
                 "Open a repo…",
                 "Show repos on the bar too",
-                "Show this Mac chats",
-                "Pair a phone…"
             ]
         );
-        assert!(matches!(
-            i.repo_action_outcome(&machines[0], "Open a workspace…"),
-            Some(Outcome::NewWork)
-        ));
+        assert_eq!(actions[0].1, Outcome::NewWork);
         i.repos_on_bar = true;
         assert_eq!(
-            i.repo_actions(&machines[0], true)[3],
+            i.workspace_actions(true)[3].0,
             "Keep repos in this menu only"
-        );
-        let mut remote = machines[1].clone();
-        remote.serves_phones = true;
-        assert_eq!(
-            i.repo_actions(&remote, false),
-            ["Show mac chats", "Reconnect…", "Pair a phone…"]
-        );
-        remote.connected = true;
-        assert_eq!(
-            i.repo_actions(&remote, false),
-            ["Show mac chats", "Pair a phone…"]
         );
     }
 
@@ -2036,8 +1982,8 @@ pub(crate) mod tests {
                     Rc::new(move |change, _, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             match change.menu {
-                                Menu::Repos => {
-                                    this.input.repos_open = change.open;
+                                Menu::AllWorkspaces => {
+                                    this.input.all_workspaces_open = change.open;
                                     if change.open {
                                         this.input.more_open = false;
                                     }
@@ -2045,7 +1991,7 @@ pub(crate) mod tests {
                                 Menu::More => {
                                     this.input.more_open = change.open;
                                     if change.open {
-                                        this.input.repos_open = false;
+                                        this.input.all_workspaces_open = false;
                                     }
                                 }
                             }
@@ -2105,8 +2051,9 @@ pub(crate) mod tests {
         cx.update(gpui_component::init);
         let mut input = input();
         input.workspaces = (1..=30)
-            .map(|id| workspace(id, "A long workspace name", "local", true, false))
+            .map(|id| workspace(id, "A long workspace name", "local", id <= 5, false))
             .collect();
+        input.repos_on_bar = true;
         input.ready_count = 2;
         input.parked_count = 16;
         let (_, cx) = cx.add_window_view(|_, cx| View {
@@ -2119,11 +2066,15 @@ pub(crate) mod tests {
         draw(cx);
         let chip_width = cx.debug_bounds("pstrip-workspace-1").unwrap().size.width;
         let ready_width = cx.debug_bounds("pstrip-ready").unwrap().size.width;
+        let last_work = cx.debug_bounds("pstrip-workspace-5").unwrap();
+        let first_folder = cx.debug_bounds("pstrip-workspace-6").unwrap();
+        assert_eq!(first_folder.left() - last_work.right(), px(1.));
         for width in [320., 640., 1400.] {
             cx.simulate_resize(gpui::size(px(width), px(800.)));
             draw(cx);
             let bar = cx.debug_bounds("pstrip-workspace-bar").unwrap();
             let scroll = cx.debug_bounds("pstrip-workspace-scroll").unwrap();
+            let all = cx.debug_bounds("pstrip-all-workspaces").unwrap();
             let ready = cx.debug_bounds("pstrip-ready").unwrap();
             let terminal = cx.debug_bounds("pstrip-terminal").unwrap();
             let browser = cx.debug_bounds("pstrip-browser").unwrap();
@@ -2132,7 +2083,7 @@ pub(crate) mod tests {
                 chip_width
             );
             assert_eq!(ready.size.width, ready_width);
-            assert!(scroll.right() <= ready.left());
+            assert!(scroll.right() <= all.left() && all.right() <= ready.left());
             assert!(ready.left() >= bar.left() && browser.right() <= bar.right());
             let terminal_before = terminal;
             cx.simulate_event(gpui::ScrollEvent {
@@ -2144,11 +2095,75 @@ pub(crate) mod tests {
             });
             draw(cx);
             let plus = cx.debug_bounds("pstrip-new-work").unwrap();
-            assert!(plus.left() >= scroll.left() && plus.right() <= scroll.right());
+            assert!(
+                plus.left() >= scroll.left() && plus.right() <= scroll.right(),
+                "at width {width}: + {plus:?}, scroll {scroll:?}, All workspaces {all:?}"
+            );
+            assert_eq!(cx.debug_bounds("pstrip-all-workspaces").unwrap(), all);
             assert_eq!(cx.debug_bounds("pstrip-terminal").unwrap(), terminal_before);
             assert!(cx.debug_bounds("pstrip-more").is_some());
         }
     }
+    #[gpui::test]
+    fn only_non_local_unconnected_machines_show_status_pills(cx: &mut TestAppContext) {
+        let _test_app = crate::test_app::Cleanup::new(cx);
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
+        let events = Rc::new(RefCell::new(vec![]));
+        let mut input = input();
+        let mut local = Machine::local();
+        local.connected = false;
+        input.repo_machines = vec![
+            local,
+            Machine {
+                key: "agent:mac".into(),
+                name: "Mac".into(),
+                status: Some(News {
+                    label: "connected".into(),
+                    color: 0,
+                }),
+                connected: true,
+                serves_phones: true,
+            },
+            Machine {
+                key: "agent:mini".into(),
+                name: "Mini".into(),
+                status: Some(News {
+                    label: "unreachable".into(),
+                    color: 0,
+                }),
+                connected: false,
+                serves_phones: false,
+            },
+            Machine {
+                key: "ssh:legacy".into(),
+                name: "Legacy".into(),
+                status: None,
+                connected: false,
+                serves_phones: false,
+            },
+        ];
+        let (_, cx) = cx.add_window_view(|_, cx| View {
+            input,
+            events: events.clone(),
+            notices: Rc::new(RefCell::new(vec![])),
+            focus: cx.focus_handle(),
+        });
+        cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+        draw(cx);
+        let scroll = cx.debug_bounds("pstrip-workspace-scroll").unwrap();
+        let mini = cx.debug_bounds("pstrip-machine-status-agent:mini").unwrap();
+        let legacy = cx.debug_bounds("pstrip-machine-status-ssh:legacy").unwrap();
+        let all = cx.debug_bounds("pstrip-all-workspaces").unwrap();
+        assert!(scroll.right() <= mini.left() && legacy.right() <= all.left());
+        assert!(cx.debug_bounds("pstrip-machine-status-local").is_none());
+        assert!(cx.debug_bounds("pstrip-machine-status-agent:mac").is_none());
+        click(cx, "pstrip-machine-status-ssh:legacy");
+        assert!(events.borrow().is_empty());
+        click(cx, "pstrip-machine-status-agent:mini");
+        assert_eq!(*events.borrow(), [Outcome::Reconnect("agent:mini".into())]);
+    }
+
     #[gpui::test]
     fn every_bar_control_emits_typed_outcome(cx: &mut TestAppContext) {
         let _test_app = crate::test_app::Cleanup::new(cx);
@@ -2186,7 +2201,7 @@ pub(crate) mod tests {
             "pstrip-attention-1",
             "pstrip-wake-1",
             "pstrip-pr-news-1",
-            "pstrip-repos-news",
+            "pstrip-all-workspaces-news",
         ] {
             assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
         }
@@ -2218,8 +2233,8 @@ pub(crate) mod tests {
             ]
         );
         assert!(cx.debug_bounds("pstrip-more").is_some());
-        click(cx, "pstrip-repos");
-        assert!(cx.debug_bounds("pstrip-repos-list").is_some());
+        click(cx, "pstrip-all-workspaces");
+        assert!(cx.debug_bounds("pstrip-all-workspaces-list").is_some());
         click(cx, "pstrip-repo-1");
         assert_eq!(
             events.borrow().last(),
@@ -2241,7 +2256,7 @@ pub(crate) mod tests {
             "pstrip-attention-1",
             "pstrip-wake-1",
             "pstrip-pr-news-1",
-            "pstrip-repos-news",
+            "pstrip-all-workspaces-news",
         ] {
             assert!(
                 cx.debug_bounds(selector).is_none(),
@@ -2262,8 +2277,8 @@ pub(crate) mod tests {
         click(cx, "pstrip-browser");
         assert_eq!(*events.borrow(), [Outcome::Browser(BrowserAction::Focus)]);
         assert!(cx.debug_bounds("pstrip-more").is_some());
-        click(cx, "pstrip-repos");
-        assert!(cx.debug_bounds("pstrip-repos-list").is_some());
+        click(cx, "pstrip-all-workspaces");
+        assert!(cx.debug_bounds("pstrip-all-workspaces-list").is_some());
         click(cx, "pstrip-repo-1");
         assert_eq!(
             events.borrow().last(),

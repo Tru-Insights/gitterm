@@ -363,7 +363,11 @@ fn every_menu_action() -> Vec<Box<dyn gpui::Action>> {
     fn items(menu: &gpui::Menu, into: &mut Vec<Box<dyn gpui::Action>>) {
         for item in &menu.items {
             match item {
-                gpui::MenuItem::Action { action, .. } => into.push(action.boxed_clone()),
+                gpui::MenuItem::Action {
+                    action,
+                    disabled: false,
+                    ..
+                } => into.push(action.boxed_clone()),
                 gpui::MenuItem::Submenu(menu) => items(menu, into),
                 _ => {}
             }
@@ -400,7 +404,10 @@ fn modal_allowances_are_iceds_menu_bar_and_own_keys() {
             }
         }
     }
-    for item in menus() {
+    for item in menus()
+        .into_iter()
+        .filter(|menu| menu.name.as_ref() != "Machines")
+    {
         names(&item, &mut menu);
     }
     assert_eq!(
