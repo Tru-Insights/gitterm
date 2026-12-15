@@ -102,6 +102,9 @@ fn launch_agent(
     root: &Path,
     address: SocketAddr,
 ) -> (TestAgent, RemoteAgentBackend) {
+    // The catalog refuses aliased legacy paths, and macOS temp dirs sit
+    // behind the /var and /tmp symlinks.
+    let root = &root.canonicalize().unwrap();
     let desktop = root.join("desktop");
     let config = root.join("agent");
     std::fs::create_dir(&desktop).unwrap();
