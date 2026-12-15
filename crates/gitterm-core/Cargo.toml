@@ -88,3 +88,7 @@ hyper = { version = "0.14", features = ["client", "http1", "tcp"] }
 [[test]]
 name = "codex_trust"
 required-features = ["codex-trust"]
+
+[[test]]
+name = "historical_workspaces"
+required-features = ["runtime"]

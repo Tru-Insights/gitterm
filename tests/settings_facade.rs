@@ -14,6 +14,25 @@ mod theme {
 #[path = "support/iced_named_work.rs"]
 mod iced_named_work;
 
+#[path = "../crates/gitterm-core/tests/support/ordered_json.rs"]
+mod ordered_json;
+
+/// Stage 2(c) C3, temporary: the core goldens under
+/// tests/fixtures/core/persistence/iced-saved are this Iced DTO output.
+/// `GITTERM_V6_WRITE_ICED_GOLDENS=1` rewrites them. C4 deletes this file.
+fn iced_golden(name: &str, iced: &[u8]) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/core/persistence/iced-saved")
+        .join(name);
+    if std::env::var_os("GITTERM_V6_WRITE_ICED_GOLDENS").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, iced).unwrap();
+    }
+    let golden = std::fs::read(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
+    assert_eq!(golden.len(), iced.len(), "{name}: length");
+    ordered_json::assert_same_json(iced, &golden, name);
+}
+
 #[test]
 fn named_work_workspace_bytes_and_roots_are_pinned() {
     let old =
@@ -66,11 +85,18 @@ fn named_work_workspace_bytes_and_roots_are_pinned() {
 
 #[test]
 fn core_workspace_dtos_preserve_iced_serialized_bytes() {
-    for input in [
-        include_str!("fixtures/core/persistence/old.workspaces.json"),
-        include_str!("fixtures/core/persistence/new.workspaces.json"),
+    for (input, saved) in [
+        (
+            include_str!("fixtures/core/persistence/old.workspaces.json"),
+            "old.compact.json",
+        ),
+        (
+            include_str!("fixtures/core/persistence/new.workspaces.json"),
+            "new.compact.json",
+        ),
     ] {
         let iced: config::WorkspacesFile = serde_json::from_str(input).unwrap();
+        iced_golden(saved, &serde_json::to_vec(&iced).unwrap());
         let mut core: gitterm_core::workspace_config::WorkspacesFile =
             serde_json::from_str(input).unwrap();
         assert_eq!(
@@ -119,6 +145,7 @@ fn shared_park_helpers_preserve_iced_bytes_and_cross_read_both_hosts() {
     expected.active = false;
     expected.parked = Some(info.clone());
     let actual = park::parked_config(iced, info);
+    iced_golden("park.parked.json", &serde_json::to_vec(&expected).unwrap());
     assert_eq!(
         serde_json::to_vec(&actual).unwrap(),
         serde_json::to_vec(&expected).unwrap()
@@ -126,12 +153,17 @@ fn shared_park_helpers_preserve_iced_bytes_and_cross_read_both_hosts() {
     let mut configs = vec![actual];
     assert!(park::finish_parked(&mut configs, &key, "done-stamp".into()));
     expected.done_at = Some("done-stamp".into());
+    iced_golden("park.done.json", &serde_json::to_vec(&expected).unwrap());
     assert_eq!(
         serde_json::to_vec(&configs[0]).unwrap(),
         serde_json::to_vec(&expected).unwrap()
     );
     assert!(park::reopen_done(&mut configs, &key));
     expected.done_at = None;
+    iced_golden(
+        "park.reopened.json",
+        &serde_json::to_vec(&expected).unwrap(),
+    );
     assert_eq!(
         serde_json::to_vec(&configs[0]).unwrap(),
         serde_json::to_vec(&expected).unwrap()
@@ -196,6 +228,18 @@ fn workspace_settings_legacy_remote_saved_bytes_match_iced_runtime_sequence() {
         assert_eq!(
             std::fs::read(root.path().join("workspaces.json")).unwrap(),
             serde_json::to_vec_pretty(&iced).unwrap()
+        );
+        let name = if value.is_some() {
+            "remote-env.set.pretty.json"
+        } else {
+            "remote-env.removed.pretty.json"
+        };
+        let bytes = String::from_utf8(serde_json::to_vec_pretty(&iced).unwrap()).unwrap();
+        iced_golden(
+            name,
+            bytes
+                .replace(&root.path().display().to_string(), "@ROOT@")
+                .as_bytes(),
         );
     }
     assert_eq!(iced.workspaces[0].env["KEY"], "old");

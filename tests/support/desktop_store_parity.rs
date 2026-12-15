@@ -68,6 +68,7 @@ fn core_file(store: &DesktopStore) -> WorkspacesFile {
 fn write_iced(root: &Path) -> (Vec<u8>, Vec<u8>) {
     let iced: config::WorkspacesFile = serde_json::from_value(fixture()).unwrap();
     let workspaces = serde_json::to_vec_pretty(&iced).unwrap();
+    super::iced_golden("complete.pretty.json", &workspaces);
     let iced: config::Config =
         serde_json::from_str(include_str!("../fixtures/stage45/settings/full.input.json")).unwrap();
     let settings = serde_json::to_vec_pretty(&iced).unwrap();
@@ -201,6 +202,10 @@ fn normalization_is_explicit_and_matches_iced_without_filtering_or_reordering() 
     let (bytes, _) = write_iced(temp.path());
     let mut iced: config::WorkspacesFile = serde_json::from_slice(&bytes).unwrap();
     iced.normalize_repos();
+    super::iced_golden(
+        "complete.normalized.pretty.json",
+        &serde_json::to_vec_pretty(&iced).unwrap(),
+    );
     let owner = DesktopStore::open(temp.path()).unwrap();
     let raw = core_file(&owner);
     assert!(raw.workspaces[2].home.is_none());
@@ -260,6 +265,10 @@ fn unknown_fields_survive_live_mutation_and_no_gpui_fields_appear() {
     let mut expected = serde_json::to_value(iced).unwrap();
     expected["future_top"] = json!("unknown");
     assert_eq!(saved, expected);
+    super::iced_golden(
+        "complete.unknown.json",
+        &serde_json::to_vec_pretty(&expected).unwrap(),
+    );
 }
 
 #[test]
@@ -301,6 +310,10 @@ fn tru274_live_local_sessions_and_selection_match_actual_iced_dto_bytes() {
     })).unwrap();
     let path = temp.path().join("workspaces.json");
     std::fs::write(&path, serde_json::to_vec_pretty(&iced).unwrap()).unwrap();
+    super::iced_golden(
+        "tru274.initial.pretty.json",
+        &serde_json::to_vec_pretty(&iced).unwrap(),
+    );
     let store = DesktopStore::open(temp.path()).unwrap();
     let target = WorkspaceTarget::of(&iced.workspaces[0]);
     let tab = WorkspaceTabConfig::from_terminal(
@@ -333,6 +346,10 @@ fn tru274_live_local_sessions_and_selection_match_actual_iced_dto_bytes() {
         std::fs::read(&path).unwrap(),
         serde_json::to_vec_pretty(&iced).unwrap()
     );
+    super::iced_golden(
+        "tru274.tabs.pretty.json",
+        &serde_json::to_vec_pretty(&iced).unwrap(),
+    );
     let target = WorkspaceTarget::of(&iced.workspaces[0]);
     store
         .try_edit_workspaces(move |file| {
@@ -359,6 +376,10 @@ fn tru274_live_local_sessions_and_selection_match_actual_iced_dto_bytes() {
         std::fs::read(&path).unwrap(),
         serde_json::to_vec_pretty(&iced).unwrap()
     );
+    super::iced_golden(
+        "tru274.bottom.pretty.json",
+        &serde_json::to_vec_pretty(&iced).unwrap(),
+    );
     let target = WorkspaceTarget::of(&iced.workspaces[1]);
     store
         .try_edit_workspaces(move |file| {
@@ -370,5 +391,9 @@ fn tru274_live_local_sessions_and_selection_match_actual_iced_dto_bytes() {
     assert_eq!(
         std::fs::read(&path).unwrap(),
         serde_json::to_vec_pretty(&iced).unwrap()
+    );
+    super::iced_golden(
+        "tru274.select.pretty.json",
+        &serde_json::to_vec_pretty(&iced).unwrap(),
     );
 }

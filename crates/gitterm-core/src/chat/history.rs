@@ -928,6 +928,65 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // Moved from the root chat_page tests when the Iced chat tab went (stage 2(c)).
+    #[test]
+    fn user_prompt_payload_classifies_only_footer_marked_deliveries_for_cards() {
+        let delivery = format!(
+            "{DELIVERY_SOURCE_LINE}\nWorker reports done: TRU-235\nDetails\nFull record: delegation_get d-7"
+        );
+        let payload = user_prompt_payload(&delivery);
+        assert_eq!(
+            payload["delivery"]["header"],
+            "Worker reports done: TRU-235"
+        );
+        assert_eq!(payload["delivery"]["delegation_id"], "d-7");
+        assert_eq!(
+            payload["delivery"]["body"],
+            "Details\nFull record: delegation_get d-7"
+        );
+        assert!(
+            user_prompt_payload("Please explain delegation_get in this paragraph")
+                .get("delivery")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn history_payloads_wrap_events_and_stamp_subagent_starts() {
+        let entries = vec![
+            TimedEntry {
+                at: Some("2026-10-19T12:00:00Z".into()),
+                entry: TranscriptEntry::UserPrompt("hi".into()),
+            },
+            TimedEntry {
+                at: Some("2026-10-19T12:00:01Z".into()),
+                entry: TranscriptEntry::Harness(HarnessEvent::SubagentEvent {
+                    parent_tool_use_id: "toolu_a".into(),
+                    event: Box::new(HarnessEvent::TurnStarted {
+                        session_id: None,
+                        model: None,
+                    }),
+                }),
+            },
+            TimedEntry {
+                at: None,
+                entry: TranscriptEntry::Harness(HarnessEvent::TextDelta("ok".into())),
+            },
+        ];
+        let payloads = history_payloads(entries);
+        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads[0], user_prompt_payload("hi"));
+        assert_eq!(payloads[1]["kind"], "harness");
+        assert_eq!(payloads[1]["event"]["type"], "subagent_event");
+        assert_eq!(payloads[2]["kind"], "subagent_started_at");
+        assert_eq!(payloads[2]["id"], "toolu_a");
+        assert_eq!(payloads[2]["at_ms"], 1_792_411_201_000_i64);
+        assert_eq!(
+            payloads[3],
+            json!({"kind": "harness", "event": {"type": "text_delta", "data": "ok"}})
+        );
+    }
+
     #[test]
     fn visual_reply_survives_transcript_and_serde_without_output_truncation() {
         let html = format!("<h1>{}</h1>", "é".repeat(100_000));
