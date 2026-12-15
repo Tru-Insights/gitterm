@@ -45,6 +45,9 @@ async fn managed_ptys_keep_the_provider_under_serve_across_detach() {
         )
         .unwrap();
         let root = root.path().canonicalize().unwrap();
+        // Activation runs in this process; where netstat is empty the lsof
+        // fallback must see this process listening.
+        let _listening = TcpListener::bind("127.0.0.1:0").unwrap();
         activate(
             &ImportPaths {
                 source: desktop.canonicalize().unwrap(),
@@ -82,8 +85,9 @@ exit 7
     fs::write(
         agent.join("config.json"),
         serde_json::json!({
+            "phone_addr": "off",
             "task_mcp_bind_addr": task_mcp.local_addr().unwrap().to_string(),
-            "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string()
+            "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string(),
         })
         .to_string(),
     )

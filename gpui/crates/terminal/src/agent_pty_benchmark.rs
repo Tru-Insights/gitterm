@@ -102,6 +102,9 @@ fn launch_agent(
     root: &Path,
     address: SocketAddr,
 ) -> (TestAgent, RemoteAgentBackend) {
+    // The catalog refuses aliased legacy paths, and macOS temp dirs sit
+    // behind the /var and /tmp symlinks.
+    let root = &root.canonicalize().unwrap();
     let desktop = root.join("desktop");
     let config = root.join("agent");
     std::fs::create_dir(&desktop).unwrap();
@@ -112,6 +115,7 @@ fn launch_agent(
     let browser_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
     std::fs::write(
         config.join("config.json"),
+        // Loopback socket addresses need no JSON escaping.
         format!(
             r#"{{"phone_addr":"off","task_mcp_bind_addr":"{}","browser_mcp_bind_addr":"{}"}}"#,
             task_mcp.local_addr().unwrap(),
