@@ -1,5 +1,5 @@
 //! Stage 2(c) guard: the Iced runtime stays deleted. The last Iced commit
-//! is tagged `v6-iced-final` (see BUILD.md); build the legacy desktop from
+//! is tagged `iced-final-v6` (see BUILD.md); build the legacy desktop from
 //! there, never from this tree.
 //!
 //! Untouched on purpose: the package name `gitterm-v6` (the agent binary is
@@ -15,22 +15,41 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// `[[bin]]` targets other than the agent.
+/// Binaries other than the agent: `[[bin]]` targets, and Cargo's binary
+/// auto-discovery (`src/main.rs`, `src/bin/*`) unless `autobins = false`.
 fn extra_bins(manifest: &str) -> Vec<String> {
     let manifest: toml::Value = manifest.parse().unwrap();
-    manifest
-        .get("bin")
-        .and_then(|bins| bins.as_array())
+    let autobins = manifest
+        .get("package")
+        .and_then(|p| p.get("autobins"))
+        .and_then(|a| a.as_bool())
+        .unwrap_or(true);
+    let mut extra: Vec<String> = autobins
+        .then(|| "package.autobins is not false".to_owned())
         .into_iter()
-        .flatten()
-        .filter_map(|bin| bin.get("name").and_then(|name| name.as_str()))
-        .filter(|name| *name != "gitterm-v6-agent")
-        .map(str::to_owned)
-        .collect()
+        .collect();
+    extra.extend(
+        manifest
+            .get("bin")
+            .and_then(|bins| bins.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|bin| bin.get("name").and_then(|name| name.as_str()))
+            .filter(|name| *name != "gitterm-v6-agent")
+            .map(str::to_owned),
+    );
+    extra
 }
 
+/// The Iced crates (`iced`, `iced_core`, `iced_widget`, ...) and the
+/// `iced_term` fork all spell `iced_` with an underscore. crates.io treats `-`
+/// and `_` as one name, so `iced-x86` and the like can never also be an
+/// `iced_` crate: matching the underscore leaves them alone.
 fn is_iced(name: &str) -> bool {
-    name == "iced" || name.starts_with("iced_") || name.starts_with("iced-")
+    name == "iced"
+        || name
+            .strip_prefix("iced_")
+            .is_some_and(|rest| !rest.is_empty())
 }
 
 /// Iced dependencies in any dependency table, target-specific ones included,
@@ -80,14 +99,25 @@ fn iced_in_lockfile(lock: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `line` passes `--bin gitterm-v6` to Cargo, in any spelling
+/// (`--bin gitterm-v6`, `--bin=gitterm-v6`, `--bin "gitterm-v6"`). The agent,
+/// `--bin gitterm-v6-agent`, does not count.
+fn builds_iced_bin(line: &str) -> bool {
+    line.match_indices("--bin").any(|(at, m)| {
+        let rest = &line[at + m.len()..];
+        let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        let rest = rest.trim_start_matches(['"', '\'']);
+        rest.strip_prefix("gitterm-v6").is_some_and(|after| {
+            !after.starts_with(|c: char| c == '-' || c == '_' || c.is_alphanumeric())
+        })
+    })
+}
+
 /// Lines that build or ship the Iced binary, or fetch its terminal fork.
 fn iced_in_text(text: &str) -> Vec<String> {
     text.lines()
         .filter(|line| {
-            let bin = line.match_indices("--bin gitterm-v6").any(|(at, m)| {
-                // `--bin gitterm-v6-agent` is the agent.
-                !line[at + m.len()..].starts_with(|c: char| c == '-' || c.is_alphanumeric())
-            });
+            let bin = builds_iced_bin(line);
             let binary_name = line
                 .trim_start()
                 .strip_prefix("binary_name:")
@@ -187,6 +217,7 @@ path = "src/bin/gitterm-agent/main.rs"
 iced = "0.14"
 renamed = { package = "iced_widget", version = "0.14" }
 serde = "1"
+iced-x86 = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 iced_term = { path = "../iced_term_fork" }
@@ -194,7 +225,14 @@ iced_term = { path = "../iced_term_fork" }
 [features]
 legacy-iced-host = ["runtime"]
 "#;
-    assert_eq!(extra_bins(manifest), ["gitterm-v6"]);
+    assert_eq!(
+        extra_bins(manifest),
+        ["package.autobins is not false", "gitterm-v6"]
+    );
+    assert_eq!(
+        extra_bins("[package]\nautobins = false\n[[bin]]\nname = \"gitterm-v6-agent\"\n"),
+        Vec::<String>::new()
+    );
     let mut found = iced_in_manifest(manifest);
     found.sort();
     assert_eq!(
@@ -202,12 +240,15 @@ legacy-iced-host = ["runtime"]
         ["feature legacy-iced-host", "iced", "iced_term", "renamed"]
     );
     assert_eq!(
-        iced_in_lockfile("[[package]]\nname = \"iced_core\"\nversion = \"0.14.0\"\n\n[[package]]\nname = \"serde\"\n"),
+        iced_in_lockfile("[[package]]\nname = \"iced_core\"\nversion = \"0.14.0\"\n\n[[package]]\nname = \"iced-x86\"\n\n[[package]]\nname = \"serde\"\n"),
         ["iced_core"]
     );
     for line in [
         "run: cargo build --release --bin gitterm-v6 --features stt",
         "run: cargo build --release --bin gitterm-v6",
+        "run: cargo build --release --bin=gitterm-v6",
+        r#"run: cargo build --release --bin "gitterm-v6" --features stt"#,
+        "run: cargo build --release --bin 'gitterm-v6'",
         "            binary_name: gitterm-v6.exe",
         "            binary_name: gitterm-v6",
         "git clone https://github.com/Tru-Insights/iced_term.git ../iced_term_fork",
@@ -219,6 +260,8 @@ legacy-iced-host = ["runtime"]
         "scripts/cargo.sh build --locked --bin gitterm-v6-agent",
         r#"Some("gitterm-v6" | "gitterm-v6-bin" | "GitTerm V6")"#,
         "binary_name: gitterm-v6-agent",
+        "cargo build --bin=gitterm-v6-agent",
+        r#"cargo build --bin "gitterm-v6-agent""#,
     ] {
         assert_eq!(iced_in_text(line), Vec::<String>::new(), "{line}");
     }

@@ -4,6 +4,9 @@ version = "6.0.0"
 edition = "2021"
 default-run = "gitterm-v6-agent"
 description = "GitTerm agent"
+# Only the [[bin]] targets below build; a stray src/main.rs or src/bin file
+# does not become a binary (tests/no_iced_runtime.rs checks this).
+autobins = false
 
 [workspace]
 members = ["crates/gitterm-core", "crates/gitterm-browser", "crates/gitterm-mobile"]
