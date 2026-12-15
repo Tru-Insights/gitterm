@@ -233,6 +233,7 @@ pub struct Shell {
     codex_limits_task: Option<gpui::Task<()>>,
     /// Where usage sources are read from; tests point it at a fixture.
     usage_home: Option<std::path::PathBuf>,
+    usage_settings_root: Option<std::path::PathBuf>,
     run_sidebar_subscriptions: HashMap<WorkspaceId, Subscription>,
     workspaces: Vec<WorkspaceDock>,
     owner: Entity<WorkspaceOwner>,
@@ -862,6 +863,7 @@ impl Shell {
             usage_scan_task: None,
             codex_limits_task: None,
             usage_home: None,
+            usage_settings_root: cfg!(test).then(|| config_dir.to_path_buf()),
             run_sidebar_subscriptions: HashMap::new(),
             workspaces,
             owner,
@@ -5775,6 +5777,12 @@ impl Shell {
             .expect("native chat action is registered");
         window.dispatch_action(action, cx);
     }
+    fn usage_settings_root(&self) -> Result<std::path::PathBuf> {
+        self.usage_settings_root
+            .clone()
+            .map_or_else(workspace_config::iced_config_dir, Ok)
+    }
+
     fn request_usage_scan(&mut self, cx: &mut Context<Self>) {
         if self.usage_input.scanning {
             return;
@@ -5786,10 +5794,16 @@ impl Shell {
         };
         let sources = gitterm_core::usage::UsageSources::under(&home);
         let window = self.usage_input.window;
-        let usage_config = serde_json::from_value::<gitterm_core::usage::UsageConfig>(
-            workspace_config::load_iced_settings().usage,
-        )
-        .unwrap_or_default();
+        let usage_config = self
+            .usage_settings_root()
+            .ok()
+            .and_then(|root| {
+                serde_json::from_value::<gitterm_core::usage::UsageConfig>(
+                    workspace_config::load_iced_settings_from(&root).usage,
+                )
+                .ok()
+            })
+            .unwrap_or_default();
         let pricing = gitterm_core::usage::Pricing::with_overrides(&usage_config);
         let mut cache = std::mem::take(&mut self.usage_cache);
         self.usage_input.scanning = true;
@@ -6889,14 +6903,10 @@ fn open_shell(
     cx.set_global(barrier);
     cx.set_global(app_shutdown);
     preview.release_on_quit(cx);
-    if live_services.is_some() {
+    if let Some(services) = &live_services {
         let connect = connect_form::LiveConnectRoot::with_source(
             host_lock.clone(),
-            live_services
-                .as_ref()
-                .expect("Live services")
-                .state_root()
-                .to_path_buf(),
+            services.state_root().to_path_buf(),
         );
         let draining = connect.clone();
         cx.global::<lifetime::Barrier>()

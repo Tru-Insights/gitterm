@@ -80,6 +80,7 @@ fn task(id: &str, lifecycle: TaskLifecycle) -> TaskRecord {
             state,
             started_at: task.created_at.clone(),
             ended_at: None,
+            extra: Default::default(),
             session_ref: None,
             failure: None,
         });
@@ -92,6 +93,54 @@ fn with_worktree(mut task: TaskRecord, path: PathBuf) -> TaskRecord {
     task.worktree.state = TaskWorktreeState::Ready;
     task.worktree.path = Some(path);
     task
+}
+
+#[test]
+fn recovery_preserves_review_access_and_resumes_the_interrupted_worker() {
+    use gitterm_core::tasks::{WorkerRecoveryFence, WorkerRecoveryReason};
+
+    let mut task = with_worktree(task("recovery", TaskLifecycle::Interrupted), DIR.into());
+    let session = |id: &str, conversation: &str| {
+        serde_json::from_value(serde_json::json!({
+            "task_session_id":id,"label":"Fixture","created_at":"t1","updated_at":"t1",
+            "conversation":{"backend":"claude","session_id":conversation}
+        }))
+        .unwrap()
+    };
+    task.sessions = vec![
+        session("interrupted", "worker-chat"),
+        session("sibling", "sibling-chat"),
+    ];
+    task.sessions[0].worker = Some(Box::new(gitterm_core::tasks::WorkerSessionFacts {
+        guarded: true,
+        exit: Some(gitterm_core::tasks::WorkerExitDisposition::Interrupted),
+        ..Default::default()
+    }));
+    task.attempts.push(TaskExecutionAttempt {
+        attempt_id: "interrupted-attempt".into(),
+        executor: ExecutorTarget::Local,
+        harness: None,
+        state: AttemptState::Interrupted,
+        started_at: "t1".into(),
+        ended_at: Some("t2".into()),
+        session_ref: Some("interrupted".into()),
+        failure: None,
+        extra: Default::default(),
+    });
+    let inputs = inputs(&[]);
+    assert_eq!(state_line(&task, &inputs), "Interrupted · agent restarted");
+    assert!(verbs(&task, &inputs).contains(&Verb::Resume));
+    assert_eq!(latest_conversation(&task), Some("worker-chat"));
+
+    task.worker_recovery_fences.push(WorkerRecoveryFence {
+        session_id: Some("sibling".into()),
+        delegation_id: None,
+        reason: WorkerRecoveryReason::MissingIdentity,
+    });
+    let actions = verbs(&task, &inputs);
+    assert_eq!(state_line(&task, &inputs), "Recovery required");
+    assert!(!actions.contains(&Verb::Resume));
+    assert!(actions.contains(&Verb::ReviewChanges));
 }
 
 fn with_issue(mut task: TaskRecord) -> TaskRecord {
@@ -812,6 +861,8 @@ fn rail_state_label_reads_open_sessions() {
         harness: None,
         conversation: None,
         objective_delivery: delivery,
+        worker: None,
+        extra: Default::default(),
         launch_identity: None,
         created_at: ready.created_at.clone(),
         updated_at: ready.created_at.clone(),

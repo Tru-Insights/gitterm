@@ -131,6 +131,14 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     );
     dict.insert("KeepAlive".into(), true.into());
     dict.insert("RunAtLoad".into(), true.into());
+    // launchd's default soft limit of 256 descriptors is too low for a host
+    // of many PTY sessions, chats and workers; the hard limit stays launchd's.
+    let mut soft_limits = plist::Dictionary::new();
+    soft_limits.insert(
+        "NumberOfFiles".into(),
+        plist::Value::Integer(AGENT_SOFT_FILE_LIMIT.into()),
+    );
+    dict.insert("SoftResourceLimits".into(), soft_limits.into());
     // launchd's default PATH omits common Claude/worker locations.
     let mut env = plist::Dictionary::new();
     env.insert("HOME".into(), home.to_string_lossy().to_string().into());
@@ -183,6 +191,7 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
 }
 
 const BOOTSTRAP_ATTEMPTS: u32 = 5;
+const AGENT_SOFT_FILE_LIMIT: u64 = 4096;
 
 fn require_success(success: bool, operation: &str) -> Result<()> {
     if success {
@@ -619,6 +628,11 @@ mod tests {
         assert_eq!(dict["Label"].as_string(), Some(AGENT_SERVICE_LABEL));
         assert_eq!(dict["KeepAlive"].as_boolean(), Some(true));
         assert_eq!(dict["RunAtLoad"].as_boolean(), Some(true));
+        assert_eq!(
+            dict["SoftResourceLimits"].as_dictionary().unwrap()["NumberOfFiles"]
+                .as_unsigned_integer(),
+            Some(4096)
+        );
         let args = dict["ProgramArguments"].as_array().unwrap();
         assert_eq!(args.len(), 2);
         assert_eq!(args[1].as_string(), Some("serve"));

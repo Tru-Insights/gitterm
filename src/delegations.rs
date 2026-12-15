@@ -150,6 +150,8 @@ mod tests {
             harness: None,
             conversation: None,
             objective_delivery: crate::tasks::ObjectiveDeliveryState::Delivered,
+            worker: None,
+            extra: Default::default(),
             launch_identity: None,
             created_at: "t".to_string(),
             updated_at: "t".to_string(),

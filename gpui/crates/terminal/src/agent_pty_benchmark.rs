@@ -87,6 +87,16 @@ fn free_address() -> SocketAddr {
         .unwrap()
 }
 
+#[cfg(test)]
+#[cfg(target_os = "macos")]
+fn seed_catalog_source(desktop: &Path) {
+    std::fs::write(
+        desktop.join("workspaces.json"),
+        r#"{"active_workspace":0,"workspaces":[]}"#,
+    )
+    .unwrap();
+}
+
 fn launch_agent(
     executable: &Path,
     root: &Path,
@@ -96,23 +106,31 @@ fn launch_agent(
     let config = root.join("agent");
     std::fs::create_dir(&desktop).unwrap();
     std::fs::create_dir(&config).unwrap();
+    #[cfg(target_os = "macos")]
+    seed_catalog_source(&desktop);
+    let task_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let browser_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(
+        config.join("config.json"),
+        format!(
+            r#"{{"phone_addr":"off","task_mcp_bind_addr":"{}","browser_mcp_bind_addr":"{}"}}"#,
+            task_mcp.local_addr().unwrap(),
+            browser_mcp.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
     let token = config.join("token");
     std::fs::write(&token, "disposable-pty-benchmark-token").unwrap();
     std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    drop((task_mcp, browser_mcp));
     let child = Command::new(executable)
-        .args([
-            "serve",
-            "--addr",
-            &address.to_string(),
-            "--phone-addr",
-            "off",
-        ])
+        .args(["serve", "--addr", &address.to_string()])
         .env_clear()
         .env("HOME", root)
         .env("TMPDIR", root)
         .env("PATH", "/usr/bin:/bin")
-        .env("GITTERM_V6_CONFIG_DIR", desktop)
-        .env("GITTERM_V6_AGENT_CONFIG_DIR", config)
+        .env("GITTERM_V6_CONFIG_DIR", &desktop)
+        .env("GITTERM_V6_AGENT_CONFIG_DIR", &config)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -140,6 +158,23 @@ fn launch_agent(
         );
         runtime.block_on(backend.handshake()).is_ok()
     });
+    #[cfg(target_os = "macos")]
+    {
+        let mut owner = backend.config().clone();
+        let owner_token = config.join(gitterm_core::remote::catalog::OWNER_TOKEN_FILE);
+        owner.token_ref = format!("file:{}", owner_token.display());
+        let owner = RemoteAgentBackend::new(owner, resolve_token_ref, "pty-benchmark");
+        let source = desktop.canonicalize().unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                owner.activate_catalog(source.to_str().unwrap().into(), false, false, None),
+            )
+            .await
+            .expect("terminal fixture catalog activation timed out")
+            .expect("activate terminal fixture catalog");
+        });
+    }
     (agent, backend)
 }
 

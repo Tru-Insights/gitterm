@@ -603,7 +603,7 @@ pub fn launch_add_dirs(command: &str) -> Result<Vec<PathBuf>, String> {
 /// `command` split as a POSIX shell would, when it is only words of plain
 /// characters, backslash escapes, single-quoted text and double-quoted
 /// text with nothing the shell expands; any other shell syntax is an error.
-fn plain_shell_words(command: &str) -> Result<Vec<String>, String> {
+pub(crate) fn plain_shell_words(command: &str) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut chars = command.chars();

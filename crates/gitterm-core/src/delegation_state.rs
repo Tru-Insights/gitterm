@@ -526,7 +526,7 @@ impl State {
                 held.retain(|send| {
                     delegations.iter().any(|d| {
                         d.delegation_id == send.delegation_id
-                            && d.status.is_sendable()
+                            && d.is_sendable()
                             && !d.is_delivered()
                     })
                 });

@@ -24,8 +24,26 @@ const AGENT_NAME_ENV: &str = "GITTERM_V6_AGENT_NAME";
 /// that must not touch the real config dir).
 const AGENT_CONFIG_DIR_ENV: &str = "GITTERM_V6_AGENT_CONFIG_DIR";
 
+fn main() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use gitterm::agentd::worker_guard;
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some(worker_guard::ENTRY) {
+            match worker_guard::run(args) {
+                Ok(code) => std::process::exit(code),
+                Err(error) => {
+                    eprintln!("[worker guard] {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    agent_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn agent_main() {
     if let Err(err) = run().await {
         eprintln!("gitterm-v6-agent: {err}");
         std::process::exit(1);

@@ -499,9 +499,10 @@ pub(crate) fn start_label(continuing: bool, agent: &str) -> String {
 /// busy in the preview.
 pub(crate) fn verbs(task: &TaskRecord, inputs: &Inputs) -> Vec<Verb> {
     let first = inputs.open_session(&task.task_id);
-    let can_add_session = task.worktree.state == TaskWorktreeState::Ready
+    let has_checkout = task.worktree.state == TaskWorktreeState::Ready
         && task.worktree.path.is_some()
         && task.lifecycle != TaskLifecycle::Archived;
+    let can_add_session = has_checkout && task.worker_recovery_fences.is_empty();
     let mut verbs = vec![Verb::Start {
         continuing: first.is_some(),
         enabled: can_add_session,
@@ -511,13 +512,14 @@ pub(crate) fn verbs(task: &TaskRecord, inputs: &Inputs) -> Vec<Verb> {
             task.lifecycle,
             TaskLifecycle::Stopped | TaskLifecycle::Interrupted
         )
+        && (task.interrupted_worker_session().is_none() || latest_conversation(task).is_some())
     {
         verbs.push(Verb::Resume);
     }
     if let Some(session) = first.and_then(|target| target.task_session_id.clone()) {
         verbs.push(Verb::GoToSession(session));
     }
-    if can_add_session {
+    if has_checkout {
         verbs.push(Verb::ReviewChanges);
         if matches!(
             task.workspace.location,
@@ -536,7 +538,9 @@ pub(crate) fn verbs(task: &TaskRecord, inputs: &Inputs) -> Vec<Verb> {
         verbs.push(Verb::CancelQueue);
     }
     verbs.push(Verb::Archive {
-        enabled: !task.lifecycle.is_active() && task.lifecycle != TaskLifecycle::Archived,
+        enabled: task.worker_recovery_fences.is_empty()
+            && !task.lifecycle.is_active()
+            && task.lifecycle != TaskLifecycle::Archived,
     });
     verbs
 }
@@ -813,6 +817,12 @@ pub(crate) enum TaskPanelOutcome {
 
 /// Iced `TaskResume` resumes the newest recorded conversation.
 fn latest_conversation(task: &TaskRecord) -> Option<&str> {
+    if let Some(session) = task.interrupted_worker_session() {
+        return session
+            .conversation
+            .as_ref()
+            .map(|conversation| conversation.session_id.as_str());
+    }
     task.sessions.iter().rev().find_map(|session| {
         session
             .conversation
@@ -2345,6 +2355,54 @@ pub(crate) fn rail_view(
     content.into_any_element()
 }
 
+fn release_folder(
+    panel: &Entity<TaskPanel>,
+    action: gitterm_core::remote::client::ReleaseWorkerFolderAction,
+    reason: gitterm_core::tasks::WorkerRecoveryReason,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let detail = format!(
+        "{}\n{}\n\nConfirm that you verified the folder is safe to reuse.",
+        action.expected_worktree,
+        reason.summary(),
+    );
+    let answer = window.prompt(
+        gpui::PromptLevel::Warning,
+        "Release this folder?",
+        Some(&detail),
+        &["I verified it is safe", "Cancel"],
+        cx,
+    );
+    panel.update(cx, |_, cx| {
+        cx.spawn_in(window, async move |panel, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let task = panel.update_in(cx, |panel, _, cx| {
+                let owner = cx.try_global::<GpuiTaskHost>().map(|host| host.0.clone());
+                let result = match owner {
+                    Some(owner) => {
+                        owner.update(cx, |owner, cx| owner.release_worker_folder(action, cx))
+                    }
+                    None => Err("The owning agent is unavailable".into()),
+                };
+                match result {
+                    Ok(task) => Some(task),
+                    Err(error) => {
+                        panel.show_notice(error, cx);
+                        None
+                    }
+                }
+            });
+            if let Ok(Some(task)) = task {
+                let _ = task.await;
+            }
+        })
+        .detach();
+    });
+}
+
 /// Iced `view_task_detail` for the selected task: its card with the state
 /// verbs, and TASK SETTINGS with `Delete worktree…`.
 pub(crate) fn overview_view(
@@ -2463,6 +2521,45 @@ pub(crate) fn overview_view(
         .flex()
         .flex_col()
         .gap(px(9.));
+    let can_attest = matches!(
+        task.workspace.location,
+        WorkspaceLocationIdentity::Local { .. }
+    ) && task.executor == gitterm_core::tasks::ExecutorTarget::Local
+        && cx
+            .try_global::<GpuiTaskHost>()
+            .is_some_and(|host| !host.0.read(cx).host().services().is_preview());
+    for (index, fence) in task.worker_recovery_fences.iter().enumerate() {
+        details = details.child(value_row(
+            "RECOVERY REQUIRED",
+            fence.reason.summary().into_owned(),
+        ));
+        if can_attest
+            && fence.reason.owner_release_allowed()
+            && let Some(path) = task
+                .worktree
+                .path
+                .as_ref()
+                .and_then(|folder| folder.to_str())
+            && let Ok(fence_json) = serde_json::to_string(fence)
+        {
+            let action = gitterm_core::remote::client::ReleaseWorkerFolderAction {
+                task_id: task.task_id.clone(),
+                expected_worktree: path.to_string(),
+                expected_task_updated_at: task.updated_at.clone(),
+                recovery_fence_json: fence_json,
+                attested_safe: true,
+            };
+            let reason = fence.reason.clone();
+            let panel = panel.clone();
+            details = details.child(
+                ghost(format!("task-release-folder-{index}"), "Release folder").on_click(
+                    move |_, window, cx| {
+                        release_folder(&panel, action.clone(), reason.clone(), window, cx)
+                    },
+                ),
+            );
+        }
+    }
     for (label, value) in detail_rows(&task, &inputs) {
         details = details.child(value_row(label, value));
     }

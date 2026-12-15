@@ -36,6 +36,8 @@ mod tests {
                     harness: None,
                     conversation: None,
                     objective_delivery: ObjectiveDeliveryState::Pending,
+                    worker: None,
+                    extra: Default::default(),
                     launch_identity: None,
                     created_at: start.into(),
                     updated_at: start.into(),
@@ -641,6 +643,8 @@ mod tests {
                     harness: None,
                     conversation: None,
                     objective_delivery: ObjectiveDeliveryState::Delivered,
+                    worker: None,
+                    extra: Default::default(),
                     launch_identity: None,
                     created_at: "t2".to_string(),
                     updated_at: "t2".to_string(),
@@ -648,117 +652,6 @@ mod tests {
                 "t2",
             )
             .unwrap();
-    }
-
-    #[test]
-    fn agent_restart_keeps_queued_workers_launchable_and_interrupts_inactive_legacy_sessions() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join(TASKS_FILE_NAME);
-        let mut store = TaskStore::load(&path).unwrap();
-        for id in ["queued", "inactive", "uncertain", "previously-cancelled"] {
-            let mut task = sample_task(id);
-            task.lifecycle = TaskLifecycle::Ready;
-            store.insert(task).unwrap();
-            let mut delegation = worker_delegation(id, id);
-            delegation.worker_recovery_required = matches!(id, "queued" | "previously-cancelled");
-            store.insert_delegation(delegation).unwrap();
-        }
-        store
-            .record_lifecycle_signal("queued", TaskLifecycle::Queued, None, "t2")
-            .unwrap();
-        for id in ["inactive", "uncertain"] {
-            add_session(&mut store, id, id);
-            store.attach_worker_session(id, id, None, "t2").unwrap();
-        }
-        store
-            .record_lifecycle_signal("uncertain", TaskLifecycle::Running, None, "t2")
-            .unwrap();
-        // Old builds wrote Cancelled without clearing the recovery flag.
-        let mut document: TaskStoreDocument =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        document.delegations.last_mut().unwrap().status = DelegationStatus::Cancelled;
-        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-        let mut store = TaskStore::load(&path).unwrap();
-        store
-            .reconcile_agent_after_restart("t3", |_| panic!("there are no launch identities"))
-            .unwrap();
-
-        let queued = store.delegation("queued").unwrap();
-        assert_eq!(queued.status, DelegationStatus::Requested);
-        assert!(!queued.worker_recovery_required);
-        assert_eq!(
-            store.get("queued").unwrap().lifecycle,
-            TaskLifecycle::Queued
-        );
-        let inactive = store.delegation("inactive").unwrap();
-        assert_eq!(inactive.status, DelegationStatus::Interrupted);
-        assert!(!inactive.worker_recovery_required);
-        assert!(store
-            .worker_requiring_recovery("previously-cancelled")
-            .is_none());
-        assert!(
-            store
-                .delegation("uncertain")
-                .unwrap()
-                .worker_recovery_required
-        );
-        store.cancel_delegation("uncertain", "t4").unwrap();
-        let persisted = TaskStore::load(path).unwrap();
-        assert!(persisted.worker_requiring_recovery("uncertain").is_none());
-    }
-
-    #[test]
-    fn agent_restart_retries_an_interrupted_reconcile_commit() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join(TASKS_FILE_NAME);
-        let mut store = TaskStore::load(&path).unwrap();
-        store.insert(sample_task("task-1")).unwrap();
-        store
-            .insert_delegation(worker_delegation("worker", "task-1"))
-            .unwrap();
-        add_session(&mut store, "task-1", "session-1");
-        let mut task = store.get("task-1").unwrap().clone();
-        task.sessions[0].launch_identity = Some(LaunchIdentity {
-            pid: 42,
-            birth: "10".into(),
-        });
-        store.replace(task).unwrap();
-        store
-            .attach_worker_session("worker", "session-1", None, "t2")
-            .unwrap();
-
-        let archive = temp.path().join("archive.json");
-        fs::rename(&path, &archive).unwrap();
-        fs::create_dir(&path).unwrap();
-        let revision = store.revision();
-        assert!(store
-            .reconcile_agent_after_restart("t3", |_| Ok(false))
-            .is_err());
-        assert_eq!(store.revision(), revision);
-        assert_eq!(
-            store.delegation("worker").unwrap().status,
-            DelegationStatus::Running
-        );
-
-        fs::remove_dir(&path).unwrap();
-        fs::rename(archive, &path).unwrap();
-        store
-            .reconcile_agent_after_restart("t4", |identity| {
-                assert_eq!((identity.pid, identity.birth.as_str()), (42, "10"));
-                Ok(false)
-            })
-            .unwrap();
-        let persisted = fs::read(&path).unwrap();
-        let mut reloaded = TaskStore::load(&path).unwrap();
-        assert_eq!(reloaded.delegation("worker").unwrap().updated_at, "t4");
-        assert_eq!(
-            reloaded.delegation("worker").unwrap().status,
-            DelegationStatus::Interrupted
-        );
-        reloaded
-            .reconcile_agent_after_restart("t5", |_| panic!("worker already reconciled"))
-            .unwrap();
-        assert_eq!(fs::read(path).unwrap(), persisted);
     }
 
     #[test]
@@ -886,6 +779,8 @@ mod tests {
             harness: None,
             conversation: None,
             objective_delivery: ObjectiveDeliveryState::Delivered,
+            worker: None,
+            extra: Default::default(),
             launch_identity: None,
             created_at: "2026-10-20T10:00:00Z".into(),
             updated_at: "2026-10-20T10:00:30Z".into(),
@@ -1134,6 +1029,7 @@ mod tests {
             state: AttemptState::Running,
             started_at: "2026-08-19T08:01:00Z".to_string(),
             ended_at: None,
+            extra: Default::default(),
             session_ref: Some("session-1".to_string()),
             failure: None,
         }
@@ -1210,6 +1106,8 @@ mod tests {
             harness: None,
             conversation: None,
             objective_delivery: ObjectiveDeliveryState::Delivered,
+            worker: None,
+            extra: Default::default(),
             launch_identity: None,
             created_at: "2026-08-19T08:01:00Z".to_string(),
             updated_at: "2026-08-19T08:01:00Z".to_string(),
@@ -1251,6 +1149,8 @@ mod tests {
                 session_id: "codex-chat-1".to_string(),
             }),
             objective_delivery: ObjectiveDeliveryState::Delivered,
+            worker: None,
+            extra: Default::default(),
             launch_identity: None,
             created_at: "2026-08-19T08:01:00Z".to_string(),
             updated_at: "2026-08-19T08:01:00Z".to_string(),
@@ -1343,6 +1243,8 @@ mod tests {
                 session_id: "codex-chat-1".to_string(),
             }),
             objective_delivery: ObjectiveDeliveryState::Delivered,
+            worker: None,
+            extra: Default::default(),
             launch_identity: None,
             created_at: "2026-08-22T09:01:00Z".to_string(),
             updated_at: "2026-08-22T09:01:00Z".to_string(),

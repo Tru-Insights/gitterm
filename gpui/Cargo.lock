@@ -2591,6 +2591,7 @@ dependencies = [
  "libc",
  "markdown",
  "notify",
+ "percent-encoding",
  "prost",
  "protoc-bin-vendored",
  "pulldown-cmark",

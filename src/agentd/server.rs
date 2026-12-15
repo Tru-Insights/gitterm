@@ -201,6 +201,12 @@ impl GitTermAgentService {
         self
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_catalog_fixture(mut self, catalog: CatalogService) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
     #[allow(clippy::result_large_err)]
     fn workspace_config_root(&self) -> Result<&Path, Status> {
         match &self.workspace_config_root {
@@ -700,6 +706,7 @@ impl GitTermAgentService {
             root,
             self.agent_name.clone(),
             workspace_root,
+            self.preview_session.is_none(),
         )?;
         self.claude_chats.add_watcher(host.clone());
         self.local = Some((host, Arc::new(token)));
@@ -1071,7 +1078,7 @@ impl GitTermAgent for GitTermAgentService {
         request: Request<HandshakeRequest>,
     ) -> Result<Response<HandshakeResponse>, Status> {
         #[cfg(target_os = "macos")]
-        let desktop_pid = request
+        let desktop_pid: Option<u32> = request
             .remote_addr()
             .filter(|address| address.ip().is_loopback())
             .and_then(|_| {
@@ -1130,7 +1137,7 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         if let Some(catalog) = &self.catalog {
             capabilities.push(gitterm_core::remote::catalog::CAPABILITY.into());
-            capabilities.extend(catalog.source_notices(desktop_pid).await);
+            capabilities.extend(catalog.source_notices().await);
         }
         if self.local.is_some() {
             capabilities.push("remote_tools_start".into());
@@ -3261,7 +3268,10 @@ pub async fn serve_at(
         local.install_workspace_catalog(catalog.writer());
         service.sessions.install_workspace_catalog(catalog.writer());
     }
-    service = service.with_task_host(&config.store_dir)?;
+    let task_root = config.store_dir.clone();
+    service = tokio::task::spawn_blocking(move || service.with_task_host(&task_root))
+        .await
+        .map_err(|error| format!("start task handoff: {error}"))??;
     #[cfg(target_os = "macos")]
     if let Some(catalog) = service.catalog.take() {
         let status = service.task_status.clone();
@@ -3270,7 +3280,7 @@ pub async fn serve_at(
     }
     #[cfg(target_os = "macos")]
     if let Some(catalog) = &service.catalog {
-        for notice in catalog.source_notices(None).await {
+        for notice in catalog.source_notices().await {
             eprintln!("[workspace catalog] {notice}");
         }
     }

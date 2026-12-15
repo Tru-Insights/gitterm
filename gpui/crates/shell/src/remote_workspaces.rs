@@ -665,12 +665,14 @@ struct LegacyHostView {
     selected: bool,
 }
 
+type LegacyViewResolution = (Vec<(AgentWorkspace, LegacyHostView)>, Vec<String>);
+
 fn resolve_legacy_views(
     file: &WorkspacesFile,
     client: &dyn RemoteClient,
     remote: &RemoteAgentConfig,
     catalog: &[AgentWorkspace],
-) -> Result<(Vec<(AgentWorkspace, LegacyHostView)>, Vec<String>), String> {
+) -> Result<LegacyViewResolution, String> {
     let Some(legacy) = file.extra.get("legacy_host_views") else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -1203,7 +1205,7 @@ impl Shell {
                             .workspaces
                             .iter()
                             .filter(|w| remote_id(w) == Some(&request.id))
-                            .map(|w| (name(&w).unwrap_or(&w.name).to_owned(), suppression_ids(&w)))
+                            .map(|w| (name(w).unwrap_or(&w.name).to_owned(), suppression_ids(w)))
                             .collect::<HashMap<_, _>>();
                         (known, mirrored)
                     }

@@ -786,8 +786,10 @@ fn remote_connections_use_the_catalog_projection_after_the_source_changes() {
     }))
     .unwrap();
     assert_eq!(
-        read_remotes(root.path(), std::slice::from_ref(&imported)).unwrap(),
-        [imported.clone()]
+        read_remotes(root.path(), std::slice::from_ref(&imported))
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&imported)
     );
     let mut configured = imported.clone();
     configured.name = "Office Mac".into();

@@ -23,8 +23,11 @@ pub(super) fn sample(
     });
     let root = tempfile::tempdir_in("/private/tmp").unwrap();
     let (view, cx) = cx.add_window_view(|window, cx| {
-        let shell =
-            cx.new(|cx| Shell::new(Rc::new(data::SampleData), root.path(), window, cx).unwrap());
+        let shell = cx.new(|cx| {
+            let mut shell = Shell::new(Rc::new(data::SampleData), root.path(), window, cx).unwrap();
+            shell.usage_home = Some(root.path().to_path_buf());
+            shell
+        });
         Root::new(shell, window, cx)
     });
     let shell = view.read_with(cx, |root, _| {
@@ -34,6 +37,17 @@ pub(super) fn sample(
     cx.update(|w, cx| shell.focus_handle(cx).focus(w, cx));
     draw(cx);
     (root, shell, cx)
+}
+
+#[gpui::test]
+fn sample_shell_fixture_resolves_usage_settings_inside_the_fixture(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = sample(cx);
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(shell.usage_settings_root().unwrap(), root.path());
+        assert_eq!(shell.usage_home.as_deref(), Some(root.path()));
+    });
 }
 
 #[gpui::test]

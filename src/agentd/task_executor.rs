@@ -19,6 +19,7 @@ use gitterm_core::{
             effects::{ExecutorEffect, WorkerLaunchResult},
             launch::{LaunchContext, Started},
             runs::Outcome,
+            WorkerTerminals,
         },
         HostEffect,
     },
@@ -32,6 +33,29 @@ use super::{
     protocol::v6::{ChatState, HostActionRequest},
     task_host::AgentExecutor,
 };
+
+pub(super) enum ActionResult {
+    Ready(Value),
+    GuardStops(Vec<gitterm_core::task_host::exec::GuardStopReply>),
+}
+
+impl ActionResult {
+    pub(super) async fn reply(result: Result<Self, String>) -> Result<Value, String> {
+        match result? {
+            Self::Ready(value) => Ok(value),
+            Self::GuardStops(stops) => {
+                for mut stop in stops {
+                    stop.wait_for(Option::is_some)
+                        .await
+                        .map_err(|_| "task driver stopped before worker shutdown completed")?
+                        .clone()
+                        .expect("completed stop")?;
+                }
+                Ok(json!({"ok":true}))
+            }
+        }
+    }
+}
 
 pub(super) type ActionReply = oneshot::Sender<Result<Value, String>>;
 pub(super) type ActionRequest = (HostActionRequest, Option<TaskConversationFact>, ActionReply);
@@ -177,7 +201,7 @@ impl Runs {
                 ExecutorEffect::WorkerHandoff { session_id, status } => {
                     if status != HandoffStatus::Progress {
                         exec.workers
-                            .worker_reported_live(&session_id, status == HandoffStatus::Done);
+                            .accept_worker_report(&session_id, status == HandoffStatus::Done);
                     }
                 }
                 ExecutorEffect::Run {
@@ -353,6 +377,7 @@ async fn close_final(exec: &mut AgentExecutor, auto_tell: bool) {
     }
 }
 pub(super) async fn tick(exec: &mut AgentExecutor, inputs: &LaunchInputs, runs: &mut Runs) {
+    report(exec.finish_guarded_stops().await);
     // Shell order: exits, limits, identities, expiry, watchdogs, closure, queue.
     if let Err(error) = exec.drain_worker_exits() {
         report(Err(error));
@@ -391,12 +416,14 @@ pub(super) async fn action(
     conversation: Option<TaskConversationFact>,
     inputs: &LaunchInputs,
     runs: &mut Runs,
-) -> Result<Value, String> {
+) -> Result<ActionResult, String> {
     use super::protocol::v6::host_action_request::Action;
     match request.action.ok_or("HostAction requires an action")? {
         Action::ArchiveTask(action) => super::task_panel::archive(exec, action.task_id)?,
         Action::CancelTaskQueue(action) => super::task_panel::cancel_queue(exec, action.task_id)?,
-        Action::CleanupTaskWorktree(_) | Action::PublishTask(_) => {
+        Action::CleanupTaskWorktree(_)
+        | Action::PublishTask(_)
+        | Action::ReleaseWorkerFolder(_) => {
             return Err("Worktree actions require the background runner".into())
         }
         Action::ResumeTaskWorker(action) => {
@@ -409,13 +436,16 @@ pub(super) async fn action(
                     conversation.into_iter().collect(),
                 )
                 .await?;
-            return serde_json::to_value(resumed).map_err(|error| error.to_string());
+            return serde_json::to_value(resumed)
+                .map(ActionResult::Ready)
+                .map_err(|error| error.to_string());
         }
         Action::SetRoutingPin(action) => {
             let pin = serde_json::from_str(&action.pin_json)
                 .map_err(|e| format!("Read routing pin: {e}"))?;
             let saved = exec.set_worker_routing_pin(pin).await?;
             return serde_json::to_value(saved)
+                .map(ActionResult::Ready)
                 .map_err(|e| format!("Encode saved plan limits: {e}"));
         }
         Action::PrWatch(_) | Action::IndexOlderChats(_) => {
@@ -465,7 +495,8 @@ pub(super) async fn action(
                     &inputs.context(&settings, None, runs.jobs.len()),
                 )
                 .await
-                .map(started_value);
+                .map(started_value)
+                .map(ActionResult::Ready);
         }
         Action::CloseWorker(action) => {
             if !exec.workers.session_states().iter().any(|state| {
@@ -473,6 +504,11 @@ pub(super) async fn action(
                     && state.target.task_session_id.as_deref() == Some(&action.task_session_id)
             }) {
                 return Err("no owned worker session for this task".into());
+            }
+            if exec.terminals.uses_worker_guard() {
+                return Ok(ActionResult::GuardStops(vec![
+                    exec.request_guarded_stop(&action.task_session_id)?
+                ]));
             }
             exec.stop_worker(&action.task_session_id).await?;
         }
@@ -506,6 +542,20 @@ pub(super) async fn action(
             }) {
                 return Err("task has app-owned sessions; close them in the app before stopping its workers".into());
             }
+            if !targets.is_empty() && exec.terminals.uses_worker_guard() {
+                let mut stops = Vec::with_capacity(targets.len());
+                let mut errors = Vec::new();
+                for target in targets {
+                    match exec.request_guarded_stop(target.task_session_id.as_deref().unwrap()) {
+                        Ok(stop) => stops.push(stop),
+                        Err(error) => errors.push(error),
+                    }
+                }
+                if !errors.is_empty() {
+                    return Err(errors.join("; "));
+                }
+                return Ok(ActionResult::GuardStops(stops));
+            }
             for target in targets {
                 exec.stop_worker(target.task_session_id.as_deref().unwrap())
                     .await?;
@@ -516,5 +566,5 @@ pub(super) async fn action(
             )?;
         }
     }
-    Ok(json!({"ok":true}))
+    Ok(ActionResult::Ready(json!({"ok":true})))
 }

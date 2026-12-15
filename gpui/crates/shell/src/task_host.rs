@@ -503,7 +503,7 @@ impl TaskHostOwner {
                 Err(error) => return Err(error.to_string()),
             };
             file.normalize_repos();
-            return Ok(Arc::new(file));
+            Ok(Arc::new(file))
         }
         #[cfg(not(test))]
         Err("The owning agent's workspace catalog is unavailable".into())
@@ -2582,7 +2582,7 @@ impl PendingCreate {
     }
 }
 
-/// The workspace owner's open chat panes; none before the window exists.
+/// The workspace owner's app-hosted chat panes; none before the window exists.
 fn open_chats(cx: &App) -> Vec<OpenChat> {
     let Some(owner) = cx
         .try_global::<crate::work_sidebar::IcedWorkSource>()
@@ -2594,7 +2594,7 @@ fn open_chats(cx: &App) -> Vec<OpenChat> {
         .read(cx)
         .chats
         .values()
-        .filter(|pane| !pane.read(cx).is_agent_local())
+        .filter(|pane| !pane.read(cx).is_agent_hosted())
         .map(|pane| {
             let pane = pane.read(cx);
             let target = pane.target();

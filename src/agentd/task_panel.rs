@@ -1,6 +1,9 @@
 //! Human task-panel effects, admitted by the local agent and its task store.
 use super::{
-    protocol::v6::{publish_task_action::Kind, CleanupTaskWorktreeAction, PublishTaskAction},
+    protocol::v6::{
+        publish_task_action::Kind, CleanupTaskWorktreeAction, PublishTaskAction,
+        ReleaseWorkerFolderAction,
+    },
     task_executor::ActionReply,
     task_host::AgentExecutor,
 };
@@ -92,7 +95,17 @@ fn inspect_cleanup(exec: &AgentExecutor, task_id: &str) -> Result<TaskMutationAc
         .store()
         .as_ref()
         .ok_or("GitTerm's task store is unavailable")?;
-    if store.worker_requiring_recovery(task_id).is_some() {
+    if store.worker_requiring_recovery(task_id).is_some()
+        || store.get(task_id).is_some_and(|task| {
+            !task.worker_recovery_fences.is_empty()
+                || task.sessions.iter().any(|session| {
+                    session
+                        .worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.guarded && worker.exit.is_none())
+                })
+        })
+    {
         return Err("Worker recovery is required before deleting this worktree".into());
     }
     let facts = TaskMutationFacts {
@@ -485,4 +498,111 @@ fn persist_delivery(
             .map_err(|error| error.to_string())?;
     }
     Ok(json!({"ok": true}))
+}
+
+pub(super) async fn release_worker_folder(
+    executor: &tokio::sync::Mutex<AgentExecutor>,
+    request: ReleaseWorkerFolderAction,
+    fence: gitterm_core::tasks::WorkerRecoveryFence,
+) -> Result<Value, String> {
+    let (target, receipts) = {
+        let mut exec = executor.lock().await;
+        exec.check_worktree_cleanup(&request.task_id)?;
+        exec.drain_worker_exits()?;
+        for state in exec.workers.session_states() {
+            if state.target.task_id.as_deref() != Some(request.task_id.as_str()) {
+                continue;
+            }
+            if let Some(id) = state
+                .target
+                .task_session_id
+                .as_deref()
+                .and_then(|session| exec.workers.worker_id(session))
+            {
+                use gitterm_core::task_host::exec::{WorkerState, WorkerTerminals};
+                if matches!(exec.terminals.state(id)?, WorkerState::Running) {
+                    return Err("A worker still owns this task's checkout".into());
+                }
+            }
+        }
+        let store = exec
+            .host
+            .store()
+            .as_ref()
+            .ok_or("Task store is unavailable")?;
+        let target = store
+            .get(&request.task_id)
+            .filter(|task| {
+                task.updated_at == request.expected_task_updated_at
+                    && task.worktree.path.as_deref() == Some(Path::new(&request.expected_worktree))
+            })
+            .and_then(|_| store.worker_recovery_target_for_fence(&request.task_id, &fence));
+        (target, exec.terminals.receipt_dir().map(Path::to_path_buf))
+    };
+    if let Some(mut target) = target {
+        let reason = fence.reason.clone();
+        tokio::task::spawn_blocking(move || {
+            use gitterm_core::tasks::{
+                WorkerRecoveryEvidence,
+                WorkerRecoveryReason::{
+                    CheckoutInUse, InspectionUnavailable, LiveWorker, TrackedGroupsLive,
+                },
+            };
+            let checkout = target.checkout.take();
+            if matches!(
+                reason,
+                InspectionUnavailable | TrackedGroupsLive | CheckoutInUse { .. }
+            ) {
+                if let Some(receipts) = receipts.as_deref().filter(|_| target.guarded) {
+                    let evidence = super::worker_recovery::inspect(receipts, &target, false, false);
+                    match evidence {
+                        WorkerRecoveryEvidence::Fenced(LiveWorker | TrackedGroupsLive) => {
+                            return Err("A worker still owns this task's checkout".into());
+                        }
+                        WorkerRecoveryEvidence::Fenced(InspectionUnavailable) => {
+                            if reason == TrackedGroupsLive
+                                || super::worker_recovery::target_marker_live(receipts, &target)?
+                            {
+                                return Err("A worker still owns this task's checkout".into());
+                            }
+                        }
+                        WorkerRecoveryEvidence::Fenced(_) if reason == TrackedGroupsLive => {
+                            return Err("A worker still owns this task's checkout".into());
+                        }
+                        _ => (),
+                    }
+                } else if target.identity.as_ref().is_some_and(|identity| {
+                    super::worker_recovery::inspect_launch(identity, target.guarded) == Ok(true)
+                }) {
+                    return Err("A worker still owns this task's checkout".into());
+                }
+            }
+            if let Some(checkout) = checkout {
+                if let Some(current) = super::worker_recovery::checkout_process(&checkout)? {
+                    if !current.same_observation(&reason) {
+                        return Err(format!("{}; worker recovery changed", current.summary()));
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|error| format!("Release worker folder: {error}"))??;
+    }
+    #[cfg(unix)]
+    let actor = format!("local-owner:uid:{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let actor = "local-owner".to_string();
+    let mut exec = executor.lock().await;
+    store_mut(&mut exec)?
+        .attest_worker_folder(
+            &request.task_id,
+            Path::new(&request.expected_worktree),
+            &request.expected_task_updated_at,
+            &fence,
+            &actor,
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .map(|changed| json!({"changed":changed,"disposition":"owner-attested"}))
+        .map_err(|error| error.to_string())
 }
