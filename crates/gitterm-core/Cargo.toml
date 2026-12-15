@@ -10,11 +10,9 @@ acp-host = ["runtime"]
 stt = ["dep:whisper-rs", "dep:cpal"]
 runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:tokio-util", "dep:tokio", "dep:git2", "dep:warp", "dep:percent-encoding", "dep:dirs", "dep:tonic", "dep:prost", "dep:tokio-stream", "dep:tonic-build", "dep:protoc-bin-vendored", "dep:axum", "dep:rmcp"]
 
-# Process hosts are available only to the agent and legacy Iced builds.
+# Process hosts (task host, worker processes, task MCP), for the agent, GPUI
+# and mobile builds.
 agent-host = ["runtime"]
-
-# Legacy Iced process hosts are separate from the shared client APIs.
-legacy-iced-host = ["runtime"]
 
 excalidraw = []
 claude-native-host = ["runtime"]
@@ -88,3 +86,7 @@ hyper = { version = "0.14", features = ["client", "http1", "tcp"] }
 [[test]]
 name = "codex_trust"
 required-features = ["codex-trust"]
+
+[[test]]
+name = "historical_workspaces"
+required-features = ["runtime"]

@@ -3928,6 +3928,21 @@ mod tests {
         assert_eq!(recv_json(&mut client).await["type"], "not_running");
     }
 
+    // Moved from the root chat_page tests when the Iced chat tab went
+    // (stage 2(c)): the phone serves the same page.
+    #[test]
+    fn the_phone_chat_page_renders_edit_cards_and_inlines_its_renderers() {
+        let html = phone_chat_html().unwrap();
+        // Edit, MultiEdit and Write; the rest keep their JSON.
+        assert!(html.contains("function lineDiff(a, b)"));
+        assert!(html.contains("function editsOf(name, input)"));
+        // Tool text only ever reaches the page as text.
+        assert!(html.contains("el('span', 'ed-text', r.text === '' ? '\\u200b' : r.text)"));
+        // The card's Open in review posts the absolute path to Rust.
+        assert!(html.contains("postIpc({ type: 'open_review', path });"));
+        assert!(!html.contains("/*__VENDOR_JS__*/"));
+    }
+
     #[test]
     fn the_phone_chat_page_wraps_the_desktop_page() {
         let html = phone_chat_html().unwrap();

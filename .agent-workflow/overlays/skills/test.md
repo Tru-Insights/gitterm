@@ -13,15 +13,19 @@ cargo test --features excalidraw
 
 #### Test Coverage
 
-- **`plans_viewer::tests::*`** cover path-traversal safety on
-  `/plans/raw/{name}`. Don't regress these without scrutiny — they protect
-  against directory escapes and non-`.md` requests.
+- **`gitterm-core` `plans::tests::*`** cover path-traversal safety on
+  `/plans/raw`. Don't regress these without scrutiny — they protect against
+  directory escapes and non-`.md` requests.
+- **`tests/no_iced_runtime.rs`** keeps the Iced runtime deleted (no extra
+  root binary, no `src/main.rs`, no Iced dependency, no `--bin gitterm-v6`
+  build or `iced_term_fork` clone in workflows, scripts or hooks).
 
 #### Setup Requirements
 
 No external services required. Tests use `tempfile` for filesystem fixtures
-and don't touch the network or the warp log server. The test binary doesn't
-launch the Iced GUI.
+and don't touch the network. The GPUI tests (`gpui/`) need the root debug agent:
+build it with `scripts/cargo.sh build --bin gitterm-v6-agent` and set
+`GITTERM_V6_FIXTURE_AGENT` to it, as `ci.yml` does.
 
 #### Test Layout
 

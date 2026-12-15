@@ -1,0 +1,363 @@
+{
+  "workspaces": [
+    {
+      "workspace_uid": "fixture-workspace-0",
+      "collapsed_issue_groups": [
+        "done"
+      ],
+      "name": "Fixture Alpha",
+      "abbrev": "FA",
+      "dir": "/fixture/shared",
+      "color": "blue",
+      "active_tab": 1,
+      "tabs": [
+        {
+          "dir": "/fixture/shared/sub",
+          "startup_command": "fixture-shell",
+          "chat_session_id": "fixture-chat-a",
+          "task_id": "fixture-task-a",
+          "task_session_id": "fixture-task-session-a",
+          "session_uid": "fixture-session-a"
+        },
+        {
+          "dir": "/fixture/extra/sub",
+          "repo_dir": "/fixture/extra",
+          "startup_command": "fixture-start",
+          "tab_kind": "agent",
+          "agent_config": {
+            "backend": "claude",
+            "model": "fixture-model"
+          },
+          "chat_session_id": "fixture-chat-2",
+          "task_id": "fixture-task-2",
+          "task_session_id": "fixture-task-session-2",
+          "worker_shutdown_refused": true,
+          "session_uid": "fixture-session-2"
+        }
+      ],
+      "run_command": null,
+      "bottom_terminals": [
+        {
+          "dir": "/fixture/shared/repo-console"
+        },
+        {
+          "dir": "/fixture/extra/console"
+        }
+      ],
+      "env": {
+        "FIXTURE_MODE": "alpha"
+      },
+      "active": true,
+      "chats": [
+        "fixture-chat-a"
+      ],
+      "guidelines_off": true,
+      "claude_in_chrome": true,
+      "decisions_repo": "/fixture/extra",
+      "repos": [
+        "/fixture/shared",
+        "/fixture/extra"
+      ],
+      "home": "/fixture/shared",
+      "env_overrides": {
+        "FIXTURE_MODE": "alpha"
+      },
+      "repos_added": [
+        "/fixture/extra"
+      ],
+      "repos_removed": [
+        "/fixture/removed"
+      ]
+    },
+    {
+      "workspace_uid": "fixture-workspace-1",
+      "collapsed_issue_groups": [],
+      "name": "Fixture Beta",
+      "abbrev": "FB",
+      "dir": "/fixture/shared",
+      "color": "green",
+      "active_tab": 0,
+      "tabs": [
+        {
+          "dir": "/fixture/shared",
+          "tab_kind": "agent",
+          "agent_config": {
+            "backend": "acp",
+            "agent": "gemini",
+            "model": "retired-fixture-model"
+          },
+          "chat_session_id": "fixture-chat-b",
+          "session_uid": "fixture-session-b"
+        }
+      ],
+      "run_command": null,
+      "bottom_terminals": [
+        {
+          "dir": "/fixture/shared/repo-console"
+        },
+        {
+          "dir": "/fixture/extra/console"
+        }
+      ],
+      "env": {
+        "FIXTURE_MODE": "beta"
+      },
+      "active": true,
+      "chats": [
+        "fixture-chat-b"
+      ],
+      "repos": [
+        "/fixture/shared",
+        "/fixture/extra"
+      ],
+      "home": "/fixture/shared",
+      "env_overrides": {
+        "FIXTURE_MODE": "beta"
+      }
+    },
+    {
+      "workspace_uid": "fixture-workspace-2",
+      "collapsed_issue_groups": [
+        "done"
+      ],
+      "name": "Fixture Parked",
+      "abbrev": "FP",
+      "dir": "/fixture/parked",
+      "color": "red",
+      "tabs": [
+        {
+          "dir": "/fixture/parked"
+        }
+      ],
+      "run_command": null,
+      "bottom_terminals": [],
+      "active": false,
+      "parked": {
+        "note": "Synthetic parked fixture",
+        "parked_at": "2000-01-01T00:00:00Z"
+      },
+      "repos": [
+        "/fixture/parked"
+      ],
+      "home": "/fixture/parked"
+    },
+    {
+      "workspace_uid": "fixture-workspace-3",
+      "collapsed_issue_groups": [
+        "done"
+      ],
+      "name": "Fixture Done",
+      "abbrev": "FD",
+      "dir": "/fixture/done",
+      "color": "yellow",
+      "tabs": [],
+      "run_command": null,
+      "bottom_terminals": [],
+      "active": false,
+      "done_at": "2000-01-02T00:00:00Z",
+      "repos": [
+        "/fixture/done"
+      ],
+      "home": "/fixture/done"
+    },
+    {
+      "workspace_uid": "fixture-workspace-4",
+      "collapsed_issue_groups": [
+        "done"
+      ],
+      "name": "Fixture Legacy Closed",
+      "abbrev": "FC",
+      "dir": "/fixture/closed",
+      "color": "lavender",
+      "tabs": [],
+      "run_command": null,
+      "bottom_terminals": [],
+      "active": false,
+      "repos": [
+        "/fixture/closed"
+      ],
+      "home": "/fixture/closed"
+    },
+    {
+      "workspace_uid": "fixture-workspace-5",
+      "collapsed_issue_groups": [
+        "done"
+      ],
+      "name": "Fixture Remote",
+      "abbrev": "FA",
+      "dir": "/fixture/shared",
+      "color": "blue",
+      "location": {
+        "kind": "remote_agent",
+        "remote_id": "fixture-agent",
+        "workspace_id": "fixture-workspace",
+        "root": "/fixture/remote"
+      },
+      "active_tab": 1,
+      "tabs": [
+        {
+          "dir": "/fixture/shared/sub",
+          "startup_command": "fixture-shell",
+          "chat_session_id": "fixture-chat-a",
+          "task_id": "fixture-task-a",
+          "task_session_id": "fixture-task-session-a",
+          "session_uid": "fixture-session-a"
+        },
+        {
+          "dir": "/fixture/extra/sub",
+          "repo_dir": "/fixture/extra",
+          "startup_command": "fixture-start",
+          "tab_kind": "agent",
+          "agent_config": {
+            "backend": "claude",
+            "model": "fixture-model"
+          },
+          "chat_session_id": "fixture-chat-2",
+          "task_id": "fixture-task-2",
+          "task_session_id": "fixture-task-session-2",
+          "worker_shutdown_refused": true,
+          "session_uid": "fixture-session-2"
+        }
+      ],
+      "run_command": null,
+      "bottom_terminals": [
+        {
+          "dir": "/fixture/shared/console"
+        }
+      ],
+      "env": {
+        "FIXTURE_MODE": "alpha"
+      },
+      "active": true,
+      "chats": [
+        "fixture-chat-a"
+      ],
+      "guidelines_off": true,
+      "claude_in_chrome": true,
+      "decisions_repo": "/fixture/extra",
+      "repos": [
+        "/fixture/shared",
+        "/fixture/extra"
+      ],
+      "home": "/fixture/shared",
+      "env_overrides": {
+        "FIXTURE_MODE": "alpha"
+      },
+      "repos_added": [
+        "/fixture/extra"
+      ],
+      "repos_removed": [
+        "/fixture/removed"
+      ]
+    },
+    {
+      "workspace_uid": "fixture-workspace-6",
+      "collapsed_issue_groups": [
+        "done"
+      ],
+      "name": "Fixture Legacy Remote",
+      "abbrev": "FP",
+      "dir": "/fixture/parked",
+      "color": "red",
+      "remote_session": {
+        "label": "Fixture remote",
+        "host_name": "fixture.invalid",
+        "ssh_target": "fixture@fixture.invalid",
+        "identity_file": "/fixture/key",
+        "tmux_path": "/fixture/tmux",
+        "session_name": "fixture-remote",
+        "remote_dir": "/fixture/remote",
+        "shell_command": "fixture-shell",
+        "codex_command": "fixture-codex",
+        "claude_command": "fixture-claude"
+      },
+      "tabs": [
+        {
+          "dir": "/fixture/parked"
+        }
+      ],
+      "run_command": null,
+      "bottom_terminals": [],
+      "active": false,
+      "parked": {
+        "note": "Synthetic parked fixture",
+        "parked_at": "2000-01-01T00:00:00Z"
+      },
+      "repos": [
+        "/fixture/parked"
+      ],
+      "home": "/fixture/parked"
+    }
+  ],
+  "active_workspace": 1,
+  "remote_sessions": [
+    {
+      "label": "Fixture remote",
+      "host_name": "fixture.invalid",
+      "ssh_target": "fixture@fixture.invalid",
+      "identity_file": "/fixture/key",
+      "tmux_path": "/fixture/tmux",
+      "session_name": "fixture-remote",
+      "remote_dir": "/fixture/remote",
+      "shell_command": "fixture-shell",
+      "codex_command": "fixture-codex",
+      "claude_command": "fixture-claude"
+    }
+  ],
+  "remote_agents": [
+    {
+      "id": "fixture-agent",
+      "name": "Fixture Agent",
+      "endpoint": "http://fixture.invalid:1",
+      "auth": {
+        "type": "token",
+        "token_ref": "env:FIXTURE_TOKEN"
+      },
+      "shell_command": "fixture-shell",
+      "session_commands": {
+        "claude": "fixture-claude"
+      }
+    }
+  ],
+  "collapsed_repo_groups": [
+    "local",
+    "agent:fixture-agent"
+  ],
+  "repos": [
+    {
+      "dir": "/fixture/shared",
+      "run_command": "fixture-run",
+      "env": {
+        "FIXTURE_BASE": "base",
+        "FIXTURE_MODE": "repo"
+      }
+    },
+    {
+      "dir": "/fixture/extra",
+      "env": {
+        "FIXTURE_EXTRA": "extra"
+      }
+    },
+    {
+      "dir": "/fixture/shared",
+      "location": {
+        "kind": "remote_agent",
+        "remote_id": "fixture-agent",
+        "workspace_id": "fixture-workspace",
+        "root": "/fixture/remote"
+      },
+      "env": {
+        "FIXTURE_MODE": "alpha"
+      }
+    },
+    {
+      "dir": "/fixture/parked"
+    },
+    {
+      "dir": "/fixture/done"
+    },
+    {
+      "dir": "/fixture/closed"
+    }
+  ]
+}

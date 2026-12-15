@@ -1,5 +1,7 @@
 # Usage extraction parity (TRU-274)
 
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `iced-final-v6` tag. The fixtures stay; core and GPUI tests read them.
+
 `report.json` was captured from the pre-extraction `src/usage.rs` using only
 hand-written synthetic transcripts. `tests/support/usage_parity.rs` is shared
 by the Iced facade and core and was run unchanged before and after the move.

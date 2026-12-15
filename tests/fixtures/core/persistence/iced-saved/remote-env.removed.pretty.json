@@ -1,0 +1,37 @@
+{
+  "workspaces": [
+    {
+      "workspace_uid": "fixture-remote",
+      "collapsed_issue_groups": [
+        "done"
+      ],
+      "name": "Remote fixture",
+      "abbrev": "RF",
+      "dir": "@ROOT@/stand-in",
+      "color": "blue",
+      "remote_session": {
+        "label": "fixture",
+        "host_name": "fixture.invalid",
+        "ssh_target": "fixture.invalid",
+        "identity_file": "",
+        "tmux_path": "/opt/homebrew/bin/tmux",
+        "session_name": "fixture",
+        "remote_dir": "/fixture",
+        "shell_command": "/bin/zsh"
+      },
+      "tabs": [],
+      "run_command": null,
+      "bottom_terminals": [],
+      "env": {
+        "KEY": "old"
+      },
+      "active": true,
+      "repos": [
+        "@ROOT@/stand-in"
+      ],
+      "home": "@ROOT@/stand-in"
+    }
+  ],
+  "active_workspace": 0,
+  "remote_sessions": []
+}

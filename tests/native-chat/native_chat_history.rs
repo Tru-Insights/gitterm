@@ -18,7 +18,7 @@ fn native_chat_history_load_and_roundtrip_golden() {
     support::golden("history/timeline.json", json!(entries));
     support::golden(
         "history/page.json",
-        json!(crate::chat_page::history_payloads(restored)),
+        json!(gitterm_core::chat::history::history_payloads(restored)),
     );
     let missing = load_claude_history(&dir.path().join("absent.jsonl")).unwrap_err();
     assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);

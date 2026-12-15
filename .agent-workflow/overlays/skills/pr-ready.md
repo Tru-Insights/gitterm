@@ -5,20 +5,7 @@
 Before pushing, check `gh auth status` and use a GitHub account that has push
 access to the repository's organization.
 
-#### Pre-flight: iced_term_fork sync
-
-The GitHub workflows clone `Tru-Insights/iced_term` master fresh. If
-you've made local commits to `../iced_term_fork` that gitterm depends on, push
-them first or CI fails with
-`no method named X found`-style errors:
-
-```bash
-cd ../iced_term_fork
-git log @{u}..HEAD --oneline   # must be empty before triggering CI
-git push origin master          # if it's not
-```
-
-See `BUILD.md` for full cross-platform build context.
+See `BUILD.md` for the full build context.
 
 #### Full Verification Set
 

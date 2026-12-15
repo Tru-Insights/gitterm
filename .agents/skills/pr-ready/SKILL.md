@@ -2,7 +2,7 @@
 name: pr-ready
 description: "Check that the current branch is ready for review against v6."
 ---
-<!-- agent-kit:managed v0.2.2 sha256:ad8306f6e6b50cbac13d7d0fb80d810063fab27f09203fe7bf9189bcb11c4ca1 -->
+<!-- agent-kit:managed v0.2.2 sha256:356d3a3293a3bf817165821402a5b6479c52a1d5e947d7332779bb2d93c2927d -->
 # PR ready
 
 Run before opening a pull request for review or marking one ready.
@@ -45,20 +45,7 @@ cargo build
 Before pushing, check `gh auth status` and use a GitHub account that has push
 access to the repository's organization.
 
-#### Pre-flight: iced_term_fork sync
-
-The GitHub workflows clone `Tru-Insights/iced_term` master fresh. If
-you've made local commits to `../iced_term_fork` that gitterm depends on, push
-them first or CI fails with
-`no method named X found`-style errors:
-
-```bash
-cd ../iced_term_fork
-git log @{u}..HEAD --oneline   # must be empty before triggering CI
-git push origin master          # if it's not
-```
-
-See `BUILD.md` for full cross-platform build context.
+See `BUILD.md` for the full build context.
 
 #### Full Verification Set
 
