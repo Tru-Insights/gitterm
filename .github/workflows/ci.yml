@@ -44,10 +44,10 @@ jobs:
         cat /etc/zshenv /etc/zprofile /etc/zshrc 2>/dev/null | head -80 || true
         scripts/cargo.sh test --manifest-path gpui/Cargo.toml -p gitterm-gpui-shell --lib --locked --no-run
         B=$(ls -t gpui/target/debug/deps/gitterm_gpui_shell-* gpui/target/debug/build/gitterm-gpui-shell/*/out/gitterm_gpui_shell-* 2>/dev/null | grep -v '\.d$' | head -1)
-        echo "binary $B"
+        B="$PWD/$B"; echo "binary $B"; ls -l "$B"
         cd gpui/crates/shell
         for i in 1 2 3 4 5 6; do
           d=$(cd "$(mktemp -d)" && pwd -P); mkdir -p $d/home $d/v6
-          env GITTERM_LIVE_WRITE_TEST=live_save_failure_stops_unpublished_fake HOME=$d/home GITTERM_V6_CONFIG_DIR=$d/v6 "$B" --exact task_host_tests::live_writes::live_save_failure_stops_unpublished_fake --nocapture 2>&1 | grep -E "DIAG|refuse|panicked|test result|PID|zsh|claude|sh " || true
+          env GITTERM_LIVE_WRITE_TEST=live_save_failure_stops_unpublished_fake HOME=$d/home GITTERM_V6_CONFIG_DIR=$d/v6 "$B" --exact task_host_tests::live_writes::live_save_failure_stops_unpublished_fake --nocapture 2>&1 | grep -vE "^\s*$" | tail -30 || true
         done
-        "$B" live_writes:: 2>&1 | grep -E "FAILED|test result|DIAG" || true
+        "$B" live_writes:: 2>&1 | grep -E "FAILED|test result|DIAG|panicked|elapsed|PID|claude|zsh" || true
