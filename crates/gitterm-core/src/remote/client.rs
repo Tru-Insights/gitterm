@@ -1426,6 +1426,8 @@ impl RemoteAgentBackend {
         self.authorize(&mut request)?;
         let channel = connect_channel(&self.config.endpoint).await?;
         let response = match GitTermAgentClient::new(channel)
+            // Claude timelines can exceed tonic's default 4 MiB response limit.
+            .max_decoding_message_size(usize::MAX)
             .claude_chat_history(request)
             .await
         {

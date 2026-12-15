@@ -23,7 +23,10 @@ mod remote_fixture;
 #[cfg(feature = "runtime")]
 mod runtime {
     use super::*;
-    use gitterm_core::remote::{client::*, source::*};
+    use gitterm_core::{
+        harness::transcript::{TimedEntry, TranscriptEntry},
+        remote::{client::*, source::*},
+    };
     use std::path::Path;
     use tokio_stream::wrappers::TcpListenerStream;
 
@@ -87,6 +90,53 @@ mod runtime {
         assert!(bytes.truncated);
         assert!(local.capabilities().edit_file);
         assert!(!remote.capabilities().edit_file);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_chat_history_decodes_timelines_larger_than_four_mib() {
+        let entries = (0..5_000)
+            .map(|index| TimedEntry {
+                at: Some("2026-12-15T18:00:00Z".into()),
+                entry: TranscriptEntry::UserPrompt(format!("entry {index}: {}", "x".repeat(900))),
+            })
+            .collect::<Vec<_>>();
+        let timeline_json = serde_json::to_string(&entries).unwrap();
+        assert!(timeline_json.len() > 4 * 1024 * 1024);
+
+        let fixture = remote_fixture::Fixture {
+            large_history_timeline_json: Some(timeline_json),
+            ..Default::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(wire::git_term_agent_server::GitTermAgentServer::new(
+                    fixture,
+                ))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let client = RemoteAgentBackend::new(
+            RemoteAgentClientConfig {
+                remote_id: "fixture".into(),
+                name: "Fixture".into(),
+                endpoint,
+                token_ref: "fixture-only".into(),
+            },
+            |_| Ok("fixture-token".into()),
+            "fixture",
+        );
+
+        assert_eq!(
+            client
+                .claude_chat_history("large-history".into())
+                .await
+                .unwrap(),
+            Some(entries),
+        );
         server.abort();
     }
 }
