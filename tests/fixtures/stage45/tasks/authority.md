@@ -1,5 +1,7 @@
 # TRU-274 PR15a task authority and ingress
 
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `iced-final-v6` tag. The fixtures stay; core and GPUI tests read them.
+
 This is the approved read-first split of stage-5 PR15. `TaskAuthority` owns the
 single startup-loaded task store. `task_list` and `task_get` use its reducer;
 Iced adds current session and preset facts synchronously in the same update.

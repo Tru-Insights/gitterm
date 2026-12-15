@@ -1,5 +1,7 @@
 # TRU-274: chat C0 characterization
 
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `iced-final-v6` tag. The fixtures stay; core and GPUI tests read them.
+
 Baseline: `f6df7cae36ac8af2ef758b5619a86ef5f56a6972`. See [CALLERS.md](CALLERS.md) for pinned owner/consumer locations and remaining seams.
 
 Everything in this directory is **synthetic**, composed for this task. No captured provider stream, transcript, account, credential, private name or real image is included. `QQ==` is one illustrative byte, not a screenshot. The device-token string is an inert fixture literal. No real agent, GUI or provider endpoint is needed. Production behavior is unchanged; source additions are test registration and test-only executable overrides.
