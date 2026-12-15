@@ -18,7 +18,6 @@ echo $$ > "DIR/pid-$n"
 /usr/bin/env | /usr/bin/sort > "DIR/env-$n"
 printf '%s\n' "$@" > "DIR/args-$n"
 pwd -P > "DIR/pwd-$n"
-/bin/ps -o pid,ppid,pgid,tpgid,sess,stat,command -p "$$,$PPID" > "DIR/ps-$n"
 printf ready > "DIR/ready-$n"
 if [ "$1" = exec ]; then
   cat > "DIR/stdin-$n"
@@ -30,7 +29,6 @@ if [ "$1" = exec ]; then
 fi
 trap 'echo term >> "DIR/term-'"$n"'"; exec /bin/sleep 60' TERM
 read -r placeholder
-echo "read $?" >> "DIR/eof-$n"
 exec /bin/sleep 60
 "#.replace("DIR", &trace.path().display().to_string());
         for name in ["claude", "codex", "codex-wrapper"] {
@@ -382,7 +380,6 @@ fn live_save_failure_stops_unpublished_fake(cx: &mut TestAppContext) {
             .unwrap()
             .is_none()
     });
-    eprintln!("DIAG eof={:?} term={:?} elapsed={:?}\n{}", std::fs::read_to_string(fake.file("eof", 1)).ok(), fake.file("term", 1).exists(), began.elapsed(), fake.text("ps", 1));
     assert!(
         fake.file("term", 1).exists(),
         "worker must receive TERM despite ignoring HUP"

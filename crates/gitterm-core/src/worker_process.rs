@@ -554,16 +554,9 @@ impl WorkerProcess {
             .map_err(|e| format!("revoke worker recorder {}: {e}", self.dir.display()))?;
         self.dir = revoked;
         let Some(identity) = self.launch_identity()? else {
-            eprintln!("DIAG no launch identity");
             return Ok(None);
         };
         let tree = owned_tree(&SystemProcesses, Some(&identity))?;
-        eprintln!(
-            "DIAG {:?} identity {:?} tree {:?}",
-            std::time::SystemTime::now(),
-            identity,
-            tree
-        );
         let stop = std::thread::Builder::new()
             .name("unpublished-worker-stop".into())
             .spawn(move || {
@@ -753,22 +746,11 @@ fn stop_captured_tree(control: &impl ProcessControl, tree: &[Process]) -> Result
         for process in tree.iter().rev() {
             match control.current(process.pid) {
                 Ok(Some(current)) if current.birth == process.birth => {
-                    eprintln!(
-                        "DIAG {:?} signal {:?} {}",
-                        std::time::SystemTime::now(),
-                        signal,
-                        process.pid
-                    );
                     if let Err(e) = control.signal(process.pid, signal) {
                         errors.push(e);
                     }
                 }
-                Ok(other) => eprintln!(
-                    "DIAG skip {:?} {} {:?}",
-                    signal,
-                    process.pid,
-                    other.map(|p| p.birth)
-                ),
+                Ok(_) => {}
                 Err(e) => errors.push(e),
             }
         }

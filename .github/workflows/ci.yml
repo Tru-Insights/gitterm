@@ -38,16 +38,37 @@ jobs:
         cache-on-failure: true
         shared-key: "gitterm-v6-ci"
 
-    - name: TEMP diagnostics (TRU-150)
+    - name: Check formatting
+      run: cargo fmt -- --check
+
+    - name: Clippy
+      run: cargo clippy -- -D warnings
+
+    - name: Clippy (excalidraw)
+      run: cargo clippy --features excalidraw -- -D warnings
+
+    - name: Tests
+      run: cargo test
+
+    - name: Tests (excalidraw)
+      run: cargo test --features excalidraw
+
+    - name: GPUI release and bundle (macOS only)
       run: |
-        sw_vers; zsh --version; ls -l /bin/sh /private/var/select/sh || true; nproc 2>/dev/null || sysctl -n hw.ncpu
-        cat /etc/zshenv /etc/zprofile /etc/zshrc 2>/dev/null | head -80 || true
-        scripts/cargo.sh test --manifest-path gpui/Cargo.toml -p gitterm-gpui-shell --lib --locked --no-run
-        B=$(ls -t gpui/target/debug/deps/gitterm_gpui_shell-* gpui/target/debug/build/gitterm-gpui-shell/*/out/gitterm_gpui_shell-* 2>/dev/null | grep -v '\.d$' | head -1)
-        B="$PWD/$B"; echo "binary $B"; ls -l "$B"
-        cd gpui/crates/shell
-        for i in 1 2 3 4 5 6; do
-          d=$(cd "$(mktemp -d)" && pwd -P); mkdir -p $d/home $d/v6
-          env GITTERM_LIVE_WRITE_TEST=live_save_failure_stops_unpublished_fake HOME=$d/home GITTERM_V6_CONFIG_DIR=$d/v6 "$B" --exact task_host_tests::live_writes::live_save_failure_stops_unpublished_fake --nocapture 2>&1 | grep -vE "^\s*$" | tail -30 || true
-        done
-        "$B" live_writes:: 2>&1 | grep -E "FAILED|test result|DIAG|panicked|elapsed|PID|claude|zsh" || true
+        tests/check-gpui-deps.sh
+        scripts/check-gpui-deps.sh
+        bash scripts/check-agent-only-host-apis.sh
+        scripts/check-claude-host-boundary.sh
+        scripts/cargo.sh fmt --manifest-path gpui/Cargo.toml --all -- --check
+        scripts/cargo.sh clippy --manifest-path gpui/Cargo.toml --workspace --locked --all-targets -- -D warnings
+        bash tests/gpui-bundle-scripts.sh
+        scripts/bundle-gpui.sh
+
+    - name: GPUI terminal host boundary (macOS only)
+      run: scripts/check-gpui-terminal-host.sh
+
+    - name: GPUI tests (macOS only)
+      run: |
+        scripts/cargo.sh build --locked --bin gitterm-v6-agent
+        GITTERM_V6_FIXTURE_AGENT="$PWD/target/debug/gitterm-v6-agent" \
+          scripts/cargo.sh test --manifest-path gpui/Cargo.toml --workspace --locked
