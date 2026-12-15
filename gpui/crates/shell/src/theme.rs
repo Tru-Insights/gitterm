@@ -319,8 +319,38 @@ mod tests {
         });
     }
 
-    // Read the authoritative constants so a future Iced palette change cannot
-    // leave the GPUI expectations silently pinned to an obsolete copy.
+    // Iced's palette (src/theme.rs, frozen in stage 2(c)): [mocha, latte].
+    const ICED_PALETTE: &[(&str, [u32; 2])] = &[
+        ("bg_base", [0x1e1e2e, 0xeff1f5]),
+        ("bg_surface", [0x181825, 0xe6e9ef]),
+        ("bg_crust", [0x11111b, 0xdce0e8]),
+        ("bg_overlay", [0x313244, 0xdce0e8]),
+        ("border", [0x45475a, 0xccd0da]),
+        ("text_primary", [0xcdd6f4, 0x4c4f69]),
+        ("text_secondary", [0xa6adc8, 0x6c6f85]),
+        ("text_muted", [0x9399b2, 0x7c7f93]),
+        ("accent", [0x89b4fa, 0x1e66f5]),
+        ("success", [0xa6e3a1, 0x40a02b]),
+        ("warning", [0xf9e2af, 0xdf8e1d]),
+        ("danger", [0xf38ba8, 0xd20f39]),
+    ];
+    // Iced's catppuccin_{mocha,latte}_{suffix} constants.
+    const ICED_CATPPUCCIN: &[(&str, [u32; 2])] = &[
+        ("surface0", [0x313244, 0xccd0da]),
+        ("surface2", [0x585b70, 0xacb0be]),
+        ("overlay0", [0x6c7086, 0x9ca0b0]),
+        ("peach", [0xfab387, 0xfe640b]),
+        ("lavender", [0xb4befe, 0x7287fd]),
+        ("pink", [0xf5c2e7, 0xea76cb]),
+        ("teal", [0x94e2d5, 0x179299]),
+    ];
+
+    fn frozen(table: &[(&str, [u32; 2])], name: &str, index: usize) -> u32 {
+        table.iter().find(|(n, _)| *n == name).unwrap().1[index]
+    }
+
+    // Stage 2(c) C2, temporary: reads the Iced source to prove the frozen
+    // palette. C4 deletes it with src/theme.rs.
     fn iced_colors(function: &str) -> Vec<u32> {
         let source = include_str!("../../../../src/theme.rs");
         let body = source
@@ -357,6 +387,11 @@ mod tests {
                 ("warning", p.yellow),
                 ("danger", p.red),
             ] {
+                assert_eq!(
+                    actual,
+                    frozen(ICED_PALETTE, function, index),
+                    "{name} {function}"
+                );
                 assert_eq!(actual, iced_colors(function)[index], "{name} {function}");
             }
             for (suffix, actual) in [
@@ -369,6 +404,7 @@ mod tests {
                 ("teal", p.teal),
             ] {
                 let function = format!("catppuccin_{name}_{suffix}");
+                assert_eq!(actual, frozen(ICED_CATPPUCCIN, suffix, index), "{function}");
                 assert_eq!(actual, iced_colors(&function)[0], "{function}");
             }
             let strip = crate::workspace_bar::Colors::new(dark);

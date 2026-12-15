@@ -698,6 +698,169 @@ mod tests {
     const ICED: &str = include_str!("../../../../src/main.rs");
     const CHAT: &str = include_str!("../../../../assets/agent_chat.html");
 
+    // The last Iced builder and dispatch (src/main.rs before stage 2(c)),
+    // frozen: GPUI's menus and bindings keep this inventory.
+    const ICED_MENUS: [&[&str]; 3] = [
+        &[
+            "AboutGitTermV6",
+            "---",
+            "Services",
+            "---",
+            "HideGitTermV6",
+            "HideOthers",
+            "ShowAll",
+            "---",
+            "QuitGitTermV6",
+        ],
+        &[
+            "TerminalFont",
+            "  Increase",
+            "  Decrease",
+            "  ClearTerminal",
+            "SidebarFont",
+            "  Increase",
+            "  Decrease",
+            "IncreaseChatText",
+            "DecreaseChatText",
+            "Chatwidth",
+            "  Narrow",
+            "  Medium",
+            "  Wide",
+            "  Full",
+            "---",
+            "ToggleLight/DarkTheme",
+            "ToggleTerminalLogMirroring",
+            "---",
+            "PlansViewer",
+        ],
+        &["Minimize", "Zoom", "---", "ToggleFullScreen"],
+    ];
+    const ICED_SHORTCUTS: &[(&str, &str)] = &[
+        ("alt-/", "ToggleHelp"),
+        ("alt-shift-1", "LaunchAgentPreset"),
+        ("alt-shift-1", "TaskChildLaunchPreset"),
+        ("alt-shift-2", "LaunchAgentPreset"),
+        ("alt-shift-2", "TaskChildLaunchPreset"),
+        ("alt-shift-3", "LaunchAgentPreset"),
+        ("alt-shift-3", "TaskChildLaunchPreset"),
+        ("alt-shift-4", "LaunchAgentPreset"),
+        ("alt-shift-4", "TaskChildLaunchPreset"),
+        ("alt-shift-5", "LaunchAgentPreset"),
+        ("alt-shift-5", "TaskChildLaunchPreset"),
+        ("alt-shift-6", "LaunchAgentPreset"),
+        ("alt-shift-6", "TaskChildLaunchPreset"),
+        ("alt-shift-7", "LaunchAgentPreset"),
+        ("alt-shift-7", "TaskChildLaunchPreset"),
+        ("alt-shift-8", "LaunchAgentPreset"),
+        ("alt-shift-8", "TaskChildLaunchPreset"),
+        ("alt-shift-9", "LaunchAgentPreset"),
+        ("alt-shift-9", "TaskChildLaunchPreset"),
+        ("alt-shift-t", "OpenFolder"),
+        ("cmd--", "DecreaseChatFont"),
+        ("cmd--", "DecreaseTerminalFont"),
+        ("cmd-0", "TaskOverview"),
+        ("cmd-1", "TabSelect"),
+        ("cmd-2", "TabSelect"),
+        ("cmd-3", "TabSelect"),
+        ("cmd-4", "TabSelect"),
+        ("cmd-5", "TabSelect"),
+        ("cmd-6", "TabSelect"),
+        ("cmd-7", "TabSelect"),
+        ("cmd-8", "TabSelect"),
+        ("cmd-9", "TabSelect"),
+        ("cmd-=", "IncreaseChatFont"),
+        ("cmd-=", "IncreaseTerminalFont"),
+        ("cmd-a", "SelectAll"),
+        ("cmd-alt-h", "HideOthers"),
+        ("cmd-b", "ToggleSidebar"),
+        ("cmd-c", "Copy"),
+        ("cmd-ctrl-f", "Fullscreen"),
+        ("cmd-enter", "SubmitReview"),
+        ("cmd-f", "AgentFindOpen"),
+        ("cmd-f", "ToggleSearch"),
+        ("cmd-g", "SearchNext"),
+        ("cmd-h", "Hide"),
+        ("cmd-j", "ConsoleToggle"),
+        ("cmd-k", "ClearTerminal"),
+        ("cmd-m", "Minimize"),
+        ("cmd-q", "Quit"),
+        ("cmd-shift--", "DecreaseUiFont"),
+        ("cmd-shift-=", "IncreaseUiFont"),
+        ("cmd-shift-c", "CopyMarkdown"),
+        ("cmd-shift-l", "ToggleTerminalLogMirroring"),
+        ("cmd-shift-o", "ChatsOverviewOpen"),
+        ("cmd-shift-p", "OpenPlansViewer"),
+        ("cmd-shift-r", "RunRepoCommand"),
+        ("cmd-shift-t", "ToggleTheme"),
+        ("cmd-shift-u", "UsageViewToggle"),
+        ("cmd-shift-w", "WorkspaceClose"),
+        ("cmd-shift-z", "Redo"),
+        ("cmd-t", "TaskSwitcherClose"),
+        ("cmd-t", "TaskSwitcherOpen"),
+        ("cmd-up", "TaskContextBack"),
+        ("cmd-v", "Paste"),
+        ("cmd-x", "Cut"),
+        ("cmd-z", "Undo"),
+        ("ctrl-1", "WorkspaceSelect"),
+        ("ctrl-2", "WorkspaceSelect"),
+        ("ctrl-3", "WorkspaceSelect"),
+        ("ctrl-4", "WorkspaceSelect"),
+        ("ctrl-5", "WorkspaceSelect"),
+        ("ctrl-6", "WorkspaceSelect"),
+        ("ctrl-7", "WorkspaceSelect"),
+        ("ctrl-8", "WorkspaceSelect"),
+        ("ctrl-9", "WorkspaceSelect"),
+        ("ctrl-`", "AttentionJumpNext"),
+        ("ctrl-enter", "SubmitReview"),
+        ("ctrl-space", "SttToggle"),
+        ("down", "SlashNext"),
+        ("down", "TaskSwitcherNext"),
+        ("e", "EditFile"),
+        ("enter", "FindNext"),
+        ("enter", "ParkSubmit"),
+        ("enter", "SubmitPrompt"),
+        ("enter", "SubmitSlash"),
+        ("enter", "TaskSwitcherActivateFirst"),
+        ("escape", "CloseFind"),
+        ("escape", "CloseReview"),
+        ("escape", "CloseSlash"),
+        ("escape", "Escape"),
+        ("g", "FileSelectByIndex"),
+        ("j", "FileSelectByIndex"),
+        ("k", "FileSelectByIndex"),
+        ("shift-enter", "FindPrevious"),
+        ("shift-enter", "Newline"),
+        ("shift-g", "FileSelectByIndex"),
+        ("shift-tab", "CycleMode"),
+        ("tab", "FillSlash"),
+        ("up", "SlashPrevious"),
+        ("up", "TaskSwitcherPrevious"),
+    ];
+    // Iced's native menu poll: item variable to the event it sent.
+    const ICED_MENU_EVENTS: &[(&str, &str)] = &[
+        ("increase_chat_font", "IncreaseChatFont"),
+        ("decrease_chat_font", "DecreaseChatFont"),
+        ("toggle_theme", "ToggleTheme"),
+        (
+            "toggle_terminal_log_mirroring",
+            "ToggleTerminalLogMirroring",
+        ),
+        ("open_plans_viewer", "OpenPlansViewer"),
+        ("increase_terminal_font", "IncreaseTerminalFont"),
+        ("decrease_terminal_font", "DecreaseTerminalFont"),
+        ("clear_terminal", "ClearTerminal"),
+        ("increase_ui_font", "IncreaseUiFont"),
+        ("decrease_ui_font", "DecreaseUiFont"),
+    ];
+
+    fn iced_menu_event(variable: &str) -> &'static str {
+        ICED_MENU_EVENTS
+            .iter()
+            .find(|(v, _)| *v == variable)
+            .unwrap_or_else(|| panic!("No frozen Iced menu event for {variable}"))
+            .1
+    }
+
     fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
         source
             .split_once(start)
@@ -791,6 +954,30 @@ mod tests {
 
     #[test]
     fn menu_titles_order_separators_and_enabled_state_equal_iced_builder() {
+        let menus = menus();
+        assert_eq!(
+            menus.iter().map(|m| m.name.as_ref()).collect::<Vec<_>>(),
+            ["GitTerm V6", "View", "Window"]
+        );
+        assert!(
+            matches!(&menus[0].items[1], MenuItem::Action { name, action, .. }
+            if name.as_ref() == "Use V6 state…" && action.as_any().is::<UseV6State>())
+        );
+        for (menu, expected) in menus.iter().zip(ICED_MENUS) {
+            // The GPUI activation entry is additional; retain exact parity for
+            // every inherited Iced item and its order/separator/enabled state.
+            let inherited: Vec<_> = actual_menu(menu)
+                .into_iter()
+                .filter(|name| name != "UseV6state…")
+                .collect();
+            assert_eq!(inherited, expected);
+        }
+    }
+
+    // Stage 2(c) C2, temporary: the frozen literals equal the current Iced
+    // source. C4 deletes this test with src/main.rs.
+    #[test]
+    fn iced_freeze_matches_the_last_iced_source() {
         let source = packed(section(
             ICED,
             "fn setup_menu_bar()",
@@ -798,11 +985,6 @@ mod tests {
         ));
         let variables = source_menu_items(&source, "menu");
         assert_eq!(variables, ["app_menu", "view_menu", "window_menu"]);
-        let menus = menus();
-        assert_eq!(
-            menus.iter().map(|m| m.name.as_ref()).collect::<Vec<_>>(),
-            ["GitTerm V6", "View", "Window"]
-        );
         assert!(source.contains("Submenu::new(config::APP_NAME,true)"));
         assert!(source.contains("Submenu::new(\"View\",true)"));
         assert!(source.contains("Submenu::new(\"Window\",true)"));
@@ -810,18 +992,24 @@ mod tests {
             include_str!("../../../../src/config.rs")
                 .contains("pub const APP_NAME: &str = \"GitTerm V6\";")
         );
-        assert!(
-            matches!(&menus[0].items[1], MenuItem::Action { name, action, .. }
-            if name.as_ref() == "Use V6 state…" && action.as_any().is::<UseV6State>())
-        );
-        for (menu, variable) in menus.iter().zip(variables) {
-            // The GPUI activation entry is additional; retain exact parity for
-            // every inherited Iced item and its order/separator/enabled state.
-            let inherited: Vec<_> = actual_menu(menu)
-                .into_iter()
-                .filter(|name| name != "UseV6state…")
-                .collect();
-            assert_eq!(inherited, source_menu(&source, &variable));
+        for (variable, expected) in variables.iter().zip(ICED_MENUS) {
+            assert_eq!(source_menu(&source, variable), expected);
+        }
+        let frozen: Vec<_> = ICED_SHORTCUTS
+            .iter()
+            .map(|(k, a)| (k.to_string(), a.to_string()))
+            .collect();
+        assert_eq!(source_shortcuts(), frozen);
+        let poll = packed(section(
+            ICED,
+            "// Poll for native menu events",
+            "let _menu_poll_elapsed",
+        ));
+        for (variable, event) in ICED_MENU_EVENTS {
+            assert_eq!(
+                event_after(&poll, &format!("event.id==ids.{variable}")),
+                *event
+            );
         }
     }
 
@@ -839,6 +1027,94 @@ mod tests {
 
     fn add(rows: &mut Vec<(String, String)>, key: &str, command: &str) {
         rows.push((key.into(), command.into()));
+    }
+
+    // Page-local editing, composer, slash-menu, find and review bindings:
+    // the chat page condition each one comes from.
+    const PAGE_SHORTCUTS: &[(&str, &str, &str)] = &[
+        ("cmd-c", "if (k === 'c') return 'copy'", "Copy"),
+        ("cmd-x", "if (k === 'x') return 'cut'", "Cut"),
+        ("cmd-a", "if (k === 'a') return 'selectAll'", "SelectAll"),
+        ("cmd-z", "e.shiftKey ? 'redo' : 'undo'", "Undo"),
+        ("cmd-shift-z", "e.shiftKey ? 'redo' : 'undo'", "Redo"),
+        ("cmd-v", "k.toLowerCase() === 'v'", "Paste"),
+        (
+            "cmd-shift-c",
+            "event.key.toLowerCase() === 'c'",
+            "CopyMarkdown",
+        ),
+        (
+            "enter",
+            "e.key === 'Enter' && !e.shiftKey && !e.isComposing",
+            "SubmitPrompt",
+        ),
+        (
+            "shift-enter",
+            "e.key === 'Enter' && !e.shiftKey && !e.isComposing",
+            "Newline",
+        ),
+        (
+            "shift-tab",
+            "e.key === 'Tab' && e.shiftKey && !e.isComposing",
+            "CycleMode",
+        ),
+        ("enter", "stepFind(e.shiftKey ? -1 : 1)", "FindNext"),
+        (
+            "shift-enter",
+            "stepFind(e.shiftKey ? -1 : 1)",
+            "FindPrevious",
+        ),
+        ("escape", "if (e.key === 'Escape') closeFind()", "CloseFind"),
+        (
+            "down",
+            "e.key === 'ArrowDown' || e.key === 'ArrowUp'",
+            "SlashNext",
+        ),
+        (
+            "up",
+            "e.key === 'ArrowDown' || e.key === 'ArrowUp'",
+            "SlashPrevious",
+        ),
+        ("tab", "e.key === 'Tab' && !e.shiftKey", "FillSlash"),
+        (
+            "enter",
+            "if (!c.argumentHint) submitPrompt()",
+            "SubmitSlash",
+        ),
+        (
+            "escape",
+            "slashMenuEl.classList.remove('visible')",
+            "CloseSlash",
+        ),
+        (
+            "escape",
+            "if (e.key === 'Escape') { closeReview(); promptEl.focus(); }",
+            "CloseReview",
+        ),
+        (
+            "cmd-enter",
+            "e.key === 'Enter' && (e.metaKey || e.ctrlKey)",
+            "SubmitReview",
+        ),
+        (
+            "ctrl-enter",
+            "e.key === 'Enter' && (e.metaKey || e.ctrlKey)",
+            "SubmitReview",
+        ),
+    ];
+
+    #[test]
+    fn page_shortcut_conditions_are_in_the_chat_page() {
+        for (key, condition, command) in PAGE_SHORTCUTS {
+            assert!(
+                CHAT.contains(condition),
+                "Chat page condition changed: {condition}"
+            );
+            assert!(
+                ICED_SHORTCUTS.contains(&(*key, *command)),
+                "{key} {command}"
+            );
+        }
     }
 
     // Independent inventory: read returned commands out of Iced branches. The
@@ -1001,78 +1277,7 @@ mod tests {
         }
         assert!(keys.contains("Key::Named(key::Named::Escape)"));
         add(&mut rows, "escape", "Escape");
-        // Page-local editing, composer, slash-menu, find and review bindings.
-        for (key, condition, command) in [
-            ("cmd-c", "if (k === 'c') return 'copy'", "Copy"),
-            ("cmd-x", "if (k === 'x') return 'cut'", "Cut"),
-            ("cmd-a", "if (k === 'a') return 'selectAll'", "SelectAll"),
-            ("cmd-z", "e.shiftKey ? 'redo' : 'undo'", "Undo"),
-            ("cmd-shift-z", "e.shiftKey ? 'redo' : 'undo'", "Redo"),
-            ("cmd-v", "k.toLowerCase() === 'v'", "Paste"),
-            (
-                "cmd-shift-c",
-                "event.key.toLowerCase() === 'c'",
-                "CopyMarkdown",
-            ),
-            (
-                "enter",
-                "e.key === 'Enter' && !e.shiftKey && !e.isComposing",
-                "SubmitPrompt",
-            ),
-            (
-                "shift-enter",
-                "e.key === 'Enter' && !e.shiftKey && !e.isComposing",
-                "Newline",
-            ),
-            (
-                "shift-tab",
-                "e.key === 'Tab' && e.shiftKey && !e.isComposing",
-                "CycleMode",
-            ),
-            ("enter", "stepFind(e.shiftKey ? -1 : 1)", "FindNext"),
-            (
-                "shift-enter",
-                "stepFind(e.shiftKey ? -1 : 1)",
-                "FindPrevious",
-            ),
-            ("escape", "if (e.key === 'Escape') closeFind()", "CloseFind"),
-            (
-                "down",
-                "e.key === 'ArrowDown' || e.key === 'ArrowUp'",
-                "SlashNext",
-            ),
-            (
-                "up",
-                "e.key === 'ArrowDown' || e.key === 'ArrowUp'",
-                "SlashPrevious",
-            ),
-            ("tab", "e.key === 'Tab' && !e.shiftKey", "FillSlash"),
-            (
-                "enter",
-                "if (!c.argumentHint) submitPrompt()",
-                "SubmitSlash",
-            ),
-            (
-                "escape",
-                "slashMenuEl.classList.remove('visible')",
-                "CloseSlash",
-            ),
-            (
-                "escape",
-                "if (e.key === 'Escape') { closeReview(); promptEl.focus(); }",
-                "CloseReview",
-            ),
-            (
-                "cmd-enter",
-                "e.key === 'Enter' && (e.metaKey || e.ctrlKey)",
-                "SubmitReview",
-            ),
-            (
-                "ctrl-enter",
-                "e.key === 'Enter' && (e.metaKey || e.ctrlKey)",
-                "SubmitReview",
-            ),
-        ] {
+        for (key, condition, command) in PAGE_SHORTCUTS {
             assert!(
                 CHAT.contains(condition),
                 "Iced page condition changed: {condition}"
@@ -1090,7 +1295,11 @@ mod tests {
             .map(|(k, a, _)| (k.to_string(), a.to_string()))
             .collect::<Vec<_>>();
         actual.sort();
-        assert_eq!(actual, source_shortcuts());
+        let frozen: Vec<_> = ICED_SHORTCUTS
+            .iter()
+            .map(|(k, a)| (k.to_string(), a.to_string()))
+            .collect();
+        assert_eq!(actual, frozen);
         assert!(
             !actual
                 .iter()
@@ -1215,11 +1424,6 @@ mod tests {
     fn menu_commands_and_payloads_match_iced_dispatch() {
         let menus = menus();
         let view = &menus[1];
-        let poll = packed(section(
-            ICED,
-            "// Poll for native menu events",
-            "let _menu_poll_elapsed",
-        ));
         for (variable, item) in [
             ("increase_chat_font", &view.items[2]),
             ("decrease_chat_font", &view.items[3]),
@@ -1232,10 +1436,7 @@ mod tests {
             };
             assert_eq!(
                 action.name(),
-                format!(
-                    "gitterm_iced::{}",
-                    event_after(&poll, &format!("event.id==ids.{variable}"))
-                )
+                format!("gitterm_iced::{}", iced_menu_event(variable))
             );
         }
         for (index, variables) in [
@@ -1258,10 +1459,7 @@ mod tests {
                 };
                 assert_eq!(
                     action.name(),
-                    format!(
-                        "gitterm_iced::{}",
-                        event_after(&poll, &format!("event.id==ids.{variable}"))
-                    )
+                    format!("gitterm_iced::{}", iced_menu_event(variable))
                 );
             }
         }

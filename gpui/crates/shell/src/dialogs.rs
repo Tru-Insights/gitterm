@@ -5,7 +5,8 @@ use gpui_component::{
     dialog::DialogEntrance,
 };
 
-// Keep this inventory in Iced's view_help_modal order, including its wording.
+// Iced's view_help_modal inventory, in its order and wording (frozen in
+// stage 2(c), when the Iced source was deleted).
 const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
     (
         "Navigation",
@@ -146,6 +147,30 @@ mod tests {
         assert_eq!(crate::Shell::sidebar_chevron(true), "▶");
     }
 
+    #[test]
+    fn help_keeps_the_full_iced_inventory_in_order() {
+        assert_eq!(
+            SHORTCUTS
+                .iter()
+                .map(|(section, _)| *section)
+                .collect::<Vec<_>>(),
+            [
+                "Navigation",
+                "Sessions",
+                "Console",
+                "Terminal",
+                "Font Size",
+                "Theme"
+            ]
+        );
+        assert_eq!(
+            SHORTCUTS.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
+            25
+        );
+    }
+
+    // Stage 2(c) C2, temporary: the frozen inventory equals the current Iced
+    // source. C4 deletes this test with src/main.rs.
     #[test]
     fn help_contains_the_full_iced_inventory_in_order() {
         let source = include_str!("../../../../src/main.rs");
