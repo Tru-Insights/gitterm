@@ -1,6 +1,6 @@
 # TRU-274: chat C0 characterization
 
-> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `v6-iced-final` tag. The fixtures stay; core and GPUI tests read them.
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `iced-final-v6` tag. The fixtures stay; core and GPUI tests read them.
 
 Baseline: `f6df7cae36ac8af2ef758b5619a86ef5f56a6972`. See [CALLERS.md](CALLERS.md) for pinned owner/consumer locations and remaining seams.
 

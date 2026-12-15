@@ -114,7 +114,7 @@ Available colors: `lavender`, `blue`, `green`, `peach`, `pink`, `yellow`, `red`,
 
 GitTerm GPUI is macOS only. The agent builds on Windows; there is no Windows or
 Linux desktop. See [BUILD.md](BUILD.md), which also explains how to build the
-legacy Iced desktop from the `v6-iced-final` tag.
+legacy Iced desktop from the `iced-final-v6` tag.
 
 ## Performance Notes
 

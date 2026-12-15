@@ -27,4 +27,4 @@ The macOS bundler builds GPUI with `stt` and includes the agent.
 - `cargo build` builds the root debug targets: the agent and the `gitterm` library.
 - `scripts/bundle.sh` writes `GitTerm GPUI.app` to `gpui/target/` or `CARGO_TARGET_DIR`.
 - There is no Windows or Linux desktop build. The Iced desktop was deleted in
-  stage 2(c); its last source is the `v6-iced-final` tag (see `BUILD.md`).
+  stage 2(c); its last source is the `iced-final-v6` tag (see `BUILD.md`).

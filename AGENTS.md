@@ -84,7 +84,7 @@ GitTerm GPUI (`gpui/`), macOS only. The root package builds the agent,
 it too.
 
 The Iced desktop (`gitterm-v6`) was deleted in stage 2(c) of TRU-150. Its last
-source is the `v6-iced-final` tag (BUILD.md records the commit and the
+source is the `iced-final-v6` tag (BUILD.md records the commit and the
 `iced_term` fork SHA it needs). Do not bring Iced code, dependencies or
 `--bin gitterm-v6` builds back; `tests/no_iced_runtime.rs` fails if they
 return. Installed Iced copies are still detected and retired by

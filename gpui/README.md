@@ -96,7 +96,7 @@ Adapter tests replay the local cases that Iced's
 `workspace_selection_traces`, `status_poll_visibility_and_reset_traces`,
 `input_wake_and_enter_git_reset_traces` and completion/backoff fixtures pinned
 (`src/baseline_tests.rs`, deleted with Iced in stage 2(c); see the
-`v6-iced-final` tag). They assert exact core commands, addressed roots and all
+`iced-final-v6` tag). They assert exact core commands, addressed roots and all
 core fields after replay. The headless shell test
 `live_local_status_crosses_application_bridge_and_survives_closed_git_pane`
 creates a temporary repository and separate config, adds/selects it, runs the

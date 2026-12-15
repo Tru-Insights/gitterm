@@ -2,7 +2,7 @@
 name: build
 description: "Build gitterm-v6 with its configured command and fix build failures."
 ---
-<!-- agent-kit:managed v0.2.2 sha256:178f329f736b34f6d78de0a106cf0f078cf8aa84701cb6b19ca97e8243c827be -->
+<!-- agent-kit:managed v0.2.2 sha256:7280bc9c63f9f8ba2085011775ad24f2d115cb9d3b0b265f9b69afcd88bac06a -->
 # Build
 
 1. Run the build:
@@ -48,4 +48,4 @@ The macOS bundler builds GPUI with `stt` and includes the agent.
 - `cargo build` builds the root debug targets: the agent and the `gitterm` library.
 - `scripts/bundle.sh` writes `GitTerm GPUI.app` to `gpui/target/` or `CARGO_TARGET_DIR`.
 - There is no Windows or Linux desktop build. The Iced desktop was deleted in
-  stage 2(c); its last source is the `v6-iced-final` tag (see `BUILD.md`).
+  stage 2(c); its last source is the `iced-final-v6` tag (see `BUILD.md`).

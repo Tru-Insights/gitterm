@@ -1,6 +1,6 @@
 # TRU-284 baseline caller gate
 
-> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `v6-iced-final` tag. The fixtures stay; core and GPUI tests read them.
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `iced-final-v6` tag. The fixtures stay; core and GPUI tests read them.
 
 Pinned base: `282d0f3eba6ebdfe96269d20995b848d336783f5` (`origin/v6` at task creation). References below are **base** line numbers, before this PR’s test seams. Do not update them to shifted working-tree lines. No `gpui/` files are part of this gate.
 

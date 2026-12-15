@@ -44,7 +44,7 @@ Options:
 
 - **A (recommended): withdraw without a desktop replacement, by owner
   amendment.** Before deleting, tag the last commit that has Iced
-  (`v6-iced-final`), so the legacy desktop can still be built from source.
+  (`iced-final-v6`), so the legacy desktop can still be built from source.
   Replace the Windows Iced job with a Windows build of the agent (commit C1),
   which keeps the cross-platform compile signal. Drop the Linux and Windows
   matrix rows from `build.yml`. This amends master plan line 699 and the 2(b)
@@ -221,7 +221,7 @@ counts in the PR.
 | `.githooks/pre-commit` | root clippy/fmt/test (compiles Iced) | No change |
 | `AGENTS.md` | Project ("built with Iced"), Architecture (single-file `src/main.rs`, supporting modules, WebView surfaces, `iced_term`), Persistence (V5 import line; dev-launch example `cargo run --bin gitterm-v6`), Workspaces (`App`), Iced Conventions, Build ("Windows and Linux continue to ship the explicit Iced target"), CI Gates (`TabKind` allow) | Rewrite those sections for the agent + GPUI layout and remove the Iced-only rules. Keep the agent-kit section untouched (re-render only if `agent-workflow.config.json` changes; it names no Iced). |
 | `.agent-workflow/overlays/skills/{build,lint,pr-ready,test}.md` | iced_term_fork sync, "retained Iced baseline", `--bin gitterm-v6` | Edit the overlays and re-run the kit install to regenerate `.agents/skills/*`. Never hand-edit the rendered files. |
-| `README.md`, `BUILD.md`, `ARCHITECTURE.md`, `gpui/README.md`, `docs/PERFORMANCE_TUNING.md` | Iced build/run instructions, the fork, Windows/Linux Iced builds | Replace the current instructions. Point to `v6-iced-final` for the legacy desktop. Rewrite or retire `ARCHITECTURE.md`, which describes the Iced Elm loop. |
+| `README.md`, `BUILD.md`, `ARCHITECTURE.md`, `gpui/README.md`, `docs/PERFORMANCE_TUNING.md` | Iced build/run instructions, the fork, Windows/Linux Iced builds | Replace the current instructions. Point to `iced-final-v6` for the legacy desktop. Rewrite or retire `ARCHITECTURE.md`, which describes the Iced Elm loop. |
 | `tests/fixtures/*/CALLERS.md`, `README.md` | Name Iced callers | Mark the deleted callers "retired in 2(c)". Keep the fixtures. |
 | `.plans/`, `design/` | Historical | No change |
 
@@ -245,7 +245,7 @@ the **GPUI gate**, the ci.yml "GPUI" steps verbatim: `tests/check-gpui-deps.sh`,
 `tail`.
 
 0. **Precondition.** #498 and #499 are on v6. D1 and D2 are recorded in
-   `agent-only.md`. Tag `v6-iced-final` on that v6 commit (owner pushes the
+   `agent-only.md`. Tag `iced-final-v6` on that v6 commit (owner pushes the
    tag).
 1. **C1 · CI replacement first** (D1=A). `windows-build.yml` also builds
    `gitterm-v6-agent`. Prove it with `workflow_dispatch` on the branch. If the
@@ -362,10 +362,12 @@ withdrawn; `windows-build.yml` builds the agent (it built on Windows first
 time, run 49443303563, so addition 6's fallback was not needed). D2 = retire:
 the V5 first-launch import and V5 conversation pickup are deleted with Iced.
 
-**Tag.** `v6-iced-final` goes on `b6cb87751c51ef444ed192d05330e300be90806d`
+**Tag.** `iced-final-v6` goes on `b6cb87751c51ef444ed192d05330e300be90806d`
 (origin/v6 at the start of the build), with the `iced_term` fork at
 `261234b14952d9607ae9298db2e33f11733e9248`. BUILD.md records both. The
-coordinator creates the tag at merge.
+coordinator creates the tag at merge. The name was `v6-iced-final` until review: it matched `build.yml`'s `v*` tag
+trigger, so pushing it would have run the old release workflow at that
+commit and published a GitHub release. The tag must not start with `v`.
 
 **Named behaviour changes** (§6, as built):
 

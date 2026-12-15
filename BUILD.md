@@ -55,9 +55,11 @@ legacy Iced desktop that shipped there was deleted in stage 2(c) of TRU-150
 (owner decision D1 = A). `windows-build.yml` builds the agent on Windows as a
 compile check and uploads nothing.
 
-## The legacy Iced desktop (`v6-iced-final`)
+## The legacy Iced desktop (`iced-final-v6`)
 
-The last commit with the Iced desktop is tagged `v6-iced-final`:
+The last commit with the Iced desktop is tagged `iced-final-v6`. The name
+must not start with `v`: `build.yml` runs on `v*` tags and would publish a
+release from that old commit.
 
 - gitterm commit: `b6cb87751c51ef444ed192d05330e300be90806d`
 - `iced_term` fork it builds against: `Tru-Insights/iced_term` at
@@ -72,7 +74,7 @@ git clone https://github.com/Tru-Insights/gitterm.git
 git clone https://github.com/Tru-Insights/iced_term.git iced_term_fork
 git -C iced_term_fork checkout 261234b14952d9607ae9298db2e33f11733e9248
 cd gitterm
-git checkout v6-iced-final
+git checkout iced-final-v6
 cargo build --release --bin gitterm-v6
 ```
 
