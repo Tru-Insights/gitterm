@@ -203,11 +203,24 @@ fn blocking_lsof(
     command: tokio::process::Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("start lsof inventory runtime: {error}"))?;
-    runtime.block_on(timed_lsof(command, timeout))
+    let run = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("start lsof inventory runtime: {error}"))?;
+        runtime.block_on(timed_lsof(command, timeout))
+    };
+    // A runtime cannot start inside another one, so an async caller's
+    // inventory runs on its own thread.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return run();
+    }
+    std::thread::Builder::new()
+        .name("lsof-inventory".into())
+        .spawn(run)
+        .map_err(|error| format!("start lsof inventory thread: {error}"))?
+        .join()
+        .map_err(|_| "lsof inventory thread panicked".to_string())?
 }
 
 #[cfg(test)]
@@ -2046,6 +2059,16 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[tokio::test]
+    async fn blocking_lsof_runs_inside_an_async_caller() {
+        // Catalog activation is synchronous and can be reached from async
+        // code (tests, or any future caller); the inventory must not panic.
+        let mut command = tokio::process::Command::new("/bin/echo");
+        command.arg("inventory");
+        let output = blocking_lsof(command, Duration::from_secs(5)).unwrap();
+        assert_eq!(output.stdout, b"inventory\n");
     }
 
     #[test]
