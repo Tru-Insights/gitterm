@@ -44,11 +44,17 @@ pub(crate) fn live(root: &std::path::Path, chat: &str) -> Arc<LivePrs> {
     let services = Arc::new(
         gitterm_core::preview::service::ServiceContext::production(root, "pr-watch-test").unwrap(),
     );
-    Arc::new(LivePrs::new(
-        services,
-        None,
-        Arc::new(|| Ok(Box::new(FakeGh))),
-    ))
+    let fixture = root.join("workspaces.json");
+    Arc::new(
+        LivePrs::new(services, None, Arc::new(|| Ok(Box::new(FakeGh)))).with_catalog_source(
+            move || {
+                let bytes = std::fs::read(&fixture).map_err(|error| error.to_string())?;
+                serde_json::from_slice(&bytes)
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string())
+            },
+        ),
+    )
 }
 pub(crate) fn seed_news(live: &LivePrs) {
     live.refresh().unwrap();

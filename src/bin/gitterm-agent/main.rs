@@ -101,6 +101,10 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             );
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        Some("catalog-activate") => activate_workspace_catalog(args).await,
+        #[cfg(target_os = "macos")]
+        Some("catalog-import-legacy") => import_legacy_workspace_tabs(args).await,
         Some("recover-task-store") => {
             if args.next().as_deref() != Some("--rebind-copied-roots") || args.next().is_some() {
                 return Err(
@@ -168,6 +172,125 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
         Some(command) => Err(format!("unknown command: {command}").into()),
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn activate_workspace_catalog(
+    mut args: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut accept_iced = false;
+    let mut accept_gpui = false;
+    let mut replaces = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--accept-last-saved-iced" => accept_iced = true,
+            "--accept-last-saved-gpui" => accept_gpui = true,
+            "--replace-catalog" => replaces = Some(next_arg(&mut args, "--replace-catalog")?),
+            _ => return Err(format!("unknown catalog activation option: {arg}").into()),
+        }
+    }
+    let source = gitterm_core::config_paths::desktop_config_dir()?;
+    let source = source.to_str().ok_or("desktop state path must be UTF-8")?;
+    let backend = catalog_backend()?;
+    let receipt = backend
+        .activate_catalog(source.into(), accept_iced, accept_gpui, replaces)
+        .await?;
+    println!(
+        "Activated catalog {} at revision {}",
+        receipt.catalog_id, receipt.revision
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn import_legacy_workspace_tabs(
+    mut args: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    use gitterm_core::remote::catalog::Mutation;
+    use serde::Deserialize;
+    use serde_json::{Map, Value};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyTabs {
+        import_id: String,
+        #[serde(default)]
+        settings: Map<String, Value>,
+        #[serde(default)]
+        tabs: Vec<Value>,
+        #[serde(default)]
+        bottom_terminals: Vec<Value>,
+    }
+
+    let workspace_uid = next_arg(&mut args, "catalog-import-legacy WORKSPACE_UID")?;
+    let file = next_arg(&mut args, "catalog-import-legacy WORKSPACE_UID FILE")?;
+    if args.next().is_some() {
+        return Err("catalog-import-legacy takes a workspace UID and one staged JSON file".into());
+    }
+    let import: LegacyTabs = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(
+        &file,
+    )?))
+    .map_err(|error| {
+        format!(
+            "parse legacy tab import {file} at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    let backend = catalog_backend()?;
+    let snapshot = backend.catalog_snapshot().await?;
+    let import_id = uuid::Uuid::parse_str(&import.import_id)
+        .map_err(|_| "legacy tab import requires an import_id UUID")?
+        .to_string();
+    let receipt = backend
+        .mutate_catalog(
+            snapshot.catalog_id,
+            snapshot.revision,
+            import_id.clone(),
+            &Mutation::ImportLegacyTabs {
+                workspace_uid,
+                import_id,
+                settings: import.settings,
+                tabs: import.tabs,
+                bottom_terminals: import.bottom_terminals,
+            },
+        )
+        .await?;
+    println!(
+        "Imported tabs into workspace {} at revision {}",
+        receipt.workspace_uid, receipt.revision
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn catalog_backend(
+) -> Result<gitterm_core::remote::client::RemoteAgentBackend, Box<dyn Error + Send + Sync>> {
+    use gitterm_core::remote::{
+        catalog::OWNER_TOKEN_FILE,
+        client::{RemoteAgentBackend, RemoteAgentClientConfig},
+        task_host_link::local_address,
+        token::resolve_token_ref,
+    };
+
+    let root = agent_config_dir()?;
+    let bind_addr = std::env::var(AGENT_ADDR_ENV)
+        .ok()
+        .or(AgentConfigFile::load_from_path(&root.join("config.json"))?
+            .and_then(|file| file.bind_addr))
+        .unwrap_or_else(|| DEFAULT_ADDR.into())
+        .parse()?;
+    let backend = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "local".into(),
+            name: "Local agent".into(),
+            endpoint: format!("http://{}", local_address(bind_addr)),
+            token_ref: format!("file:{}", root.join(OWNER_TOKEN_FILE).display()),
+        },
+        resolve_token_ref,
+        gitterm::agentd::config::AGENT_VERSION,
+    );
+    Ok(backend)
 }
 
 fn parse_serve_config(
@@ -300,6 +423,10 @@ fn print_usage() {
   gitterm-v6-agent acp-worker --agy PROGRAM [--model MODEL] [--effort EFFORT]
                               [--add-dir DIR]... [--brief-file FILE] [--auto-approve]
   gitterm-v6-agent install
+  gitterm-v6-agent catalog-activate [--accept-last-saved-iced] [--accept-last-saved-gpui]
+                                  [--replace-catalog CURRENT_CATALOG_ID]
+  gitterm-v6-agent catalog-import-legacy WORKSPACE_UID FILE
+  gitterm-v6-agent recover-task-store --rebind-copied-roots
   gitterm-v6-agent --version
   gitterm-v6-agent serve [--addr HOST:PORT] [--token TOKEN] [--name NAME]
   gitterm-v6-agent attach --endpoint URL --token-ref REF --session ID

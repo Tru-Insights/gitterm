@@ -148,15 +148,11 @@ fn source_slots(home: &Path) -> Vec<Slot> {
     })
     .collect()
 }
-fn config_slots(root: &Path) -> Vec<Slot> {
-    [
+fn config_slots(root: &Path, _legacy_workspaces: bool) -> Vec<Slot> {
+    #[allow(unused_mut)]
+    let mut slots: Vec<_> = [
         ("chat-meta", true, bit(Domain::Discovery)),
         ("merge-plans", true, bit(Domain::Discovery)),
-        (
-            "workspaces.json",
-            false,
-            bit(Domain::Discovery) | bit(Domain::Workers),
-        ),
         ("github-accounts.json", false, bit(Domain::Discovery)),
         ("pr-watch.json", false, bit(Domain::WatchFile)),
     ]
@@ -166,7 +162,16 @@ fn config_slots(root: &Path) -> Vec<Slot> {
         recursive,
         domains,
     })
-    .collect()
+    .collect();
+    #[cfg(test)]
+    if _legacy_workspaces {
+        slots.push(Slot {
+            logical: root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE),
+            recursive: false,
+            domains: bit(Domain::Discovery) | bit(Domain::Workers),
+        });
+    }
+    slots
 }
 fn task_store_slot(path: &Path) -> Slot {
     Slot {
@@ -332,25 +337,35 @@ impl Inputs {
             Ok(())
         }
     }
+    pub(crate) fn catalog_changed(&self) {
+        self.epochs
+            .dirty(bit(Domain::Discovery) | bit(Domain::Workers), true);
+    }
+
     /// Blocking-worker API, called solely by an agent background loop.
     #[cfg(test)]
     pub(crate) fn register(&self, root: &Path) -> Result<(), String> {
-        self.register_task_store(root, &crate::tasks::TaskStore::path_for_config_root(root))
+        self.register_task_store(
+            root,
+            &crate::tasks::TaskStore::path_for_config_root(root),
+            true,
+        )
     }
 
     pub(crate) fn register_task_store(
         &self,
         root: &Path,
         task_store_path: &Path,
+        legacy_workspaces: bool,
     ) -> Result<(), String> {
         self.check_running()?;
         let mut controller = self.controller.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
         let config_added = !slots
             .iter()
-            .any(|s| s.logical == root.join("workspaces.json"));
+            .any(|s| s.logical == root.join("pr-watch.json"));
         if config_added {
-            slots.extend(config_slots(root));
+            slots.extend(config_slots(root, legacy_workspaces));
         }
         let task_added = !slots.iter().any(|s| s.logical == task_store_path);
         if task_added {
@@ -366,7 +381,7 @@ impl Inputs {
             // alias even when native setup is disabled and cannot update routes.
             if let Ok(physical) = std::fs::canonicalize(root) {
                 if physical != root {
-                    routing.extend(config_slots(&physical));
+                    routing.extend(config_slots(&physical, legacy_workspaces));
                 }
             }
             let writer_path = task_store_path

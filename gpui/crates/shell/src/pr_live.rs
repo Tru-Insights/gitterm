@@ -100,6 +100,7 @@ pub(crate) struct LivePrs {
     mirror_commands:
         Option<tokio::sync::mpsc::UnboundedSender<gitterm_core::work::pr_watch::Command>>,
     read_cache: Arc<gitterm_core::file_read_cache::ReadCache>,
+    workspace_catalog: Option<gitterm_core::desktop_store::DesktopStore>,
     pub root: PathBuf,
     #[cfg(test)]
     home: Option<PathBuf>,
@@ -187,6 +188,9 @@ impl LivePrs {
             mirror,
             mirror_commands,
             read_cache: Default::default(),
+            workspace_catalog: cx
+                .try_global::<crate::workspace_config::LiveWorkspaces>()
+                .map(|live| live.0.clone()),
             root: services.state_root().into(),
             #[cfg(test)]
             home: Some(services.state_root().join("home")),
@@ -556,22 +560,20 @@ impl LivePrs {
         snapshot: &mut Snapshot,
         explicit_refresh: bool,
     ) -> Result<Discovery, String> {
-        let catalog = crate::workspace_config::IcedCatalog::read(&self.root)
-            .map_err(|e| format!("PR workspaces: {e:#}"))?;
+        let workspaces = crate::workspace_config::live_read_document(
+            self.workspace_catalog.as_ref(),
+            &self.root,
+        )
+        .map_err(|error| format!("PR workspaces: {error}"))?;
         let store = gitterm_core::tasks::TaskStore::load_read_only(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
-        let workspaces: Vec<_> = catalog
-            .workspaces()
-            .iter()
-            .chain(catalog.closed())
-            .cloned()
-            .collect();
-        let links = crate::data::iced_chat_links(&workspaces, &store);
+        let workspaces = &workspaces.workspaces;
+        let links = crate::data::iced_chat_links(workspaces, &store);
         let facts = chat_facts::facts_dir(&self.root);
         if explicit_refresh && let Some(home) = &self.home {
             crate::data::clear_local_chat_repo_roots(home);
         }
-        let index = read_pr_index(&self.root, &workspaces, &links, self.home.as_deref());
+        let index = read_pr_index(&self.root, workspaces, &links, self.home.as_deref());
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
         snapshot.links = Arc::new(links);
@@ -589,7 +591,7 @@ impl LivePrs {
             counts
         });
         Ok(gitterm_core::work::pr_discovery::discover_roots(
-            &workspaces,
+            workspaces,
             &snapshot.index,
             &snapshot.links,
             &facts,
@@ -774,17 +776,16 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let catalog =
-            crate::workspace_config::IcedCatalog::read(&self.root).map_err(|e| e.to_string())?;
+        let document = crate::workspace_config::live_read_document(
+            self.workspace_catalog.as_ref(),
+            &self.root,
+        )?;
         let store = gitterm_core::tasks::TaskStore::load_read_only(self.root.join("tasks.json"))
             .map_err(|e| e.to_string())?;
-        let all: Vec<_> = catalog
-            .all()
-            .map(|(_, workspace)| workspace.clone())
-            .collect();
+        let all = &document.workspaces;
         #[cfg(not(test))]
         if let Some(home) = dirs::home_dir()
-            && self.scan_workers(&store, &all, &home, chrono::Utc::now())
+            && self.scan_workers(&store, all, &home, chrono::Utc::now())
         {
             self.wake();
         }
@@ -1011,6 +1012,7 @@ impl LivePrs {
             mirror: None,
             mirror_commands: None,
             read_cache: Default::default(),
+            workspace_catalog: None,
             root: root.into(),
             home: Some(root.join("home")),
             services: Arc::new(

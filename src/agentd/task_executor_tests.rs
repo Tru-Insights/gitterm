@@ -147,6 +147,8 @@ async fn rehearse(root: &Path, question: bool) {
     let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
     let local = LocalHost::new(&chats, &agent, "fixture".into()).unwrap();
     chats.add_watcher(local.clone());
+    #[cfg(target_os = "macos")]
+    local.install_catalog_fixture(&desktop, &agent);
     let owner = AgentTaskHost::start(
         &desktop,
         &agent,

@@ -75,27 +75,13 @@ pub fn canonical_task_workspace_directory(store: Option<&TaskStore>, directory: 
 }
 
 pub fn task_workspace_gh_account(
-    root: &Path,
+    file: &crate::workspace_config::WorkspacesFile,
     store: &crate::tasks::TaskStore,
     task_id: &str,
 ) -> Result<Option<String>, String> {
     let task = store
         .get(task_id)
         .ok_or("Task is no longer in the task store")?;
-    let path = root.join("workspaces.json");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "read task workspace environment {}: {e}",
-                path.display()
-            ));
-        }
-    };
-    let mut file: crate::workspace_config::WorkspacesFile =
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    file.normalize_repos();
     let main = (task
         .repository
         .common_dir
@@ -127,7 +113,7 @@ pub fn task_workspace_gh_account(
         return Ok(None);
     };
     Ok(file
-        .workspace_env(&workspace.name, main.as_deref())
+        .env_for_workspace(workspace, main.as_deref())
         .remove(crate::gh_identity::GH_ACCOUNT_ENV_KEY)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty()))

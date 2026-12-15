@@ -65,18 +65,24 @@ impl Barrier {
 pub(crate) struct Lifetime {
     pub(crate) lock: Arc<StateLock>,
     pub(crate) barrier: Barrier,
+    _source_lock: Option<StateLock>,
     marker: PathBuf,
     roots: Option<Arc<Preview>>,
     active: bool,
 }
 impl Lifetime {
     pub(crate) fn acquire(roots: &Arc<Preview>) -> Result<Self> {
+        Self::check_startup(roots)?.publish()
+    }
+    pub(crate) fn check_startup(roots: &Arc<Preview>) -> Result<CheckedLifetime> {
         roots.create_private_dir(roots.root())?;
         roots.scoped(&roots.root().join(gitterm_core::state_lock::LOCK_FILE))?;
         let lock = Arc::new(StateLock::acquire(roots.root())?);
         let marker = roots.scoped(&roots.root().join(RECOVERY))?;
-        Self::check(lock, marker, Some(roots.clone()))?.publish()
+        Self::check(lock, marker, Some(roots.clone()))
     }
+
+    #[cfg(test)]
     pub(crate) fn check_live(root: &std::path::Path) -> Result<CheckedLifetime> {
         let lock = Arc::new(StateLock::acquire(root)?);
         let marker = lock.root().join(RECOVERY);
@@ -121,6 +127,7 @@ impl Lifetime {
         check_desktop_browser(lock.root(), roots.as_deref())?;
         Ok(CheckedLifetime {
             lock,
+            source_lock: None,
             marker,
             roots,
             recovering,
@@ -163,14 +170,21 @@ fn check_desktop_browser(root: &std::path::Path, preview: Option<&Preview>) -> R
 /// Holds only a lock and read-only checks; dropping it never removes a marker.
 pub(crate) struct CheckedLifetime {
     pub(crate) lock: Arc<StateLock>,
+    source_lock: Option<StateLock>,
     marker: PathBuf,
     roots: Option<Arc<Preview>>,
     recovering: bool,
 }
 impl CheckedLifetime {
+    pub(crate) fn hold_source(&mut self, source: &std::path::Path) -> Result<()> {
+        self.source_lock = Some(StateLock::acquire(source)?);
+        Ok(())
+    }
+
     pub(crate) fn publish(self) -> Result<Lifetime> {
         let Self {
             lock,
+            source_lock,
             marker,
             roots,
             recovering,
@@ -200,6 +214,7 @@ impl CheckedLifetime {
         Ok(Lifetime {
             lock,
             barrier: Barrier::default(),
+            _source_lock: source_lock,
             marker,
             roots,
             active: true,
@@ -294,9 +309,6 @@ pub(crate) fn quit(cx: &mut gpui::App) {
     // Action dispatch may be borrowing a window or entity. Defer until that
     // borrow ends so shutdown callbacks can update every owner and PTY.
     cx.defer(|cx| {
-        if crate::live::defer_quit_for_backup(cx) {
-            return;
-        }
         if shutdown(cx) {
             cx.quit();
         }
@@ -346,6 +358,20 @@ mod tests {
         assert!(native_quit());
         assert_eq!(prepared.get(), 1, "native termination must be idempotent");
         StateLock::acquire(roots.root()).unwrap();
+    }
+
+    #[test]
+    fn discarding_startup_before_opening_the_shell_leaves_no_recovery_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let roots = roots(directory.path());
+        let source = directory.path().join("fixture-source");
+        let mut connecting = Lifetime::check_startup(&roots).unwrap();
+        connecting.hold_source(&source).unwrap();
+        assert!(!roots.root().join(RECOVERY).exists());
+        drop(connecting);
+        assert!(!roots.root().join(RECOVERY).exists());
+        StateLock::acquire(roots.root()).unwrap();
+        StateLock::acquire(&source).unwrap();
     }
 
     #[test]
@@ -767,4 +793,28 @@ mod tests {
         assert!(!roots.root().join(RECOVERY).exists());
         StateLock::acquire(roots.root()).unwrap();
     }
+}
+
+#[test]
+fn live_lifetime_fences_the_source_from_a_different_presentation_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("desktop");
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let preview = Arc::new(
+        Preview::validate(
+            &temp.path().join("presentation"),
+            gitterm_core::preview::ProtectedRoots::new(&home, [source.clone()]).unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut startup = Lifetime::check_startup(&preview).unwrap();
+    startup.hold_source(&source).unwrap();
+    let lifetime = startup.publish().unwrap();
+    assert!(matches!(
+        StateLock::acquire(&source),
+        Err(gitterm_core::state_lock::LockError::Busy { .. })
+    ));
+    lifetime.finish().unwrap();
+    StateLock::acquire(&source).unwrap();
 }

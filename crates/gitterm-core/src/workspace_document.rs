@@ -8,8 +8,35 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub const LEGACY_WORKSPACES_FILE: &str = "workspaces.json";
 pub const LOCK_FILE: &str = ".workspaces.lock";
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(feature = "runtime")]
+/// Read the same local workspace document used by ListWorkspaces. File order
+/// preserves sidebar order within this Mac; remote machines own their catalogs.
+pub fn read_legacy_local_workspaces(root: &Path) -> Result<Vec<WorkspaceConfig<String>>, String> {
+    use crate::remote::config::WorkspaceLocationConfig;
+    let path = root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let file: crate::workspace_config::WorkspacesFile<String> =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    Ok(file
+        .workspaces
+        .into_iter()
+        .filter(|workspace| {
+            workspace.remote_session.is_none()
+                && matches!(
+                    workspace.location,
+                    None | Some(WorkspaceLocationConfig::Local { .. })
+                )
+        })
+        .collect())
+}
 
 /// Saved identity, without canonicalizing remote or local paths. Settings and
 /// tab edits do not change it; distinct machine/name/session rows stay distinct.

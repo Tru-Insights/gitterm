@@ -291,6 +291,11 @@ fn resume_saved_codex_and_pi_tabs_keeps_their_conversations(cx: &mut TestAppCont
     // from the shipping GPUI app. Use a separate isolated root for Iced probes.
     let agent_desktop = fixture.iced.with_file_name("terminal-agent-desktop");
     std::fs::create_dir(&agent_desktop).unwrap();
+    std::fs::copy(
+        fixture.iced.join("workspaces.json"),
+        agent_desktop.join("workspaces.json"),
+    )
+    .unwrap();
     let (_agent, host, _commands) = terminal_agent_fixture(&fixture, &agent_desktop, cx);
     let captured = Rc::new(RefCell::new(Vec::new()));
     let specs = captured.clone();

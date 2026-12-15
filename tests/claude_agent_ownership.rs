@@ -19,6 +19,7 @@ use tokio::{process::Command, sync::mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{transport::Channel, Request, Streaming};
 
+#[cfg(not(target_os = "macos"))]
 const WORKSPACE: &str = "10000000-0000-4000-8000-000000000001";
 const SESSION: &str = "10000000-0000-4000-8000-000000000002";
 
@@ -27,12 +28,17 @@ fn authenticate<T>(body: T, token: &str) -> Request<T> {
     request
         .metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request.metadata_mut().insert(
+        gitterm_core::remote::catalog::REQUEST_CAPABILITY,
+        gitterm_core::remote::catalog::CAPABILITY.parse().unwrap(),
+    );
     request
 }
 
 async fn open(
     client: &mut GitTermAgentClient<Channel>,
     token: &str,
+    workspace: &str,
     cwd: &Path,
 ) -> (
     ClaudeChatOpened,
@@ -46,7 +52,7 @@ async fn open(
             after_seq: None,
             runtime_generation: None,
             start_json: json!({
-                "workspace_uid": WORKSPACE,
+                "workspace_uid": workspace,
                 "session_uid": SESSION,
                 "workspace": "Fixture",
                 "cwd": cwd,
@@ -75,6 +81,87 @@ async fn open(
         .opened
         .unwrap();
     (opened, send, stream)
+}
+
+#[cfg(target_os = "macos")]
+fn activate_empty_catalog(root: &Path, desktop: &Path, store: &Path) {
+    use gitterm::agentd::workspace_catalog::import::{activate, ImportPaths};
+
+    // The source does not exist yet, so the test cannot drain any desktop
+    // process from the system inventory.
+    assert!(!desktop.exists());
+    activate(
+        &ImportPaths {
+            source: desktop.to_owned(),
+            agent: store.to_owned(),
+            legacy_live_record: root.join("live-activation.json"),
+            backups: root.join("backups"),
+        },
+        &Default::default(),
+        |_, _, _, _| std::ops::ControlFlow::Continue(()),
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+async fn create_fixture_workspace(
+    channel: Channel,
+    store: &Path,
+    checkout: &Path,
+    granted: &Path,
+) -> String {
+    use gitterm_core::remote::{
+        catalog::{Mutation, OWNER_TOKEN_FILE},
+        protocol::v6::{
+            workspace_catalog_client::WorkspaceCatalogClient, CatalogMutationRequest,
+            CatalogSnapshotRequest,
+        },
+    };
+
+    let owner = fs::read_to_string(store.join(OWNER_TOKEN_FILE)).unwrap();
+    let mut catalog = WorkspaceCatalogClient::new(channel);
+    let snapshot = catalog
+        .snapshot(authenticate(CatalogSnapshotRequest {}, owner.trim()))
+        .await
+        .unwrap()
+        .into_inner();
+    let request = |revision, operation| {
+        authenticate(
+            CatalogMutationRequest {
+                catalog_id: snapshot.catalog_id.clone(),
+                revision,
+                intent_id: uuid::Uuid::new_v4().to_string(),
+                operation_json: serde_json::to_vec(&operation).unwrap(),
+            },
+            owner.trim(),
+        )
+    };
+    let created = catalog
+        .mutate(request(
+            snapshot.revision,
+            Mutation::OpenFolder {
+                directory: checkout.to_str().unwrap().to_owned(),
+                name: Some("Fixture".into()),
+                initial_tab: None,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    catalog
+        .mutate(request(
+            created.revision,
+            Mutation::PatchWorkspace {
+                workspace_uid: created.workspace_uid.clone(),
+                fields: json!({"repos": [granted], "guidelines_off": true})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+        ))
+        .await
+        .unwrap();
+    created.workspace_uid
 }
 
 fn verify_launcher(trace: &str, agent_pid: u32) -> Result<(), String> {
@@ -141,16 +228,20 @@ fn init_repo(dir: &Path) {
 #[tokio::test]
 async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     let root = tempfile::tempdir().unwrap();
-    let checkout = root.path().join("checkout");
-    let desktop = root.path().join("desktop");
-    let store = root.path().join("agent");
-    let granted = root.path().join("granted");
-    let unrelated = root.path().join("unrelated");
+    let sandbox = root.path().canonicalize().unwrap();
+    let checkout = sandbox.join("checkout");
+    let desktop = sandbox.join("desktop");
+    let store = sandbox.join("agent");
+    let granted = sandbox.join("granted");
+    let unrelated = sandbox.join("unrelated");
     for repo in [&checkout, &granted, &unrelated] {
         init_repo(repo);
     }
-    fs::create_dir(&desktop).unwrap();
     fs::create_dir(&store).unwrap();
+    #[cfg(target_os = "macos")]
+    activate_empty_catalog(&sandbox, &desktop, &store);
+    fs::create_dir(&desktop).unwrap();
+    #[cfg(not(target_os = "macos"))]
     fs::write(
         desktop.join("workspaces.json"),
         json!({"active_workspace":0,"workspaces":[{
@@ -244,7 +335,7 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     let channel = Channel::from_shared(format!("http://{address}"))
         .unwrap()
         .connect_lazy();
-    let mut client = GitTermAgentClient::new(channel);
+    let mut client = GitTermAgentClient::new(channel.clone());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if client
@@ -261,7 +352,12 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     .await
     .expect("fixture agent did not become ready");
 
-    let (first, first_commands, first_stream) = open(&mut client, &token, &checkout).await;
+    #[cfg(target_os = "macos")]
+    let workspace = create_fixture_workspace(channel, &store, &checkout, &granted).await;
+    #[cfg(not(target_os = "macos"))]
+    let workspace = WORKSPACE.to_owned();
+    let (first, first_commands, first_stream) =
+        open(&mut client, &token, &workspace, &checkout).await;
     let reservation: serde_json::Value =
         serde_json::from_slice(&fs::read(store.join("chats.json")).unwrap()).unwrap();
     assert_eq!(reservation[0]["chat_id"], first.chat_id);
@@ -269,7 +365,7 @@ async fn durable_open_launches_once_under_serve_and_rejects_the_test_parent() {
     assert_eq!(reservation[0]["confirmed"], false);
     drop((first_commands, first_stream));
 
-    let (retry, commands, mut stream) = open(&mut client, &token, &checkout).await;
+    let (retry, commands, mut stream) = open(&mut client, &token, &workspace, &checkout).await;
     assert_eq!(retry.chat_id, first.chat_id);
     assert!(retry.attached);
     let launches = tokio::time::timeout(Duration::from_secs(5), async {

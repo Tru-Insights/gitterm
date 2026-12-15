@@ -425,7 +425,18 @@ impl crate::Shell {
         }
         if persistence == ClosePersistence::Pending && live {
             let workspace = state.workspace.id;
-            let bottom = state.store.bottom_source(id);
+            let bottom = pane
+                .read(cx)
+                .bottom_extra
+                .as_ref()
+                .and_then(|extra| extra.get(gitterm_core::remote::catalog::CATALOG_TAB_ID))
+                .and_then(serde_json::Value::as_str)
+                .map(|uid| crate::owner::BottomTabTarget::CatalogId(uid.to_owned()))
+                .or_else(|| {
+                    state.store.bottom_source(id).map(|(dir, occurrence)| {
+                        crate::owner::BottomTabTarget::LegacyPath(dir, occurrence)
+                    })
+                });
             let save =
                 self.owner
                     .read(cx)
@@ -677,7 +688,10 @@ impl crate::Shell {
             .expect("closing workspace exists")
     }
 
-    fn workspace_mut(&mut self, id: crate::data::WorkspaceId) -> &mut crate::WorkspaceDock {
+    pub(crate) fn workspace_mut(
+        &mut self,
+        id: crate::data::WorkspaceId,
+    ) -> &mut crate::WorkspaceDock {
         self.workspaces
             .iter_mut()
             .find(|state| state.workspace.id == id)
@@ -2315,8 +2329,21 @@ impl crate::Shell {
                         .unwrap_or_default(),
                 }),
         };
+        let keep_running = matches!(
+            &completion,
+            WorkspaceCompletion::Park(gitterm_core::park::Effect::Park {
+                mode: gitterm_core::park::Mode::KeepRunning,
+                ..
+            })
+        );
         let save = cx.background_executor().spawn(async move {
-            crate::workspace_config::save_live_workspace_for(&store, action, selected, binding)
+            crate::workspace_config::save_live_workspace_for(
+                &store,
+                action,
+                selected,
+                binding,
+                keep_running,
+            )
         });
         cx.spawn_in(window, async move |shell, cx| {
             let saved = save.await;
@@ -2375,7 +2402,18 @@ impl crate::Shell {
                                         .map(|w| w.workspace.id),
                                     _ => None,
                                 };
-                                shell.apply_park_to(effect, target, window, cx);
+                                let already_woke =
+                                    matches!(effect, gitterm_core::park::Effect::Park { .. })
+                                        && id.or(target).is_some_and(|id| {
+                                            shell
+                                                .owner
+                                                .read(cx)
+                                                .iced_workspace(id)
+                                                .is_some_and(|row| row.active)
+                                        });
+                                if !already_woke {
+                                    shell.apply_park_to(effect, target, window, cx);
+                                }
                                 shell.select_bar_workspace(cx);
                                 if let Some(id) = activate {
                                     shell.select_workspace_id(id, window, cx);

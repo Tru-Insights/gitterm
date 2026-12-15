@@ -27,6 +27,7 @@ const PARSE_CHUNK: usize = 64 * 1024;
 pub enum AgentTerminalSource {
     Start {
         workspace: String,
+        catalog_workspace: bool,
         launch: AgentSessionLaunch,
         terminal_uid: String,
         reattach: bool,
@@ -73,13 +74,14 @@ impl AgentTerminal {
         let (session_id, stop_on_close, start) = match self.source {
             AgentTerminalSource::Start {
                 workspace,
+                catalog_workspace,
                 launch,
                 terminal_uid,
                 reattach,
             } => (
                 managed_terminal_id(&terminal_uid)?,
                 true,
-                Some((workspace, launch, terminal_uid, reattach)),
+                Some((workspace, launch, terminal_uid, reattach, catalog_workspace)),
             ),
             AgentTerminalSource::Attach {
                 session_id,
@@ -95,7 +97,7 @@ impl AgentTerminal {
             }
             let mut fresh_start = None;
             let mut expected_launch = None;
-            if let Some((workspace, launch, uid, reattach)) = start {
+            if let Some((workspace, launch, uid, reattach, catalog_workspace)) = start {
                 let positional_uid = uid.starts_with("bottom-") || uid.starts_with("remote-");
                 if reattach && positional_uid {
                     expected_launch = Some(TerminalLaunchIdentity {
@@ -105,7 +107,7 @@ impl AgentTerminal {
                         kind: launch.kind.clone(),
                     });
                 }
-                fresh_start = Some((workspace, launch, uid, reattach));
+                fresh_start = Some((workspace, launch, uid, reattach, catalog_workspace));
             }
 
             let mut output_state = OutputState::default();
@@ -121,7 +123,7 @@ impl AgentTerminal {
                 return Ok(());
             }
             if matches!(attachment, Attachment::Missing(_))
-                && let Some((workspace, launch, uid, reattach)) = fresh_start
+                && let Some((workspace, launch, uid, reattach, catalog_workspace)) = fresh_start
                 && !reattach
             {
                 let launch = AgentSessionLaunch {
@@ -134,7 +136,7 @@ impl AgentTerminal {
                 }
                 let info = tokio::time::timeout(
                     CONNECT_TIMEOUT,
-                    backend.start_managed_terminal(workspace, launch, uid),
+                    backend.start_managed_terminal_for(workspace, launch, uid, catalog_workspace),
                 )
                 .await
                 .map_err(|_| "Timed out starting agent terminal".to_string())?

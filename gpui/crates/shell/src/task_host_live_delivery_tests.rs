@@ -363,6 +363,25 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
     .unwrap();
     d.stop(cx);
     wait_until(cx, |_| HostLock::acquire(&d.fixture.iced).is_ok());
+    let temporary = d.fixture.iced.parent().unwrap();
+    let program = super::delivery_tests::fake_claude(temporary);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let bin = home.join(".local/bin/claude");
+    std::fs::copy(program, bin).unwrap();
+    // This case exercises desktop-owned delivery with an agent-hosted chat.
+    let agent_desktop = temporary.join("delivery-agent-desktop");
+    std::fs::create_dir(&agent_desktop).unwrap();
+    std::fs::copy(
+        d.fixture.iced.join("workspaces.json"),
+        agent_desktop.join("workspaces.json"),
+    )
+    .unwrap();
+    let agent = Some(crate::chat::agent_fixture::AgentFixture::start(
+        &home,
+        &agent_desktop,
+        temporary,
+    ));
+    let agent_config = agent.as_ref().unwrap().config.clone();
     cx.update(|cx| cx.set_global(crate::safe_mode::SafeMode(safe)));
     let (restarted, _) = start(&d.fixture, cx);
     d.owner = restarted;
@@ -401,14 +420,8 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
         .expect("restored background parent must be registered before any selection");
     // Leave the restored pane unstarted. Delivery must launch it while the
     // task host is leased, then acknowledge only the accepted prompt.
-    let temporary = d.fixture.iced.parent().unwrap();
-    let program = super::delivery_tests::fake_claude(temporary);
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let bin = home.join(".local/bin/claude");
-    std::fs::copy(program, bin).unwrap();
-    let agent = crate::chat::agent_fixture::AgentFixture::start(&home, &d.fixture.iced, temporary);
-    let connect = |agent: &crate::chat::agent_fixture::AgentFixture, cx: &mut gpui::VisualTestContext| {
-        let config = agent.config.clone();
+    let connect = |cx: &mut gpui::VisualTestContext| {
+        let config = agent_config.clone();
         d.owner.update(cx, |owner, cx| owner.start_fixture_agent_link(config, cx));
         let timeout = Instant::now() + Duration::from_secs(8);
         while !cx.update(|_, cx| crate::local_agent::ready_binding(cx).is_some()) {
@@ -419,7 +432,7 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
         }
     };
     if !safe {
-        connect(&agent, cx);
+        connect(cx);
     }
     assert!(!pane.read_with(cx, |pane, _| pane.runtime_ready()));
     let tab = pane.read_with(cx, |pane, _| pane.target().tab_id);
@@ -517,7 +530,7 @@ fn deliver_to_restored_unstarted_parent(manual: bool, safe: bool, close_during_s
         }));
         // A normal launch uses the unchanged path and delivers the same held report.
         cx.update(|_, cx| cx.set_global(crate::safe_mode::SafeMode(false)));
-        connect(&agent, cx);
+        connect(cx);
         d.tick(cx);
     }
     wait_until(cx, |cx| {

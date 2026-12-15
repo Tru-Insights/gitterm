@@ -813,24 +813,13 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         }
         Ok(roots)
     }
-    pub(super) fn saved_workspaces(&self) -> Vec<crate::workspace_config::WorkspaceConfig> {
-        let path = self.host.services().state_root().join("workspaces.json");
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                match serde_json::from_slice::<crate::workspace_config::WorkspacesFile>(&bytes) {
-                    Ok(file) => file.workspaces,
-                    Err(error) => {
-                        eprintln!("read workspaces {}: {error}", path.display());
-                        Vec::new()
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => {
-                eprintln!("read workspaces {}: {error}", path.display());
-                Vec::new()
-            }
-        }
+    pub(super) fn saved_workspaces(
+        &self,
+    ) -> Result<Vec<crate::workspace_config::WorkspaceConfig>, String> {
+        self.callers
+            .workspace_document()
+            .ok_or_else(|| "workspace catalog unavailable".to_owned())?
+            .map(|file| file.workspaces.clone())
     }
     fn caller_conversation(
         &self,
@@ -845,7 +834,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             )
         })?;
         let mut uids = self
-            .saved_workspaces()
+            .saved_workspaces()?
             .into_iter()
             .flat_map(|w| w.tabs)
             .filter_map(|tab| Some((tab.session_uid?, tab.chat_session_id?)))

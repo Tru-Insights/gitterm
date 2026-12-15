@@ -867,3 +867,105 @@ message PhoneHostResponse {
   string address = 2;
   string status = 3;
 }
+
+// The catalog has its own service so runtime and pre-catalog fixtures can
+// continue to use GitTermAgent without implementing catalog administration.
+service WorkspaceCatalog {
+  rpc Activate(CatalogActivateRequest) returns (CatalogDocument);
+  rpc Snapshot(CatalogSnapshotRequest) returns (CatalogDocument);
+  rpc Watch(CatalogSnapshotRequest) returns (stream CatalogWatchEvent);
+  rpc Mutate(CatalogMutationRequest) returns (CatalogMutationReceipt);
+  rpc ListHostRows(CatalogHostRowsRequest) returns (CatalogHostRows);
+  rpc ListDesktopTabs(CatalogDesktopTabsRequest) returns (CatalogDesktopTabs);
+  rpc Admit(CatalogAdmissionRequest) returns (CatalogAdmission);
+  rpc ResolveCheckout(CatalogResolveCheckoutRequest) returns (CatalogAdmission);
+}
+
+message CatalogActivateRequest {
+  // A local operator may explicitly accept the last saved Iced state after
+  // a failed flush. Process, lock, worker and backup checks still apply.
+  bool accept_unflushed_iced = 1;
+  string source_root = 2;
+  bool accept_unflushed_gpui = 3;
+  // Replace this active catalog only after the source has passed the full
+  // import gate again. The previous catalog is retained for recovery.
+  optional string replace_catalog_id = 4;
+}
+
+message CatalogSnapshotRequest {}
+
+message CatalogDocument {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  bytes document_json = 3;
+  bytes activation_json = 4;
+}
+
+message CatalogWatchEvent {
+  oneof event {
+    CatalogDocument snapshot = 1;
+    bytes delta_json = 2;
+  }
+}
+
+message CatalogMutationRequest {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  string intent_id = 3;
+  bytes operation_json = 4;
+}
+
+message CatalogMutationReceipt {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  string workspace_uid = 3;
+  optional string initial_session_uid = 4;
+  // Present for a newly committed local-owner change. Replays retain only the receipt.
+  bytes delta_json = 5;
+}
+
+message CatalogAdmissionRequest {
+  string catalog_id = 1;
+  string workspace_uid = 2;
+  string cwd = 3;
+}
+
+message CatalogResolveCheckoutRequest {
+  string catalog_id = 1;
+  string cwd = 2;
+}
+
+message CatalogAdmission {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  string workspace_uid = 3;
+  string workspace_name = 4;
+  string cwd = 5;
+}
+
+message CatalogHostRowsRequest {}
+
+message CatalogHostRows {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  repeated CatalogHostWorkspace rows = 3;
+}
+
+message CatalogHostWorkspace {
+  string workspace_uid = 1;
+  string name = 2;
+  string root = 3;
+  repeated string repos = 4;
+  string color = 5;
+  string state = 6;
+}
+
+message CatalogDesktopTabsRequest {
+  repeated string workspace_uids = 1;
+}
+
+message CatalogDesktopTabs {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  bytes rows_json = 3;
+}

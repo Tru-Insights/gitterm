@@ -58,8 +58,6 @@ impl SavedFacts {
     ) -> anyhow::Result<Self> {
         use gitterm_core::{chat_facts, chats::ChatBackend, merge_plan, prs};
         use std::collections::{HashMap, HashSet};
-        let path = source.join("workspaces.json");
-        let file = crate::data::read_workspaces(&path)?;
         let watch_path = prs::WatchFile::path_in(source);
         let watch = prs::WatchFile::load(&watch_path);
         let plans_dir = merge_plan::plans_dir(source);
@@ -71,7 +69,7 @@ impl SavedFacts {
             .filter_map(|(id, pr)| Some((id.clone(), pr.brief()?)))
             .collect();
         let mut result = Self {
-            parked: file.workspaces.iter().filter(|w| w.is_parked()).count(),
+            parked: catalog.closed().iter().filter(|w| w.is_parked()).count(),
             ..Default::default()
         };
         let news_color = |kind: prs::NewsKind| match kind {
@@ -83,8 +81,7 @@ impl SavedFacts {
         };
         let mut parked_news: HashMap<WorkspaceId, News> = HashMap::new();
         result.attention_counts = iced_tab_attention_counts(catalog.open(), &tasks);
-        // Iced's machines: remote-agents.json, then workspaces.json's copies.
-        result.repo_machines = crate::remote_client::read_remotes(source)?
+        result.repo_machines = crate::remote_client::read_remotes(source, &catalog.remote_agents)?
             .iter()
             .map(|machine| Machine {
                 key: format!("agent:{}", machine.id),
@@ -98,16 +95,15 @@ impl SavedFacts {
             })
             .collect();
         result.machines = machine_news(&result.repo_machines);
-        result.remote_workspaces = file
+        result.remote_workspaces = catalog
             .remote_sessions
             .iter()
             .filter(|session| {
-                !file.workspaces.iter().any(|workspace| {
-                    workspace.active
-                        && workspace
-                            .remote_session
-                            .as_ref()
-                            .is_some_and(|open| open.session_name == session.session_name)
+                !catalog.workspaces().iter().any(|workspace| {
+                    workspace
+                        .remote_session
+                        .as_ref()
+                        .is_some_and(|open| open.session_name == session.session_name)
                 })
             })
             .map(|session| RemoteWorkspace {

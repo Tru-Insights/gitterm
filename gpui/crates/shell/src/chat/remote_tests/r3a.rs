@@ -20,6 +20,17 @@ fn fixture(
     linked: bool,
     saved_tabs: usize,
 ) -> (Fixture, Entity<Shell>, Link, &mut VisualTestContext) {
+    fixture_before_lease(cx, live, enabled, linked, saved_tabs, |_| {})
+}
+
+fn fixture_before_lease(
+    cx: &mut TestAppContext,
+    live: bool,
+    enabled: bool,
+    linked: bool,
+    saved_tabs: usize,
+    before_lease: impl FnOnce(&std::path::Path),
+) -> (Fixture, Entity<Shell>, Link, &mut VisualTestContext) {
     let project = tempfile::tempdir_in("/private/tmp").unwrap();
     let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
         let mut tabs = vec![];
@@ -37,6 +48,7 @@ fn fixture(
             "guidelines_off":true, "run_chats_in_agent":enabled, "active_tab":0, "tabs":tabs
         }]);
     });
+    before_lease(root.path());
     let state = root.path().join("iced");
     let preview = shell.read_with(cx, |s, cx| s.owner.read(cx).preview().unwrap());
     let shutdown = shell.read_with(cx, |s, cx| s.owner.read(cx).chat_shutdown.clone());
@@ -907,15 +919,23 @@ fn live_claude_first_send_launches_once_under_the_pinned_service(cx: &mut TestAp
     use std::{fs, os::unix::fs::PermissionsExt};
 
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let (fixture, shell, _link, cx) = fixture(cx, true, false, false, 0);
+    let mut desktop = None;
+    let (fixture, shell, _link, cx) = fixture_before_lease(cx, true, false, false, 0, |root| {
+        let home = root.join("fixture-home");
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("claude");
+        fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$PPID\" >> \"$HOME/fixture-ancestry\"\nwhile IFS= read -r line; do :; done\ntouch \"$HOME/fixture-reaped\"\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        desktop = Some(crate::chat::agent_fixture::AgentFixture::start(
+            &home,
+            &root.join("iced"),
+            root,
+        ));
+    });
     let root = fixture._root.path();
     let home = root.join("fixture-home");
-    let bin = home.join(".local/bin");
-    fs::create_dir_all(&bin).unwrap();
-    let program = bin.join("claude");
-    fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$PPID\" >> \"$HOME/fixture-ancestry\"\nwhile IFS= read -r line; do :; done\ntouch \"$HOME/fixture-reaped\"\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-    let desktop = crate::chat::agent_fixture::AgentFixture::start(&home, &root.join("iced"), root);
+    let desktop = desktop.unwrap();
     let service = &desktop.state_dir;
     let agent = desktop.config.clone();
     let agent_pid = fs::read_to_string(service.join("test-server.pid")).unwrap();
@@ -970,16 +990,20 @@ fn live_claude_first_send_launches_once_under_the_pinned_service(cx: &mut TestAp
         receipt.state,
         gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
     );
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !trace_path.exists() {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let trace = loop {
+        if let Ok(trace) = fs::read_to_string(&trace_path)
+            && trace.ends_with('\n')
+        {
+            break trace;
+        }
         assert!(
             std::time::Instant::now() < until,
             "the fixture Claude did not start"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
         cx.run_until_parked();
-    }
-    let trace = fs::read_to_string(&trace_path).unwrap();
+    };
     assert_eq!(trace.lines().collect::<Vec<_>>(), [agent_pid.trim()]);
     let rows: serde_json::Value =
         serde_json::from_slice(&fs::read(service.join("chats.json")).unwrap()).unwrap();

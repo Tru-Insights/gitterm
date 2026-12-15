@@ -193,15 +193,90 @@ impl Shell {
         let Some(reason) = reason else {
             return;
         };
-        let target = self
-            .workspaces
-            .iter()
-            .find(|state| {
-                state.parked.as_ref().is_some_and(|p| p.running)
-                    && state.panes.values().any(|candidate| candidate == &pane)
-            })
-            .map(|state| state.park_target(cx));
-        if let Some(target) = target {
+        let parked = self.workspaces.iter().find(|state| {
+            state.parked.as_ref().is_some_and(|p| p.running)
+                && state.panes.values().any(|candidate| candidate == &pane)
+        });
+        if let Some(state) = parked {
+            let target = state.park_target(cx);
+            let workspace = state.workspace.id;
+            if let Some(store) = cx
+                .try_global::<crate::workspace_config::LiveWorkspaces>()
+                .map(|live| live.0.clone())
+                .filter(|store| store.uses_agent_catalog())
+                && let Some(saved) = self.owner.read(cx).iced_workspace(workspace)
+                && crate::workspace_config::workspace_remote_id(saved).is_none()
+            {
+                let main_session = pane
+                    .read(cx)
+                    .task_session(cx)
+                    .map(|session| session.session_uid);
+                let bottom_catalog_tab = pane
+                    .read(cx)
+                    .bottom_extra
+                    .as_ref()
+                    .and_then(|extra| extra.get(gitterm_core::remote::catalog::CATALOG_TAB_ID))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let Some((workspace_uid, park_id, session_uid)) = saved
+                    .workspace_uid
+                    .clone()
+                    .zip(
+                        saved
+                            .extra
+                            .get("running_park_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                    )
+                    .zip(bottom_catalog_tab.or(main_session))
+                    .map(|((workspace_uid, park_id), session_uid)| {
+                        (workspace_uid, park_id, session_uid)
+                    })
+                else {
+                    return;
+                };
+                let effect = self.park_projection(cx).reduce(Intent::Return {
+                    uid: target.uid,
+                    woke: Some(reason),
+                });
+                let command =
+                    store.catalog_action(gitterm_core::remote::catalog::Mutation::WakePark {
+                        workspace_uid: workspace_uid.clone(),
+                        park_id,
+                        session_uid,
+                        reason,
+                    });
+                let root = store.root().to_path_buf();
+                cx.spawn_in(window, async move |shell, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { command.wait_ordered() })
+                        .await;
+                    _ = shell.update_in(cx, |shell, window, cx| match result {
+                        Ok((order, (_, file))) => {
+                            let woke = file.workspaces.iter().any(|row| {
+                                row.workspace_uid.as_ref() == Some(&workspace_uid)
+                                    && row.active
+                                    && row.extra.contains_key("park_wake_reason")
+                            });
+                            if woke {
+                                shell.owner.update(cx, |owner, cx| {
+                                    owner.apply_desktop_ack(&root, (order, file), cx);
+                                });
+                                shell.apply_park_to(effect, Some(workspace), window, cx);
+                                shell.select_bar_workspace(cx);
+                                shell.sync_git_visibility(false, cx);
+                                cx.notify();
+                            }
+                        }
+                        Err(error) => {
+                            shell.bar_error(format!("Wake parked workspace: {error}"), cx)
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
             self.park_intent(
                 Some(&target),
                 Intent::Return {
@@ -421,13 +496,27 @@ impl Shell {
                 }
                 crate::save_layout(state, cx);
                 if mode == Mode::Stop {
+                    let detach_remote_view = closing
+                        && cx
+                            .try_global::<crate::workspace_config::LiveWorkspaces>()
+                            .is_some_and(|live| live.0.uses_agent_catalog())
+                        && self
+                            .owner
+                            .read(cx)
+                            .iced_workspace(state.workspace.id)
+                            .is_some_and(|saved| {
+                                crate::workspace_config::workspace_remote_id(saved).is_some()
+                            });
                     for pane in state.panes.values() {
                         if let crate::pane::PaneContent::PreviewChat(view) = &pane.read(cx).content
                         {
                             let view = view.clone();
                             let target = view.read(cx).target();
                             let stopped = view.update(cx, |view, cx| {
-                                if closing && view.is_agent_local() {
+                                if detach_remote_view {
+                                    view.detach_for_move(cx);
+                                    true
+                                } else if closing && view.is_agent_local() {
                                     view.close(cx)
                                 } else {
                                     view.stop_runtime(cx)
@@ -445,7 +534,13 @@ impl Shell {
                             });
                         }
                         if let Some(target) = pane.read(cx).session.clone() {
-                            pane.update(cx, |pane, cx| pane.stop_target(&target, cx));
+                            pane.update(cx, |pane, cx| {
+                                if detach_remote_view {
+                                    pane.detach_target(&target, cx);
+                                } else {
+                                    pane.stop_target(&target, cx);
+                                }
+                            });
                         }
                     }
                     self.owner.update(cx, |owner, _| {

@@ -34,7 +34,8 @@ pub enum Mode {
     KeepRunning,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WakeReason {
     NeedsYou,
     Finished,

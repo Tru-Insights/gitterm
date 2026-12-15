@@ -29,6 +29,7 @@ pub fn standalone_terminal(mode: crate::launch::LaunchMode) -> Result<AgentTermi
         fresh_terminal_uid(),
         "shell".into(),
         false,
+        false,
     )?;
     Ok(AgentTerminal {
         backend: Box::new(move || {
@@ -221,6 +222,7 @@ pub(crate) fn managed_start(
     terminal_uid: String,
     kind: String,
     reattach: bool,
+    catalog_workspace: bool,
 ) -> Result<AgentTerminalSource, String> {
     use gitterm_core::remote::launch::AgentSessionLaunch;
     let cwd = launch
@@ -231,6 +233,7 @@ pub(crate) fn managed_start(
         .map_err(|_| "Terminal directory must be UTF-8")?;
     Ok(AgentTerminalSource::Start {
         workspace,
+        catalog_workspace,
         terminal_uid,
         reattach,
         launch: AgentSessionLaunch {

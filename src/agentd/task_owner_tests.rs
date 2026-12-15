@@ -25,12 +25,18 @@ fn request<T>(value: T) -> Request<T> {
 }
 
 fn service(root: &Path, agent: &Path) -> GitTermAgentService {
-    GitTermAgentService::new("fixture".into())
+    let service = GitTermAgentService::new("fixture".into())
         .with_workspace_config_root(root.into())
         .with_local_host(agent, "owner-token".into())
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    service
+        .local
+        .as_ref()
         .unwrap()
-        .with_task_host(agent)
-        .unwrap()
+        .0
+        .install_catalog_fixture(root, agent);
+    service.with_task_host(agent).unwrap()
 }
 fn hello() -> TaskHostHello {
     TaskHostHello {
@@ -113,7 +119,15 @@ async fn cutover_needs_both_source_locks_and_the_destination_lease() {
     assert_eq!(backups.len(), 1);
     assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
     let migrated_bytes = std::fs::read(&migrated).unwrap();
-    let refused = service(desktop.path(), agent.path());
+    // The live first agent holds the workspace catalog, so a second agent on
+    // this store cannot take it (in production it fails startup there). Build
+    // this one without the catalog to check that the task host also refuses.
+    let refused = GitTermAgentService::new("fixture".into())
+        .with_workspace_config_root(desktop.path().into())
+        .with_local_host(agent.path(), "owner-token".into())
+        .unwrap()
+        .with_task_host(agent.path())
+        .unwrap();
     assert!(refused.task_host().is_none());
     assert_eq!(std::fs::read(&migrated).unwrap(), migrated_bytes);
     for root in [desktop.path(), agent.path()] {
@@ -737,10 +751,7 @@ async fn open_sessions_list_task_panes_with_app_label_and_active() {
     let agent = tempfile::tempdir().unwrap();
     let service = service(root.path(), agent.path());
     let host = &service.local.as_ref().unwrap().0;
-    let facts = super::super::task_host::AgentCallerFacts::new(
-        std::sync::Arc::downgrade(host),
-        root.path().into(),
-    );
+    let facts = super::super::task_host::AgentCallerFacts::new(std::sync::Arc::downgrade(host));
     assert!(facts.open_sessions().is_empty());
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let _guard = host.register(hello(), tx).unwrap();

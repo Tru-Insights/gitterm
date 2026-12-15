@@ -15,10 +15,7 @@ use gitterm_core::{
         acp_launch::{self, Launch},
         remote_chat::RemoteAcpChatStart,
     },
-    remote::phone::{
-        agent_host::{local_workspaces, workspace_cwd},
-        claude_chats::ChatProcess,
-    },
+    remote::phone::{agent_host::workspace_cwd, claude_chats::ChatProcess},
     turn_snapshots::{Recorder, SnapshotRoots},
     workspace_config::WorkspaceConfig,
 };
@@ -305,7 +302,7 @@ impl LocalHost {
         if let Some(id) = &start.resume {
             validate_provider_id(id)?;
         }
-        let workspace = authorized_workspace(&desktop, &start.workspace_uid)?;
+        let workspace = authorized_workspace(self, &desktop, &start.workspace_uid)?;
         let cwd = workspace_cwd(&start.cwd, &workspace.dir, &workspace.repos)?;
         let chats = self
             .chats
@@ -855,20 +852,51 @@ fn validate_provider_id(id: &str) -> Result<(), Status> {
 }
 
 #[allow(clippy::result_large_err)]
-fn authorized_workspace(root: &Path, uid: &str) -> Result<WorkspaceConfig<String>, Status> {
-    let mut workspaces = local_workspaces(root)
-        .map_err(Status::internal)?
-        .into_iter()
-        .filter(|workspace| workspace.workspace_uid.as_deref() == Some(uid));
-    let workspace = workspaces.next().ok_or_else(|| {
-        Status::permission_denied("ACP workspace is not registered on this agent")
-    })?;
-    if workspaces.next().is_some() {
-        return Err(Status::failed_precondition(
-            "ACP workspace identity is ambiguous",
-        ));
+fn authorized_workspace(
+    _local: &LocalHost,
+    _root: &Path,
+    uid: &str,
+) -> Result<WorkspaceConfig<String>, Status> {
+    #[allow(clippy::result_large_err)]
+    fn find(
+        rows: &[WorkspaceConfig<String>],
+        uid: &str,
+    ) -> Result<WorkspaceConfig<String>, Status> {
+        let mut workspaces = rows
+            .iter()
+            .filter(|workspace| workspace.workspace_uid.as_deref() == Some(uid));
+        let workspace = workspaces.next().ok_or_else(|| {
+            Status::permission_denied("ACP workspace is not registered on this agent")
+        })?;
+        if workspaces.next().is_some() {
+            return Err(Status::failed_precondition(
+                "ACP workspace identity is ambiguous",
+            ));
+        }
+        Ok(workspace.clone())
     }
-    Ok(workspace)
+
+    #[cfg(target_os = "macos")]
+    {
+        use crate::agentd::workspace_catalog::CatalogError;
+
+        let rows = _local
+            .workspace_catalog()
+            .ok_or(CatalogError::Inactive)
+            .and_then(|writer| writer.snapshot())
+            .and_then(|snapshot| snapshot.phone_rows.clone())
+            .map_err(|error| match error {
+                CatalogError::Inactive => Status::unavailable("workspace catalog unavailable"),
+                error => Status::unavailable(format!("workspace catalog unavailable: {error:?}")),
+            })?;
+        find(&rows, uid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let rows = gitterm_core::workspace_document::read_legacy_local_workspaces(_root)
+            .map_err(Status::internal)?;
+        find(&rows, uid)
+    }
 }
 
 fn record_from_start(

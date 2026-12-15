@@ -85,6 +85,7 @@ impl SharedLocalIndex {
         self.register_task_store(
             config,
             &crate::tasks::TaskStore::path_for_config_root(config),
+            true,
         )
     }
 
@@ -92,6 +93,7 @@ impl SharedLocalIndex {
         &self,
         config: &Path,
         task_store_path: &Path,
+        legacy_workspaces: bool,
     ) -> Result<(), String> {
         {
             let mut state = self
@@ -106,7 +108,10 @@ impl SharedLocalIndex {
             }
             state.background_consumers += 1;
         }
-        if let Err(error) = self.inputs.register_task_store(config, task_store_path) {
+        if let Err(error) =
+            self.inputs
+                .register_task_store(config, task_store_path, legacy_workspaces)
+        {
             self.release_background()?;
             return Err(error);
         }

@@ -66,6 +66,14 @@ pub struct WorkspaceOwner {
 pub(crate) struct WorkspaceRecoveryNotice;
 impl EventEmitter<WorkspaceRecoveryNotice> for WorkspaceOwner {}
 
+pub(crate) struct LocalCatalogVisibilityChanged(pub Vec<crate::WorkspaceId>);
+impl EventEmitter<LocalCatalogVisibilityChanged> for WorkspaceOwner {}
+
+pub(crate) enum BottomTabTarget {
+    CatalogId(String),
+    LegacyPath(PathBuf, usize),
+}
+
 impl WorkspaceOwner {
     pub(crate) fn notice(&self) -> Option<&str> {
         self.workspace_recovery_notice
@@ -92,6 +100,67 @@ impl WorkspaceOwner {
                         cx.emit(WorkspaceRecoveryNotice);
                     })
                     .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn watch_local_catalog(
+        &mut self,
+        root: PathBuf,
+        mut updates: tokio::sync::watch::Receiver<gitterm_core::desktop_store::CatalogUpdate>,
+        cx: &mut Context<Self>,
+    ) {
+        self._tasks.push(cx.spawn(async move |owner, cx| {
+            let mut stale = false;
+            loop {
+                let update = updates.borrow_and_update().clone();
+                if owner
+                    .update(cx, |owner, cx| match update {
+                        Ok(Some((order, document))) => {
+                            if order > owner.full_publication_order {
+                                let prior: Vec<_> = owner
+                                    .iced_catalog()
+                                    .into_iter()
+                                    .flat_map(|catalog| catalog.all())
+                                    .map(|(id, row)| (id, row.active))
+                                    .collect();
+                                if owner.apply_desktop_ack(&root, (order, (*document).clone()), cx)
+                                {
+                                    let changed = prior
+                                        .into_iter()
+                                        .filter_map(|(id, active)| {
+                                            owner
+                                                .iced_workspace(id)
+                                                .filter(|row| row.active != active)
+                                                .map(|_| id)
+                                        })
+                                        .collect::<Vec<_>>();
+                                    if !changed.is_empty() {
+                                        cx.emit(LocalCatalogVisibilityChanged(changed));
+                                    }
+                                }
+                            }
+                            if stale {
+                                owner.workspace_recovery_notice = None;
+                                cx.emit(WorkspaceRecoveryNotice);
+                                stale = false;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            stale = true;
+                            let notice = format!("This Mac’s workspaces are stale. {error}");
+                            if owner.workspace_recovery_notice.as_ref() != Some(&notice) {
+                                owner.workspace_recovery_notice = Some(notice);
+                                cx.emit(WorkspaceRecoveryNotice);
+                            }
+                        }
+                    })
+                    .is_err()
+                    || updates.changed().await.is_err()
                 {
                     break;
                 }
@@ -616,23 +685,10 @@ impl WorkspaceOwner {
         mount_new: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut renamed = None;
-        if let Some(id) = transitioned
-            && let (Some(old), Some(next)) = (self.iced_workspace(id), catalog.get(id))
-            && (old.name != next.name || old.dir != next.dir || old.location != next.location)
-        {
-            if old.name != next.name {
-                renamed = Some((id, next.name.clone()));
-            }
-            for uid in old.tabs.iter().filter_map(|tab| tab.session_uid.as_ref()) {
-                if let Some(chat) = self.chats.get(uid) {
-                    chat.update(cx, |chat, _| chat.rebind_live_workspace(old, next));
-                }
-            }
-        }
         for (&workspace, callers) in &self.mounted_callers {
             catalog.bind_mounted_tabs(workspace, callers);
         }
+        let mut renamed = Vec::new();
         let changed_files = self
             .model
             .workspaces
@@ -642,6 +698,22 @@ impl WorkspaceOwner {
                 let new = catalog.get(state.id);
                 let changed = match (old, new) {
                     (Some(old), Some(new)) => {
+                        if old.name != new.name {
+                            renamed.push((state.id, new.name.clone()));
+                        }
+                        if (transitioned == Some(state.id)
+                            || old.workspace_uid.is_some()
+                                && old.workspace_uid == new.workspace_uid)
+                            && (old.name != new.name
+                                || old.dir != new.dir
+                                || old.location != new.location)
+                        {
+                            for uid in old.tabs.iter().filter_map(|tab| tab.session_uid.as_ref()) {
+                                if let Some(chat) = self.chats.get(uid) {
+                                    chat.update(cx, |chat, _| chat.rebind_live_workspace(old, new));
+                                }
+                            }
+                        }
                         old.dir != new.dir
                             || old.location != new.location
                             || old.repos != new.repos
@@ -723,14 +795,14 @@ impl WorkspaceOwner {
         workspace: crate::data::WorkspaceId,
         id: crate::data::SessionId,
         target: &gitterm_core::session::Target,
-        bottom: Option<(PathBuf, usize)>,
+        bottom: Option<BottomTabTarget>,
         cx: &App,
     ) -> Result<Option<LiveCloseReceipt>, String> {
         let Ok(saved) = self.saved_workspace_for_edit(workspace) else {
             return Ok(None);
         };
         let binding = crate::workspace_config::SavedWorkspaceTarget::of(saved);
-        if let Some((dir, occurrence)) = bottom.filter(|_| {
+        if let Some(bottom) = bottom.filter(|_| {
             !saved.is_legacy_remote()
                 && crate::workspace_config::workspace_remote_id(saved).is_none()
         }) {
@@ -753,23 +825,37 @@ impl WorkspaceOwner {
                         file.normalize_repos();
                     }
                     let terminals = &mut file.workspaces[index].bottom_terminals;
-                    let at = terminals
-                        .iter()
-                        .position(|item| {
-                            item.extra
-                                .get("session_uid")
+                    let at = match &bottom {
+                        BottomTabTarget::CatalogId(uid) => terminals.iter().position(|terminal| {
+                            terminal
+                                .extra
+                                .get(gitterm_core::remote::catalog::CATALOG_TAB_ID)
                                 .and_then(serde_json::Value::as_str)
-                                == Some(uid.as_str())
-                        })
-                        .or_else(|| {
-                            terminals
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, item)| std::path::Path::new(&item.dir) == dir)
-                                .nth(occurrence)
-                                .filter(|(_, item)| !item.extra.contains_key("session_uid"))
-                                .map(|(index, _)| index)
-                        });
+                                == Some(uid)
+                        }),
+                        BottomTabTarget::LegacyPath(dir, occurrence) => terminals
+                            .iter()
+                            .position(|terminal| {
+                                terminal
+                                    .extra
+                                    .get("session_uid")
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some(uid.as_str())
+                            })
+                            .or_else(|| {
+                                terminals
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, terminal)| {
+                                        std::path::Path::new(&terminal.dir) == dir
+                                    })
+                                    .nth(*occurrence)
+                                    .filter(|(_, terminal)| {
+                                        !terminal.extra.contains_key("session_uid")
+                                    })
+                                    .map(|(index, _)| index)
+                            }),
+                    };
                     if let Some(at) = at {
                         terminals.remove(at);
                     }
@@ -1099,7 +1185,7 @@ impl WorkspaceOwner {
             );
         };
         let catalog = self.iced_catalog().ok_or("Remote catalog is unavailable")?;
-        let remote = crate::remote_client::read_remotes(&catalog.source)
+        let remote = crate::remote_client::read_remotes(&catalog.source, &catalog.remote_agents)
             .map_err(|error| error.to_string())?
             .into_iter()
             .find(|remote| &remote.id == remote_id)
@@ -1622,7 +1708,7 @@ impl Drop for WorkspaceOwner {
 pub(crate) struct CatalogPublished {
     pub mount_new: bool,
     pub changed_files: std::collections::HashSet<crate::WorkspaceId>,
-    pub renamed: Option<(crate::WorkspaceId, String)>,
+    pub renamed: Vec<(crate::WorkspaceId, String)>,
 }
 impl EventEmitter<CatalogPublished> for WorkspaceOwner {}
 

@@ -69,6 +69,16 @@ impl Launched {
 }
 
 impl WorkersState {
+    pub fn launch_identities(&self) -> impl Iterator<Item = (&str, &str, &LaunchIdentity)> {
+        self.launched.iter().filter_map(|(session_id, worker)| {
+            if worker.exited {
+                return None;
+            }
+            let identity = worker.identity.as_ref()?;
+            Some((worker.task_id.as_str(), session_id.as_str(), identity))
+        })
+    }
+
     pub fn session_states(&self) -> Vec<session::State> {
         self.launched
             .values()

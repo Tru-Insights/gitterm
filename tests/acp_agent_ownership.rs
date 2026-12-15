@@ -184,7 +184,6 @@ impl Fixture {
             .to_string(),
         )
         .unwrap();
-        drop((listener, task_mcp, browser_mcp, phone_listener));
         let phones = PhoneRegistry::load(&desktop).unwrap();
         let code = phones
             .create_pairing("Fixture", PhoneScope::Act)
@@ -192,7 +191,7 @@ impl Fixture {
             .code;
         let phone = phones.redeem(&code).unwrap();
 
-        Self {
+        let fixture = Self {
             root,
             checkout,
             desktop,
@@ -202,7 +201,36 @@ impl Fixture {
             address,
             phone,
             phone_address,
+        };
+        #[cfg(target_os = "macos")]
+        {
+            use gitterm::agentd::workspace_catalog::import::{activate, ImportPaths};
+            activate(
+                &ImportPaths {
+                    source: fixture.desktop.canonicalize().unwrap(),
+                    agent: fixture.store.canonicalize().unwrap(),
+                    // The import refuses aliased paths, and macOS temp dirs sit
+                    // behind the /var -> /private/var symlink.
+                    legacy_live_record: fixture
+                        .root
+                        .path()
+                        .canonicalize()
+                        .unwrap()
+                        .join("fixture-live-record.json"),
+                    backups: fixture
+                        .root
+                        .path()
+                        .canonicalize()
+                        .unwrap()
+                        .join("fixture-backups"),
+                },
+                &Default::default(),
+                |_, _, _, _| std::ops::ControlFlow::Continue(()),
+            )
+            .unwrap();
         }
+        drop((listener, task_mcp, browser_mcp, phone_listener));
+        fixture
     }
 
     fn launch(&self) -> tokio::process::Child {
@@ -627,24 +655,10 @@ async fn phone_frame(socket: &mut PhoneSocket, matches: impl Fn(&Value) -> bool)
     .expect("phone frame timed out")
 }
 
-#[tokio::test]
-async fn phone_lists_and_drives_a_detached_agent_acp_chat() {
-    let fixture = Fixture::new("agy");
-    let mut host = fixture.launch();
-    let channel = wait_for_host(&mut host, fixture.address, &fixture.token).await;
-    let start = fixture.start("antigravity", SESSION, Some(PROVIDER_ID));
-    let (desktop_commands, mut desktop) = open(channel, &fixture.token, start.to_string()).await;
-    let chat_id = next(&mut desktop).await.opened.unwrap().chat_id;
-    wait_for_event(&mut desktop, |event| {
-        matches!(event, HarnessEvent::Ready { .. })
-    })
-    .await;
-    drop(desktop);
-    drop(desktop_commands);
-
+async fn phone_chat_list(fixture: &Fixture) -> Value {
     let address = fixture.phone_address;
     let client = hyper::Client::new();
-    let listing = tokio::time::timeout(TIMEOUT, async {
+    tokio::time::timeout(TIMEOUT, async {
         loop {
             let request = hyper::Request::get(format!("http://{address}/api/chats"))
                 .header("authorization", format!("Bearer {}", fixture.phone.token))
@@ -666,7 +680,26 @@ async fn phone_lists_and_drives_a_detached_agent_acp_chat() {
         }
     })
     .await
-    .unwrap();
+    .expect("the fixture phone listener did not answer")
+}
+
+#[tokio::test]
+async fn phone_lists_and_drives_a_detached_agent_acp_chat() {
+    let fixture = Fixture::new("agy");
+    let mut host = fixture.launch();
+    let channel = wait_for_host(&mut host, fixture.address, &fixture.token).await;
+    let start = fixture.start("antigravity", SESSION, Some(PROVIDER_ID));
+    let (desktop_commands, mut desktop) = open(channel, &fixture.token, start.to_string()).await;
+    let chat_id = next(&mut desktop).await.opened.unwrap().chat_id;
+    wait_for_event(&mut desktop, |event| {
+        matches!(event, HarnessEvent::Ready { .. })
+    })
+    .await;
+    drop(desktop);
+    drop(desktop_commands);
+
+    let address = fixture.phone_address;
+    let listing = phone_chat_list(&fixture).await;
     let rows = listing["running"].as_array().unwrap();
     assert!(
         rows.iter().any(|row| {
@@ -789,6 +822,8 @@ async fn adopts_a_legacy_session_when_iced_is_gone() {
     let _tasks = StateLock::acquire_named(&fixture.desktop, TASK_LOCK_FILE).unwrap();
     let mut host = fixture.launch();
     let channel = wait_for_host(&mut host, fixture.address, &fixture.token).await;
+    // Legacy phone import briefly holds the desktop lifetime lock before serving.
+    phone_chat_list(&fixture).await;
     let start = fixture.start("antigravity", SESSION, Some(PROVIDER_ID));
     let (commands, mut stream) = open(channel, &fixture.token, start.to_string()).await;
     assert_eq!(

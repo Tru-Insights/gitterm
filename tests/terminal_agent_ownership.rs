@@ -25,11 +25,41 @@ fn check_parent(trace: &str, agent: u32) -> Result<(), String> {
 
 #[tokio::test]
 async fn managed_ptys_keep_the_provider_under_serve_across_detach() {
+    const WORKSPACE: &str = "10000000-0000-4000-8000-000000000001";
     let root = tempfile::tempdir().unwrap();
     let desktop = root.path().join("desktop");
     let agent = root.path().join("agent");
     fs::create_dir(&desktop).unwrap();
     fs::create_dir(&agent).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        use gitterm::agentd::workspace_catalog::import::{activate, ImportPaths};
+
+        fs::write(
+            desktop.join("workspaces.json"),
+            serde_json::json!({"active_workspace": 0, "workspaces": [{
+                "workspace_uid": WORKSPACE, "name": "Fixture", "abbrev": "F",
+                "dir": root.path(), "color": "blue", "tabs": []
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let root = root.path().canonicalize().unwrap();
+        // Activation runs in this process; where netstat is empty the lsof
+        // fallback must see this process listening.
+        let _listening = TcpListener::bind("127.0.0.1:0").unwrap();
+        activate(
+            &ImportPaths {
+                source: desktop.canonicalize().unwrap(),
+                agent: agent.canonicalize().unwrap(),
+                legacy_live_record: root.join("fixture-live-record.json"),
+                backups: root.join("fixture-backups"),
+            },
+            &Default::default(),
+            |_, _, _, _| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    }
     let token = agent.join("token");
     fs::write(&token, uuid::Uuid::new_v4().to_string()).unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
@@ -49,12 +79,9 @@ exit 7
     .unwrap();
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    let executable = std::env::var_os("GITTERM_TERMINAL_TEST_AGENT")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_gitterm-v6-agent").into());
     let task_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let browser_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
     fs::write(
         agent.join("config.json"),
         serde_json::json!({
@@ -65,7 +92,9 @@ exit 7
         .to_string(),
     )
     .unwrap();
-    drop((task_mcp, browser_mcp));
+    drop((listener, task_mcp, browser_mcp));
+    let executable = std::env::var_os("GITTERM_TERMINAL_TEST_AGENT")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_gitterm-v6-agent").into());
     let mut serve = Command::new(executable)
         .args(["serve", "--addr", &address.to_string()])
         .env_clear()
@@ -137,7 +166,12 @@ exit 7
                 adopt_codex_session_id: None,
             };
             let started = client
-                .start_managed_terminal("fixture".into(), launch.clone(), uid.clone())
+                .start_managed_terminal_for(
+                    WORKSPACE.into(),
+                    launch.clone(),
+                    uid.clone(),
+                    cfg!(target_os = "macos"),
+                )
                 .await
                 .unwrap();
             let derived_id = managed_terminal_id(&uid).unwrap();
@@ -156,7 +190,12 @@ exit 7
             drop(input);
             drop(output);
             let retry = client
-                .start_managed_terminal("fixture".into(), launch, uid)
+                .start_managed_terminal_for(
+                    WORKSPACE.into(),
+                    launch,
+                    uid,
+                    cfg!(target_os = "macos"),
+                )
                 .await
                 .unwrap();
             assert_eq!(retry.session_id, derived_id);

@@ -103,11 +103,19 @@ pub(crate) fn show(cx: &mut App, error: &str) {
         .detach();
         cx.new(|_| failure)
     });
-    if let Err(error) = opened {
-        eprintln!("show GPUI startup failure window: {error:#}");
-        std::process::exit(1);
-    }
-    cx.on_window_closed(|_, _| std::process::exit(1)).detach();
+    let window_id = match opened {
+        Ok(window) => gpui::AnyWindowHandle::from(window).window_id(),
+        Err(error) => {
+            eprintln!("show GPUI startup failure window: {error:#}");
+            std::process::exit(1);
+        }
+    };
+    cx.on_window_closed(move |_, closed| {
+        if closed == window_id {
+            std::process::exit(1);
+        }
+    })
+    .detach();
     cx.activate(true);
 }
 

@@ -996,11 +996,17 @@ fn tru150_bottom_close_matches_directory_and_occurrence(cx: &mut TestAppContext)
     let second = SessionId::allocate();
     layout.bind_bottom_source(first, "/fixture/home".into());
     layout.bind_bottom_source(second, "/fixture/home".into());
-    let close = |cx: &mut TestAppContext, session, bottom| {
+    let close = |cx: &mut TestAppContext, session, (dir, occurrence)| {
         let receipt = cx.read(|cx| {
             owner
                 .read(cx)
-                .close_live_tab(workspace, session, &sessions::fresh_target(), bottom, cx)
+                .close_live_tab(
+                    workspace,
+                    session,
+                    &sessions::fresh_target(),
+                    Some(crate::owner::BottomTabTarget::LegacyPath(dir, occurrence)),
+                    cx,
+                )
                 .unwrap()
                 .unwrap()
         });
@@ -1008,7 +1014,7 @@ fn tru150_bottom_close_matches_directory_and_occurrence(cx: &mut TestAppContext)
             .unwrap()
             .unwrap()
     };
-    let saved = close(cx, second, layout.bottom_source(second));
+    let saved = close(cx, second, layout.bottom_source(second).unwrap());
     let markers: Vec<_> = saved
         .workspace
         .bottom_terminals
@@ -1020,7 +1026,7 @@ fn tru150_bottom_close_matches_directory_and_occurrence(cx: &mut TestAppContext)
         [&serde_json::json!("other"), &serde_json::json!("first")]
     );
     let before = std::fs::read(&path).unwrap();
-    close(cx, second, layout.bottom_source(second));
+    close(cx, second, layout.bottom_source(second).unwrap());
     assert_eq!(
         std::fs::read(&path).unwrap(),
         before,
@@ -1054,7 +1060,10 @@ fn tru150_close_skips_save_without_a_workspace_address(cx: &mut TestAppContext) 
                 id,
                 session,
                 &sessions::fresh_target(),
-                Some(("/fixture/twin".into(), 0)),
+                Some(crate::owner::BottomTabTarget::LegacyPath(
+                    "/fixture/twin".into(),
+                    0,
+                )),
                 cx,
             );
             assert!(result.unwrap().is_none());
@@ -1082,7 +1091,10 @@ fn tru150_close_skips_save_without_a_workspace_address(cx: &mut TestAppContext) 
                 removed,
                 session,
                 &sessions::fresh_target(),
-                Some(("/fixture/twin".into(), 0)),
+                Some(crate::owner::BottomTabTarget::LegacyPath(
+                    "/fixture/twin".into(),
+                    0,
+                )),
                 cx,
             )
             .unwrap()

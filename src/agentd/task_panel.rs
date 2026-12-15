@@ -402,11 +402,11 @@ impl Publishes {
             .store()
             .as_ref()
             .ok_or("GitTerm's task store is unavailable")?;
-        let account = gitterm_core::task_host::task_workspace_gh_account(
-            exec.host.services().state_root(),
-            store,
-            &task_id,
-        )?;
+        let file = exec
+            .callers
+            .workspace_document()
+            .ok_or("workspace catalog unavailable")??;
+        let account = gitterm_core::task_host::task_workspace_gh_account(&file, store, &task_id)?;
         let (path, branch, base, title, body) = (
             path.clone(),
             branch.clone(),

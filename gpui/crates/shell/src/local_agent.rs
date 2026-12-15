@@ -186,6 +186,39 @@ pub(crate) fn agent_from_config_dir(root: &std::path::Path) -> Result<RemoteAgen
         session_commands: Default::default(),
     })
 }
+
+pub(crate) fn workspace_catalog_owner(
+    mut agent: RemoteAgentConfig,
+    agent_root: &std::path::Path,
+    handshake: &gitterm_core::remote::client::RemoteAgentHandshake,
+) -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
+    use gitterm_core::remote::{
+        catalog::{CAPABILITY, OWNER_TOKEN_FILE},
+        config::RemoteAgentAuthConfig,
+    };
+
+    let loopback = agent
+        .endpoint
+        .strip_prefix("http://")
+        .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|address| address.ip().is_loopback() && address.port() != 0);
+    if !loopback || handshake.endpoint != agent.endpoint || handshake.remote_id != agent.id {
+        return Err("The workspace catalog owner credential requires the local agent".into());
+    }
+    if !handshake.capabilities.iter().any(|c| c == CAPABILITY) {
+        return Err("Update this Mac's GitTerm agent to move its workspaces".into());
+    }
+    let token = agent_root.join(OWNER_TOKEN_FILE);
+    let path = token
+        .to_str()
+        .ok_or("The catalog owner token path must be UTF-8")?;
+    agent.auth = RemoteAgentAuthConfig::Token {
+        token_ref: format!("file:{path}"),
+    };
+    Ok(crate::remote_client::PreviewSourceHost::backend_local(
+        agent,
+    ))
+}
 /// P1 bundles the bridge beside the desktop executable. Development installs
 /// use the per-user binary, never an arbitrary executable from PATH.
 // Its only caller (`chat::preview_agent::bundled_agent`) is compiled out of tests.
@@ -268,7 +301,12 @@ impl LocalAgentLink for TransportLink {
     }
     fn handshake(&self) -> Result<gitterm_core::remote::client::RemoteAgentHandshake, String> {
         system_call(|backend| {
-            Box::pin(async move { backend.handshake().await.map_err(|e| e.to_string()) })
+            Box::pin(async move {
+                backend
+                    .handshake_from_local_desktop()
+                    .await
+                    .map_err(|e| e.to_string())
+            })
         })
     }
     fn connect_mirror(&self, hello: Hello) -> Result<Connection, LinkError> {

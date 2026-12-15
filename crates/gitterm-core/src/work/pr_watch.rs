@@ -66,6 +66,7 @@ impl Snapshot {
 }
 #[derive(Clone)]
 pub struct LivePrs {
+    catalog_source: Option<CatalogSource>,
     read_cache: Arc<crate::file_read_cache::ReadCache>,
     pub root: PathBuf,
     task_store_path: PathBuf,
@@ -80,6 +81,7 @@ pub struct LivePrs {
     backfill_serial: Arc<Mutex<()>>,
     discovery: Arc<Mutex<Option<crate::work::pr_discovery::Discovery>>>,
     discovery_dirty: Arc<AtomicBool>,
+    catalog_dirty: Arc<AtomicBool>,
     discovery_inputs: Arc<Mutex<Option<DiscoveryInputs>>>,
     stopped: Arc<AtomicBool>,
     client: ClientFactory,
@@ -97,12 +99,15 @@ pub struct LivePrs {
     background_owner: Arc<Mutex<Option<Arc<crate::find::SharedLocalIndex>>>>,
     input_gates: Arc<Mutex<InputGates>>,
 }
+type CatalogSource =
+    Arc<dyn Fn() -> Result<Arc<crate::workspace_config::WorkspacesFile>, String> + Send + Sync>;
+
 #[derive(Default)]
 struct InputGates {
     discovery: crate::find::watch::Gate,
     watch: crate::find::watch::Gate,
     workers: crate::find::watch::Gate,
-    worker_files: Option<[Option<crate::file_read_cache::Stamp>; 2]>,
+    worker_input: Option<Option<crate::file_read_cache::Stamp>>,
     worker_safety: bool,
     prune_at: Option<chrono::DateTime<chrono::Utc>>,
     expiry: Option<chrono::DateTime<chrono::Utc>>,
@@ -117,7 +122,7 @@ struct InputGates {
 }
 struct WorkerAdmission {
     token: crate::find::watch::Token,
-    files: [Option<crate::file_read_cache::Stamp>; 2],
+    input: Option<crate::file_read_cache::Stamp>,
 }
 #[derive(PartialEq, Eq)]
 struct DiscoveryInputs {
@@ -137,11 +142,11 @@ impl DiscoveryInputs {
     ) -> Result<Self, String> {
         let mut files = BTreeMap::new();
         let mut fallback = false;
-        for path in [
+        let inputs = [
             task_store_path.to_path_buf(),
-            root.join("workspaces.json"),
             root.join("github-accounts.json"),
-        ] {
+        ];
+        for path in inputs {
             let stamp = crate::file_read_cache::stamp(&path)
                 .map_err(|e| format!("Stat PR discovery input {}: {e}", path.display()))?;
             files.insert(path, stamp);
@@ -267,6 +272,7 @@ impl LivePrs {
     ) -> Self {
         Self {
             root: services.state_root().into(),
+            catalog_source: None,
             task_store_path: crate::tasks::TaskStore::path_for_config_root(services.state_root()),
             services,
             home,
@@ -280,6 +286,7 @@ impl LivePrs {
             backfill_serial: Default::default(),
             discovery: Default::default(),
             discovery_dirty: Default::default(),
+            catalog_dirty: Default::default(),
             discovery_inputs: Default::default(),
             stopped: Default::default(),
             wake: Default::default(),
@@ -296,6 +303,36 @@ impl LivePrs {
             input_gates: Default::default(),
         }
     }
+    pub fn with_catalog_source(
+        mut self,
+        source: impl Fn() -> Result<Arc<crate::workspace_config::WorkspacesFile>, String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.catalog_source = Some(Arc::new(source));
+        self
+    }
+
+    pub fn catalog_changed(&self) {
+        self.catalog_dirty.store(true, Ordering::SeqCst);
+        self.worker_requested.store(true, Ordering::SeqCst);
+        if let Some(owner) = self.background_owner.lock().unwrap().as_ref() {
+            owner.inputs.catalog_changed();
+        }
+        self.wake.notify_one();
+    }
+
+    fn read_catalog(&self) -> Result<Catalog, String> {
+        let source = self
+            .catalog_source
+            .as_ref()
+            .ok_or("workspace catalog unavailable")?;
+        let file = source()?;
+        let (workspaces, closed) = file.workspaces.iter().cloned().partition(|w| w.active);
+        Ok(Catalog { workspaces, closed })
+    }
+
     pub fn with_task_store_path(mut self, path: PathBuf) -> Self {
         self.task_store_path = path;
         self
@@ -306,7 +343,8 @@ impl LivePrs {
         let Some(delegation) = store.delegation(id) else {
             return;
         };
-        let uid_to_chat = Catalog::read(&self.root)
+        let uid_to_chat = self
+            .read_catalog()
             .map(|catalog| {
                 catalog
                     .workspaces
@@ -387,7 +425,7 @@ impl LivePrs {
         }
         if let Some(home) = &self.home {
             let owner = crate::find::shared_local_index(home);
-            owner.register_task_store(&self.root, &self.task_store_path)?;
+            owner.register_task_store(&self.root, &self.task_store_path, false)?;
             if self.stopped.load(Ordering::SeqCst) {
                 owner.release_background()?;
                 return Err("PR watch owner stopped".into());
@@ -457,6 +495,7 @@ impl LivePrs {
                 || time_due
                 || self.refresh_requested.load(Ordering::SeqCst)
                 || self.discovery_dirty.load(Ordering::SeqCst)
+                || self.catalog_dirty.load(Ordering::SeqCst)
                 || gates.discovery.due(
                     owner.inputs.token(crate::find::watch::Domain::Discovery),
                     at,
@@ -484,6 +523,8 @@ impl LivePrs {
         // an atomic file read needs no command gate.
         let explicit_refresh = self.refresh_requested.swap(false, Ordering::SeqCst);
         let dirty = self.discovery_dirty.swap(false, Ordering::SeqCst);
+        let catalog_dirty = self.catalog_dirty.swap(false, Ordering::SeqCst);
+        let rediscover = explicit_refresh || dirty || catalog_dirty;
         let watch_token = owner
             .as_ref()
             .map(|o| o.inputs.token(crate::find::watch::Domain::WatchFile));
@@ -494,7 +535,7 @@ impl LivePrs {
                     o.inputs.token(crate::find::watch::Domain::Discovery),
                     at,
                     wall,
-                    explicit_refresh || dirty,
+                    rediscover,
                 )
         });
         let reload_watch = source_safety
@@ -560,11 +601,10 @@ impl LivePrs {
                     token,
                     at,
                     wall,
-                    explicit_refresh || dirty || expired,
+                    rediscover || expired,
                 )
             } else {
-                explicit_refresh
-                    || dirty
+                rediscover
                     || discovery_cache
                         .as_ref()
                         .is_none_or(|d| d.at.elapsed() >= Duration::from_secs(5))
@@ -645,7 +685,7 @@ impl LivePrs {
                 || discovery_cache
                     .as_ref()
                     .is_some_and(|d| discovery_expired(d, &snapshot.index, now));
-            if !explicit_refresh && !dirty && !expired && unchanged && discovery_cache.is_some() {
+            if !rediscover && !expired && unchanged && discovery_cache.is_some() {
                 discovery_cache.as_mut().unwrap().at = Instant::now();
                 None
             } else {
@@ -936,7 +976,9 @@ impl LivePrs {
             drop(workers);
             None
         };
-        let catalog = Catalog::read(&self.root).map_err(|e| format!("PR workspaces: {e:#}"))?;
+        let catalog = self
+            .read_catalog()
+            .map_err(|e| format!("PR workspaces: {e:#}"))?;
         let store = crate::tasks::TaskStore::load_shared(&self.task_store_path)
             .map_err(|e| e.to_string())?;
         let workspaces: Vec<_> = catalog
@@ -1207,7 +1249,7 @@ impl LivePrs {
         {
             self.input_gates.lock().unwrap().worker_reads += 1;
         }
-        let catalog = Catalog::read(&self.root).map_err(|e| e.to_string())?;
+        let catalog = self.read_catalog().map_err(|e| e.to_string())?;
         let store = crate::tasks::TaskStore::load_shared(&self.task_store_path)
             .map_err(|e| e.to_string())?;
         let all: Vec<_> = catalog
@@ -1241,26 +1283,24 @@ impl LivePrs {
         }
         gates.workers.begin(token, at, wall);
         drop(gates);
-        let mut files = [None, None];
-        for (i, path) in [&self.task_store_path, &self.root.join("workspaces.json")]
-            .into_iter()
-            .enumerate()
-        {
-            files[i] = crate::file_read_cache::stamp(path)
-                .map_err(|e| format!("Stat worker PR input {}: {e}", path.display()))?;
-        }
+        let input = crate::file_read_cache::stamp(&self.task_store_path).map_err(|e| {
+            format!(
+                "Stat worker PR input {}: {e}",
+                self.task_store_path.display()
+            )
+        })?;
         let mut gates = lock(&self.input_gates, "Validate worker inputs")?;
-        if !explicit && gates.worker_files.as_ref() == Some(&files) {
+        if !explicit && gates.worker_input.as_ref() == Some(&input) {
             gates.workers.complete(token);
             return Ok((false, None));
         }
-        Ok((true, Some(WorkerAdmission { token, files })))
+        Ok((true, Some(WorkerAdmission { token, input })))
     }
     fn complete_workers(&self, admission: Option<WorkerAdmission>) {
         if let Some(admission) = admission {
             let mut gates = self.input_gates.lock().unwrap();
             gates.workers.complete(admission.token);
-            gates.worker_files = Some(admission.files);
+            gates.worker_input = Some(admission.input);
         }
     }
     fn scan_workers(
@@ -1656,24 +1696,6 @@ struct Catalog {
     workspaces: Vec<crate::workspace_config::WorkspaceConfig>,
     closed: Vec<crate::workspace_config::WorkspaceConfig>,
 }
-impl Catalog {
-    fn read(root: &std::path::Path) -> Result<Self, String> {
-        let file = Self::read_document(root)?;
-        let (workspaces, closed) = file.workspaces.into_iter().partition(|w| w.active);
-        Ok(Self { workspaces, closed })
-    }
-
-    fn read_document(
-        root: &std::path::Path,
-    ) -> Result<crate::workspace_config::WorkspacesFile, String> {
-        let path = root.join("workspaces.json");
-        let bytes = std::fs::read(&path).map_err(|e| format!("Read workspaces: {e}"))?;
-        let mut file: crate::workspace_config::WorkspacesFile =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Read workspaces: {e}"))?;
-        file.normalize_repos();
-        Ok(file)
-    }
-}
 pub fn layout_key(w: &crate::workspace_config::WorkspaceConfig) -> String {
     let identity = serde_json::to_string(&(&w.name, &w.dir, &w.location)).expect("string identity");
     let mut hash = 0xcbf29ce484222325u64;
@@ -1822,7 +1844,11 @@ impl LivePrs {
             .home
             .as_deref()
             .ok_or("Cannot locate local transcript source")?;
-        let file = Catalog::read_document(&self.root)?;
+        let source = self
+            .catalog_source
+            .as_ref()
+            .ok_or("workspace catalog unavailable")?;
+        let file = source()?;
         let local = |location: Option<&WorkspaceLocationConfig>| {
             location.is_none_or(|loc| matches!(loc, WorkspaceLocationConfig::Local { .. }))
         };
@@ -1848,9 +1874,9 @@ impl LivePrs {
         let links = chat_links(&file.workspaces, &store);
         let repos: Vec<_> = file
             .repos
-            .into_iter()
+            .iter()
             .filter(|r| local(r.location.as_ref()))
-            .map(|r| PathBuf::from(r.dir))
+            .map(|r| PathBuf::from(&r.dir))
             .collect();
         let index = crate::find::shared_local_index(home).refresh()?;
         let targets = index

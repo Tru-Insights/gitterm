@@ -21,31 +21,6 @@ use std::{
 };
 use tonic::Status;
 
-/// Read the same local workspace document used by ListWorkspaces. File order
-/// preserves sidebar order within this Mac; remote machines own their catalogs.
-pub fn local_workspaces(root: &Path) -> Result<Vec<WorkspaceConfig<String>>, String> {
-    use crate::remote::config::WorkspaceLocationConfig;
-    let path = root.join("workspaces.json");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("read {}: {e}", path.display())),
-    };
-    let file: crate::workspace_config::WorkspacesFile<String> =
-        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    Ok(file
-        .workspaces
-        .into_iter()
-        .filter(|workspace| {
-            workspace.remote_session.is_none()
-                && matches!(
-                    workspace.location,
-                    None | Some(WorkspaceLocationConfig::Local { .. })
-                )
-        })
-        .collect())
-}
-
 /// Legacy name-addressed workspace links require an unambiguous local row.
 pub fn workspace_exposure(workspaces: &[WorkspaceConfig<String>]) -> HashMap<&str, bool> {
     let mut exposure = HashMap::new();
@@ -60,11 +35,14 @@ pub fn workspace_exposure(workspaces: &[WorkspaceConfig<String>]) -> HashMap<&st
 
 fn agent_workspaces(
     workspaces: &[WorkspaceConfig<String>],
+    all_local: bool,
 ) -> impl Iterator<Item = &WorkspaceConfig<String>> {
-    let exposure = workspace_exposure(workspaces);
-    workspaces
-        .iter()
-        .filter(move |workspace| exposure[workspace.name.as_str()])
+    let exposure = (!all_local).then(|| workspace_exposure(workspaces));
+    workspaces.iter().filter(move |workspace| {
+        exposure
+            .as_ref()
+            .is_none_or(|exposure| exposure[workspace.name.as_str()])
+    })
 }
 
 fn is_registered_claude_tab(tab: &WorkspaceTabConfig) -> bool {
@@ -130,21 +108,32 @@ pub fn workspace_cwd(cwd: &str, dir: &str, repos: &[String]) -> Result<String, S
 
 /// Resolve recent phone opens against the same host-owned tabs as discovery.
 #[allow(clippy::result_large_err)]
-pub fn saved_claude_start(
+pub fn saved_legacy_claude_start(
     root: &Path,
     session: &str,
+    rows: &[WorkspaceConfig<String>],
 ) -> Result<Option<RemoteClaudeChatStart>, Status> {
-    resolve_saved_claude_start(root, session, false)
+    resolve_saved_claude(root, session, rows, false, false)
 }
 
 #[allow(clippy::result_large_err)]
-fn resolve_saved_claude_start(
+pub fn saved_catalog_claude_start(
     root: &Path,
     session: &str,
+    workspaces: &[WorkspaceConfig<String>],
+) -> Result<Option<RemoteClaudeChatStart>, Status> {
+    resolve_saved_claude(root, session, workspaces, true, false)
+}
+
+#[allow(clippy::result_large_err)]
+fn resolve_saved_claude(
+    root: &Path,
+    session: &str,
+    workspaces: &[WorkspaceConfig<String>],
+    all_local: bool,
     phone: bool,
 ) -> Result<Option<RemoteClaudeChatStart>, Status> {
-    let workspaces = local_workspaces(root).map_err(Status::internal)?;
-    let mut matches = agent_workspaces(&workspaces).flat_map(|workspace| {
+    let mut matches = agent_workspaces(workspaces, all_local).flat_map(|workspace| {
         workspace.tabs.iter().filter_map(move |tab| {
             (tab.chat_session_id.as_deref() == Some(session) && is_agent_claude_tab(tab))
                 .then_some((workspace, tab))
@@ -154,7 +143,9 @@ fn resolve_saved_claude_start(
         return Ok(None);
     };
     if matches.any(|(other_workspace, other_tab)| {
-        other_workspace.name != workspace.name || other_tab.session_uid != tab.session_uid
+        other_workspace.workspace_uid != workspace.workspace_uid
+            || other_workspace.name != workspace.name
+            || other_tab.session_uid != tab.session_uid
     }) {
         return Err(Status::already_exists(format!(
             "Claude session {session} has conflicting saved workspace identities"
@@ -213,7 +204,16 @@ pub struct AgentPhoneHost {
     workspace_root: PathBuf,
     transcript_home: PathBuf,
     settings: Option<AgentPhoneSettings>,
+    catalog_source: Option<CatalogSource>,
     wake: Option<Arc<Continue>>,
+}
+
+type ReadCatalogRows = dyn Fn() -> Result<Arc<[WorkspaceConfig<String>]>, Status> + Send + Sync;
+type ChatWorkspaceUid = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+struct CatalogSource {
+    read: Arc<ReadCatalogRows>,
+    chat_workspace_uid: Arc<ChatWorkspaceUid>,
 }
 
 type PhoneStartHandler = dyn Fn(PhoneStart<'_>) -> Result<StartReceipt, Status> + Send + Sync;
@@ -232,6 +232,7 @@ pub struct PhoneWake<'a> {
     pub target: ContinueTarget,
     pairing: &'a str,
     root: &'a Path,
+    catalog_source: Option<&'a CatalogSource>,
     phones: &'a PhoneRegistry,
 }
 
@@ -245,7 +246,12 @@ impl PhoneWake<'_> {
         self.root
     }
 
-    pub fn admit_checkout(&self, workspace: &str, cwd: &str) -> Result<(), Status> {
+    pub fn admit_checkout(
+        &self,
+        workspace: &str,
+        workspace_uid: Option<&str>,
+        cwd: &str,
+    ) -> Result<(), Status> {
         let phone = self
             .phones
             .get(self.pairing)
@@ -254,13 +260,18 @@ impl PhoneWake<'_> {
             .scope
             .may_send_commands()
             .map_err(Status::permission_denied)?;
-        let workspace = enabled_workspace(self.root, workspace)?;
+        let selector = if self.catalog_source.is_some() {
+            workspace_uid.unwrap_or(workspace)
+        } else {
+            workspace
+        };
+        let workspace = enabled_workspace(self.catalog_source, selector)?;
         workspace_cwd(cwd, &workspace.dir, &workspace.repos)?;
         Ok(())
     }
 
     pub fn admit_start(&self, start: &RemoteClaudeChatStart) -> Result<(), Status> {
-        self.admit_checkout(&start.workspace, &start.cwd)?;
+        self.admit_checkout(&start.workspace, start.workspace_uid.as_deref(), &start.cwd)?;
         if !has_wake_mode(&start.permission_mode) {
             return Err(Status::failed_precondition(
                 "chat has no host-owned permission mode",
@@ -270,7 +281,14 @@ impl PhoneWake<'_> {
     }
 
     pub fn saved_start(&self) -> Result<Option<RemoteClaudeChatStart>, Status> {
-        resolve_saved_claude_start(self.root, self.id, true)
+        let rows = workspace_rows(self.catalog_source)?;
+        resolve_saved_claude(
+            self.root,
+            self.id,
+            &rows,
+            self.catalog_source.is_some(),
+            true,
+        )
     }
 }
 
@@ -287,6 +305,7 @@ pub struct PhoneStart<'a> {
     pub session_uid: String,
     pub selection: StartSelection,
     root: &'a Path,
+    catalog_source: Option<&'a CatalogSource>,
     phones: &'a PhoneRegistry,
     auto_mode: &'a dyn Fn() -> bool,
 }
@@ -295,7 +314,7 @@ pub struct PhoneStart<'a> {
 impl PhoneStart<'_> {
     pub fn admit(&self) -> Result<WorkspaceConfig<String>, Status> {
         self.admit_phone()?;
-        enabled_workspace(self.root, self.workspace)
+        enabled_workspace(self.catalog_source, self.workspace)
     }
 
     pub fn admit_phone(&self) -> Result<PhoneInfo, Status> {
@@ -347,12 +366,68 @@ impl PhoneStart<'_> {
 }
 
 #[allow(clippy::result_large_err)]
-fn enabled_workspace(root: &Path, id: &str) -> Result<WorkspaceConfig<String>, Status> {
-    let workspaces = local_workspaces(root).map_err(Status::internal)?;
-    let workspace = agent_workspaces(&workspaces)
-        .find(|ws| ws.name == id)
-        .cloned();
-    workspace.ok_or_else(|| Status::not_found("workspace is unavailable to this phone"))
+fn enabled_workspace(
+    catalog_source: Option<&CatalogSource>,
+    id: &str,
+) -> Result<WorkspaceConfig<String>, Status> {
+    let workspaces = workspace_rows(catalog_source)?;
+    let all_local = catalog_source.is_some();
+    let mut by_uid = agent_workspaces(&workspaces, all_local)
+        .filter(|workspace| workspace.workspace_uid.as_deref() == Some(id));
+    if all_local {
+        if let Some(workspace) = by_uid.next() {
+            return if by_uid.next().is_none() {
+                Ok(workspace.clone())
+            } else {
+                Err(Status::failed_precondition(
+                    "workspace identity is ambiguous",
+                ))
+            };
+        }
+    }
+    let mut by_name =
+        agent_workspaces(&workspaces, all_local).filter(|workspace| workspace.name == id);
+    match (by_name.next(), by_name.next()) {
+        (Some(workspace), None) => Ok(workspace.clone()),
+        _ => Err(Status::not_found("workspace is unavailable to this phone")),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn workspace_rows(
+    catalog_source: Option<&CatalogSource>,
+) -> Result<Arc<[WorkspaceConfig<String>]>, Status> {
+    match catalog_source {
+        Some(source) => (source.read)(),
+        None => Err(Status::unavailable("workspace catalog unavailable")),
+    }
+}
+
+fn exposed_row(workspace: &WorkspaceConfig<String>, all_local: bool) -> Value {
+    if all_local {
+        let id = workspace
+            .workspace_uid
+            .as_deref()
+            .unwrap_or(&workspace.name);
+        let state = if workspace.active {
+            "open"
+        } else if workspace.parked.is_some() {
+            "parked"
+        } else {
+            "closed"
+        };
+        json!({
+            "id": id,
+            "workspace_uid": workspace.workspace_uid,
+            "name": workspace.name,
+            "dir": workspace.dir,
+            "repos": workspace.repos,
+            "color": workspace.color,
+            "state": state,
+        })
+    } else {
+        json!({"id": workspace.name, "name": workspace.name})
+    }
 }
 
 fn host_chat_defaults(root: &Path) -> crate::settings::ChatDefaults {
@@ -386,6 +461,7 @@ impl AgentPhoneHost {
             workspace_root,
             transcript_home,
             settings: None,
+            catalog_source: None,
             wake: None,
         }
     }
@@ -402,6 +478,19 @@ impl AgentPhoneHost {
         self
     }
 
+    #[allow(clippy::result_large_err)] // Existing phone operations use tonic Status.
+    pub fn with_catalog_workspaces(
+        mut self,
+        read: impl Fn() -> Result<Arc<[WorkspaceConfig<String>]>, Status> + Send + Sync + 'static,
+        chat_workspace_uid: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.catalog_source = Some(CatalogSource {
+            read: Arc::new(read),
+            chat_workspace_uid: Arc::new(chat_workspace_uid),
+        });
+        self
+    }
+
     pub fn with_phone_wake(
         mut self,
         wake: impl Fn(PhoneWake<'_>) -> Result<String, Status> + Send + Sync + 'static,
@@ -411,14 +500,28 @@ impl AgentPhoneHost {
     }
 
     fn catalog(&self) -> Result<Catalog, String> {
-        let workspaces = local_workspaces(&self.workspace_root)?;
+        let workspaces = workspace_rows(self.catalog_source.as_ref())
+            .map_err(|error| error.message().to_owned())?;
+        let all_local = self.catalog_source.is_some();
         let mut by_session = HashMap::new();
+        let mut by_pane = HashMap::new();
         let mut ordered = Vec::new();
-        let mut admitted = HashMap::new();
-        for workspace in agent_workspaces(&workspaces) {
-            let row = json!({"id": workspace.name, "name": workspace.name});
+        let mut by_uid = HashMap::new();
+        let mut by_name = HashMap::new();
+        for workspace in agent_workspaces(&workspaces, all_local) {
+            let row = exposed_row(workspace, all_local);
+            let index = ordered.len();
             ordered.push(row.clone());
-            admitted.insert(workspace.name.as_str(), row.clone());
+            if let Some(uid) = workspace.workspace_uid.as_deref() {
+                by_uid
+                    .entry(uid)
+                    .and_modify(|position| *position = None)
+                    .or_insert(Some(index));
+            }
+            by_name
+                .entry(workspace.name.as_str())
+                .and_modify(|position| *position = None)
+                .or_insert(Some(index));
             for tab in &workspace.tabs {
                 let Some(id) = &tab.chat_session_id else {
                     continue;
@@ -428,6 +531,12 @@ impl AgentPhoneHost {
                     && workspace_cwd(&tab.dir, &workspace.dir, &workspace.repos).is_ok()
                 {
                     by_session.entry(id.clone()).or_insert_with(|| row.clone());
+                    if let Some(uid) = tab.session_uid.as_deref() {
+                        by_pane
+                            .entry(uid)
+                            .and_modify(|position| *position = None)
+                            .or_insert(Some(index));
+                    }
                 }
             }
         }
@@ -437,7 +546,18 @@ impl AgentPhoneHost {
             .list_with_acp()
             .into_iter()
             .filter(|chat| {
-                let Some(row) = admitted.get(chat.workspace.as_str()) else {
+                let known_uid = self
+                    .catalog_source
+                    .as_ref()
+                    .and_then(|source| (source.chat_workspace_uid)(&chat.chat_id));
+                let position = if let Some(uid) = known_uid {
+                    by_uid.get(uid.as_str()).copied().flatten()
+                } else if all_local && by_pane.contains_key(chat.session_uid.as_str()) {
+                    by_pane.get(chat.session_uid.as_str()).copied().flatten()
+                } else {
+                    by_name.get(chat.workspace.as_str()).copied().flatten()
+                };
+                let Some(row) = position.and_then(|index| ordered.get(index)) else {
                     return false;
                 };
                 by_chat.insert(chat.chat_id.clone(), row.clone());
@@ -636,7 +756,7 @@ impl PhoneHost for AgentPhoneHost {
     }
 
     fn launch_options(&self, phone: &PhoneInfo, workspace: &str) -> Result<Value, Status> {
-        let workspace = enabled_workspace(&self.workspace_root, workspace)?;
+        let workspace = enabled_workspace(self.catalog_source.as_ref(), workspace)?;
         workspace_cwd(&workspace.dir, &workspace.dir, &workspace.repos)?;
         Ok(settings::launch_options(
             &host_chat_defaults(&self.workspace_root),
@@ -663,6 +783,7 @@ impl PhoneHost for AgentPhoneHost {
             session_uid,
             selection,
             root: &self.workspace_root,
+            catalog_source: self.catalog_source.as_ref(),
             phones,
             auto_mode: &*settings.auto_mode,
         })
@@ -684,6 +805,7 @@ impl PhoneHost for AgentPhoneHost {
             target,
             pairing,
             root: &self.workspace_root,
+            catalog_source: self.catalog_source.as_ref(),
             phones,
         })
     }
@@ -737,20 +859,36 @@ impl PhoneHost for AgentPhoneHost {
     fn chat_available(&self, chat: &Chat) -> bool {
         // Retained attachments must still deliver a listed chat's final exit
         // event after the registry has removed it from the running list.
-        let Ok(workspaces) = local_workspaces(&self.workspace_root) else {
-            return false;
-        };
-        let mut matching = workspaces
-            .iter()
-            .filter(|workspace| workspace.name == chat.workspace());
-        matching.next().is_some() && matching.next().is_none()
+        let id = self
+            .catalog_source
+            .as_ref()
+            .and_then(|source| (source.chat_workspace_uid)(chat.chat_id()));
+        enabled_workspace(
+            self.catalog_source.as_ref(),
+            id.as_deref().unwrap_or(chat.workspace()),
+        )
+        .is_ok()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::claude_chats::ChatMetadata;
     use super::*;
+    pub(in crate::remote::phone) fn use_fixture_catalog(
+        host: AgentPhoneHost,
+        root: &Path,
+    ) -> AgentPhoneHost {
+        let root = root.to_path_buf();
+        #[allow(clippy::result_large_err)]
+        let rows = move || {
+            crate::workspace_document::read_legacy_local_workspaces(&root)
+                .map(Arc::from)
+                .map_err(Status::internal)
+        };
+        host.with_catalog_workspaces(rows, |_| None)
+    }
+
     use crate::{chat::types::HarnessCommand, harness::claude::ClaudeSessionConfig};
 
     #[test]
@@ -884,11 +1022,14 @@ mod tests {
                 )
                 .unwrap();
         }
-        let host = Arc::new(AgentPhoneHost::new(
-            registry.clone(),
-            root.path().join("recordings"),
-            root.path().into(),
-            root.path().into(),
+        let host = Arc::new(use_fixture_catalog(
+            AgentPhoneHost::new(
+                registry.clone(),
+                root.path().join("recordings"),
+                root.path().into(),
+                root.path().into(),
+            ),
+            root.path(),
         ));
         #[cfg(feature = "acp-host")]
         {
@@ -917,10 +1058,15 @@ mod tests {
             assert!(host.command(acp, HarnessCommand::Shutdown).await.is_err());
         }
         let listing = host.listing().unwrap();
+        let listed = listing["workspaces"].as_array().unwrap();
         assert_eq!(
-            listing["workspaces"],
-            json!([{"id":"Second", "name":"Second"}, {"id":"First", "name":"First"}, {"id":"Disabled", "name":"Disabled"}])
+            listed
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Second", "First", "Disabled"]
         );
+        assert!(listed.iter().all(|row| row["state"] == "open"));
         let running = listing["running"].as_array().unwrap();
         assert_eq!(
             running
