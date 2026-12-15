@@ -13,9 +13,6 @@ runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:hyp
 # Process hosts are available only to the agent and legacy Iced builds.
 agent-host = ["runtime"]
 
-# Legacy Iced process hosts are separate from the shared client APIs.
-legacy-iced-host = ["runtime"]
-
 excalidraw = []
 claude-native-host = ["runtime"]
 

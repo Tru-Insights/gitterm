@@ -15,10 +15,6 @@ if grep -Eq '^name = "(gpui([_-][^"]*)?|lb-wry)"$' Cargo.lock; then
     exit 1
 fi
 resolved=$(scripts/cargo.sh tree --manifest-path gpui/Cargo.toml --locked --target aarch64-apple-darwin -e normal,build --format '{p} {f}' --prefix none)
-if grep -Eq '^gitterm-core .*\blegacy-iced-host\b' <<< "$resolved"; then
-    echo "Legacy Iced host feature leaked into gitterm-gpui" >&2
-    exit 1
-fi
 if grep -Eq '^gitterm-terminal .*\btest-local-pty\b' <<< "$resolved"; then
     echo "Local PTY fixture feature leaked into gitterm-gpui" >&2
     exit 1
