@@ -560,7 +560,11 @@ impl RemoteClient for AgentClient {
             .map_err(|error| error.to_string())
     }
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
-        gitterm_core::remote::ssh_sessions::collect_remote_sessions(host)
+        RemoteSessionsSnapshot {
+            host_name: host.name.clone(),
+            sessions: Vec::new(),
+            error: Some("Configure a GitTerm agent to open sessions for this host".into()),
+        }
     }
     fn list_phones(&self, remote: &RemoteAgentConfig) -> Result<Vec<PairedPhoneInfo>, String> {
         let backend = PreviewSourceHost::backend(remote.clone().into());

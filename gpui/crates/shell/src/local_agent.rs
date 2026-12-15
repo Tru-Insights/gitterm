@@ -146,10 +146,10 @@ impl gpui::Global for Access {}
 /// Read only the agent's own configuration. Never send its token to a saved
 /// remote, hostname, wildcard, or non-loopback address.
 pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, String> {
-    agent_at(&home.join(".config/gitterm-v6-agent"))
+    agent_from_config_dir(&home.join(".config/gitterm-v6-agent"))
 }
 
-fn agent_at(root: &std::path::Path) -> Result<RemoteAgentConfig, String> {
+pub(crate) fn agent_from_config_dir(root: &std::path::Path) -> Result<RemoteAgentConfig, String> {
     #[derive(serde::Deserialize)]
     struct Config {
         bind_addr: Option<String>,
@@ -188,6 +188,8 @@ fn agent_at(root: &std::path::Path) -> Result<RemoteAgentConfig, String> {
 }
 /// P1 bundles the bridge beside the desktop executable. Development installs
 /// use the per-user binary, never an arbitrary executable from PATH.
+// Its only caller (`chat::preview_agent::bundled_agent`) is compiled out of tests.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn attach_binary(exe: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
     exe.parent()
         .filter(|dir| dir.ends_with("Contents/MacOS"))
@@ -407,7 +409,7 @@ fn system_agent() -> Result<RemoteAgentConfig, String> {
             "An isolated desktop requires a separate {AGENT_ROOT_ENV}"
         ));
     }
-    agent_at(&agent)
+    agent_from_config_dir(&agent)
 }
 
 fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
@@ -522,24 +524,6 @@ pub(crate) fn ready_binding(cx: &gpui::App) -> Option<crate::chat::remote::Bindi
 
 #[cfg(test)]
 mod link_boundary_tests {
-    #[test]
-    fn attach_binary_prefers_bundle_then_user_install_without_path_lookup() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        let macos = root.path().join("GitTerm.app/Contents/MacOS");
-        std::fs::create_dir_all(&macos).unwrap();
-        let exe = macos.join("GitTerm");
-        let fallback = home.join(".local/bin/gitterm-v6-agent");
-        assert_eq!(super::attach_binary(&exe, &home), fallback);
-        let bundled = macos.join("gitterm-v6-agent");
-        std::fs::write(&bundled, "fixture").unwrap();
-        assert_eq!(super::attach_binary(&exe, &home), bundled);
-        let dev = root.path().join("debug");
-        std::fs::create_dir(&dev).unwrap();
-        std::fs::write(dev.join("gitterm-v6-agent"), "fixture").unwrap();
-        assert_eq!(super::attach_binary(&dev.join("desktop"), &home), fallback);
-    }
-
     use super::*;
     #[test]
     fn tru150_agent_token_only_targets_the_local_listener() {

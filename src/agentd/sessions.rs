@@ -3,31 +3,482 @@
 //! The agent is the durable process host: sessions keep running while
 //! desktops connect and disconnect. Each session owns a PTY child, a
 //! bounded ring buffer of recent output (replayed on attach so a fresh
-//! desktop sees scrollback), and a broadcast channel for live output.
+//! desktop sees scrollback) also used to batch live output.
 //! Sessions do not survive an agent restart; tmux-behind-agent is the
 //! documented upgrade path if that ever matters.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Condvar, Mutex, Weak,
+};
+use std::time::Duration;
 
+use alacritty_terminal::{
+    event::VoidListener,
+    term::{test::TermSize, Config, TermMode},
+    vte::ansi::{Handler, KeyboardModes, KeyboardModesApplyBehavior, Mode, PrivateMode, Processor},
+    Term,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::{fs::File, io, os::fd::BorrowedFd};
+
+use gitterm_core::remote::launch::{managed_terminal_id, AgentSessionLaunch};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
-use tokio::sync::broadcast;
+use tokio::sync::Notify;
 
 use super::worker_terminals::{spawn_worker_child, WorkerLaunch, WorkerSession};
 
 /// Bytes of recent output kept per session for reattach replay.
-const RING_CAPACITY: usize = 256 * 1024;
-/// Broadcast depth; slow receivers drop old chunks (they already got the
-/// replay, and terminals tolerate gaps far better than blocking the PTY).
-const BROADCAST_CAPACITY: usize = 512;
+const REPLAY_BYTES: usize = 256 * 1024;
+/// A sole live reader back-pressures the PTY at this bound. With competing
+/// readers, only lagging attachments lose bytes.
+const LIVE_BYTES: usize = 1024 * 1024;
+const OUTPUT_FRAME_BYTES: usize = 64 * 1024;
+const BULK_FRAME_BYTES: u64 = 16 * 1024;
+const EXIT_REPLAY_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub enum SessionOutput {
-    Data(Vec<u8>),
+    Data(prost::bytes::Bytes),
     Exited(i32),
+}
+
+struct OutputBuffer {
+    stream_id: uuid::Uuid,
+    history: Mutex<OutputHistory>,
+    changed: Notify,
+    space: Notify,
+    blocking_space: Condvar,
+}
+
+#[derive(Default)]
+struct OutputHistory {
+    bytes: VecDeque<u8>,
+    end: u64,
+    exit: Option<i32>,
+    attachments: Vec<Arc<AtomicU64>>,
+    writer_blocked: bool,
+    stopped: bool,
+    attached_once: bool,
+    // When only one attachment exists, it can ask for a particular offset
+    // before the next wake. During HTTP/2 backpressure it leaves this empty.
+    wake_after: Option<u64>,
+    emulator: Option<(Processor, TerminalModes)>,
+    exited_modes: Vec<u8>,
+}
+
+/// The replay ring carries the screen text. Keep only the emulator's mode
+/// transitions on the agent so bulk text never needs a second grid update.
+struct TerminalModes(Term<VoidListener>);
+
+impl Handler for TerminalModes {
+    fn set_mode(&mut self, mode: Mode) {
+        self.0.set_mode(mode);
+    }
+
+    fn unset_mode(&mut self, mode: Mode) {
+        self.0.unset_mode(mode);
+    }
+
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        self.0.set_private_mode(mode);
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        self.0.unset_private_mode(mode);
+    }
+
+    fn set_keypad_application_mode(&mut self) {
+        self.0.set_keypad_application_mode();
+    }
+
+    fn unset_keypad_application_mode(&mut self) {
+        self.0.unset_keypad_application_mode();
+    }
+
+    fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        self.0.push_keyboard_mode(mode);
+    }
+
+    fn pop_keyboard_modes(&mut self, count: u16) {
+        self.0.pop_keyboard_modes(count);
+    }
+
+    fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
+        self.0.set_keyboard_mode(mode, behavior);
+    }
+
+    fn reset_state(&mut self) {
+        self.0.reset_state();
+    }
+}
+
+impl OutputHistory {
+    fn copy(&self, offset: usize, len: usize) -> Vec<u8> {
+        let (front, back) = self.bytes.as_slices();
+        let end = offset + len;
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(&front[offset.min(front.len())..end.min(front.len())]);
+        bytes.extend_from_slice(
+            &back[offset.saturating_sub(front.len())..end.saturating_sub(front.len())],
+        );
+        bytes
+    }
+
+    fn replay(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let len = self.bytes.len().min(REPLAY_BYTES);
+        let data = self.copy(self.bytes.len() - len, len);
+        let modes = self.emulator.as_mut().map_or_else(
+            || self.exited_modes.clone(),
+            |(parser, terminal)| {
+                // Synchronized output may contain mode changes.
+                parser.stop_sync(terminal);
+                mode_preamble(*terminal.0.mode())
+            },
+        );
+        (data, modes)
+    }
+}
+
+impl OutputBuffer {
+    fn new() -> Self {
+        let config = Config {
+            scrolling_history: 0,
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        let emulator = (
+            Processor::new(),
+            TerminalModes(Term::new(config, &TermSize::new(2, 2), VoidListener)),
+        );
+        Self {
+            stream_id: uuid::Uuid::new_v4(),
+            history: Mutex::new(OutputHistory {
+                emulator: Some(emulator),
+                ..Default::default()
+            }),
+            changed: Notify::new(),
+            space: Notify::new(),
+            blocking_space: Condvar::new(),
+        }
+    }
+
+    fn has_space(history: &mut OutputHistory, len: usize) -> bool {
+        let full = !history.stopped
+            && matches!(history.attachments.as_slice(), [cursor]
+                if history.end - cursor.load(Ordering::Relaxed) + len as u64 > LIVE_BYTES as u64);
+        history.writer_blocked = full;
+        !full
+    }
+
+    fn wake_writer(&self) {
+        self.space.notify_one();
+        self.blocking_space.notify_one();
+    }
+
+    fn stop_waiting(&self) {
+        let mut history = self.history.lock().expect("terminal output poisoned");
+        history.stopped = true;
+        if history.writer_blocked {
+            self.wake_writer();
+        }
+    }
+
+    #[cfg(unix)]
+    async fn push_async(&self, bytes: &[u8]) {
+        loop {
+            let space = self.space.notified();
+            {
+                let mut history = self.history.lock().expect("terminal output poisoned");
+                if Self::has_space(&mut history, bytes.len()) {
+                    self.append(history, bytes);
+                    return;
+                }
+            }
+            space.await;
+        }
+    }
+
+    fn push_blocking(&self, bytes: &[u8], lossless: bool) {
+        let mut history = self.history.lock().expect("terminal output poisoned");
+        if lossless {
+            history = self
+                .blocking_space
+                .wait_while(history, |history| !Self::has_space(history, bytes.len()))
+                .expect("terminal output poisoned");
+        }
+        self.append(history, bytes);
+    }
+
+    #[cfg(test)]
+    fn push(&self, bytes: &[u8]) {
+        self.push_blocking(bytes, false);
+    }
+
+    fn append(&self, mut history: std::sync::MutexGuard<'_, OutputHistory>, bytes: &[u8]) {
+        let capacity = if history.attachments.is_empty() {
+            REPLAY_BYTES
+        } else {
+            LIVE_BYTES
+        };
+        debug_assert!(bytes.len() <= capacity);
+        let excess = (history.bytes.len() + bytes.len()).saturating_sub(capacity);
+        history.bytes.drain(..excess);
+        history.bytes.extend(bytes);
+        if let Some((parser, terminal)) = &mut history.emulator {
+            parser.advance(terminal, bytes);
+        }
+        history.end += bytes.len() as u64;
+        let wake = history.attachments.len() > 1
+            || history
+                .wake_after
+                .is_some_and(|offset| offset <= history.end);
+        if wake {
+            history.wake_after = None;
+        }
+        drop(history);
+        if wake {
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn finish(&self, code: i32) {
+        let mut history = self.history.lock().expect("terminal output poisoned");
+        history.exit = Some(code);
+        if let Some((mut parser, mut terminal)) = history.emulator.take() {
+            parser.stop_sync(&mut terminal);
+            history.exited_modes = mode_preamble(*terminal.0.mode());
+        }
+        drop(history);
+        self.changed.notify_waiters();
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        self.history.lock().expect("terminal output poisoned").exit
+    }
+
+    fn attach(self: &Arc<Self>, live_from_start: bool) -> AttachHandles {
+        let mut history = self.history.lock().expect("terminal output poisoned");
+        let first_live = live_from_start
+            && !history.attached_once
+            && history.exit.is_none()
+            && history.end == history.bytes.len() as u64;
+        history.attached_once = true;
+        let cursor = Arc::new(AtomicU64::new(if first_live { 0 } else { history.end }));
+        history.attachments.push(cursor.clone());
+        if history.writer_blocked {
+            self.wake_writer();
+        }
+        if first_live {
+            return AttachHandles {
+                replay: Vec::new(),
+                modes: Vec::new(),
+                output_rx: OutputReceiver {
+                    output: self.clone(),
+                    cursor,
+                    finished: false,
+                },
+                already_exited: None,
+            };
+        }
+        let (replay, modes) = history.replay();
+        AttachHandles {
+            replay,
+            modes,
+            output_rx: OutputReceiver {
+                output: self.clone(),
+                cursor,
+                finished: false,
+            },
+            already_exited: history.exit,
+        }
+    }
+}
+
+fn mode_preamble(mode: TermMode) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (flag, code) in [
+        // The client checks the screen selector before painting replay.
+        (TermMode::ALT_SCREEN, 1049),
+        (TermMode::APP_CURSOR, 1),
+        (TermMode::ORIGIN, 6),
+        (TermMode::LINE_WRAP, 7),
+        (TermMode::SHOW_CURSOR, 25),
+        (TermMode::MOUSE_REPORT_CLICK, 1000),
+        (TermMode::MOUSE_DRAG, 1002),
+        (TermMode::MOUSE_MOTION, 1003),
+        (TermMode::FOCUS_IN_OUT, 1004),
+        (TermMode::UTF8_MOUSE, 1005),
+        (TermMode::SGR_MOUSE, 1006),
+        (TermMode::ALTERNATE_SCROLL, 1007),
+        (TermMode::URGENCY_HINTS, 1042),
+        (TermMode::BRACKETED_PASTE, 2004),
+    ] {
+        let command = if mode.contains(flag) { 'h' } else { 'l' };
+        write!(bytes, "\x1b[?{code}{command}").expect("write terminal mode");
+    }
+    for (flag, code) in [(TermMode::INSERT, 4), (TermMode::LINE_FEED_NEW_LINE, 20)] {
+        let command = if mode.contains(flag) { 'h' } else { 'l' };
+        write!(bytes, "\x1b[{code}{command}").expect("write terminal mode");
+    }
+    bytes.extend_from_slice(if mode.contains(TermMode::APP_KEYPAD) {
+        b"\x1b="
+    } else {
+        b"\x1b>"
+    });
+    let mut keyboard = 0u8;
+    for (index, flag) in [
+        TermMode::DISAMBIGUATE_ESC_CODES,
+        TermMode::REPORT_EVENT_TYPES,
+        TermMode::REPORT_ALTERNATE_KEYS,
+        TermMode::REPORT_ALL_KEYS_AS_ESC,
+        TermMode::REPORT_ASSOCIATED_TEXT,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        keyboard |= u8::from(mode.contains(flag)) << index;
+    }
+    write!(bytes, "\x1b[={keyboard}u").expect("write terminal keyboard mode");
+    bytes
+}
+
+pub struct OutputReceiver {
+    output: Arc<OutputBuffer>,
+    cursor: Arc<AtomicU64>,
+    finished: bool,
+}
+
+#[derive(Debug)]
+pub struct OutputLagged;
+
+enum OutputRead {
+    Ready(SessionOutput),
+    Empty,
+    Batch,
+}
+
+impl OutputReceiver {
+    pub(crate) fn position(&self) -> gitterm_core::remote::protocol::v6::TerminalOutputPosition {
+        gitterm_core::remote::protocol::v6::TerminalOutputPosition {
+            stream_id: self.output.stream_id.to_string(),
+            end: self.cursor.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn reset_to_replay(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let mut history = self
+            .output
+            .history
+            .lock()
+            .expect("terminal output poisoned");
+        self.cursor.store(history.end, Ordering::Relaxed);
+        if history.writer_blocked {
+            self.output.wake_writer();
+        }
+        history.replay()
+    }
+
+    #[cfg(test)]
+    pub fn try_recv(&mut self) -> Result<Option<SessionOutput>, OutputLagged> {
+        match Self::read(&self.output, &self.cursor, &mut self.finished, false)? {
+            OutputRead::Ready(output) => Ok(Some(output)),
+            OutputRead::Empty | OutputRead::Batch => Ok(None),
+        }
+    }
+
+    fn read(
+        output: &OutputBuffer,
+        cursor: &AtomicU64,
+        finished: &mut bool,
+        can_batch: bool,
+    ) -> Result<OutputRead, OutputLagged> {
+        let mut history = output.history.lock().expect("terminal output poisoned");
+        let position = cursor.load(Ordering::Relaxed);
+        let pending = history.end - position;
+        history.wake_after = None;
+        if pending > history.bytes.len() as u64 {
+            return Err(OutputLagged);
+        }
+        if pending != 0 {
+            // Interactive replies go straight out. Moderate bursts have one
+            // short opportunity to collect more bytes into the gRPC frame
+            // while the PTY reader continues draining into the buffer.
+            if can_batch
+                && history.attachments.len() == 1
+                && history.exit.is_none()
+                && (1024..BULK_FRAME_BYTES).contains(&pending)
+            {
+                history.wake_after = Some(position + BULK_FRAME_BYTES);
+                return Ok(OutputRead::Batch);
+            }
+            let offset = history.bytes.len() - pending as usize;
+            let len = (pending as usize).min(OUTPUT_FRAME_BYTES);
+            cursor.store(position + len as u64, Ordering::Relaxed);
+            if history.writer_blocked {
+                output.wake_writer();
+            }
+            return Ok(OutputRead::Ready(SessionOutput::Data(
+                history.copy(offset, len).into(),
+            )));
+        }
+        let exit = history.exit.filter(|_| !*finished);
+        *finished |= exit.is_some();
+        if history.attachments.len() == 1 && history.exit.is_none() {
+            history.wake_after = Some(history.end + 1);
+        }
+        Ok(exit.map_or(OutputRead::Empty, |code| {
+            OutputRead::Ready(SessionOutput::Exited(code))
+        }))
+    }
+
+    pub async fn recv(&mut self) -> Result<SessionOutput, OutputLagged> {
+        let mut can_batch = true;
+        loop {
+            // Register before reading so a writer racing an empty read wakes
+            // this future even if it publishes before the await.
+            let changed = self.output.changed.notified();
+            match Self::read(&self.output, &self.cursor, &mut self.finished, can_batch)? {
+                OutputRead::Ready(output) => return Ok(output),
+                OutputRead::Empty => changed.await,
+                OutputRead::Batch => {
+                    can_batch = false;
+                    tokio::select! {
+                        _ = changed => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_micros(250)) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for OutputReceiver {
+    fn drop(&mut self) {
+        let mut history = self
+            .output
+            .history
+            .lock()
+            .expect("terminal output poisoned");
+        history
+            .attachments
+            .retain(|cursor| !Arc::ptr_eq(cursor, &self.cursor));
+        if history.writer_blocked {
+            self.output.wake_writer();
+        }
+        if history.attachments.is_empty() {
+            history.wake_after = None;
+            let excess = history.bytes.len().saturating_sub(REPLAY_BYTES);
+            history.bytes.drain(..excess);
+            history.bytes.shrink_to(REPLAY_BYTES);
+        } else if history.attachments.len() == 1 {
+            // The remaining reader might have parked when there were two.
+            history.wake_after = Some(history.end + 1);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,44 +493,117 @@ pub struct SessionInfo {
     pub created_unix_secs: u64,
 }
 
-struct SessionHandle {
-    info: SessionInfo,
-    worker: Option<Arc<WorkerSession>>,
-    // Both hold the PTY master; `release_pty` drops them when the session ends.
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
-    ring: Arc<Mutex<VecDeque<u8>>>,
-    output_tx: broadcast::Sender<SessionOutput>,
-    exit: Arc<Mutex<Option<i32>>>,
+enum PtyReader {
+    Blocking(Box<dyn Read + Send>),
+    #[cfg(unix)]
+    Ready(tokio::io::unix::AsyncFd<File>),
 }
 
-impl SessionHandle {
-    /// Close this session's PTY master descriptors. Finished sessions stay
-    /// listed (exit code, replay) but must not hold a PTY once the child is
-    /// reaped and the reader has drained, or a long-lived agent runs out of
-    /// descriptors.
-    fn release_pty(&self) {
-        drop(self.writer.lock().expect("writer poisoned").take());
-        drop(self.master.lock().expect("master poisoned").take());
-    }
+pub(crate) struct SessionHandle {
+    info: SessionInfo,
+    managed_launch: Option<AgentSessionLaunch>,
+    worker: Option<Arc<WorkerSession>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    output: Arc<OutputBuffer>,
+    closing: AtomicBool,
+    registry: Weak<Mutex<HashMap<String, Arc<SessionHandle>>>>,
+    runtime: Option<tokio::runtime::Handle>,
+    #[cfg(unix)]
+    group: Option<i32>,
+    #[cfg(unix)]
+    nonblocking_fd: Option<i32>,
 }
 
 #[derive(Default)]
 pub struct SessionManager {
-    sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
-    next_id: AtomicU64,
+    sessions: Arc<Mutex<HashMap<String, Arc<SessionHandle>>>>,
+    pending_terminals: Mutex<HashSet<String>>,
+    shutting_down: AtomicBool,
     #[cfg(all(test, unix))]
     worker_start_delay: Option<std::time::Duration>,
 }
 
 pub struct AttachHandles {
     pub replay: Vec<u8>,
-    pub output_rx: broadcast::Receiver<SessionOutput>,
+    pub modes: Vec<u8>,
+    pub output_rx: OutputReceiver,
     pub already_exited: Option<i32>,
 }
 
 impl SessionManager {
+    pub(crate) fn start_managed_terminal(
+        &self,
+        workspace_id: String,
+        mut launch: AgentSessionLaunch,
+        uid: &str,
+    ) -> Result<SessionInfo, String> {
+        let id = managed_terminal_id(uid)?;
+        let cwd = std::path::Path::new(&launch.cwd);
+        if !cwd.is_absolute() {
+            return Err("cwd must be absolute".into());
+        }
+        let cwd = std::fs::canonicalize(cwd)
+            .map_err(|err| format!("could not resolve cwd {}: {err}", launch.cwd))?;
+        launch.cwd = cwd
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Terminal cwd must be UTF-8")?;
+        // A request can be retried with new viewport dimensions, but never
+        // replace the command, environment, or checkout for a known UID.
+        launch.env.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let spec = AgentSessionLaunch {
+            cols: 0,
+            rows: 0,
+            ..launch.clone()
+        };
+        {
+            let mut pending = self
+                .pending_terminals
+                .lock()
+                .expect("terminal reservations poisoned");
+            if let Some(handle) = self
+                .sessions
+                .lock()
+                .expect("session registry poisoned")
+                .get(&id)
+            {
+                if handle.info.workspace_id != workspace_id
+                    || handle.managed_launch.as_ref() != Some(&spec)
+                {
+                    return Err("Desktop terminal UID is already bound to another launch".into());
+                }
+                let mut info = handle.info.clone();
+                if let Some(code) = handle.output.exit_code() {
+                    info.running = false;
+                    info.exit_code = code;
+                }
+                return Ok(info);
+            }
+            if !pending.insert(id.clone()) {
+                return Err("Desktop terminal is still starting; reopen it to attach".into());
+            }
+        }
+        let result = self.spawn_session(
+            workspace_id,
+            launch.cwd,
+            launch.kind,
+            launch.command,
+            launch.env,
+            launch.cols,
+            launch.rows,
+            None,
+            id.clone(),
+            Some(spec),
+        );
+        self.pending_terminals
+            .lock()
+            .expect("terminal reservations poisoned")
+            .remove(&id);
+        result
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn with_worker_start_delay(delay: std::time::Duration) -> Self {
         Self {
@@ -114,6 +638,38 @@ impl SessionManager {
         rows: u16,
         worker_launch: Option<WorkerLaunch>,
     ) -> Result<SessionInfo, String> {
+        let id = format!("sess-{}", uuid::Uuid::new_v4());
+        self.spawn_session(
+            workspace_id,
+            cwd,
+            kind,
+            argv,
+            env,
+            cols,
+            rows,
+            worker_launch,
+            id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_session(
+        &self,
+        workspace_id: String,
+        cwd: String,
+        kind: String,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+        worker_launch: Option<WorkerLaunch>,
+        id: String,
+        managed_launch: Option<AgentSessionLaunch>,
+    ) -> Result<SessionInfo, String> {
+        if worker_launch.is_none() && self.shutting_down.load(Ordering::Acquire) {
+            return Err("Terminal host is shutting down".into());
+        }
         if argv.is_empty() || argv[0].trim().is_empty() {
             return Err("command must not be empty".to_string());
         }
@@ -139,6 +695,18 @@ impl SessionManager {
             })
             .map_err(|err| format!("could not open pty: {err}"))?;
 
+        #[cfg(unix)]
+        let nonblocking_fd = if worker_launch.is_none() {
+            let fd = pty
+                .master
+                .as_raw_fd()
+                .ok_or("PTY has no master descriptor")?;
+            set_pty_nonblocking(fd).map_err(|error| format!("set PTY nonblocking: {error}"))?;
+            Some(fd)
+        } else {
+            None
+        };
+
         let mut cmd = CommandBuilder::new(&argv[0]);
         cmd.args(&argv[1..]);
         cmd.cwd(&cwd_canonical);
@@ -151,10 +719,21 @@ impl SessionManager {
         for (name, value) in &env {
             cmd.env(name, value);
         }
-        let mut reader = pty
-            .master
-            .try_clone_reader()
-            .map_err(|err| format!("could not open pty reader: {err}"))?;
+        let blocking_reader = || {
+            pty.master
+                .try_clone_reader()
+                .map(PtyReader::Blocking)
+                .map_err(|err| format!("could not open pty reader: {err}"))
+        };
+        #[cfg(unix)]
+        let reader = match nonblocking_fd {
+            Some(fd) if tokio::runtime::Handle::try_current().is_ok() => {
+                register_pty_reader(fd).map_err(|error| format!("register PTY reader: {error}"))?
+            }
+            _ => blocking_reader()?,
+        };
+        #[cfg(not(unix))]
+        let reader = blocking_reader()?;
         let writer = pty
             .master
             .take_writer()
@@ -183,12 +762,8 @@ impl SessionManager {
         }
         // Darwin can discard unread output when the last slave descriptor
         // closes. Keep ours until the child is reaped and the reader is dry.
-        let mut slave_guard = Some(pty.slave);
-        if worker.is_none() {
-            drop(slave_guard.take());
-        }
+        let slave_guard = worker.is_some().then_some(pty.slave);
 
-        let id = format!("sess-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
         let created_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -204,109 +779,138 @@ impl SessionManager {
             created_unix_secs,
         };
 
-        let (output_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(RING_CAPACITY / 4)));
-        let exit = Arc::new(Mutex::new(None));
+        let output = Arc::new(OutputBuffer::new());
+        #[cfg(unix)]
+        let group = ordinary_child
+            .as_ref()
+            .and_then(|child| child.process_id())
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|&pid| pid > 1);
+        #[cfg(unix)]
+        let reader_fd = pty.master.as_raw_fd();
+        #[cfg(not(unix))]
+        let reader_fd = None;
 
         let handle = Arc::new(SessionHandle {
             info: info.clone(),
+            managed_launch,
             worker: worker.clone(),
             writer: Mutex::new(Some(writer)),
             master: Mutex::new(Some(pty.master)),
-            killer: Mutex::new(killer),
-            ring: ring.clone(),
-            output_tx: output_tx.clone(),
-            exit: exit.clone(),
+            killer: Mutex::new(Some(killer)),
+            output: output.clone(),
+            closing: AtomicBool::new(false),
+            registry: Arc::downgrade(&self.sessions),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            #[cfg(unix)]
+            group,
+            #[cfg(unix)]
+            nonblocking_fd,
         });
         // One reader feeds attach replay/live output and the worker emulator.
         // Workers reap independently: a descendant can keep the PTY open.
         let screen = worker.as_ref().map(|worker| worker.screen.clone());
-        let read_exit = exit.clone();
-        let read_output = output_tx.clone();
         let read_worker = worker.clone();
         // Pins the master descriptor used by poll until this reader finishes.
-        let read_handle = worker.as_ref().map(|_| handle.clone());
-        let ordinary_handle = ordinary_child.as_ref().map(|_| handle.clone());
-        let read_thread = std::thread::Builder::new()
-            .name(format!("pty-read-{id}"))
-            .spawn(move || {
-                #[cfg(unix)]
-                let reader_fd = read_handle.as_ref().and_then(|handle| {
-                    handle
-                        .master
-                        .lock()
-                        .expect("master poisoned")
-                        .as_ref()
-                        .and_then(|master| master.as_raw_fd())
-                });
-                #[cfg(not(unix))]
-                let reader_fd = None;
-                let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
-                let mut buf = [0u8; 8192];
-                loop {
-                    if slave_guard.is_some() {
-                        match worker_output_ready(reader_fd) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                if read_worker.as_ref().expect("worker reader").reaped() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            Err(error) => {
-                                eprintln!("[worker] poll PTY output: {error}");
-                                break;
-                            }
-                        }
-                    }
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(error) => {
-                            eprintln!("[agent] read PTY output: {error}");
-                            break;
-                        }
-                        Ok(n) => {
-                            let chunk = buf[..n].to_vec();
-                            if let Some(screen) = &screen {
-                                parser.advance(
-                                    &mut *screen.lock().expect("worker screen poisoned"),
-                                    &chunk,
+        let read_handle = handle.clone();
+        let read_thread = match reader {
+            #[cfg(unix)]
+            PtyReader::Ready(reader) => {
+                let mut child = ordinary_child.expect("ordinary PTY child");
+                tokio::spawn(async move {
+                    let wait_handle = read_handle.clone();
+                    let mut exited =
+                        tokio::task::spawn_blocking(move || wait_handle.reap_ordinary(&mut *child));
+                    let code = match read_ready_pty(&reader, &output, &mut exited).await {
+                        Ok(Some(code)) => code,
+                        read => {
+                            if let Err(error) = read {
+                                eprintln!(
+                                    "[agent] read PTY output for {}: {error}",
+                                    read_handle.info.session_id
                                 );
                             }
-                            {
-                                let mut ring = ring.lock().expect("ring poisoned");
-                                ring.extend(chunk.iter().copied());
-                                while ring.len() > RING_CAPACITY {
-                                    ring.pop_front();
+                            exited.await.unwrap_or(-1)
+                        }
+                    };
+                    drop(reader);
+                    read_handle.finish(code);
+                });
+                None
+            }
+            PtyReader::Blocking(mut reader) => Some(
+                std::thread::Builder::new()
+                    .name(format!("pty-read-{id}"))
+                    .spawn(move || {
+                        let mut parser: alacritty_terminal::vte::ansi::Processor =
+                            Default::default();
+                        let mut buf = [0u8; OUTPUT_FRAME_BYTES];
+                        loop {
+                            if slave_guard.is_some() {
+                                match worker_output_ready(reader_fd) {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        if read_worker.as_ref().expect("worker reader").reaped() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        eprintln!("[worker] poll PTY output: {error}");
+                                        break;
+                                    }
                                 }
-                                let _ = read_output.send(SessionOutput::Data(chunk));
+                            }
+                            #[cfg(unix)]
+                            let read = if let Some(fd) = nonblocking_fd {
+                                read_pty_burst(reader.as_mut(), fd, &mut buf)
+                            } else {
+                                reader.read(&mut buf)
+                            };
+                            #[cfg(not(unix))]
+                            let read = reader.read(&mut buf);
+                            match read {
+                                Ok(0) => break,
+                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue
+                                }
+                                Err(error) => {
+                                    eprintln!("[agent] read PTY output: {error}");
+                                    break;
+                                }
+                                Ok(n) => {
+                                    let chunk = &buf[..n];
+                                    if let Some(screen) = &screen {
+                                        parser.advance(
+                                            &mut *screen.lock().expect("worker screen poisoned"),
+                                            chunk,
+                                        );
+                                    }
+                                    output.push_blocking(chunk, read_worker.is_none());
+                                }
                             }
                         }
-                    }
-                }
-                drop(read_handle);
-                if let Some(mut child) = ordinary_child {
-                    let code = child
-                        .wait()
-                        .map(|status| status.exit_code() as i32)
-                        .unwrap_or(-1);
-                    if let Some(handle) = ordinary_handle {
-                        handle.release_pty();
-                    }
-                    *read_exit.lock().expect("exit slot poisoned") = Some(code);
-                    let _ = read_output.send(SessionOutput::Exited(code));
-                }
-            })
-            .map_err(|err| {
-                if let Some(worker) = &worker {
-                    worker.stop_now();
-                } else {
-                    let _ = handle.killer.lock().expect("killer poisoned").kill();
-                }
-                format!("could not spawn reader thread: {err}")
-            })?;
+                        drop(reader);
+                        drop(slave_guard);
+                        if let Some(mut child) = ordinary_child {
+                            let code = read_handle.reap_ordinary(&mut *child);
+                            read_handle.finish(code);
+                        }
+                    })
+                    .map_err(|err| {
+                        if let Some(worker) = &worker {
+                            worker.stop_now();
+                        } else if let Some(killer) =
+                            handle.killer.lock().expect("killer poisoned").as_mut()
+                        {
+                            let _ = killer.kill();
+                        }
+                        format!("could not spawn reader thread: {err}")
+                    })?,
+            ),
+        };
         if let Some(launch) = worker_launch {
+            let read_thread = read_thread.expect("workers use a blocking PTY reader");
             let worker = worker.as_ref().expect("worker configured").clone();
             // A short child can be in kernel exit waiting for PTY drainage.
             // Capture birth only once the reader exists, before publication.
@@ -318,8 +922,8 @@ impl SessionManager {
                 return Err(error);
             }
             let reaper = worker.clone();
-            let reaped_handle = handle.clone();
             let worker_id = id.clone();
+            let reaped_handle = handle.clone();
             std::thread::Builder::new()
                 .name(format!("worker-wait-{id}"))
                 .spawn(move || {
@@ -328,9 +932,7 @@ impl SessionManager {
                     if read_thread.join().is_err() {
                         eprintln!("[worker] PTY reader {worker_id} panicked");
                     }
-                    reaped_handle.release_pty();
-                    *exit.lock().expect("exit slot poisoned") = Some(code.unwrap_or(-1));
-                    let _ = output_tx.send(SessionOutput::Exited(code.unwrap_or(-1)));
+                    reaped_handle.finish(code.unwrap_or(-1));
                     let _ = launch
                         .exit_tx
                         .send(gitterm_core::task_host::exec::WorkerExit {
@@ -345,10 +947,12 @@ impl SessionManager {
                     format!("could not spawn worker reaper: {err}")
                 })?;
         }
-        self.sessions
-            .lock()
-            .expect("session registry poisoned")
-            .insert(id, handle);
+        let mut sessions = self.sessions.lock().expect("session registry poisoned");
+        if handle.worker.is_none() && self.shutting_down.load(Ordering::Acquire) {
+            handle.stop()?;
+            return Err("Terminal host is shutting down".into());
+        }
+        sessions.insert(id, handle);
         Ok(info)
     }
 
@@ -367,7 +971,7 @@ impl SessionManager {
             .get(id)
             .filter(|handle| handle.worker.is_some())
             .ok_or_else(|| format!("unknown worker {id}"))?;
-        let code = *handle.exit.lock().expect("exit slot poisoned");
+        let code = handle.output.exit_code();
         Ok(code)
     }
 
@@ -378,7 +982,7 @@ impl SessionManager {
             .filter(|handle| workspace_id.is_empty() || handle.info.workspace_id == workspace_id)
             .map(|handle| {
                 let mut info = handle.info.clone();
-                if let Some(code) = *handle.exit.lock().expect("exit slot poisoned") {
+                if let Some(code) = handle.output.exit_code() {
                     info.running = false;
                     info.exit_code = code;
                 }
@@ -390,105 +994,288 @@ impl SessionManager {
     }
 
     pub fn stop_session(&self, session_id: &str) -> Result<bool, String> {
-        let handle = {
-            let sessions = self.sessions.lock().expect("session registry poisoned");
-            sessions.get(session_id).cloned()
-        };
-        let Some(handle) = handle else {
-            return Err(format!("unknown session {session_id}"));
-        };
-        if handle.exit.lock().expect("exit slot poisoned").is_some() {
-            return Ok(false);
-        }
+        let mut sessions = self.sessions.lock().expect("session registry poisoned");
+        let handle = sessions
+            .get(session_id)
+            .ok_or_else(|| format!("unknown session {session_id}"))?;
         if let Some(worker) = &handle.worker {
+            if handle.output.exit_code().is_some() {
+                return Ok(false);
+            }
             worker.signal_kill()?;
             return Ok(true);
         }
-        handle
-            .killer
-            .lock()
-            .expect("killer poisoned")
-            .kill()
-            .map_err(|err| format!("could not stop {session_id}: {err}"))?;
-        Ok(true)
+
+        let signalled = handle.stop()?;
+        sessions.remove(session_id);
+        Ok(signalled)
     }
 
-    /// Remove exited sessions from the registry (list keeps them visible
-    /// until then so exit codes can be observed).
-    pub fn remove_session(&self, session_id: &str) -> bool {
+    pub(crate) fn shutdown_terminals(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let mut sessions = self.sessions.lock().expect("session registry poisoned");
+        sessions.retain(|_, session| {
+            if session.worker.is_some() {
+                return true;
+            }
+            if let Err(error) = session.stop() {
+                eprintln!("[agent] shut down terminal: {error}");
+            }
+            false
+        });
+    }
+
+    pub(crate) fn session(&self, session_id: &str) -> Result<Arc<SessionHandle>, String> {
         self.sessions
             .lock()
             .expect("session registry poisoned")
-            .remove(session_id)
-            .is_some()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown session {session_id}"))
     }
 
+    #[cfg(test)]
     pub fn attach(&self, session_id: &str, cols: u16, rows: u16) -> Result<AttachHandles, String> {
-        let handle = {
-            let sessions = self.sessions.lock().expect("session registry poisoned");
-            sessions.get(session_id).cloned()
-        };
-        let Some(handle) = handle else {
-            return Err(format!("unknown session {session_id}"));
-        };
-        // Ring updates and live publication share this lock: each byte is
-        // either in the replay or in live output, never both or neither.
-        let (output_rx, replay) = {
-            let ring = handle.ring.lock().expect("ring poisoned");
-            (handle.output_tx.subscribe(), ring.iter().copied().collect())
-        };
-        if cols > 0 && rows > 0 {
-            self.resize(session_id, cols, rows)?;
-        }
-        let already_exited = *handle.exit.lock().expect("exit slot poisoned");
-        Ok(AttachHandles {
-            replay,
-            output_rx,
-            already_exited,
-        })
+        self.session(session_id)?.attach(cols, rows, false)
     }
 
     pub fn write_input(&self, session_id: &str, data: &[u8]) -> Result<(), String> {
-        let handle = {
-            let sessions = self.sessions.lock().expect("session registry poisoned");
-            sessions.get(session_id).cloned()
-        };
-        let Some(handle) = handle else {
-            return Err(format!("unknown session {session_id}"));
-        };
-        let mut writer = handle.writer.lock().expect("writer poisoned");
-        let writer = writer
-            .as_mut()
-            .ok_or_else(|| format!("session {session_id} has exited"))?;
-        writer
-            .write_all(data)
-            .and_then(|_| writer.flush())
-            .map_err(|err| format!("write to {session_id} failed: {err}"))
+        self.session(session_id)?.write_input(data)
     }
 
+    #[cfg(test)]
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        let handle = {
-            let sessions = self.sessions.lock().expect("session registry poisoned");
-            sessions.get(session_id).cloned()
+        self.session(session_id)?.resize(cols, rows)
+    }
+}
+
+impl SessionHandle {
+    fn reap_ordinary(&self, child: &mut dyn portable_pty::Child) -> i32 {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            // Observe without reaping. Holding the killer lock across the
+            // reap prevents an explicit Close from signalling a reused PGID.
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+            loop {
+                let waited = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        group as libc::id_t,
+                        info.as_mut_ptr(),
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if waited == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    eprintln!("[agent] observe exit for {}: {error}", self.info.session_id);
+                    return -1;
+                }
+            }
+        }
+        #[cfg(unix)]
+        let status = if self.group.is_some() {
+            let mut killer = self.killer.lock().expect("killer poisoned");
+            let status = child.wait();
+            killer.take();
+            status
+        } else {
+            let status = child.wait();
+            self.killer.lock().expect("killer poisoned").take();
+            status
         };
-        let Some(handle) = handle else {
-            return Err(format!("unknown session {session_id}"));
+        #[cfg(not(unix))]
+        let status = {
+            let status = child.wait();
+            self.killer.lock().expect("killer poisoned").take();
+            status
         };
-        let mut screen = handle
+        status
+            .map(|status| status.exit_code() as i32)
+            .unwrap_or_else(|error| {
+                eprintln!(
+                    "[agent] reap PTY child for {}: {error}",
+                    self.info.session_id
+                );
+                -1
+            })
+    }
+
+    fn stop(&self) -> Result<bool, String> {
+        let mut killer = self.killer.lock().expect("killer poisoned");
+        let Some(killer) = killer.as_mut() else {
+            self.output.stop_waiting();
+            return Ok(false);
+        };
+        let result = self.signal_group(killer);
+        let signalled = match result {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => false,
+            Err(error) => return Err(format!("could not stop {}: {error}", self.info.session_id)),
+        };
+        self.closing.store(true, Ordering::Release);
+        self.output.stop_waiting();
+        Ok(signalled)
+    }
+
+    fn signal_group(&self, killer: &mut Box<dyn ChildKiller + Send + Sync>) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            // portable_pty's child is a session leader. Signal its original
+            // group while the unreaped leader still reserves its PID.
+            if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EPERM) {
+                return Err(error);
+            }
+            #[cfg(target_os = "macos")]
+            if super::worker_terminals::child_exited(group as u32).unwrap_or(false)
+                && matches!(
+                    gitterm_core::worker_process::macos::group_has_live_members(group as u32, None),
+                    Ok(false)
+                )
+            {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            // The group signal can be denied even when the unreaped leader
+            // can still be signalled directly.
+            if unsafe { libc::kill(group, libc::SIGKILL) } == 0 {
+                return Ok(());
+            }
+            return Err(io::Error::last_os_error());
+        }
+        killer.kill()
+    }
+
+    fn finish(&self, code: i32) {
+        self.closing.store(true, Ordering::Release);
+        drop(self.killer.lock().expect("killer poisoned").take());
+        drop(self.writer.lock().expect("writer poisoned").take());
+        drop(self.master.lock().expect("master poisoned").take());
+        if let (None, Some(runtime)) = (&self.worker, &self.runtime) {
+            let registry = self.registry.clone();
+            let id = self.info.session_id.clone();
+            let output = Arc::downgrade(&self.output);
+            let deadline = tokio::time::Instant::now() + EXIT_REPLAY_TTL;
+            runtime.spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                if let (Some(registry), Some(output)) = (registry.upgrade(), output.upgrade()) {
+                    let mut sessions = registry.lock().expect("session registry poisoned");
+                    if sessions
+                        .get(&id)
+                        .is_some_and(|session| Arc::ptr_eq(&session.output, &output))
+                    {
+                        sessions.remove(&id);
+                    }
+                }
+            });
+        }
+        self.output.finish(code);
+    }
+
+    pub(crate) fn matches_launch(
+        &self,
+        expected: &gitterm_core::remote::protocol::v6::TerminalLaunchIdentity,
+    ) -> Result<(), String> {
+        let cwd = std::path::Path::new(&expected.cwd);
+        let same = self.info.workspace_id == expected.workspace_id
+            && self.managed_launch.as_ref().is_some_and(|launch| {
+                launch.kind == expected.kind
+                    && launch.command == expected.command
+                    && cwd.is_absolute()
+                    && std::fs::canonicalize(cwd)
+                        .is_ok_and(|cwd| cwd == std::path::Path::new(&launch.cwd))
+            });
+        if same {
+            Ok(())
+        } else {
+            Err("Saved terminal launch differs from the agent session".into())
+        }
+    }
+
+    pub(crate) fn attach(
+        &self,
+        cols: u16,
+        rows: u16,
+        live_from_start: bool,
+    ) -> Result<AttachHandles, String> {
+        // Snapshot replay, the live cursor and exit status under one lock.
+        let attached = self.output.attach(live_from_start);
+        if attached.already_exited.is_none() && cols > 0 && rows > 0 {
+            self.resize(cols, rows).or_else(|error| {
+                if self.closing.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })?;
+        }
+        Ok(attached)
+    }
+
+    pub(crate) fn write_input(&self, data: &[u8]) -> Result<(), String> {
+        let mut writer = self.writer.lock().expect("writer poisoned");
+        let writer = writer.as_mut().ok_or("terminal PTY has exited")?;
+        #[cfg(unix)]
+        let write = if let Some(fd) = self.nonblocking_fd {
+            write_pty_all(writer.as_mut(), fd, data, &self.closing)
+        } else {
+            writer.write_all(data)
+        };
+        #[cfg(not(unix))]
+        let write = writer.write_all(data);
+        write
+            .and_then(|_| writer.flush())
+            .map_err(|err| format!("write to {} failed: {err}", self.info.session_id))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn try_write_key(&self, key: u8) -> io::Result<bool> {
+        if self.nonblocking_fd.is_none() {
+            return Ok(false);
+        }
+        let mut writer = match self.writer.try_lock() {
+            Ok(writer) => writer,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("writer poisoned"),
+        };
+        let writer = writer.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        match writer.write(&[key]) {
+            Ok(written) => Ok(written == 1),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        let mut screen = self
             .worker
             .as_ref()
             .map(|worker| worker.screen.lock().expect("worker screen poisoned"));
-        // An exited session has no PTY left; its worker screen still resizes.
-        if let Some(master) = handle.master.lock().expect("master poisoned").as_ref() {
-            master
-                .resize(PtySize {
-                    rows: rows.max(2),
-                    cols: cols.max(2),
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|err| format!("resize of {session_id} failed: {err}"))?;
-        }
+        let result = self
+            .master
+            .lock()
+            .expect("master poisoned")
+            .as_ref()
+            .ok_or("terminal PTY has exited")?
+            .resize(PtySize {
+                rows: rows.max(2),
+                cols: cols.max(2),
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        result.map_err(|err| format!("resize of {} failed: {err}", self.info.session_id))?;
         if let Some(screen) = &mut screen {
             screen.resize(alacritty_terminal::term::test::TermSize::new(
                 cols.max(2) as usize,
@@ -499,20 +1286,176 @@ impl SessionManager {
     }
 }
 
+#[cfg(unix)]
+fn register_pty_reader(fd: i32) -> io::Result<PtyReader> {
+    // The session's master is owned by the caller until we finish duplicating it.
+    let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    tokio::io::unix::AsyncFd::with_interest(File::from(owned), tokio::io::Interest::READABLE)
+        .map(PtyReader::Ready)
+}
+
+#[cfg(unix)]
+async fn read_ready_pty(
+    reader: &tokio::io::unix::AsyncFd<File>,
+    output: &OutputBuffer,
+    exited: &mut tokio::task::JoinHandle<i32>,
+) -> io::Result<Option<i32>> {
+    let mut buffer = vec![0; OUTPUT_FRAME_BYTES];
+    loop {
+        let mut ready = tokio::select! {
+            code = &mut *exited => {
+                // The child has exited, but descendants can keep the slave
+                // open. Drain available output without waiting for EOF.
+                if let Err(error) = drain_ready_pty_tail(reader, output, &mut buffer).await {
+                    eprintln!("[agent] drain PTY output: {error}");
+                }
+                return Ok(Some(code.unwrap_or(-1)));
+            }
+            ready = reader.readable() => ready?,
+        };
+        let mut len = 0;
+        let end = loop {
+            match ready.try_io(|descriptor| {
+                let mut file = descriptor.get_ref();
+                file.read(&mut buffer[len..])
+            }) {
+                Err(_) => break None,
+                Ok(Ok(0)) => break Some(Ok(None)),
+                Ok(Ok(count)) => {
+                    len += count;
+                    if len == buffer.len() {
+                        break None;
+                    }
+                }
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => break Some(Ok(None)),
+                Ok(Err(error)) => break Some(Err(error)),
+            }
+        };
+        if len != 0 {
+            output.push_async(&buffer[..len]).await;
+        }
+        if let Some(end) = end {
+            return end;
+        }
+        if len == buffer.len() {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn drain_ready_pty_tail(
+    reader: &tokio::io::unix::AsyncFd<File>,
+    output: &OutputBuffer,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let mut file = reader.get_ref();
+    let mut drained = 0;
+    while drained < LIVE_BYTES {
+        match file.read(buffer) {
+            Ok(0) => break,
+            Ok(len) => {
+                drained += len;
+                output.push_async(&buffer[..len]).await;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(libc::EIO) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_pty_nonblocking(fd: i32) -> io::Result<()> {
+    // The reader and writer duplicate this descriptor, so they share its flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_pty_burst(reader: &mut dyn Read, fd: i32, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut len = 0;
+    let mut hangup = false;
+    loop {
+        match reader.read(&mut buffer[len..]) {
+            Ok(0) => return Ok(len),
+            Ok(count) => {
+                len += count;
+                if len == buffer.len() {
+                    return Ok(len);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if len != 0 || hangup {
+                    return Ok(len);
+                }
+                hangup = poll_pty(fd, libc::POLLIN, -1)? & (libc::POLLHUP | libc::POLLERR) != 0;
+            }
+            Err(_) if len != 0 => return Ok(len),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_pty_all(
+    writer: &mut dyn Write,
+    fd: i32,
+    mut data: &[u8],
+    closing: &AtomicBool,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        if closing.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        match writer.write(data) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(len) => data = &data[len..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if poll_pty(fd, libc::POLLOUT, 100)? & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 // Only workers retain a slave guard. Poll avoids a permanently blocking read
 // when that guard is the sole open slave and the child produced no output.
 #[cfg(unix)]
 fn worker_output_ready(fd: Option<i32>) -> std::io::Result<bool> {
     let fd = fd.ok_or_else(|| std::io::Error::other("worker PTY has no descriptor"))?;
+    poll_pty(fd, libc::POLLIN, 50).map(|events| events != 0)
+}
+
+#[cfg(unix)]
+fn poll_pty(fd: i32, events: i16, timeout_ms: i32) -> io::Result<i16> {
     let mut poll = libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
     loop {
-        let result = unsafe { libc::poll(&mut poll, 1, 50) };
+        let result = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
         if result >= 0 {
-            return Ok(result > 0);
+            if poll.revents & libc::POLLNVAL != 0 {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
+            return Ok(poll.revents);
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
@@ -530,6 +1473,282 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn terminal_output_keeps_order_and_replay_when_a_reader_falls_behind() {
+        let output = Arc::new(OutputBuffer::new());
+        output.push(b"start");
+        let mut paused = output.attach(false);
+        let mut fast = output.attach(false).output_rx;
+        assert_eq!(paused.replay, b"start");
+        for value in 0..=LIVE_BYTES / OUTPUT_FRAME_BYTES {
+            let frame = [value as u8; OUTPUT_FRAME_BYTES];
+            for chunk in frame.chunks(1024) {
+                output.push(chunk);
+            }
+            assert!(
+                matches!(fast.try_recv(), Ok(Some(SessionOutput::Data(data))) if data.as_ref() == frame)
+            );
+        }
+        assert!(matches!(paused.output_rx.try_recv(), Err(OutputLagged)));
+        output.push(b"end");
+        output.finish(7);
+        assert!(
+            matches!(fast.try_recv(), Ok(Some(SessionOutput::Data(data))) if data.as_ref() == b"end")
+        );
+        assert!(matches!(
+            fast.try_recv(),
+            Ok(Some(SessionOutput::Exited(7)))
+        ));
+        assert!(matches!(fast.try_recv(), Ok(None)));
+        drop((fast, paused));
+        assert_eq!(output.history.lock().unwrap().bytes.len(), REPLAY_BYTES);
+        let recovery = output.attach(false);
+        assert_eq!(recovery.replay.len(), REPLAY_BYTES);
+        assert!(recovery.replay.ends_with(b"end"));
+        assert_eq!(recovery.already_exited, Some(7));
+    }
+
+    #[tokio::test]
+    async fn terminal_reader_still_wakes_after_a_second_attachment_closes() {
+        let output = Arc::new(OutputBuffer::new());
+        let mut first = output.attach(false).output_rx;
+        let second = output.attach(false).output_rx;
+        let read = first.recv();
+        tokio::pin!(read);
+        assert!(futures_util::poll!(&mut read).is_pending());
+        drop(second);
+        output.push(b"ready");
+        let arrived = tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .unwrap();
+        assert!(matches!(arrived, Ok(SessionOutput::Data(data)) if data.as_ref() == b"ready"));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn reports_child_exit_even_if_a_descendant_holds_the_slave() {
+        let manager = SessionManager::default();
+        let info = manager
+            .start_session(
+                "ws".into(),
+                std::env::temp_dir().to_str().unwrap().into(),
+                "shell".into(),
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "trap '' HUP; sleep 6 & printf 'tail'; exit 17".into(),
+                ],
+                Vec::new(),
+                80,
+                24,
+            )
+            .unwrap();
+        let mut attachment = manager.attach(&info.session_id, 0, 0).unwrap();
+        let mut data = std::mem::take(&mut attachment.replay);
+        if let Some(code) = attachment.already_exited {
+            assert_eq!(code, 17);
+        } else {
+            let code = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match attachment.output_rx.recv().await.unwrap() {
+                        SessionOutput::Data(bytes) => data.extend(bytes),
+                        SessionOutput::Exited(code) => break code,
+                    }
+                }
+            })
+            .await
+            .expect("leader exit does not require EOF");
+            assert_eq!(code, 17);
+        }
+        assert_eq!(data, b"tail");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn sixty_six_terminal_descriptors_return_to_baseline() {
+        const CHILD: &str = "GITTERM_TEST_PTY_DESCRIPTOR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agentd::sessions::tests::sixty_six_terminal_descriptors_return_to_baseline",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", root.path())
+                .env("TMPDIR", root.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            eprint!("{stderr}");
+            return;
+        }
+        fn usage() -> (usize, usize) {
+            let fds: Vec<_> = std::fs::read_dir("/dev/fd")
+                .unwrap()
+                .map(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_str()
+                        .unwrap()
+                        .parse::<i32>()
+                        .unwrap()
+                })
+                .collect();
+            let mut ptys = HashSet::new();
+            for fd in &fds {
+                let mut name = [0u8; 128];
+                if unsafe { libc::ioctl(*fd, libc::TIOCPTYGNAME.into(), name.as_mut_ptr()) } == 0 {
+                    ptys.insert(name);
+                }
+            }
+            (fds.len().saturating_sub(1), ptys.len())
+        }
+
+        gitterm_core::raise_open_file_limit().unwrap();
+        let before = usage();
+        let manager = SessionManager::default();
+        let cwd = std::env::temp_dir().to_str().unwrap().to_string();
+        let terminals: Vec<_> = (0..66)
+            .map(|_| {
+                let info = manager
+                    .start_session(
+                        "scale".into(),
+                        cwd.clone(),
+                        "shell".into(),
+                        vec!["/bin/cat".into()],
+                        Vec::new(),
+                        80,
+                        24,
+                    )
+                    .unwrap();
+                manager.session(&info.session_id).unwrap()
+            })
+            .collect();
+        let open = usage();
+        assert_eq!(open.1, before.1 + 66);
+        for terminal in &terminals {
+            manager.stop_session(&terminal.info.session_id).unwrap();
+        }
+        assert!(manager.list_sessions("scale").is_empty());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while terminals
+                .iter()
+                .any(|terminal| terminal.output.exit_code().is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let after = usage();
+        eprintln!("66-terminal lifecycle: descriptors and PTYs {before:?} → {open:?} → {after:?}");
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg(unix)]
+    async fn exited_terminal_evicts_after_five_minutes_of_replay() {
+        let manager = SessionManager::default();
+        let session = manager
+            .start_session(
+                "ws".into(),
+                std::env::temp_dir().to_string_lossy().into_owned(),
+                "shell".into(),
+                vec!["/bin/sh".into(), "-c".into(), "printf ended".into()],
+                Vec::new(),
+                80,
+                24,
+            )
+            .unwrap();
+        let id = &session.session_id;
+        let wall_deadline = Instant::now() + Duration::from_secs(5);
+        while manager.session(id).unwrap().output.exit_code().is_none() {
+            assert!(Instant::now() < wall_deadline, "child did not exit");
+            tokio::task::yield_now().await;
+        }
+        let replay = manager.attach(id, 0, 0).unwrap();
+        assert_eq!(replay.replay, b"ended");
+        assert_eq!(replay.already_exited, Some(0));
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(manager.session(id).is_ok());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // Tokio's timer wheel rounds sub-millisecond deadlines up.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        while manager.session(id).is_ok() {
+            assert!(Instant::now() < wall_deadline, "exit replay did not expire");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn stop_kills_a_hup_ignoring_descendant_in_the_pty_group() {
+        let manager = SessionManager::default();
+        let root = tempfile::tempdir().unwrap();
+        let session = manager
+            .start_session(
+                "ws".into(),
+                root.path().to_string_lossy().into_owned(),
+                "shell".into(),
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    r#"trap '' HUP; /bin/sleep 10 & printf '%s\n' "$!"; wait"#.into(),
+                ],
+                Vec::new(),
+                80,
+                24,
+            )
+            .unwrap();
+        let handle = manager.session(&session.session_id).unwrap();
+        let mut attached = manager.attach(&session.session_id, 0, 0).unwrap();
+        let mut line = std::mem::take(&mut attached.replay);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !line.ends_with(b"\n") {
+                let SessionOutput::Data(bytes) = attached.output_rx.recv().await.unwrap() else {
+                    panic!("group leader exited before the test could stop it");
+                };
+                line.extend(bytes);
+            }
+        })
+        .await
+        .unwrap();
+        let descendant: i32 = std::str::from_utf8(&line).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::getpgid(descendant) }, handle.group.unwrap());
+        assert!(manager.stop_session(&session.session_id).unwrap());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                #[cfg(target_os = "macos")]
+                let alive = gitterm_core::worker_process::macos::info(descendant as u32)
+                    .unwrap()
+                    .is_some();
+                #[cfg(target_os = "linux")]
+                let alive = std::fs::read_to_string(format!("/proc/{descendant}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(") ")
+                            .map(|(_, tail)| !tail.starts_with('Z'))
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Stop must terminate the same-group descendant");
+    }
+
     fn wait_for_exit(manager: &SessionManager, id: &str) -> i32 {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -544,6 +1763,95 @@ mod tests {
             assert!(Instant::now() < deadline, "session did not exit in time");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn desktop_terminal_uid_retries_attach_to_the_same_pty_and_preserve_exit() {
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = SessionManager::default();
+        let launch = AgentSessionLaunch {
+            cwd: cwd.path().to_str().unwrap().into(),
+            kind: "codex".into(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "stty -echo; printf 'started\\n'; IFS= read -r line; stty size; printf '%s' \"$line\"; exit 7".into(),
+            ],
+            env: vec![],
+            cols: 80,
+            rows: 24,
+            adopt_codex_session_id: None,
+        };
+        let uid = "pty-placeholder";
+        let started = manager
+            .start_managed_terminal("ws".into(), launch.clone(), uid)
+            .unwrap();
+        let attach = manager.attach(&started.session_id, 80, 24).unwrap();
+        drop(attach);
+        let retry = manager
+            .start_managed_terminal(
+                "ws".into(),
+                AgentSessionLaunch {
+                    cols: 104,
+                    ..launch.clone()
+                },
+                uid,
+            )
+            .unwrap();
+        assert_eq!(retry.session_id, started.session_id);
+        assert_eq!(manager.list_sessions("ws").len(), 1);
+        assert!(manager
+            .start_managed_terminal("another workspace".into(), launch.clone(), uid)
+            .is_err());
+        assert!(manager
+            .start_managed_terminal(
+                "ws".into(),
+                AgentSessionLaunch {
+                    command: vec!["/bin/false".into()],
+                    ..launch.clone()
+                },
+                uid
+            )
+            .is_err());
+
+        let session_id = managed_terminal_id(uid).unwrap();
+        let handle = manager.session(&session_id).unwrap();
+        let mut expected = gitterm_core::remote::protocol::v6::TerminalLaunchIdentity {
+            workspace_id: "ws".into(),
+            cwd: launch.cwd.clone(),
+            kind: launch.kind.clone(),
+            command: launch.command.clone(),
+        };
+        assert!(handle.matches_launch(&expected).is_ok());
+        expected.command = vec!["/bin/false".into()];
+        assert!(handle.matches_launch(&expected).is_err());
+        let attach = manager.attach(&session_id, 104, 35).unwrap();
+        manager.write_input(&session_id, b"finished\n").unwrap();
+        assert_eq!(wait_for_exit(&manager, &session_id), 7);
+        let handle = manager.session(&session_id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while handle.master.lock().unwrap().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "exited terminal retained its PTY"
+            );
+            std::thread::yield_now();
+        }
+        assert!(handle.writer.lock().unwrap().is_none());
+        assert!(handle.killer.lock().unwrap().is_none());
+        drop(attach);
+        let replay = manager.attach(&session_id, 0, 0).unwrap();
+        assert_eq!(replay.already_exited, Some(7));
+        let output = String::from_utf8(replay.replay).unwrap();
+        assert_eq!(output.matches("started").count(), 1, "{output:?}");
+        assert!(output.contains("35 104\r\nfinished"), "{output:?}");
+        assert!(
+            !manager
+                .start_managed_terminal("ws".into(), launch, uid)
+                .unwrap()
+                .running
+        );
     }
 
     #[test]
@@ -594,10 +1902,18 @@ mod tests {
             )
             .unwrap();
 
+        let handle = manager.session(&info.session_id).unwrap();
         assert!(manager.stop_session(&info.session_id).unwrap());
-        let code = wait_for_exit(&manager, &info.session_id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let code = loop {
+            if let Some(code) = handle.output.exit_code() {
+                break code;
+            }
+            assert!(Instant::now() < deadline, "terminal did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert_ne!(code, 0);
-        assert!(manager.remove_session(&info.session_id));
+        assert!(manager.session(&info.session_id).is_err());
         assert!(manager.list_sessions("").is_empty());
     }
 
@@ -623,11 +1939,11 @@ mod tests {
         let mut seen = String::new();
         while Instant::now() < deadline && !seen.contains("ping") {
             match rx.try_recv() {
-                Ok(SessionOutput::Data(chunk)) => {
+                Ok(Some(SessionOutput::Data(chunk))) => {
                     seen.push_str(&String::from_utf8_lossy(&chunk));
                 }
-                Ok(SessionOutput::Exited(_)) => break,
-                Err(broadcast::error::TryRecvError::Empty) => {
+                Ok(Some(SessionOutput::Exited(_))) => break,
+                Ok(None) => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(_) => break,
@@ -636,6 +1952,138 @@ mod tests {
         assert!(seen.contains("ping"), "echoed output: {seen:?}");
 
         let _ = manager.stop_session(&info.session_id);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_saved_terminal_id_cannot_attach_to_a_replacement_agent_session() {
+        fn open_first_terminal(manager: &SessionManager) -> String {
+            let session = manager
+                .start_session(
+                    "ws".into(),
+                    std::env::temp_dir().to_string_lossy().into_owned(),
+                    "shell".into(),
+                    vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                    Vec::new(),
+                    80,
+                    24,
+                )
+                .unwrap();
+            assert_eq!(wait_for_exit(manager, &session.session_id), 0);
+            session.session_id
+        }
+
+        let saved_id = open_first_terminal(&SessionManager::default());
+        let replacement_agent = SessionManager::default();
+        let fresh_id = open_first_terminal(&replacement_agent);
+        assert_ne!(saved_id, fresh_id);
+        assert!(replacement_agent.attach(&saved_id, 0, 0).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn attach_preserves_the_output_and_exit_that_arrive_during_its_resize() {
+        let manager = SessionManager::default();
+        let info = manager
+            .start_session(
+                "ws".into(),
+                std::env::temp_dir().to_string_lossy().into_owned(),
+                "shell".into(),
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "IFS= read -r line; printf 'tail:%s' \"$line\"".into(),
+                ],
+                Vec::new(),
+                80,
+                24,
+            )
+            .unwrap();
+        let handle = manager.sessions.lock().unwrap()[&info.session_id].clone();
+        let master = handle.master.lock().unwrap();
+        let attach = std::thread::scope(|scope| {
+            let attach = scope.spawn(|| manager.attach(&info.session_id, 100, 30));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while handle.output.history.lock().unwrap().attachments.is_empty() {
+                assert!(Instant::now() < deadline, "attach did not subscribe");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            manager
+                .write_input(&info.session_id, b"finished\n")
+                .unwrap();
+            while !handle.closing.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "terminal did not begin closing");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(master);
+            assert_eq!(wait_for_exit(&manager, &info.session_id), 0);
+            attach.join().unwrap().unwrap()
+        });
+
+        let mut received = attach.replay;
+        let mut code = attach.already_exited;
+        let mut live = attach.output_rx;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while code.is_none() {
+            match live.try_recv() {
+                Ok(Some(SessionOutput::Data(chunk))) => received.extend(chunk),
+                Ok(Some(SessionOutput::Exited(exit))) => code = Some(exit),
+                Ok(None) => {
+                    assert!(Instant::now() < deadline, "attached stream missed the exit");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("attached stream: {error:?}"),
+            }
+        }
+        assert_eq!(code, Some(0));
+        assert!(
+            String::from_utf8_lossy(&received).contains("tail:finished"),
+            "the attach skipped output before exit: {received:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn attached_input_does_not_wait_for_the_session_registry() {
+        let manager = SessionManager::default();
+        let info = manager
+            .start_session(
+                "ws".into(),
+                std::env::temp_dir().to_string_lossy().into_owned(),
+                "shell".into(),
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "IFS= read -r line; printf 'echo:%s' \"$line\"".into(),
+                ],
+                Vec::new(),
+                80,
+                24,
+            )
+            .unwrap();
+        let session = manager.session(&info.session_id).unwrap();
+        let mut attachment = session.attach(80, 24, false).unwrap();
+        let not_blocked = std::thread::scope(|scope| {
+            let registry = manager.sessions.lock().unwrap();
+            let (sent, received) = std::sync::mpsc::channel();
+            let write = scope.spawn(move || {
+                assert!(session.try_write_key(b'i').unwrap());
+                sent.send(session.write_input(b"nput\n")).unwrap();
+            });
+            let result = received.recv_timeout(Duration::from_millis(300));
+            drop(registry);
+            write.join().unwrap();
+            result
+        });
+        assert!(
+            matches!(not_blocked, Ok(Ok(()))),
+            "attached input waited for the registry"
+        );
+        assert_eq!(wait_for_exit(&manager, &info.session_id), 0);
+        while let Ok(Some(SessionOutput::Data(data))) = attachment.output_rx.try_recv() {
+            attachment.replay.extend(data);
+        }
+        assert!(String::from_utf8_lossy(&attachment.replay).contains("echo:input"));
     }
 
     #[test]

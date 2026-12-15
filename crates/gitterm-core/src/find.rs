@@ -181,6 +181,17 @@ pub fn load_preview(path: &Path, backend: ChatBackend) -> ChatPreview {
     preview_from_lines(&lines, backend)
 }
 
+/// Recent read-only Codex history. Bound the response to fit in an agent
+/// message and the terminal's scrollback, even for long transcripts.
+pub fn load_codex_history(path: &Path) -> std::io::Result<Vec<ChatPreviewMessage>> {
+    Ok(read_tail_lines_bounded(path, 512 * 1024)?
+        .into_iter()
+        .filter_map(|line| codex_message(&serde_json::from_str(&line).ok()?))
+        .filter(|(is_user, text)| !is_user || !is_synthetic_user_text(text))
+        .map(|(is_user, text)| ChatPreviewMessage { is_user, text })
+        .collect())
+}
+
 /// The preview messages in the last [`SNIPPET_TAIL_BYTES`] of a
 /// transcript, parsed as [`load_preview`] parses its tail. Blocking; run
 /// on a background Task. An unreadable file is an error for the caller

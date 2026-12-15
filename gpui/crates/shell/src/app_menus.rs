@@ -56,7 +56,6 @@ actions!(
         ToggleHelp,
         Escape,
         ParkSubmit,
-        DebugSpawnAgentTab,
         AgentFindOpen,
         ToggleSearch,
         SearchNext,
@@ -303,12 +302,6 @@ shortcuts![
     ),
     ("escape", Escape, Some("GitTermShell")),
     ("enter", ParkSubmit, Some("GitTermShell > IcedPark > Input")),
-    // This branch precedes (and shadows) the terminal SearchPrev branch in Iced.
-    (
-        "cmd-shift-g",
-        DebugSpawnAgentTab,
-        Some("GitTermShell && IcedMain")
-    ),
     (
         "cmd-f",
         ToggleSearch,
@@ -862,7 +855,6 @@ mod tests {
             ("cmd-j", "ifc==\"j\"&&!modifiers.shift()"),
             ("cmd-shift-r", "if(c==\"r\"||c==\"R\")&&modifiers.shift()"),
             ("cmd-shift-w", "if(c==\"w\"||c==\"W\")&&modifiers.shift()"),
-            ("cmd-shift-g", "if(c==\"g\"||c==\"G\")&&modifiers.shift()"),
             (
                 "cmd-t",
                 "ifglobal_shortcut(&key,modifiers)==Some(GlobalShortcut::TaskSwitcher)",
@@ -914,7 +906,7 @@ mod tests {
             keys.find("Event::DebugSpawnAgentTab").unwrap()
                 < keys.find("Event::SearchPrev").unwrap()
         );
-        // Shift+G is actually the debug branch; never advertise SearchPrev here.
+        // GPUI retired Iced's debug Pi action and leaves Shift+G unbound.
         assert!(keys.contains("Key::Named(key::Named::ArrowDown|key::Named::ArrowUp)"));
         assert!(keys.contains("highlighted+1"));
         assert!(keys.contains("highlighted.saturating_sub(1)"));

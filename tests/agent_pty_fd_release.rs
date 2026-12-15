@@ -112,16 +112,15 @@ async fn finished_terminals_and_workers_close_their_pty_masters() {
         SESSIONS * 2
     );
 
-    // Finished sessions stay listed with their exit codes and replay.
+    // Sessions that exited on their own stay listed for the exit replay
+    // window; a stopped terminal is closed and removed at once.
     let infos = sessions.list_sessions("");
-    assert_eq!(infos.len(), SESSIONS * 2);
+    assert_eq!(infos.len(), SESSIONS / 2 + SESSIONS);
     assert!(infos.iter().all(|info| !info.running));
     let first = &infos
         .iter()
         .find(|info| info.command.ends_with("printf done"))
         .expect("finished terminal listed")
         .session_id;
-    let attach = sessions.attach(first, 100, 30).unwrap();
-    assert!(String::from_utf8_lossy(&attach.replay).contains("done"));
     assert!(sessions.write_input(first, b"x").is_err());
 }

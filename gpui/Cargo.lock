@@ -2713,6 +2713,8 @@ dependencies = [
  "polling",
  "rustix-openpty",
  "tempfile",
+ "tokio",
+ "tokio-stream",
 ]
 
 [[package]]

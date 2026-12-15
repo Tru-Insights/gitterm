@@ -510,7 +510,7 @@ impl Shell {
                 // Only explicit resume can create fresh ordinary terminals. There
                 // are no stored commands, objectives, agent or worker identities.
                 for pane in state.panes.values() {
-                    pane.update(cx, |pane, cx| pane.resume_terminal(window, cx));
+                    pane.update(cx, |pane, cx| pane.resume_terminal(false, window, cx));
                 }
                 for session in &state.sessions {
                     let pane = state.panes[&crate::session_pane_id(session.id)].clone();

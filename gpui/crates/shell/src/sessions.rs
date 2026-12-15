@@ -2,7 +2,10 @@
 use gitterm_core::session::{self, SavedIdentity, Target};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub(crate) struct Removed(pub Target);
+pub(crate) enum PaneAction {
+    Removed(Target),
+    Resume,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClosePersistence {
@@ -16,22 +19,30 @@ pub(crate) fn subscribe(
     window: &mut gpui::Window,
     cx: &mut gpui::Context<crate::Shell>,
 ) -> gpui::Subscription {
-    cx.subscribe_in(pane, window, |shell, pane, event: &Removed, window, cx| {
-        let missing = shell.workspaces.iter().any(|state| {
-            state.store.terminals.is_some()
-                && state.sessions.iter().any(|session| {
-                    state.panes.get(&crate::session_pane_id(session.id)) == Some(pane)
-                })
-                && state
-                    .dock
-                    .read(cx)
-                    .panel(gpui_component::dock::PanelId::from(pane.entity_id()))
-                    .is_none()
-        });
-        if missing {
-            shell.close_target(&event.0, window, cx);
-        }
-    })
+    cx.subscribe_in(
+        pane,
+        window,
+        |shell, pane, event: &PaneAction, window, cx| {
+            let PaneAction::Removed(target) = event else {
+                shell.resume_terminal_pane(pane, window, cx);
+                return;
+            };
+            let missing = shell.workspaces.iter().any(|state| {
+                state.store.terminals.is_some()
+                    && state.sessions.iter().any(|session| {
+                        state.panes.get(&crate::session_pane_id(session.id)) == Some(pane)
+                    })
+                    && state
+                        .dock
+                        .read(cx)
+                        .panel(gpui_component::dock::PanelId::from(pane.entity_id()))
+                        .is_none()
+            });
+            if missing {
+                shell.close_target(target, window, cx);
+            }
+        },
+    )
 }
 
 pub(crate) fn fresh_target() -> Target {
@@ -65,6 +76,185 @@ pub(crate) fn can_close(current: &Target, requested: &Target, last: bool) -> boo
 }
 
 impl crate::Shell {
+    fn resume_terminal_pane(
+        &mut self,
+        pane: &gpui::Entity<crate::pane::Pane>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.owner.read(cx).workspace_save_pending || crate::safe_mode::active(cx) {
+            return;
+        }
+        let view = pane.read(cx);
+        let Some(session) = view.runtime_session else {
+            return;
+        };
+        if !view.exited
+            || view.transient_terminal
+            || view
+                .session
+                .as_ref()
+                .is_some_and(|target| target.task_id.is_some())
+        {
+            return;
+        }
+        let workspace = view.workspace;
+        let bottom_source = self.workspace(workspace).store.bottom_source(session);
+        let saved = self.owner.read(cx).iced_workspace(workspace);
+        if saved.is_some_and(|saved| {
+            saved.is_legacy_remote()
+                || crate::workspace_config::workspace_remote_id(saved).is_some()
+        }) {
+            if Some(workspace) == self.active_workspace(cx) {
+                self.open_remote_session_terminal(
+                    gitterm_core::remote::launch::SessionKind::Shell,
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        let old_bottom = saved.and_then(|saved| {
+            let (dir, occurrence) = bottom_source.as_ref()?;
+            let terminals = &saved.bottom_terminals;
+            let uid = view
+                .session
+                .as_ref()
+                .map(|target| target.session_uid.as_str())
+                .or_else(|| view.bottom_extra.as_ref()?.get("session_uid")?.as_str());
+            let found = terminals
+                .iter()
+                .enumerate()
+                .find(|(_, terminal)| {
+                    uid.is_some()
+                        && terminal
+                            .extra
+                            .get("session_uid")
+                            .and_then(serde_json::Value::as_str)
+                            == uid
+                })
+                .or_else(|| {
+                    terminals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, terminal)| std::path::Path::new(&terminal.dir) == dir)
+                        .nth(*occurrence)
+                        .filter(|(_, terminal)| !terminal.extra.contains_key("session_uid"))
+                });
+            found.map(|(index, terminal)| (index, terminal.clone()))
+        });
+        let old_tab = saved.and_then(|saved| {
+            crate::workspace_config::SavedTabTarget::of(
+                self.owner.read(cx).iced_tab(workspace, session)?,
+            )
+            .index(&saved.tabs)
+            .ok()
+            .flatten()
+        });
+        let tab_id = self.workspace(workspace).store.layout_id(session);
+        let mut saved_tab = old_tab.and_then(|index| Some(saved?.tabs.get(index)?.clone()));
+        if bottom_source.is_none()
+            && let Some(command) = view.startup_command.clone()
+        {
+            let Some(cwd) = view.task_folder(cx) else {
+                return;
+            };
+            let Some(target) = &view.session else { return };
+            let mut tab = saved_tab.clone().unwrap_or_else(|| {
+                gitterm_core::workspace_config::WorkspaceTabConfig::from_terminal(
+                    &cwd,
+                    &cwd,
+                    Some(&command),
+                    target,
+                    view.chat_session_id.clone(),
+                    false,
+                )
+            });
+            tab.dir = cwd.to_string_lossy().into_owned();
+            tab.startup_command = Some(command);
+            tab.chat_session_id = view.chat_session_id.clone().or(tab.chat_session_id);
+            let replacing = match &view.content {
+                crate::pane::PaneContent::Terminal(view) => Some(view.clone()),
+                _ => None,
+            };
+            let name = self.workspace(workspace).workspace.name.clone();
+            let host = cx
+                .try_global::<crate::task_host::GpuiTaskHost>()
+                .map(|host| host.0.clone());
+            let launched = host
+                .ok_or_else(|| "Live terminal host is unavailable".to_owned())
+                .and_then(|host| {
+                    host.update(cx, |host, cx| {
+                        let launched =
+                            host.resume_live_terminal(&name, tab, replacing.as_ref(), cx)?;
+                        let terminal = host
+                            .take_terminal(&launched.session_id)
+                            .expect("new terminal");
+                        Ok((launched, terminal))
+                    })
+                });
+            match launched {
+                Ok((launched, terminal)) => {
+                    pane.update(cx, |pane, cx| pane.close_terminal(cx));
+                    self.adopt_terminal_view(pane, terminal, launched.target, window, cx);
+                    pane.update(cx, |pane, _| {
+                        pane.terminal_cwd = Some(launched.cwd);
+                        pane.terminal_saved_dir = None;
+                        pane.terminal_title = None;
+                        pane.startup_command = launched.startup_command;
+                        pane.chat_session_id = launched.chat_session_id;
+                    });
+                }
+                Err(error) => {
+                    self.owner.update(cx, |owner, cx| {
+                        owner.error = Some(format!("Resume terminal: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        } else {
+            pane.update(cx, |pane, cx| pane.resume_terminal(false, window, cx));
+        }
+        let view = pane.read(cx);
+        let (Some(target), Some(cwd)) = (&view.session, view.task_folder(cx)) else {
+            return;
+        };
+        let state = self.workspace_mut(workspace);
+        if let Some(terminals) = &mut state.store.terminals
+            && let Some(terminal) = terminals
+                .iter_mut()
+                .find(|terminal| Some(terminal.id) == tab_id)
+        {
+            terminal.session_uid = Some(target.session_uid.clone());
+            terminal.startup_command = view.startup_command.clone();
+            terminal.chat_session_id = view.chat_session_id.clone();
+            terminal.cwd = cwd.clone();
+        }
+        let edit = match (old_bottom, old_tab) {
+            (Some((index, expected)), _) => {
+                gitterm_core::workspace_config::DesktopSessionEdit::ReplaceBottom {
+                    index,
+                    expected,
+                    terminal: view
+                        .bottom_terminal_config(cx)
+                        .expect("bottom shell configuration"),
+                }
+            }
+            (None, Some(index)) => {
+                let mut tab = saved_tab.take().expect("saved tab selected by index");
+                tab.dir = cwd.to_string_lossy().into_owned();
+                tab.session_uid = Some(target.session_uid.clone());
+                tab.startup_command = view.startup_command.clone();
+                tab.chat_session_id = view.chat_session_id.clone();
+                gitterm_core::workspace_config::DesktopSessionEdit::RefreshTabs(vec![(index, tab)])
+            }
+            _ => return,
+        };
+        self.save_live_session_edit(workspace, edit, None, cx);
+        cx.notify();
+    }
+
     pub(crate) fn remove_closed_chat(
         &mut self,
         target: &Target,
@@ -2448,11 +2638,21 @@ impl crate::Shell {
                     cx,
                 )
             });
-            for terminal in &saved.bottom_terminals {
+            let layout_key = self.workspace(workspace).workspace.layout_key.clone();
+            for (index, terminal) in saved.bottom_terminals.iter().enumerate() {
+                let session_uid =
+                    crate::terminal_setup::bottom_terminal_uid(&layout_key, index, terminal);
+                let mut extra = terminal.extra.clone();
+                let reattach = crate::terminal_setup::reattach_saved_bottom(&extra);
+                extra.insert("session_uid".into(), session_uid.clone().into());
                 self.new_terminal_launch(
                     gpui_component::dock::DockPlacement::Bottom,
                     Some(terminal.dir.clone().into()),
-                    Some(crate::PaneStart::RestoreBottom),
+                    Some(crate::PaneStart::RestoreBottom {
+                        session_uid,
+                        extra,
+                        reattach,
+                    }),
                     window,
                     cx,
                 );
@@ -2479,7 +2679,7 @@ impl crate::Shell {
             let pane = self.workspace(workspace).panes[&pane_id].clone();
             if bottom.contains(&pane_id) && !crate::safe_mode::active(cx) {
                 if !self.run_tabs.contains_key(&pane_id) {
-                    pane.update(cx, |pane, cx| pane.resume_terminal(window, cx));
+                    pane.update(cx, |pane, cx| pane.resume_terminal(true, window, cx));
                 }
                 continue;
             }
@@ -2628,7 +2828,26 @@ impl crate::Shell {
         let Some(preset) = self.agent_presets.get(index).cloned() else {
             return;
         };
-        if self.launch_remote_agent_terminal(Some(&preset.name), window, cx) {
+        let resume_command = if resume {
+            Some(preset.resume_command.as_deref().unwrap_or(&preset.command))
+        } else {
+            None
+        };
+        if self.launch_remote_agent_preset(&preset.name, resume_command, window, cx) {
+            return;
+        }
+        if self
+            .active_workspace(cx)
+            .and_then(|id| self.owner.read(cx).iced_workspace(id))
+            .is_some_and(|saved| saved.is_legacy_remote())
+        {
+            self.owner.update(cx, |owner, cx| {
+                owner.error = Some(format!(
+                    "Configure a GitTerm agent for this host to open {}",
+                    preset.name
+                ));
+                cx.notify();
+            });
             return;
         }
         let Some(host) = cx
@@ -2679,7 +2898,7 @@ impl crate::Shell {
                 if let Some(pane) = self.adopt_task_terminal(&host, &launched, window, cx) {
                     pane.update(cx, |pane, _| {
                         pane.startup_command = launched.startup_command;
-                        pane.chat_session_id = chat_session_id;
+                        pane.chat_session_id = launched.chat_session_id;
                         pane.title = preset.name;
                     });
                 }
@@ -2713,11 +2932,7 @@ impl crate::Shell {
         bottom
             .into_iter()
             .filter(|id| !self.run_tabs.contains_key(id))
-            .filter_map(|id| state.panes.get(&id)?.read(cx).task_folder(cx))
-            .map(|dir| gitterm_core::workspace_config::BottomTerminalConfig {
-                extra: Default::default(),
-                dir: dir.to_string_lossy().into_owned(),
-            })
+            .filter_map(|id| state.panes.get(&id)?.read(cx).bottom_terminal_config(cx))
             .collect()
     }
 
@@ -2947,6 +3162,13 @@ impl crate::Shell {
         let entry = indexed
             .or_else(|| self.indexed_chat(id, cx))
             .ok_or_else(|| anyhow::anyhow!("Saved conversation metadata unavailable: {}", id.id))?;
+        let mode = if mode == ResumeMode::Chat
+            && entry.backend == gitterm_core::chats::ChatBackend::Codex
+        {
+            ResumeMode::Session
+        } else {
+            mode
+        };
         if mode == ResumeMode::Chat {
             anyhow::ensure!(
                 can_resume_as_chat(&entry, ChatMachine::Local, false),

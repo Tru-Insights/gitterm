@@ -739,6 +739,7 @@ impl WorkspaceOwner {
                 .ok_or("Live workspace store is unavailable; terminal was kept open")?
                 .0
                 .clone();
+            let uid = target.session_uid.clone();
             return Ok(Some(desktop.transact_workspaces_if(
                 move |file| {
                     let Ok(index) = binding.index(file) else {
@@ -752,12 +753,24 @@ impl WorkspaceOwner {
                         file.normalize_repos();
                     }
                     let terminals = &mut file.workspaces[index].bottom_terminals;
-                    if let Some((at, _)) = terminals
+                    let at = terminals
                         .iter()
-                        .enumerate()
-                        .filter(|(_, item)| std::path::Path::new(&item.dir) == dir)
-                        .nth(occurrence)
-                    {
+                        .position(|item| {
+                            item.extra
+                                .get("session_uid")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(uid.as_str())
+                        })
+                        .or_else(|| {
+                            terminals
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, item)| std::path::Path::new(&item.dir) == dir)
+                                .nth(occurrence)
+                                .filter(|(_, item)| !item.extra.contains_key("session_uid"))
+                                .map(|(index, _)| index)
+                        });
+                    if let Some(at) = at {
                         terminals.remove(at);
                     }
                     Ok(Some(index))

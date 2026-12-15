@@ -150,12 +150,12 @@ impl StateLock {
     /// `name` must be one normal filename. Busy locks return immediately; PID
     /// file contents never grant authority and the file is never removed/stolen.
     pub fn acquire_named(root: &Path, name: &str) -> Result<Self, LockError> {
-        Self::acquire_named_with(root, name, true, || {}, || {})
+        Self::acquire_named_with(root, name, true, false, || {}, || {})
     }
 
     /// Acquire a named lock without creating its parent directory.
     pub fn acquire_named_in_existing_root(root: &Path, name: &str) -> Result<Self, LockError> {
-        Self::acquire_named_with(root, name, false, || {}, || {})
+        Self::acquire_named_with(root, name, false, false, || {}, || {})
     }
 
     /// Non-blocking probe for a named lock: `None` means another owner holds it.
@@ -168,19 +168,33 @@ impl StateLock {
         }
     }
 
+    /// Reader lease for a probe that fences an exclusive owner without
+    /// excluding other probes. The root must already exist.
+    pub fn try_acquire_shared_in_existing_root(
+        root: &Path,
+        name: &str,
+    ) -> Result<Option<Self>, LockError> {
+        match Self::acquire_named_with(root, name, false, true, || {}, || {}) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(LockError::Busy { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     #[cfg(test)]
     fn acquire_with(
         root: &Path,
         after_open: impl FnOnce(),
         after_lock: impl FnOnce(),
     ) -> Result<Self, LockError> {
-        Self::acquire_named_with(root, LOCK_FILE, true, after_open, after_lock)
+        Self::acquire_named_with(root, LOCK_FILE, true, false, after_open, after_lock)
     }
 
     fn acquire_named_with(
         root: &Path,
         name: &str,
         create_root: bool,
+        shared: bool,
         after_open: impl FnOnce(),
         after_lock: impl FnOnce(),
     ) -> Result<Self, LockError> {
@@ -228,7 +242,12 @@ impl StateLock {
             let file = options.open(&path)?;
             after_open();
             check_identity(&file, &path)?;
-            match file.try_lock() {
+            let locked = if shared {
+                file.try_lock_shared()
+            } else {
+                file.try_lock()
+            };
+            match locked {
                 Ok(()) => {}
                 Err(fs::TryLockError::WouldBlock) => {
                     return Err(io::Error::from(io::ErrorKind::WouldBlock))

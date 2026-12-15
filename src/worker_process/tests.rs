@@ -489,3 +489,21 @@ fn f1_child_spawned_without_new_group_never_authorizes_group_signal() {
     assert!(non_leader.exit_status().unwrap().is_none());
     non_leader.wait().unwrap();
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn owned_zombie_only_group_is_already_stopped() {
+    use std::os::unix::process::CommandExt as _;
+    let child = std::process::Command::new("/usr/bin/true")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = OwnedProcessGroup::new(child, true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while group.exit_status().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "child did not exit");
+        std::thread::yield_now();
+    }
+    group.kill().unwrap();
+    assert!(group.try_wait().unwrap().unwrap().success());
+}

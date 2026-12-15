@@ -1,0 +1,200 @@
+#![cfg(unix)]
+
+use gitterm_core::remote::{
+    client::{
+        RemoteAgentBackend, RemoteAgentClientConfig, TerminalChannels, TerminalRecv, TerminalSend,
+    },
+    launch::{managed_terminal_id, AgentSessionLaunch},
+    token::resolve_token_ref,
+};
+use std::{fs, net::TcpListener, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+use tokio::process::Command;
+use tokio_stream::StreamExt;
+
+fn check_parent(trace: &str, agent: u32) -> Result<(), String> {
+    let mut runs = trace.lines();
+    let first = runs.next().ok_or("provider produced no process trace")?;
+    let (pid, parent) = first.split_once(' ').ok_or("invalid process trace")?;
+    if runs.next().is_some() || pid.parse::<u32>().is_err() || parent.parse() != Ok(agent) {
+        return Err(format!(
+            "expected one child of agent {agent}, observed {trace:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_ptys_keep_the_provider_under_serve_across_detach() {
+    let root = tempfile::tempdir().unwrap();
+    let desktop = root.path().join("desktop");
+    let agent = root.path().join("agent");
+    fs::create_dir(&desktop).unwrap();
+    fs::create_dir(&agent).unwrap();
+    let token = agent.join("token");
+    fs::write(&token, uuid::Uuid::new_v4().to_string()).unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let provider = root.path().join("fixture-provider");
+    fs::write(
+        &provider,
+        r#"#!/bin/sh
+echo "$$ $PPID" >> "$TRACE"
+stty -echo
+printf 'ready\n'
+IFS= read -r line
+stty size
+printf 'final:%s' "$line"
+exit 7
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let executable = std::env::var_os("GITTERM_TERMINAL_TEST_AGENT")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_gitterm-v6-agent").into());
+    let task_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let browser_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        agent.join("config.json"),
+        serde_json::json!({
+            "phone_addr": "off",
+            "task_mcp_bind_addr": task_mcp.local_addr().unwrap().to_string(),
+            "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    drop((task_mcp, browser_mcp));
+    let mut serve = Command::new(executable)
+        .args(["serve", "--addr", &address.to_string()])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("TMPDIR", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("GITTERM_V6_CONFIG_DIR", &desktop)
+        .env("GITTERM_V6_AGENT_CONFIG_DIR", &agent)
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let agent_pid = serve.id().unwrap();
+    let client = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: "fixture".into(),
+            name: "fixture".into(),
+            endpoint: format!("http://{address}"),
+            token_ref: format!("file:{}", token.display()),
+        },
+        resolve_token_ref,
+        "terminal-fixture",
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client.handshake().await.is_err() {
+            assert!(
+                serve.try_wait().unwrap().is_none(),
+                "agent exited before handshake"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("isolated agent did not start");
+
+    let direct = root.path().join("outside-serve");
+    Command::new(&provider)
+        .env("TRACE", &direct)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .unwrap();
+    assert!(check_parent(&fs::read_to_string(direct).unwrap(), agent_pid).is_err());
+
+    let channels = TerminalChannels::default();
+    for kind in ["codex", "pi", "shell", "wrapper"] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let trace = root.path().join(format!("{kind}-trace"));
+            let program = provider.to_str().unwrap();
+            let command = if kind == "wrapper" {
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("exec {}", gitterm_core::workers::shell_word(program)),
+                ]
+            } else {
+                vec![program.into()]
+            };
+            let uid = format!("fixture-{kind}");
+            let launch = AgentSessionLaunch {
+                kind: kind.into(),
+                cwd: root.path().to_str().unwrap().into(),
+                command,
+                env: vec![("TRACE".into(), trace.to_str().unwrap().into())],
+                cols: 80,
+                rows: 24,
+                adopt_codex_session_id: None,
+            };
+            let started = client
+                .start_managed_terminal("fixture".into(), launch.clone(), uid.clone())
+                .await
+                .unwrap();
+            let derived_id = managed_terminal_id(&uid).unwrap();
+            assert_eq!(started.session_id, derived_id);
+            let (input, mut output) = client
+                .attach_terminal(derived_id.clone(), 80, 24)
+                .await
+                .unwrap();
+            let mut seen = Vec::new();
+            while !seen.ends_with(b"ready\r\n") {
+                let TerminalRecv::Data(bytes) = output.next().await.unwrap().unwrap() else {
+                    panic!("{kind} exited before detach");
+                };
+                seen.extend(bytes);
+            }
+            drop(input);
+            drop(output);
+            let retry = client
+                .start_managed_terminal("fixture".into(), launch, uid)
+                .await
+                .unwrap();
+            assert_eq!(retry.session_id, derived_id);
+            let (input, mut output) = client
+                .attach_terminal_replay(&channels, derived_id, None, false)
+                .await
+                .unwrap();
+            input
+                .send(TerminalSend::Resize {
+                    cols: 104,
+                    rows: 35,
+                })
+                .await
+                .unwrap();
+            input
+                .send(TerminalSend::Data(b"reattached\r".to_vec()))
+                .await
+                .unwrap();
+            let mut replay = Vec::new();
+            loop {
+                match output.next().await.unwrap().unwrap() {
+                    TerminalRecv::Data(bytes) | TerminalRecv::Replay { data: bytes, .. } => {
+                        replay.extend(bytes)
+                    }
+                    TerminalRecv::Exited(code) => {
+                        assert_eq!(code, 7);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                String::from_utf8(replay).unwrap(),
+                "ready\r\n35 104\r\nfinal:reattached"
+            );
+            check_parent(&fs::read_to_string(trace).unwrap(), agent_pid).unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{kind} terminal did not complete"));
+    }
+    serve.kill().await.unwrap();
+}

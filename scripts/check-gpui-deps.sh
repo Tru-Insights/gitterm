@@ -14,7 +14,16 @@ if grep -Eq '^name = "(gpui([_-][^"]*)?|lb-wry)"$' Cargo.lock; then
     echo "GPUI dependency leaked into gitterm-v6" >&2
     exit 1
 fi
-gpui_tree=$(scripts/cargo.sh tree --manifest-path gpui/Cargo.toml --locked --target aarch64-apple-darwin -e normal,build --prefix none | awk '{print $1, $2}' | sort -u)
+resolved=$(scripts/cargo.sh tree --manifest-path gpui/Cargo.toml --locked --target aarch64-apple-darwin -e normal,build --format '{p} {f}' --prefix none)
+if grep -Eq '^gitterm-core .*\blegacy-iced-host\b' <<< "$resolved"; then
+    echo "Legacy Iced host feature leaked into gitterm-gpui" >&2
+    exit 1
+fi
+if grep -Eq '^gitterm-terminal .*\btest-local-pty\b' <<< "$resolved"; then
+    echo "Local PTY fixture feature leaked into gitterm-gpui" >&2
+    exit 1
+fi
+gpui_tree=$(awk '{print $1, $2}' <<< "$resolved" | sort -u)
 test "$(echo "$gpui_tree" | grep '^gpui-pre v')" = 'gpui-pre v0.3.14'
 test "$(echo "$gpui_tree" | grep '^gpui-kit v')" = 'gpui-kit v0.11.0'
 gpui_features=$(scripts/cargo.sh tree --manifest-path gpui/Cargo.toml --locked --target aarch64-apple-darwin -e features)

@@ -82,6 +82,7 @@ mod startup_failure;
 mod view_preferences;
 pub use live::launch_mode;
 pub use startup_failure::show_startup_failure;
+pub use terminal_setup::standalone_terminal;
 mod chrome_cache;
 #[cfg(test)]
 mod idle_redraw_tests;
@@ -1845,9 +1846,7 @@ impl Shell {
         bottom: bool,
         cx: &mut Context<Self>,
     ) {
-        use gitterm_core::workspace_config::{
-            BottomTerminalConfig, DesktopSessionEdit, WorkspaceTabConfig,
-        };
+        use gitterm_core::workspace_config::{DesktopSessionEdit, WorkspaceTabConfig};
         let Some(saved) = self.owner.read(cx).iced_workspace(workspace) else {
             return;
         };
@@ -1864,10 +1863,9 @@ impl Shell {
         };
         let edit = if bottom {
             DesktopSessionEdit::OpenBottom {
-                terminal: BottomTerminalConfig {
-                    extra: Default::default(),
-                    dir: cwd.to_string_lossy().into_owned(),
-                },
+                terminal: pane
+                    .bottom_terminal_config(cx)
+                    .expect("persisted terminal directory"),
                 initial_tabs: if saved.tabs.is_empty() {
                     self.live_workspace_tabs(state.runtime_uid, cx)
                 } else {
@@ -2192,9 +2190,10 @@ impl Shell {
             .and_then(|(_, tab)| tab.session_uid.clone());
         let session_uid = match &launch {
             Some(PaneStart::Adopt { target, .. }) => target.session_uid.clone(),
+            Some(PaneStart::RestoreBottom { session_uid, .. }) => session_uid.clone(),
             _ => persisted_identity
                 .clone()
-                .unwrap_or_else(|| sessions::fresh_target().session_uid),
+                .unwrap_or_else(terminal_setup::fresh_terminal_uid),
         };
         let id = imported
             .as_ref()
@@ -2234,9 +2233,18 @@ impl Shell {
                 ) {
                     PaneKind::StoppedTerminal(cwd.clone(), true)
                 } else if placement == DockPlacement::Bottom {
-                    PaneKind::BottomTerminal(cwd.clone())
+                    PaneKind::BottomTerminal(
+                        cwd.clone(),
+                        Some((
+                            session_uid.clone(),
+                            matches!(
+                                launch,
+                                Some(PaneStart::RestoreBottom { reattach: true, .. })
+                            ),
+                        )),
+                    )
                 } else {
-                    PaneKind::CenterTerminal(cwd.clone(), Some(session_uid.clone()))
+                    PaneKind::CenterTerminal(cwd.clone(), Some((session_uid.clone(), false)))
                 },
                 state.workspace.id,
                 self.data.clone(),
@@ -2328,7 +2336,10 @@ impl Shell {
                 let pane = self.workspace(workspace).panes[&pane_id].clone();
                 self.adopt_terminal_view(&pane, view, target, window, cx);
             }
-            None | Some(PaneStart::RestoreBottom) => {}
+            Some(PaneStart::RestoreBottom { extra, .. }) => {
+                state.panes[&pane_id].update(cx, |pane, _| pane.bottom_extra = Some(extra));
+            }
+            None => {}
         }
         if focus && placement == DockPlacement::Center {
             self.workspace_mut_for_context(workspace).active_session = previous;
@@ -2919,6 +2930,49 @@ fn build_workspace(
                     .unwrap()
                     .clone()
             });
+        let bottom_extra = saved
+            .as_ref()
+            .filter(|terminal| terminal.bottom)
+            .map(|terminal| {
+                let mut extra = serde_json::Map::new();
+                let descriptor = data.local_owner().and_then(|owner| {
+                    let saved = owner.read(cx).iced_workspace(workspace.id)?;
+                    let (dir, occurrence) = store.bottom_source(session.id)?;
+                    saved
+                        .bottom_terminals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, terminal)| Path::new(&terminal.dir) == dir)
+                        .nth(occurrence)
+                });
+                let uid = if let Some((index, descriptor)) = descriptor {
+                    extra.clone_from(&descriptor.extra);
+                    if extra.contains_key("session_uid") || terminal.session_uid.is_none() {
+                        terminal_setup::bottom_terminal_uid(
+                            &workspace.layout_key,
+                            index,
+                            descriptor,
+                        )
+                    } else {
+                        terminal
+                            .session_uid
+                            .clone()
+                            .expect("saved bottom terminal identity")
+                    }
+                } else {
+                    terminal
+                        .session_uid
+                        .clone()
+                        .unwrap_or_else(terminal_setup::fresh_terminal_uid)
+                };
+                let reattach = terminal_setup::reattach_saved_bottom(&extra)
+                    || terminal
+                        .session_uid
+                        .as_deref()
+                        .is_some_and(|uid| uid.starts_with("pty-"));
+                extra.insert("session_uid".into(), uid.into());
+                (extra, reattach)
+            });
         // Live uses Iced's restore rewrite. Preview retains its restricted
         // fixture restore, and ordinary bottom shells start without a caller.
         let restored = match (&saved, &host) {
@@ -2942,17 +2996,26 @@ fn build_workspace(
             PaneKind::StoppedTerminal(restored.cwd.clone(), true)
         } else if let Some(saved) = &saved {
             if stopped || restore_error.is_some() {
-                PaneKind::StoppedTerminal(saved.cwd.clone(), true)
-            } else if saved.bottom && host.as_ref().is_some_and(|h| h.read(cx).is_live()) {
-                PaneKind::BottomTerminal(saved.cwd.clone())
+                PaneKind::StoppedTerminal(saved.cwd.clone(), !saved.bottom)
+            } else if let Some((extra, reattach)) = &bottom_extra {
+                let uid = extra["session_uid"]
+                    .as_str()
+                    .map(|uid| (uid.to_owned(), *reattach));
+                PaneKind::BottomTerminal(saved.cwd.clone(), uid)
             } else {
-                PaneKind::CenterTerminal(saved.cwd.clone(), saved.session_uid.clone())
+                PaneKind::CenterTerminal(
+                    saved.cwd.clone(),
+                    saved.session_uid.clone().map(|uid| {
+                        let reattach = uid.starts_with("pty-");
+                        (uid, reattach)
+                    }),
+                )
             }
         } else {
             session.kind.into()
         };
         let pane = cx.new(|cx| {
-            Pane::new(
+            let mut pane = Pane::new(
                 id.clone(),
                 session.title.clone(),
                 kind,
@@ -2961,7 +3024,9 @@ fn build_workspace(
                 window,
                 cx,
             )
-            .with_runtime_session(session.id)
+            .with_runtime_session(session.id);
+            pane.bottom_extra = bottom_extra.map(|(extra, _)| extra);
+            pane
         });
         if safe_mode::active(cx)
             && let Some(saved) = &saved
@@ -3102,6 +3167,7 @@ fn adopt_view(
     // A new pane: its stopped placeholder holds no terminal to close.
     pane.update(cx, |pane, _| {
         pane.session = Some(target);
+        pane.exited = false;
         pane.exit_pending = false;
     });
     let subscription = cx.observe_in(&view, window, |_, view, window, cx| {
@@ -4685,12 +4751,22 @@ impl Shell {
             });
             return;
         }
-        let runtime_target = sessions::fresh_target();
-        let launch = if let Some(host) = cx
+        #[cfg(test)]
+        let use_agent = self.live_chat_enabled(cx);
+        let mut runtime_target = sessions::fresh_target();
+        runtime_target.session_uid = terminal_setup::fresh_terminal_uid();
+        let host = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|h| h.0.clone())
-            .filter(|h| h.read(cx).is_live())
-        {
+            .filter(|h| h.read(cx).is_live());
+        if host.is_none() && self.live_chat_enabled(cx) {
+            self.owner.update(cx, |owner, cx| {
+                owner.error = Some("Run terminal launch settings unavailable".into());
+                cx.notify();
+            });
+            return;
+        }
+        let launch = if let Some(host) = host {
             let name = self.active(cx).workspace.name.clone();
             match host.read(cx).live_terminal_launch(
                 &name,
@@ -4710,11 +4786,39 @@ impl Shell {
                 }
             }
         } else {
-            launch
+            #[cfg(test)]
+            {
+                launch
+            }
+            #[cfg(not(test))]
+            {
+                if let Some(cwd) = &launch.cwd {
+                    let env = launch
+                        .env
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            value.as_deref().map(|value| (key.as_str(), value))
+                        })
+                        .collect::<Vec<_>>();
+                    gitterm_terminal::TerminalLaunch::from_command(
+                        gitterm_core::task_host::command::terminal_command(
+                            cwd,
+                            launch.startup_command.as_deref(),
+                            &env,
+                            &self.config_dir,
+                            gitterm_browser::browser_mcp::configure_browser_command,
+                        ),
+                    )
+                } else {
+                    launch
+                }
+            }
         };
         pane.update(cx, |pane, cx| {
             pane.close_terminal(cx);
             pane.session = Some(runtime_target);
+            pane.transient_terminal = true;
+            pane.exited = false;
             pane.exit_pending = false;
         });
         let target = pane.read(cx).session.clone();
@@ -4723,32 +4827,65 @@ impl Shell {
             browser::terminal_environment(&mut launch, &target.session_uid, cx);
         }
         #[cfg(test)]
-        let launch = {
-            let mut launch = launch;
-            launch.program = "/bin/zsh".into();
-            launch.args = vec!["-d".into(), "-l".into()];
-            launch.env.insert(
+        let fixture = (!use_agent).then(|| {
+            let mut fixture = launch.clone();
+            fixture.program = "/bin/zsh".into();
+            fixture.args = vec!["-d".into(), "-l".into()];
+            fixture.env.insert(
                 "HOME".into(),
                 Some(self.config_dir.to_string_lossy().into_owned()),
             );
-            launch.env.insert(
+            fixture.env.insert(
                 "ZDOTDIR".into(),
                 Some(self.config_dir.to_string_lossy().into_owned()),
             );
-            launch
-        };
+            fixture
+        });
+        let workspace = &self.active(cx).workspace;
+        let workspace_uid = self
+            .owner
+            .read(cx)
+            .iced_workspace(workspace.id)
+            .and_then(|saved| saved.workspace_uid.clone())
+            .unwrap_or_else(|| workspace.name.clone());
+        let uid = target
+            .as_ref()
+            .expect("run terminal identity")
+            .session_uid
+            .clone();
+        let source =
+            match terminal_setup::managed_start(launch, workspace_uid, uid, "run".into(), false) {
+                Ok(source) => terminal_setup::local_pty(source, cx),
+                Err(error) => {
+                    pane.update(cx, |pane, cx| {
+                        pane.content =
+                            pane::PaneContent::Error(format!("Start run terminal: {error}"));
+                        pane.mark_exited(cx);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
         let weak = pane.downgrade();
         let view = cx.new(|cx| {
-            terminal_setup::launch(launch, terminal_setup::Placement::Main, cx).with_exit_callback(
-                move |_, cx| {
-                    _ = weak.update(cx, |pane, cx| {
-                        if pane.session == target {
-                            pane.mark_exited(cx);
-                            cx.notify();
-                        }
-                    });
-                },
-            )
+            #[cfg(test)]
+            let terminal = match fixture {
+                Some(fixture) => {
+                    terminal_setup::launch(fixture, terminal_setup::Placement::Main, cx)
+                }
+                None => terminal_setup::launch_agent(source, terminal_setup::Placement::Main, cx),
+            };
+            #[cfg(not(test))]
+            let terminal =
+                terminal_setup::launch_agent(source, terminal_setup::Placement::Main, cx);
+            terminal.with_exit_callback(move |_, cx| {
+                _ = weak.update(cx, |pane, cx| {
+                    if pane.session == target {
+                        pane.mark_exited(cx);
+                        cx.notify();
+                    }
+                });
+            })
         });
         self._subscriptions
             .push(cx.observe_in(&view, window, |_, view, window, cx| {
@@ -5242,10 +5379,6 @@ impl Shell {
                     this.ensure_find_views(w, cx);
                     this.focus.focus(w, cx);
                 },
-            ))
-            .on_action(Self::background(
-                cx,
-                |this, _: &DebugSpawnAgentTab, window, cx| this.debug_agent_tab(window, cx),
             ))
             .on_action(Self::background(
                 cx,
@@ -7577,7 +7710,11 @@ fn roster_checkout(
 /// What a new terminal pane starts with besides a fresh shell.
 enum PaneStart {
     /// Restoring an inventory entry must not append it to V6 again.
-    RestoreBottom,
+    RestoreBottom {
+        session_uid: String,
+        extra: serde_json::Map<String, serde_json::Value>,
+        reattach: bool,
+    },
     Launch(gitterm_terminal::TerminalLaunch),
     /// A running terminal another owner started (a task session).
     Adopt {

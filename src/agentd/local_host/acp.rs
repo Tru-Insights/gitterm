@@ -145,7 +145,8 @@ struct IcedQuiescence {
 #[cfg(not(target_os = "macos"))]
 fn iced_quiescent(root: &Path) -> Result<Option<IcedQuiescence>, String> {
     use gitterm_core::state_lock::{StateLock, LOCK_FILE};
-    let Some(lease) = StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string())?
+    let Some(lease) = StateLock::try_acquire_shared_in_existing_root(root, LOCK_FILE)
+        .map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };

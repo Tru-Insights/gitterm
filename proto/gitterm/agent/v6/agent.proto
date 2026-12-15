@@ -299,6 +299,13 @@ message Session {
   bool running = 6;
   int32 exit_code = 7;
   uint64 created_unix_secs = 8;
+  // An adoption blocked by Iced has history but no PTY/session ID.
+  TerminalReadOnly read_only = 9;
+}
+
+message TerminalReadOnly {
+  string notice = 1;
+  repeated ChatPreviewMessage history = 2;
 }
 
 message StartSessionRequest {
@@ -312,6 +319,12 @@ message StartSessionRequest {
   repeated EnvVar env = 5;
   uint32 cols = 6;
   uint32 rows = 7;
+  // Optional durable desktop terminal identity. An empty value creates a
+  // new independent session for clients using the original protocol.
+  string terminal_uid = 8;
+  // Presence requests the non-quitting Iced check. An empty value is a
+  // resume preset which selects its own conversation.
+  optional string adopt_codex_session_id = 9;
 }
 
 message EnvVar {
@@ -339,6 +352,20 @@ message AttachRequest {
   string session_id = 1;
   uint32 cols = 2;
   uint32 rows = 3;
+  // Mark replay separately so an emulator can suppress effects.
+  bool safe_replay = 4;
+  // Old desktop rows used positional UIDs. Match the launch before exposing it.
+  TerminalLaunchIdentity expected_launch = 5;
+  // A new child may issue a query before its first attachment is installed.
+  // Treat its initial bytes as live on the first attach if all are still kept.
+  bool live_from_start = 6;
+}
+
+message TerminalLaunchIdentity {
+  string workspace_id = 1;
+  string cwd = 2;
+  string kind = 3;
+  repeated string command = 4;
 }
 
 message Resize {
@@ -350,7 +377,23 @@ message TerminalOutput {
   oneof output {
     bytes data = 1;
     SessionExited exited = 2;
+    TerminalReplay replay = 3;
   }
+}
+
+message TerminalReplay {
+  bytes data = 1;
+  bytes modes = 2;
+  // Changes only when the agent restarts. Sent on the initial replay.
+  string agent_instance = 3;
+  TerminalOutputPosition position = 4;
+}
+
+message TerminalOutputPosition {
+  // Unique to this PTY, including when a managed session ID is reused.
+  string stream_id = 1;
+  // Exclusive byte offset at the end of the replay, even when data is empty.
+  uint64 end = 2;
 }
 
 message SessionExited {

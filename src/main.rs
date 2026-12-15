@@ -2119,6 +2119,13 @@ fn main() -> iced::Result {
             std::process::exit(1);
         }
     };
+    #[cfg(target_os = "macos")]
+    let _iced_lifetime = gitterm::iced_retirement::lock_iced_lifetime(_state_lock.root())
+        .unwrap_or_else(|error| {
+            eprintln!("[startup] Iced lifetime lock: {error}");
+            show_state_lock_alert(format!("GitTerm could not lock its Iced lifetime: {error}"));
+            std::process::exit(1);
+        });
     let task_access = Arc::new(
         IcedTaskAccess::acquire(&config::global_config_dir()).unwrap_or_else(|error| {
             eprintln!("GitTerm task lock: {error}");

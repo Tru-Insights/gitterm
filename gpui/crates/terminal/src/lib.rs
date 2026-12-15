@@ -1,3 +1,6 @@
+mod agent;
+#[cfg(all(test, unix))]
+mod agent_pty_benchmark;
 mod backend;
 mod clipboard;
 mod colors;
@@ -6,7 +9,7 @@ mod glyphs;
 mod input;
 mod launch;
 mod mouse;
-#[cfg(unix)]
+#[cfg(all(unix, any(test, feature = "test-local-pty")))]
 mod pty;
 pub mod render;
 mod reports;
@@ -17,6 +20,7 @@ mod settings;
 mod test_support;
 mod view;
 
+pub use agent::{AgentTerminal, AgentTerminalSource};
 pub use backend::{Backend, Command, LinkAction, MouseButton, RenderableContent, SearchMatch};
 pub use colors::ColorPalette;
 pub use events::{Action, PendingEvents, SessionState};

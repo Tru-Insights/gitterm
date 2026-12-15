@@ -6,19 +6,29 @@ rust-version = "1.99"
 publish = false
 license = "MIT"
 
+[features]
+# Used by headless fixtures and the pre-cutover benchmark control.
+test-local-pty = ["dep:libc", "dep:polling", "dep:rustix-openpty", "dep:tempfile"]
+
 [dependencies]
 gitterm-core = { path = "../../../crates/gitterm-core", features = ["runtime"] }
 alacritty_terminal = "=0.25.1"
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component"] }
 parking_lot = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio-stream = "0.1"
 arboard = "3"
-polling = "3"
+polling = { version = "3", optional = true }
 # Same PTY allocator as Alacritty; local ownership avoids its PID-only Drop.
-rustix-openpty = "=0.2.0"
-libc = "0.2"
-tempfile = "3"
+rustix-openpty = { version = "=0.2.0", optional = true }
+libc = { version = "0.2", optional = true }
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
 mach2 = "=0.6.0"
+libc = "0.2"
+polling = "3"
+rustix-openpty = "=0.2.0"
+tempfile = "3"

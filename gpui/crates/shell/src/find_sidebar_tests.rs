@@ -865,6 +865,64 @@ fn find_inner_scopes_load_remote_indexes_and_remote_workspace_previews(cx: &mut 
 }
 
 #[gpui::test]
+fn live_codex_preview_reads_from_the_owning_agent(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = crate::h2_tests::fixture_catalog(cx, false);
+    let agent = crate::local_agent::agent_under(root.path()).unwrap();
+    let fake = std::sync::Arc::new(crate::remote_shell_tests::FakeRemote::default());
+    let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    // There is deliberately no local transcript at this path.
+    let rollout = root.path().join("rollout-from-agent.jsonl");
+    cx.update(|window, cx| {
+        crate::chat::policy::install_live(
+            gitterm_core::preview::service::ServiceContext::production(
+                &root.path().join("iced"),
+                "codex-history",
+            )
+            .unwrap(),
+            cx,
+        )
+        .unwrap();
+        cx.set_global(crate::local_agent::Access::linked(
+            crate::chat::remote::Binding {
+                agent_local: true,
+                tools_workspace: None,
+                agent: agent.clone(),
+                client: fake.clone(),
+                running_chats: Default::default(),
+            },
+            &commands,
+        ));
+        shell.update(cx, |shell, cx| {
+            assert!(shell.live_chat_enabled(cx));
+            shell.reduce_find(
+                Intent::Select {
+                    owner: shell.find_owner(cx),
+                    chat: ChatRef::local("saved-codex"),
+                    path: rollout.clone(),
+                    backend: ChatBackend::Codex,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, cx| {
+        let state = shell.find_state.borrow();
+        let owner = shell.find_owner(cx);
+        let preview = state
+            .preview(&owner)
+            .unwrap_or_else(|| panic!("Codex preview: {:?}", state.preview_error(&owner)));
+        assert_eq!(preview.messages[0].text, "Remote fixture prompt");
+    });
+    assert!(
+        fake.calls()
+            .contains(&format!("chat_preview {} {}", agent.id, rollout.display()))
+    );
+}
+
+#[gpui::test]
 fn native_preview_buttons_emit_resume_and_close_and_raw_toggle_is_local(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     cx.update(gpui_component::init);

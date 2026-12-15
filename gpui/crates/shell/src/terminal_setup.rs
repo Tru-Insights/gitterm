@@ -1,10 +1,101 @@
 //! The single host adapter for Iced-compatible terminal settings and UI effects.
-use gitterm_terminal::{ColorPalette, TerminalConfig, TerminalLaunch, TerminalView};
+use gitterm_terminal::{
+    AgentTerminal, AgentTerminalSource, ColorPalette, TerminalConfig, TerminalLaunch, TerminalView,
+};
 use gpui::{App, ClipboardItem, Context, Edges, Global, px};
 use gpui_component::Theme;
 
 pub(crate) struct Scrollback(pub usize);
 impl Global for Scrollback {}
+
+#[cfg(test)]
+pub(crate) struct ExerciseAgentShell;
+#[cfg(test)]
+impl Global for ExerciseAgentShell {}
+
+pub(crate) fn fresh_terminal_uid() -> String {
+    format!("pty-{}", uuid::Uuid::new_v4())
+}
+
+pub fn standalone_terminal(mode: crate::launch::LaunchMode) -> Result<AgentTerminal, String> {
+    let cwd = std::env::current_dir().map_err(|error| format!("Terminal directory: {error}"))?;
+    let source = managed_start(
+        TerminalLaunch {
+            cwd: Some(cwd),
+            args: Vec::new(),
+            ..Default::default()
+        },
+        "standalone-terminal".into(),
+        fresh_terminal_uid(),
+        "shell".into(),
+        false,
+    )?;
+    Ok(AgentTerminal {
+        backend: Box::new(move || {
+            let config = configured_terminal_agent(mode)?;
+            Ok(crate::remote_client::PreviewSourceHost::backend_local(
+                config,
+            ))
+        }),
+        source,
+    })
+}
+
+fn configured_terminal_agent(
+    mode: crate::launch::LaunchMode,
+) -> Result<gitterm_core::remote::config::RemoteAgentConfig, String> {
+    let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
+    let installed = home.join(".config/gitterm-v6-agent");
+    let override_dir =
+        std::env::var_os("GITTERM_V6_AGENT_CONFIG_DIR").map(std::path::PathBuf::from);
+    let root = match mode {
+        crate::launch::LaunchMode::Live => override_dir.unwrap_or(installed),
+        crate::launch::LaunchMode::Preview => {
+            let root = override_dir.ok_or(
+                "Set GITTERM_V6_AGENT_CONFIG_DIR to an isolated agent for Preview terminals",
+            )?;
+            let protected = gitterm_core::preview::ProtectedRoots::new(&home, [installed])
+                .map_err(|error| error.to_string())?;
+            for path in [&root, &root.join("config.json"), &root.join("token")] {
+                protected.check(path).map_err(|error| error.to_string())?;
+            }
+            root
+        }
+    };
+    if !root.is_absolute() {
+        return Err("Terminal agent config directory must be absolute".into());
+    }
+    crate::local_agent::agent_from_config_dir(&root)
+}
+
+pub(crate) fn reattach_saved_bottom(extra: &serde_json::Map<String, serde_json::Value>) -> bool {
+    extra.get("agent_pty").and_then(serde_json::Value::as_bool) == Some(true)
+        || extra
+            .get("session_uid")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|uid| uid.starts_with("pty-") || uid.starts_with("bottom-"))
+}
+
+pub(crate) fn bottom_terminal_uid(
+    workspace_key: &str,
+    index: usize,
+    terminal: &gitterm_core::workspace_config::BottomTerminalConfig,
+) -> String {
+    terminal
+        .extra
+        .get("session_uid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|uid| gitterm_core::remote::launch::managed_terminal_id(uid).is_ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            // Older inventory rows can be loaded again before the next layout save.
+            let key = format!("{workspace_key}:{index}:{}", terminal.dir);
+            format!(
+                "bottom-{:016x}",
+                crate::layout::stable_path_hash(std::path::Path::new(&key))
+            )
+        })
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Placement {
@@ -61,12 +152,106 @@ pub(crate) fn sync_workspace_insets(state: &crate::WorkspaceDock, cx: &mut App) 
     }
 }
 
+#[cfg(test)]
 pub(crate) fn launch(
     launch: TerminalLaunch,
     placement: Placement,
     cx: &mut Context<TerminalView>,
 ) -> TerminalView {
-    TerminalView::launch(launch, config(placement, cx), cx)
+    terminal_effects(TerminalView::launch(launch, config(placement, cx), cx))
+}
+
+pub(crate) fn launch_agent(
+    source: gitterm_terminal::AgentTerminal,
+    placement: Placement,
+    cx: &mut Context<TerminalView>,
+) -> TerminalView {
+    let config = config(placement, cx);
+    let backend = gitterm_terminal::Backend::agent_terminal(source, &config);
+    terminal_effects(TerminalView::new(backend, config, cx))
+}
+
+pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal {
+    let bound = cx
+        .try_global::<crate::local_agent::Access>()
+        .and_then(|access| access.0.as_ref())
+        .filter(|(binding, _)| binding.agent_local)
+        .map(|(binding, _)| binding.agent.clone());
+    #[cfg(not(test))]
+    let mode = if crate::chat::policy::is_live(cx) {
+        crate::launch::LaunchMode::Live
+    } else {
+        crate::launch::LaunchMode::Preview
+    };
+    AgentTerminal {
+        backend: Box::new(move || {
+            let config = match bound {
+                Some(config) => config,
+                #[cfg(not(test))]
+                None => configured_terminal_agent(mode)?,
+                #[cfg(test)]
+                None => return Err("Local agent unavailable".into()),
+            };
+            Ok(crate::remote_client::PreviewSourceHost::backend_local(
+                config,
+            ))
+        }),
+        source,
+    }
+}
+
+pub(crate) fn remote_pty(
+    source: AgentTerminalSource,
+    config: gitterm_core::remote::config::RemoteAgentConfig,
+) -> AgentTerminal {
+    use gitterm_core::remote::source::SourceHost;
+    AgentTerminal {
+        backend: Box::new(move || {
+            Ok(crate::remote_client::PreviewSourceHost::backend(
+                config.into(),
+            ))
+        }),
+        source,
+    }
+}
+
+pub(crate) fn managed_start(
+    launch: TerminalLaunch,
+    workspace: String,
+    terminal_uid: String,
+    kind: String,
+    reattach: bool,
+) -> Result<AgentTerminalSource, String> {
+    use gitterm_core::remote::launch::AgentSessionLaunch;
+    let cwd = launch
+        .cwd
+        .ok_or("Terminal directory is missing")?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Terminal directory must be UTF-8")?;
+    Ok(AgentTerminalSource::Start {
+        workspace,
+        terminal_uid,
+        reattach,
+        launch: AgentSessionLaunch {
+            cwd,
+            kind,
+            command: std::iter::once(launch.program).chain(launch.args).collect(),
+            env: launch
+                .env
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key, value)))
+                .collect(),
+            // The terminal backend fills these from the view geometry.
+            cols: 0,
+            rows: 0,
+            adopt_codex_session_id: None,
+        },
+    })
+}
+
+fn terminal_effects(view: TerminalView) -> TerminalView {
+    view
         // The backend detects the same URL schemes as iced_term; the platform opens them.
         .with_app_url_opener(|url, cx| {
             if gitterm_core::terminal::link_scheme_allowed(url) {

@@ -307,7 +307,7 @@ pub fn fold_under_roots<'a>(
 }
 
 /// One message of a preview tail.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatPreviewMessage {
     pub is_user: bool,
     pub text: String,

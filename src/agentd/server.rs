@@ -956,6 +956,8 @@ impl GitTermAgent for GitTermAgentService {
             "git_status".to_string(),
             "git_diff".to_string(),
             "sessions".to_string(),
+            gitterm_core::remote::launch::MANAGED_TERMINAL_CAPABILITY.into(),
+            gitterm_core::remote::launch::ADOPT_CODEX_CAPABILITY.into(),
             "chats".to_string(),
             "claude_chat".to_string(),
             CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
@@ -1336,24 +1338,40 @@ impl GitTermAgent for GitTermAgentService {
             .into_string()
             .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"))?;
         }
-        let env = request
-            .env
-            .into_iter()
-            .map(|var| (var.name, var.value))
-            .collect();
-        let info = self
-            .sessions
-            .start_session(
-                request.workspace_id,
-                request.cwd,
-                request.kind,
-                request.command,
-                env,
-                request.cols.min(u16::MAX as u32) as u16,
-                request.rows.min(u16::MAX as u32) as u16,
-            )
-            .map_err(Status::invalid_argument)?;
-        Ok(Response::new(proto_session(info)))
+        let desktop_root = request
+            .adopt_codex_session_id
+            .as_ref()
+            .and_then(|_| self.workspace_config_root.clone());
+        let sessions = self.sessions.clone();
+        let info = tokio::task::spawn_blocking(move || {
+            let home = request
+                .adopt_codex_session_id
+                .as_ref()
+                .and_then(|_| dirs::home_dir());
+            start_terminal_request(&sessions, request, home.as_deref(), || {
+                let root = match &desktop_root {
+                    Some(root) => root.as_path(),
+                    None => gitterm_core::config_paths::desktop_config_dir()
+                        .map_err(|error| error.to_string())?,
+                };
+                #[cfg(target_os = "macos")]
+                {
+                    crate::iced_retirement::try_iced_lifetime_lease(root)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    gitterm_core::state_lock::StateLock::try_acquire_shared_in_existing_root(
+                        root,
+                        gitterm_core::state_lock::LOCK_FILE,
+                    )
+                    .map_err(|error| error.to_string())
+                }
+            })
+        })
+        .await
+        .map_err(|error| Status::internal(format!("terminal launch worker: {error}")))?
+        .map_err(Status::invalid_argument)?;
+        Ok(Response::new(info))
     }
 
     async fn stop_session(
@@ -1369,12 +1387,14 @@ impl GitTermAgent for GitTermAgentService {
     }
 
     type AttachTerminalStream =
-        tokio_stream::wrappers::ReceiverStream<Result<TerminalOutput, Status>>;
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<TerminalOutput, Status>> + Send>>;
 
     async fn attach_terminal(
         &self,
         request: Request<tonic::Streaming<TerminalInput>>,
     ) -> Result<Response<Self::AttachTerminalStream>, Status> {
+        use tokio_stream::StreamExt;
+
         let mut input = request.into_inner();
 
         let first = input
@@ -1387,104 +1407,146 @@ impl GitTermAgent for GitTermAgentService {
             ));
         };
 
-        let handles = self
-            .sessions
-            .attach(
-                &attach.session_id,
+        static INSTANCE: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+        let instance = INSTANCE.get_or_init(uuid::Uuid::new_v4);
+        let safe_replay = attach.safe_replay;
+        let session = self.sessions.session(&attach.session_id).map_err(|error| {
+            if safe_replay {
+                Status::with_details(
+                    tonic::Code::NotFound,
+                    error,
+                    instance.to_string().into_bytes().into(),
+                )
+            } else {
+                Status::not_found(error)
+            }
+        })?;
+        let handle = session.clone();
+        let handles = tokio::task::spawn_blocking(move || {
+            if let Some(expected) = &attach.expected_launch {
+                handle.matches_launch(expected)?;
+            }
+            handle.attach(
                 attach.cols.min(u16::MAX as u32) as u16,
                 attach.rows.min(u16::MAX as u32) as u16,
+                attach.safe_replay && attach.live_from_start,
             )
-            .map_err(Status::not_found)?;
+        })
+        .await
+        .map_err(|error| Status::internal(format!("attach terminal worker: {error}")))?
+        .map_err(Status::failed_precondition)?;
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<TerminalOutput, Status>>(64);
-
-        // Replay recent scrollback, then either report the exit (session
-        // already finished) or stream live output.
-        if !handles.replay.is_empty() {
-            let _ = tx
-                .send(Ok(TerminalOutput {
-                    output: Some(terminal_output::Output::Data(handles.replay.clone())),
-                }))
-                .await;
-        }
+        let replay = if safe_replay {
+            Some(Ok(TerminalOutput {
+                output: Some(terminal_output::Output::Replay(
+                    gitterm_core::remote::protocol::v6::TerminalReplay {
+                        data: handles.replay.into(),
+                        modes: handles.modes.into(),
+                        agent_instance: instance.to_string(),
+                        position: Some(handles.output_rx.position()),
+                    },
+                )),
+            }))
+        } else if !handles.replay.is_empty() {
+            Some(Ok(TerminalOutput {
+                output: Some(terminal_output::Output::Data(handles.replay.into())),
+            }))
+        } else {
+            None
+        };
         if let Some(code) = handles.already_exited {
-            let _ = tx
-                .send(Ok(TerminalOutput {
-                    output: Some(terminal_output::Output::Exited(SessionExited {
-                        exit_code: code,
-                    })),
-                }))
-                .await;
-            return Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-                rx,
-            )));
+            let exit = Ok(TerminalOutput {
+                output: Some(terminal_output::Output::Exited(SessionExited {
+                    exit_code: code,
+                })),
+            });
+            return Ok(Response::new(Box::pin(tokio_stream::iter(
+                replay.into_iter().chain([exit]),
+            ))));
         }
 
-        let mut output_rx = handles.output_rx;
-        let output_tx = tx.clone();
-        tokio::spawn(async move {
-            loop {
-                match output_rx.recv().await {
-                    Ok(SessionOutput::Data(chunk)) => {
-                        if output_tx
-                            .send(Ok(TerminalOutput {
-                                output: Some(terminal_output::Output::Data(chunk)),
-                            }))
-                            .await
-                            .is_err()
-                        {
-                            break; // client detached
-                        }
+        // Poll the cursor at transport speed. A lone attachment can pause
+        // its PTY, while competing readers recover independently.
+        let output =
+            futures_util::stream::unfold(Some(handles.output_rx), move |state| async move {
+                let mut receiver = state?;
+                let (output, next) = match receiver.recv().await {
+                    Ok(SessionOutput::Data(data)) => {
+                        (terminal_output::Output::Data(data), Some(receiver))
                     }
-                    Ok(SessionOutput::Exited(code)) => {
-                        let _ = output_tx
-                            .send(Ok(TerminalOutput {
-                                output: Some(terminal_output::Output::Exited(SessionExited {
-                                    exit_code: code,
-                                })),
-                            }))
-                            .await;
-                        break;
+                    Ok(SessionOutput::Exited(code)) => (
+                        terminal_output::Output::Exited(SessionExited { exit_code: code }),
+                        None,
+                    ),
+                    Err(_) if safe_replay => {
+                        let (data, modes) = receiver.reset_to_replay();
+                        (
+                            terminal_output::Output::Replay(
+                                gitterm_core::remote::protocol::v6::TerminalReplay {
+                                    data: data.into(),
+                                    modes: modes.into(),
+                                    agent_instance: String::new(),
+                                    position: Some(receiver.position()),
+                                },
+                            ),
+                            Some(receiver),
+                        )
                     }
-                    // Slow consumer: chunks were dropped; keep streaming.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
+                    Err(_) => {
+                        return Some((
+                            Err(Status::resource_exhausted(
+                                "Terminal output fell behind; reattach to recover recent output",
+                            )),
+                            None,
+                        ));
+                    }
+                };
+                Some((
+                    Ok(TerminalOutput {
+                        output: Some(output),
+                    }),
+                    next,
+                ))
+            });
 
-        let sessions = self.sessions.clone();
-        let session_id = attach.session_id.clone();
         tokio::spawn(async move {
             while let Ok(Some(message)) = input.message().await {
                 match message.input {
                     Some(terminal_input::Input::Data(data)) => {
-                        let sessions = sessions.clone();
-                        let session_id = session_id.clone();
+                        #[cfg(unix)]
+                        if let [key] = data.as_slice() {
+                            match session.try_write_key(*key) {
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        let session = session.clone();
                         // PTY writes can block when the child stops reading;
                         // keep them off the async runtime.
-                        let result = tokio::task::spawn_blocking(move || {
-                            sessions.write_input(&session_id, &data)
-                        })
-                        .await;
+                        let result =
+                            tokio::task::spawn_blocking(move || session.write_input(&data)).await;
                         if !matches!(result, Ok(Ok(()))) {
                             break;
                         }
                     }
                     Some(terminal_input::Input::Resize(resize)) => {
-                        let _ = sessions.resize(
-                            &session_id,
-                            resize.cols.min(u16::MAX as u32) as u16,
-                            resize.rows.min(u16::MAX as u32) as u16,
-                        );
+                        let session = session.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            session.resize(
+                                resize.cols.min(u16::MAX as u32) as u16,
+                                resize.rows.min(u16::MAX as u32) as u16,
+                            )
+                        })
+                        .await;
                     }
                     Some(terminal_input::Input::Attach(_)) | None => {}
                 }
             }
         });
 
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
+        Ok(Response::new(Box::pin(
+            tokio_stream::iter(replay).chain(output),
         )))
     }
 
@@ -2343,6 +2405,118 @@ fn chat_entry_to_proto(entry: crate::chats::ChatIndexEntry) -> ChatEntry {
     }
 }
 
+fn start_terminal_request<Lease>(
+    sessions: &SessionManager,
+    request: StartSessionRequest,
+    home: Option<&Path>,
+    probe: impl FnOnce() -> Result<Option<Lease>, String>,
+) -> Result<Session, String> {
+    use gitterm_core::remote::launch::{ICED_PROBE_ERROR_NOTICE, ICED_RUNNING_NOTICE};
+
+    let mut iced_lease = None;
+    if let Some(conversation) = &request.adopt_codex_session_id {
+        let notice = match probe() {
+            Ok(Some(lease)) => {
+                iced_lease = Some(lease);
+                None
+            }
+            Ok(None) => Some(ICED_RUNNING_NOTICE),
+            Err(error) => {
+                eprintln!("[agent] check Iced lifetime before Codex launch: {error}");
+                Some(ICED_PROBE_ERROR_NOTICE)
+            }
+        };
+        if let Some(notice) = notice {
+            return Ok(codex_read_only(notice, conversation, home));
+        }
+    }
+    let env = request
+        .env
+        .into_iter()
+        .map(|var| (var.name, var.value))
+        .collect();
+    let cols = request.cols.min(u16::MAX as u32) as u16;
+    let rows = request.rows.min(u16::MAX as u32) as u16;
+    let info = if request.terminal_uid.is_empty() {
+        sessions.start_session(
+            request.workspace_id,
+            request.cwd,
+            request.kind,
+            request.command,
+            env,
+            cols,
+            rows,
+        )
+    } else {
+        sessions.start_managed_terminal(
+            request.workspace_id,
+            gitterm_core::remote::launch::AgentSessionLaunch {
+                cwd: request.cwd,
+                kind: request.kind,
+                command: request.command,
+                env,
+                cols,
+                rows,
+                adopt_codex_session_id: request.adopt_codex_session_id,
+            },
+            &request.terminal_uid,
+        )
+    };
+    drop(iced_lease);
+    info.map(proto_session)
+}
+
+fn codex_read_only(notice: &str, conversation: &str, home: Option<&Path>) -> Session {
+    fn history(conversation: &str, home: &Path) -> Result<Vec<ChatPreviewMessage>, String> {
+        if conversation.is_empty() {
+            return Ok(Vec::new());
+        }
+        let home = home.canonicalize().map_err(|error| error.to_string())?;
+        let index = gitterm_core::find::shared_local_index(&home).refresh()?;
+        let entry = index
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.backend == crate::chats::ChatBackend::Codex && entry.id == conversation
+            })
+            .ok_or("recorded Codex conversation is unavailable")?;
+        let path = entry
+            .path
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        if !path.starts_with(&home) || !path.is_file() {
+            return Err("Codex transcript must be a regular file under the agent home".into());
+        }
+        Ok(gitterm_core::find::load_codex_history(&path)
+            .map_err(|error| format!("read Codex transcript {}: {error}", path.display()))?
+            .into_iter()
+            .map(|message| ChatPreviewMessage {
+                is_user: message.is_user,
+                text: message.text,
+            })
+            .collect())
+    }
+
+    let (notice, history) = match home
+        .ok_or_else(|| "agent home directory unavailable".to_string())
+        .and_then(|home| history(conversation, home))
+    {
+        Ok(history) => (notice.to_owned(), history),
+        Err(error) => {
+            eprintln!("[agent] open read-only Codex history: {error}");
+            (
+                format!("{notice}\nSaved history is unavailable"),
+                Vec::new(),
+            )
+        }
+    };
+    Session {
+        kind: "codex".into(),
+        read_only: Some(super::protocol::v6::TerminalReadOnly { notice, history }),
+        ..Default::default()
+    }
+}
+
 fn proto_session(info: super::sessions::SessionInfo) -> Session {
     Session {
         session_id: info.session_id,
@@ -2353,6 +2527,7 @@ fn proto_session(info: super::sessions::SessionInfo) -> Session {
         running: info.running,
         exit_code: info.exit_code,
         created_unix_secs: info.created_unix_secs,
+        read_only: None,
     }
 }
 
@@ -2816,6 +2991,7 @@ pub async fn serve_at(
             claude_chats.reap_idle();
         }
     });
+    let terminals = service.sessions.clone();
     let stopping = tokio_util::sync::CancellationToken::new();
     let task_retry =
         tokio::spawn(task_service.retry_task_host(config.store_dir.clone(), stopping.clone()));
@@ -2907,6 +3083,7 @@ pub async fn serve_at(
     reaper.abort();
     stopping.cancel();
     let retry = task_retry.await;
+    terminals.shutdown_terminals();
     let acp_drained = shutdown_chats.shutdown_acp().await;
     if let Some(tasks) = awake_service_for_shutdown.task_host() {
         tasks.shutdown().await?;
@@ -3001,6 +3178,67 @@ mod tests {
             serde_json::to_vec(&file).unwrap(),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_codex_checks_each_launch_and_returns_read_only_history_when_blocked() {
+        use gitterm_core::remote::launch::{ICED_PROBE_ERROR_NOTICE, ICED_RUNNING_NOTICE};
+        use gitterm_core::state_lock::{StateLock, LOCK_FILE};
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let transcripts = root.join(".codex/sessions/2026/12/13");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let transcript = transcripts.join(format!("rollout-2026-12-13T10-00-00-{id}.jsonl"));
+        let meta = serde_json::json!({
+            "type": "session_meta", "payload": {"id": id, "cwd": root, "source": "cli"},
+        });
+        let line = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"A saved Codex message"}]}}"#;
+        std::fs::write(transcript, format!("{meta}\n{line}\n")).unwrap();
+
+        let manager = SessionManager::default();
+        let request = |terminal_uid: &str| StartSessionRequest {
+            workspace_id: "ws".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            kind: "codex".into(),
+            command: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+            cols: 80,
+            rows: 24,
+            terminal_uid: terminal_uid.into(),
+            adopt_codex_session_id: Some(id.into()),
+            ..Default::default()
+        };
+        let start = |terminal_uid| {
+            start_terminal_request(&manager, request(terminal_uid), Some(root), || {
+                StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string())
+            })
+            .unwrap()
+        };
+        let adopted = start("first");
+        assert_eq!(adopted.session_id, "term-first");
+        assert!(adopted.read_only.is_none());
+
+        let running_iced = StateLock::acquire(root).unwrap();
+        let blocked = start("second");
+        drop(running_iced);
+        assert!(blocked.session_id.is_empty());
+        let blocked = blocked.read_only.unwrap();
+        assert_eq!(blocked.notice, ICED_RUNNING_NOTICE);
+        assert_eq!(blocked.history[0].text, "A saved Codex message");
+        assert_eq!(manager.list_sessions("ws").len(), 1);
+        assert_eq!(start("second").session_id, "term-second");
+
+        let error = start_terminal_request(&manager, request("third"), Some(root), || {
+            Err::<Option<StateLock>, _>("fixture probe error".into())
+        })
+        .unwrap();
+        assert!(error.session_id.is_empty());
+        let read_only = error.read_only.unwrap();
+        assert_eq!(read_only.notice, ICED_PROBE_ERROR_NOTICE);
+        assert_eq!(read_only.history, blocked.history);
+        assert_eq!(manager.list_sessions("ws").len(), 2);
     }
 
     #[tokio::test]

@@ -43,6 +43,444 @@ fn golive10_workspace(
 }
 
 #[gpui::test]
+fn saved_codex_session_requests_its_recorded_conversation_on_the_agent(cx: &mut TestAppContext) {
+    if child("saved_codex_session_requests_its_recorded_conversation_on_the_agent") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let (host, _) = start(&fixture, cx);
+    let saved = crate::layout::TerminalSession {
+        id: 17,
+        cwd: git.repo,
+        startup_command: Some("codex -m placeholder".into()),
+        task_id: None,
+        task_session_id: None,
+        session_uid: Some("placeholder-layout-caller".into()),
+        chat_session_id: Some("fixture-conversation".into()),
+        bottom: false,
+    };
+    let view = host.update(cx, |host, cx| {
+        let launched = host.restore_terminal("Placeholder", &saved, cx).unwrap();
+        assert_eq!(launched.startup_command.as_deref(), Some("codex -m placeholder resume fixture-conversation"));
+        assert_eq!(launched.chat_session_id.as_deref(), Some("fixture-conversation"));
+        host.take_terminal(&launched.session_id).unwrap()
+    });
+    assert!(view.read_with(cx, |view, _| view.backend().child_pid().is_none()));
+    host.update(cx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn fresh_codex_terminal_does_not_fall_back_to_a_desktop_child(cx: &mut TestAppContext) {
+    if child("fresh_codex_terminal_does_not_fall_back_to_a_desktop_child") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    let (host, _) = start(&fixture, cx);
+    let tab = req(json!({"dir":git.repo,"startup_command":"codex -m placeholder"}));
+    let view = host.update(cx, |host, cx| {
+        let launched = host.open_live_terminal("Placeholder", &tab, false, cx).unwrap();
+        host.take_terminal(&launched.session_id).unwrap()
+    });
+    assert!(view.read_with(cx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(cx, |cx| view.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+    }));
+    assert!(!fake.file("ready", 1).exists());
+    host.update(cx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn live_run_terminal_does_not_fall_back_to_the_desktop(cx: &mut TestAppContext) {
+    if child("live_run_terminal_does_not_fall_back_to_the_desktop") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (host, _) = start(&fixture, cx);
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let terminal = shell.update_in(vcx, |shell, window, cx| {
+        shell.run_repo(gitterm_core::workspace_config::RepoKey::Local(git.repo.clone()), window, cx);
+        let id = shell.run_tabs.keys().next().unwrap();
+        let crate::pane::PaneContent::Terminal(view) = &shell.active(cx).panes[id].read(cx).content else {
+            panic!("expected a run terminal pane");
+        };
+        view.clone()
+    });
+    assert!(terminal.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(vcx, |cx| terminal.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+    }));
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn pi_preset_does_not_fall_back_to_a_desktop_child(cx: &mut TestAppContext) {
+    if child("pi_preset_does_not_fall_back_to_a_desktop_child") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let (host, _) = start(&fixture, cx);
+    let tab = req(json!({"dir":git.repo,"startup_command":"pi --no-tools"}));
+    let view = host.update(cx, |host, cx| {
+        let launched = host.open_live_terminal("Placeholder", &tab, false, cx).unwrap();
+        host.take_terminal(&launched.session_id).unwrap()
+    });
+    assert!(view.read_with(cx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(cx, |cx| view.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+    }));
+    host.update(cx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn plain_main_terminal_does_not_fall_back_to_the_desktop(cx: &mut TestAppContext) {
+    if child("plain_main_terminal_does_not_fall_back_to_the_desktop") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (host, _) = start(&fixture, cx);
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let terminal = shell.update_in(vcx, |shell, window, cx| {
+        cx.set_global(crate::terminal_setup::ExerciseAgentShell);
+        shell.new_terminal_at(
+            gpui_component::dock::DockPlacement::Center,
+            Some(git.repo.clone()), window, cx,
+        );
+        let state = shell.active(cx);
+        let id = state.active_session.unwrap();
+        let crate::pane::PaneContent::Terminal(view) = &state.panes[&crate::session_pane_id(id)].read(cx).content else {
+            panic!("expected a main terminal pane");
+        };
+        view.clone()
+    });
+    assert!(terminal.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(vcx, |cx| terminal.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+    }));
+    let saved = req(json!({"dir":git.repo,"session_uid":"legacy-main-shell"}));
+    let restored = host.update(vcx, |host, cx| {
+        let launched = host.open_live_terminal("Placeholder", &saved, true, cx).unwrap();
+        assert_eq!(launched.session_id, "legacy-main-shell");
+        host.take_terminal(&launched.session_id).unwrap()
+    });
+    assert!(restored.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(vcx, |cx| restored.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+    }));
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn plain_bottom_terminals_cannot_spawn_desktop_children(cx: &mut TestAppContext) {
+    if child("plain_bottom_terminals_cannot_spawn_desktop_children") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(
+        &fixture,
+        &git.repo,
+        json!([]),
+        json!([{"dir":git.repo,"session_uid":"fixture-bottom","custom_metadata":"saved"}]),
+    );
+    let (host, _) = start(&fixture, cx);
+    cx.update(|cx| cx.set_global(crate::terminal_setup::ExerciseAgentShell));
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let terminals = shell.update_in(vcx, |shell, window, cx| {
+        shell.new_terminal_at(
+            gpui_component::dock::DockPlacement::Bottom,
+            Some(git.repo.clone()),
+            window,
+            cx,
+        );
+        let state = shell.active(cx);
+        let bottom = crate::bottom_pane_ids(state, cx);
+        assert_eq!(bottom.len(), 2);
+        bottom
+            .iter()
+            .map(|id| {
+                let crate::pane::PaneContent::Terminal(view) = &state.panes[id].read(cx).content else {
+                    panic!("expected a bottom terminal pane");
+                };
+                view.clone()
+            })
+            .collect::<Vec<_>>()
+    });
+    for terminal in terminals {
+        assert!(terminal.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+        wait_until(vcx, |cx| terminal.read_with(cx, |view, _| {
+            matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+        }));
+    }
+    shell.read_with(vcx, |shell, cx| {
+        let state = shell.active(cx);
+        let bottom = shell.live_workspace_bottom_terminals(state.runtime_uid, cx);
+        assert_eq!(bottom[0].extra["session_uid"], "fixture-bottom");
+        assert_eq!(bottom[0].extra["custom_metadata"], "saved");
+        assert_ne!(bottom[1].extra["session_uid"], "fixture-bottom");
+        assert!(bottom[1].extra["session_uid"].is_string());
+    });
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+fn terminal_agent_fixture(
+    fixture: &Fixture,
+    agent_desktop: &Path,
+    cx: &mut TestAppContext,
+) -> (
+    crate::chat::agent_fixture::AgentFixture,
+    Entity<TaskHostOwner>,
+    tokio::sync::mpsc::UnboundedSender<crate::local_agent::Command>,
+) {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let agent = crate::chat::agent_fixture::AgentFixture::start(
+        &home, agent_desktop, fixture.iced.parent().unwrap(),
+    );
+    let (config, _) = fixture.config();
+    let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
+    let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
+    let services = Arc::new(
+        ServiceContext::production(&fixture.iced, std::process::id().to_string())
+            .unwrap()
+            .for_gpui_live(),
+    );
+    cx.update(gpui_component::init);
+    let host = cx.update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx)).unwrap();
+    let (commands, _commands_rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update(|cx| {
+        cx.set_global(crate::terminal_setup::ExerciseAgentShell);
+        cx.set_global(crate::workspace_config::LiveWorkspaces(desktop));
+        cx.set_global(crate::local_agent::Access::linked(
+            crate::chat::remote::Binding {
+                agent: agent.config.clone(),
+                agent_local: true,
+                tools_workspace: None,
+                client: std::sync::Arc::new(crate::remote_client::AgentClient),
+                running_chats: Default::default(),
+            },
+            &commands,
+        ));
+    });
+    (agent, host, commands)
+}
+
+#[gpui::test]
+fn resume_saved_codex_and_pi_tabs_keeps_their_conversations(cx: &mut TestAppContext) {
+    if child("resume_saved_codex_and_pi_tabs_keeps_their_conversations") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let codex_uid = "pty-00000000-0000-4000-8000-000000000011";
+    let pi_uid = "pty-00000000-0000-4000-8000-000000000012";
+    golive10_workspace(&fixture, &git.repo, json!([
+        {"dir":git.repo,"session_uid":codex_uid,
+         "startup_command":"codex -m placeholder","chat_session_id":"recorded-codex"},
+        {"dir":git.repo,"session_uid":pi_uid,
+         "startup_command":"pi --resume","chat_session_id":"recorded-pi"}
+    ]), json!([]));
+
+    // The test process holds our workspace file's lock, with a different name
+    // from the shipping GPUI app. Use a separate isolated root for Iced probes.
+    let agent_desktop = fixture.iced.with_file_name("terminal-agent-desktop");
+    std::fs::create_dir(&agent_desktop).unwrap();
+    let (_agent, host, _commands) = terminal_agent_fixture(&fixture, &agent_desktop, cx);
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let specs = captured.clone();
+    host.update(cx, |host, _| {
+        host.terminal_spec_hook = Some(Box::new(move |spec| {
+            let command = spec.env["GITTERM_STARTUP_CMD"].clone();
+            specs.borrow_mut().push(command.clone());
+            spec.program = "/bin/echo".into();
+            spec.args = vec![command];
+        }));
+    });
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let mut uids = Vec::new();
+    for (old_uid, command, conversation) in [
+        (codex_uid, "codex -m placeholder resume recorded-codex", "recorded-codex"),
+        (pi_uid, "pi --session recorded-pi", "recorded-pi"),
+    ] {
+        let (pane, terminal) = shell.read_with(vcx, |shell, cx| {
+            let pane = shell.active(cx).panes.values().find(|pane| {
+                pane.read(cx).session.as_ref().is_some_and(|target| target.session_uid == old_uid)
+            }).unwrap();
+            let crate::pane::PaneContent::Terminal(terminal) = &pane.read(cx).content else {
+                panic!("expected the restored terminal");
+            };
+            (pane.clone(), terminal.clone())
+        });
+        wait_until(vcx, |cx| terminal.read_with(cx, |terminal, _| {
+            terminal.backend().state() == gitterm_terminal::SessionState::TerminalEnded
+        }));
+        vcx.update(|window, cx| terminal.update(cx, |view, cx| view.process_events(window, cx)));
+        wait_until(vcx, |cx| shell.read_with(cx, |shell, cx| !shell.owner.read(cx).workspace_save_pending));
+        pane.update(vcx, |pane, cx| {
+            assert!(pane.exited);
+            cx.emit(crate::sessions::PaneAction::Resume);
+        });
+        let (uid, replacement) = pane.read_with(vcx, |pane, _| {
+            assert_eq!(pane.startup_command.as_deref(), Some(command));
+            assert_eq!(pane.chat_session_id.as_deref(), Some(conversation));
+            let crate::pane::PaneContent::Terminal(view) = &pane.content else {
+                panic!("Resume should mount a terminal");
+            };
+            (pane.session.as_ref().unwrap().session_uid.clone(), view.clone())
+        });
+        assert_ne!(uid, old_uid);
+        assert!(captured.borrow().iter().any(|runtime| runtime.contains(conversation)));
+        wait_until(vcx, |cx| replacement.read_with(cx, |terminal, _| {
+            terminal.backend().get_all_text().is_some_and(|output| output.contains(conversation))
+        }));
+        uids.push(uid);
+    }
+    wait_until(vcx, |_| {
+        let document: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(
+            &std::fs::read(fixture.iced.join("workspaces.json")).unwrap(),
+        ).unwrap();
+        document.workspaces[0].tabs.iter().zip(&uids).all(|(tab, uid)| {
+            tab.session_uid.as_ref() == Some(uid)
+                && tab.startup_command.as_ref().is_some_and(|command| {
+                    tab.chat_session_id.as_ref().is_some_and(|id| command.ends_with(id))
+                })
+        }) && document.workspaces[0].tabs.len() == 2
+    });
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn quitting_gpui_closes_agent_run_tabs(cx: &mut TestAppContext) {
+    if child("quitting_gpui_closes_agent_run_tabs") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let path = fixture.iced.join("workspaces.json");
+    let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    document["repos"][0]["run_command"] = json!("exec /bin/sleep 30");
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    let (agent, host, _commands) = terminal_agent_fixture(&fixture, &fixture.iced, cx);
+    let lifetime = crate::lifetime::Lifetime::acquire(&fixture.roots).unwrap();
+    cx.update(|cx| cx.set_global(lifetime.barrier.clone()));
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let uid = shell.update_in(vcx, |shell, window, cx| {
+        shell.run_repo(gitterm_core::workspace_config::RepoKey::Local(git.repo), window, cx);
+        let id = shell.run_tabs.keys().next().unwrap();
+        let pane = shell.active(cx).panes[id].read(cx);
+        assert!(pane.transient_terminal);
+        pane.session.as_ref().unwrap().session_uid.clone()
+    });
+    let id = gitterm_core::remote::launch::managed_terminal_id(&uid).unwrap();
+    let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.config.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let list = || runtime.block_on(backend.list_sessions("Placeholder".into())).unwrap();
+    wait_until(vcx, |_| list().iter().any(|session| session.session_id == id && session.running));
+    cx.quit();
+    lifetime.finish().unwrap();
+    assert!(list().iter().all(|session| session.session_id != id));
+}
+
+#[gpui::test]
+fn bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid(cx: &mut TestAppContext) {
+    if child("bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (agent, host, _commands) = terminal_agent_fixture(&fixture, &fixture.iced, cx);
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let (pane, view, old_uid) = shell.update_in(vcx, |shell, window, cx| {
+        shell.new_terminal_at(
+            gpui_component::dock::DockPlacement::Bottom, Some(git.repo.clone()), window, cx,
+        );
+        let state = shell.active(cx);
+        let bottom = crate::bottom_pane_ids(state, cx);
+        let pane = state.panes[&bottom[0]].clone();
+        let model = pane.read(cx);
+        let crate::pane::PaneContent::Terminal(view) = &model.content else {
+            panic!("expected an agent terminal");
+        };
+        (pane.clone(), view.clone(), model.session.as_ref().unwrap().session_uid.clone())
+    });
+    assert!(view.read_with(vcx, |view, _| view.backend().child_pid().is_none()));
+    wait_until(vcx, |cx| view.read_with(cx, |view, _| {
+        view.backend().get_all_text().is_some_and(|text| !text.trim().is_empty())
+    }));
+    let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.config.clone());
+    let session = gitterm_core::remote::launch::managed_terminal_id(&old_uid).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    assert!(runtime.block_on(backend.stop_session(session)).unwrap());
+    wait_until(vcx, |cx| view.read_with(cx, |view, _| {
+        matches!(view.backend().state(), gitterm_terminal::SessionState::Exited(Some(code)) if code != 0)
+    }));
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.process_events(window, cx)));
+    wait_until(vcx, |cx| shell.read_with(cx, |shell, cx| !shell.owner.read(cx).workspace_save_pending));
+    pane.update(vcx, |pane, cx| {
+        assert!(pane.exited);
+        let stopped = pane.session.clone().unwrap();
+        pane.stop_target(&stopped, cx);
+        assert!(pane.session.is_none());
+        cx.emit(crate::sessions::PaneAction::Resume);
+    });
+    let new_uid = pane.read_with(vcx, |pane, _| pane.session.as_ref().unwrap().session_uid.clone());
+    assert_ne!(new_uid, old_uid);
+    let new_view = pane.read_with(vcx, |pane, _| {
+        let crate::pane::PaneContent::Terminal(view) = &pane.content else {
+            panic!("expected a new agent terminal");
+        };
+        view.clone()
+    });
+    wait_until(vcx, |cx| new_view.read_with(cx, |view, _| {
+        view.backend().get_all_text().is_some_and(|text| !text.trim().is_empty())
+    }));
+    wait_until(vcx, |_| {
+        let document: gitterm_core::workspace_config::WorkspacesFile = serde_json::from_slice(
+            &std::fs::read(fixture.iced.join("workspaces.json")).unwrap(),
+        ).unwrap();
+        document.workspaces[0].bottom_terminals.first().is_some_and(|terminal| {
+            terminal.extra["session_uid"].as_str() == Some(new_uid.as_str())
+        })
+    });
+    pane.update(vcx, |pane, cx| pane.close_terminal(cx));
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn configured_terminal_wrappers_cannot_spawn_desktop_children(cx: &mut TestAppContext) {
+    if child("configured_terminal_wrappers_cannot_spawn_desktop_children") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let (host, _) = start(&fixture, cx);
+    cx.update(|cx| cx.set_global(crate::terminal_setup::ExerciseAgentShell));
+    for restore in [false, true] {
+        let tab = req(json!({
+            "dir":git.repo,
+            "startup_command":"/bin/sh -c 'printf wrapper-ready'",
+        }));
+        let view = host.update(cx, |host, cx| {
+            let launched = host.open_live_terminal("Placeholder", &tab, restore, cx).unwrap();
+            host.take_terminal(&launched.session_id).unwrap()
+        });
+        assert!(view.read_with(cx, |view, _| view.backend().child_pid().is_none()));
+        wait_until(cx, |cx| view.read_with(cx, |view, _| {
+            matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+        }));
+    }
+    host.update(cx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
 fn golive10_review_f1_restore_eligibility_precedes_spawn(cx: &mut TestAppContext) {
     if child("golive10_review_f1_restore_eligibility_precedes_spawn") {
         return;
@@ -283,7 +721,7 @@ fn golive10_review_f3_closed_imported_cli_stays_closed(cx: &mut TestAppContext) 
         &git.repo,
         json!([
             {"dir":git.repo,"session_uid":"placeholder-shell"},
-            {"dir":git.repo,"startup_command":"codex resume placeholder-close","session_uid":"placeholder-cli"}
+            {"dir":git.repo,"startup_command":"claude --session-id placeholder-close","session_uid":"placeholder-cli"}
         ]),
         json!([]),
     );
@@ -402,8 +840,8 @@ fn golive10_review_f4_duplicate_restore_starts_conversation_once(cx: &mut TestAp
         &fixture,
         &git.repo,
         json!([
-            {"dir":git.repo,"startup_command":"codex resume placeholder-shared","session_uid":"placeholder-first"},
-            {"dir":git.repo,"startup_command":"codex -m placeholder resume 'placeholder-shared'","session_uid":"placeholder-second"}
+            {"dir":git.repo,"startup_command":"claude --session-id placeholder-shared","session_uid":"placeholder-first"},
+            {"dir":git.repo,"startup_command":"claude --model placeholder --session-id 'placeholder-shared'","session_uid":"placeholder-second"}
         ]),
         json!([]),
     );
@@ -586,12 +1024,35 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
     assert!(plain.env["GITTERM_V6_TASK_MCP_URL"].ends_with("?caller=plain-placeholder"));
     assert_eq!(plain.env["PLACEHOLDER_ENV"], "workspace");
     assert_eq!(plain.env["PLACEHOLDER_REPO"], "yes");
+    let mut desktop_run = 0;
     for (index, command) in commands.iter().enumerate() {
         shell.update_in(vcx, |shell, window, cx| {
             shell.focus.focus(window, cx);
             window.dispatch_action(Box::new(crate::app_menus::LaunchAgentPreset { index }), cx);
         });
-        wait_until(vcx, |_| fake.file("ready", index + 1).exists());
+        let agent_terminal = matches!(index, 0 | 2);
+        if agent_terminal {
+            let view = shell.read_with(vcx, |shell, cx| {
+                let state = shell.active(cx);
+                let pane = state.panes[&crate::session_pane_id(state.active_session.unwrap())].read(cx);
+                let crate::pane::PaneContent::Terminal(view) = &pane.content else {
+                    panic!("expected an agent terminal pane");
+                };
+                assert!(view.read(cx).backend().child_pid().is_none());
+                view.clone()
+            });
+            wait_until(vcx, |cx| {
+                view.read_with(cx, |view, _| {
+                    matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
+                })
+            });
+            assert!(!fake.file("ready", desktop_run + 1).exists());
+        } else {
+            // The fixture has no local agent. Its other presets still use
+            // the desktop PTY until their individual cutover.
+            desktop_run += 1;
+            wait_until(vcx, |_| fake.file("ready", desktop_run).exists());
+        }
         let spec = specs.borrow().last().unwrap().clone();
         let saved = shell.read_with(vcx, |shell, cx| {
             shell
@@ -649,29 +1110,28 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
             )
         });
         assert_eq!(spec, expected, "Iced terminal command for preset {index}");
-        let startup = &spec.env["GITTERM_STARTUP_CMD"];
-        let words = shell_words::split(startup).unwrap();
-        assert_eq!(
-            fake.text("args", index + 1),
-            format!("{}\n", words[1..].join("\n"))
-        );
-        let env = fake.text("env", index + 1);
-        for key in [
-            "PLACEHOLDER_ENV",
-            "PLACEHOLDER_REPO",
-            "GITTERM_V6_TASK_MCP_URL",
-            "GITTERM_V6_TASK_MCP_TOKEN",
-        ] {
-            assert!(
-                env.lines()
-                    .any(|line| line == format!("{key}={}", spec.env[key])),
-                "missing {key}"
+        if !agent_terminal {
+            let startup = &spec.env["GITTERM_STARTUP_CMD"];
+            let words = shell_words::split(startup).unwrap();
+            assert_eq!(fake.text("args", desktop_run), format!("{}\n", words[1..].join("\n")));
+            let env = fake.text("env", desktop_run);
+            for key in [
+                "PLACEHOLDER_ENV",
+                "PLACEHOLDER_REPO",
+                "GITTERM_V6_TASK_MCP_URL",
+                "GITTERM_V6_TASK_MCP_TOKEN",
+            ] {
+                assert!(
+                    env.lines()
+                        .any(|line| line == format!("{key}={}", spec.env[key])),
+                    "missing {key}"
+                );
+            }
+            assert_eq!(
+                PathBuf::from(fake.text("pwd", desktop_run).trim()),
+                git.repo.canonicalize().unwrap()
             );
         }
-        assert_eq!(
-            PathBuf::from(fake.text("pwd", index + 1).trim()),
-            git.repo.canonicalize().unwrap()
-        );
         let saved = shell.read_with(vcx, |shell, cx| {
             shell
                 .active(cx)
@@ -857,7 +1317,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
     golive10_workspace(
         &fixture,
         &git.repo,
-        json!([{"dir":nested,"startup_command":"codex resume placeholder-saved","session_uid":"saved-cli"}]),
+        json!([{"dir":nested,"startup_command":"claude --session-id placeholder-saved","session_uid":"saved-cli"}]),
         json!([{"dir":git.repo},{"dir":git.outside}]),
     );
     let (host, _) = start(&fixture, cx);
@@ -875,7 +1335,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
             .lines()
             .collect::<Vec<_>>()
             .windows(2)
-            .any(|a| a == ["resume", "placeholder-saved"])
+            .any(|a| a == ["--session-id", "placeholder-saved"])
     );
     shell.read_with(vcx, |shell, cx| {
         let state = shell.active(cx);
@@ -952,7 +1412,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
     let layout_cli = crate::layout::TerminalSession {
         id: 17,
         cwd: git.repo.clone(),
-        startup_command: Some("codex resume placeholder-layout".into()),
+        startup_command: Some("claude --session-id placeholder-layout".into()),
         task_id: None,
         task_session_id: None,
         session_uid: Some("layout-caller".into()),
@@ -971,7 +1431,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
             .lines()
             .collect::<Vec<_>>()
             .windows(2)
-            .any(|a| a == ["resume", "placeholder-layout"])
+            .any(|a| a == ["--session-id", "placeholder-layout"])
     );
     host.update(vcx, |host, cx| host.quit(cx));
 }

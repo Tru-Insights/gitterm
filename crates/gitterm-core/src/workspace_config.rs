@@ -337,6 +337,11 @@ pub enum DesktopSessionEdit {
     /// Current projections of mounted records, in their saved slots.
     RefreshTabs(Vec<(usize, WorkspaceTabConfig)>),
     CloseBottom(usize),
+    ReplaceBottom {
+        index: usize,
+        expected: BottomTerminalConfig,
+        terminal: BottomTerminalConfig,
+    },
     OpenBottom {
         terminal: BottomTerminalConfig,
         initial_tabs: Vec<WorkspaceTabConfig>,
@@ -389,6 +394,18 @@ impl WorkspacesFile {
                     tab.extra = extra;
                     *saved = tab;
                 }
+            }
+            DesktopSessionEdit::ReplaceBottom {
+                index,
+                expected,
+                terminal,
+            } => {
+                let row = workspace
+                    .bottom_terminals
+                    .get_mut(index)
+                    .filter(|row| **row == expected)
+                    .ok_or("Bottom terminal changed in the saved inventory")?;
+                *row = terminal;
             }
             DesktopSessionEdit::CloseBottom(index) => {
                 if index >= workspace.bottom_terminals.len() {
