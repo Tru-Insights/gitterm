@@ -695,7 +695,6 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    const ICED: &str = include_str!("../../../../src/main.rs");
     const CHAT: &str = include_str!("../../../../assets/agent_chat.html");
 
     // The last Iced builder and dispatch (src/main.rs before stage 2(c)),
@@ -875,61 +874,6 @@ mod tests {
         source.split_whitespace().collect()
     }
 
-    fn source_menu_items(source: &str, variable: &str) -> Vec<String> {
-        let prefix = format!(";{variable}.append_items(&[");
-        section(source, &prefix, "])")
-            .trim_end_matches(',')
-            .split(",&")
-            .map(|item| item.trim_start_matches('&').to_owned())
-            .collect()
-    }
-
-    // Parse the Iced builder itself, including append order and separators.
-    // Predefined labels below are muda 0.17.1's macOS labels (Zoom, not Maximize).
-    fn source_menu(source: &str, variable: &str) -> Vec<String> {
-        let mut result = vec![];
-        for item in source_menu_items(source, variable) {
-            if let Some(kind) = item.strip_prefix("PredefinedMenuItem::") {
-                result.push(
-                    match kind {
-                        "about(None,None)" => "AboutGitTermV6",
-                        "services(None)" => "Services",
-                        "hide(None)" => "HideGitTermV6",
-                        "hide_others(None)" => "HideOthers",
-                        "show_all(None)" => "ShowAll",
-                        "quit(None)" => "QuitGitTermV6",
-                        "minimize(None)" => "Minimize",
-                        "maximize(None)" => "Zoom",
-                        "fullscreen(None)" => "ToggleFullScreen",
-                        "separator()" => "---",
-                        _ => panic!("Unmapped Iced predefined item: {kind}"),
-                    }
-                    .to_owned(),
-                );
-            } else if item == "chat_width_menu" {
-                assert!(source.contains("config::ChatWidth::ALL.into_iter()"));
-                assert!(source.contains("MenuItem::new(width.to_string(),true,None)"));
-                result.push("Chatwidth".into());
-                result.extend(ChatWidth::ALL.map(|w| format!("  {w}")));
-            } else {
-                let declaration = source.split_once(&format!("let{item}=")).unwrap().1;
-                if declaration.starts_with("Submenu::new(") {
-                    let title = section(declaration, "Submenu::new(\"", "\",true)");
-                    result.push(title.to_owned());
-                    result.extend(
-                        source_menu(source, &item)
-                            .into_iter()
-                            .map(|s| format!("  {s}")),
-                    );
-                } else {
-                    // Also checks enabled=true, rather than just copying the label.
-                    result.push(section(declaration, "MenuItem::new(\"", "\",true,").to_owned());
-                }
-            }
-        }
-        result
-    }
-
     fn actual_menu(menu: &Menu) -> Vec<String> {
         assert!(!menu.disabled);
         let mut result = vec![];
@@ -972,61 +916,6 @@ mod tests {
                 .collect();
             assert_eq!(inherited, expected);
         }
-    }
-
-    // Stage 2(c) C2, temporary: the frozen literals equal the current Iced
-    // source. C4 deletes this test with src/main.rs.
-    #[test]
-    fn iced_freeze_matches_the_last_iced_source() {
-        let source = packed(section(
-            ICED,
-            "fn setup_menu_bar()",
-            "// === Speech-to-Text",
-        ));
-        let variables = source_menu_items(&source, "menu");
-        assert_eq!(variables, ["app_menu", "view_menu", "window_menu"]);
-        assert!(source.contains("Submenu::new(config::APP_NAME,true)"));
-        assert!(source.contains("Submenu::new(\"View\",true)"));
-        assert!(source.contains("Submenu::new(\"Window\",true)"));
-        assert!(
-            include_str!("../../../../src/config.rs")
-                .contains("pub const APP_NAME: &str = \"GitTerm V6\";")
-        );
-        for (variable, expected) in variables.iter().zip(ICED_MENUS) {
-            assert_eq!(source_menu(&source, variable), expected);
-        }
-        let frozen: Vec<_> = ICED_SHORTCUTS
-            .iter()
-            .map(|(k, a)| (k.to_string(), a.to_string()))
-            .collect();
-        assert_eq!(source_shortcuts(), frozen);
-        let poll = packed(section(
-            ICED,
-            "// Poll for native menu events",
-            "let _menu_poll_elapsed",
-        ));
-        for (variable, event) in ICED_MENU_EVENTS {
-            assert_eq!(
-                event_after(&poll, &format!("event.id==ids.{variable}")),
-                *event
-            );
-        }
-    }
-
-    fn event_after(source: &str, anchor: &str) -> String {
-        let tail = source
-            .split_once(anchor)
-            .unwrap_or_else(|| panic!("Missing Iced branch: {anchor}"))
-            .1;
-        let event = tail.split_once("Event::").unwrap().1;
-        event
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect()
-    }
-
-    fn add(rows: &mut Vec<(String, String)>, key: &str, command: &str) {
-        rows.push((key.into(), command.into()));
     }
 
     // Page-local editing, composer, slash-menu, find and review bindings:
@@ -1117,177 +1006,6 @@ mod tests {
         }
     }
 
-    // Independent inventory: read returned commands out of Iced branches. The
-    // anchors assert each chord's actual condition, not just a comment/help label.
-    fn source_shortcuts() -> Vec<(String, String)> {
-        let mut rows = vec![];
-        let keys = packed(section(
-            ICED,
-            "Event::KeyPressed(key, modifiers) => {",
-            "Event::ToggleSidebar =>",
-        ));
-        for (key, anchor) in [
-            ("cmd-b", "ifc==\"b\"&&!modifiers.shift()"),
-            ("cmd-j", "ifc==\"j\"&&!modifiers.shift()"),
-            ("cmd-shift-r", "if(c==\"r\"||c==\"R\")&&modifiers.shift()"),
-            ("cmd-shift-w", "if(c==\"w\"||c==\"W\")&&modifiers.shift()"),
-            (
-                "cmd-t",
-                "ifglobal_shortcut(&key,modifiers)==Some(GlobalShortcut::TaskSwitcher)",
-            ),
-            (
-                "cmd-shift-u",
-                "ifglobal_shortcut(&key,modifiers)==Some(GlobalShortcut::UsageView)",
-            ),
-            (
-                "cmd-shift-o",
-                "ifglobal_shortcut(&key,modifiers)==Some(GlobalShortcut::ChatsOverview)",
-            ),
-            (
-                "ctrl-space",
-                "ifglobal_shortcut(&key,modifiers)==Some(GlobalShortcut::Dictation)",
-            ),
-            ("ctrl-`", "ifc==\"`\""),
-            ("alt-shift-t", "ifc==\"t\"||c==\"T\""),
-            ("cmd-k", "ifc==\"k\""),
-            (
-                "cmd-0",
-                "elseifc==\"0\"&&self.active_task_context_id().is_some()",
-            ),
-            (
-                "cmd-up",
-                "ifmatches!(key.as_ref(),Key::Named(key::Named::ArrowUp))&&self.active_task_context_id().is_some()",
-            ),
-            (
-                "enter",
-                "returnself.update(Event::ParkCancel),Key::Named(key::Named::Enter)",
-            ),
-        ] {
-            add(&mut rows, key, &event_after(&keys, anchor));
-        }
-        assert!(keys.contains("ifmodifiers.alt()&&!modifiers.command()"));
-        assert!(keys.contains("ifc==\"/\"||c==\"÷\""));
-        add(
-            &mut rows,
-            "alt-/",
-            &event_after(&keys, "ifc==\"/\"||c==\"÷\""),
-        );
-        assert!(keys.contains("ifc==\"g\"&&tab.search.is_active"));
-        add(
-            &mut rows,
-            "cmd-g",
-            &event_after(&keys, "returnTask::done(Event::SearchPrev);"),
-        );
-        assert!(
-            keys.find("Event::DebugSpawnAgentTab").unwrap()
-                < keys.find("Event::SearchPrev").unwrap()
-        );
-        // GPUI retired Iced's debug Pi action and leaves Shift+G unbound.
-        assert!(keys.contains("Key::Named(key::Named::ArrowDown|key::Named::ArrowUp)"));
-        assert!(keys.contains("highlighted+1"));
-        assert!(keys.contains("highlighted.saturating_sub(1)"));
-        add(&mut rows, "cmd-t", "TaskSwitcherClose");
-        add(&mut rows, "down", "TaskSwitcherNext");
-        add(&mut rows, "up", "TaskSwitcherPrevious");
-        assert!(ICED.contains(".on_submit(Event::TaskSwitcherActivateFirst)"));
-        add(&mut rows, "enter", "TaskSwitcherActivateFirst");
-        assert!(keys.contains("Some(GlobalShortcut::SelectWorkspace(num))"));
-        assert!(keys.contains("Some(GlobalShortcut::SelectTab(num))"));
-        assert!(keys.contains("Event::LaunchAgentPreset(num-1)"));
-        assert!(keys.contains("Event::TaskChildLaunchPreset(task_id.to_string(),num-1)"));
-        for digit in 1..=9 {
-            add(&mut rows, &format!("ctrl-{digit}"), "WorkspaceSelect");
-            add(&mut rows, &format!("cmd-{digit}"), "TabSelect");
-            add(
-                &mut rows,
-                &format!("alt-shift-{digit}"),
-                "LaunchAgentPreset",
-            );
-            add(
-                &mut rows,
-                &format!("alt-shift-{digit}"),
-                "TaskChildLaunchPreset",
-            );
-        }
-        let find = packed(section(ICED, "fn find_shortcut(", "fn chat_find_allowed("));
-        assert!(find.contains("modifiers==Modifiers::COMMAND"));
-        assert!(find.contains("c.eq_ignore_ascii_case(\"f\")"));
-        for event in ["AgentFindOpen", "ToggleSearch"] {
-            assert!(find.contains(&format!("Event::{event}")));
-            add(&mut rows, "cmd-f", event);
-        }
-        let font = packed(section(ICED, "fn font_shortcut(", "/// Read a chord"));
-        assert!(font.contains("Key::Character(\"=\"|\"+\")"));
-        assert!(font.contains("Key::Character(\"-\"|\"_\")"));
-        for (key, event) in [
-            ("cmd-=", "IncreaseTerminalFont"),
-            ("cmd--", "DecreaseTerminalFont"),
-            ("cmd-=", "IncreaseChatFont"),
-            ("cmd--", "DecreaseChatFont"),
-            ("cmd-shift-=", "IncreaseUiFont"),
-            ("cmd-shift--", "DecreaseUiFont"),
-        ] {
-            assert!(font.contains(&format!("Event::{event}")));
-            add(&mut rows, key, event);
-        }
-        // View menu accelerators: read Code and modifiers from their constructor.
-        let menu = packed(section(
-            ICED,
-            "fn setup_menu_bar()",
-            "// === Speech-to-Text",
-        ));
-        for (variable, command) in [
-            ("toggle_theme", "ToggleTheme"),
-            (
-                "toggle_terminal_log_mirroring",
-                "ToggleTerminalLogMirroring",
-            ),
-            ("open_plans_viewer", "OpenPlansViewer"),
-        ] {
-            let declaration = section(&menu, &format!("let{variable}=MenuItem::new("), ";");
-            assert!(declaration.contains("Modifiers::META|muda::accelerator::Modifiers::SHIFT"));
-            let code = section(declaration, "Code::Key", ",").to_ascii_lowercase();
-            add(&mut rows, &format!("cmd-shift-{code}"), command);
-        }
-        for (kind, key, command) in [
-            ("hide", "cmd-h", "Hide"),
-            ("hide_others", "cmd-alt-h", "HideOthers"),
-            ("minimize", "cmd-m", "Minimize"),
-            ("fullscreen", "cmd-ctrl-f", "Fullscreen"),
-        ] {
-            assert!(menu.contains(&format!("PredefinedMenuItem::{kind}(None)")));
-            add(&mut rows, key, command);
-        }
-        assert!(section(ICED, "let quit = MenuItem::new(", ";").contains("\"Quit GitTerm V6\""));
-        let quit = section(&menu, "letquit=MenuItem::new(", ";");
-        assert!(quit.contains("Some(Accelerator::new(Some(muda::accelerator::Modifiers::META),muda::accelerator::Code::KeyQ,))"));
-        assert!(menu.contains(
-            "&PredefinedMenuItem::show_all(None),&PredefinedMenuItem::separator(),&quit,"
-        ));
-        add(&mut rows, "cmd-q", "Quit");
-        for (key, condition, command) in [
-            ("j", "Key::Character(\"j\")", "FileSelectByIndex"),
-            ("k", "Key::Character(\"k\")", "FileSelectByIndex"),
-            ("g", "Key::Character(\"g\")", "FileSelectByIndex"),
-            ("shift-g", "Key::Character(\"G\")", "FileSelectByIndex"),
-            ("e", "Key::Character(\"e\")", "EditFile"),
-        ] {
-            assert!(keys.contains(condition));
-            add(&mut rows, key, command);
-        }
-        assert!(keys.contains("Key::Named(key::Named::Escape)"));
-        add(&mut rows, "escape", "Escape");
-        for (key, condition, command) in PAGE_SHORTCUTS {
-            assert!(
-                CHAT.contains(condition),
-                "Iced page condition changed: {condition}"
-            );
-            add(&mut rows, key, command);
-        }
-        rows.sort();
-        rows
-    }
-
     #[test]
     fn shortcut_table_equals_iced_source_inventory_without_extra_bindings() {
         let mut actual = iced_shortcuts()
@@ -1359,11 +1077,10 @@ mod tests {
         }
     }
 
-    // Semantic inventory assertions above explain the mapping. These small source
-    // snapshots additionally catch newly added/removed branches, so an Iced edit
-    // cannot silently leave the independently audited inventory incomplete.
+    // The chat page's key handlers, which stay with assets/agent_chat.html:
+    // a changed branch means the page part of the inventory needs a re-audit.
     #[test]
-    fn iced_dispatch_changes_require_a_shortcut_reaudit() {
+    fn page_dispatch_changes_require_a_shortcut_reaudit() {
         fn fingerprint(source: &str) -> u64 {
             packed(source)
                 .bytes()
@@ -1372,42 +1089,18 @@ mod tests {
                 })
         }
         assert_eq!(
-            fingerprint(section(ICED, "fn global_shortcut(", "/// What a chord")),
-            0x989cfcea710f24c0,
-            "Re-audit the Iced shortcut inventory after changing its dispatch source"
-        );
-        assert_eq!(
-            fingerprint(section(ICED, "fn find_shortcut(", "fn chat_find_allowed(")),
-            0x43b64c892d5f5d32,
-            "Re-audit the Iced shortcut inventory after changing its dispatch source"
-        );
-        assert_eq!(
-            fingerprint(section(ICED, "fn font_shortcut(", "/// Read a chord")),
-            0xf52bb4ffa253bfe3,
-            "Re-audit the Iced shortcut inventory after changing its dispatch source"
-        );
-        assert_eq!(
-            fingerprint(section(
-                ICED,
-                "Event::KeyPressed(key, modifiers) => {",
-                "Event::ToggleSidebar =>"
-            )),
-            0xc1c3291f578cbd49,
-            "Re-audit the Iced shortcut inventory after changing its dispatch source"
-        );
-        assert_eq!(
             fingerprint(section(
                 CHAT,
                 "promptEl.addEventListener('keydown'",
                 "function autoGrow()"
             )),
             0x20af18bc65fb59b3,
-            "Re-audit the Iced shortcut inventory after changing its dispatch source"
+            "Re-audit the page shortcut inventory after changing its dispatch source"
         );
         assert_eq!(
             fingerprint(section(CHAT, "function slashKey(", "// ----")),
             0xe97e44b342556d1f,
-            "Re-audit the Iced shortcut inventory after changing its dispatch source"
+            "Re-audit the page shortcut inventory after changing its dispatch source"
         );
         assert_eq!(
             fingerprint(section(
@@ -1416,7 +1109,7 @@ mod tests {
                 "refreshComposer();"
             )),
             0xe11baea9bbbd717b,
-            "Re-audit the Iced shortcut inventory after changing its dispatch source"
+            "Re-audit the page shortcut inventory after changing its dispatch source"
         );
     }
 

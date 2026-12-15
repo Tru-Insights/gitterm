@@ -349,26 +349,6 @@ mod tests {
         table.iter().find(|(n, _)| *n == name).unwrap().1[index]
     }
 
-    // Stage 2(c) C2, temporary: reads the Iced source to prove the frozen
-    // palette. C4 deletes it with src/theme.rs.
-    fn iced_colors(function: &str) -> Vec<u32> {
-        let source = include_str!("../../../../src/theme.rs");
-        let body = source
-            .split_once(&format!("pub fn {function}("))
-            .unwrap()
-            .1
-            .split("\n    pub fn ")
-            .next()
-            .unwrap()
-            .split("\npub fn ")
-            .next()
-            .unwrap();
-        body.split("color!(0x")
-            .skip(1)
-            .map(|value| u32::from_str_radix(value.split(')').next().unwrap(), 16).unwrap())
-            .collect()
-    }
-
     #[test]
     fn palettes_match_iced_constants_in_both_modes() {
         for (dark, index, name) in [(true, 0, "mocha"), (false, 1, "latte")] {
@@ -392,7 +372,6 @@ mod tests {
                     frozen(ICED_PALETTE, function, index),
                     "{name} {function}"
                 );
-                assert_eq!(actual, iced_colors(function)[index], "{name} {function}");
             }
             for (suffix, actual) in [
                 ("surface0", p.surface),
@@ -405,7 +384,6 @@ mod tests {
             ] {
                 let function = format!("catppuccin_{name}_{suffix}");
                 assert_eq!(actual, frozen(ICED_CATPPUCCIN, suffix, index), "{function}");
-                assert_eq!(actual, iced_colors(&function)[0], "{function}");
             }
             let strip = crate::workspace_bar::Colors::new(dark);
             assert_eq!(strip.base, p.base);

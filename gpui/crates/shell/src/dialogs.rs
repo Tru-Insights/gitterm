@@ -168,35 +168,6 @@ mod tests {
             25
         );
     }
-
-    // Stage 2(c) C2, temporary: the frozen inventory equals the current Iced
-    // source. C4 deletes this test with src/main.rs.
-    #[test]
-    fn help_contains_the_full_iced_inventory_in_order() {
-        let source = include_str!("../../../../src/main.rs");
-        let source = source
-            .split("fn view_help_modal")
-            .nth(1)
-            .unwrap()
-            .split("fn view_new_work_modal")
-            .next()
-            .unwrap();
-        let mut position = 0;
-        assert_eq!(
-            SHORTCUTS.iter().map(|(_, rows)| rows.len()).sum::<usize>(),
-            25
-        );
-        for (section, rows) in SHORTCUTS {
-            assert!(source.contains(&format!("section_header(\"{section}\")")));
-            for (key, description) in *rows {
-                let next = source[position..]
-                    .find(&format!("\"{key}\""))
-                    .unwrap_or_else(|| panic!("missing Iced key {key}"));
-                position += next + key.len() + 2;
-                assert!(source[position..].contains(&format!("\"{description}\"")));
-            }
-        }
-    }
 }
 
 #[cfg(test)]
