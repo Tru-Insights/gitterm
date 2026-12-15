@@ -13,12 +13,6 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Checkout iced_term_fork
-      run: |
-        cd ..
-        git clone https://github.com/Tru-Insights/iced_term.git iced_term_fork
-      shell: bash
-
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
       with:
@@ -35,13 +29,10 @@ jobs:
       with:
         version: "17"
 
-    - name: Build
-      run: cargo build --release --bin gitterm-v6 --features stt --verbose
+    # The Windows compile signal (stage 2(c), D1=A): the Iced desktop is gone
+    # and GPUI is macOS-only. LLVM stays while the default stt feature builds
+    # whisper.
+    - name: Build agent
+      run: cargo build --release --bin gitterm-v6-agent --verbose
       env:
         RUST_BACKTRACE: 1
-
-    - name: Upload binary
-      uses: actions/upload-artifact@v4
-      with:
-        name: gitterm-v6-windows-x86_64
-        path: target/release/gitterm-v6.exe

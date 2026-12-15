@@ -3,8 +3,6 @@
 pub use gitterm_core::delegations::*;
 
 #[cfg(test)]
-pub(crate) use gitterm_core::chat::history::DELIVERY_SOURCE_LINE;
-#[cfg(test)]
 #[path = "../crates/gitterm-core/src/delegation_test_support.rs"]
 mod test_support;
 #[cfg(test)]

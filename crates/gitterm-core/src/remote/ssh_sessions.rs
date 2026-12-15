@@ -37,56 +37,6 @@ pub struct RemoteSessionsSnapshot {
     pub error: Option<String>,
 }
 
-/// List `host`'s tmux sessions over ssh (blocking; batch mode, so it never
-/// prompts). Failures come back in `error`, never as an empty success.
-#[cfg(feature = "legacy-iced-host")]
-pub fn collect_remote_sessions(host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
-    let mut snapshot = RemoteSessionsSnapshot {
-        host_name: host.name.clone(),
-        sessions: Vec::new(),
-        error: None,
-    };
-
-    let remote_command = format!(
-        "{} list-sessions -F '#{{session_name}}\t#{{session_windows}}\t#{{session_attached}}' 2>/dev/null || true",
-        host.tmux_path
-    );
-    let output = match std::process::Command::new("ssh")
-        .arg("-i")
-        .arg(&host.identity_file)
-        .args([
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-        ])
-        .arg(&host.ssh_target)
-        .arg(remote_command)
-        .output()
-    {
-        Ok(output) => output,
-        Err(e) => {
-            snapshot.error = Some(format!("Failed to run ssh: {}", e));
-            return snapshot;
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        snapshot.error = if stderr.is_empty() {
-            Some(format!("ssh exited with status {}", output.status))
-        } else {
-            Some(stderr)
-        };
-        return snapshot;
-    }
-
-    snapshot.sessions = parse_tmux_sessions(&String::from_utf8_lossy(&output.stdout));
-    snapshot
-}
-
 /// `name\twindows\tattached` lines from `tmux list-sessions`, sorted by name.
 pub fn parse_tmux_sessions(stdout: &str) -> Vec<RemoteSessionEntry> {
     let mut sessions = Vec::new();

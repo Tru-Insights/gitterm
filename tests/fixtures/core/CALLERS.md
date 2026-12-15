@@ -1,5 +1,7 @@
 # TRU-284 baseline caller gate
 
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `iced-final-v6` tag. The fixtures stay; core and GPUI tests read them.
+
 Pinned base: `282d0f3eba6ebdfe96269d20995b848d336783f5` (`origin/v6` at task creation). References below are **base** line numbers, before this PR’s test seams. Do not update them to shifted working-tree lines. No `gpui/` files are part of this gate.
 
 PRs 3–5 must account for every listed site. The owner remains the existing App/workspace/tab/source domain. This inventory includes writes, wrappers, request producers and source/root consumers, not only the maintenance tick. Tests and doc comments are excluded. `fetch_status` is dead code and must stay dead or be removed explicitly. Files/Work summary generations are separate freshness policies; status has none.

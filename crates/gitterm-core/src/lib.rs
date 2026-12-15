@@ -90,7 +90,7 @@ pub mod folder_picker;
 
 pub mod work;
 pub mod work_notes;
-// The Iced scanner is frontend-independent; both hosts run the same code.
+// The scanner lives in the root crate, which also hosts its tests.
 #[cfg(feature = "runtime")]
 #[path = "../../../src/worker_prs.rs"]
 pub mod worker_prs;
@@ -163,8 +163,8 @@ pub mod terminal;
 
 pub mod worktree_follow;
 
-// Iced's read-only Work services, shared verbatim with the GPUI host. Their
-// host-specific tests remain in Iced; consumers test the shared runtime here.
+// Read-only Work services, compiled from the root crate. Their unit tests
+// run in the root crate (they use its agentd); consumers test them here.
 #[cfg(all(feature = "runtime", not(test)))]
 #[path = "../../../src/workspace_overview.rs"]
 pub mod workspace_overview;

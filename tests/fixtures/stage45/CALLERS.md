@@ -1,5 +1,7 @@
 # TRU-274 PR 0 — Iced stage 4/5 characterization
 
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `iced-final-v6` tag. The fixtures stay; core and GPUI tests read them.
+
 Pinned base: **`f6df7cae36ac8af2ef758b5619a86ef5f56a6972`**, `origin/v6`
 at task creation. All source line anchors below refer to that commit, not
 future extracted code. This extends the TRU-284 baseline in

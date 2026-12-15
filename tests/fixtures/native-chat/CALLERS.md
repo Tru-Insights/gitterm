@@ -1,5 +1,7 @@
 # TRU-274 C0 caller inventory
 
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `iced-final-v6` tag. The fixtures stay; core and GPUI tests read them.
+
 Pinned base: `f6df7cae36ac8af2ef758b5619a86ef5f56a6972` (`origin/v6` at task creation). All line numbers below refer to that commit, before test seams. `src/main.rs` is read-only for this task.
 
 Before extracting C1 or a later harness leaf, account for both the owner/update sites and transport/display consumers. This is a migration checklist, not authorization to move or change any of them.

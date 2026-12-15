@@ -2,7 +2,7 @@
 name: test
 description: "Run the gitterm-v6 test suite and fix or report failures."
 ---
-<!-- agent-kit:managed v0.2.2 sha256:de326f7b266c20daf47da881ccea55eeaeef57bb9881108a049e06a2b2116c8e -->
+<!-- agent-kit:managed v0.2.2 sha256:8923289a3276ae4e6cdab53f396f91cbb0527e12eef4b4b90e1f7337d61bbb2a -->
 # Test
 
 1. Run the tests:
@@ -32,15 +32,19 @@ cargo test --features excalidraw
 
 #### Test Coverage
 
-- **`plans_viewer::tests::*`** cover path-traversal safety on
-  `/plans/raw/{name}`. Don't regress these without scrutiny — they protect
-  against directory escapes and non-`.md` requests.
+- **`gitterm-core` `plans::tests::*`** cover path-traversal safety on
+  `/plans/raw`. Don't regress these without scrutiny — they protect against
+  directory escapes and non-`.md` requests.
+- **`tests/no_iced_runtime.rs`** keeps the Iced runtime deleted (no extra
+  root binary, no `src/main.rs`, no Iced dependency, no `--bin gitterm-v6`
+  build or `iced_term_fork` clone in workflows, scripts or hooks).
 
 #### Setup Requirements
 
 No external services required. Tests use `tempfile` for filesystem fixtures
-and don't touch the network or the warp log server. The test binary doesn't
-launch the Iced GUI.
+and don't touch the network. The GPUI tests (`gpui/`) need the root debug agent:
+build it with `scripts/cargo.sh build --bin gitterm-v6-agent` and set
+`GITTERM_V6_FIXTURE_AGENT` to it, as `ci.yml` does.
 
 #### Test Layout
 

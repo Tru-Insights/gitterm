@@ -1,5 +1,11 @@
 # Remote leaf characterization (TRU-274, Stage 5 PR 25a)
 
+> **Retired in stage 2(c) (TRU-150).** `tests/remote_leaf_parity.rs`, named
+> below, was deleted with the Iced desktop; its source is at the
+> `iced-final-v6` tag. No test reads `requests.json` now. The shared
+> `tests/support/remote_fixture.rs` and `crates/gitterm-core/tests/remote.rs`
+> remain.
+
 `requests.json` pins the exact protobuf payloads captured by the disposable
 loopback fixture: three handshakes, a directory listing, and a streamed read.
 The handshake sends `GitTerm V6 desktop`, host version `6.0.0`, and protocol 1.

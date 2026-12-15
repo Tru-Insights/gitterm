@@ -16,7 +16,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
-pub const COST_NOTE:&str="Explicit user model choice overrides plan limits; this may consume remaining allowance or credits.";
+pub const COST_NOTE: &str = "Explicit user model choice overrides plan limits; this may consume remaining allowance or credits.";
 const START_LABEL: &str = "Start delegation";
 pub enum CodexRequest {
     Review(ReviewDelegationRequest),
@@ -633,19 +633,25 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         if let Some(view) = crate::host_view::current(root) {
             return (*view.settings).clone();
         }
-        let path = root.join("settings.json");
-        std::fs::read(&path)
-            .map_err(|error| format!("read settings {}: {error}", path.display()))
-            .and_then(|bytes| {
-                serde_json::from_slice(&bytes)
-                    .map_err(|error| format!("parse settings {}: {error}", path.display()))
-            })
-            .unwrap_or_else(|error| {
-                eprintln!("{error}; using defaults");
-                Default::default()
-            })
+        read_settings(&root.join("settings.json")).unwrap_or_else(|error| {
+            eprintln!("{error}; using defaults");
+            Default::default()
+        })
     }
 }
+
+/// No `settings.json` is the state before any host saves settings (a new
+/// install; the Iced carry-over that created it is gone). That is defaults,
+/// not an error: this is read on every task-host tick.
+fn read_settings(path: &std::path::Path) -> Result<crate::settings::DesktopSettings, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("parse settings {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(error) => Err(format!("read settings {}: {error}", path.display())),
+    }
+}
+
 pub(super) fn value_of<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsString> {
     env.iter()
         .rev()
@@ -734,4 +740,23 @@ pub(super) fn work_tree(checkout: &Path, ceiling: &Path) -> Result<PathBuf, Stri
     let path = String::from_utf8(output.stdout)
         .map_err(|_| format!("delegation checkout {} is not UTF-8", checkout.display()))?;
     Ok(PathBuf::from(path.trim_end_matches('\n')))
+}
+
+#[cfg(test)]
+mod settings_file_tests {
+    #[test]
+    fn a_missing_file_is_defaults_and_a_bad_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(
+            serde_json::to_value(super::read_settings(&path).unwrap()).unwrap(),
+            serde_json::to_value(crate::settings::DesktopSettings::default()).unwrap()
+        );
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(super::read_settings(&path)
+            .unwrap_err()
+            .starts_with("parse settings"));
+        std::fs::write(&path, br#"{"theme":"light"}"#).unwrap();
+        assert_eq!(super::read_settings(&path).unwrap().theme, "light");
+    }
 }

@@ -7,10 +7,7 @@ A Git status viewer with an integrated terminal and coding agents. The macOS des
 GitTerm V6 is an isolated development lane for the next browser-aware GitTerm
 architecture. It uses its own configuration, application identity, local port
 range, helper state, and Chrome profile so it can run alongside the V5 daily
-driver without mutating V5 state. On first launch, the retained Iced desktop
-can import V5 workspaces, remotes, profiles, tokens and whisper models into a
-missing V6 configuration directory. See `src/config_import.rs` for the import
-rules.
+driver without mutating V5 state.
 
 ## Features
 
@@ -115,26 +112,19 @@ Available colors: `lavender`, `blue`, `green`, `peach`, `pink`, `yellow`, `red`,
 
 ## Building for Other Platforms
 
-See [BUILD.md](BUILD.md) for detailed build instructions for Windows and Linux.
+GitTerm GPUI is macOS only. The agent builds on Windows; there is no Windows or
+Linux desktop. See [BUILD.md](BUILD.md), which also explains how to build the
+legacy Iced desktop from the `iced-final-v6` tag.
 
 ## Performance Notes
 
-See [docs/PERFORMANCE_TUNING.md](docs/PERFORMANCE_TUNING.md) for:
-- recent rendering/performance changes
-- profiling guidance (`GITTERM_PERF=1`)
-- all tuning knobs and recommended adjustment order
-
-### Quick Cross-Platform Build (GitHub Actions)
-
-1. Fork and push your `iced_term_fork` changes
-2. Update `Cargo.toml` to use git dependency
-3. Push to GitHub - CI builds for all platforms automatically
+See the "Performance (R4 review trigger)" rules in `AGENTS.md`.
 
 ## Architecture
 
-The macOS desktop uses GPUI. The GitTerm agent and desktop share Rust core
-and browser crates. Windows and Linux still ship the legacy Iced desktop
-and its `iced_term` terminal widget.
+The macOS desktop uses GPUI (`gpui/`). The GitTerm agent (the root package)
+and the desktop share the Rust core and browser crates (`crates/`). The Iced
+desktop was deleted in stage 2(c) of TRU-150.
 
 ## Development
 
@@ -162,5 +152,6 @@ MIT
 
 ## Credits
 
-- Based on [iced_term](https://github.com/Harzu/iced_term) by Harzu
-- Built with ❤️ using Rust and Iced
+- Earlier versions were built on [Iced](https://github.com/iced-rs/iced) and
+  [iced_term](https://github.com/Harzu/iced_term) by Harzu
+- Built with ❤️ using Rust
