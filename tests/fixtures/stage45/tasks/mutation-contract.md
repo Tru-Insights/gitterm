@@ -1,5 +1,7 @@
 # TRU-274 PR15b mutation pin (Iced before integration)
 
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `v6-iced-final` tag. The fixtures stay; core and GPUI tests read them.
+
 Sources: `src/main.rs` named handlers below, `src/task_mcp.rs` tool DTOs,
 `core/tasks/store.rs`, and `core/task_worktree.rs`. These are synthetic cases.
 

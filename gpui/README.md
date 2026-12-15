@@ -63,15 +63,15 @@ relative paths fail startup with a path-specific error; the file is preserved.
 Picker/save errors appear in stderr and an on-screen banner. No active selection,
 status snapshots, runtime IDs or sessions are stored in this file.
 
-The repository root is the Iced workspace; `gpui/` is separately locked and
-excluded from root workspace commands. Both frontends depend on
+The repository root is the agent's workspace; `gpui/` is separately locked and
+excluded from root workspace commands. GPUI and the agent depend on
 `crates/gitterm-core`; GPUI enables its `runtime` feature. The GPUI lock delta
 adds **eight packages**: `gitterm-core`, `git2` 0.19, `libgit2-sys`, `libssh2-sys`,
 `libz-sys`, `openssl-probe` 0.1, `openssl-sys` and `vcpkg`. The OpenSSL probe
 references are disambiguated from the existing 0.2 version. Existing package
 versions are unchanged; Tokio was already present and gains the shell's direct
-executor dependency. Root `Cargo.lock`, the Iced app and dependency-check script
-are unchanged. The separate Wry graphs remain mandatory (see below).
+executor dependency. Root `Cargo.lock` and the dependency-check script were
+unchanged by it. The separate Wry graphs remain mandatory (see below).
 
 ## Stage 1 local adapter (TRU-274)
 
@@ -92,10 +92,11 @@ backoff and the hidden-Git 15-second minimum, and detects >300-second wake gaps.
 `SchedulePoll` never creates another timer. Application quit closes/drains the
 shared runner; local blocking Git retains the core's accounted teardown behavior.
 
-Adapter tests replay the local cases pinned by Iced's
+Adapter tests replay the local cases that Iced's
 `workspace_selection_traces`, `status_poll_visibility_and_reset_traces`,
-`input_wake_and_enter_git_reset_traces` and completion/backoff fixtures in
-`src/baseline_tests.rs`. They assert exact core commands, addressed roots and all
+`input_wake_and_enter_git_reset_traces` and completion/backoff fixtures pinned
+(`src/baseline_tests.rs`, deleted with Iced in stage 2(c); see the
+`v6-iced-final` tag). They assert exact core commands, addressed roots and all
 core fields after replay. The headless shell test
 `live_local_status_crosses_application_bridge_and_survives_closed_git_pane`
 creates a temporary repository and separate config, adds/selects it, runs the
@@ -125,7 +126,7 @@ GITTERM_GPUI_CONFIG_DIR=/private/tmp/gitterm-gpui-local-preview /private/tmp/gt-
 ## Toolchain and build
 
 Use the installed **rustup stable toolchain, Rust 1.99 or newer**. This package's
-`rust-version` enforces the minimum (the root Iced package declares none). Do not use Homebrew Cargo:
+`rust-version` enforces the minimum (the root package declares none). Do not use Homebrew Cargo:
 even `rustup run stable cargo` can find Homebrew's `rustc` on PATH.
 `scripts/cargo.sh` obtains the installed compiler path from rustup and prepends
 that toolchain's binaries before invoking Cargo. It never installs or updates
@@ -243,7 +244,7 @@ Restart the agent, then open GPUI once the agent reports ownership.
 `gitterm-gpui-shell::data::ShellData` is the read-only port for workspace,
 session, status and file facts. `LocalData` reads the application owner on the
 GPUI context; `SampleData` implements demo mode. GPUI does not depend on the
-root Iced package.
+root package.
 The stage 1 design is in the planning repository's
 `docs/gpui-stage1-core-design.md` sections 1–2: dock entities do not own service
 jobs or recreate sessions.

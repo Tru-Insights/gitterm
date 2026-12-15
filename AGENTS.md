@@ -77,40 +77,39 @@ merge:
 
 ### Project
 
-GitTerm V6 — a Rust desktop app: terminal multiplexer + git status viewer + file
-explorer + agent (Claude Code / pi) host, built with the
-[Iced](https://github.com/iced-rs/iced) v0.14 GUI framework. macOS-first;
-Windows CI exists.
+GitTerm V6 — a Rust coding-agent host: terminal multiplexer, git status viewer,
+file explorer and agent (Claude Code, Codex, ACP agents) host. The desktop is
+GitTerm GPUI (`gpui/`), macOS only. The root package builds the agent,
+`gitterm-v6-agent`, which owns sessions, tasks and terminals; Windows CI builds
+it too.
+
+The Iced desktop (`gitterm-v6`) was deleted in stage 2(c) of TRU-150. Its last
+source is the `v6-iced-final` tag (BUILD.md records the commit and the
+`iced_term` fork SHA it needs). Do not bring Iced code, dependencies or
+`--bin gitterm-v6` builds back; `tests/no_iced_runtime.rs` fails if they
+return. Installed Iced copies are still detected and retired by
+`src/iced_retirement.rs`, the agent's install route and
+`scripts/install-gpui.sh`, which match the `gitterm-v6` / `GitTerm V6` process
+names on purpose.
 
 ### Architecture
 
-- **Single-file app** by convention: most logic lives in `src/main.rs`. Don't
-  split into submodules unless the change is large and contained.
-- **Supporting modules**: `src/log_server.rs` (warp localhost server),
-  `src/plans_viewer.rs` (plans viewer routes), `src/markdown.rs`,
-  `src/webview.rs` (wry WebView surfaces), `src/services.rs`,
-  `src/tab/` (TabKind enum + AgentSession), `src/events.rs`, `src/config.rs`,
-  `src/theme.rs`.
-- **Embedded WebView**: wry child `WebView` surfaces keyed by
-  `webview::WebviewSurface`. `Agent(tab_id)` is one agent tab's chat page (its
-  own IPC handler installed at construction; the page holds its tab id via
-  `window.__setTabId`). Each chat tab keeps its own page alive, hidden, while
-  another tab, a file or the plans viewer is shown, and keeps receiving the
-  tab's events, so switching back is show/hide with scroll, tool cards and
-  composer draft intact. At most `MAX_AGENT_PAGES` (4) pages live per process
-  (`App::agent_pages`, most recently shown first, `promote_agent_page`); the
-  least recently shown is destroyed and rebuilt and replayed from
-  `AgentSession.conversation` (the source of truth) on its next show, via
-  `AgentWebviewCreated`. A closed tab's page is destroyed
-  (`prune_agent_pages`). `Viewer` shows markdown / HTML / Excalidraw or the
-  plans viewer. At most one surface is visible, Viewer over the agent page
-  (`visible_webview_surface` in `main.rs`). See
-  `webview::set_pending_content`, `set_pending_url`, `navigate_to_url`.
-- **Terminal**: uses `iced_term` fork at `../iced_term_fork`. The Windows CI
-  workflow clones `Tru-Insights/iced_term` master fresh —
-  push local fork changes before triggering Windows CI.
-- **Theme**: Catppuccin Mocha (dark) / Latte (light) via
-  `theme::AppTheme::{Dark, Light}` and `markdown::ThemeColors`.
+- **Root package** (`gitterm-v6`): the agent binary
+  (`src/bin/gitterm-agent/`) and the `gitterm` library it uses: `agentd/`
+  (the agent server, task host, worker guard), `harness/`, `tasks`,
+  `task_mcp`, `delegations`, `review`, `review_pane`, `turn_snapshots`,
+  `workers` and the rest of `src/lib.rs`.
+- **`crates/gitterm-core`**: the shared runtime (chat, harnesses, remote and
+  phone, workspace and settings documents, desktop store). GPUI, the agent and
+  mobile use it. It compiles a few root files by path (`src/worker_prs.rs`,
+  `src/workspace_repos.rs`, `src/workspace_overview.rs`, the tasks store and
+  worker-process tests); keep them in place.
+- **`crates/gitterm-browser`**: the managed browser and its MCP.
+- **`gpui/`**: the macOS desktop, a separate Cargo workspace (`shell`, `chat`,
+  `review`, `terminal` crates). See `gpui/README.md`.
+- **`assets/agent_chat.html`**: the chat page the agent's phone listener
+  serves (core `remote/phone/phone_http.rs`); GPUI tests read it too.
+- **Theme**: Catppuccin Mocha (dark) / Latte (light).
 
 ### Performance (R4 review trigger)
 
@@ -147,19 +146,17 @@ Rules for that code:
 ### Persistence
 
 - Settings: `~/.config/gitterm-v6/settings.json`, shared by every instance and
-  kept across restarts (TRU-181); see `config::SETTINGS_FILE`. It is built
-  once from the newest `instance-<pid>/config.json` (where settings lived
-  before) when missing. A malformed file is logged and never overwritten.
-  `instance-<pid>/` holds per-launch state only and is removed on exit.
+  kept across restarts (TRU-181). A missing file reads as defaults (GPUI and
+  the agent) and is not created until settings are first saved. A malformed
+  file is logged and never overwritten.
 - Workspaces: `~/.config/gitterm-v6/workspaces.json`.
 - All paths resolved via `dirs::home_dir()` — on Windows that's
   `%USERPROFILE%\.config\gitterm-v6\`.
 - V6 must remain runtime-isolated from V5, V4 and V3: do not reuse earlier config
   paths, bundle identifiers, app and binary names, port ranges, env var names,
   agent proto package, agent config dir/service label, helper state, temporary
-  artifact names, or browser profiles. The one sanctioned read of V5 state is
-  the first-launch import (`src/config_import.rs`), which copies from
-  `~/.config/gitterm-v5` (or `GITTERM_V5_CONFIG_DIR`) and never writes there.
+  artifact names, or browser profiles. V6 does not read V5 state: the Iced
+  first-launch V5 import was retired with Iced in stage 2(c).
 - **A second instance must never share the real config dir.** The user may run
   an installed earlier version at the same time. `workspaces.json`,
   `settings.json`, `tasks.json`,
@@ -175,11 +172,8 @@ Rules for that code:
   ```
   D=$HOME/.config/gitterm-v6-<purpose>
   mkdir -p "$D" && cp ~/.config/gitterm-v6/{workspaces.json,tasks.json,profiles.json} "$D"/ 2>/dev/null
-  GITTERM_V6_CONFIG_DIR="$D" cargo run --bin gitterm-v6  # legacy Iced test only
+  GITTERM_V6_CONFIG_DIR="$D" scripts/cargo.sh run --manifest-path gpui/Cargo.toml -- --preview
   ```
-
-  An isolated instance skips the V5 import unless `GITTERM_V5_CONFIG_DIR`
-  also points at a fixture dir, so it never reads the real V5 state.
 
   Never kill, signal, or replace the bundle of the running instance; prefer a
   headless example over driving the GUI to verify a change.
@@ -189,20 +183,13 @@ Rules for that code:
 
 ### Workspaces
 
-- `App` holds `Vec<Workspace>` + `active_workspace_idx`. `Workspace` =
-  `{name, abbrev, dir, color, tabs, active_tab}`.
+- `workspaces.json` is decoded and written by core's
+  `workspace_config` / `workspace_document` / `desktop_store`. The shapes
+  the Iced desktop wrote are pinned as byte goldens in
+  `crates/gitterm-core/tests/historical_workspaces.rs`
+  (`tests/fixtures/core/persistence/iced-saved/`).
 - `Ctrl+1-9` switches workspace; `Cmd+1-9` switches tab within the active
   workspace.
-- When the active workspace changes, call `sync_plans_dir()` so the plans
-  viewer's `.plans/` resolution stays in sync.
-
-### Iced Conventions
-
-- `Task<Event>` for async work (file dialogs, command spawning, etc.). Don't
-  block in `update()`.
-- Window-coordinate WebView bounds: see `App::calculate_webview_bounds()`. The
-  top 40px is reserved for headers (file viewer, plans viewer); the bottom
-  reserves the console panel + workspace bar.
 
 ### Build & Bundling
 
@@ -213,18 +200,18 @@ Rules for that code:
 - `scripts/bundle.sh` builds the macOS GPUI and agent bundle at
   `gpui/target/GitTerm GPUI.app`, or in `CARGO_TARGET_DIR` when set.
   `scripts/install-gpui.sh` installs the bundle and retires the old macOS
-  launch paths. Windows and Linux continue to ship the explicit Iced target.
+  launch paths. There is no Windows or Linux desktop (stage 2(c), D1=A);
+  `windows-build.yml` builds the agent as the Windows compile signal.
 - Excalidraw is an optional feature: add `--features excalidraw` to enable.
 
 ### CI Gates
 
 `.github/workflows/*.yml` runs formatting, Clippy with and without the
 `excalidraw` feature, tests with and without `excalidraw`, release builds, and
-the macOS bundle script on their configured platforms. The pre-commit hook
-(`.githooks/pre-commit`) runs Clippy, formatting, and `cargo test`. Clippy is
-`-D warnings` — there is one justified
-`#[allow(clippy::large_enum_variant)]` on `TabKind` (rationale in the source).
-Don't "fix" it.
+the macOS bundle script on their configured platforms, the GPUI checks and
+GPUI tests on macOS, and a Windows agent build. The pre-commit hook
+(`.githooks/pre-commit`) runs Clippy, formatting, and `cargo test`, plus the
+GPUI dependency checks and format on macOS. Clippy is `-D warnings`.
 
 ### Linear
 

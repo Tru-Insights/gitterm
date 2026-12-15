@@ -352,3 +352,49 @@ out of `gpui/Cargo.lock`.
 into core, pruning fixtures, pruning dead `pub` items in the lib, moving
 dev-only crates to `[dev-dependencies]`, Windows/Linux GPUI, and moving `stt`
 into the agent (Stage 9).
+
+---
+
+## 7. Build record (2026-12-14)
+
+**Owner decisions.** D1 = A: Windows and Linux Iced desktop builds are
+withdrawn; `windows-build.yml` builds the agent (it built on Windows first
+time, run 49443303563, so addition 6's fallback was not needed). D2 = retire:
+the V5 first-launch import and V5 conversation pickup are deleted with Iced.
+
+**Tag.** `v6-iced-final` goes on `b6cb87751c51ef444ed192d05330e300be90806d`
+(origin/v6 at the start of the build), with the `iced_term` fork at
+`261234b14952d9607ae9298db2e33f11733e9248`. BUILD.md records both. The
+coordinator creates the tag at merge.
+
+**Named behaviour changes** (§6, as built):
+
+1. The Iced desktop no longer builds from v6; installed copies are still
+   retired by the 2(a)/2(b) routes.
+2. No Windows or Linux desktop build (D1).
+3. The V5 first-launch import and V5 conversation pickup are gone (D2).
+4. The TRU-181 settings carry-over from `instance-*/config.json` is gone.
+   Checked before C4: with no `settings.json`, the agent starts, serves and
+   uses defaults (run with an isolated HOME and config dirs), and GPUI Live
+   maps `LoadState::Missing` to defaults (`gpui/crates/shell/src/lib.rs`;
+   `theme::tests::startup_settings_fixture_applies_light_and_missing_uses_defaults`
+   covers the reader). Neither creates the file. The agent's task host
+   printed a "read settings ... No such file" warning about four times a
+   second in that state; fixed in this stage (a missing file is silent
+   defaults).
+5. The last Pi chat runtime is gone; Pi history stays in Find.
+6. Iced-only features end: the open-file ceiling watcher and Iced's Jev
+   ranking.
+
+**Deviations from this plan.**
+
+- `src/review_collect_tests.rs` stays: the kept `src/review_pane.rs`
+  `include!`s it.
+- Dependencies removed by the build (addition 7): also `image`, which no
+  kept root target uses. `axum` and `schemars` were not needed by `rmcp`.
+  Root `Cargo.lock` lost 417 packages and gained none.
+- `chat_page`'s tests: the history ones moved to core `chat::history`, the
+  page ones to the phone page test (same `assets/agent_chat.html`); the
+  clipboard-IPC test covered Iced-only IPC and went with it.
+- `ARCHITECTURE.md` and `docs/PERFORMANCE_TUNING.md` described only the Iced
+  desktop; both are retired to pointers at the tag.

@@ -1,5 +1,7 @@
 # TRU-274 Stage 5 PR 25b-core
 
+> **Retired in stage 2(c) (TRU-150).** The Iced callers named here (`src/main.rs`, `src/baseline_tests.rs`, `src/stage45/`, `src/tab/`, the Iced facades) were deleted with the Iced desktop. Their source is at the `v6-iced-final` tag. The fixtures stay; core and GPUI tests read them.
+
 Baseline head: `106280320a1027ddc162470bd63525503b06da6f`.
 `tests/remote_connection_handlers.rs` includes the existing binary's private
 handlers in a headless integration-test crate. Its three new tests inspect and
