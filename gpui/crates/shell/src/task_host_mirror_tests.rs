@@ -907,18 +907,29 @@ fn tru150_s7_worker_rows_attach_detach_and_reopen(cx: &mut TestAppContext) {
             session: Box::new(resumed_session),
         }, cx).unwrap().detach();
     });
-    mirror_wait(vcx, |_| !fake.actions.lock().unwrap().is_empty());
+
+    let historical_pane = |cx: &mut TestAppContext| shell.read_with(cx, |shell, cx| {
+        shell.workspaces.iter().flat_map(|state| state.panes.values())
+            .find(|pane| pane.read(cx).session.as_ref()
+                .is_some_and(|target| target.task_session_id.as_deref() == Some("historical")))
+            .cloned()
+    });
+    mirror_wait(vcx, |cx| historical_pane(cx).is_some());
     assert!(matches!(&fake.actions.lock().unwrap()[0], MirrorAction::ResumeTaskWorker(request)
         if request.task_id == "worker" && request.conversation_id == "conversation-1"));
-    mirror_wait(vcx, |cx| shell.read_with(cx, |shell, cx| {
-        shell.workspaces.iter().flat_map(|state| state.panes.values()).any(|pane| pane.read(cx).session.as_ref().is_some_and(|target| target.task_session_id.as_deref() == Some("historical")))
-    }));
-    let historical = shell.read_with(vcx, |shell, cx| {
-        shell.workspaces.iter().flat_map(|state| state.panes.values())
-            .find_map(|pane| pane.read(cx).session.as_ref()
-                .filter(|target| target.task_session_id.as_deref() == Some("historical")).cloned())
-    }).unwrap();
-    shell.update_in(vcx, |shell, window, cx| shell.close_target(&historical, window, cx));
+    let historical = historical_pane(vcx).unwrap();
+    let target = historical.read_with(vcx, |pane, cx| {
+        assert!(pane.worker_attach);
+        let crate::pane::PaneContent::Terminal(view) = &pane.content else {
+            panic!("resumed worker is not a terminal");
+        };
+        assert!(view.read(cx).backend().child_pid().is_none());
+        pane.session.clone().unwrap()
+    });
+    shell.update_in(vcx, |shell, window, cx| shell.close_target(&target, window, cx));
+    mirror_wait(vcx, |cx| historical.read_with(cx, |pane, _| pane.session.is_none()));
+    assert_eq!(fake.actions.lock().unwrap().len(), 1);
+    assert!(!sentinel.exists());
     fake.actions.lock().unwrap().clear();
     let panel = shell.update_in(vcx, |shell, window, cx| shell.ensure_task_panel(window, cx));
     let inputs = vcx.read(|cx| shell.read(cx).task_inputs(cx));

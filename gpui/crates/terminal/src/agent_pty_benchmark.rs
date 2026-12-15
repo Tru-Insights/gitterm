@@ -115,6 +115,7 @@ fn launch_agent(
     let browser_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
     std::fs::write(
         config.join("config.json"),
+        // Loopback socket addresses need no JSON escaping.
         format!(
             r#"{{"phone_addr":"off","task_mcp_bind_addr":"{}","browser_mcp_bind_addr":"{}"}}"#,
             task_mcp.local_addr().unwrap(),

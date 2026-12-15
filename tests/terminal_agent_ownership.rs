@@ -82,8 +82,9 @@ exit 7
     fs::write(
         agent.join("config.json"),
         serde_json::json!({
+            "phone_addr": "off",
             "task_mcp_bind_addr": task_mcp.local_addr().unwrap().to_string(),
-            "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string()
+            "browser_mcp_bind_addr": browser_mcp.local_addr().unwrap().to_string(),
         })
         .to_string(),
     )
