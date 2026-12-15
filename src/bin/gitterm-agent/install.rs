@@ -131,6 +131,10 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     );
     dict.insert("KeepAlive".into(), true.into());
     dict.insert("RunAtLoad".into(), true.into());
+    // The agent hosts every interactive terminal, chat and worker, and its
+    // children inherit its scheduling. Without this launchd runs it as a
+    // throttled daemon (lower thread priority and coarse timers).
+    dict.insert("ProcessType".into(), "Interactive".into());
     // launchd's default soft limit of 256 descriptors is too low for a host
     // of many PTY sessions, chats and workers; the hard limit stays launchd's.
     let mut soft_limits = plist::Dictionary::new();
@@ -628,6 +632,7 @@ mod tests {
         assert_eq!(dict["Label"].as_string(), Some(AGENT_SERVICE_LABEL));
         assert_eq!(dict["KeepAlive"].as_boolean(), Some(true));
         assert_eq!(dict["RunAtLoad"].as_boolean(), Some(true));
+        assert_eq!(dict["ProcessType"].as_string(), Some("Interactive"));
         assert_eq!(
             dict["SoftResourceLimits"].as_dictionary().unwrap()["NumberOfFiles"]
                 .as_unsigned_integer(),
