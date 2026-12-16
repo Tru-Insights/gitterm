@@ -46,7 +46,9 @@ or inspection failure at these local managed-policy locations refuses:
 
 - `/Library/Application Support/ClaudeCode/` (covers `managed-settings.json`,
   `managed-settings.d/` and `managed-mcp.json`);
-- `/Library/Managed Preferences/` (conservative whole-directory refusal);
+- `/Library/Managed Preferences/` (conservative whole-directory refusal: any entry,
+  per-user folders included, refuses; the directory itself may exist empty, as macOS
+  keeps every app's MDM profiles there and an empty directory holds no policy);
 - `/Library/Preferences/com.anthropic.claudecode.plist` (preferences domain);
 - `/etc/claude-code/` (Linux system directory; conservatively also checked on macOS).
 

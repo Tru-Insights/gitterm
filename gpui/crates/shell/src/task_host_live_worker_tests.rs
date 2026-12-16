@@ -11,6 +11,9 @@ impl LiveFake {
         let trace = tempfile::tempdir().unwrap();
         let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
+        // Arm the TERM trap before announcing ready: tests stop the worker
+        // as soon as ready exists, and a TERM that lands before the trap
+        // kills the fake without leaving its term marker.
         let script = r#"#!/bin/sh
 n=$(/usr/bin/find 'DIR' -name 'pid-*' | /usr/bin/wc -l | /usr/bin/tr -d ' ')
 n=$((n + 1))
@@ -18,6 +21,7 @@ echo $$ > "DIR/pid-$n"
 /usr/bin/env | /usr/bin/sort > "DIR/env-$n"
 printf '%s\n' "$@" > "DIR/args-$n"
 pwd -P > "DIR/pwd-$n"
+[ "$1" = exec ] || trap 'echo term >> "DIR/term-'"$n"'"; exec /bin/sleep 60' TERM
 printf ready > "DIR/ready-$n"
 if [ "$1" = exec ]; then
   cat > "DIR/stdin-$n"
@@ -27,7 +31,6 @@ if [ "$1" = exec ]; then
   echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
   exit 0
 fi
-trap 'echo term >> "DIR/term-'"$n"'"; exec /bin/sleep 60' TERM
 read -r placeholder
 exec /bin/sleep 60
 "#.replace("DIR", &trace.path().display().to_string());

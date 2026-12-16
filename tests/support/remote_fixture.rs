@@ -7,6 +7,7 @@ use tonic::{Request, Response, Status};
 #[derive(Clone, Default)]
 pub struct Fixture {
     pub task_activity: u64,
+    pub large_history_timeline_json: Option<String>,
     // Tests assert the raw protobuf request bytes recorded by the fixture.
     #[allow(clippy::type_complexity)]
     pub requests: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
@@ -246,9 +247,16 @@ impl git_term_agent_server::GitTermAgent for Fixture {
     }
     async fn claude_chat_history(
         &self,
-        _request: Request<ClaudeChatHistoryRequest>,
+        request: Request<ClaudeChatHistoryRequest>,
     ) -> Result<Response<ClaudeChatHistoryResponse>, Status> {
-        Err(Status::unimplemented("fixture"))
+        if request.into_inner().session_id != "large-history" {
+            return Err(Status::unimplemented("fixture"));
+        }
+        let timeline_json = self
+            .large_history_timeline_json
+            .clone()
+            .ok_or_else(|| Status::unimplemented("fixture has no large history"))?;
+        Ok(Response::new(ClaudeChatHistoryResponse { timeline_json }))
     }
     async fn list_claude_chats(
         &self,
