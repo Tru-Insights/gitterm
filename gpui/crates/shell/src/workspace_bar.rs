@@ -832,6 +832,12 @@ impl Input {
             "All workspaces ▾"
         }
     }
+    fn repos_on_bar_label(&self) -> String {
+        format!(
+            "{}Show folder workspaces on the bar",
+            if self.repos_on_bar { "✓ " } else { "  " }
+        )
+    }
     pub fn more_entries(&self) -> Vec<&'static str> {
         let mut entries = vec!["Keyboard shortcuts"];
         match self.browser.action {
@@ -857,12 +863,7 @@ impl Input {
         entries.push(("Open a repo…".into(), Outcome::OpenFolder));
         if has_workspaces {
             entries.push((
-                if self.repos_on_bar {
-                    "Keep repos in this menu only"
-                } else {
-                    "Show repos on the bar too"
-                }
-                .into(),
+                self.repos_on_bar_label(),
                 Outcome::ToggleReposZone(workspace::LOCAL_GROUP.into()),
             ));
         }
@@ -1576,13 +1577,7 @@ impl crate::Shell {
                         || "Add a repo…".into(),
                         |w| format!("Add a repo to {}…", w.name),
                     ),
-                Outcome::ToggleReposZone(_) => {
-                    if input.repos_on_bar {
-                        "Keep repos in this menu only".into()
-                    } else {
-                        "Show repos on the bar too".into()
-                    }
-                }
+                Outcome::ToggleReposZone(_) => input.repos_on_bar_label(),
                 Outcome::Reconnect(_) => "Reconnect…".into(),
                 Outcome::OpenRemoteWorkspace(session) => input
                     .remote_workspaces
@@ -1934,14 +1929,19 @@ pub(crate) mod tests {
                 "Open a workspace…",
                 "Add a repo to Docs and the release…",
                 "Open a repo…",
-                "Show repos on the bar too",
+                "  Show folder workspaces on the bar",
             ]
         );
         assert_eq!(actions[0].1, Outcome::NewWork);
+        assert_eq!(
+            actions[3].1,
+            Outcome::ToggleReposZone(workspace::LOCAL_GROUP.into())
+        );
+        assert_eq!(i.workspace_actions(false).len(), 3);
         i.repos_on_bar = true;
         assert_eq!(
             i.workspace_actions(true)[3].0,
-            "Keep repos in this menu only"
+            "✓ Show folder workspaces on the bar"
         );
     }
 

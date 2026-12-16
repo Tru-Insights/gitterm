@@ -207,19 +207,25 @@ fn workspace_bar_live_hide_show_saves_iced_collapsed_group(cx: &mut TestAppConte
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (root, shell, _, cx) = fixture(cx, true, false);
     let before = serde_json::to_value(saved(root.path())).unwrap();
-    for (label, groups) in [
-        (
-            "Keep repos in this menu only",
-            vec!["agent:example", "local"],
-        ),
-        ("Show repos on the bar too", vec!["agent:example"]),
+    for (checked, groups) in [
+        (true, vec!["agent:example", "local"]),
+        (false, vec!["agent:example"]),
     ] {
-        menu_action(&shell, label, cx);
+        let expected_label = format!(
+            "{}Show folder workspaces on the bar",
+            if checked { "✓ " } else { "  " }
+        );
+        shell.read_with(cx, |shell, cx| {
+            let input = shell.bar_input(cx);
+            assert_eq!(input.repos_on_bar, checked);
+            assert_eq!(input.workspace_actions(true)[3].0, expected_label);
+        });
+        menu_action(&shell, &expected_label, cx);
         let mut expected = before.clone();
         expected["collapsed_repo_groups"] = serde_json::json!(groups);
         assert_eq!(serde_json::to_value(saved(root.path())).unwrap(), expected);
         shell.read_with(cx, |shell, cx| {
-            assert_eq!(shell.bar_input(cx).repos_on_bar, groups.len() == 1)
+            assert_eq!(shell.bar_input(cx).repos_on_bar, !checked)
         });
     }
 }
@@ -347,7 +353,7 @@ fn workspace_bar_preview_all_four_actions_refuse_without_writes_or_ssh(cx: &mut 
         (Outcome::AddRepo, "Add a repo to Folder…"),
         (
             Outcome::ToggleReposZone("local".into()),
-            "Keep repos in this menu only",
+            "✓ Show folder workspaces on the bar",
         ),
         (Outcome::Reconnect("agent:example".into()), "Reconnect…"),
         (Outcome::OpenRemoteWorkspace("box-app".into()), "+ box:app"),

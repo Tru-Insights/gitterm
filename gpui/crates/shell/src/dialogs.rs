@@ -354,7 +354,10 @@ mod interaction_tests {
         }
         for (selector, label) in [
             ("pstrip-repo-action-0-1", "Add a repo to acme-api…"),
-            ("pstrip-repo-action-0-3", "Keep repos in this menu only"),
+            (
+                "pstrip-repo-action-0-3",
+                "✓ Show folder workspaces on the bar",
+            ),
             ("pstrip-remote-workspace-0", "+ Fixture:repo"),
         ] {
             click(cx, "pstrip-all-workspaces");
