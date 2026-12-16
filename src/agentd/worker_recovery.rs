@@ -704,8 +704,11 @@ mod tests {
         drop(input);
         occupant.wait().unwrap();
 
-        // A detached, SIP-protected writer inherits the marker in its
-        // environment, but gets no zsh argv marker. Recovery can only fence it.
+        // A detached writer whose marker recovery cannot read gets no zsh argv
+        // marker either. Recovery can only fence it by its cwd. It drops the
+        // marker from its environment instead of relying on Darwin to hide it:
+        // KERN_PROCARGS2 omits a platform binary's environment only while SIP
+        // is enabled, and GitHub's macOS runners run with SIP disabled.
         let mut shell = Command::new("/bin/bash");
         shell
             .args([
@@ -722,7 +725,7 @@ mod tests {
                 "writer",
             ])
             .arg(&checkout)
-            .env("GITTERM_V6_WORKER_ATTEMPT", &reliable_marker)
+            .env_remove("GITTERM_V6_WORKER_ATTEMPT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         unsafe {
