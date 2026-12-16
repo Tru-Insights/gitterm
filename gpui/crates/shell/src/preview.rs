@@ -102,23 +102,24 @@ pub fn executable(preview: Option<&Preview>, effect: Effect, target: &Path) -> R
     preview.capabilities().authorize(effect, target)?;
     Ok(())
 }
-/// One FIFO disk queue per app context. Only its thread waits for the OS lease;
-/// UI callbacks enqueue snapshots and report completion errors asynchronously.
+/// The app's GPUI-root writer. Stage 4 (try-list path 18): what the app
+/// saves under its GPUI root (Preview's layouts, `local-workspaces.json`,
+/// its review marks, rename aliases) stays in memory for the session and
+/// never reaches disk. The root's OS lease is still held and released on
+/// quit, on its own thread so the UI never waits for it.
 pub(crate) struct Writer {
     core: Arc<WriterLease>,
     sender: std::sync::Mutex<Option<std::sync::mpsc::Sender<SaveCommand>>>,
     completion: Arc<WriterCompletion>,
+    memory: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<u8>>>,
+    /// Saves submitted, for the idle budget.
+    submitted: std::sync::atomic::AtomicU64,
 }
 type WriterCompletion = (
     std::sync::Mutex<Option<std::result::Result<(), String>>>,
     std::sync::Condvar,
 );
 enum SaveCommand {
-    Replace(
-        PathBuf,
-        Vec<u8>,
-        tokio::sync::oneshot::Sender<std::io::Result<()>>,
-    ),
     Close(tokio::sync::oneshot::Sender<std::io::Result<()>>),
 }
 pub(crate) type SaveResult = tokio::sync::oneshot::Receiver<std::io::Result<()>>;
@@ -138,40 +139,19 @@ impl Writer {
         let started = std::thread::Builder::new()
             .name("gpui-preview-writer".into())
             .spawn(move || {
-                while let Ok(command) = receiver.recv() {
-                    match command {
-                        SaveCommand::Replace(path, bytes, reply) => {
-                            let result = worker.replace_layout(&path, &bytes).map_err(|error| {
-                                std::io::Error::new(
-                                    error.kind(),
-                                    format!("save {}: {error}", path.display()),
-                                )
-                            });
-                            // Quit may drain while UI completion tasks cannot run.
-                            if let Err(error) = &result {
-                                eprintln!("{error}");
-                            }
-                            let _ = reply.send(result);
-                        }
-                        SaveCommand::Close(reply) => {
-                            let result = worker.close();
-                            match finished.0.lock() {
-                                Ok(mut done) => {
-                                    *done = Some(
-                                        result.as_ref().map(|_| ()).map_err(ToString::to_string),
-                                    )
-                                }
-                                Err(error) => eprintln!("Complete GPUI preview writer: {error}"),
-                            }
-                            let _ = reply.send(result);
-                            finished.1.notify_all();
-                            return;
-                        }
-                    }
-                }
+                let reply = match receiver.recv() {
+                    Ok(SaveCommand::Close(reply)) => Some(reply),
+                    Err(_) => None,
+                };
+                let result = worker.close();
                 match finished.0.lock() {
-                    Ok(mut done) => *done = Some(worker.close().map_err(|error| error.to_string())),
+                    Ok(mut done) => {
+                        *done = Some(result.as_ref().map(|_| ()).map_err(ToString::to_string))
+                    }
                     Err(error) => eprintln!("Complete GPUI preview writer: {error}"),
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
                 }
                 finished.1.notify_all();
             });
@@ -182,24 +162,55 @@ impl Writer {
             core,
             sender: std::sync::Mutex::new(Some(sender)),
             completion,
+            memory: Default::default(),
+            submitted: Default::default(),
         }
     }
     pub(crate) fn preview(&self) -> &Arc<Preview> {
         self.core.preview()
     }
     pub(crate) fn submit(&self, path: PathBuf, bytes: Vec<u8>) -> Result<SaveResult> {
-        self.preview().scoped(&path)?;
-        let (reply, receipt) = tokio::sync::oneshot::channel();
-        let sender = self
-            .sender
+        self.preview().layout_destination(&path)?;
+        self.submitted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        anyhow::ensure!(
+            self.sender
+                .lock()
+                .map_err(|_| anyhow::anyhow!("GPUI save queue poisoned"))?
+                .is_some(),
+            "GPUI writer is closed"
+        );
+        self.memory
             .lock()
-            .map_err(|_| anyhow::anyhow!("GPUI save queue poisoned"))?;
-        sender
-            .as_ref()
-            .context("GPUI writer is closed")?
-            .send(SaveCommand::Replace(path, bytes, reply))
-            .context("GPUI save queue stopped")?;
+            .map_err(|_| anyhow::anyhow!("GPUI memory store poisoned"))?
+            .insert(path, bytes);
+        let (reply, receipt) = tokio::sync::oneshot::channel();
+        let _ = reply.send(Ok(()));
         Ok(receipt)
+    }
+    /// Saves submitted since start.
+    #[cfg(test)]
+    pub(crate) fn submitted(&self) -> u64 {
+        self.submitted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// What this session saved to `path`, if anything.
+    pub(crate) fn remembered(&self, path: &Path) -> Option<Vec<u8>> {
+        self.memory.lock().ok()?.get(path).cloned()
+    }
+    /// `path` as this session sees it: its save in memory, else the file.
+    pub(crate) fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match self.remembered(path) {
+            Some(bytes) => Ok(bytes),
+            None => std::fs::read(path),
+        }
+    }
+    /// Tests of a restart only: write this session's saves to disk, as a
+    /// session before Stage 4 did, so a new owner on the same root finds them.
+    #[cfg(test)]
+    pub(crate) fn persist_for_restart(&self) {
+        for (path, bytes) in self.memory.lock().unwrap().iter() {
+            std::fs::write(path, bytes).unwrap();
+        }
     }
     /// Headless tests only. Production saves use submit/finish.
     #[cfg(test)]
@@ -263,6 +274,34 @@ pub(crate) mod tests {
         let roots = Arc::new(Preview::validate(&dir.path().join("preview"), protected).unwrap());
         let writer = Arc::new(Writer::new(roots.claim_writer().unwrap()));
         (dir, writer)
+    }
+    /// Try-list path 18: with Stage 4 nothing Preview saves reaches its root
+    /// (layouts, `local-workspaces.json`, review marks); a saved layout is
+    /// read back from memory in the same session.
+    #[test]
+    fn stage4_preview_saves_stay_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = ProtectedRoots::new(&dir.path().join("host"), []).unwrap();
+        let roots = Arc::new(Preview::validate(&dir.path().join("preview"), protected).unwrap());
+        let writer = Arc::new(Writer::new(roots.claim_writer().unwrap()));
+        let root = writer.preview().layout().to_path_buf();
+        for name in [
+            "layout-1.json",
+            "local-workspaces.json",
+            "review-viewed.json",
+        ] {
+            writer.replace_layout(&root.join(name), b"{}").unwrap();
+        }
+        let store = crate::layout::LayoutStore::guarded(root.join("layout-1.json"), writer.clone());
+        assert_eq!(store.saved_document().unwrap().as_deref(), Some(&b"{}"[..]));
+        writer.drain().unwrap();
+        for name in [
+            "layout-1.json",
+            "local-workspaces.json",
+            "review-viewed.json",
+        ] {
+            assert!(!root.join(name).exists(), "{name} reached disk");
+        }
     }
     #[test]
     fn executable_dispatch_reports_attempted_target_and_never_calls_effect() {
@@ -344,6 +383,37 @@ pub(crate) mod tests {
             assert!(!root.join("layout").exists());
         }
     }
+    /// Saves go to memory: a foreign path is refused at once, and nothing
+    /// is accepted once the writer is closed.
+    #[test]
+    fn saves_refuse_foreign_paths_and_stop_after_close() {
+        let (_dir, writer) = fixture();
+        let path = writer.preview().root().join("local-workspaces.json");
+        let folders = WorkspaceStore::guarded(writer.clone());
+        folders
+            .save_async(&[])
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert!(
+            writer
+                .submit(
+                    writer.preview().root().join("unrelated.json"),
+                    b"bad".to_vec()
+                )
+                .is_err()
+        );
+        writer.close().unwrap().blocking_recv().unwrap().unwrap();
+        assert!(writer.submit(path.clone(), vec![]).is_err());
+        assert!(!path.exists());
+        assert!(
+            writer
+                .core
+                .replace_layout(&writer.preview().root().join("layout-2.json"), b"late")
+                .is_err()
+        );
+    }
     #[test]
     fn startup_catalog_save_does_not_block_app_composition_on_another_writer() {
         let (dir, writer) = fixture();
@@ -366,68 +436,13 @@ pub(crate) mod tests {
             .expect("startup blocked on writer lease")
             .unwrap();
         assert_eq!(model.folders().len(), 1);
-        assert!(matches!(
-            saved.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
+        // Stage 4: the save is in memory, so it never waits on the lease.
+        saved.try_recv().unwrap().unwrap();
         blocker.unlock().unwrap();
-        saved.blocking_recv().unwrap().unwrap();
         composed.join().unwrap();
         assert_eq!(
             WorkspaceStore::guarded(writer).load().unwrap(),
             model.folders()
-        );
-    }
-    #[test]
-    fn queue_never_waits_on_ui_orders_saves_reports_errors_and_drains_on_quit() {
-        let (_dir, writer) = fixture();
-        let blocker = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(writer.preview().root().join(".writer"))
-            .unwrap();
-        blocker.lock().unwrap();
-        let path = writer.preview().root().join("local-workspaces.json");
-        let folders = WorkspaceStore::guarded(writer.clone());
-        let mut first = folders
-            .save_async(&[writer.preview().root().join("workspace")])
-            .unwrap();
-        let layout = LayoutStore::guarded(
-            writer.preview().root().join("layout-1.json"),
-            writer.clone(),
-        );
-        let dock_save = layout.save_async(&Default::default()).unwrap();
-        let bad = writer
-            .submit(
-                writer.preview().root().join("unrelated.json"),
-                b"bad".to_vec(),
-            )
-            .unwrap();
-        let last = folders.save_async(&[]).unwrap();
-        let mut close = writer.close().unwrap();
-        assert!(matches!(
-            first.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        assert!(matches!(
-            close.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        assert!(writer.submit(path.clone(), vec![]).is_err());
-        blocker.unlock().unwrap();
-        first.blocking_recv().unwrap().unwrap();
-        dock_save.blocking_recv().unwrap().unwrap();
-        assert!(bad.blocking_recv().unwrap().is_err());
-        last.blocking_recv().unwrap().unwrap();
-        close.blocking_recv().unwrap().unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(saved["folders"], serde_json::json!([]));
-        assert!(
-            writer
-                .core
-                .replace_layout(&writer.preview().root().join("layout-2.json"), b"late")
-                .is_err()
         );
     }
     #[cfg(unix)]
@@ -439,9 +454,7 @@ pub(crate) mod tests {
         let sentinel = protected.join("sentinel");
         std::fs::write(&sentinel, b"unchanged").unwrap();
         let mut folders = WorkspaceStore::guarded(writer.clone());
-        folders.save(&[]).unwrap();
         let path = writer.preview().layout().join("local-workspaces.json");
-        std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&sentinel, &path).unwrap();
         assert!(folders.load().is_err());
         assert!(folders.save(&[]).is_err());
@@ -453,104 +466,6 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&sentinel, &path).unwrap();
         assert!(layout.save(&Default::default()).is_err());
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged");
-    }
-    #[gpui::test]
-    fn startup_catalog_delayed_failure_reaches_owner(cx: &mut gpui::TestAppContext) {
-        let _test_app = crate::test_app::Cleanup::new(cx);
-        use gpui::AppContext;
-        cx.background_executor.allow_parking();
-        let (_dir, writer) = fixture();
-        let blocker = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(writer.preview().root().join(".writer"))
-            .unwrap();
-        blocker.lock().unwrap();
-        let mut folders = WorkspaceStore::guarded(writer.clone());
-        let (model, save) = crate::load_local_workspaces(&mut folders, vec![]).unwrap();
-        let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(folders), cx));
-        owner.update(cx, |owner, cx| owner.watch_save(save, cx));
-        std::fs::write(
-            writer.preview().root().join(".gitterm-protected"),
-            b"fixture",
-        )
-        .unwrap();
-        blocker.unlock().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            cx.run_until_parked();
-            if owner.read_with(cx, |owner, _| owner.error.is_some()) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "startup save error not delivered"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        owner.read_with(cx, |owner, _| {
-            let error = owner.error.as_ref().unwrap();
-            assert!(error.contains("local-workspaces.json"), "{error}");
-            assert!(error.contains("protected sentinel"), "{error}");
-        });
-        assert!(
-            !writer
-                .preview()
-                .root()
-                .join("local-workspaces.json")
-                .exists()
-        );
-    }
-    #[gpui::test]
-    fn quit_drains_beyond_gpui_timeout_before_later_observers(cx: &mut gpui::TestAppContext) {
-        let _test_app = crate::test_app::Cleanup::new(cx);
-        cx.background_executor.allow_parking();
-        let (_dir, writer) = fixture();
-        let blocker = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(writer.preview().root().join(".writer"))
-            .unwrap();
-        blocker.lock().unwrap();
-        let path = writer.preview().root().join("layout-1.json");
-        let saved = writer
-            .submit(path.clone(), b"must persist before quit".to_vec())
-            .unwrap();
-        let (begin, started) = std::sync::mpsc::channel();
-        let released = std::thread::spawn(move || {
-            started.recv().unwrap();
-            std::thread::sleep(gpui::SHUTDOWN_TIMEOUT + std::time::Duration::from_millis(100));
-            blocker.unlock().unwrap();
-        });
-        let preview = PreviewContext {
-            roots: writer.preview().clone(),
-            writer: writer.clone(),
-        };
-        let app = cx.new_app();
-        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let checked = observed.clone();
-        let surviving = writer.clone();
-        app.update(|cx| {
-            cx.on_app_quit(move |_| {
-                begin.send(()).unwrap();
-                std::future::ready(())
-            })
-            .detach();
-            preview.release_on_quit(cx);
-            cx.on_app_quit(move |_| {
-                assert_eq!(std::fs::read(&path).unwrap(), b"must persist before quit");
-                assert!(surviving.core.replace_layout(&path, b"late").is_err());
-                checked.set(true);
-                std::future::ready(())
-            })
-            .detach();
-        });
-        let start = std::time::Instant::now();
-        app.update(|app| app.shutdown());
-        assert!(start.elapsed() > gpui::SHUTDOWN_TIMEOUT);
-        assert!(observed.get());
-        saved.blocking_recv().unwrap().unwrap();
-        released.join().unwrap();
     }
     #[gpui::test]
     fn shutdown_releases_lease_while_store_handles_are_still_alive(cx: &mut gpui::TestAppContext) {

@@ -102,6 +102,10 @@ pub fn guidelines_path(config_dir: &Path) -> PathBuf {
 /// invalid file is logged and also means defaults, so a bad edit never
 /// switches the guidelines off unnoticed.
 pub fn load_settings(config_dir: &Path) -> GuidelinesSettings {
+    // Once the agent holds this root's settings, its file is historical.
+    if let Some(view) = crate::host_view::current(config_dir) {
+        return view.guidelines.clone();
+    }
     let path = config_dir.join(SETTINGS_FILE);
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,

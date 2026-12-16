@@ -71,6 +71,9 @@ stt = ["gitterm-core/stt"]
 excalidraw = ["gitterm-core/excalidraw"]
 
 [dev-dependencies]
+# Already in the tree through tonic-build; decodes the proto descriptor sets
+# in the Stage 4 additive-contract test.
+prost-types = "0.13"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 rmcp = { version = "2.2", features = ["client", "transport-streamable-http-client-reqwest"] }

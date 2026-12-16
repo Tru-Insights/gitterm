@@ -11,6 +11,9 @@ pub mod phones;
 pub mod protocol;
 pub mod server;
 pub mod sessions;
+#[cfg(target_os = "macos")]
+pub mod stage4;
+pub mod state_handoff;
 
 pub mod local_host;
 pub mod local_owner_server;

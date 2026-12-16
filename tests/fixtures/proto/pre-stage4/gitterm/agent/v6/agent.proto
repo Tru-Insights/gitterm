@@ -1,0 +1,971 @@
+syntax = "proto3";
+
+package gitterm.agent.v6;
+
+service GitTermAgent {
+  // Local app registration and delivery, capability "local_host".
+  rpc TaskHostLink(stream TaskHostRequest) returns (stream TaskHostEvent);
+  // Enabled local host workspaces, capability "workspaces".
+  rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
+  rpc ListWorkerSummaries(ListWorkerSummariesRequest) returns (ListWorkerSummariesResponse);
+  // P3 contracts, capability "task_host" (not advertised until implemented).
+  rpc TaskControl(TaskControlRequest) returns (TaskControlResponse);
+  rpc HostAction(HostActionRequest) returns (HostActionResponse);
+  // Local operator browser controls/evidence; never exposed through MCP.
+  rpc BrowserUi(BrowserUiRequest) returns (BrowserUiResponse);
+  rpc WatchTasks(WatchTasksRequest) returns (stream WatchTasksEvent);
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  rpc ListDir(ListDirRequest) returns (ListDirResponse);
+  rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
+  rpc GitStatus(GitStatusRequest) returns (GitStatusResponse);
+  rpc GitDiff(GitDiffRequest) returns (GitDiffResponse);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  rpc StartSession(StartSessionRequest) returns (Session);
+  rpc StopSession(StopSessionRequest) returns (StopSessionResponse);
+  rpc AttachTerminal(stream TerminalInput) returns (stream TerminalOutput);
+  // Chats index (TRU-78): the agent scans its own harness transcript
+  // stores (claude/codex/pi) with the same code the desktop uses locally.
+  rpc ListChats(ListChatsRequest) returns (ListChatsResponse);
+  rpc ChatPreview(ChatPreviewRequest) returns (ChatPreviewResponse);
+  // Native Claude chat (TRU-152), capability "claude_chat". With
+  // capability "claude_chat_persistent" the agent owns each chat's
+  // `claude` process: a stream only attaches to it, and ending the stream
+  // detaches. Before that capability the process lived as long as the
+  // stream.
+  rpc ClaudeChat(stream ClaudeChatClientMessage) returns (stream ClaudeChatServerMessage);
+  // ACP uses the same sequenced event transport and has separate admission.
+  rpc AcpChat(stream ClaudeChatClientMessage) returns (stream ClaudeChatServerMessage);
+  rpc StopAcpChat(StopAcpChatRequest) returns (StopAcpChatResponse);
+  // A Claude session's transcript, parsed into the chat timeline.
+  rpc ClaudeChatHistory(ClaudeChatHistoryRequest) returns (ClaudeChatHistoryResponse);
+  // The Claude chats the agent is running (capability
+  // "claude_chat_persistent").
+  rpc ListClaudeChats(ListClaudeChatsRequest) returns (ListClaudeChatsResponse);
+  // Phone access (TRU-151), capability "phone": the agent serves a small
+  // web app on its phone address. A pairing is a one-time code a phone
+  // redeems there for a device token.
+  rpc CreatePhonePairing(CreatePhonePairingRequest) returns (CreatePhonePairingResponse);
+  rpc ListPhones(ListPhonesRequest) returns (ListPhonesResponse);
+  // Agent ownership is advertised even while disabled or waiting for the interface.
+  rpc PhoneHost(PhoneHostRequest) returns (PhoneHostResponse);
+  // Forget a paired phone: its token stops working and its open sockets
+  // close at once.
+  rpc RevokePhone(RevokePhoneRequest) returns (RevokePhoneResponse);
+}
+
+message HandshakeRequest {
+  string client_name = 1;
+  string client_version = 2;
+  uint32 protocol_version = 3;
+}
+
+message HandshakeResponse {
+  string agent_name = 1;
+  string agent_version = 2;
+  uint32 protocol_version = 3;
+  repeated string capabilities = 4;
+  // The agent user's $HOME, so pickers can start there. Empty from agents
+  // that predate it.
+  string home_dir = 5;
+  // True only while this agent holds the desktop root's task lock.
+  bool owns_tasks = 6;
+  // Live workers + active Codex runs + non-terminal delegations. Zero when
+  // this agent does not own tasks; absent (zero) on older agents.
+  uint64 task_activity = 7;
+  // Empty for intentional switch-off or busy ownership. No credentials.
+  string task_host_error = 8;
+  // The agent installation this connection proved, sent only on the
+  // local-owner listener once its OS binding is verified (capability
+  // "desktop_identity"). A client trusts it only when it matches the
+  // installation ID the mutual proof covered. Empty everywhere else and from
+  // older agents.
+  string installation_id = 9;
+}
+
+// Local desktop identity (TRU-150). Served only on the agent's local-owner
+// listener, after the mutual owner-token proof, and advertised there by the
+// Handshake capability "desktop_identity" ("desktop_identity_setup_required"
+// while the installation's OS binding is missing or belongs to another root).
+// The agent decides every identity: a device proves itself with the
+// `x-gitterm-device` metadata (`<device id>:<base64url secret>`), and no
+// request names the device it acts as.
+service DesktopIdentity {
+  // Owner proof. Mint a desktop device for a fresh 32-byte secret the client
+  // saved before calling. A retry with the same request_id and secret
+  // returns the original receipt.
+  rpc EnrollDevice(EnrollDeviceRequest) returns (DeviceReceipt);
+  // Device proof. Replace the device's secret; its ID stays and its
+  // generation advances, ending streams of the old generation. After a lost
+  // reply, retry with the new secret as proof and the same request.
+  rpc RotateDevice(RotateDeviceRequest) returns (DeviceReceipt);
+  // Owner proof plus a device proof. Revoke one desktop device's view
+  // enrollment. Other credentials keep their own grants.
+  rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);
+  // Owner proof. Safe metadata of devices an owner may rebind.
+  rpc ListRecoverableDevices(ListRecoverableDevicesRequest) returns (ListRecoverableDevicesResponse);
+  // Owner proof plus proof of a fresh secret. Bind a recoverable device to
+  // a new credential after the old one was lost.
+  rpc RebindDevice(RebindDeviceRequest) returns (DeviceReceipt);
+  // Owner proof. Allocate a fresh installation ID and OS binding for a
+  // root whose binding is missing or belongs elsewhere.
+  rpc InitializeInstallation(InitializeInstallationRequest) returns (InitializeInstallationResponse);
+  // Device proof. The device's current state; ends with UNAUTHENTICATED
+  // once the device is revoked or rotated past this generation.
+  rpc WatchDevice(WatchDeviceRequest) returns (stream DeviceStatus);
+}
+
+message EnrollDeviceRequest {
+  string request_id = 1;
+  bytes secret = 2;
+  string label = 3;
+}
+
+message DeviceReceipt {
+  string device_id = 1;
+  uint64 generation = 2;
+  string installation_id = 3;
+  string request_id = 4;
+}
+
+message RotateDeviceRequest {
+  string request_id = 1;
+  bytes new_secret = 2;
+}
+
+message RevokeDeviceRequest {
+  string device_id = 1;
+}
+
+message RevokeDeviceResponse {
+  // False when the device was already revoked durably.
+  bool revoked = 1;
+}
+
+message ListRecoverableDevicesRequest {}
+
+message RecoverableDevice {
+  string device_id = 1;
+  string label = 2;
+  uint64 generation = 3;
+  uint64 created_unix_secs = 4;
+  // "active": an enrolled device of this installation, rebind keeps its ID.
+  // "quarantined": a device copied from an unverified root, rebind moves it
+  // to a fresh ID.
+  string state = 5;
+}
+
+message ListRecoverableDevicesResponse {
+  repeated RecoverableDevice devices = 1;
+}
+
+message RebindDeviceRequest {
+  string request_id = 1;
+  string device_id = 2;
+  // The generation ListRecoverableDevices returned; a different current
+  // generation means another recovery won.
+  uint64 generation = 3;
+  bytes new_secret = 4;
+  string label = 5;
+}
+
+message InitializeInstallationRequest {}
+
+message InitializeInstallationResponse {
+  string installation_id = 1;
+  // Devices of the previous identity moved to recovery data.
+  uint32 quarantined = 2;
+}
+
+message WatchDeviceRequest {}
+
+message DeviceStatus {
+  string device_id = 1;
+  uint64 generation = 2;
+  string installation_id = 3;
+}
+
+message ListDirRequest {
+  string workspace_id = 1;
+  string root = 2;
+  string current_dir = 3;
+  bool show_hidden = 4;
+}
+
+message ListDirResponse {
+  string workspace_id = 1;
+  string root = 2;
+  string current_dir = 3;
+  repeated DirEntry entries = 4;
+}
+
+message DirEntry {
+  string name = 1;
+  string path = 2;
+  bool is_dir = 3;
+  // Directory contains a `.git` entry (file or dir). False from agents
+  // that predate it.
+  bool is_git_repo = 4;
+}
+
+message ReadFileRequest {
+  string workspace_id = 1;
+  string root = 2;
+  string path = 3;
+  // Stop streaming after this many bytes; 0 means the agent default cap.
+  uint64 max_bytes = 4;
+}
+
+message ReadFileChunk {
+  bytes data = 1;
+  // Full size of the file on disk, independent of max_bytes.
+  uint64 total_size = 2;
+  // True when the stream stops before total_size due to max_bytes.
+  bool truncated = 3;
+}
+
+message GitStatusRequest {
+  string workspace_id = 1;
+  string root = 2;
+}
+
+message GitStatusResponse {
+  string workspace_id = 1;
+  // Canonical repo root actually used (self-healed to the toplevel).
+  string root = 2;
+  bool is_git_repo = 3;
+  string repo_name = 4;
+  string branch_name = 5;
+  repeated GitFileStatus staged = 6;
+  repeated GitFileStatus unstaged = 7;
+  repeated GitFileStatus untracked = 8;
+}
+
+message GitFileStatus {
+  // Repo-relative path.
+  string path = 1;
+  // Single-letter porcelain status: A/M/D/R/?.
+  string status = 2;
+  bool is_staged = 3;
+}
+
+message GitDiffRequest {
+  string workspace_id = 1;
+  string root = 2;
+  // Repo-relative path from GitStatusResponse; absolute or parent-escaping
+  // paths are rejected.
+  string file_path = 3;
+  bool staged = 4;
+}
+
+message GitDiffResponse {
+  string workspace_id = 1;
+  string file_path = 2;
+  bool staged = 3;
+  repeated GitDiffLine lines = 4;
+}
+
+enum GitDiffLineKind {
+  GIT_DIFF_LINE_KIND_UNSPECIFIED = 0;
+  GIT_DIFF_LINE_KIND_CONTEXT = 1;
+  GIT_DIFF_LINE_KIND_ADDITION = 2;
+  GIT_DIFF_LINE_KIND_DELETION = 3;
+  GIT_DIFF_LINE_KIND_HEADER = 4;
+}
+
+message GitDiffLine {
+  string content = 1;
+  GitDiffLineKind kind = 2;
+  // 1-based; 0 means the line doesn't exist on that side.
+  uint32 old_line = 3;
+  uint32 new_line = 4;
+}
+
+message ListSessionsRequest {
+  string workspace_id = 1;
+}
+
+message ListSessionsResponse {
+  repeated Session sessions = 1;
+}
+
+message Session {
+  // Opaque stable id assigned by the agent.
+  string session_id = 1;
+  string workspace_id = 2;
+  // shell | claude | codex | pi | custom — a label, not behavior.
+  string kind = 3;
+  string command = 4;
+  string cwd = 5;
+  bool running = 6;
+  int32 exit_code = 7;
+  uint64 created_unix_secs = 8;
+  // An adoption blocked by Iced has history but no PTY/session ID.
+  TerminalReadOnly read_only = 9;
+}
+
+message TerminalReadOnly {
+  string notice = 1;
+  repeated ChatPreviewMessage history = 2;
+}
+
+message StartSessionRequest {
+  string workspace_id = 1;
+  // Working directory; must resolve under the agent's filesystem like any
+  // other path (absolute, existing directory).
+  string cwd = 2;
+  string kind = 3;
+  // argv; argv[0] is the program. Never shell-interpolated.
+  repeated string command = 4;
+  repeated EnvVar env = 5;
+  uint32 cols = 6;
+  uint32 rows = 7;
+  // Optional durable desktop terminal identity. An empty value creates a
+  // new independent session for clients using the original protocol.
+  string terminal_uid = 8;
+  // Presence requests the non-quitting Iced check. An empty value is a
+  // resume preset which selects its own conversation.
+  optional string adopt_codex_session_id = 9;
+}
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
+}
+
+message StopSessionRequest {
+  string session_id = 1;
+}
+
+message StopSessionResponse {
+  bool stopped = 1;
+}
+
+message TerminalInput {
+  oneof input {
+    AttachRequest attach = 1;
+    bytes data = 2;
+    Resize resize = 3;
+  }
+}
+
+message AttachRequest {
+  string session_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  // Mark replay separately so an emulator can suppress effects.
+  bool safe_replay = 4;
+  // Old desktop rows used positional UIDs. Match the launch before exposing it.
+  TerminalLaunchIdentity expected_launch = 5;
+  // A new child may issue a query before its first attachment is installed.
+  // Treat its initial bytes as live on the first attach if all are still kept.
+  bool live_from_start = 6;
+}
+
+message TerminalLaunchIdentity {
+  string workspace_id = 1;
+  string cwd = 2;
+  string kind = 3;
+  repeated string command = 4;
+}
+
+message Resize {
+  uint32 cols = 1;
+  uint32 rows = 2;
+}
+
+message TerminalOutput {
+  oneof output {
+    bytes data = 1;
+    SessionExited exited = 2;
+    TerminalReplay replay = 3;
+  }
+}
+
+message TerminalReplay {
+  bytes data = 1;
+  bytes modes = 2;
+  // Changes only when the agent restarts. Sent on the initial replay.
+  string agent_instance = 3;
+  TerminalOutputPosition position = 4;
+}
+
+message TerminalOutputPosition {
+  // Unique to this PTY, including when a managed session ID is reused.
+  string stream_id = 1;
+  // Exclusive byte offset at the end of the replay, even when data is empty.
+  uint64 end = 2;
+}
+
+message SessionExited {
+  int32 exit_code = 1;
+}
+
+message ListChatsRequest {}
+
+message ChatEntry {
+  string id = 1;
+  // "claude" | "codex" | "pi"
+  string backend = 2;
+  // Transcript path on the agent's machine (opaque to the desktop).
+  string path = 3;
+  string cwd = 4;
+  // Empty when unknown (dead cwd / not a git repo).
+  string repo_root = 5;
+  bool is_worktree = 6;
+  // Empty when unknown.
+  string branch = 7;
+  string title = 8;
+  int64 mtime_unix_secs = 9;
+  uint64 size_bytes = 10;
+  bool dead_cwd = 11;
+}
+
+message ListChatsResponse {
+  repeated ChatEntry chats = 1;
+}
+
+message ChatPreviewRequest {
+  // Path previously returned by ListChats; must stay under the agent
+  // user's home directory.
+  string path = 1;
+  string backend = 2;
+}
+
+message ChatPreviewMessage {
+  bool is_user = 1;
+  string text = 2;
+}
+
+message ChatPreviewResponse {
+  repeated ChatPreviewMessage messages = 1;
+  optional uint64 message_count = 2;
+}
+
+message ClaudeChatClientMessage {
+  oneof message {
+    // First message only: the session config as JSON (cwd, model,
+    // permission_mode, effort, resume, chrome). With
+    // "claude_chat_persistent", a resume id naming a running chat attaches
+    // to it instead of starting a second process.
+    string start_json = 1;
+    // Every later message: one harness command as JSON.
+    string command_json = 2;
+    // First message only, instead of start_json, from a client that knows
+    // "claude_chat_persistent": attach to a running chat or start one. The
+    // agent answers with `opened` before anything else.
+    ClaudeChatAttach attach = 3;
+  }
+}
+
+message StopAcpChatRequest {
+  string session_uid = 1;
+  bool close_tab = 2;
+}
+
+message StopAcpChatResponse {}
+
+message ClaudeChatAttach {
+  // A chat id from an earlier `opened`: attach to that chat, NOT_FOUND when
+  // it is no longer running. Empty: start from start_json, which attaches
+  // instead when its resume id names a running chat.
+  string chat_id = 1;
+  // Replay every buffered event after this seq (the last one this client
+  // saw of the chat). Unset: no replay; the client reads the history
+  // itself (ClaudeChatHistory) and continues from live events.
+  optional uint64 after_seq = 2;
+  // The start config JSON, as in start_json. Required when chat_id is empty.
+  string start_json = 3;
+  optional string runtime_generation = 4;
+}
+
+message ClaudeChatServerMessage {
+  // One harness event as JSON. Empty on an `opened` message.
+  string event_json = 1;
+  // Agents with "claude_chat_persistent": the event's place in its chat,
+  // from 1 and increasing by 1 per relayed event. 0 on `opened` and on
+  // notices meant only for this stream (an undecodable command).
+  uint64 seq = 2;
+  // The first message of an `attach` stream; nothing else is set on it.
+  ClaudeChatOpened opened = 3;
+  // An event this stream's position already covers, sent again because it
+  // is still in force: the session's ready / mode / model / effort, the
+  // running turn's start, or an unanswered runtime request (so it can be
+  // answered).
+  bool redelivered = 4;
+}
+
+message ClaudeChatOpened {
+  string chat_id = 1;
+  // True when the stream joined a chat that was already running (no new
+  // process was started).
+  bool attached = 2;
+  // Empty until Claude reports it.
+  string claude_session_id = 3;
+  // The last seq assigned before this stream attached. Live events follow
+  // it; replayed ones (after_seq < seq <= head_seq) come first.
+  uint64 head_seq = 4;
+  // after_seq was set, but events after it are no longer buffered: nothing
+  // is replayed, the client reloads the history and continues from
+  // head_seq. Redelivered state still follows.
+  bool gap = 5;
+  // A saved chat may be attached for history without authorizing a resume.
+  optional string read_only_reason = 6;
+  optional string runtime_generation = 7;
+}
+
+message ClaudeChatHistoryRequest {
+  string session_id = 1;
+}
+
+message ListClaudeChatsRequest {}
+
+message ListClaudeChatsResponse {
+  repeated ClaudeChatInfo chats = 1;
+  // Explicit requested closes only; never inferred from a missing live process.
+  repeated string closed_session_uids = 2;
+}
+
+enum ClaudeChatState {
+  CLAUDE_CHAT_STATE_UNSPECIFIED = 0;
+  // No turn running and nothing awaiting the human.
+  CLAUDE_CHAT_STATE_IDLE = 1;
+  CLAUDE_CHAT_STATE_TURN_RUNNING = 2;
+  // A runtime request (permission prompt, question) is unanswered.
+  CLAUDE_CHAT_STATE_AWAITING_INPUT = 3;
+}
+
+message ClaudeChatInfo {
+  string chat_id = 1;
+  // Empty until Claude reports it.
+  string claude_session_id = 2;
+  string cwd = 3;
+  ClaudeChatState state = 4;
+  uint64 created_unix_secs = 5;
+  uint64 last_activity_unix_secs = 6;
+  uint32 attached_clients = 7;
+  string workspace = 8;
+  string session_uid = 9;
+}
+
+message ClaudeChatHistoryResponse {
+  // The transcript's timeline entries as a JSON array. A session with no
+  // transcript on the agent's machine is NOT_FOUND instead.
+  string timeline_json = 1;
+}
+
+message CreatePhonePairingRequest {
+  // Shown in the paired-phones list.
+  string device_name = 1;
+  // "view" or "act" (empty: "view"). The agent may grant less than asked;
+  // the response says what the phone will get.
+  string scope = 2;
+  // Only the local owner can grant starts to an Act or Full phone.
+  bool chat_start_grant = 3;
+}
+
+message CreatePhonePairingResponse {
+  // Single use; expires at expires_unix_secs.
+  string code = 1;
+  // http://<phone host:port>/pair#<code>: the code rides in the fragment,
+  // which browsers never send to a server or proxy.
+  string pairing_url = 2;
+  uint64 expires_unix_secs = 3;
+  // The scope the phone is granted when it pairs.
+  string scope = 4;
+  // The same pairing as `code`, for typing into the phone's home-screen
+  // app (which cannot open the pairing URL): 8 Crockford base32
+  // characters shown as XXXX-XXXX. Either code spends the pairing.
+  // Empty from an agent older than this field.
+  string short_code = 5;
+}
+
+message ListPhonesRequest {}
+
+message PairedPhone {
+  string id = 1;
+  string name = 2;
+  // "view" | "act"
+  string scope = 3;
+  uint64 created_unix_secs = 4;
+  // 0: never used since pairing.
+  uint64 last_seen_unix_secs = 5;
+  bool chat_start_grant = 6;
+}
+
+message ListPhonesResponse {
+  repeated PairedPhone phones = 1;
+}
+
+message RevokePhoneRequest {
+  string id = 1;
+}
+
+message RevokePhoneResponse {
+  // False when no phone had the id.
+  bool revoked = 1;
+}
+
+// Only loopback callers authenticated with the agent's own token file.
+message TaskHostRequest {
+  oneof message {
+    TaskHostHello hello = 1;
+    TaskHostDeliver deliver = 2;
+    TaskHostReady ready = 3;
+    TaskHostAck ack = 4;
+    TaskHostReject reject = 5;
+    PaneDeliveryResult pane_delivery_result = 6;
+    PaneChats pane_chats = 7;
+  }
+}
+message TaskHostHello {
+  // Both empty when the app mirrors an agent that owns tasks (it then serves
+  // no task MCP); accepted only while the agent holds the task lock.
+  string task_mcp_url = 1;
+  string task_mcp_token = 2;
+  string browser_mcp_url = 3;
+  string browser_mcp_token = 4;
+  uint32 app_pid = 5;
+  string app_version = 6;
+}
+message TaskHostDeliver {
+  string id = 1;
+  string session_uid = 2;
+  string prompt = 3;
+}
+message TaskHostEvent {
+  oneof message {
+    ChatRegistered chat_registered = 1;
+    ChatUnregistered chat_unregistered = 2;
+    ChatState chat_state = 3;
+    DeliveryResult delivery_result = 4;
+    ReplayDone replay_done = 5;
+    DeliverToPane deliver_to_pane = 6;
+    TaskMcp task_mcp = 7;
+    ChatClosed chat_closed = 8;
+    string task_recovery_notice = 9;
+  }
+}
+// Agent -> app, before ReplayDone on every link while the agent owns tasks:
+// its loopback task and browser MCP endpoints and bearers, for pane descriptors.
+// A new link (reconnect or agent restart) always carries the current value.
+message TaskMcp {
+  string url = 1;
+  string token = 2;
+  string browser_url = 3;
+  string browser_token = 4;
+  // Opaque per-link identity for browser caller snapshots; renewed on reconnect.
+  string link_generation = 5;
+}
+message ChatRegistered {
+  string session_uid = 1;
+  string chat_session_id = 2; // Legacy alias; new clients use the explicit IDs.
+  string workspace = 3;
+  string cwd = 4;
+  string agent_chat_id = 5;
+  optional string claude_session_id = 6;
+}
+message ChatUnregistered { string session_uid = 1; }
+message ChatClosed { string session_uid = 1; }
+message ChatState {
+  string session_uid = 1;
+  bool busy = 2;
+  bool turn_ended = 3;
+  optional string rate_limit_json = 4;
+  optional bool acp_awaiting_input = 5;
+  optional AcpAttention acp_attention = 6;
+}
+enum AcpAttention {
+  ACP_ATTENTION_UNSPECIFIED = 0;
+  ACP_ATTENTION_COMPLETED = 1;
+  ACP_ATTENTION_FAILED = 2;
+}
+message DeliveryResult {
+  string id = 1;
+  // delivered | held | failed
+  string status = 2;
+  string detail = 3;
+}
+
+message ReplayDone { string task_host_error = 1; }
+message TaskHostReady {}
+message TaskHostAck { string session_uid = 1; }
+message TaskHostReject { string session_uid = 1; string reason = 2; }
+
+message ListWorkspacesRequest {}
+message AgentWorkspace {
+  optional string workspace_uid = 6;
+  bool agent_enabled = 5;
+  string name = 1;
+  string dir = 2;
+  repeated string repos = 3;
+  string color = 4;
+}
+message ListWorkspacesResponse {
+  repeated AgentWorkspace workspaces = 1;
+}
+
+// caller is a session_uid issued by the host, never a tab index. JSON is
+// serde's tagged TaskControlOperation (operation + request) in gitterm-core.
+message TaskControlRequest { optional string caller = 1; string operation_json = 2; }
+message TaskControlResponse { string result_json = 1; }
+
+// Trusted UI ingress; card actions must still be authorized for session_uid.
+message HostActionRequest {
+  oneof action {
+    StopTaskAction stop_task = 1;
+    CloseWorkerAction close_worker = 2;
+    SendDelegationAction send_delegation = 3;
+    DismissDelegationAction dismiss_delegation = 4;
+    LaunchFromUiAction launch_from_ui = 5;
+    PrWatchAction pr_watch = 6;
+    ArchiveTaskAction archive_task = 7;
+    CancelTaskQueueAction cancel_task_queue = 8;
+    PublishTaskAction publish_task = 9;
+    CleanupTaskWorktreeAction cleanup_task_worktree = 10;
+    ResumeTaskWorkerAction resume_task_worker = 11;
+    SetRoutingPinAction set_routing_pin = 12;
+    IndexOlderChatsAction index_older_chats = 13;
+    ReleaseWorkerFolderAction release_worker_folder = 14;
+  }
+}
+message StopTaskAction { string task_id = 1; }
+message CloseWorkerAction { string task_id = 1; string task_session_id = 2; }
+message SendDelegationAction {
+  string session_uid = 1;
+  string delegation_id = 2;
+  repeated string finding_ids = 3;
+}
+message DismissDelegationAction { string session_uid = 1; string delegation_id = 2; }
+message LaunchFromUiAction { string task_id = 1; optional string preset_name = 2; }
+// JSON encoding of core work::pr_watch::Command; local owner only.
+message PrWatchAction { string command_json = 1; }
+// JSON encoding of Option<plan_limits::RoutingPin>; null clears the pin.
+message SetRoutingPinAction { string pin_json = 1; }
+message IndexOlderChatsAction {}
+message ArchiveTaskAction { string task_id = 1; }
+message CancelTaskQueueAction { string task_id = 1; }
+message PublishTaskAction {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    PUSH_BRANCH = 1;
+    OPEN_DRAFT_PR = 2;
+  }
+  string task_id = 1;
+  Kind kind = 2;
+  string expected_worktree = 3;
+  string expected_branch = 4;
+}
+message CleanupTaskWorktreeAction {
+  string task_id = 1;
+  string expected_worktree = 2;
+  bool remove_checkout = 3;
+}
+message ResumeTaskWorkerAction { string task_id = 1; string conversation_id = 2; }
+message ReleaseWorkerFolderAction {
+  string task_id = 1;
+  string expected_worktree = 2;
+  string expected_task_updated_at = 3;
+  string recovery_fence_json = 4;
+  bool attested_safe = 5;
+}
+message HostActionResponse { string result_json = 1; }
+
+message WatchTasksRequest {}
+// Full snapshot on subscription and each change; revision is monotonic within
+// an agent lifetime. Reconnect replaces the snapshot (revision may reset).
+message WatchTasksEvent {
+  uint64 revision = 1;
+  repeated TaskWorkerRow workers = 2;
+  // Full core PR snapshot, replaced on reconnect; absent on older agents.
+  optional string pr_watch_json = 3;
+  // Local owner only. Load a read-only view when the durable revision changes.
+  string store_path = 4;
+  uint64 store_revision = 5;
+}
+message TaskWorkerRow {
+  string task_id = 1;
+  string task_session_id = 2;
+  string workspace = 3;
+  bool live = 4;
+  bool needs_input = 5;
+  // Opaque agent PTY id accepted by the existing attach bridge; empty until spawned.
+  string agent_session_id = 6;
+}
+
+// Agent -> app. UUID id is stable across retries; session_uid is never a tab id.
+message DeliverToPane { string id = 1; string session_uid = 2; string prompt = 3; }
+// App -> agent. delivered/failed are terminal, held is retryable. failed means
+// nothing was submitted. Link loss is unknown: retry the SAME id after Ready.
+message PaneDeliveryResult { string id = 1; string status = 2; string detail = 3; }
+// App -> agent, after Ready. Full replacement snapshot, including empty to clear.
+// These are app-owned pane chats only; stale streams confer no caller authority.
+message PaneChats { repeated PaneChat chats = 1; }
+message PaneChat {
+  string session_uid = 1;
+  bool busy = 2;
+  optional string chat_session_id = 3;
+  string workspace = 4;
+  string cwd = 5;
+  string home = 6;
+  repeated string repos = 7;
+  bool remote = 8;
+  PaneChatTarget target = 9;
+  // The pane's label as the task tools list it (folder name once read, else
+  // title) and whether the app shows it as the active pane.
+  string label = 10;
+  bool active = 11;
+}
+// Runtime incarnation and task bindings; absent facts confer no authority.
+message PaneChatTarget {
+  uint64 tab_id = 1;
+  uint64 workspace_uid = 2;
+  optional string task_id = 3;
+  optional string task_session_id = 4;
+}
+
+message BrowserUiRequest { string request_json = 1; }
+message BrowserUiResponse { string result_json = 1; }
+
+// Read-only, workspace-scoped projection. Never carries task documents or paths.
+message ListWorkerSummariesRequest {
+  string workspace = 1;
+  // Requires worker_summaries_batch; mutually exclusive with workspace.
+  // At most 256 distinct, nonempty names. No wildcard selection.
+  repeated string workspaces = 2;
+}
+message WorkerSummary {
+  string task_id = 1;
+  string title = 2;
+  string issue_key = 3;
+  string state = 4;
+  bool attention = 5;
+  bool needs_input = 6;
+  string branch = 7;
+  reserved 8;
+  reserved "handoff_summary";
+  string updated_at = 9;
+  string delegation_id = 10;
+  string delegation_kind = 11;
+  string delegation_status = 12;
+  // Opaque chat identity, used to warn before closing a worker's parent.
+  string parent_session_uid = 13;
+}
+message WorkspaceWorkerSummaries {
+  string workspace = 1;
+  repeated WorkerSummary workers = 2;
+}
+message ListWorkerSummariesResponse {
+  // Single-name callers keep the original response shape.
+  repeated WorkerSummary workers = 1;
+  repeated WorkspaceWorkerSummaries groups = 2;
+}
+
+// Absent enabled reads current state. Only the local operator can change it.
+message PhoneHostRequest { optional bool enabled = 1; }
+message PhoneHostResponse {
+  bool enabled = 1;
+  string address = 2;
+  string status = 3;
+}
+
+// The catalog has its own service so runtime and pre-catalog fixtures can
+// continue to use GitTermAgent without implementing catalog administration.
+service WorkspaceCatalog {
+  rpc Activate(CatalogActivateRequest) returns (CatalogDocument);
+  rpc Snapshot(CatalogSnapshotRequest) returns (CatalogDocument);
+  rpc Watch(CatalogSnapshotRequest) returns (stream CatalogWatchEvent);
+  rpc Mutate(CatalogMutationRequest) returns (CatalogMutationReceipt);
+  rpc ListHostRows(CatalogHostRowsRequest) returns (CatalogHostRows);
+  rpc ListDesktopTabs(CatalogDesktopTabsRequest) returns (CatalogDesktopTabs);
+  rpc Admit(CatalogAdmissionRequest) returns (CatalogAdmission);
+  rpc ResolveCheckout(CatalogResolveCheckoutRequest) returns (CatalogAdmission);
+}
+
+message CatalogActivateRequest {
+  // A local operator may explicitly accept the last saved Iced state after
+  // a failed flush. Process, lock, worker and backup checks still apply.
+  bool accept_unflushed_iced = 1;
+  string source_root = 2;
+  bool accept_unflushed_gpui = 3;
+  // Replace this active catalog only after the source has passed the full
+  // import gate again. The previous catalog is retained for recovery.
+  optional string replace_catalog_id = 4;
+}
+
+message CatalogSnapshotRequest {}
+
+message CatalogDocument {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  bytes document_json = 3;
+  bytes activation_json = 4;
+}
+
+message CatalogWatchEvent {
+  oneof event {
+    CatalogDocument snapshot = 1;
+    bytes delta_json = 2;
+  }
+}
+
+message CatalogMutationRequest {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  string intent_id = 3;
+  bytes operation_json = 4;
+}
+
+message CatalogMutationReceipt {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  string workspace_uid = 3;
+  optional string initial_session_uid = 4;
+  // Present for a newly committed local-owner change. Replays retain only the receipt.
+  bytes delta_json = 5;
+}
+
+message CatalogAdmissionRequest {
+  string catalog_id = 1;
+  string workspace_uid = 2;
+  string cwd = 3;
+}
+
+message CatalogResolveCheckoutRequest {
+  string catalog_id = 1;
+  string cwd = 2;
+}
+
+message CatalogAdmission {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  string workspace_uid = 3;
+  string workspace_name = 4;
+  string cwd = 5;
+}
+
+message CatalogHostRowsRequest {}
+
+message CatalogHostRows {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  repeated CatalogHostWorkspace rows = 3;
+}
+
+message CatalogHostWorkspace {
+  string workspace_uid = 1;
+  string name = 2;
+  string root = 3;
+  repeated string repos = 4;
+  string color = 5;
+  string state = 6;
+}
+
+message CatalogDesktopTabsRequest {
+  repeated string workspace_uids = 1;
+}
+
+message CatalogDesktopTabs {
+  string catalog_id = 1;
+  uint64 revision = 2;
+  bytes rows_json = 3;
+}

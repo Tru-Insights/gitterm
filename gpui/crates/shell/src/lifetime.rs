@@ -65,7 +65,6 @@ impl Barrier {
 pub(crate) struct Lifetime {
     pub(crate) lock: Arc<StateLock>,
     pub(crate) barrier: Barrier,
-    _source_lock: Option<StateLock>,
     marker: PathBuf,
     roots: Option<Arc<Preview>>,
     active: bool,
@@ -127,7 +126,6 @@ impl Lifetime {
         check_desktop_browser(lock.root(), roots.as_deref())?;
         Ok(CheckedLifetime {
             lock,
-            source_lock: None,
             marker,
             roots,
             recovering,
@@ -170,21 +168,14 @@ fn check_desktop_browser(root: &std::path::Path, preview: Option<&Preview>) -> R
 /// Holds only a lock and read-only checks; dropping it never removes a marker.
 pub(crate) struct CheckedLifetime {
     pub(crate) lock: Arc<StateLock>,
-    source_lock: Option<StateLock>,
     marker: PathBuf,
     roots: Option<Arc<Preview>>,
     recovering: bool,
 }
 impl CheckedLifetime {
-    pub(crate) fn hold_source(&mut self, source: &std::path::Path) -> Result<()> {
-        self.source_lock = Some(StateLock::acquire(source)?);
-        Ok(())
-    }
-
     pub(crate) fn publish(self) -> Result<Lifetime> {
         let Self {
             lock,
-            source_lock,
             marker,
             roots,
             recovering,
@@ -214,7 +205,6 @@ impl CheckedLifetime {
         Ok(Lifetime {
             lock,
             barrier: Barrier::default(),
-            _source_lock: source_lock,
             marker,
             roots,
             active: true,
@@ -364,14 +354,11 @@ mod tests {
     fn discarding_startup_before_opening_the_shell_leaves_no_recovery_marker() {
         let directory = tempfile::tempdir().unwrap();
         let roots = roots(directory.path());
-        let source = directory.path().join("fixture-source");
-        let mut connecting = Lifetime::check_startup(&roots).unwrap();
-        connecting.hold_source(&source).unwrap();
+        let connecting = Lifetime::check_startup(&roots).unwrap();
         assert!(!roots.root().join(RECOVERY).exists());
         drop(connecting);
         assert!(!roots.root().join(RECOVERY).exists());
         StateLock::acquire(roots.root()).unwrap();
-        StateLock::acquire(&source).unwrap();
     }
 
     #[test]
@@ -795,8 +782,11 @@ mod tests {
     }
 }
 
+/// Stage 4 (review finding 4, `old_writers_fenced` GPUI half): the agent
+/// holds the desktop root's lock as its fence; a Live lifetime never takes
+/// it, so the agent can activate and keep it while the app runs.
 #[test]
-fn live_lifetime_fences_the_source_from_a_different_presentation_root() {
+fn live_lifetime_never_takes_the_desktop_lock() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("desktop");
     let home = temp.path().join("home");
@@ -808,13 +798,9 @@ fn live_lifetime_fences_the_source_from_a_different_presentation_root() {
         )
         .unwrap(),
     );
-    let mut startup = Lifetime::check_startup(&preview).unwrap();
-    startup.hold_source(&source).unwrap();
+    let startup = Lifetime::check_startup(&preview).unwrap();
     let lifetime = startup.publish().unwrap();
-    assert!(matches!(
-        StateLock::acquire(&source),
-        Err(gitterm_core::state_lock::LockError::Busy { .. })
-    ));
+    let agent_fence = StateLock::acquire(&source).expect("the app holds no desktop lock");
     lifetime.finish().unwrap();
-    StateLock::acquire(&source).unwrap();
+    drop(agent_fence);
 }

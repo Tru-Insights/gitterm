@@ -139,7 +139,17 @@ pub struct LayoutStore {
     pub path: PathBuf,
     refused: Option<String>,
     guard: Option<std::sync::Arc<crate::preview::Writer>>,
+    /// Stage 4 Live: this workspace's device presentation shard replaces
+    /// the `layout-*.json` file (read from the agent's snapshot, saved as a
+    /// shard patch through the outbox). A workspace with no shard key keeps
+    /// its layout in memory only.
+    presentation: Option<(crate::stage4_live::Stage4Live, Option<String>)>,
 }
+
+/// Region fields that are device-global in Live (the `global` shard's
+/// settings keys), never saved per workspace (as handoff P imports them).
+const LIVE_GLOBAL_REGIONS: [&str; 4] = ["fonts", "chat_font_size", "chat_width", "sidebar_width"];
+
 impl LayoutStore {
     #[cfg(test)]
     pub fn new(path: PathBuf) -> Self {
@@ -153,6 +163,7 @@ impl LayoutStore {
             regions: RegionLayout::default(),
             refused: None,
             guard: None,
+            presentation: None,
         }
     }
     pub(crate) fn guarded(path: PathBuf, guard: std::sync::Arc<crate::preview::Writer>) -> Self {
@@ -166,7 +177,70 @@ impl LayoutStore {
             regions: RegionLayout::default(),
             refused: None,
             guard: Some(guard),
+            presentation: None,
         }
+    }
+    /// Tests: a fresh store on the same backing (file, GPUI writer or
+    /// presentation shard), as a restart opens it.
+    #[cfg(test)]
+    pub(crate) fn reopened(&self) -> Self {
+        let mut store = Self::new(self.path.clone());
+        store.guard = self.guard.clone();
+        store.presentation = self.presentation.clone();
+        store
+    }
+    /// A Live workspace's layout in the device presentation shard `shard`
+    /// (`None`: in memory only).
+    pub(crate) fn presented(
+        path: PathBuf,
+        live: crate::stage4_live::Stage4Live,
+        shard: Option<String>,
+    ) -> Self {
+        Self {
+            path,
+            terminals: None,
+            session_names: Default::default(),
+            ambiguous_hints: Default::default(),
+            runtime_panes: false,
+            bottom_sources: Vec::new(),
+            regions: RegionLayout::default(),
+            refused: None,
+            guard: None,
+            presentation: Some((live, shard)),
+        }
+    }
+    /// The saved layout document: the shard's dock tree with its regions,
+    /// or the layout file. `None` when nothing was saved.
+    fn read_document(&self) -> Result<Option<Vec<u8>>> {
+        if let Some((live, shard)) = &self.presentation {
+            let Some(mut fields) = shard.as_deref().and_then(|shard| live.shard(shard)) else {
+                return Ok(None);
+            };
+            let Some(serde_json::Value::Object(mut document)) = fields.remove("dock") else {
+                return Ok(None);
+            };
+            if let Some(regions) = fields.remove("regions") {
+                document.insert("regions".into(), regions);
+            }
+            return Ok(Some(serde_json::to_vec(&document)?));
+        }
+        if let Some(bytes) = self
+            .guard
+            .as_ref()
+            .and_then(|guard| guard.remembered(&self.path))
+        {
+            return Ok(Some(bytes));
+        }
+        self.check()?;
+        match std::fs::read(&self.path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn saved_document(&self) -> Result<Option<Vec<u8>>> {
+        self.read_document()
     }
     pub(crate) fn enable_runtime_bindings(&mut self) {
         self.runtime_panes = true;
@@ -222,11 +296,8 @@ impl LayoutStore {
     }
     pub fn load_terminals(&mut self) -> Result<Option<Vec<TerminalSession>>> {
         let result = (|| -> Result<_> {
-            self.check()?;
-            let bytes = match std::fs::read(&self.path) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
+            let Some(bytes) = self.read_document()? else {
+                return Ok(None);
             };
             let value: serde_json::Value = serde_json::from_slice(&bytes)?;
             let layout = value
@@ -259,11 +330,8 @@ impl LayoutStore {
     }
     pub fn load(&mut self, known: &HashSet<String>) -> Result<Option<DockAreaState>> {
         let result = (|| -> Result<Option<DockAreaState>> {
-            self.check()?;
-            let bytes = match std::fs::read(&self.path) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
+            let Some(bytes) = self.read_document()? else {
+                return Ok(None);
             };
             if let Some(reason) = &self.refused {
                 bail!("{reason}");
@@ -320,6 +388,27 @@ impl LayoutStore {
     pub fn is_refused(&self) -> bool {
         self.refused.is_some()
     }
+    /// The shard fields for `state`: the dock tree and the per-workspace
+    /// regions, as handoff P imported a Live layout file.
+    fn shard_fields(
+        &self,
+        state: &DockAreaState,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let serde_json::Value::Object(mut dock) = serde_json::from_slice(&self.bytes(state)?)?
+        else {
+            bail!("dock layout did not encode as an object");
+        };
+        dock.remove("terminal_sessions");
+        let mut fields = serde_json::Map::new();
+        if let Some(serde_json::Value::Object(mut regions)) = dock.remove("regions") {
+            for key in LIVE_GLOBAL_REGIONS {
+                regions.remove(key);
+            }
+            fields.insert("regions".into(), serde_json::Value::Object(regions));
+        }
+        fields.insert("dock".into(), serde_json::Value::Object(dock));
+        Ok(fields)
+    }
     fn bytes(&self, state: &DockAreaState) -> Result<Vec<u8>> {
         if let Some(reason) = &self.refused {
             bail!("refusing to overwrite {}: {reason}", self.path.display());
@@ -339,6 +428,15 @@ impl LayoutStore {
         Ok(serde_json::to_vec_pretty(&value)?)
     }
     pub(crate) fn save_async(&self, state: &DockAreaState) -> Result<crate::preview::SaveResult> {
+        if let Some((live, shard)) = &self.presentation {
+            if let Some(shard) = shard {
+                live.stage_presentation(shard, self.shard_fields(state)?);
+            }
+            // Queued: the outbox sends it and keeps it while the agent is down.
+            let (reply, receipt) = tokio::sync::oneshot::channel();
+            let _ = reply.send(Ok(()));
+            return Ok(receipt);
+        }
         let bytes = self.bytes(state)?;
         if let Some(guard) = &self.guard {
             return guard.submit(self.path.clone(), bytes);
@@ -748,6 +846,123 @@ mod tests {
         assert_eq!(regions.sidebar_size(), 36.);
         regions.sidebar_collapsed = false;
         assert_eq!(regions.sidebar_size(), 600.);
+    }
+    /// Stage 4 Live (I1, I2): a workspace's layout is read from and saved
+    /// to its device presentation shard, never the layout file, and the
+    /// device-global regions stay out of the workspace shard.
+    #[test]
+    fn presented_layout_uses_the_shard_and_never_the_file() {
+        use crate::stage4_live::fake::{FakeAgent, live};
+        use std::sync::Arc;
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let agent = Arc::new(FakeAgent::default());
+        let live = live(
+            agent.clone(),
+            dirs.0.path(),
+            dirs.1.path(),
+            serde_json::json!({}),
+        );
+        live.start();
+        let path = dirs.1.path().join("layout-w.json");
+        let mut store = LayoutStore::presented(path.clone(), live.clone(), Some("ws-w".into()));
+        store.regions.sidebar_width = 492.;
+        store.regions.bottom_height = 321.;
+        store.save_async(&fixture()).unwrap();
+        assert!(!path.exists(), "no layout file in Stage 4");
+        let started = std::time::Instant::now();
+        while !agent.shards.lock().unwrap().contains_key("ws-w") {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let saved = agent.shards.lock().unwrap()["ws-w"].1.clone();
+        assert!(saved["dock"].get("center").is_some());
+        assert!(saved["dock"].get("regions").is_none());
+        assert_eq!(saved["regions"]["bottom_height"], serde_json::json!(321.0));
+        assert!(saved["regions"].get("sidebar_width").is_none());
+        // The same device reads it back from its snapshot.
+        let mut restored = LayoutStore::presented(path.clone(), live.clone(), Some("ws-w".into()));
+        assert!(
+            restored
+                .load(&HashSet::from(["session-11".into()]))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(restored.regions.bottom_height, 321.);
+        // No shard key: in memory only, nothing sent, nothing on disk.
+        let memory = LayoutStore::presented(path.clone(), live, None);
+        memory.save_async(&fixture()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!(agent.applied.lock().unwrap().len(), 1);
+        assert!(!path.exists());
+    }
+    /// Review fix 1: changes saved to the outbox at quit (the agent down)
+    /// are what the next launch reads, before anything mounts and whether
+    /// or not the agent is back: the reopened layout, the device views'
+    /// `global` shard and the settings view.
+    #[test]
+    fn the_next_launch_reads_the_outbox_replay() {
+        use crate::stage4_live::fake::{FakeAgent, live};
+        use gitterm_core::stage4_settings::{DeviceShard as _, GLOBAL_SHARD};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let agent = Arc::new(FakeAgent::default());
+        agent.shards.lock().unwrap().insert(
+            GLOBAL_SHARD.into(),
+            (
+                3,
+                serde_json::json!({"theme": "dark", "selected_workspace": {"workspace_uid": "a"}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        );
+        let path = dirs.1.path().join("layout-w.json");
+        let first = live(
+            agent.clone(),
+            dirs.0.path(),
+            dirs.1.path(),
+            serde_json::json!({}),
+        );
+        agent.down.store(true, Ordering::SeqCst);
+        first.start();
+        let mut store = LayoutStore::presented(path.clone(), first.clone(), Some("ws-w".into()));
+        store.regions.bottom_height = 321.;
+        store.save_async(&fixture()).unwrap();
+        first.stage_global(
+            serde_json::json!({"theme": "light", "selected_workspace": {"workspace_uid": "b"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        first.flush_outbox();
+        drop(store);
+        drop(first);
+
+        // Relaunch, the agent still down: nothing is sent yet.
+        let second = live(
+            agent.clone(),
+            dirs.0.path(),
+            dirs.1.path(),
+            serde_json::json!({}),
+        );
+        let mut restored =
+            LayoutStore::presented(path.clone(), second.clone(), Some("ws-w".into()));
+        assert!(
+            restored
+                .load(&HashSet::from(["session-11".into()]))
+                .unwrap()
+                .is_some(),
+            "the replayed dock tree"
+        );
+        assert_eq!(restored.regions.bottom_height, 321.);
+        assert_eq!(
+            second.global()["selected_workspace"],
+            serde_json::json!({"workspace_uid": "b"})
+        );
+        assert_eq!(second.settings().theme, "light");
+        assert!(agent.applied.lock().unwrap().is_empty());
+        assert!(!path.exists());
     }
     #[test]
     fn region_settings_round_trip_in_existing_layout_store() {

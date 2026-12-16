@@ -16,7 +16,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
-pub const COST_NOTE:&str="Explicit user model choice overrides plan limits; this may consume remaining allowance or credits.";
+pub const COST_NOTE: &str = "Explicit user model choice overrides plan limits; this may consume remaining allowance or credits.";
 const START_LABEL: &str = "Start delegation";
 pub enum CodexRequest {
     Review(ReviewDelegationRequest),
@@ -628,12 +628,15 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         }
     }
     pub(super) fn settings(&self) -> crate::settings::DesktopSettings {
-        read_settings(&self.host.services().state_root().join("settings.json")).unwrap_or_else(
-            |error| {
-                eprintln!("{error}; using defaults");
-                Default::default()
-            },
-        )
+        let root = self.host.services().state_root();
+        // After Stage 4 handoff D the agent's snapshot is the source (S11).
+        if let Some(view) = crate::host_view::current(root) {
+            return (*view.settings).clone();
+        }
+        read_settings(&root.join("settings.json")).unwrap_or_else(|error| {
+            eprintln!("{error}; using defaults");
+            Default::default()
+        })
     }
 }
 

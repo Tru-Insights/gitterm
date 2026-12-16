@@ -46,73 +46,34 @@ pub(crate) fn save_desktop_to_keeping(
     if !original.trim_start().starts_with('{') {
         return save_to(path.parent().expect("settings parent"), config);
     }
-    let fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
-        serde_json::from_str(&original).map_err(parse)?;
-    let mut replacements = Vec::new();
-    let mut additions = Vec::new();
+    let mut changes = Vec::new();
     for (key, value) in after.as_object().expect("settings object") {
         if before.get(key) == Some(value) {
             continue;
         }
         let mut value = value.clone();
         keep(key, &mut value);
-        let value = serde_json::to_string_pretty(&value).map_err(encode)?;
-        if let Some(raw) = fields.get(key) {
-            let start = raw.get().as_ptr() as usize - original.as_ptr() as usize;
-            replacements.push((start..start + raw.get().len(), value));
-        } else {
-            additions.push(format!(
-                "{}: {value}",
-                serde_json::to_string(key).map_err(encode)?
-            ));
-        }
+        changes.push((
+            key.clone(),
+            Some(serde_json::to_string_pretty(&value).map_err(encode)?),
+        ));
     }
-    let removals: Vec<_> = before
-        .as_object()
-        .expect("settings object")
-        .keys()
-        .filter(|key| after.get(*key).is_none() && fields.contains_key(*key))
-        .cloned()
-        .collect();
-    if replacements.is_empty() && additions.is_empty() && removals.is_empty() {
+    let fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+        serde_json::from_str(&original).map_err(parse)?;
+    changes.extend(
+        before
+            .as_object()
+            .expect("settings object")
+            .keys()
+            .filter(|key| after.get(*key).is_none() && fields.contains_key(*key))
+            .map(|key| (key.clone(), None)),
+    );
+    drop(fields);
+    if changes.is_empty() {
         return Ok(());
     }
-    replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-    drop(fields);
-    let mut result = original;
-    for (range, value) in replacements {
-        result.replace_range(range, &value);
-    }
-    // Reparse between omissions: adjacent removed members share separators.
-    // Removing one at a time keeps every intermediate document valid.
-    for key in removals {
-        let fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
-            serde_json::from_str(&result).map_err(parse)?;
-        let raw = fields[&key];
-        let start = raw.get().as_ptr() as usize - result.as_ptr() as usize;
-        let end = start + raw.get().len();
-        let key_end = result[..start].rfind('"').expect("key end");
-        let key_start = result[..key_end].rfind('"').expect("key start");
-        let next = result[end..]
-            .find(|c: char| !c.is_whitespace())
-            .map(|n| end + n)
-            .unwrap();
-        let range = if result.as_bytes()[next] == b',' {
-            key_start..next + 1
-        } else if let Some(comma) = result[..key_start].rfind(',') {
-            comma..end
-        } else {
-            key_start..end
-        };
-        result.replace_range(range, "");
-    }
-    if !additions.is_empty() {
-        let end = result.rfind('}').expect("settings object end");
-        let fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
-            serde_json::from_str(&result).map_err(parse)?;
-        let comma = if fields.is_empty() { "" } else { "," };
-        result.insert_str(end, &format!("{comma}\n  {}\n", additions.join(",\n  ")));
-    }
+    let result = crate::json_splice::splice_top_level(&original, &changes)
+        .map_err(|error| format!("edit {}: {error}", path.display()))?;
     // Validate the assembled document before replacing anything on disk.
     serde_json::from_str::<DesktopSettings>(&result)
         .map_err(|error| format!("validate edited {}: {error}", path.display()))?;

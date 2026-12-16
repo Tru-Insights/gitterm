@@ -33,8 +33,25 @@ pub fn local_folder(path: &Path) -> Result<PathBuf> {
 
 pub(crate) type IdentityAliases = std::collections::BTreeMap<String, String>;
 
+/// Stage 4 Live: the rename aliases in the device's `global` shard (review
+/// fix 3), in the shape of `workspace-identities.json`.
+const IDENTITIES_FIELD: &str = "workspace_identities";
+
+fn valid_aliases(aliases: &IdentityAliases) -> bool {
+    aliases.iter().all(|(key, original)| {
+        [key, original].iter().all(|value| {
+            value.strip_prefix("workspace-").is_some_and(|suffix| {
+                suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        })
+    })
+}
+
 pub struct WorkspaceStore {
     pub(crate) identity_aliases: IdentityAliases,
+    /// Stage 4 Live: rename aliases are kept in this device's `global`
+    /// shard, since the GPUI root writer keeps nothing past a restart.
+    pub(crate) presentation: Option<crate::stage4_live::Stage4Live>,
     pub(crate) iced: Option<IcedCatalog>,
     pub(crate) chats: Vec<crate::chat::SavedChat>,
     pub(crate) parked: Vec<crate::park::SavedPark>,
@@ -47,6 +64,7 @@ impl WorkspaceStore {
     pub fn new(config: &Path) -> Self {
         Self {
             identity_aliases: Default::default(),
+            presentation: None,
             iced: None,
             chats: vec![],
             parked: vec![],
@@ -58,6 +76,7 @@ impl WorkspaceStore {
     pub(crate) fn guarded(guard: std::sync::Arc<crate::preview::Writer>) -> Self {
         Self {
             identity_aliases: Default::default(),
+            presentation: None,
             iced: None,
             chats: vec![],
             parked: vec![],
@@ -75,27 +94,34 @@ impl WorkspaceStore {
             if let Some(guard) = &self.guard {
                 guard.preview().scoped(&alias_path)?;
             }
-            self.identity_aliases = match std::fs::read(&alias_path) {
+            // Stage 4: a guarded store reads this session's saves from memory.
+            let read = |path: &Path| match &self.guard {
+                Some(guard) => guard.read(path),
+                None => std::fs::read(path),
+            };
+            self.identity_aliases = match read(&alias_path) {
                 Ok(bytes) => {
                     let aliases: IdentityAliases =
                         serde_json::from_slice(&bytes).with_context(|| {
                             format!("read workspace identities {}", alias_path.display())
                         })?;
-                    ensure!(
-                        aliases
-                            .iter()
-                            .all(|(key, original)| [key, original].iter().all(|value| value
-                                .strip_prefix("workspace-")
-                                .is_some_and(|suffix| suffix.len() == 16
-                                    && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())))),
-                        "invalid workspace identity alias"
-                    );
+                    ensure!(valid_aliases(&aliases), "invalid workspace identity alias");
                     aliases
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
                 Err(error) => return Err(error.into()),
             };
-            let bytes = match std::fs::read(&self.path) {
+            // Live: renames since the cutover, over the historical file's.
+            if let Some(saved) = self.presentation.as_ref().and_then(|live| {
+                live.shard(gitterm_core::stage4_settings::GLOBAL_SHARD)?
+                    .remove(IDENTITIES_FIELD)
+            }) {
+                let aliases: IdentityAliases = serde_json::from_value(saved)
+                    .context("read the presentation's workspace identities")?;
+                ensure!(valid_aliases(&aliases), "invalid workspace identity alias");
+                self.identity_aliases.extend(aliases);
+            }
+            let bytes = match read(&self.path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
                 Err(e) => return Err(e.into()),
@@ -180,6 +206,16 @@ impl WorkspaceStore {
             !self.refused,
             "refusing to overwrite invalid workspace identities"
         );
+        if let Some(live) = &self.presentation {
+            // Queued like every presentation change: sent once settled, kept
+            // in the outbox across a quit while the agent is down.
+            let mut fields = serde_json::Map::new();
+            fields.insert(IDENTITIES_FIELD.into(), serde_json::to_value(&aliases)?);
+            live.stage_presentation(gitterm_core::stage4_settings::GLOBAL_SHARD, fields);
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let _ = send.send(Ok(()));
+            return Ok(Some((aliases, receive)));
+        }
         let bytes = serde_json::to_vec_pretty(&aliases)?;
         let path = self.path.with_file_name("workspace-identities.json");
         let save = if let Some(guard) = &self.guard {
@@ -1207,6 +1243,16 @@ pub(crate) fn load_iced_settings() -> IcedSettings {
 
 /// Read authority only: no migration, directory creation, lease or write-back.
 pub(crate) fn load_iced_settings_from(config: &Path) -> IcedSettings {
+    // Stage 4: once the agent holds this root's settings (handoff D), the
+    // file is historical and Live reads the agent's snapshot in memory.
+    if let Some(view) = gitterm_core::host_view::current(config) {
+        return serde_json::to_value(&*view.settings)
+            .and_then(serde_json::from_value)
+            .unwrap_or_else(|error| {
+                eprintln!("Read the agent's host settings: {error}; using Iced defaults");
+                IcedSettings::default()
+            });
+    }
     let path = config.join("settings.json");
     let result = (|| -> Result<IcedSettings> {
         let bytes = std::fs::read(&path)
@@ -1687,8 +1733,9 @@ mod preview_terminal_restore_test {
             assert_eq!(state.store.terminals.as_ref().unwrap()[0].id, 777);
             state.store.save(&state.dock.read(cx).dump(cx)).unwrap();
         });
+        let writer = cx.read(|cx| shell.read(cx).owner.read(cx).writer().unwrap());
         let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            serde_json::from_slice(&writer.read(&path).unwrap()).unwrap();
         assert_eq!(saved["terminal_sessions"][0]["id"], 777);
         assert_eq!(
             std::fs::read(source.join("workspaces.json")).unwrap(),
@@ -3261,6 +3308,106 @@ mod review_regressions {
             serde_json::from_slice(&std::fs::read(root.path().join("workspaces.json")).unwrap())
                 .unwrap();
         assert!(wire["workspaces"][0].get("identity_aliases").is_none());
+    }
+
+    /// Review fix 3: in Live a rename's alias is kept in the device's
+    /// `global` shard, so after a restart the renamed workspace keeps its
+    /// layout key: its tab hints, the UIDs of older bottom-terminal rows
+    /// (no `session_uid`) and the panes of its saved dock tree.
+    #[test]
+    fn live_rename_restart_keeps_layout_key_and_pane_hints() {
+        use crate::stage4_live::fake::{FakeAgent, live};
+        use gitterm_core::stage4_settings::GLOBAL_SHARD;
+        use gitterm_core::workspace_config::BottomTerminalConfig;
+        use gpui_component::dock::{DockAreaState, PanelInfo, PanelState};
+        use std::sync::Arc;
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        let gpui = root.path().join("gpui");
+        std::fs::create_dir_all(&gpui).unwrap();
+        let mut file = fixture(root.path());
+        file.workspaces[0].workspace_uid = Some("uid-1".into());
+        let agent = Arc::new(FakeAgent::default());
+        let first = live(agent.clone(), root.path(), &gpui, serde_json::json!({}));
+        first.start();
+        // The app's GPUI root writer, which keeps nothing past a restart.
+        let mut metadata = crate::preview::tests::guarded_store(&gpui);
+        metadata.presentation = Some(first.clone());
+        metadata.iced = Some(IcedCatalog::from_document(root.path(), file.clone()));
+        let mut current = file.workspaces[0].clone();
+        let key = metadata.layout_key(&current);
+        let hint = crate::layout::imported_tab_layout_id(&key, &current, 0);
+        let bottom = BottomTerminalConfig {
+            extra: Default::default(),
+            dir: "/fixture/home".into(),
+        };
+        let bottom_uid = crate::terminal_setup::bottom_terminal_uid(&key, 0, &bottom);
+        let shard = crate::stage4_live::workspace_shard(&current);
+        let pane = format!("session-{hint}");
+        let dock = DockAreaState {
+            version: Some(1),
+            center: PanelState {
+                panel_name: crate::pane::PANEL_NAME.into(),
+                children: vec![],
+                info: PanelInfo::panel(serde_json::json!(pane)),
+            },
+            ..Default::default()
+        };
+        crate::layout::LayoutStore::presented(gpui.join("layout.json"), first.clone(), shard)
+            .save_async(&dock)
+            .unwrap();
+        for name in ["Renamed", "Renamed again"] {
+            let (aliases, receipt) = metadata
+                .prepare_rename_alias(&current, name)
+                .unwrap()
+                .unwrap();
+            receipt.blocking_recv().unwrap().unwrap();
+            metadata.identity_aliases = aliases;
+            gitterm_core::workspace_config::rename_workspace(&mut current.name, name);
+            let mut renamed = file.clone();
+            renamed.workspaces[0] = current.clone();
+            metadata.iced = Some(IcedCatalog::from_document(root.path(), renamed));
+        }
+        assert_ne!(iced_layout_key(&current), key);
+        // Every change is sent once settled (250 ms).
+        let started = std::time::Instant::now();
+        while agent.applied.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let aliases = serde_json::json!(metadata.identity_aliases);
+        metadata.guard.as_ref().unwrap().drain().unwrap();
+        drop(metadata);
+        drop(first);
+
+        // Restart: a new connection reads the agent's presentation.
+        let second = live(agent.clone(), root.path(), &gpui, serde_json::json!({}));
+        let mut restarted = crate::preview::tests::guarded_store(&gpui);
+        restarted.presentation = Some(second.clone());
+        restarted.load().unwrap();
+        let restarted_key = restarted.layout_key(&current);
+        assert_eq!(restarted_key, key);
+        assert_eq!(
+            crate::layout::imported_tab_layout_id(&restarted_key, &current, 0),
+            hint
+        );
+        assert_eq!(
+            crate::terminal_setup::bottom_terminal_uid(&restarted_key, 0, &bottom),
+            bottom_uid
+        );
+        let restored = crate::layout::LayoutStore::presented(
+            gpui.join("layout.json"),
+            second,
+            crate::stage4_live::workspace_shard(&current),
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&restored.saved_document().unwrap().unwrap()).unwrap();
+        assert_eq!(saved["center"]["info"]["panel"], serde_json::json!(pane));
+        assert_eq!(
+            agent.shards.lock().unwrap()[GLOBAL_SHARD].1[IDENTITIES_FIELD],
+            aliases
+        );
+        assert!(!gpui.join("workspace-identities.json").exists());
     }
 
     #[test]

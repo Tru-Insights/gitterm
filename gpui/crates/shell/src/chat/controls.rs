@@ -219,10 +219,13 @@ impl ChatPane {
         {
             return;
         }
-        let Some(store) = cx
-            .try_global::<crate::workspace_config::LiveWorkspaces>()
-            .map(|store| store.0.clone())
-        else {
+        use gitterm_core::remote::protocol::v6::remember_chat_pick_request::Pick;
+        let pick = match change {
+            SettingChange::Model(model) => Pick::Model(model),
+            SettingChange::Effort(effort) => Pick::Effort(effort.unwrap_or_default()),
+            SettingChange::Mode(_) => return,
+        };
+        let Some(receipt) = crate::stage4_live::save_chat_pick(cx, pick) else {
             let view = self.view.clone();
             cx.defer(move |cx| {
                 view.update(cx, |view, cx| {
@@ -234,15 +237,10 @@ impl ChatPane {
             });
             return;
         };
-        let receipt = store.edit_settings(move |settings| match change {
-            SettingChange::Model(model) => settings.chat.remember_model(&model),
-            SettingChange::Effort(effort) => settings.chat.remember_effort(effort.as_deref()),
-            SettingChange::Mode(_) => {}
-        });
         cx.spawn(async move |pane, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { receipt.wait() })
+                .spawn(async move { receipt() })
                 .await;
             if let Err(error) = result {
                 let _ = pane.update(cx, |pane, cx| {
@@ -474,9 +472,13 @@ mod tests {
         cx.update(gpui_component::init);
         cx.background_executor.allow_parking();
         let (dir, preview) = super::super::tests::fixture();
-        std::fs::write(dir.path().join("settings.json"),br#"{"chat":{"default_model":"sonnet","default_effort":"high","remember_last":true},"future":{"keep":42}}"#).unwrap();
-        cx.update(|cx| {
+        let file = br#"{"chat":{"default_model":"sonnet","default_effort":"high","remember_last":true},"future":{"keep":42}}"#;
+        std::fs::write(dir.path().join("settings.json"), file).unwrap();
+        let live = cx.update(|cx| {
             install(dir.path(), cx);
+            // Stage 4: the chat pick is the agent's `chat.last` (a fake here).
+            let settings = serde_json::from_slice(file).unwrap();
+            crate::stage4_live::fake::install(dir.path(), &settings, cx).1
         });
         let (pane, cx) = cx.add_window_view(|window, cx| {
             ChatPane::new(
@@ -487,22 +489,48 @@ mod tests {
                 cx,
             )
         });
-        pane.update(cx,|pane,cx| {
-            let selected = pane.deferred_live.as_ref().unwrap().settings.borrow().clone();
-            assert_eq!(selected.model,"sonnet"); assert_eq!(selected.effort.as_deref(),Some("high"));
-            let iced = live_config(dir.path().into(),&selected,vec![],false);
-            assert!(iced.args().windows(2).any(|args| args == ["--model","sonnet"]));
-            pane.remember_choice(SettingChange::Model("opus".into()),cx);
-            pane.remember_choice(SettingChange::Effort(Some("max".into())),cx);
-            cx.global::<crate::workspace_config::LiveWorkspaces>().0.drain().wait().unwrap();
-            let settings = new_chat_selection(cx);
-            assert_eq!(settings.model,"opus"); assert_eq!(settings.effort.as_deref(),Some("max"));
-            let saved:serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
-            assert_eq!(saved["future"]["keep"],42);
-            let mut iced:gitterm_core::settings::ChatDefaults = serde_json::from_value(serde_json::json!({"default_model":"sonnet","default_effort":"high","remember_last":true})).unwrap();
-            iced.remember_model("opus"); iced.remember_effort(Some("max"));
-            assert_eq!(saved["chat"],serde_json::to_value(iced).unwrap());
+        pane.update(cx, |pane, cx| {
+            let selected = pane
+                .deferred_live
+                .as_ref()
+                .unwrap()
+                .settings
+                .borrow()
+                .clone();
+            assert_eq!(selected.model, "sonnet");
+            assert_eq!(selected.effort.as_deref(), Some("high"));
+            let iced = live_config(dir.path().into(), &selected, vec![], false);
+            assert!(
+                iced.args()
+                    .windows(2)
+                    .any(|args| args == ["--model", "sonnet"])
+            );
+            pane.remember_choice(SettingChange::Model("opus".into()), cx);
+            pane.remember_choice(SettingChange::Effort(Some("max".into())), cx);
         });
+        let mut iced:gitterm_core::settings::ChatDefaults = serde_json::from_value(serde_json::json!({"default_model":"sonnet","default_effort":"high","remember_last":true})).unwrap();
+        iced.remember_model("opus");
+        iced.remember_effort(Some("max"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while serde_json::to_value(&live.settings().chat).unwrap()
+            != serde_json::to_value(&iced).unwrap()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "chat pick did not reach the agent"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pane.update(cx, |_, cx| {
+            let settings = new_chat_selection(cx);
+            assert_eq!(settings.model, "opus");
+            assert_eq!(settings.effort.as_deref(), Some("max"));
+        });
+        assert_eq!(
+            std::fs::read(dir.path().join("settings.json")).unwrap(),
+            file
+        );
     }
     #[gpui::test]
     fn live_choose_checkout_changes_launch_cwd_and_same_v6_tab_fields(

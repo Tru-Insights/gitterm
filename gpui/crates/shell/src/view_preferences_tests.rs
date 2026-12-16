@@ -48,6 +48,8 @@ fn fixture<'a>(
     cx.update(|cx| {
         if let Some(store) = &desktop {
             cx.set_global(workspace_config::LiveWorkspaces(store.clone()));
+            // Stage 4: Live saves its settings to the agent (here a fake).
+            crate::stage4_live::fake::install(&v6, settings, cx);
         }
         theme::apply_settings(&iced, None, cx);
         cx.bind_keys(app_menus::key_bindings());
@@ -84,34 +86,50 @@ fn build(
     .unwrap()
 }
 
-fn saved(root: &Path, store: &DesktopStore, expected: &DesktopSettings) {
-    store.drain().wait().unwrap();
-    let bytes = std::fs::read_to_string(root.join("v6/settings.json")).unwrap();
-    assert!(bytes.contains(UNKNOWN), "unknown field bytes changed");
-    let mut actual: serde_json::Value = serde_json::from_str(&bytes).unwrap();
-    actual.as_object_mut().unwrap().remove("future");
-    // The same typed snapshot and writer Iced's handlers save.
-    let iced_dir = root.join("iced-expected");
-    gitterm_core::settings::save_to(&iced_dir, expected).unwrap();
-    let iced: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(iced_dir.join("settings.json")).unwrap()).unwrap();
-    assert_eq!(actual, iced);
+/// Stage 4: Live's saved settings are the agent's (host groups plus the
+/// device's `global` shard); `settings.json` is never written.
+fn saved(root: &Path, cx: &mut VisualTestContext, expected: &DesktopSettings) {
+    let before = std::fs::read(root.join("v6/settings.json")).unwrap();
+    let live = cx.read(|cx| cx.global::<crate::stage4_live::Stage4Live>().clone());
+    let expected = serde_json::to_value(expected).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        let actual = serde_json::to_value(&*live.settings()).unwrap();
+        if actual == expected {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent settings {actual} != {expected}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        before
+            .windows(UNKNOWN.len())
+            .any(|w| w == UNKNOWN.as_bytes())
+    );
+    assert_eq!(
+        std::fs::read(root.join("v6/settings.json")).unwrap(),
+        before
+    );
 }
 
 #[gpui::test]
 fn gap1_theme_menu_and_shortcut_save_iced_theme(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let mut expected = DesktopSettings::default();
-    let (root, store, shell, cx) = fixture(cx, true, &expected);
+    let (root, _store, shell, cx) = fixture(cx, true, &expected);
     cx.update(|window, cx| window.dispatch_action(Box::new(app_menus::ToggleTheme), cx));
     h2_tests::draw(cx);
     expected.theme = "light".into();
-    saved(root.path(), store.as_ref().unwrap(), &expected);
+    saved(root.path(), cx, &expected);
     cx.read(|cx| assert_eq!(Palette::current(cx), Palette::for_mode(false)));
     cx.simulate_keystrokes("cmd-shift-t");
     h2_tests::draw(cx);
     expected.theme = "dark".into();
-    saved(root.path(), store.as_ref().unwrap(), &expected);
+    saved(root.path(), cx, &expected);
     cx.read(|cx| assert!(shell.read(cx).owner.read(cx).error.is_none()));
 }
 
@@ -122,7 +140,7 @@ fn gap2_fonts_and_chat_width_are_global_v6_preferences(cx: &mut TestAppContext) 
         font_size: Some(18.),
         ..Default::default()
     };
-    let (root, store, shell, cx) = fixture(cx, true, &expected);
+    let (root, _store, shell, cx) = fixture(cx, true, &expected);
     shell.update(cx, |shell, cx| {
         shell.resize_font(true, 1., cx);
         shell.resize_font(false, -1., cx);
@@ -142,7 +160,7 @@ fn gap2_fonts_and_chat_width_are_global_v6_preferences(cx: &mut TestAppContext) 
     expected.terminal_font_size = 17.;
     expected.chat_font_size = 16.;
     expected.chat_width = gitterm_core::settings::ChatWidth::Wide;
-    saved(root.path(), store.as_ref().unwrap(), &expected);
+    saved(root.path(), cx, &expected);
     let iced = workspace_config::load_iced_settings_from(&root.path().join("v6"));
     cx.update(|window, cx| {
         theme::apply_settings(&iced, Some(window), cx);
@@ -165,7 +183,7 @@ fn gap2_fonts_and_chat_width_are_global_v6_preferences(cx: &mut TestAppContext) 
 fn gap3_sidebar_divider_restart_uses_iced_settings_over_stale_layout(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let mut expected = DesktopSettings::default();
-    let (root, store, shell, cx) = fixture(cx, true, &expected);
+    let (root, _store, shell, cx) = fixture(cx, true, &expected);
     let divider = cx.debug_bounds("sidebar-divider").unwrap().center();
     cx.simulate_mouse_down(divider, gpui::MouseButton::Left, gpui::Modifiers::none());
     let target = divider + gpui::point(px(115.), px(0.));
@@ -182,7 +200,7 @@ fn gap3_sidebar_divider_restart_uses_iced_settings_over_stale_layout(cx: &mut Te
         }
     });
     expected.sidebar_width = 475.;
-    saved(root.path(), store.as_ref().unwrap(), &expected);
+    saved(root.path(), cx, &expected);
     let iced = workspace_config::load_iced_settings_from(&root.path().join("v6"));
     let restored = cx.update(|window, cx| cx.new(|cx| build(root.path(), &iced, window, cx)));
     cx.read(|cx| {
@@ -206,7 +224,7 @@ fn gap3_sidebar_divider_restart_uses_iced_settings_over_stale_layout(cx: &mut Te
 fn gap4_bottom_expansion_and_height_follow_iced_globally(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let mut expected = DesktopSettings::default();
-    let (root, store, shell, cx) = fixture(cx, true, &expected);
+    let (root, _store, shell, cx) = fixture(cx, true, &expected);
     shell.update_in(cx, |shell, window, cx| {
         shell.update_regions(
             |r| {
@@ -228,7 +246,7 @@ fn gap4_bottom_expansion_and_height_follow_iced_globally(cx: &mut TestAppContext
     });
     expected.console_expanded = false;
     expected.console_height = 280.;
-    saved(root.path(), store.as_ref().unwrap(), &expected);
+    saved(root.path(), cx, &expected);
     let iced = workspace_config::load_iced_settings_from(&root.path().join("v6"));
     let restored = cx.update(|window, cx| cx.new(|cx| build(root.path(), &iced, window, cx)));
     cx.read(|cx| {
@@ -246,19 +264,19 @@ fn gap4_bottom_expansion_and_height_follow_iced_globally(cx: &mut TestAppContext
 fn gap5_mirroring_menu_and_bottom_use_the_same_iced_setting(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let mut expected = DesktopSettings::default();
-    let (root, store, shell, cx) = fixture(cx, true, &expected);
+    let (root, _store, shell, cx) = fixture(cx, true, &expected);
     cx.update(|window, cx| {
         window.dispatch_action(Box::new(app_menus::ToggleTerminalLogMirroring), cx)
     });
     h2_tests::draw(cx);
     expected.terminal_log_mirroring_enabled = true;
-    saved(root.path(), store.as_ref().unwrap(), &expected);
+    saved(root.path(), cx, &expected);
     cx.read(|cx| assert!(shell.read(cx).bottom.read(cx).input.mirroring));
     shell.update_in(cx, |shell, window, cx| {
         shell.bottom_outcome(bottom_panel::Outcome::ToggleMirroring, window, cx)
     });
     expected.terminal_log_mirroring_enabled = false;
-    saved(root.path(), store.as_ref().unwrap(), &expected);
+    saved(root.path(), cx, &expected);
     cx.read(|cx| assert!(!shell.read(cx).bottom.read(cx).input.mirroring));
 }
 
@@ -305,7 +323,7 @@ fn wait_for_logs(cx: &mut VisualTestContext, ready: impl Fn() -> bool) {
 #[gpui::test]
 fn terminal_log_mirroring_opt_in_publishes_opt_out_clears(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let (root, store, shell, cx) = fixture(cx, true, &Default::default());
+    let (root, _store, shell, cx) = fixture(cx, true, &Default::default());
     let log = log_host(root.path(), cx);
     let main = shell.update_in(cx, |shell, window, cx| {
         shell.select_session(1, window, cx);
@@ -403,16 +421,15 @@ fn terminal_log_mirroring_opt_in_publishes_opt_out_clears(cx: &mut TestAppContex
         log.files.try_read().unwrap()[&tab_id].content,
         "fixture document"
     );
-    saved(root.path(), store.as_ref().unwrap(), &Default::default());
+    saved(root.path(), cx, &Default::default());
     // A saved opt-in restarts publication without another toggle.
-    store
-        .as_ref()
-        .unwrap()
-        .edit_settings(|settings| {
+    let save = cx.update(|_, cx| {
+        crate::stage4_live::save_settings(cx, |settings| {
             settings.terminal_log_mirroring_enabled = true;
         })
-        .wait()
-        .unwrap();
+        .unwrap()
+    });
+    save().unwrap();
     let settings = workspace_config::load_iced_settings_from(&root.path().join("v6"));
     let _restored = cx.update(|window, cx| cx.new(|cx| build(root.path(), &settings, window, cx)));
     wait_for_logs(cx, || {
@@ -663,7 +680,7 @@ fn gap3_preview_divider_restart_retains_latest_local_width_without_v6_writes(
 fn gap3_sidebar_release_outside_window_saves_iced_width(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let mut expected = DesktopSettings::default();
-    let (root, store, _shell, cx) = fixture(cx, true, &expected);
+    let (root, _store, _shell, cx) = fixture(cx, true, &expected);
     let divider = cx.debug_bounds("sidebar-divider").unwrap().center();
     cx.simulate_mouse_down(divider, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.simulate_mouse_move(
@@ -675,7 +692,7 @@ fn gap3_sidebar_release_outside_window_saves_iced_width(cx: &mut TestAppContext)
         cx.update(|window, _| gpui::point(window.viewport_size().width + px(20.), px(20.)));
     cx.simulate_mouse_up(outside, gpui::MouseButton::Left, gpui::Modifiers::none());
     expected.sidebar_width = 400.;
-    saved(root.path(), store.as_ref().unwrap(), &expected);
+    saved(root.path(), cx, &expected);
 }
 
 /// Iced `view_bottom_panel` needs only console_expanded, even with no terminals.
@@ -687,7 +704,7 @@ fn tru274_item6_live_empty_bottom_panel_follows_shared_settings(cx: &mut TestApp
         console_height: 200.,
         ..Default::default()
     };
-    let (root, store, shell, cx) = fixture(cx, true, &settings);
+    let (root, _store, shell, cx) = fixture(cx, true, &settings);
     assert!(
         cx.debug_bounds("standalone-bottom-panel").is_some(),
         "fresh Live panel"
@@ -731,7 +748,7 @@ fn tru274_item6_live_empty_bottom_panel_follows_shared_settings(cx: &mut TestApp
     });
     let mut collapsed = settings;
     collapsed.console_expanded = false;
-    saved(root.path(), store.as_ref().unwrap(), &collapsed);
+    saved(root.path(), cx, &collapsed);
     assert_eq!(
         bottom_panel::EMPTY_MESSAGE,
         "Press + for a terminal, or ▶ to run a repo's command"

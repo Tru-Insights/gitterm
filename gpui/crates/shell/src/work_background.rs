@@ -2,7 +2,7 @@
 use gitterm_core::{issues, work::summary::Focus, work_notes};
 use gpui::{App, Global};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -21,8 +21,6 @@ pub(crate) struct LiveWork {
     notes_writing: Arc<Mutex<()>>,
     writer: Option<Arc<work_notes::NotesWriter>>,
     issues: Arc<Mutex<Issues>>,
-    focus_serial: Arc<Mutex<()>>,
-    focus_pending: Arc<Mutex<VecDeque<(PathBuf, Focus)>>>,
     stopped: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
 }
@@ -70,8 +68,6 @@ impl LiveWork {
             notes_serial: Default::default(),
             notes_writing: Default::default(),
             issues: Arc::new(Mutex::new(Issues::load(root, chrono::Utc::now()))),
-            focus_serial: Default::default(),
-            focus_pending: Default::default(),
             stopped: Default::default(),
             wake: Default::default(),
         };
@@ -117,7 +113,6 @@ impl LiveWork {
             .notes_writing
             .lock()
             .map_err(|_| anyhow::anyhow!("work notes lock poisoned"))?;
-        self.flush_focus().map_err(anyhow::Error::msg)?;
         self.issues
             .lock()
             .map_err(|_| anyhow::anyhow!("issue titles lock poisoned"))?
@@ -180,27 +175,6 @@ impl LiveWork {
         {
             notes.request_commit();
             self.wake.notify_one();
-        }
-    }
-    pub fn queue_focus(&self, folder: PathBuf, focus: Focus) {
-        if let Ok(mut pending) = crate::lock(&self.focus_pending, "Queue Work focus") {
-            pending.push_back((folder, focus));
-        }
-    }
-    pub fn flush_focus(&self) -> Result<(), String> {
-        let _serial = self
-            .focus_serial
-            .lock()
-            .map_err(|_| "focus writes lock poisoned")?;
-        loop {
-            let Some((folder, focus)) = crate::lock(&self.focus_pending, "Flush Work focus")?
-                .front()
-                .cloned()
-            else {
-                return Ok(());
-            };
-            save_focus(&self.root, &folder, &focus)?;
-            crate::lock(&self.focus_pending, "Flush Work focus")?.pop_front();
         }
     }
     pub fn poll_issues(&self, keys: Vec<String>) -> Result<(), String> {
@@ -372,6 +346,58 @@ impl FocusPicks {
         }
     }
 }
+/// Stage 4 (F1): the device's focus picks, in its `global` shard by
+/// workspace UID (handoff D resolved the folder keys to UIDs). A workspace
+/// without a UID has no saved pick.
+pub(crate) fn shard_focus(live: &crate::stage4_live::Stage4Live, uid: Option<&str>) -> Focus {
+    let pick = uid.and_then(|uid| {
+        live.shard(gitterm_core::stage4_settings::GLOBAL_SHARD)?
+            .get(FOCUS_FIELD)?
+            .get(uid)
+            .cloned()
+    });
+    match pick.map(serde_json::from_value::<PersistedFocus>) {
+        Some(Ok(PersistedFocus::All)) => Focus::AllRecent,
+        Some(Ok(PersistedFocus::Coordinator(id))) => Focus::Coordinator(id),
+        Some(Err(error)) => {
+            eprintln!("[workspace-overview] ignoring unreadable focus pick: {error}");
+            Focus::Latest
+        }
+        None => Focus::Latest,
+    }
+}
+/// Stage 4 (F1): save a focus pick to the device's `global` shard.
+pub(crate) fn stage_focus(live: &crate::stage4_live::Stage4Live, uid: &str, focus: &Focus) {
+    let mut picks = live
+        .shard(gitterm_core::stage4_settings::GLOBAL_SHARD)
+        .and_then(|mut global| global.remove(FOCUS_FIELD))
+        .and_then(|picks| match picks {
+            serde_json::Value::Object(picks) => Some(picks),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let pick = match focus {
+        Focus::Latest => None,
+        Focus::AllRecent => Some(PersistedFocus::All),
+        Focus::Coordinator(id) => Some(PersistedFocus::Coordinator(id.clone())),
+    };
+    match pick.map(serde_json::to_value) {
+        Some(Ok(value)) => {
+            picks.insert(uid.to_owned(), value);
+        }
+        Some(Err(error)) => {
+            eprintln!("[workspace-overview] focus pick not saved: {error}");
+            return;
+        }
+        None => {
+            picks.remove(uid);
+        }
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert(FOCUS_FIELD.into(), serde_json::Value::Object(picks));
+    live.stage_presentation(gitterm_core::stage4_settings::GLOBAL_SHARD, fields);
+}
+const FOCUS_FIELD: &str = "overview_focus";
 pub(crate) fn load_focus(root: &Path, folder: &Path) -> Focus {
     match FocusPicks::load(root)
         .0
@@ -381,30 +407,6 @@ pub(crate) fn load_focus(root: &Path, folder: &Path) -> Focus {
         Some(PersistedFocus::Coordinator(id)) => Focus::Coordinator(id.clone()),
         None => Focus::Latest,
     }
-}
-pub(crate) fn save_focus(root: &Path, folder: &Path, focus: &Focus) -> Result<(), String> {
-    // Different sidebars may finish their writes together; don't lose a pick.
-    static WRITER: Mutex<()> = Mutex::new(());
-    let _serial = WRITER.lock().map_err(|_| "focus picks lock poisoned")?;
-    let mut picks = FocusPicks::load(root);
-    let key = folder.to_string_lossy().into_owned();
-    match focus {
-        Focus::Latest => {
-            picks.0.remove(&key);
-        }
-        Focus::AllRecent => {
-            picks.0.insert(key, PersistedFocus::All);
-        }
-        Focus::Coordinator(id) => {
-            picks.0.insert(key, PersistedFocus::Coordinator(id.clone()));
-        }
-    }
-    std::fs::create_dir_all(root)
-        .map_err(|e| format!("create focus picks directory {}: {e}", root.display()))?;
-    gitterm_core::merge_plan::write_atomically(
-        &root.join("overview-focus.json"),
-        &serde_json::to_vec_pretty(&picks).map_err(|e| e.to_string())?,
-    )
 }
 
 impl crate::Shell {
@@ -462,7 +464,7 @@ pub(crate) mod tests {
         job.join().unwrap();
     }
     #[test]
-    fn shutdown_saves_focus_and_dirty_titles_without_waiting_for_periodic_notes() {
+    fn shutdown_saves_dirty_titles_without_waiting_for_periodic_notes() {
         let root = tempfile::tempdir().unwrap();
         let notes = root.path().join("Work");
         std::fs::create_dir(&notes).unwrap();
@@ -481,8 +483,6 @@ pub(crate) mod tests {
                 dirty: true,
                 ..Default::default()
             })),
-            focus_serial: Default::default(),
-            focus_pending: Default::default(),
             stopped: Default::default(),
             wake: Default::default(),
         };
@@ -504,8 +504,6 @@ pub(crate) mod tests {
         job.join().unwrap();
         // A periodic push can hold this mutex for its whole network timeout.
         let in_flight = work.notes_serial.lock().unwrap();
-        let folder = PathBuf::from("/placeholder/work");
-        work.queue_focus(folder.clone(), Focus::AllRecent);
         let started = Instant::now();
         work.finish().unwrap();
         eprintln!(
@@ -513,7 +511,7 @@ pub(crate) mod tests {
             started.elapsed()
         );
         assert!(work.stopped.load(Ordering::SeqCst));
-        assert_eq!(load_focus(root.path(), &folder), Focus::AllRecent);
+        assert!(!root.path().join("overview-focus.json").exists());
         assert_eq!(
             issues::IssueTitlesFile::load(&issues::IssueTitlesFile::path_in(root.path())),
             cache
@@ -587,8 +585,6 @@ esac
             notes_serial: Default::default(),
             notes_writing: Default::default(),
             issues: Default::default(),
-            focus_serial: Default::default(),
-            focus_pending: Default::default(),
             stopped: Default::default(),
             wake: Default::default(),
         }
@@ -649,8 +645,6 @@ esac
                     notes_serial: Default::default(),
                     notes_writing: Default::default(),
                     issues: Default::default(),
-                    focus_serial: Default::default(),
-                    focus_pending: Default::default(),
                     stopped: Default::default(),
                     wake: Default::default(),
                 };
@@ -741,35 +735,27 @@ esac
             },
         );
     }
+    /// Preview reads Iced's focus picks (read-only; Live uses the shard).
     #[test]
-    fn ev287_focus_roundtrips_iced_bytes_and_clears_latest() {
+    fn ev287_focus_reads_iced_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let folder = Path::new("/fixture/work");
-        save_focus(
-            temp.path(),
-            folder,
-            &Focus::Coordinator("example-chat".into()),
+        assert_eq!(load_focus(temp.path(), folder), Focus::Latest);
+        std::fs::write(
+            temp.path().join("overview-focus.json"),
+            b"{\n  \"/fixture/work\": {\n    \"coordinator\": \"example-chat\"\n  }\n}",
         )
         .unwrap();
-        assert_eq!(
-            std::fs::read(temp.path().join("overview-focus.json")).unwrap(),
-            b"{\n  \"/fixture/work\": {\n    \"coordinator\": \"example-chat\"\n  }\n}"
-        );
         assert_eq!(
             load_focus(temp.path(), folder),
             Focus::Coordinator("example-chat".into())
         );
-        save_focus(temp.path(), folder, &Focus::AllRecent).unwrap();
-        assert_eq!(
-            std::fs::read(temp.path().join("overview-focus.json")).unwrap(),
-            b"{\n  \"/fixture/work\": \"all\"\n}"
-        );
-        save_focus(temp.path(), folder, &Focus::Latest).unwrap();
-        assert_eq!(
-            std::fs::read(temp.path().join("overview-focus.json")).unwrap(),
-            b"{}"
-        );
-        assert_eq!(load_focus(temp.path(), folder), Focus::Latest);
+        std::fs::write(
+            temp.path().join("overview-focus.json"),
+            b"{\"/fixture/work\": \"all\"}",
+        )
+        .unwrap();
+        assert_eq!(load_focus(temp.path(), folder), Focus::AllRecent);
     }
 }
 

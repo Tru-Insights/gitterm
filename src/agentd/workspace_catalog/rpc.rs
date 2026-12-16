@@ -79,7 +79,15 @@ struct LegacyWriters {
 
 impl LegacyWriters {
     async fn refresh(state: Arc<Mutex<Self>>, source: &Path) -> Result<(), String> {
-        let pids = crate::iced_retirement::legacy_writer_pids(source).await?;
+        let pids: Vec<u32> = crate::iced_retirement::legacy_writer_pids(source)
+            .await?
+            .into_iter()
+            // From Stage 4 handoff D the agent itself fences the desktop
+            // root with this lock; it is never a legacy writer.
+            .filter(|pid| {
+                *pid != std::process::id() || !crate::agentd::state_handoff::agent_fences(source)
+            })
+            .collect();
         if pids.is_empty() {
             state.lock().unwrap().holders.clear();
             return Ok(());

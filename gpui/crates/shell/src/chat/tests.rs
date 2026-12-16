@@ -828,7 +828,7 @@ fn preview_history_roundtrips_in_guarded_catalog_and_invalid_metadata_preserves_
     };
     store.chats.push(chat);
     store.save(&[]).unwrap();
-    let mut loaded = crate::workspace_config::WorkspaceStore::guarded(writer);
+    let mut loaded = crate::workspace_config::WorkspaceStore::guarded(writer.clone());
     loaded.load().unwrap();
     assert_eq!(loaded.chats.len(), 1);
     assert_eq!(loaded.chats[0].session_id.as_deref(), Some("new-id-only"));
@@ -836,13 +836,17 @@ fn preview_history_roundtrips_in_guarded_catalog_and_invalid_metadata_preserves_
     assert_eq!(loaded.chats[0].provider, preview.provider());
     let path = preview.root().join("local-workspaces.json");
     let mut invalid: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        serde_json::from_slice(&writer.read(&path).unwrap()).unwrap();
     invalid["preview_chats"][0]["cwd"] = serde_json::json!("relative");
     let bytes = serde_json::to_vec(&invalid).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
+    writer.replace_layout(&path, &bytes).unwrap();
     assert!(loaded.load().is_err());
     assert!(loaded.save(&[]).is_err());
-    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert_eq!(writer.read(&path).unwrap(), bytes);
+    assert!(
+        !path.exists(),
+        "Stage 4: the Preview catalog stays in memory"
+    );
 }
 
 #[test]

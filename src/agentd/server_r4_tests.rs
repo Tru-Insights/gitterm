@@ -169,6 +169,10 @@ for line in sys.stdin:
         workspace_config_root: Some(config.clone()),
         #[cfg(target_os = "macos")]
         catalog: None,
+        #[cfg(target_os = "macos")]
+        stage4_floor: None,
+        #[cfg(target_os = "macos")]
+        stage4: None,
         task_status: Arc::default(),
         preview_session: None,
         desktop: None,

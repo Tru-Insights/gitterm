@@ -241,31 +241,41 @@ fn w6b_bg88_focus_gap_over_five_minutes_resets_poll() {
     assert!(!history.focused(now + std::time::Duration::from_secs(300)));
     assert!(history.focused(now + std::time::Duration::from_secs(601)));
 }
+/// EV84, Stage 4: a view-preference save reaches the agent as the same
+/// typed settings Iced's writer saves; `settings.json` is not written.
 #[gpui::test]
-fn w6b_ev84_settings_save_matches_iced_writer_bytes(cx: &mut TestAppContext) {
+fn w6b_ev84_settings_save_reaches_the_agent(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = h5_tests::fixture(cx);
     let source = root.path().join("iced");
-    let expected = root.path().join("iced-writer");
     let mut settings = gitterm_core::settings::DesktopSettings::default();
     gitterm_core::settings::save_to(&source, &settings).unwrap();
+    let file = std::fs::read(source.join("settings.json")).unwrap();
     let desktop = gitterm_core::desktop_store::DesktopStore::open(&source).unwrap();
-    cx.update(|_, cx| cx.set_global(workspace_config::LiveWorkspaces(desktop.clone())));
+    let live = cx.update(|_, cx| {
+        cx.set_global(workspace_config::LiveWorkspaces(desktop));
+        crate::stage4_live::fake::install(&source, &settings, cx).1
+    });
     shell.update(cx, |shell, cx| {
         shell.save_view_preferences(|settings| settings.theme = "light".into(), cx)
     });
     draw(cx);
-    desktop.drain().wait().unwrap();
     settings.theme = "light".into();
     settings.font_size = None;
     let fonts = cx.read(theme::font_sizes);
     settings.ui_font_size = fonts.ui;
     settings.terminal_font_size = fonts.terminal;
-    gitterm_core::settings::save_to(&expected, &settings).unwrap();
-    assert_eq!(
-        std::fs::read(source.join("settings.json")).unwrap(),
-        std::fs::read(expected.join("settings.json")).unwrap()
-    );
+    let expected = serde_json::to_value(&settings).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while serde_json::to_value(&*live.settings()).unwrap() != expected {
+        assert!(
+            Instant::now() < deadline,
+            "settings did not reach the agent"
+        );
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(source.join("settings.json")).unwrap(), file);
 }
 
 #[gpui::test]

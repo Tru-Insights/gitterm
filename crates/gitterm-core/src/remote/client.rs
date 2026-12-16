@@ -474,6 +474,18 @@ impl RemoteAgentBackend {
                     .parse()
                     .expect("PID is valid ASCII metadata"),
             );
+            // Name the Stage 4 stores this build has cut over to; the agent
+            // refuses a local desktop that misses an active one.
+            request.metadata_mut().insert(
+                crate::stage4::REQUEST_CAPABILITY,
+                tonic::metadata::MetadataValue::from_static(crate::stage4::REQUEST_VERSION),
+            );
+            request.metadata_mut().insert(
+                crate::stage4::STORES_HEADER,
+                crate::stage4::stores_header_value(crate::stage4::CLIENT_STORES)
+                    .parse()
+                    .expect("handoff names are valid ASCII metadata"),
+            );
         }
 
         let response = client
@@ -1426,6 +1438,8 @@ impl RemoteAgentBackend {
         self.authorize(&mut request)?;
         let channel = connect_channel(&self.config.endpoint).await?;
         let response = match GitTermAgentClient::new(channel)
+            // Claude timelines can exceed tonic's default 4 MiB response limit.
+            .max_decoding_message_size(usize::MAX)
             .claude_chat_history(request)
             .await
         {
