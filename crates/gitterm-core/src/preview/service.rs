@@ -397,6 +397,22 @@ impl ServiceContext {
     pub fn is_preview(&self) -> bool {
         !matches!(self.mode, Mode::Production)
     }
+
+    #[cfg(feature = "agent-host")]
+    pub(crate) fn fixture_roots(&self) -> &[PathBuf] {
+        match &self.mode {
+            Mode::FixtureLaunch { fixtures, .. } => fixtures,
+            Mode::Preview(_) | Mode::Production => &[],
+        }
+    }
+
+    #[cfg(feature = "agent-host")]
+    pub(crate) fn preview_scope(&self) -> Option<Arc<Preview>> {
+        match &self.mode {
+            Mode::Preview(preview) | Mode::FixtureLaunch { preview, .. } => Some(preview.clone()),
+            Mode::Production => None,
+        }
+    }
     pub fn state_root(&self) -> &Path {
         &self.root
     }

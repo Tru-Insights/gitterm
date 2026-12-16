@@ -97,6 +97,8 @@ pub(crate) type TerminalSpecHook =
 mod agent;
 #[path = "task_host_mirror.rs"]
 mod mirror;
+#[path = "task_host_preview.rs"]
+mod preview_child;
 
 #[path = "task_host_delegate.rs"]
 mod delegate;
@@ -533,10 +535,51 @@ impl TaskHostOwner {
         cx: &mut App,
     ) -> Result<Entity<Self>> {
         let startup = mirror::Startup {
-            decision: mirror::Decision::ReadOnly("Tasks require an isolated Preview agent".into()),
+            ephemeral: true,
+            decision: mirror::Decision::ReadOnly("Starting the Preview task agent".into()),
             ..Default::default()
         };
-        Self::start_with(config, Vec::new(), Some(lock), None, startup, cx)
+        let roots = config.roots.clone();
+        let source = config.iced_config.clone();
+        let owner = Self::start_with(config, Vec::new(), Some(lock), None, startup, cx)?;
+        if crate::safe_mode::active(cx) {
+            owner.update(cx, |owner, cx| {
+                owner.raise("Preview tasks are disabled in Safe Mode".into(), cx)
+            });
+            return Ok(owner);
+        }
+        let (supervisor, shutdown) = std::sync::mpsc::sync_channel(1);
+        cx.global::<crate::lifetime::Barrier>()
+            .register("preview-task-agent", move || match shutdown.recv() {
+                Ok(child) => preview_child::Child::finish(child),
+                Err(_) => Ok(()),
+            });
+        owner.update(cx, |_, cx| {
+            cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                let started = cx
+                    .background_spawn(async move {
+                        let (child, agent) = preview_child::start(&roots, &source)?;
+                        supervisor
+                            .send(child)
+                            .map_err(|_| anyhow::anyhow!("Preview is closing"))?;
+                        Ok::<_, anyhow::Error>(agent)
+                    })
+                    .await;
+                _ = owner.update(cx, |owner, cx| match started {
+                    Ok(agent) if !owner.is_shut_down() => {
+                        let link = Arc::new(crate::local_agent::PreviewTaskLink(agent));
+                        owner.mirror = mirror::Decision::Mirror(link).into_mirror();
+                        owner._mirror_poll = owner.start_mirror_poll(None, cx);
+                    }
+                    Err(error) if !owner.is_shut_down() => {
+                        owner.raise(format!("Preview tasks: {error:#}"), cx)
+                    }
+                    _ => {}
+                });
+            })
+            .detach();
+        });
+        Ok(owner)
     }
 
     pub(crate) fn start_live(
@@ -708,7 +751,10 @@ impl TaskHostOwner {
                 }
                 None => Arc::new(HostLock::acquire(roots.root())?),
             };
-            let (store, stamp) = if cfg!(test) && task_read_only {
+            #[cfg(not(test))]
+            let (store, stamp) = (TaskStore::empty_read_only(), None);
+            #[cfg(test)]
+            let (store, stamp) = if task_read_only {
                 (TaskStore::empty_read_only(), None)
             } else {
                 seed_copy(&roots, &iced_tasks)?

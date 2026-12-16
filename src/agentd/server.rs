@@ -35,8 +35,12 @@ use crate::harness::{HarnessCommand, HarnessEvent};
 pub(super) use gitterm_core::remote::phone::agent_host::canonical_dir;
 use gitterm_core::remote::phone::agent_host::workspace_cwd;
 
+#[cfg(unix)]
+mod preview_tasks;
 #[path = "worker_summaries.rs"]
 mod worker_summaries;
+#[cfg(unix)]
+pub use preview_tasks::serve as serve_preview_tasks;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 

@@ -421,7 +421,9 @@ impl TaskHostOwner {
                 for uid in self.agent.registrations.keys() {
                     self.host.issue_caller(uid);
                 }
-                if let (Some(binding), Some(commands)) = (&self.agent.binding, &self.agent.commands)
+                if self.is_live()
+                    && let (Some(binding), Some(commands)) =
+                        (&self.agent.binding, &self.agent.commands)
                 {
                     cx.set_global(crate::local_agent::Access::linked(
                         binding.clone(),

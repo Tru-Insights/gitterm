@@ -209,6 +209,11 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         task_store_root: &std::path::Path,
         default_worktree_root: std::path::PathBuf,
     ) -> Self {
+        let effects = EffectsState {
+            preview: host.services().preview_scope(),
+            fixtures: host.services().fixture_roots().to_vec(),
+            ..Default::default()
+        };
         Self {
             task_store_root: task_store_root.into(),
             default_worktree_root,
@@ -216,7 +221,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             terminals,
             sink,
             callers,
-            effects: EffectsState::default(),
+            effects,
             workers: WorkersState::default(),
             delivery: DeliveryState::default(),
         }

@@ -835,6 +835,16 @@ real agent root, desktop root or `browser-profile`. The preview-scoped
 executor roots (`runs.rs:535,586`, `effects.rs:806-814`) become that agent's
 roots.
 
+Slice 4 keeps the existing Preview write policy. GPUI copies the readable
+legacy task seed into a fresh scratch directory and connects to the child
+using its owner token. The child's RPCs are limited to Preview task access.
+Task creation is exercised against an explicitly marked disposable checkout
+inside the scratch root. Plain Preview keeps imported tasks inert, and the
+child skips production PR polling, worker recovery and delivery. It watches
+one parent pipe for exit. Startup and task seed I/O run off the GPUI thread,
+and the task projection uses the existing revision stream. Starting or
+closing this one child adds no per-pane or per-chat-event work.
+
 Tests:
 
 - `preview_runs_isolated_agent`: Preview with `GITTERM_V6_CONFIG_DIR` pointing

@@ -334,7 +334,26 @@ impl AgentTaskHost {
         sessions: Arc<SessionManager>,
         local: &Arc<LocalHost>,
     ) -> Result<Arc<Self>, TaskHostStartError> {
-        Self::start_with_roots(root, agent_root, root, root, sessions, local)
+        Self::start_with_roots(root, agent_root, root, root, sessions, local, None)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn start_preview(
+        desktop_root: &Path,
+        agent_root: &Path,
+        sessions: Arc<SessionManager>,
+        local: &Arc<LocalHost>,
+        services: ServiceContext,
+    ) -> Result<Arc<Self>, TaskHostStartError> {
+        Self::start_with_roots(
+            desktop_root,
+            agent_root,
+            agent_root,
+            agent_root,
+            sessions,
+            local,
+            Some(services),
+        )
     }
 
     fn start_with_roots(
@@ -344,8 +363,18 @@ impl AgentTaskHost {
         browser_root: &Path,
         sessions: Arc<SessionManager>,
         local: &Arc<LocalHost>,
+        preview_services: Option<ServiceContext>,
     ) -> Result<Arc<Self>, TaskHostStartError> {
+        let preview = preview_services.is_some();
         let prepare_listeners = || {
+            use gitterm_core::loopback::{ListenerBind, ListenerReservation};
+            if preview {
+                let reserve = || {
+                    ListenerReservation::reserve(ListenerBind::LoopbackEphemeral)
+                        .map_err(|error| TaskHostStartError::McpStartup(error.to_string()))
+                };
+                return Ok((reserve()?, reserve()?));
+            }
             let config =
                 super::config::AgentConfigFile::load_from_path(&agent_root.join("config.json"))
                     .map_err(TaskHostStartError::McpStartup)?
@@ -379,7 +408,13 @@ impl AgentTaskHost {
             Ok((bind("task", binds.0)?, bind("browser", binds.1)?))
         };
         let (mut lock, mut store, (task_listener, browser_listener)) =
-            TaskLeases::open(root, agent_root, prepare_listeners, refuse_live_launches)?;
+            TaskLeases::open(root, agent_root, prepare_listeners, |store, active| {
+                if preview {
+                    Ok(())
+                } else {
+                    refuse_live_launches(store, active)
+                }
+            })?;
         let recovery_notice = lock.recovery_notice.take();
         let task_store_path = store.path().to_path_buf();
         let wire_store_path = task_store_path
@@ -388,8 +423,11 @@ impl AgentTaskHost {
             .to_owned();
         let tokens = super::mcp_credentials::Tokens::load_or_create(agent_root)
             .map_err(TaskHostStartError::McpStartup)?;
-        let services = ServiceContext::production(root, format!("agent-{}", std::process::id()))
-            .map_err(|e| e.to_string())?;
+        let services = match preview_services {
+            Some(services) => services,
+            None => ServiceContext::production(root, format!("agent-{}", std::process::id()))
+                .map_err(|e| e.to_string())?,
+        };
         let (commands, mut input) = command_channel();
         let token = tokens.task;
         let task_bind_error = task_listener.error().map(str::to_owned);
@@ -426,25 +464,34 @@ impl AgentTaskHost {
         #[cfg(test)]
         let terminals = AgentWorkerTerminals::new(sessions);
         #[cfg(not(test))]
-        let terminals = AgentWorkerTerminals::with_guard(sessions, agent_root)?;
-        let checks = store
-            .worker_recovery_targets()
-            .into_iter()
-            .map(|target| RecoveryCheck::new(target, true))
-            .collect();
+        let terminals = if preview {
+            AgentWorkerTerminals::new(sessions)
+        } else {
+            AgentWorkerTerminals::with_guard(sessions, agent_root)?
+        };
         let mut recovery = RecoverySchedule::default();
-        let pending = worker_recovery::reconcile(&mut store, checks, &receipt_root, &lock, true)?;
-        let now = Instant::now();
-        for check in pending {
-            recovery.retry(now, check, Duration::ZERO);
+        if !preview {
+            let checks = store
+                .worker_recovery_targets()
+                .into_iter()
+                .map(|target| RecoveryCheck::new(target, true))
+                .collect();
+            let pending =
+                worker_recovery::reconcile(&mut store, checks, &receipt_root, &lock, true)?;
+            let now = Instant::now();
+            for check in pending {
+                recovery.retry(now, check, Duration::ZERO);
+            }
+            if let Err(error) = super::worker_recovery::sweep_orphan_receipts(&store, &receipt_root)
+            {
+                eprintln!("[agent] sweep worker receipts: {error}");
+            }
         }
-        if let Err(error) = super::worker_recovery::sweep_orphan_receipts(&store, &receipt_root) {
-            eprintln!("[agent] sweep worker receipts: {error}");
-        }
-        let queue = if store
-            .tasks()
-            .iter()
-            .any(|task| task.lifecycle == gitterm_core::tasks::TaskLifecycle::Queued)
+        let queue = if !preview
+            && store
+                .tasks()
+                .iter()
+                .any(|task| task.lifecycle == gitterm_core::tasks::TaskLifecycle::Queued)
         {
             let settings = super::task_executor::read_settings(root)?;
             gitterm_core::task_host::restore_task_launch_queue(&mut store, &settings.agent_presets)
@@ -469,7 +516,9 @@ impl AgentTaskHost {
             lock.destination().root(),
             root.join("worktrees"),
         );
-        executor.initialize_workers()?;
+        if !preview {
+            executor.initialize_workers()?;
+        }
         #[cfg(not(test))]
         let pr_client: gitterm_core::work::pr_watch::ClientFactory =
             Arc::new(|| Ok(Box::new(gitterm_core::work::pr_live::Gh::new()?)));
@@ -608,6 +657,14 @@ impl AgentTaskHost {
                 tokio::select! {
                     envelope = input.recv() => {
                         let Some(envelope) = envelope else { break };
+                        if preview && !matches!(envelope.operation, TaskControlOperation::Create(_)) {
+                            use gitterm_core::preview::service::{classify_operation, preview_notice, Access};
+                            let class = classify_operation(&envelope.operation);
+                            if class.access != Access::Read {
+                                envelope.reply.send(Err(preview_notice(class.label)));
+                                continue;
+                            }
+                        }
                         let mut exec = executor.lock().await;
                         super::task_executor::dispatch(&mut exec, envelope, &inputs, &mut runs).await;
                     }
@@ -647,7 +704,7 @@ impl AgentTaskHost {
                             }
                         }
                     }
-                    Some(state) = event_rx.recv() => {
+                    Some(state) = event_rx.recv(), if !preview => {
                         let mut exec = executor.lock().await;
                         super::task_executor::chat_state(&mut exec, state).await;
                     }
@@ -663,7 +720,7 @@ impl AgentTaskHost {
                         let mut exec = executor.lock().await;
                         cleanups.finish(&mut exec, event, false);
                     }
-                    _ = tick.tick() => {
+                    _ = tick.tick(), if !preview => {
                         let mut exec = executor.lock().await;
                         super::task_executor::tick(&mut exec, &inputs, &mut runs).await;
                         for target in exec.take_worker_guard_rechecks() {
@@ -683,7 +740,7 @@ impl AgentTaskHost {
                         recovery_job = None;
                         recovery.finish_background(&executor, &receipt_root, &lock, result).await;
                     }
-                    _ = delivery.tick() => {
+                    _ = delivery.tick(), if !preview => {
                         let mut exec = executor.lock().await;
                         super::task_executor::deliver(&mut exec, &inputs).await;
                     }
@@ -762,6 +819,9 @@ impl AgentTaskHost {
         let legacy_prs = owner.legacy_prs.clone();
         let settings_root = root.to_path_buf();
         let pr_watch = tokio::spawn(async move {
+            if preview {
+                return Ok(());
+            }
             let result = super::pr_watch::run(
                 prs,
                 pr_local,
@@ -1584,6 +1644,7 @@ mod tests {
             browser.path(),
             Arc::new(SessionManager::default()),
             &local,
+            None,
         )
         .unwrap();
 
