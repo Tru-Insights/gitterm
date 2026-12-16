@@ -351,7 +351,11 @@ pub(crate) fn connect(
         // it; another root needs the owner's confirmation), so the app
         // offers it whenever P is not active. Nothing of this app writes
         // while it runs (nothing is mounted).
-        if !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
+        let needs_work_transfer = session.has_capability(stage4::STAGE6_TRANSFER_CAPABILITY)
+            && (!session.has_capability(stage4::WORK_DATA_MOVED_CAPABILITY)
+                || !session.has_capability(stage4::BROWSER_DATA_MOVED_CAPABILITY));
+        if needs_work_transfer
+            || !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
             || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)
         {
             session
@@ -419,7 +423,7 @@ impl MovingSettings {
             return;
         }
         self.running = true;
-        self.message = "Moving this Mac's settings to its agent…".into();
+        self.message = "Moving this Mac's settings, PR and chat data to its agent…".into();
         let source = self.source.clone();
         let task = cx
             .background_executor()

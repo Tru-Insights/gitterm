@@ -44,6 +44,18 @@ impl SessionStores {
             .as_ref()
             .is_some_and(|named| stage4::missing(active, named).is_empty())
     }
+
+    pub(crate) fn legacy_task_link(metadata: &MetadataMap) -> Self {
+        let stores = Self::default();
+        stores.note(metadata);
+        stores
+            .0
+            .lock()
+            .expect("session stores poisoned")
+            .get_or_insert_with(BTreeSet::new)
+            .extend(stage4::HANDOFFS.iter().map(|name| (*name).to_owned()));
+        stores
+    }
 }
 
 impl Stage4Floor {
@@ -110,6 +122,12 @@ impl Stage4Floor {
         check_named(&self.active(), &named)
     }
 
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn check_task_link(&self, stores: &SessionStores) -> Result<(), Status> {
+        let names = stores.0.lock().expect("session stores poisoned");
+        check_named(&self.active(), names.as_ref().unwrap_or(&BTreeSet::new()))
+    }
+
     /// Add `handoff` to the floor file, then to memory, then end every open
     /// local-owner session that does not name it. New handshakes are
     /// refused from the memory update on, so an ended session cannot come
@@ -119,12 +137,22 @@ impl Stage4Floor {
     /// `.task-host.lock`, so D cannot fence while it runs, and P's sources
     /// are fenced by the requesting GPUI's own lifetime lock.
     pub fn raise(&self, lock: &StateLock, handoff: &str) -> Result<(), HandoffError> {
+        self.raise_all(lock, &[handoff])
+    }
+
+    pub(crate) fn raise_all(
+        &self,
+        lock: &StateLock,
+        handoffs: &[&str],
+    ) -> Result<(), HandoffError> {
         let mut guard = self.active.write().expect("stage 4 floor poisoned");
         let mut active = guard
             .as_ref()
             .map_err(|error| HandoffError::Invalid(format!("stage 4 floor unreadable: {error}")))?
             .clone();
-        if !active.insert(handoff.to_owned()) {
+        let previous = active.len();
+        active.extend(handoffs.iter().map(|handoff| (*handoff).to_owned()));
+        if active.len() == previous {
             return Ok(());
         }
         state_handoff::persist(

@@ -56,8 +56,11 @@ fn endpoints(owner: &AgentTaskHost) -> (String, String, String, String) {
     (
         task.endpoint().into(),
         task.terminal_environment(None)[1].1.clone(),
-        owner.browser.connection.endpoint().into(),
-        owner.browser.connection.terminal_environment(None)[1]
+        owner.browser_connection().unwrap().endpoint().into(),
+        owner
+            .browser_connection()
+            .unwrap()
+            .terminal_environment(None)[1]
             .1
             .clone(),
     )

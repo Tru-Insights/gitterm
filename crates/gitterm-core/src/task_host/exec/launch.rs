@@ -1538,6 +1538,20 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    pub async fn flush_worker_plan_limits(&mut self) -> Result<(), String> {
+        use crate::limits::PlanLimitsEvent;
+        let path = crate::plan_limits::PlanLimitsFile::path_in(self.host.work_root());
+        while let Some(job) = self.workers.plan_limits.begin_save(path.clone()) {
+            let PlanLimitsEvent::Saved(result) = job.run().await else {
+                unreachable!("a plan limits save always returns Saved");
+            };
+            self.workers.plan_limits.finish_save(result.clone(), &path);
+            result?;
+        }
+        Ok(())
+    }
+
     pub async fn set_worker_routing_pin(
         &mut self,
         pin: Option<crate::plan_limits::RoutingPin>,

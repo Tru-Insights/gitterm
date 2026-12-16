@@ -138,6 +138,11 @@ impl Stage4Host {
         &self.jobs
     }
 
+    pub(crate) fn stage6_writer(&self, source: &DesktopSource) -> Result<&StateLock> {
+        self.hold_fence(source)?;
+        Ok(&self.writer)
+    }
+
     /// The host settings store, while handoff D is active and served.
     pub fn host_settings(&self) -> Option<Arc<HostSettingsStore>> {
         self.host_settings

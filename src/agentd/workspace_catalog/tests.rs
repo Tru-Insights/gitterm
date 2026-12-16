@@ -64,6 +64,66 @@ fn patch(id: &str, chat: &str) -> TabMetadata {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn stage6_k1_fields_dropped_after_p() {
+    use crate::agentd::stage4::receipt::{self, HandoffReceipt, ReceiptState};
+    let root = tempfile::tempdir().unwrap();
+    let mut document = fixture();
+    document.insert("collapsed_repo_groups".into(), json!(["tools"]));
+    document.get_mut("workspaces").unwrap()[0]["collapsed_issue_groups"] = json!(["done"]);
+    let first = initialize(root.path(), activation(root.path()), document).unwrap();
+    assert!(first.document.contains_key("active_workspace"));
+    assert!(first.document["workspaces"][0].get("active_tab").is_some());
+    let lock =
+        StateLock::acquire_named_in_existing_root(root.path(), ".stage4-state.lock").unwrap();
+    receipt::save(
+        &lock,
+        &HandoffReceipt {
+            handoff: gitterm_core::stage4::HANDOFF_PRESENTATION.into(),
+            id: "fixture".into(),
+            source: first.activation.source.clone(),
+            source_identity: first.activation.source_identity,
+            files: vec![],
+            state: ReceiptState::Active,
+            catalog_receipt: None,
+            notes: vec![],
+            extra: Map::new(),
+        },
+    )
+    .unwrap();
+    let writer = CatalogWriter::start(root.path().into()).await.unwrap();
+    let current = writer.snapshot().unwrap();
+    let check = |snapshot: &Snapshot| {
+        assert!(!snapshot.document.contains_key("active_workspace"));
+        assert!(!snapshot.document.contains_key("collapsed_repo_groups"));
+        let row = &snapshot.document["workspaces"][0];
+        assert!(row.get("active_tab").is_none());
+        assert!(row.get("collapsed_issue_groups").is_none());
+        assert_eq!(row["opaque_row"], true);
+    };
+    check(&current);
+    writer
+        .mutate(
+            None,
+            "local-owner".into(),
+            "late-edit".into(),
+            current.revision,
+            Mutation::PatchWorkspace {
+                workspace_uid: "row-0".into(),
+                fields: json!({"active_tab": 0, "collapsed_issue_groups": [], "name": "Renamed"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let latest = writer.snapshot().unwrap();
+    check(&latest);
+    assert_eq!(latest.document["workspaces"][0]["name"], "Renamed");
+}
+
 #[tokio::test]
 async fn publishes_only_committed_rows_and_replays_same_intent() {
     let root = tempfile::tempdir().unwrap();
@@ -300,7 +360,7 @@ fn coalesces_pending_metadata_with_a_durable_ordering_barrier() {
     drop(queue);
     thread::spawn(move || {
         let (publish, _) = watch::channel(Err(CatalogError::Inactive));
-        let state = WriterState::load(&lock, publish);
+        let state = WriterState::load(&lock, publish, &deltas);
         run(&lock, receiver, deltas, state)
     })
     .join()
@@ -539,7 +599,7 @@ fn coalesces_owner_selection_without_discarding_per_workspace_fields() {
     drop(queue);
     std::thread::spawn(move || {
         let (publication, _) = watch::channel(Err(CatalogError::Inactive));
-        let state = WriterState::load(&lock, publication);
+        let state = WriterState::load(&lock, publication, &deltas);
         run(&lock, receiver, deltas, state);
     })
     .join()

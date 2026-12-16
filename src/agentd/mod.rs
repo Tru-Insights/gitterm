@@ -13,6 +13,8 @@ pub mod server;
 pub mod sessions;
 #[cfg(target_os = "macos")]
 pub mod stage4;
+#[cfg(target_os = "macos")]
+mod stage6;
 pub mod state_handoff;
 
 pub mod local_host;

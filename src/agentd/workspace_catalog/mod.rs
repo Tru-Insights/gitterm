@@ -200,7 +200,11 @@ struct Catalog {
     intents: BTreeMap<String, BTreeMap<String, CommittedIntent>>,
     #[serde(default)]
     row_revisions: BTreeMap<String, u64>,
+    #[serde(skip)]
+    presentation_owned: bool,
 }
+
+const PRESENTATION_ROW_FIELDS: &[&str] = &["active_tab", "collapsed_issue_groups"];
 
 fn unix_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -307,6 +311,7 @@ impl Catalog {
             },
             intents: BTreeMap::new(),
             row_revisions: BTreeMap::new(),
+            presentation_owned: false,
         };
         #[cfg(target_os = "macos")]
         let catalog = {
@@ -375,7 +380,16 @@ impl Catalog {
         let revision = from_revision
             .checked_add(1)
             .ok_or_else(|| CatalogError::Invalid("catalog revision overflow".into()))?;
+        let presentation_owned = self.presentation_owned;
         let rows = self.rows()?;
+        if presentation_owned {
+            for index in &changed {
+                let fields = rows[*index].as_object_mut().ok_or(CatalogError::Target)?;
+                for key in PRESENTATION_ROW_FIELDS {
+                    fields.remove(*key);
+                }
+            }
+        }
         let changed_rows = changed
             .into_iter()
             .map(|index| {
@@ -411,7 +425,7 @@ impl Catalog {
         principal: String,
         intent: String,
         expected: u64,
-        operation: Mutation,
+        mut operation: Mutation,
     ) -> Result<(Receipt, Option<Delta>, bool)> {
         if catalog_id.is_some_and(|id| id != self.snapshot.catalog_id) {
             return Err(CatalogError::Target);
@@ -433,6 +447,27 @@ impl Catalog {
                     "catalog intent was reused for a different operation".into(),
                 ))
             };
+        }
+        if self.presentation_owned {
+            match &mut operation {
+                Mutation::PatchWorkspace { fields, .. } => {
+                    for field in PRESENTATION_ROW_FIELDS {
+                        fields.remove(*field);
+                    }
+                }
+                Mutation::CommitOwnerEdit(edit) => {
+                    edit.active_workspace = None;
+                    edit.collapsed_repo_groups = None;
+                    for workspace in &mut edit.workspaces {
+                        if let Some(row) = workspace.row.as_object_mut() {
+                            for field in PRESENTATION_ROW_FIELDS {
+                                row.remove(*field);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         let selection = self.selected_row();
         let mut order = None;
@@ -619,6 +654,9 @@ impl Catalog {
     }
 
     fn select(&mut self, index: usize) -> Option<usize> {
+        if self.presentation_owned {
+            return None;
+        }
         let position = serde_json::json!(index);
         if self.snapshot.document.get("active_workspace") == Some(&position) {
             return None;
@@ -741,6 +779,8 @@ enum Command {
     },
     TabMetadata(MetadataRequest),
     Selection(selection::Request),
+    #[cfg(target_os = "macos")]
+    RetirePresentation(oneshot::Sender<Result<()>>),
 }
 
 #[derive(Clone)]
@@ -764,7 +804,7 @@ impl CatalogWriter {
                     .map_err(disk::lock_error);
                 match result {
                     Ok(lock) => {
-                        let state = WriterState::load(&lock, publish);
+                        let state = WriterState::load(&lock, publish, &publications);
                         if started.send(Ok(())).is_ok() {
                             run(&lock, receiver, publications, state);
                         }
@@ -890,6 +930,11 @@ impl CatalogWriter {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) async fn retire_presentation(&self) -> Result<()> {
+        self.request(Command::RetirePresentation).await
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn wake_parked_session(
         &self,
         workspace_uid: &str,
@@ -967,16 +1012,89 @@ struct WriterState {
 }
 
 impl WriterState {
-    fn load(lock: &StateLock, published: watch::Sender<Result<Arc<Snapshot>>>) -> Self {
-        let state = Self {
+    fn load(
+        lock: &StateLock,
+        published: watch::Sender<Result<Arc<Snapshot>>>,
+        deltas: &broadcast::Sender<Arc<Delta>>,
+    ) -> Self {
+        #[allow(unused_mut)]
+        let mut state = Self {
             catalog: disk::load(lock),
             published,
             pending_publication: None,
             #[cfg(target_os = "macos")]
             recover_activation: false,
         };
+        #[cfg(target_os = "macos")]
+        if let Err(error) = state.restore_presentation_floor(lock, deltas) {
+            eprintln!("[workspace catalog] retire frozen presentation fields: {error:?}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = deltas;
         state.publish_snapshot(None);
         state
+    }
+
+    #[cfg(target_os = "macos")]
+    fn restore_presentation_floor(
+        &mut self,
+        lock: &StateLock,
+        deltas: &broadcast::Sender<Arc<Delta>>,
+    ) -> Result<()> {
+        use super::stage4::receipt::{self, ReceiptState};
+        if self.catalog.is_ok()
+            && receipt::load(lock, gitterm_core::stage4::HANDOFF_PRESENTATION)?
+                .is_some_and(|receipt| receipt.state == ReceiptState::Active)
+        {
+            disk::with_document_lock(lock, || self.retire_presentation(lock, deltas))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn retire_presentation(
+        &mut self,
+        lock: &StateLock,
+        deltas: &broadcast::Sender<Arc<Delta>>,
+    ) -> Result<()> {
+        self.finish_pending(lock, deltas)?;
+        let catalog = self.catalog.as_mut().map_err(|error| error.clone())?;
+        if catalog.presentation_owned {
+            return Ok(());
+        }
+        let mut next = catalog.clone();
+        next.presentation_owned = true;
+        let active = next.snapshot.document.remove("active_workspace").is_some();
+        let groups = next
+            .snapshot
+            .document
+            .remove("collapsed_repo_groups")
+            .is_some();
+        let changed: BTreeSet<_> = next
+            .rows()?
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                PRESENTATION_ROW_FIELDS
+                    .iter()
+                    .any(|field| row.get(*field).is_some())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if !active && !groups && changed.is_empty() {
+            catalog.presentation_owned = true;
+            return Ok(());
+        }
+        let order = (active || groups)
+            .then(|| workspace_order(next.rows()?))
+            .transpose()?;
+        let delta = next
+            .delta(changed, order, None, None, None, None)?
+            .map(Arc::new);
+        if let Some(delta) = &delta {
+            next.mark_row_revisions(delta);
+        }
+        self.commit(lock, deltas, next, delta)
     }
 
     fn publish_snapshot(&self, delta: Option<&Delta>) {
@@ -1072,6 +1190,7 @@ impl WriterState {
         let catalog = result?;
         let snapshot = catalog.snapshot.clone();
         self.install_activation(Ok(catalog), deltas);
+        self.restore_presentation_floor(lock, deltas)?;
         Ok(snapshot)
     }
 
@@ -1199,6 +1318,12 @@ fn run(
                     }
                 }
                 selection::commit(lock, &deltas, &mut state, batch);
+            }
+            #[cfg(target_os = "macos")]
+            Command::RetirePresentation(reply) => {
+                let result =
+                    disk::with_document_lock(lock, || state.retire_presentation(lock, &deltas));
+                let _ = reply.send(result);
             }
             Command::TabMetadata(request) => {
                 let mut batch = vec![request];

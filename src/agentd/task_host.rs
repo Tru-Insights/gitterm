@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Weak,
+        Arc, Mutex, RwLock, Weak,
     },
     time::Duration,
 };
@@ -39,6 +39,9 @@ use super::{
 
 pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, WorkerResultSink>;
 const CRASH_MARKER: &str = ".task-host-running";
+
+#[cfg(target_os = "macos")]
+mod transfer;
 
 type RecoveryKey = (String, Option<String>, Option<String>);
 type SweptRecovery = (
@@ -311,7 +314,9 @@ fn mcp_status(snapshots: &watch::Sender<WatchTasksEvent>, status: SubsystemStatu
 
 pub struct AgentTaskHost {
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
-    prs: Arc<gitterm_core::work::pr_watch::LivePrs>,
+    prs: RwLock<Arc<gitterm_core::work::pr_watch::LivePrs>>,
+    pr_runtime: Mutex<Option<PrRuntime>>,
+    pr_commands: tokio::sync::RwLock<()>,
     commands: TaskControlSender,
     actions: mpsc::UnboundedSender<super::task_executor::ActionRequest>,
     lock: Mutex<Option<Arc<TaskLeases>>>,
@@ -322,8 +327,27 @@ pub struct AgentTaskHost {
     snapshots: watch::Sender<WatchTasksEvent>,
     prs_stream: Arc<super::pr_stream::PrStream>,
     legacy_prs: watch::Sender<Option<Arc<String>>>,
-    browser: super::browser_host::BrowserHost,
+    browser: RwLock<Option<super::browser_host::BrowserHost>>,
+    browser_root: RwLock<PathBuf>,
+    #[cfg(target_os = "macos")]
+    browser_restart: BrowserRestart,
+    #[cfg(target_os = "macos")]
+    transfer: tokio::sync::Mutex<()>,
     stopped: tokio_util::sync::CancellationToken,
+}
+
+struct PrRuntime {
+    cancel: tokio_util::sync::CancellationToken,
+    job: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+#[cfg(target_os = "macos")]
+struct BrowserRestart {
+    address: std::net::SocketAddr,
+    token: String,
+    services: Arc<ServiceContext>,
+    callers: Arc<AgentCallerFacts>,
+    ready: Arc<AtomicBool>,
 }
 
 impl AgentTaskHost {
@@ -334,6 +358,12 @@ impl AgentTaskHost {
         sessions: Arc<SessionManager>,
         local: &Arc<LocalHost>,
     ) -> Result<Arc<Self>, TaskHostStartError> {
+        #[cfg(target_os = "macos")]
+        {
+            let (work, browser) = super::stage6::startup_roots(root, agent_root)?;
+            Self::start_with_roots(root, agent_root, &work, &browser, sessions, local, None)
+        }
+        #[cfg(not(target_os = "macos"))]
         Self::start_with_roots(root, agent_root, root, root, sessions, local, None)
     }
 
@@ -366,6 +396,10 @@ impl AgentTaskHost {
         preview_services: Option<ServiceContext>,
     ) -> Result<Arc<Self>, TaskHostStartError> {
         let preview = preview_services.is_some();
+        #[cfg(target_os = "macos")]
+        let browser_moving = !preview && super::stage6::browser_is_staged(agent_root)?;
+        #[cfg(not(target_os = "macos"))]
+        let browser_moving = false;
         let prepare_listeners = || {
             use gitterm_core::loopback::{ListenerBind, ListenerReservation};
             if preview {
@@ -432,6 +466,8 @@ impl AgentTaskHost {
         let token = tokens.task;
         let task_bind_error = task_listener.error().map(str::to_owned);
         let browser_bind_error = browser_listener.error().map(str::to_owned);
+        #[cfg(target_os = "macos")]
+        let browser_address = browser_listener.address();
         let (connection, mcp) = gitterm_core::task_mcp::prepare_reserved(
             task_listener,
             token.clone(),
@@ -445,7 +481,7 @@ impl AgentTaskHost {
             services.clone(),
             browser_root,
             browser_listener,
-            tokens.browser,
+            tokens.browser.clone(),
             super::config::AGENT_VERSION,
         )
         .map_err(|e| TaskHostStartError::McpStartup(format!("prepare agent browser MCP: {e}")))?;
@@ -529,6 +565,8 @@ impl AgentTaskHost {
         let pr_home = dirs::home_dir();
         #[cfg(test)]
         let pr_home = None;
+        #[cfg(target_os = "macos")]
+        let local_services = services.clone();
         let prs = gitterm_core::work::pr_watch::LivePrs::new(
             work_root.to_path_buf(),
             task_store_path,
@@ -575,7 +613,9 @@ impl AgentTaskHost {
             }
         }
         let task_ready = Arc::new(AtomicBool::new(task_bind_error.is_none()));
-        let browser_ready = Arc::new(AtomicBool::new(browser_bind_error.is_none()));
+        let browser_ready = Arc::new(AtomicBool::new(
+            !browser_moving && browser_bind_error.is_none(),
+        ));
         let inputs = super::task_executor::LaunchInputs::new(
             root,
             &connection,
@@ -583,52 +623,37 @@ impl AgentTaskHost {
             task_ready.clone(),
             browser_ready.clone(),
         )?;
-        let browser_descriptor = (
-            prepared_browser.0.endpoint().to_owned(),
-            prepared_browser.0.terminal_environment(None)[1].1.clone(),
-        );
-        if browser_bind_error.is_none() {
-            local.install_browser(Some(browser_descriptor.clone()));
-        }
-        let browser_local = Arc::downgrade(local);
-        let browser_snapshot = snapshots.clone();
-        let browser = super::browser_host::BrowserHost::start(
-            browser_root,
-            Arc::downgrade(&executor),
-            callers.clone(),
-            Arc::downgrade(local),
-            prepared_browser,
-            move |result| match result {
-                Ok(()) => {
-                    if let Some(local) = browser_local.upgrade() {
-                        local.install_browser(Some(browser_descriptor.clone()));
-                    }
-                    browser_ready.store(true, Ordering::Release);
-                    mcp_status(&browser_snapshot, subsystem("browser_mcp", "", ""));
-                }
-                Err(error) => {
-                    browser_ready.store(false, Ordering::Release);
-                    if let Some(local) = browser_local.upgrade() {
-                        local.install_browser(None);
-                    }
-                    mcp_status(
-                        &browser_snapshot,
-                        subsystem("browser_mcp", "unavailable", &error),
-                    );
-                }
-            },
-        )?;
+        let browser = if browser_moving {
+            for name in ["browser", "browser_mcp"] {
+                mcp_status(
+                    &snapshots,
+                    subsystem(name, "moving_data", "Finish moving browser data"),
+                );
+            }
+            None
+        } else {
+            Some(start_browser(
+                &executor,
+                callers.clone(),
+                Arc::downgrade(local),
+                prepared_browser,
+                snapshots.clone(),
+                browser_ready.clone(),
+            )?)
+        };
         let task_descriptor = super::mcp_proxy::OwnedTasks {
             url: connection.endpoint().into(),
             token,
-            callers,
+            callers: callers.clone(),
         };
         if task_bind_error.is_none() {
             local.install_tasks(Some(task_descriptor.clone()));
         }
         let owner = Arc::new(Self {
             executor: executor.clone(),
-            prs: prs.clone(),
+            prs: RwLock::new(prs.clone()),
+            pr_runtime: Mutex::new(None),
+            pr_commands: tokio::sync::RwLock::new(()),
             commands,
             actions,
             lock: Mutex::new(Some(Arc::new(lock))),
@@ -639,7 +664,18 @@ impl AgentTaskHost {
             snapshots,
             prs_stream: Arc::default(),
             legacy_prs: watch::channel(None).0,
-            browser,
+            browser: RwLock::new(browser),
+            browser_root: RwLock::new(browser_root.to_owned()),
+            #[cfg(target_os = "macos")]
+            browser_restart: BrowserRestart {
+                address: browser_address,
+                token: tokens.browser,
+                services: local_services,
+                callers,
+                ready: browser_ready,
+            },
+            #[cfg(target_os = "macos")]
+            transfer: tokio::sync::Mutex::new(()),
             stopped: tokio_util::sync::CancellationToken::new(),
         });
         owner.publish(&owner.executor.try_lock().expect("new executor"));
@@ -813,34 +849,10 @@ impl AgentTaskHost {
             }
             Ok(())
         });
-        let pr_local = Arc::downgrade(local);
-        let pr_stopped = owner.stopped.clone();
-        let pr_stream = owner.prs_stream.clone();
-        let legacy_prs = owner.legacy_prs.clone();
-        let settings_root = root.to_path_buf();
-        let pr_watch = tokio::spawn(async move {
-            if preview {
-                return Ok(());
-            }
-            let result = super::pr_watch::run(
-                prs,
-                pr_local,
-                legacy_prs,
-                pr_stopped,
-                settings_root,
-                pr_stream,
-            )
-            .await;
-            if let Err(error) = &result {
-                eprintln!("[agent] PR input shutdown failed: {error}");
-            }
-            result
-        });
-        owner
-            .runtime
-            .lock()
-            .unwrap()
-            .extend([driver, mcp, pr_watch]);
+        if !preview {
+            owner.launch_prs(prs, root.to_path_buf());
+        }
+        owner.runtime.lock().unwrap().extend([driver, mcp]);
         if let Some(notice) = recovery_notice {
             local.set_task_recovery_notice(notice);
         }
@@ -851,8 +863,48 @@ impl AgentTaskHost {
         self.snapshots.borrow().subsystems.clone()
     }
 
+    fn prs(&self) -> Arc<gitterm_core::work::pr_watch::LivePrs> {
+        self.prs.read().unwrap().clone()
+    }
+
+    fn launch_prs(&self, live: Arc<gitterm_core::work::pr_watch::LivePrs>, settings_root: PathBuf) {
+        let cancel = self.stopped.child_token();
+        let job = tokio::spawn(super::pr_watch::run(
+            live,
+            self.local.clone(),
+            self.legacy_prs.clone(),
+            cancel.clone(),
+            settings_root,
+            self.prs_stream.clone(),
+        ));
+        *self.pr_runtime.lock().unwrap() = Some(PrRuntime { cancel, job });
+    }
+
+    pub(super) fn browser_connection(
+        &self,
+    ) -> Option<Arc<gitterm_browser::browser_mcp::BrowserMcpConnection>> {
+        self.browser
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|browser| browser.connection.clone())
+    }
+
+    async fn stop_prs(&self) -> Result<(), String> {
+        let running = self.pr_runtime.lock().unwrap().take();
+        if let Some(running) = running {
+            self.prs().stop_requests();
+            running.cancel.cancel();
+            running
+                .job
+                .await
+                .map_err(|error| format!("Join PR owner: {error}"))??;
+        }
+        Ok(())
+    }
+
     pub fn recordings_dir(&self) -> PathBuf {
-        self.browser.recordings.clone()
+        self.browser_root.read().unwrap().join("recordings")
     }
 
     pub(super) fn task_store_path(&self) -> PathBuf {
@@ -860,7 +912,7 @@ impl AgentTaskHost {
     }
 
     pub(super) fn chat_facts_dir(&self) -> PathBuf {
-        gitterm_core::chat_facts::facts_dir(&self.prs.root)
+        gitterm_core::chat_facts::facts_dir(&self.prs().root)
     }
 
     pub(super) fn watch_prs(
@@ -906,7 +958,10 @@ impl AgentTaskHost {
                 .ok_or("browser owner stopped")?
                 .set_browser_callers(callers, link_generation)?;
         }
-        self.browser.connection.desktop(request).await
+        self.browser_connection()
+            .ok_or("The browser is unavailable while its data is moving")?
+            .desktop(request)
+            .await
     }
 
     pub fn owns_tasks(&self) -> bool {
@@ -982,7 +1037,7 @@ impl AgentTaskHost {
     ) -> tokio_stream::wrappers::ReceiverStream<Result<WatchTasksEvent, Status>> {
         let mut legacy = (!pr_deltas).then(|| {
             let receiver = self.legacy_prs.subscribe();
-            self.prs.notify_publication();
+            self.prs().notify_publication();
             receiver
         });
         let mut snapshots = self.snapshots.subscribe();
@@ -1066,15 +1121,17 @@ impl AgentTaskHost {
         use super::protocol::v6::host_action_request::Action;
         match &request.action {
             Some(Action::PrWatch(action)) => {
+                let _admission = self.pr_commands.read().await;
                 let command = serde_json::from_str(&action.command_json)
                     .map_err(|e| format!("Read PR watch command: {e}"))?;
-                let prs = self.prs.clone();
+                let prs = self.prs();
                 return tokio::task::spawn_blocking(move || prs.command(command))
                     .await
                     .map_err(|e| format!("PR action worker: {e}"))?;
             }
             Some(Action::IndexOlderChats(_)) => {
-                let prs = self.prs.clone();
+                let _admission = self.pr_commands.read().await;
+                let prs = self.prs();
                 let local = self.local.upgrade().ok_or("Local chat host stopped")?;
                 return tokio::task::spawn_blocking(move || {
                     let report = prs.index_older_chats(local.hosted_claude_sessions())?;
@@ -1154,6 +1211,8 @@ impl AgentTaskHost {
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        let _transfer = self.transfer.lock().await;
         self.commands.close();
         self.stopped.cancel();
         if let Some(local) = self.local.upgrade() {
@@ -1174,7 +1233,13 @@ impl AgentTaskHost {
                 runtime_errors.push(error);
             }
         }
-        self.browser.shutdown().await?;
+        if let Err(error) = self.stop_prs().await {
+            runtime_errors.push(error);
+        }
+        let browser = self.browser.write().unwrap().take();
+        if let Some(browser) = browser {
+            browser.shutdown().await?;
+        }
         if let Some(local) = self.local.upgrade() {
             local.install_browser(None);
         }
@@ -1194,6 +1259,46 @@ impl AgentTaskHost {
             Err(runtime_errors.join("; "))
         }
     }
+}
+
+fn start_browser(
+    executor: &Arc<tokio::sync::Mutex<AgentExecutor>>,
+    callers: Arc<AgentCallerFacts>,
+    local: Weak<LocalHost>,
+    prepared: (
+        gitterm_browser::browser_mcp::BrowserMcpConnection,
+        gitterm_browser::browser_mcp::BrowserMcpServer,
+    ),
+    snapshots: watch::Sender<WatchTasksEvent>,
+    ready: Arc<AtomicBool>,
+) -> Result<super::browser_host::BrowserHost, String> {
+    let descriptor = (
+        prepared.0.endpoint().to_owned(),
+        prepared.0.terminal_environment(None)[1].1.clone(),
+    );
+    if ready.load(Ordering::Acquire) {
+        if let Some(local) = local.upgrade() {
+            local.install_browser(Some(descriptor.clone()));
+        }
+    }
+    super::browser_host::BrowserHost::start(
+        Arc::downgrade(executor),
+        callers,
+        local.clone(),
+        prepared,
+        move |result| {
+            ready.store(result.is_ok(), Ordering::Release);
+            if let Some(local) = local.upgrade() {
+                local.install_browser(result.as_ref().ok().map(|()| descriptor.clone()));
+            }
+            match result {
+                Ok(()) => mcp_status(&snapshots, subsystem("browser_mcp", "", "")),
+                Err(error) => {
+                    mcp_status(&snapshots, subsystem("browser_mcp", "unavailable", &error))
+                }
+            }
+        },
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1667,16 +1772,21 @@ mod tests {
         assert_eq!(owner.task_store_path(), lease.path().join("tasks.json"));
         assert_eq!(owner.recordings_dir(), browser.path().join("recordings"));
         assert_eq!(
-            owner.browser.connection.engine().kind(),
+            owner.browser_connection().unwrap().engine().kind(),
             Some(BrowserEngineKind::Gitterm)
         );
         assert_eq!(
-            owner.browser.connection.browser().profile_dir().await,
+            owner
+                .browser_connection()
+                .unwrap()
+                .browser()
+                .profile_dir()
+                .await,
             browser.path().join("browser-profile")
         );
 
         owner
-            .prs
+            .prs()
             .note_live_prs(
                 "fixture",
                 &[gitterm_core::merge_plan::PrRef {
@@ -1701,7 +1811,7 @@ mod tests {
         let pr = gitterm_core::prs::WatchedPr::new(facts.prs[0].key());
         watch.prs.insert(pr.key.id(), pr);
         watch.save(&watch_path).unwrap();
-        owner.prs.mark_told(&[]).unwrap();
+        owner.prs().mark_told(&[]).unwrap();
         assert!(gitterm_core::prs::WatchFile::load(&watch_path)
             .prs
             .contains_key("owner/repo#53"));

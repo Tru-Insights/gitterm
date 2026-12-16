@@ -441,6 +441,27 @@ impl LivePrs {
         });
     }
 
+    #[cfg(all(feature = "agent-host", target_os = "macos"))]
+    pub fn moved_to(&self, root: PathBuf) -> Self {
+        let mut next = Self::new(
+            root,
+            self.task_store_path.clone(),
+            self.services.clone(),
+            self.home.clone(),
+            self.client.clone(),
+        );
+        next.catalog_source = self.catalog_source.clone();
+        // The retired poller has joined and released background admission.
+        // Keep the committed-task observer and its event sources across the
+        // root switch so the executor does not reindex every task in the hold.
+        next.task_inputs = self.task_inputs.clone();
+        next.background_owner = self.background_owner.clone();
+        next.discovery_dirty = self.discovery_dirty.clone();
+        next.wake = self.wake.clone();
+        next.worker_wake = self.worker_wake.clone();
+        next
+    }
+
     fn committed_tasks(&self) -> Option<(u64, Arc<crate::tasks::TaskStore>)> {
         self.task_inputs
             .lock()
@@ -1737,7 +1758,7 @@ impl LivePrs {
     }
     /// The runtime joins both polling loops before releasing task ownership.
     pub fn finish(&self) -> Result<(), String> {
-        self.stopped.store(true, Ordering::SeqCst);
+        self.stop_requests();
         let owner = lock(&self.background_owner, "Stop PR input owner")?.take();
         let stopped = owner.map_or(Ok(()), |owner| owner.release_background());
         let _ingress = self
@@ -1749,6 +1770,12 @@ impl LivePrs {
         let _action = lock(&self.action_serial, "Finish PR actions")?;
         let _serial = lock(&self.serial, "Finish PR watch")?;
         stopped
+    }
+
+    pub fn stop_requests(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
+        self.worker_wake.notify_waiters();
     }
     pub fn merge_plan(
         &self,

@@ -1179,6 +1179,25 @@ impl GitTermAgent for GitTermAgentService {
             ));
         }
         let workspace_client = has_workspace_capability(request.metadata());
+        #[cfg(target_os = "macos")]
+        let floor_end = if let Some(floor) = &self.stage4_floor {
+            let stores = Arc::new(super::stage4::floor::SessionStores::legacy_task_link(
+                request.metadata(),
+            ));
+            let end = floor.session_end(stores.clone());
+            floor.check_task_link(&stores)?;
+            Some(end)
+        } else {
+            None
+        };
+        let floor_end = async move {
+            #[cfg(target_os = "macos")]
+            if let Some(end) = floor_end {
+                end.await;
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
         let host = self.local.as_ref().expect("local host checked").0.clone();
         let mut input = request.into_inner();
         let hello = match input.message().await?.and_then(|message| message.message) {
@@ -1195,8 +1214,10 @@ impl GitTermAgent for GitTermAgentService {
         let service = self.clone();
         tokio::spawn(async move {
             let _guard = guard;
+            tokio::pin!(floor_end);
             loop {
                 tokio::select! {
+                    _ = &mut floor_end => break,
                     _ = tx.closed() => break,
                     message = input.message() => {
                         let result = match message {
@@ -3413,15 +3434,21 @@ pub async fn serve_at(
                 .map_err(|error| format!("{error:?}"));
             if let Some(source) = super::stage4::host::resume_source(&floor, snapshot)? {
                 let host = host.clone();
-                tokio::task::spawn_blocking(move || host.resume(&source))
-                    .await
-                    .map_err(|error| format!("resume the Stage 4 stores: {error}"))?
-                    .map_err(|error| {
-                        format!(
-                            "resume the Stage 4 stores: {error}; {}",
-                            super::stage4::host::REPAIR_HINT
-                        )
-                    })?;
+                tokio::task::spawn_blocking(move || {
+                    host.resume(&source)?;
+                    if let Err(error) = super::stage6::resume(&host, &source) {
+                        eprintln!("[stage6] finish archiving PR data: {error}");
+                    }
+                    Ok::<(), super::state_handoff::HandoffError>(())
+                })
+                .await
+                .map_err(|error| format!("resume the Stage 4 stores: {error}"))?
+                .map_err(|error| {
+                    format!(
+                        "resume the Stage 4 stores: {error}; {}",
+                        super::stage4::host::REPAIR_HINT
+                    )
+                })?;
             }
         }
     }
@@ -3501,11 +3528,13 @@ pub async fn serve_at(
                 service = service.with_desktop_identity(identity.clone());
                 #[cfg(target_os = "macos")]
                 if let (Some(host), Some(catalog)) = (&stage4_host, &service.catalog) {
+                    let status = service.task_status.clone();
                     service.stage4 = start_stage4_services(
                         host.clone(),
                         &config.store_dir,
                         identity.clone(),
                         catalog.writer(),
+                        Arc::new(move || status.read().unwrap().owner.clone()),
                     );
                 }
                 service
@@ -3585,6 +3614,7 @@ fn start_stage4_services(
     store_dir: &std::path::Path,
     identity: Arc<super::device_identity::DesktopIdentity>,
     catalog: super::workspace_catalog::CatalogWriter,
+    tasks: super::stage4::rpc::TaskOwner,
 ) -> Option<Arc<super::stage4::rpc::Stage4Services>> {
     let presentation = match super::stage4::presentation::PresentationStore::open(store_dir) {
         Ok(store) => Arc::new(store),
@@ -3602,6 +3632,7 @@ fn start_stage4_services(
         Some(identity),
         catalog,
         default_gpui_root,
+        Some(tasks),
     )
     .inspect_err(|error| eprintln!("[stage4] services are off: {error}"))
     .ok()

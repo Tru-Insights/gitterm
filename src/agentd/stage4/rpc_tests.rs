@@ -99,6 +99,7 @@ async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture {
         Some(identity),
         catalog,
         default_gpui_root,
+        None,
     )
     .unwrap();
     Fixture {

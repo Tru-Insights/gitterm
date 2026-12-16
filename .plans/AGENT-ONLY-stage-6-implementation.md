@@ -859,6 +859,16 @@ Tests:
 one step (§2.1), using the fence in §2.3. B on its own. Receipts, archive,
 floor names, root switch. K1 cleanup once P is `active`.
 
+Slice 5 puts the R archive on the desktop volume so the archive operation
+is a rename even when the agent's files are on a different volume. It uses
+the existing Stage 4 receipt structure with member digests and the final
+copy manifest in the receipt's extension fields. Copies preserve the
+source mtime used by chat history. Legacy local task links advertise the
+same store floor as the local-owner session. B's pending receipt keeps its
+listeners closed through a retry or restart. The agent reuses the existing
+task revision subscription across R/F/L; it performs no task-store scan in
+the hold. The only new work on GPUI is a one-time check during startup.
+
 Tests:
 
 - `import_r_archives_sources`: sources are archived only after `rfl` is

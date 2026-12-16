@@ -56,6 +56,9 @@ pub const CONNECTION_RELAY_CAPABILITY: &str = "connection_relay_v1";
 pub const WORK_CAPABILITY: &str = "work_v1";
 pub const REVIEW_MARKS_CAPABILITY: &str = "review_marks_v1";
 pub const ACTIVATION_CAPABILITY: &str = "stage4_activation_v1";
+pub const STAGE6_TRANSFER_CAPABILITY: &str = "stage6_transfer_v1";
+pub const WORK_DATA_MOVED_CAPABILITY: &str = "stage6_rfl_active";
+pub const BROWSER_DATA_MOVED_CAPABILITY: &str = "stage6_b_active";
 
 /// The diagnostic an older local client gets once a handoff it does not
 /// name is active. The launcher shows the same text with the agent down.

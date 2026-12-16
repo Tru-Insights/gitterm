@@ -292,6 +292,11 @@ impl TaskHost {
         &self.work_root
     }
 
+    #[cfg(all(feature = "agent-host", target_os = "macos"))]
+    pub fn set_work_root(&mut self, root: std::path::PathBuf) {
+        self.work_root = root;
+    }
+
     /// Register only when the frontend issues this session's MCP descriptors.
     /// Saved session IDs and imported process IDs are not caller authority.
     pub fn issue_caller(&self, caller: &str) {

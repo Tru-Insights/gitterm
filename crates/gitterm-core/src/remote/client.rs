@@ -1266,6 +1266,12 @@ impl RemoteAgentBackend {
             messages,
         ));
         self.authorize(&mut request)?;
+        request.metadata_mut().insert(
+            crate::stage4::STORES_HEADER,
+            crate::stage4::stores_header_value(crate::stage4::CLIENT_STORES)
+                .parse()
+                .expect("handoff names are valid ASCII metadata"),
+        );
         GitTermAgentClient::new(channel)
             .task_host_link(request)
             .await

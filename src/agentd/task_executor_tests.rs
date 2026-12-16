@@ -168,7 +168,7 @@ async fn rehearse(root: &Path, question: bool) {
     assert!(browser["url"]
         .as_str()
         .unwrap()
-        .starts_with(owner.browser.connection.endpoint()));
+        .starts_with(owner.browser_connection().unwrap().endpoint()));
     assert_eq!(
         browser["status"]["profile_dir"],
         json!(desktop.join("browser-profile"))
