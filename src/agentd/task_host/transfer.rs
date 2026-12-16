@@ -4,11 +4,24 @@ use crate::agentd::{
         host::{DesktopSource, Stage4Host},
         receipt::HandoffReceipt,
     },
-    stage6::{browser, work},
+    stage6::{browser, pane, work},
     state_handoff::HandoffError,
 };
 
 impl AgentTaskHost {
+    pub(crate) async fn activate_pane_receipts(
+        &self,
+        host: Arc<Stage4Host>,
+        source: DesktopSource,
+    ) -> Result<HandoffReceipt, HandoffError> {
+        let _transfer = self.transfer.lock().await;
+        let local = self
+            .local
+            .upgrade()
+            .ok_or_else(|| work::bad("The local agent is stopping"))?;
+        pane::activate(host, source, local).await
+    }
+
     pub(crate) fn stage6_progress(&self, agent_root: &Path) -> (bool, bool) {
         (
             self.prs().root == agent_root,

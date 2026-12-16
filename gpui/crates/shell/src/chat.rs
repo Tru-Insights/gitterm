@@ -1506,9 +1506,6 @@ impl ChatPane {
         self.controller.target.task_id = Some(task_id.into());
         self.controller.target.task_session_id = Some(task_session_id.into());
     }
-    pub(crate) fn host_delivery_closing(&self) -> bool {
-        self.host_delivery_closing
-    }
     pub fn close(&mut self, cx: &mut Context<Self>) -> bool {
         self.host_delivery_closing = true;
         let agent_owns_recorder =

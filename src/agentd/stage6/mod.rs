@@ -9,6 +9,7 @@ use super::{
 };
 
 pub(super) mod browser;
+pub(super) mod pane;
 #[cfg(test)]
 mod tests;
 pub(super) mod work;

@@ -3,7 +3,6 @@ use super::super::protocol::v6::*;
 use super::*;
 use gitterm_core::{
     state_lock::{StateLock, TASK_LOCK_FILE},
-    task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus},
     task_mcp::{CreateTaskRequest, GetTaskRequest, TaskControlOperation},
     tasks::*,
 };
@@ -47,21 +46,7 @@ fn hello() -> TaskHostHello {
         ..Default::default()
     }
 }
-fn pane(root: &Path) -> PaneChat {
-    PaneChat {
-        session_uid: "10000000-0000-4000-8000-000000000001".into(),
-        workspace: "fixture".into(),
-        cwd: root.to_string_lossy().into_owned(),
-        home: root.to_string_lossy().into_owned(),
-        repos: vec![root.to_string_lossy().into_owned()],
-        target: Some(PaneChatTarget {
-            tab_id: 1,
-            workspace_uid: 9,
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
+const FIXTURE_PARENT_UID: &str = "10000000-0000-4000-8000-000000000001";
 fn git(root: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -342,13 +327,12 @@ async fn tru150_refuses_live_identity_without_mcp_warning_before_backup_or_resto
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
-async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
+async fn restart_reconciles_dead_workers_and_retains_recorded_reports() {
     let desktop = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
     let root = desktop.path();
     let path = agent.path().join("tasks.json");
     let mut store = TaskStore::load(&path).unwrap();
-    let parent = pane(root);
     let time = "2026-01-01T00:00:00Z";
     let mut delegation_ids = Vec::new();
     for (name, identity) in [
@@ -401,9 +385,9 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
             NewDelegation {
                 kind: DelegationKind::Implement,
                 parent: DelegationParent {
-                    session_uid: parent.session_uid.clone(),
+                    session_uid: FIXTURE_PARENT_UID.into(),
                     chat_session_id: None,
-                    workspace: parent.workspace.clone(),
+                    workspace: "fixture".into(),
                     cwd: root.into(),
                 },
                 child: DelegationChild::TaskSession {
@@ -470,11 +454,10 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
     let [dead, unknown, finished] = delegation_ids.as_slice() else {
         unreachable!()
     };
-    let (mut transitioned_at, mut delivery_id): (Option<String>, Option<String>) = (None, None);
+    let mut transitioned_at = None;
     for _ in 0..2 {
         let service = service(root, agent.path());
         let owner = service.task_host().unwrap();
-        let local = &service.local.as_ref().unwrap().0;
         let unknown_task = {
             let store = TaskStore::load(&path).unwrap();
             let dead = store.delegation(dead).unwrap();
@@ -513,54 +496,15 @@ async fn restart_reconciles_dead_workers_and_delivers_recorded_reports() {
             .unwrap_err();
         assert!(blocked.message().contains("Worker recovery required"));
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let _guard = local.register(hello(), tx).unwrap();
-        local.snapshot();
-        local.ready().unwrap();
-        local
-            .set_pane_chats(PaneChats {
-                chats: vec![parent.clone()],
-            })
-            .unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                let event = rx.recv().await.unwrap().unwrap();
-                if let Some(task_host_event::Message::DeliverToPane(delivery)) = event.message {
-                    break delivery;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(observed.session_uid, parent.session_uid);
-        assert!(observed.prompt.contains("Worker finished before restart"));
-        if let Some(first_id) = delivery_id.as_deref() {
-            assert_eq!(observed.id, first_id);
-            local
-                .pane_delivery_result(PaneDeliveryResult {
-                    id: observed.id,
-                    status: "delivered".into(),
-                    detail: String::new(),
-                })
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(8), async {
-                loop {
-                    let stored = TaskStore::load(&path).unwrap();
-                    if stored.delegation(finished).unwrap().is_delivered() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
-            owner.shutdown().await.unwrap();
-            return;
-        }
-        delivery_id = Some(observed.id);
+        let store = TaskStore::load(&path).unwrap();
+        let finished = store.delegation(finished).unwrap();
+        assert!(!finished.is_delivered());
+        assert!(finished.result.is_some());
         owner.shutdown().await.unwrap();
     }
 }
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn rpc_create_read_persists_and_watch_revisions_advance() {
     let root = tempfile::tempdir().unwrap();
@@ -580,15 +524,31 @@ async fn rpc_create_read_persists_and_watch_revisions_advance() {
             "fixture",
         ],
     );
+    let repo_path = repo.path().canonicalize().unwrap();
+    let workspace_uid = uuid::Uuid::new_v4().to_string();
+    std::fs::write(
+        root.path().join("workspaces.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "workspace_uid": workspace_uid, "name": "fixture", "abbrev": "fx", "dir": repo_path,
+                "color": "Blue", "active": true, "agent_enabled": true, "tabs": []
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let service = service(root.path(), agent.path());
     let host = &service.local.as_ref().unwrap().0;
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let guard = host.register(hello(), tx).unwrap();
-    host.snapshot();
-    host.ready().unwrap();
-    let pane = pane(repo.path());
-    let uid = pane.session_uid.clone();
-    host.set_pane_chats(PaneChats { chats: vec![pane] })
+    let uid = FIXTURE_PARENT_UID.to_owned();
+    let start: RemoteClaudeChatStart = serde_json::from_value(serde_json::json!({
+        "cwd": repo_path, "workspace": "fixture", "workspace_uid": workspace_uid,
+        "session_uid": uid, "persist": true, "gitterm_tools": true,
+        "permission_mode": "default", "chrome": false
+    }))
+    .unwrap();
+    let _chat = host
+        .open_durable(start, None, None, false, root.path(), true)
         .unwrap();
     let mut watch = service
         .watch_tasks(request(WatchTasksRequest::default()))
@@ -651,133 +611,7 @@ async fn rpc_create_read_persists_and_watch_revisions_advance() {
         .await
         .unwrap_err();
     assert!(bad.message().contains("caller"));
-    drop(guard);
-    assert!(service
-        .task_control(request(TaskControlRequest {
-            caller: Some(uid),
-            operation_json: serde_json::to_string(&get).unwrap()
-        }))
-        .await
-        .is_err());
     service.task_host().unwrap().shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn pane_delivery_held_without_app_retries_same_id_and_persists_receipt() {
-    use super::super::task_host::AgentDeliverySink;
-    let root = tempfile::tempdir().unwrap();
-    let agent = tempfile::tempdir().unwrap();
-    let service = service(root.path(), agent.path());
-    let host = &service.local.as_ref().unwrap().0;
-    let sink = AgentDeliverySink(Arc::downgrade(host));
-    let pane = pane(root.path());
-    let delivery = DeliveryRequest {
-        id: uuid::Uuid::new_v4().to_string(),
-        session_uid: pane.session_uid.clone(),
-        prompt: "result".into(),
-    };
-    assert_eq!(
-        sink.deliver(delivery.clone()).await.unwrap(),
-        DeliveryStatus::Held
-    );
-    assert!(sink.chat_state(&pane.session_uid).unwrap().is_none());
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let guard = host.register(hello(), tx).unwrap();
-    assert!(host
-        .set_pane_chats(PaneChats {
-            chats: vec![pane.clone()]
-        })
-        .is_err());
-    host.snapshot();
-    host.ready().unwrap();
-    host.set_pane_chats(PaneChats {
-        chats: vec![pane.clone()],
-    })
-    .unwrap();
-    assert_eq!(
-        sink.deliver(delivery.clone()).await.unwrap(),
-        DeliveryStatus::Held
-    );
-    while let Some(event) = rx.recv().await {
-        if let Some(task_host_event::Message::DeliverToPane(observed)) = event.unwrap().message {
-            assert_eq!(observed.id, delivery.id);
-            break;
-        }
-    }
-    drop(guard);
-    assert!(sink.chat_state(&pane.session_uid).unwrap().is_none());
-    assert!(sink.receipt(&delivery.id).unwrap().is_none());
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let _guard = host.register(hello(), tx).unwrap();
-    host.snapshot();
-    host.ready().unwrap();
-    host.set_pane_chats(PaneChats { chats: vec![pane] })
-        .unwrap();
-    assert_eq!(
-        sink.deliver(delivery.clone()).await.unwrap(),
-        DeliveryStatus::Held
-    );
-    while let Some(event) = rx.recv().await {
-        if let Some(task_host_event::Message::DeliverToPane(observed)) = event.unwrap().message {
-            assert_eq!(observed.id, delivery.id);
-            break;
-        }
-    }
-    host.pane_delivery_result(PaneDeliveryResult {
-        id: delivery.id.clone(),
-        status: "delivered".into(),
-        detail: String::new(),
-    })
-    .unwrap();
-    assert_eq!(
-        sink.deliver(delivery.clone()).await.unwrap(),
-        DeliveryStatus::Delivered
-    );
-    let mut changed = delivery.clone();
-    changed.prompt.push('!');
-    assert!(sink.deliver(changed).await.is_err());
-    let log: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(agent.path().join("deliveries.json")).unwrap())
-            .unwrap();
-    assert_eq!(log[0]["id"], delivery.id);
-    assert_eq!(log[0]["status"], "delivered");
-    service.task_host().unwrap().shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn open_sessions_list_task_panes_with_app_label_and_active() {
-    use gitterm_core::task_host::exec::CallerFacts;
-    let root = tempfile::tempdir().unwrap();
-    let agent = tempfile::tempdir().unwrap();
-    let service = service(root.path(), agent.path());
-    let host = &service.local.as_ref().unwrap().0;
-    let facts = super::super::task_host::AgentCallerFacts::new(std::sync::Arc::downgrade(host));
-    assert!(facts.open_sessions().is_empty());
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let _guard = host.register(hello(), tx).unwrap();
-    host.snapshot();
-    host.ready().unwrap();
-    let mut task_pane = pane(root.path());
-    task_pane.label = "repo-folder".into();
-    task_pane.active = true;
-    task_pane.target.as_mut().unwrap().task_id = Some("task".into());
-    task_pane.target.as_mut().unwrap().task_session_id = Some("task-session".into());
-    let mut chat_pane = pane(root.path());
-    chat_pane.session_uid = "10000000-0000-4000-8000-000000000002".into();
-    chat_pane.label = "plain chat".into();
-    host.set_pane_chats(PaneChats {
-        chats: vec![task_pane, chat_pane],
-    })
-    .unwrap();
-    assert_eq!(
-        facts.open_sessions(),
-        vec![gitterm_core::task_host::OpenSession {
-            session_id: Some("task-session".into()),
-            label: "repo-folder".into(),
-            workspace: "fixture".into(),
-            is_active: true,
-        }]
-    );
 }
 
 #[tokio::test]

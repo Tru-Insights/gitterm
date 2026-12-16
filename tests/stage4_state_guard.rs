@@ -414,6 +414,7 @@ fn client_names_stage4_and_stage6_handoffs() {
             "f",
             "l",
             "b",
+            "q",
         ]
     );
 }

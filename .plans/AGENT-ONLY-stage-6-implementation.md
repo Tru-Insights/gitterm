@@ -917,6 +917,15 @@ Tests:
 - GPUI deletes D4's half and its ledger writer.
 - This GPUI adds `q` to `gitterm-stage4-stores`.
 
+Slice 6 imports the existing pane ledger by delivery ID. It keeps an id
+with no matching agent delivery as provenance in the Q receipt. A known
+receipt with an uncertain `held` outcome becomes a final failed delivery
+with the recorded detail, so neither the task outbox nor PR auto-tell can
+submit that prompt again. The agent accepts acknowledgements for known
+outstanding IDs only during the ten-second drain. The floor then closes
+older local sessions before the final ledger read. This runs once per
+handoff and removes pane snapshot and result traffic from ordinary chat work.
+
 Tests:
 
 - `import_q_no_resend`: a ledger receipt prevents re-delivery of that

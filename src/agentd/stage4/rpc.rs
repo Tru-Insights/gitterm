@@ -5,7 +5,10 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use serde_json::{Map, Value};
 use tokio_stream::Stream;
@@ -43,6 +46,7 @@ pub struct Stage4Services {
     /// GPUI's default root (`~/.config/gitterm-gpui` or its override).
     pub default_gpui_root: Option<PathBuf>,
     tasks: Option<TaskOwner>,
+    pane_receipts_moved: AtomicBool,
     /// One activation at a time.
     activating: tokio::sync::Mutex<()>,
 }
@@ -138,6 +142,9 @@ impl Stage4Services {
         default_gpui_root: Option<PathBuf>,
         tasks: Option<TaskOwner>,
     ) -> std::io::Result<Arc<Self>> {
+        let pane_receipts_moved = crate::agentd::stage6::pane::is_active(host.root())
+            .inspect_err(|error| eprintln!("[stage6] read pane receipt activation: {error}"))
+            .unwrap_or(false);
         Ok(Arc::new(Self {
             host,
             presentation,
@@ -146,6 +153,7 @@ impl Stage4Services {
             catalog,
             default_gpui_root,
             tasks,
+            pane_receipts_moved: AtomicBool::new(pane_receipts_moved),
             activating: tokio::sync::Mutex::new(()),
         }))
     }
@@ -171,6 +179,9 @@ impl Stage4Services {
                     capabilities.push(names::BROWSER_DATA_MOVED_CAPABILITY.into());
                 }
             }
+        }
+        if self.pane_receipts_moved.load(Ordering::Acquire) {
+            capabilities.push(names::PANE_RECEIPTS_MOVED_CAPABILITY.into());
         }
         capabilities
     }
@@ -221,13 +232,14 @@ impl Stage4Services {
         self: &Arc<Self>,
         gpui: Option<GpuiRoot>,
     ) -> Result<Vec<pb::Stage4HandoffReceipt>, Status> {
-        self.activate_selected(gpui, false).await
+        self.activate_selected(gpui, false, false).await
     }
 
     async fn activate_selected(
         self: &Arc<Self>,
         gpui: Option<GpuiRoot>,
         stage6: bool,
+        q: bool,
     ) -> Result<Vec<pb::Stage4HandoffReceipt>, Status> {
         let _running = self.activating.lock().await;
         let (source, snapshot) = self.source()?;
@@ -262,7 +274,7 @@ impl Stage4Services {
         if stage6 && self.tasks.is_some() {
             receipts.push(self.activate_stage6("rfl", source.clone()).await?);
             receipts.push(
-                self.activate_stage6("b", source)
+                self.activate_stage6("b", source.clone())
                     .await
                     .unwrap_or_else(|error| pb::Stage4HandoffReceipt {
                         handoff: "b".into(),
@@ -271,6 +283,9 @@ impl Stage4Services {
                         ..Default::default()
                     }),
             );
+            if q {
+                receipts.push(self.activate_stage6("q", source).await?);
+            }
         }
         Ok(receipts)
     }
@@ -292,6 +307,7 @@ impl Stage4Services {
         let result = match handoff {
             "rfl" => owner.activate_work(host, source).await,
             "b" => owner.activate_browser(host, source).await,
+            "q" => owner.activate_pane_receipts(host, source).await,
             _ => {
                 return Err(Status::unimplemented(format!(
                     "Unknown Stage 6 handoff {handoff}"
@@ -299,6 +315,9 @@ impl Stage4Services {
             }
         }
         .map_err(handoff_status)?;
+        if handoff == "q" {
+            self.pane_receipts_moved.store(true, Ordering::Release);
+        }
         let message = match handoff {
             "rfl" => format!(
                 "Edit GitHub account mappings in {}",
@@ -312,6 +331,15 @@ impl Stage4Services {
         };
         Ok(handoff_message(&result, message))
     }
+}
+
+fn names_q<T>(request: &Request<T>) -> bool {
+    request
+        .metadata()
+        .get(names::STORES_HEADER)
+        .and_then(|header| header.to_str().ok())
+        .map(names::parse_stores)
+        .is_some_and(|stores| stores.contains("q"))
 }
 
 fn names_stage6<T>(request: &Request<T>) -> bool {
@@ -717,6 +745,7 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
     ) -> Result<Response<pb::Stage4ActivationResponse>, Status> {
         self.0.principal(&request).await?;
         let stage6 = names_stage6(&request);
+        let q = names_q(&request);
         let request = request.into_inner();
         let gpui = if request.gpui_root.is_empty() {
             None
@@ -738,7 +767,7 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
                 confirmed: request.confirmed,
             })
         };
-        let receipts = self.0.activate_selected(gpui, stage6).await?;
+        let receipts = self.0.activate_selected(gpui, stage6, q).await?;
         Ok(Response::new(pb::Stage4ActivationResponse { receipts }))
     }
 
@@ -748,10 +777,11 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
     ) -> Result<Response<pb::Stage4HandoffReceipt>, Status> {
         self.0.principal(&request).await?;
         let stage6 = names_stage6(&request);
+        let q = names_q(&request);
         let handoff = request.into_inner().handoff;
         let receipts = match handoff.as_str() {
             "d" | "p" => self.0.activate(None).await?,
-            "rfl" | "b" if stage6 => {
+            "rfl" | "b" | "q" if stage6 && (handoff != "q" || q) => {
                 let _running = self.0.activating.lock().await;
                 let (source, _) = self.0.source()?;
                 return self

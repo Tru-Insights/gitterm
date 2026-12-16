@@ -272,15 +272,6 @@ fn pr_recipients(local: &LocalHost) -> HashMap<String, String> {
             }
         }
     }
-    for pane in local
-        .pane_chats()
-        .into_iter()
-        .filter(|pane| !pane.remote && !pane.busy)
-    {
-        if let Some(conversation) = pane.chat_session_id {
-            recipients.entry(conversation).or_insert(pane.session_uid);
-        }
-    }
     recipients
 }
 

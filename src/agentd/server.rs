@@ -1222,8 +1222,11 @@ impl GitTermAgent for GitTermAgentService {
                     message = input.message() => {
                         let result = match message {
                             Ok(Some(message)) => match message.message {
-                                Some(Message::PaneChats(panes)) if host.owns_tasks() => host.set_pane_chats(panes),
+                                #[cfg(target_os = "macos")]
                                 Some(Message::PaneDeliveryResult(result)) if host.owns_tasks() => host.pane_delivery_result(result),
+                                Some(Message::PaneChats(_) | Message::PaneDeliveryResult(_)) => {
+                                    Err(Status::failed_precondition(super::local_host::PANE_DELIVERY_RETIRED))
+                                }
                                 Some(Message::Deliver(delivery)) => super::local_host::LocalHost::validate_deliver_request(&delivery)
                                     .and_then(|()| service.require_workspace_client(workspace_client))
                                     .and_then(|()| host.deliver(delivery)),

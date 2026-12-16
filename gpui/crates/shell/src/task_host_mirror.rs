@@ -3,11 +3,9 @@ use super::*;
 #[cfg(test)]
 use crate::local_agent::LinkError;
 use crate::local_agent::{Connection, Hello, LocalAgentLink};
-use gitterm_core::remote::{
-    client::{HostAction, TaskControlRequest, TaskWorkerRow, WatchTasksEvent},
-    task_host_link::{Command, PaneChat, PaneChats, PaneDeliveryResult},
+use gitterm_core::remote::client::{
+    HostAction, TaskControlRequest, TaskWorkerRow, WatchTasksEvent,
 };
-use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Startup {
@@ -107,8 +105,6 @@ impl Decision {
                 link_generation: String::new(),
                 workers: vec![],
                 revision: None,
-                panes: None,
-                metadata: HashMap::new(),
             })
         } else {
             None
@@ -122,8 +118,6 @@ pub(super) struct Mirror {
     pub link_generation: String,
     pub workers: Vec<TaskWorkerRow>,
     revision: Option<u64>,
-    panes: Option<PaneChats>,
-    metadata: HashMap<String, (String, bool)>,
 }
 pub(super) fn hello() -> Hello {
     Hello {
@@ -167,11 +161,6 @@ fn disconnect_notice(cause: &str) -> String {
 }
 
 impl TaskHostOwner {
-    #[cfg(test)]
-    pub(crate) fn test_restart_pane_recipient(&mut self) {
-        let link = self.mirror.as_ref().expect("mirror recipient").link.clone();
-        self.mirror = Decision::Mirror(link).into_mirror();
-    }
     pub(crate) fn pr_watch_link(&self) -> Option<Result<Arc<dyn LocalAgentLink>, String>> {
         self.task_read_only.then(|| {
             self.mirror.as_ref().map(|m| m.link.clone()).ok_or_else(|| {
@@ -364,11 +353,10 @@ impl TaskHostOwner {
                             return;
                         }
                     }
-                    let Ok(ready) = owner.update(cx, |owner, cx| {
+                    let Ok(ready) = owner.update(cx, |owner, _| {
                         if owner.is_shut_down() {
                             return None;
                         }
-                        owner.publish_pane_chats(cx);
                         Some(owner.agent.linked())
                     }) else {
                         return;
@@ -782,221 +770,6 @@ impl TaskHostOwner {
             mirror.mcp = None;
             mirror.browser = None;
             mirror.link_generation.clear();
-            mirror.panes = None;
         }
     }
-    pub(crate) fn set_pane_chat_metadata(&mut self, panes: Vec<(String, String, bool)>, cx: &App) {
-        if let Some(mirror) = &mut self.mirror {
-            mirror.metadata = panes
-                .into_iter()
-                .map(|(uid, label, active)| (uid, (label, active)))
-                .collect();
-            self.publish_pane_chats(cx);
-        }
-    }
-    pub(super) fn publish_pane_chats(&mut self, cx: &App) {
-        if self.mirror.is_none() || !self.agent.linked() {
-            return;
-        }
-        let snapshot = self.pane_chat_snapshot(cx);
-        if self
-            .mirror
-            .as_ref()
-            .is_some_and(|mirror| mirror.panes.as_ref() == Some(&snapshot))
-        {
-            return;
-        }
-        if self.agent.send(Command::PaneChats(snapshot.clone())) {
-            self.mirror.as_mut().unwrap().panes = Some(snapshot);
-        }
-    }
-    pub(super) fn pane_chat_snapshot(&self, cx: &App) -> PaneChats {
-        let Some(source) = cx.try_global::<crate::work_sidebar::IcedWorkSource>() else {
-            return PaneChats { chats: vec![] };
-        };
-        let Some(owner) = source.owner.upgrade() else {
-            return PaneChats { chats: vec![] };
-        };
-        let owner = owner.read(cx);
-        let mut chats: Vec<_> = owner
-            .chats
-            .values()
-            .filter_map(|pane| {
-                let pane = pane.read(cx);
-                if pane.is_agent_local() || pane.host_delivery_closing() {
-                    return None;
-                }
-                let (workspace, session) = pane.tab_context()?;
-                let workspace_config = owner.iced_workspace(workspace)?;
-                let target = pane.target();
-                let cwd = pane.cwd().to_path_buf();
-                let home = PathBuf::from(workspace_config.home_dir());
-                let metadata = self
-                    .mirror
-                    .as_ref()
-                    .and_then(|mirror| mirror.metadata.get(&target.session_uid));
-                let label = metadata.map(|(label, _)| label.clone()).unwrap_or_else(|| {
-                    self.folder_labels
-                        .get(&cwd)
-                        .and_then(|label| label.clone())
-                        .unwrap_or_else(|| {
-                            cwd.file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| workspace_config.name.clone())
-                        })
-                });
-                Some(PaneChat {
-                    session_uid: target.session_uid.clone(),
-                    busy: pane.is_working(),
-                    chat_session_id: pane.chat_session_id(),
-                    workspace: workspace_config.name.clone(),
-                    cwd,
-                    home: home.clone(),
-                    repos: workspace_config.repos.iter().map(PathBuf::from).collect(),
-                    remote: pane.is_remote()
-                        || workspace_config.is_legacy_remote()
-                        || crate::workspace_config::workspace_remote_id(workspace_config).is_some(),
-                    target: Some(target),
-                    workspace_uid: crate::layout::stable_path_hash(&home),
-                    label,
-                    active: metadata.map_or_else(
-                        || {
-                            owner.model.active() == Some(workspace)
-                                && owner.model.active_sessions.get(&workspace) == Some(&session)
-                        },
-                        |(_, active)| *active,
-                    ),
-                })
-            })
-            .collect();
-        chats.sort_by(|a, b| a.session_uid.cmp(&b.session_uid));
-        PaneChats { chats }
-    }
-    pub(super) fn deliver_to_pane(
-        &mut self,
-        delivery: gitterm_core::remote::task_host_link::DeliverToPane,
-        cx: &mut Context<Self>,
-    ) {
-        if self.mirror.is_none() || !self.agent.linked() {
-            return;
-        }
-        // Read the recipient ledger on every request, including after app restart.
-        // Corruption or an unreadable ledger fails closed before any submission.
-        let receipt_path = self.iced_config.join("pane-deliveries.json");
-        let loaded = match std::fs::read(&receipt_path) {
-            Ok(bytes) => serde_json::from_slice::<HashMap<String, PaneDeliveryResult>>(&bytes)
-                .map_err(|e| format!("Read pane delivery receipts: {e}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
-            Err(e) => Err(format!("Read pane delivery receipts: {e}")),
-        };
-        let mut receipts = match loaded {
-            Ok(receipts) => receipts,
-            Err(error) => {
-                self.agent
-                    .send(Command::PaneDeliveryResult(PaneDeliveryResult {
-                        id: delivery.id,
-                        status: "held".into(),
-                        detail: error,
-                    }));
-                return;
-            }
-        };
-        if let Some(result) = receipts.get(&delivery.id) {
-            self.agent.send(Command::PaneDeliveryResult(result.clone()));
-            return;
-        }
-        let pane = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .and_then(|source| source.owner.upgrade())
-            .and_then(|owner| {
-                owner
-                    .read(cx)
-                    .chats
-                    .values()
-                    .find(|pane| pane.read(cx).target().session_uid == delivery.session_uid)
-                    .cloned()
-            });
-        let mut terminal = false;
-        let (status, detail) = match pane {
-            None => ("held", "Pane is not open".into()),
-            Some(pane) if pane.read(cx).is_working() || pane.read(cx).host_delivery_closing() => {
-                ("held", "Pane is busy or closing".into())
-            }
-            Some(pane) if pane.read(cx).is_agent_local() || pane.read(cx).is_remote() => {
-                terminal = true;
-                (
-                    "failed",
-                    "Delivery target is not an app-owned local pane".into(),
-                )
-            }
-            Some(pane) => {
-                use gitterm_gpui_chat::adapter::ReceiptState;
-                // Reserve durably before the harness can accept the prompt. If the
-                // app exits mid-submit, retries retain this uncertain receipt.
-                let reserved = PaneDeliveryResult {
-                    id: delivery.id.clone(),
-                    status: "held".into(),
-                    detail: "Pane submission outcome is unknown".into(),
-                };
-                receipts.insert(delivery.id.clone(), reserved);
-                if let Err(error) = save_pane_receipts(&receipt_path, &receipts) {
-                    self.agent
-                        .send(Command::PaneDeliveryResult(PaneDeliveryResult {
-                            id: delivery.id,
-                            status: "held".into(),
-                            detail: error,
-                        }));
-                    return;
-                }
-                let receipt = pane.update(cx, |pane, cx| {
-                    pane.submit_prompt_from_host(delivery.prompt, self, cx)
-                });
-                match receipt.state {
-                    ReceiptState::ChannelAccepted
-                    | ReceiptState::Written
-                    | ReceiptState::Resolved => {
-                        terminal = true;
-                        ("delivered", String::new())
-                    }
-                    ReceiptState::Rejected(error) => {
-                        terminal = true;
-                        ("failed", error)
-                    }
-                    // Unknown submission is retained too, so retries cannot duplicate it.
-                    state => {
-                        terminal = true;
-                        ("held", state.label())
-                    }
-                }
-            }
-        };
-        let result = PaneDeliveryResult {
-            id: delivery.id,
-            status: status.into(),
-            detail,
-        };
-        if terminal {
-            receipts.insert(result.id.clone(), result.clone());
-            if let Err(error) = save_pane_receipts(&receipt_path, &receipts) {
-                self.agent
-                    .send(Command::PaneDeliveryResult(PaneDeliveryResult {
-                        id: result.id,
-                        status: "held".into(),
-                        detail: error,
-                    }));
-                return;
-            }
-        }
-        self.agent.send(Command::PaneDeliveryResult(result));
-        self.publish_pane_chats(cx);
-    }
-}
-
-fn save_pane_receipts(
-    path: &Path,
-    receipts: &HashMap<String, PaneDeliveryResult>,
-) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(receipts)
-        .map_err(|e| format!("Encode pane delivery receipts: {e}"))?;
-    gitterm_core::merge_plan::write_atomically(path, &bytes)
 }

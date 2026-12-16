@@ -23,7 +23,6 @@ pub struct AppConnection {
     pub hello: Option<TaskHostHello>,
     pub ready: bool,
     pub accepted: HashSet<String>,
-    pub panes: Vec<super::protocol::v6::PaneChat>,
     pub browser_callers: HashMap<String, u64>,
     pub browser_generation: u64,
     pub link_generation: String,

@@ -353,7 +353,8 @@ pub(crate) fn connect(
         // while it runs (nothing is mounted).
         let needs_work_transfer = session.has_capability(stage4::STAGE6_TRANSFER_CAPABILITY)
             && (!session.has_capability(stage4::WORK_DATA_MOVED_CAPABILITY)
-                || !session.has_capability(stage4::BROWSER_DATA_MOVED_CAPABILITY));
+                || !session.has_capability(stage4::BROWSER_DATA_MOVED_CAPABILITY)
+                || !session.has_capability(stage4::PANE_RECEIPTS_MOVED_CAPABILITY));
         if needs_work_transfer
             || !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
             || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)

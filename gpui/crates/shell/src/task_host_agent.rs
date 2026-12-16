@@ -368,11 +368,7 @@ impl TaskHostOwner {
                     }
                 }
             }
-            // Only a mirror consumes agent task descriptors and pane delivery.
-            Event::DeliverToPane(delivery) => {
-                self.deliver_to_pane(delivery, cx);
-                return;
-            }
+            Event::DeliverToPane(_) => return,
             Event::TaskRecoveryNotice(notice) => {
                 if self.notice.as_deref() != Some(&notice) {
                     self.notice = Some(notice.clone());
@@ -432,7 +428,6 @@ impl TaskHostOwner {
                 }
                 if self.mirror.is_some() {
                     self.notice = self.agent_task_failure.clone();
-                    self.publish_pane_chats(cx);
                 }
                 self.resend_agent_deliveries(cx);
             }

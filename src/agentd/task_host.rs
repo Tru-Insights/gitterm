@@ -1403,11 +1403,7 @@ impl AgentDeliverySink {
                 busy: !admission.allows(activity),
             }));
         }
-        Ok(local
-            .pane_chats()
-            .iter()
-            .find(|p| p.session_uid == uid)
-            .map(|p| DeliveryChatState { busy: p.busy }))
+        Ok(None)
     }
     fn deliver_with(
         &self,
@@ -1442,8 +1438,6 @@ impl AgentDeliverySink {
                         admission,
                     )
                     .map_err(|e| format!("deliver to agent chat: {}", e.message()))?;
-            } else {
-                local.deliver_to_pane(&request)?;
             }
             Ok(local
                 .delivery_receipt(&request.id)
@@ -1586,60 +1580,7 @@ impl CallerFacts for AgentCallerFacts {
                 },
             });
         }
-        let pane = local
-            .pane_chats()
-            .into_iter()
-            .find(|p| p.session_uid == uid)
-            .ok_or("unknown/closed caller or app is not Ready")?;
-        let target = pane.target.ok_or("pane caller facts are incomplete")?;
-        if pane.remote
-            || pane.workspace.is_empty()
-            || !Path::new(&pane.cwd).is_absolute()
-            || !Path::new(&pane.home).is_absolute()
-            || pane.repos.iter().any(|p| !Path::new(p).is_absolute())
-        {
-            return Err("pane caller is remote or has incomplete roots".into());
-        }
-        Ok(Caller {
-            target: session::Target {
-                tab_id: usize::try_from(target.tab_id)
-                    .map_err(|_| "pane target does not fit this platform")?,
-                session_uid: uid.into(),
-                task_id: target.task_id,
-                task_session_id: target.task_session_id,
-            },
-            workspace_uid: target.workspace_uid,
-            local_root: Some(pane.home.clone().into()),
-            tab: CallerTab {
-                session_uid: uid.into(),
-                chat_session_id: pane.chat_session_id,
-                workspace: pane.workspace,
-                cwd: pane.cwd.into(),
-                remote: false,
-                home: pane.home.into(),
-                repos: pane.repos.into_iter().map(PathBuf::from).collect(),
-            },
-        })
-    }
-    /// Task-session panes the app reports. Agent chats have no window and
-    /// workers are not panes, so with no app linked this is empty.
-    fn open_sessions(&self) -> Vec<gitterm_core::task_host::OpenSession> {
-        let Some(local) = self.local.upgrade() else {
-            return Vec::new();
-        };
-        local
-            .pane_chats()
-            .into_iter()
-            .filter_map(|pane| {
-                let task_session_id = pane.target.as_ref()?.task_session_id.clone()?;
-                Some(gitterm_core::task_host::OpenSession {
-                    session_id: Some(task_session_id),
-                    label: pane.label,
-                    workspace: pane.workspace,
-                    is_active: pane.active,
-                })
-            })
-            .collect()
+        Err("The agent chat caller is closed or unknown".into())
     }
     fn chat_sessions(&self) -> Vec<session::State> {
         let Some(local) = self.local.upgrade() else {
@@ -1649,7 +1590,6 @@ impl CallerFacts for AgentCallerFacts {
             .agent_chats()
             .into_iter()
             .map(|c| c.session_uid)
-            .chain(local.pane_chats().into_iter().map(|p| p.session_uid))
             .filter_map(|uid| self.caller(&uid).ok())
             .map(|c| session::State {
                 target: c.target,
