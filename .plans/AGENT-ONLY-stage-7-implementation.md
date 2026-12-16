@@ -26,23 +26,55 @@ handoff and Done checklist. This plan also builds on:
   Stage 7;
 - the owner decisions AGENT-ONLY, AGENT-OWNS-ALL, HOST-OWNS-WORKSPACES,
   HOST-OWNS-TABS, CATALOG-PRINCIPALS, MACS-EDIT-EACH-OTHER, OVERNIGHT 12-14
-  and STAGE4-TELL-TRACEY in `docs/agent-only.md`.
+  and STAGE4-TELL-TRACEY in the owner's `docs/agent-only.md` record
+  (outside this checkout).
 
 This plan does not restate those documents.
 
-**Line references** are pinned to `b5564416`, the Stage 3 branch head this
-task is based on. That head has the agent's headless worker terminals and
-mirrored worker tabs, but GPUI still carries `agent_owns_tasks`
-(`gpui/crates/shell/src/task_host.rs:547`) and the `Legacy`/`Host` task
-decisions (`task_host_mirror.rs:17-50`). So the 1(b) GPUI task-host deletion is
-**not** on this base. Slice 0 re-pins every reference against `v6` once
-Stages 3, 4 and 6 are merged.
+**Slice 0 baseline.** Line references below are pinned to
+`origin/v6` at `65b6bcc174d1588c9047dfedf93c3b9a5cd3ba90`. The remote
+branch and the build's starting commit match. The Stage 3 catalog (#504),
+Stage 5 durable attempts (#502) and 1(a–d) (#494, #498, #496, #499) are
+on this base. Stage 4 device identity (#500), host settings and device
+presentation (#509, through slice 2(c)) are also on v6. Connections, the
+agent credential store and relay (Stage 4 slice 3), and the headless Work
+jobs (Stage 4 slice 4) are still outstanding. The Connections and Work
+definitions are in `proto/gitterm/agent/v6/agent.proto:1098-1105,1172-1176`.
+The local-owner server registers settings, presentation and activation
+(`A/local_owner_server.rs:235-256`).
+Stage 6 is off base. Its branch at `4f43188b` has `ListChatFacts` and
+`GetPlanLimits`. The subsystem readiness contract is pending on both branches.
 
-**When implementation can start.** Stages 3, 4 and 6 and 1(a–d) are on `v6`.
-Slices 1 and 3 (agent services, additive) can start once Stage 4 is on `v6`.
-The GPUI cutovers (slices 2, 4, 5 and 6) need Stage 6 as well. The repo and
-Find cutovers delete code that reads `chat-meta/` and PR state, which Stage 6
-moves.
+**Implementation gate.** Slice 1's host-side Repo feeds can use the Stage 3
+catalog admission already on v6. Slice 3 requires both the Stage 4
+credential store for D5 and the Stage 6 readiness transport. Stage 6 §3.1
+defines `SubsystemStatus` in `HandshakeResponse` and readiness updates in
+`WatchTasksEvent.subsystems`. Both are absent on this base
+(`proto/gitterm/agent/v6/agent.proto:62-80,776-783`). The required
+`ranking_key_missing_visible` test covers that readiness row as well as
+the typed Rank error. A typed error alone would leave the readiness part
+of the reviewed contract out. The build stops here under the Stage 6
+dependency rule. The coordination question is whether to resume slice 3
+after both prerequisites land or explicitly revise §2.3 and D5 to stage
+the ranking work.
+
+Slices 2, 4, 5 and 6 remain cutovers with their own prerequisites. The repo
+and Find cutovers remove desktop code that reads chat facts and PR state,
+which Stage 6 moves. The Find cutover also requires the owner to enter the
+ranking key on both Macs.
+
+**Baseline calls.** F17 already uses the index path for running Claude
+chats. Keep the fallback for newly running chats whose transcripts have
+yet to reach the index, and keep the 30-row bound for other history.
+The existing terminal mode parser is the ordinary-session hook for D9.
+D8 has owner approval for slice 6.
+
+**Gate-machine measurements pending.** This task is limited to the existing
+worktree and isolated tests, with computer use and access to running apps,
+agents and their state prohibited. Selection of the gate-machine checkout,
+the bench launchd fixture, the §3.2 timings, Stage 4 relay throughput and
+the §3.5 idle CPU baseline remain open. The relay throughput also needs the
+Stage 4 relay implementation.
 
 ## 1. Inventory (done is measured against this list)
 
@@ -65,25 +97,25 @@ runs git in the GPUI process.
 |---|---|---|---|---|---|
 | G1 | `S/owner.rs:253-278` | The owner's 5 s maintenance clock dispatches `Intent::Maintenance{focused: git_visible}`, plus `Intent::Wake` after a gap over 300 s | every 5 s | yes | Deleted. The agent schedules (slice 1). The client sends visibility only |
 | G2 | `S/workspace_status.rs:285-401` | Maintenance and context intents go to the **active** workspace only. Inactive workspaces keep cached `session_status` | per tick | active workspace, Git sidebar hidden or not | Demand: the active workspace's checkouts on each connected client (§2.2) |
-| G3 | `C/status.rs:43-47,150-183,228-244` | Adaptive cadence: 5/10/15 s dirty, 5/10/15/30 s clean, 20 s not a repo. Floor 15 s when the Git view is not focused. `Input` drops a slowed interval to 5 s. `SchedulePoll` is dropped by the host (`S/owner.rs:1330-1340`) | per tick | yes | Same reducer, run by the agent per checkout (slice 1). Unchanged constants |
-| G4 | `S/owner.rs:1342-1420` → `C/runtime.rs:259-270,345-355` → `C/git_status.rs:61-110,218` | `CollectStatus`: local `git status --porcelain=v2 --branch` and `rev-parse --show-toplevel`, git2 fallback. Remote goes to `GitStatus` | per due poll | yes | `Repo.WatchCheckout` (slice 2). One code path for local and remote; remote goes through the Stage 4 relay |
-| G5 | `S/lib.rs:660-675`, `S/pane.rs:106-116`, `S/owner.rs:1286-1330,1678-1683`, `S/lib.rs:1334-1383` | Wake on window refocus, `Input` on terminal input, `EnterGit` on sidebar entry, immediate collect on tab, session, workspace or root change | events | yes (active workspace) | `Repo.SetDemand` advisory events (§2.2). The agent runs the same reducer intents |
-| G6 | `S/owner.rs:1540-1650`, `S/review_reload.rs:1-60`, `R/repo.rs:105-185`, `C/git_diff.rs:177` | Review: one status job, then one git2 diff per changed file, in sequence. Loads when the review pane is shown, forced, or when the `SnapshotKey` changes | events | no | `Repo.Review` at a status revision (slice 2) |
+| G3 | `C/status.rs:43-47,150-183,228-244` | Adaptive cadence: 5/10/15 s dirty, 5/10/15/30 s clean, 20 s not a repo. Floor 15 s when the Git view is not focused. `Input` drops a slowed interval to 5 s. `SchedulePoll` is dropped by the host (`S/owner.rs:1347-1357`) | per tick | yes | Same reducer, run by the agent per checkout (slice 1). Unchanged constants |
+| G4 | `S/owner.rs:1359-1437` → `C/runtime.rs:259-270,345-355` → `C/git_status.rs:61-110,218` | `CollectStatus`: local `git status --porcelain=v2 --branch` and `rev-parse --show-toplevel`, git2 fallback. Remote goes to `GitStatus` | per due poll | yes | `Repo.WatchCheckout` (slice 2). One code path for local and remote; remote goes through the Stage 4 relay |
+| G5 | `S/lib.rs:683-699`, `S/pane.rs:114-124`, `S/owner.rs:1303-1347,1695-1700`, `S/lib.rs:1414-1463` | Wake on window refocus, `Input` on terminal input, `EnterGit` on sidebar entry, immediate collect on tab, session, workspace or root change | events | yes (active workspace) | `Repo.SetDemand` advisory events (§2.2). The agent runs the same reducer intents |
+| G6 | `S/owner.rs:1557-1667`, `S/review_reload.rs:1-60`, `R/repo.rs:105-185`, `C/git_diff.rs:177` | Review: one status job, then one git2 diff per changed file, in sequence. Loads when the review pane is shown, forced, or when the `SnapshotKey` changes | events | no | `Repo.Review` at a status revision (slice 2) |
 | G7 | `R/repo.rs:20-110`, `C/review/collect.rs:63,153,181,231,263,547,686` | Aggregate review: status, ahead/behind, `for-each-ref`, then per-source diffs (branch, commit, range, turn). One-shot, no polling | on open | no | `Repo.AggregateReview` (slice 2) |
-| G8 | `S/git_view.rs:126-205,247,917-1000`; `S/lib.rs:938-951` | Worktrees mode: `worktree list --porcelain -z`, `for-each-ref refs/heads`, then a full status per worktree. Reload after 15 s while shown (`:152`), on mode entry and after an action | 5 s tick, 15 s gate | no | `Repo.WatchCheckout` field `worktrees` (slice 2) |
-| G9 | `S/task_panel.rs:3800-3860` → `S/git_view.rs:2350` | Tasks rail worktree counts: the same `collect()`, 15 s per root while the Tasks rail is shown | 5 s tick, 15 s gate | no | `Repo.WatchCheckout` field `worktrees` |
-| G10 | `S/git_view.rs:1119-1131,1198,1207-1217,1269,1288-1307` → `C/task_worktree.rs:407,897,929,1038` | Worktree Open, Adopt and Remove (with `--force` on retry): ownership checks, then `git worktree remove` | user action | no | Adopt and Remove: `Repo.WorktreeAction` (slice 2), with today's validation and task-worktree protections moved unchanged. Open is a Stage 3 open (the catalog opens the worktree as a workspace or tab), not a `Repo` action |
-| G11 | `S/git_view.rs:933-955` from `S/task_panel.rs:1143,1211` | Task create form: `rev-parse --git-dir` (synchronous, on the UI path) and `for-each-ref refs/heads` | form open | no | `Repo.ListBranches` (slice 2) |
-| G12 | `S/task_host.rs:1256,2663` | `folder_label` runs a full `git status` to name each new pane folder | per new folder | yes | Repo name from the catalog's admitted checkout (Stage 3). No git |
-| G13 | `S/data.rs:1999-2101,2200-2218,2323,2356` → `C/work/worktrees.rs:49`; `S/files_view.rs:544` | Worktree follow: `worktree list --porcelain` when a chat tool call yields candidate paths, then `ContextChanged` | per chat tool event | **yes** | Agent: the session's followed worktree is computed from the agent's own chat events and published as session metadata (slice 2) |
-| G14 | `S/work_sidebar.rs:35-54,551-700` → `C/workspace_overview::refresh`; `S/data.rs:1222,1313,1590-1665,2446` → `C/git_facts.rs:295,411` | Work overview: per owned branch `git status`, ahead/behind (`%(ahead-behind)`), `worktree list`; document scan. 10 s `GIT_TIMEOUT` each. `VISIBLE_POLL` 15 s, `VISIBLE_SLOW_POLL` 30 s, `HIDDEN_POLL` 60 s, `DOCUMENTS_POLL` 60 s (`C/work/state.rs:10-14`) | 5 s tick, gated | **yes, 60 s** | `Repo.WatchBranches` (slice 2), demand from shown Work sidebars only (behaviour change 3) |
-| G15 | `C/remote/source.rs:146-227`; `S/remote_client.rs:98,338-350`; `S/remote_client/source.rs:30-70` | `WorkspaceSource` dispatch: local arm calls `collect_repo_status` and `collect_file_diff` directly; remote arm uses `block_on` over the RPC | per G4/G6 | as caller | Deleted. GPUI has one `Repo` client. `block_on` goes with it |
+| G8 | `S/git_view.rs:126-205,247,917-1000`; `S/lib.rs:962-975` | Worktrees mode: `worktree list --porcelain -z`, `for-each-ref refs/heads`, then a full status per worktree. Reload after 15 s while shown (`:152`), on mode entry and after an action | 5 s tick, 15 s gate | no | `Repo.WatchCheckout` field `worktrees` (slice 2) |
+| G9 | `S/task_panel.rs:3916-3974` → `S/git_view.rs:2385` | Tasks rail worktree counts: the same `collect()`, 15 s per root while the Tasks rail is shown | 5 s tick, 15 s gate | no | `Repo.WatchCheckout` field `worktrees` |
+| G10 | `S/git_view.rs:1110-1133,1200,1209-1219,1272,1291-1310` → `C/task_worktree.rs:407,923,955,1064` | Worktree Open, Adopt and Remove (with `--force` on retry): ownership checks, then `git worktree remove` | user action | no | Adopt and Remove: `Repo.WorktreeAction` (slice 2), with today's validation and task-worktree protections moved unchanged. Open is a Stage 3 open (the catalog opens the worktree as a workspace or tab), not a `Repo` action |
+| G11 | `S/git_view.rs:933-955` from `S/task_panel.rs:1159,1227` | Task create form: `rev-parse --git-dir` (synchronous, on the UI path) and `for-each-ref refs/heads` | form open | no | `Repo.ListBranches` (slice 2) |
+| G12 | `S/task_host.rs:1262,2681` | `folder_label` runs a full `git status` to name each new pane folder | per new folder | yes | Repo name from the catalog's admitted checkout (Stage 3). No git |
+| G13 | `S/data.rs:2006-2108,2207-2225,2330,2363` → `C/work/worktrees.rs:49`; `S/files_view.rs:544` | Worktree follow: `worktree list --porcelain` when a chat tool call yields candidate paths, then `ContextChanged` | per chat tool event | **yes** | Agent: the session's followed worktree is computed from the agent's own chat events and published as session metadata (slice 2) |
+| G14 | `S/work_sidebar.rs:35-54,551-700` → `src/workspace_overview.rs:220`; `S/data.rs:1229,1320,1597-1672,2453` → `C/git_facts.rs:295,411` | Work overview: per owned branch `git status`, ahead/behind (`%(ahead-behind)`), `worktree list`; document scan. 10 s `GIT_TIMEOUT` each. `VISIBLE_POLL` 15 s, `VISIBLE_SLOW_POLL` 30 s, `HIDDEN_POLL` 60 s, `DOCUMENTS_POLL` 60 s (`C/work/state.rs:10-14`) | 5 s tick, gated | **yes, 60 s** | `Repo.WatchBranches` (slice 2), demand from shown Work sidebars only (behaviour change 3) |
+| G15 | `C/remote/source.rs:146-227`; `S/remote_client.rs:98,361-373`; `S/remote_client/source.rs:30-70` | `WorkspaceSource` dispatch: local arm calls `collect_repo_status` and `collect_file_diff` directly; remote arm uses `block_on` over the RPC | per G4/G6 | as caller | Deleted. GPUI has one `Repo` client. `block_on` goes with it |
 
 ### 1.2 Find, chat index, history and overview
 
 Index sources are Claude, Codex and Pi only (`C/chats.rs:79-86`); the walk is
 `~/.claude/projects` (depth 1), `~/.codex/sessions` (depth 3) and
-`~/.pi/agent/sessions` (depth 1) (`C/find.rs:912-998`). On this machine that is
+`~/.pi/agent/sessions` (depth 1) (`C/find.rs:924-1010`). On this machine that is
 1,839 transcripts (3.6 GB Claude, 4.5 GB Codex). Matching is a substring match
 over title, folder, branch, issue keys, repos and child titles
 (`C/chats.rs:215-260`); there is no full-text search. The native watcher starts
@@ -91,102 +123,116 @@ only in the agent (`C/find_watch.rs:1-2`).
 
 | ID | Where | Today | Cadence and trigger | Runs hidden | Destination |
 |---|---|---|---|---|---|
-| F1 | `C/find_index.rs:16-35,181-327,340-349` | `SharedLocalIndex`: `Mutex<State>` + `Condvar`, one owner per home in each process. The walk runs outside the lock; waiters share one queued pass | per `refresh()` | n/a | Kept, agent process only. Queries take the published `Arc` snapshot (§2.3) |
-| F2 | `C/find.rs:1036-1181` | `try_refresh`: walk three roots, `stat` every transcript, parse changed files, one cwd/git proof per unique cwd (unresolved re-tried after 30 s), sort by mtime | every `refresh()` call | as caller | Agent only, driven by the watcher. A query never forces a walk |
-| F3 | `C/find_watch.rs:14-16,76-127,134-179,663-685,822-940` | Native watcher (FSEvents and others), epoch coalescing, `INPUT_FLOOR` 5 s, `INPUT_SAFETY_INTERVAL` 60 s recovery walk, 5 s probe | events, 60 s safety | agent | Kept unchanged. Its invalidations also feed `Find.Watch` (slice 3) |
-| F4 | `S/data.rs:1666-1680` | `read_local_chat_index`: `refresh()` then a **full `Vec` clone** of every entry. Used by Find, Work, PR discovery and titles | per caller | as caller | Deleted (slice 4) |
-| F5 | `S/find_sidebar.rs:3328-3475,3534-3640` | Find `LoadIndex`: F4, optional repo-root clear, Live catch-up, `attach_facts` (a `read_dir` of facts plus one file per entry, `C/chat_facts.rs:1117-1160`), `tasks.load()` + `resolve_tree` | on Find or picker open, freshness 30 s local, 60 s remote (`C/find/state.rs:9-10,173-197`) | no | `Find.Query` and `Find.Watch` (slice 4) |
-| F6 | `S/find_sidebar.rs:3548-3552`, `S/remote_shell.rs:362,374,1186-1236`, `S/remote_client.rs:208,666-668`, `C/remote/client.rs:614-630` | Remote Find: full `ListChats` per remote, filtered in GPUI | Find open, 60 s freshness | no | `Find.Query` on the owning host through the relay (slice 4) |
-| F7 | `S/find_sidebar.rs:3641-3670` | Preview: local `load_preview_data`; remote `ChatPreview` and `ClaudeChatHistory` | on selection | no | `ChatPreview` and `ClaudeChatHistory` for both (existing RPCs, now also local) |
-| F8 | `S/find_sidebar.rs:3987-4210`, `S/lib.rs:925-957` | Overview: remote `ListClaudeChats` every 10 s (60 s while in flight); local transcript gist read every 4.5 s per open session in 4 MiB chunks | 5 s tick | no (gated `:4097-4107`) | `Find.WatchOverview{session_uids}` for shown sessions (slice 4). The agent tails transcripts it already writes or reads |
+| F1 | `C/find_index.rs:16-35,185-331,344-353` | `SharedLocalIndex`: `Mutex<State>` + `Condvar`, one owner per home in each process. The walk runs outside the lock; waiters share one queued pass | per `refresh()` | n/a | Kept, agent process only. Queries take the published `Arc` snapshot (§2.3) |
+| F2 | `C/find.rs:1048-1193` | `try_refresh`: walk three roots, `stat` every transcript, parse changed files, one cwd/git proof per unique cwd (unresolved re-tried after 30 s), sort by mtime | every `refresh()` call | as caller | Agent only, driven by the watcher. A query never forces a walk |
+| F3 | `C/find_watch.rs:14-16,76-127,134-183,688-710,847-965` | Native watcher (FSEvents and others), epoch coalescing, `INPUT_FLOOR` 5 s, `INPUT_SAFETY_INTERVAL` 60 s recovery walk, 5 s probe | events, 60 s safety | agent | Kept unchanged. Its invalidations also feed `Find.Watch` (slice 3) |
+| F4 | `S/data.rs:1673-1687` | `read_local_chat_index`: `refresh()` then a **full `Vec` clone** of every entry. Used by Find, Work, PR discovery and titles | per caller | as caller | Deleted (slice 4) |
+| F5 | `S/find_sidebar.rs:3328-3475,3534-3651` | Find `LoadIndex`: F4, optional repo-root clear, Live catch-up, `attach_facts` (a `read_dir` of facts plus one file per entry, `C/chat_facts.rs:1117-1160`), `tasks.load()` + `resolve_tree` | on Find or picker open, freshness 30 s local, 60 s remote (`C/find/state.rs:9-10,180-204`) | no | `Find.Query` and `Find.Watch` (slice 4) |
+| F6 | `S/find_sidebar.rs:3548-3552`, `S/remote_shell.rs:609,621,1435-1485`, `S/remote_client.rs:231,718-720`, `C/remote/client.rs:715-731` | Remote Find: full `ListChats` per remote, filtered in GPUI | Find open, 60 s freshness | no | `Find.Query` on the owning host through the relay (slice 4) |
+| F7 | `S/find_sidebar.rs:3652-3699` | Preview: local `load_preview_data`; remote `ChatPreview` and `ClaudeChatHistory` | on selection | no | `ChatPreview` and `ClaudeChatHistory` for both (existing RPCs, now also local) |
+| F8 | `S/find_sidebar.rs:4016-4239`, `S/lib.rs:949-981` | Overview: remote `ListClaudeChats` every 10 s (60 s while in flight); local transcript gist read every 4.5 s per open session in 4 MiB chunks | 5 s tick | no (gated `:4126-4136`) | `Find.WatchOverview{session_uids}` for shown sessions (slice 4). The agent tails transcripts it already writes or reads |
 | F9 | `S/find_sidebar.rs:616-775,898-960` | Relevance ranking: POST to `api.typesafe.ai` with `TYPESAFE_API_KEY` from GPUI's env, 15 s timeout, local entries only | on filter change, sidebar active | no | `Find.Rank` on the agent, key in Stage 4's credential store (decision D5) |
-| F10 | `S/work_sidebar.rs:680-935` → `S/data.rs:919,1013,1099-1104` | Work load reads the whole index (`read_live_chat_index` or `read_iced_chat_index`) plus repo, PR, branch and task facts | sidebar open, stale, `IndexChanged` | no (except stale-summary paths) | `Find.Query{scope: workspace}` plus Stage 4 `Work.Watch` and Stage 6 `WatchPrs` |
-| F11 | `S/workspace_config.rs:1186-1196`; `S/chat/background.rs:88-105,255-263,315-375`; `S/sessions.rs:1223,1485-1530,3575` | Strip titles: whole-index walk and clone on turn end (at most every 30 s) and on title-binding events | events | **yes** | Session title in the session metadata the agent publishes (Stage 3 tab metadata). No index read |
-| F12 | `S/sessions.rs:3341-3359` | After **Index older chats**: forced `LoadIndex` and every Work sidebar reload | after backfill | n/a | A `Find.Watch` reset from the agent after its backfill |
-| F13 | `S/phone_host.rs:255-283,322-360` | GPUI phone host reuses GPUI's loaded index | follows F5 | n/a | Deleted with GPUI's index (the agent phone host is the only one after 1(b)) |
-| F14 | `S/lib.rs:5594-5630` → `C/plan_limits::latest_codex_limits` | Usage page reads Codex rollouts in GPUI (Stage 6 O6) | on Usage open | no | `GetPlanLimits` (Stage 6) gains the Codex reading, parsed on the agent (slice 4) |
+| F10 | `S/work_sidebar.rs:680-942` → `S/data.rs:926,1020,1106-1111` | Work load reads the whole index (`read_live_chat_index` or `read_iced_chat_index`) plus repo, PR, branch and task facts | sidebar open, stale, `IndexChanged` | no (except stale-summary paths) | `Find.Query{scope: workspace}` plus Stage 4 `Work.Watch` and Stage 6 `WatchPrs` |
+| F11 | `S/workspace_config.rs:1218-1228`; `S/chat/background.rs:88-105,255-263,315-375`; `S/sessions.rs:1413,1675-1720,3800` | Strip titles: whole-index walk and clone on turn end (at most every 30 s) and on title-binding events | events | **yes** | Session title in the session metadata the agent publishes (Stage 3 tab metadata). No index read |
+| F12 | `S/sessions.rs:3538-3588` | After **Index older chats**: invalidate local Find and reload the visible Find or Work sidebar | after backfill | n/a | A `Find.Watch` reset from the agent after its backfill |
+| F13 | Removed by `60b16726` (#498) | The dedicated agent phone host owns the phone index reads (F16–F17) | on request | n/a | Closed by 1(b) |
+| F14 | `S/lib.rs:5892-5928` → `C/plan_limits.rs:507` | Usage page reads Codex rollouts in GPUI (Stage 6 O6) | on Usage open | no | `GetPlanLimits` (Stage 6) gains the Codex reading, parsed on the agent (slice 4) |
 
 Agent-side Find and chat reads that change:
 
 | ID | Where | Today | Destination |
 |---|---|---|---|
-| F15 | `A/server.rs:1149-1156,2038-2049` | `ListChats`: a fresh `refresh()` walk per call, clone of the whole `Vec`, no limit, **no admission check** | Retired at the slice 4 cutover (§2.6) |
-| F16 | `C/remote/phone/agent_host.rs:507-526,595-607`; `C/remote/phone/phone_http.rs:905-1010` | Phone listing: `refresh()` walk and clone per request, then the 30 newest Claude entries (`RECENT_CHATS`) | Snapshot query, no walk per request, same 30 rows (slice 3) |
-| F17 | `C/remote/phone/phone_http.rs:1200-1215`; `agent_host.rs:528+` | History: `read_dir(~/.claude/projects)` per request when the session path is not cached | Unchanged lookup, but through the index path map first (`claude_session_path`, no walk) |
-| F18 | `A/pr_watch.rs:17,101-142`; `C/work/pr_watch.rs:403-480,1220-1232` | The agent registers the watcher and runs the 60 s safety walk inside the PR loop | Kept (Stage 6 owns the PR loop). Find invalidations come from the same watcher |
+| F15 | `A/server.rs:1467-1474,2608-2619` | `ListChats`: a fresh `refresh()` walk per call, clone of the whole `Vec`, no limit, **no admission check** | Retired at the slice 4 cutover (§2.6) |
+| F16 | `C/remote/phone/agent_host.rs:579-598,667-679`; `C/remote/phone/phone_http.rs:950-1056` | Phone listing: `refresh()` walk and clone per request, then the 30 newest Claude entries (`RECENT_CHATS`) | Snapshot query, no walk per request, same 30 rows (slice 3) |
+| F17 | `C/remote/phone/phone_http.rs:1246-1261`; `C/remote/phone/agent_host.rs:600-622,681-716` | History: running Claude uses the published path map, then the runtime registry, then a project-directory lookup. Non-running history refreshes the index and checks the 30 recent Claude rows | Use snapshot history and keep the running-session fallback and the recent-row authority |
+| F18 | `A/pr_watch.rs:17,101-142`; `C/work/pr_watch.rs:418-491,1233-1245` | The agent registers the watcher and runs the 60 s safety walk inside the PR loop | Kept (Stage 6 owns the PR loop). Find invalidations come from the same watcher |
 
 ### 1.3 Remote and mini mirrors
 
 No poll here is gated on a remote view being visible. Gating is only
 `live_chat_enabled`, safe mode and `workspace_save_pending`
-(`S/remote_workspaces.rs:1062-1066`).
+(`S/remote_workspaces.rs:1064-1068`).
 
 | ID | Where | Today | Cadence | Runs hidden | Destination |
 |---|---|---|---|---|---|
-| M1 | `S/lib.rs:1007`, `S/remote_workspaces.rs:875-890` | `start_mirror_poll` at shell construction: `poll_mirrors` then `mount_adopted_chats`, forever | 3 s | yes | Deleted (slice 5) |
-| M2 | `S/remote_workspaces.rs:892-894,1056-1330`, `:40-107` | Per connected remote, one job per pass: catalog snapshot or `list_workspaces`, `workspace_tabs` in batches of 128, `chat_snapshot`, worker summaries (batch or per name) | 3 s, or at once after a change (`:1445`) | yes | Relayed host streams (§4). Older hosts: agent poller on demand |
-| M3 | `S/remote_workspaces.rs:1330-1448` | Publication on the UI thread: busy chats, workers, catalogs, `ClosedChats`, `apply_desktop_ack`, `mount_saved_mirror_tabs`, prune and sync workers, `refresh_find` + `cx.notify()` on change | per poll | yes | Delta application per stream into the affected entities only (slice 5) |
-| M4 | `S/remote_workspaces.rs:895-1054`; `S/remote_catalog.rs:35,206-264`; `S/remote_client.rs:38,475` | Catalog watch per remote on its own OS thread with a current-thread runtime, re-armed by the 3 s poll; fixed 3 s reconnect | stream, 3 s | yes | One relayed `Catalog.Watch` per host while a view needs it (slice 5). No OS thread |
-| M5 | `S/remote_workspaces.rs:1450-1554,2194-2230` | One-shot poll of an activating mirror; adopt | on demand | no | Relayed `Catalog.Snapshot` and host `ListWorkerSummaries` |
-| M6 | `S/remote_shell.rs:849-930,3533` | Handshake per remote without a timer; re-called on a saved-facts refresh | events | yes | Connection health and capabilities from the local agent (`Hosts.Watch`, §2.5) |
-| M7 | `S/task_host.rs:1059`, `S/task_host_mirror.rs:254-402` | Local task mirror loop: connect, `WatchTasks`, inner loop that drains channels with `try_recv` and sleeps `IngressPoll` 10–250 ms (`S/task_host.rs:144-174`); reconnect 1–30 s; 15 s ready deadline | 10–250 ms | yes | Event-driven `select!` over the streams. No polling sleep (slice 5) |
-| M8 | `S/task_host_mirror.rs:133-148,196-250,447-475` | `receive` foreground wait and `resume_task_host`, both on `IngressPoll` | 10–250 ms | n/a | `receive` becomes an awaited reply. `resume_task_host` is 1(b)'s deletion |
-| M9 | `S/task_host_mirror.rs:660-692` | `worker_snapshot` and `mirror_disconnected`: `LivePrs::accept_snapshot` + `cx.refresh_windows()` | per snapshot | yes | **Stage 6** (`WatchPrs`, no `refresh_windows`). Stage 7's guard checks it is gone |
-| M10 | `S/task_host_mirror.rs:194-207,696-722,903` | Pane delivery publication and receipts | per tick | yes | **Stage 6** slice 6 (pane delivery retired) |
+| M1 | `S/lib.rs:1033`, `S/remote_workspaces.rs:877-892` | `start_mirror_poll` at shell construction: `poll_mirrors` then `mount_adopted_chats`, forever | 3 s | yes | Deleted (slice 5) |
+| M2 | `S/remote_workspaces.rs:894-896,1058-1332`, `:40-107` | Per connected remote, one job per pass: catalog snapshot or `list_workspaces`, `workspace_tabs` in batches of 128, `chat_snapshot`, worker summaries (batch or per name) | 3 s, or at once after a change (`:1447`) | yes | Relayed host streams (§4). Older hosts: agent poller on demand |
+| M3 | `S/remote_workspaces.rs:1332-1450` | Publication on the UI thread: busy chats, workers, catalogs, `ClosedChats`, `apply_desktop_ack`, `mount_saved_mirror_tabs`, prune and sync workers, `refresh_find` + `cx.notify()` on change | per poll | yes | Delta application per stream into the affected entities only (slice 5) |
+| M4 | `S/remote_workspaces.rs:897-1056`; `S/remote_catalog.rs:35,206-264`; `S/remote_client.rs:38,527` | Catalog watch per remote on its own OS thread with a current-thread runtime, re-armed by the 3 s poll; fixed 3 s reconnect | stream, 3 s | yes | One relayed `Catalog.Watch` per host while a view needs it (slice 5). No OS thread |
+| M5 | `S/remote_workspaces.rs:1452-1556,2196-2232` | One-shot poll of an activating mirror; adopt | on demand | no | Relayed `Catalog.Snapshot` and host `ListWorkerSummaries` |
+| M6 | `S/remote_shell.rs:1120-1181,1474-1479` | Handshake per remote without a timer; re-called on a saved-facts refresh | events | yes | Connection health and capabilities from the local agent (`Hosts.Watch`, §2.5) |
+| M7 | `S/task_host.rs:1079`, `S/task_host_mirror.rs:299-480` | Local task mirror loop: connect, `WatchTasks`, inner loop that drains channels with `try_recv` and sleeps `IngressPoll` 10–250 ms (`S/task_host.rs:144-174`); reconnect 1–30 s; 15 s ready deadline | 10–250 ms | yes | Event-driven `select!` over the streams. No polling sleep (slice 5) |
+| M8 | `S/task_host_mirror.rs:145-163,211-295,527-555` | `receive` foreground wait and `resume_task_host`, both on `IngressPoll` | 10–250 ms | n/a | `receive` becomes an awaited reply. `resume_task_host` is already test-only (`S/task_host_mirror.rs:481-494`) |
+| M9 | `S/task_host_mirror.rs:745-777` | `worker_snapshot` and `mirror_disconnected`: `LivePrs::accept_snapshot` + `cx.refresh_windows()` | per snapshot | yes | **Stage 6** (`WatchPrs`, no `refresh_windows`). Stage 7's guard checks it is gone |
+| M10 | `S/task_host_mirror.rs:209-223,781-807,988` | Pane delivery publication and receipts | per tick | yes | **Stage 6** slice 6 (pane delivery retired) |
 
 ### 1.4 Attention and notifications
 
 | ID | Where | Today | Cadence | Runs hidden | Destination |
 |---|---|---|---|---|---|
-| N1 | `S/notifications.rs:432-455`, started at `S/owner.rs:344-346` (Live only) | 200 ms tick calls `notification_scripts` and posts each script | 200 ms | yes | Deleted. The agent decides on each observation change (slice 6) |
-| N2 | `S/notifications.rs:604-731` | Builds one observation per pane and per task, runs `NeedsYouNotifier::observe`, maps nudges to scripts | 200 ms | yes | Agent `AttentionService` (§2.4) |
-| N3 | `S/notifications.rs:604-615`, `S/task_host_sessions.rs:13-29` | `acknowledge_task_attention(front task)` on **every** tick, even when notifications are off; a synchronous task-store write path | 200 ms | yes | Agent: once per front change (`Attention.SetFront`) |
-| N4 | `S/notifications.rs:616-623`, `S/lib.rs:352` | `notifications.needs_you` setting; disabled drops queued parked scripts | per tick | yes | Per client (decision D7): each client sends its own host's setting as `notify` on every viewer stream, and gates presentation on it |
-| N5 | `S/notifications.rs:640-680,700-727` | Pane facts: chat `needs_you`, `running`; terminal `needs_input` or title attention, `running` from the title spinner or task live state, `requires_work`; task `RequiresInput` targets | per tick | yes | Agent observations from its own chats, PTY titles and task store |
-| N6 | `S/notifications.rs:458-552` | `front` = active workspace and active session; per-chat `cx.observe` | on sync | n/a | Client sends `SetFront` on its viewer stream; suppression is evaluated per viewer (§2.4) |
-| N7 | `S/notifications.rs:32-120`, `S/chat.rs:1864-1868` | `ChatAttention` reducer per chat; hidden chats keep ingesting events to keep it current | per harness event | **yes** | Agent per-session attention, published as `SessionAttention` deltas. Hidden client chats stop ingesting for attention |
-| N8 | `S/notifications.rs:732-790`; callers `S/task_host.rs:1645`, `S/task_host_watchdogs.rs:268`, `S/task_host_launch.rs:1996`, `S/task_host_runs.rs:581` | Delegation results set the parent chat's attention unless the parent is front | events | yes | Agent: the executor already sees these events (1(b), Stage 5) |
-| N9 | `S/park.rs:547-565` | Parked-return notice, bypassing the notifier | event | yes | Agent park transition (Stage 3) emits it, same bypass |
-| N10 | `S/notifications.rs:563-602`, `C/attention.rs:5` | Attention pulse, 500 ms, while a pane shows `HumanInputRequired` | 500 ms | n/a | **Kept in the client** (rendering). It reads `SessionAttention` |
+| N1 | `S/notifications.rs:474-497`, started at `S/owner.rs:344-346` (Live only) | 200 ms tick calls `notification_scripts` and posts each script | 200 ms | yes | Deleted. The agent decides on each observation change (slice 6) |
+| N2 | `S/notifications.rs:646-773` | Builds one observation per pane and per task, runs `NeedsYouNotifier::observe`, maps nudges to scripts | 200 ms | yes | Agent `AttentionService` (§2.4) |
+| N3 | `S/notifications.rs:646-657`, `S/task_host_sessions.rs:13-29` | `acknowledge_task_attention(front task)` on **every** tick, even when notifications are off; a synchronous task-store write path | 200 ms | yes | Agent: once per front change (`Attention.SetFront`) |
+| N4 | `S/notifications.rs:658-665`, `S/lib.rs:374` | `notifications.needs_you` setting; disabled drops queued parked scripts | per tick | yes | Per client (decision D7): each client sends its own host's setting as `notify` on every viewer stream, and gates presentation on it |
+| N5 | `S/notifications.rs:682-722,742-769` | Pane facts: chat `needs_you`, `running`; terminal `needs_input` or title attention, `running` from the title spinner or task live state, `requires_work`; task `RequiresInput` targets | per tick | yes | Agent observations from its own chats, PTY titles and task store |
+| N6 | `S/notifications.rs:500-594` | `front` = active workspace and active session; per-chat `cx.observe` | on sync | n/a | Client sends `SetFront` on its viewer stream; suppression is evaluated per viewer (§2.4) |
+| N7 | `S/notifications.rs:32-160`, `S/chat.rs:1924-1931` | `ChatAttention` reducer per chat; hidden chats keep ingesting events to keep it current | per harness event | **yes** | Agent per-session attention, published as `SessionAttention` deltas. Hidden client chats stop ingesting for attention |
+| N8 | `S/notifications.rs:774-832`; callers `S/task_host.rs:1651`, `S/task_host_watchdogs.rs:268`, `S/task_host_launch.rs:2204`, `S/task_host_runs.rs:581` | Delegation results set the parent chat's attention unless the parent is front | events | yes | Agent: the executor already sees these events (1(b), Stage 5) |
+| N9 | `S/park.rs:570-588` | Parked-return notice, bypassing the notifier | event | yes | Agent park transition (Stage 3) emits it, same bypass |
+| N10 | `S/notifications.rs:605-644`, `C/attention.rs:5` | Attention pulse, 500 ms, while a pane shows `HumanInputRequired` | 500 ms | n/a | **Kept in the client** (rendering). It reads `SessionAttention` |
 | N11 | `C/attention_notifications.rs:41-112` | `NeedsYouNotifier`: `LAUNCH_GRACE` 5 s, `REPEAT_AFTER` 60 s per `(target, label)`, level-triggered. `observe` takes the **full** observation set (`self.raised` is replaced each call) and returns early when disabled | n/a | n/a | Reused unchanged by the agent, one instance per viewer (§2.4) |
-| N12 | `C/attention_notifications.rs:114-162` | `osascript -e 'display notification …'` on a spawned thread: a **native helper process per notification** | per notice | n/a | GPUI stops calling it and presents with `UNUserNotificationCenter` in process (decision D8). The posters stay in core for Iced and go with Iced in Stage 2 |
+| N12 | `C/attention_notifications.rs:114-162` | `osascript -e 'display notification …'` on a spawned thread: a **native helper process per notification** | per notice | n/a | GPUI stops calling it and presents with `UNUserNotificationCenter` in process (decision D8). The posters still live in core after the Stage 2 Iced removal |
 | N13 | `C/attention.rs:77-108`, `C/attention_notifications.rs:164-190` | Title glyph classifiers (`✳` idle/needs input, spinner = working) | n/a | n/a | Used by the agent's PTY title tracker (slice 6) |
 
 Agent side today: phone push reuses `NeedsYouNotifier` with `front: false`,
 same 5 s and 60 s rules, one-shot Finished/Failed per turn
-(`C/remote/phone/phone_push.rs:85-228`), registered at `A/server.rs:2595-2601`.
-The agent already maps attention to park wake reasons (`A/local_host.rs:1785-1792`)
-and to worker rows (`A/worker_summaries.rs:155,211-213`). The agent's PTY
-sessions do **not** track terminal titles today, and 1(d) adds none: the
-reader thread's vte `Processor` (`A/sessions.rs:242`) advances only for
-worker sessions, into `Term<VoidListener>` (`A/worker_terminals.rs:353`),
-which drops title events; ordinary sessions do not advance it. Stage 7 adds
-title tracking (slice 6, D9).
+(`C/remote/phone/phone_push.rs:85-231`), registered at `A/server.rs:879-885`.
+The agent already maps attention to park wake reasons (`A/local_host.rs:2209-2216`)
+and to worker rows (`A/worker_summaries.rs:158,214-216`). The agent's PTY
+sessions do **not** track terminal titles today. The worker reader advances
+its vte `Processor` (`A/sessions.rs:887-888,923-931`) into
+`Term<VoidListener>` (`A/worker_terminals.rs:587`). Ordinary sessions
+already advance a mode-only `Processor` on the replay buffer
+(`A/sessions.rs:73-113,148-160,222-233`). Its handler omits OSC titles.
+Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
 
 ### 1.5 Agent handlers Stage 7 extends
 
 | ID | Where | Today |
 |---|---|---|
-| A1 | `A/server.rs:1026-1073` | `GitStatus`: catalog-admitted checkout (`admitted_git_checkout`, `:344-360`), `spawn_blocking`, fsmonitor off. Stateless, one collection per call |
-| A2 | `A/server.rs:1075-1147` | `GitDiff`: repo-relative path check, containment, 3,000-line cap (`A/git.rs`) |
-| A3 | `A/workspace_catalog/rpc.rs:322-380` | Catalog `Watch`: snapshot then deltas, `projection::visible` for non-full access, ends on revocation, channel 4 |
-| A4 | `A/server.rs:753-771`, `A/task_host.rs:434-452` | `WatchTasks` (local owner only), full snapshot per change, channel 1 |
-| A5 | `A/server.rs:907-1024` | `ListWorkspaces`, `ListWorkerSummaries` (batch decode off the executor) |
-| A6 | `A/server.rs:834-905` | `Handshake` capability list |
+| A1 | `A/server.rs:1344-1391` | `GitStatus`: catalog-admitted checkout (`admitted_git_checkout`, `:445-461`), `spawn_blocking`, fsmonitor off. Stateless, one collection per call |
+| A2 | `A/server.rs:1393-1465` | `GitDiff`: repo-relative path check, containment, 3,000-line cap (`A/git.rs`) |
+| A3 | `A/workspace_catalog/rpc.rs:406-454` | Catalog `Watch`: snapshot then deltas, `projection::visible` for non-full access, ends on revocation, channel 4 |
+| A4 | `A/server.rs:988-1013`, `A/task_host.rs:743-761` | `WatchTasks` (local owner only), full snapshot per change, channel 1 |
+| A5 | `A/server.rs:1225-1342` | `ListWorkspaces`, `ListWorkerSummaries` (batch decode off the executor) |
+| A6 | `A/server.rs:1076-1223` | `Handshake` capability list |
 
 ### 1.6 Assigned to other stages (checked by the Stage 7 guard)
 
-- GPUI task-host git: task create, prepare and remove (`S/task_host.rs:1815-1960`,
-  `S/task_host_panel.rs:258-372`), delegation guards (`S/task_host_delegate.rs:916-1077`,
-  `S/task_host_runs.rs:839-880`), delivery probe and push
-  (`S/task_host_panel.rs:27-100,362-372`). These belong to the GPUI task host,
-  which **1(b)** deletes. If any survives on `v6` at slice 0, it is reported to
-  the coordinator as a 1(b) gap; Stage 7's guard fails on it either way.
-- GPUI PR loops (`S/pr_live.rs:125-285,543-565,2549-2575`) and the Live fact
-  catch-up (`S/data.rs:1686-1730`): **Stage 6** (F4, F5 and slice 7 there).
-- Work notes git (`S/work_background.rs`, `C/work_notes.rs`): **Stage 4**.
-- Folder picker and Files tree directory reads (`S/folder_picker.rs:281,634`,
-  `S/files.rs:203`): file content, **Stage 8**.
+- **1(b) gap.** Live starts in mirror mode (`S/task_host.rs:542-554`),
+  the old ownership flag is gone, and the `Legacy`/`Host` modes are
+  test-only (`S/task_host_mirror.rs:19-33`). Desktop source still
+  contains local task create and prepare (`S/task_host.rs:1806-1966`,
+  `S/task_host_panel.rs:162-216`), remove and publish paths
+  (`S/task_host_panel.rs:269-446`), delegation guards
+  (`S/task_host_delegate.rs:916-1077`, `S/task_host_runs.rs:839-880`),
+  and the delivery probe (`S/task_host_panel.rs:27-86`). These remain
+  a source-guard gap even where the Live mirror bypasses the local code.
+  The phone host is already removed (F13).
+- **Stage 6 gap.** The old standalone GPUI PR scan and watcher cited by the
+  inventory survive in test-only paths
+  (`S/pr_live.rs:131-240,557-601,2561-2590`). Live still accepts full
+  PR snapshots from the task stream and refreshes windows on updates and
+  disconnect (M9), publishes pane delivery (M10), and catches up and attaches
+  chat facts locally (`S/data.rs:1693-1737`). The Stage 6 readiness
+  contract and the v6 usage rollout read (F14) are also outstanding.
+- **Stage 4 gap.** GPUI still installs the Live Work notes scheduler
+  (`S/lib.rs:6980`, `S/work_background.rs:29-105,122-155`), which
+  calls the core git operations (`C/work_notes.rs:466-489`).
+  Headless Work jobs remain assigned to Stage 4. Its Connections
+  credential store and relay are also outstanding.
+- **Stage 8 inventory.** Folder picker and Files tree directory reads
+  remain in GPUI (`S/folder_picker.rs:281,634`, `S/files.rs:203`).
 
 ## 2. Query and subscription contracts
 
@@ -199,7 +245,7 @@ title tracking (slice 6, D9).
   `HandshakeResponse.capabilities` only when served: `repo_feed_v1`,
   `find_v1`, `hosts_v1`, `attention_v1`. Clients send `gitterm-stage7: v1`,
   following the catalog `REQUEST_CAPABILITY` pattern
-  (`C/remote/catalog.rs:24`). A new client against a host without the
+  (`C/remote/catalog.rs:25`). A new client against a host without the
   capability shows **Update agent** on that host's affected views, never a
   local fallback.
 - **Principal and request ID.** Every mutation carries a principal-scoped
@@ -231,7 +277,7 @@ title tracking (slice 6, D9).
 | `AggregateReview{workspace_uid, checkout, source}` | The `C/review/collect.rs` sources (branch, commit, range, turn), one-shot |
 | `ListBranches{workspace_uid, checkout}` | Local branches with HEAD marker (G11) |
 | `WatchBranches{workspace_uid, branches[]}` | Work overview rows: status counts and ahead/behind per owned branch (G14), at the Work cadence while subscribed |
-| `WorktreeAction{request_id, workspace_uid, checkout, adopt \| remove{force}}` | Runs today's checks (`C/task_worktree.rs:407,897,929,1038`) on the owning agent. Returns a receipt; the feed publishes the new worktree list. Worktree **Open** is not here: it is a Stage 3 open through the catalog |
+| `WorktreeAction{request_id, workspace_uid, checkout, adopt \| remove{force}}` | Runs today's checks (`C/task_worktree.rs:407,923,955,1064`) on the owning agent. Returns a receipt; the feed publishes the new worktree list. Worktree **Open** is not here: it is a Stage 3 open through the catalog |
 
 **Scheduler.** One `CheckoutFeed` per `(host, canonical checkout)` with at
 least one subscriber. It owns today's `C/status.rs` reducer and constants:
@@ -334,11 +380,12 @@ front ends when its stream ends; a disconnected viewer keeps observing (front
 cleared) until its state expires, so a resume can replay what it missed. The
 phone push watcher keeps its own notifier with `front: false`, as today.
 
-**PTY title tracker.** It hooks the title event of the reader thread's
-existing vte `Processor` (`A/sessions.rs:242`), not a second scanner. Worker
-sessions replace `VoidListener` with a listener that keeps `Event::Title`
-and `Event::ResetTitle`. Ordinary sessions advance the same `Processor` with
-a handler that implements only `set_title` and `reset_title`. An observation
+**PTY title tracker.** It hooks title events in the existing vte
+parser paths. Worker sessions use the reader `Processor`
+(`A/sessions.rs:887-888,923-931`) and replace `VoidListener` with a listener
+that keeps `Event::Title` and `Event::ResetTitle`. Ordinary sessions add
+`set_title` and `reset_title` to the existing mode handler
+(`A/sessions.rs:73-113,222-233`). An observation
 is emitted only when the title changes, classified by N13. The bar: no
 throughput change against Stage 4's `relay_bench` (§3.2).
 
@@ -420,13 +467,13 @@ principal a power it does not have in v6.
 | `Repo.WatchCheckout`, `GetDiff`, `Review`, `AggregateReview`, `ListBranches`, `WatchBranches` | yes, admitted checkouts | yes, admitted checkouts of this host's catalog (canonical containment, symlink escape refused), as `GitStatus` today | no |
 | `Repo.WorktreeAction` | yes | **no** (v6 has no remote worktree actions: `C/remote/source.rs:62-64`) (decision D6) | no |
 | `Find.Query`, `Watch` | yes, the host index | yes, **the whole host index**: every chat the host has indexed, including chats outside its catalog workspaces, the same chats `ListChats` returns today (no narrowing, no widening). CATALOG-PRINCIPALS trusts the shared bearer as the agent's OS account | no RPC. The phone listing keeps its 30 recent Claude rows (OVERNIGHT 1) |
-| `Find.WatchOverview` (running state and gists) | yes | yes, any session of this host, as `ListClaudeChats` gives it the host's running chats today (`A/server.rs:1569-1590`) | no |
-| `ChatPreview` | yes (now also used locally, F7) | yes, any transcript under the agent's home, as today (`A/server.rs:1158-1180`: canonical path, home containment) | no |
-| `ClaudeChatHistory` | yes (now also used locally, F7) | yes, any Claude session ID on this host, as today (`A/server.rs:1701-1711`: ID validation, index path map) | no (the phone's history route is separate, F17) |
+| `Find.WatchOverview` (running state and gists) | yes | yes, any session of this host, as `ListClaudeChats` gives it the host's running chats today (`A/server.rs:2014-2035`) | no |
+| `ChatPreview` | yes (now also used locally, F7) | yes, any transcript under the agent's home, as today (`A/server.rs:1476-1498`: canonical path, home containment) | no |
+| `ClaudeChatHistory` | yes (now also used locally, F7) | yes, any Claude session ID on this host, as today (`A/server.rs:2146-2156`: ID validation, index path map) | no (the phone's history route is separate, F17) |
 | `Find.Rank` | yes | no | no |
 | `Find.SetRankingKey` | yes, local-owner TLS channel only | no | no |
 | `GetPlanLimits` with the Codex reading (F14) | yes | yes, as Stage 6's row: the Codex reading adds a field, not a principal | no (MCP `plan_limits` tool read only, as Stage 6) |
-| `WatchWorkerSummaries` | yes | yes, rows for the requested workspaces of this host's catalog, as `ListWorkerSummaries` today (`A/server.rs:918-931`) | no |
+| `WatchWorkerSummaries` | yes | yes, rows for the requested workspaces of this host's catalog, as `ListWorkerSummaries` today (`A/server.rs:1236-1249`) | no |
 | `Attention.Watch`, `SetFront`, `SetNotify`, `Visit`, `Ack` | yes, all host catalog workspaces | yes, all of this host's catalog workspaces (a laptop is told about mini chats whether or not they are on screen, as v6 does through its mirror panes) | no (APNs unchanged) |
 | `Hosts.Watch` | yes | no (relay is local-owner only, Stage 4) | no |
 
@@ -639,7 +686,7 @@ rows, catalog rows) were moved by Stages 3 and 4.
 
 | # | Slice | Content | Tests that fail on revert |
 |---|---|---|---|
-| 0 | Re-pin and baseline | Merge `origin/v6`, re-pin every reference, confirm Stages 3, 4, 6 and 1(a–d) are in, report any §1.6 row still present. Pick the largest checkout on the gate machine. Set up the bench agent's launchd label from the installed plist (§3.2). Record v6 baselines for §3.2, Stage 4's `relay_bench` throughput, and v6 agent plus GPUI idle CPU over 120 s (§3.5) | none (measurement PR or checkpoint note) |
+| 0 | Re-pin and baseline | Match `origin/v6`, re-pin every reference, verify each prerequisite and report any §1.6 row still present. Pick the largest checkout on the gate machine. Set up the bench agent's launchd label from the installed plist (§3.2). Record v6 baselines for §3.2, Stage 4's `relay_bench` throughput, and v6 agent plus GPUI idle CPU over 120 s (§3.5) | none (measurement PR or checkpoint note) |
 | 1 | Agent `Repo` feeds | `A/repo_feed.rs`: `CheckoutFeed` with the `C/status.rs` reducer, worktree collection, branches, diff, review, aggregate review, `WorktreeAction` with the moved checks. Capability `repo_feed_v1`. `GitStatus` and `GitDiff` stay for older clients | `repo_feed_shared_by_two_clients` (one collect, one delta each); `repo_feed_last_unsubscribe_stops_git` (process counter); `repo_feed_cadence_matches_v6` (reducer intervals for dirty, clean, focused, input, wake); `repo_feed_no_change_no_delta`; `repo_feed_slow_subscriber_reset`; `repo_diff_stale_revision_aborted`; `worktree_action_keeps_task_protection` (remove of a task worktree refused as today); principal table rows for `Repo` |
 | 2 | GPUI repo cutover | `owner.rs` `CollectStatus` and review → `Repo`; G1 clock deleted; G5 → `SetDemand`; `git_view.rs` worktrees and actions → feed and `WorktreeAction`; review crate → `Review`/`AggregateReview`; task form → `ListBranches`; Work overview → `WatchBranches`; G12 from catalog; G13 from agent session metadata; G15 deleted. Guard (below). Bench bar for repo | `gpui_repo_guard` (§5.1); `git_sidebar_hidden_holds_no_stream`; `inactive_workspace_no_repo_stream`; `work_overview_hidden_no_branch_stream`; `repo_bench` (gate machine, recorded) |
 | 3 | Agent `Find` service | Partitioned snapshot, `Query` (with cancellation checks), `Watch`, `WatchOverview`, `Rank`, `SetRankingKey` into Stage 4's credential store, `ranking` readiness row; facts and task links joined on the agent; phone listing and history from the snapshot (F16, F17). `ListChats` unchanged in this slice | `find_query_never_walks` (walk counter stays 0 across 100 queries); `find_query_releases_mutex` (an update and an admission lookup proceed while a slow query filters); `find_paged_large` (10,000 entries, 200 per page, stable across an update by revision); `find_cursor_gap_reset`; `find_watch_changed_ids_only`; `find_missed_watch_event_recovered_by_safety_walk`; `find_burst_coalesced` (100 file events → one update); `find_query_cancelled_stops_filter` (a dropped query stops within one 1,000-entry chunk); `phone_listing_no_walk`; `find_rank_owner_only`; `ranking_key_stored_redacted` (0600 agent copy, absent from listings, logs and errors; the launch environment is never read); `ranking_key_missing_visible` (no key gives `key_missing` readiness and a typed `Rank` error, never a silent empty ranking) |
@@ -668,8 +715,8 @@ that proves it fails:
 
 `C/attention_notifications.rs`'s posting functions (`post_*`,
 `needs_you_notification_script`) are **not** moved into the root crate,
-which the agent links. They stay in core for Iced and go with Iced in
-Stage 2. The attention guard keeps GPUI from calling them, and an agent
+which the agent links. They still live in core after Iced removal because GPUI calls them.
+The attention guard keeps GPUI from calling them, and an agent
 guard over `src/agentd` forbids them too, since the agent presents nothing.
 The notifier and title classifiers stay in core.
 
@@ -784,11 +831,11 @@ listed for the owner's review.
    at a notice; a visible denied state; authorization kept across installs
    signed with the stable signing script. Its cost to the owner is a one-time
    macOS permission prompt, and notices showing under GitTerm instead of
-   Script Editor (behaviour change 5). *Owner approval, before slice 6.*
+   Script Editor (behaviour change 5). *Owner approved for slice 6.*
 9. **D9 · The agent tracks PTY titles** (OSC 0/2) for attention, from the
-   title event of the existing vte `Processor` (`A/sessions.rs:242`), with no
+   title events in the existing vte parser paths (§2.4), with no
    throughput change against Stage 4's `relay_bench`. 1(d) has no title
-   tracking, so Stage 7 adds it. Clients do not report titles.
+   tracking, so Stage 7 adds it in both paths. Clients do not report titles.
    *Coordinator.*
 10. **D10 · Notice replay window is 10 minutes**, for still-raised,
     unacknowledged notices, on a stream resuming with a cursor only.
