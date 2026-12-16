@@ -49,6 +49,7 @@ pub(crate) struct SavedParked {
     pub news: Option<News>,
 }
 impl SavedFacts {
+    #[cfg(test)]
     pub(crate) fn read_from(
         source: &std::path::Path,
         catalog: &crate::workspace_config::IcedCatalog,
@@ -56,12 +57,37 @@ impl SavedFacts {
         colors: Colors,
         tasks: &crate::data::TaskSource,
     ) -> anyhow::Result<Self> {
-        use gitterm_core::{chat_facts, chats::ChatBackend, merge_plan, prs};
+        Self::read_projected(
+            source,
+            catalog,
+            roots,
+            colors,
+            tasks,
+            None,
+            &crate::workspace_config::ChatFactsSource::historical(source),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_projected(
+        source: &std::path::Path,
+        catalog: &crate::workspace_config::IcedCatalog,
+        roots: &std::collections::HashMap<WorkspaceId, Vec<String>>,
+        colors: Colors,
+        tasks: &crate::data::TaskSource,
+        live: Option<&crate::pr_live::LivePrs>,
+        facts: &crate::workspace_config::ChatFactsSource,
+    ) -> anyhow::Result<Self> {
+        use gitterm_core::{chats::ChatBackend, merge_plan, prs};
         use std::collections::{HashMap, HashSet};
-        let watch_path = prs::WatchFile::path_in(source);
-        let watch = prs::WatchFile::load(&watch_path);
-        let plans_dir = merge_plan::plans_dir(source);
-        let plans = merge_plan::load_plans(&plans_dir);
+        let (watch, plans) = if let Some(live) = live {
+            live.read(|snapshot| (snapshot.watch.clone(), snapshot.plans.clone()))
+        } else {
+            (
+                prs::WatchFile::load(&prs::WatchFile::path_in(source)),
+                merge_plan::load_plans(&merge_plan::plans_dir(source)),
+            )
+        };
         let tasks = tasks.load().map_err(anyhow::Error::msg)?;
         let briefs: HashMap<_, _> = watch
             .prs
@@ -114,21 +140,26 @@ impl SavedFacts {
         let homes = catalog
             .open()
             .chain(catalog.closed_rows().filter(|(_, row)| row.is_parked()));
-        for (workspace, saved) in homes {
-            let id = saved.active.then_some(workspace);
-            if saved.is_legacy_remote()
-                || matches!(
-                    saved.location,
-                    Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
-                )
-            {
-                continue;
-            }
-            let mut home_roots = saved.chats.clone();
-            if let Some(extra) = id.and_then(|id| roots.get(&id)) {
-                home_roots.extend(extra.iter().cloned());
-            }
-            home_roots.extend(saved.tabs.iter().filter_map(|t| t.chat_session_id.clone()));
+        let homes: Vec<_> = homes
+            .filter(|(_, saved)| crate::work_background::local(saved))
+            .map(|(workspace, saved)| {
+                let id = saved.active.then_some(workspace);
+                let mut home_roots = saved.chats.clone();
+                if let Some(extra) = id.and_then(|id| roots.get(&id)) {
+                    home_roots.extend(extra.iter().cloned());
+                }
+                home_roots.extend(saved.tabs.iter().filter_map(|t| t.chat_session_id.clone()));
+                (workspace, saved, id, home_roots)
+            })
+            .collect();
+        let facts = facts
+            .read_tree(
+                homes
+                    .iter()
+                    .flat_map(|(_, _, _, roots)| roots.iter().cloned()),
+            )
+            .map_err(anyhow::Error::msg)?;
+        for (workspace, saved, id, home_roots) in homes {
             let mut seen_roots = HashSet::new();
             let mut seen_prs = HashSet::new();
             let mut newest = None;
@@ -167,15 +198,14 @@ impl SavedFacts {
                         continue;
                     }
                     for backend in ChatBackend::ALL {
-                        let path =
-                            chat_facts::facts_path(&chat_facts::facts_dir(source), backend, &chat)
-                                .map_err(anyhow::Error::msg)?;
-                        if let Some(facts) = chat_facts::load_facts(&path)
-                            .map_err(|error| anyhow::anyhow!("read {}: {error}", path.display()))?
-                        {
-                            pending
-                                .extend(facts.children.into_iter().map(|child| child.session_id));
-                            keys.extend(facts.prs.iter().map(|pr| pr.key()));
+                        if let Some(row) = facts.get(&(backend, chat.clone())) {
+                            pending.extend(
+                                row.facts
+                                    .children
+                                    .iter()
+                                    .map(|child| child.session_id.clone()),
+                            );
+                            keys.extend(row.facts.prs.iter().map(|pr| pr.key()));
                         }
                     }
                 }

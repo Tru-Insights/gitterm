@@ -26,6 +26,7 @@ impl BrowserHost {
         callers: Arc<dyn CallerFacts>,
         local: Weak<LocalHost>,
         prepared: (BrowserMcpConnection, BrowserMcpServer),
+        status: impl Fn(Result<(), String>) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let recordings = browser_root.join("recordings");
         let active = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
@@ -82,8 +83,9 @@ impl BrowserHost {
         });
         let server = server.with_caller_admission(admission);
         let server = tokio::spawn(async move {
-            if let Err(error) = server.run().await {
+            if let Err(error) = server.run_when_ready(|| status(Ok(()))).await {
                 eprintln!("[agent] browser MCP stopped: {error}");
+                status(Err(error));
             }
         });
         Ok(Self {

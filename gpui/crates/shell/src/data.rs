@@ -918,7 +918,15 @@ impl IcedWorkData {
         let mut document = crate::workspace_config::read_iced_document(config)?;
         document.normalize_repos();
         Self::read_document(
-            config, &document, tasks, id, saved, focus, previous, publish,
+            config,
+            &document,
+            tasks,
+            id,
+            saved,
+            focus,
+            previous,
+            &crate::workspace_config::ChatFactsSource::historical(config),
+            publish,
         )
     }
 
@@ -931,6 +939,7 @@ impl IcedWorkData {
         saved: &gitterm_core::workspace_config::WorkspaceConfig,
         focus: gitterm_core::work::summary::Focus,
         previous: Option<&Self>,
+        facts_source: &crate::workspace_config::ChatFactsSource,
         mut publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         #[cfg(test)]
@@ -950,6 +959,7 @@ impl IcedWorkData {
                 focus.clone(),
                 previous,
                 false,
+                facts_source,
                 &mut publish,
             )?;
         }
@@ -963,6 +973,7 @@ impl IcedWorkData {
             focus,
             previous,
             true,
+            facts_source,
             publish,
         )
     }
@@ -1012,6 +1023,7 @@ impl IcedWorkData {
             focus,
             previous,
             measure_branches,
+            &crate::workspace_config::ChatFactsSource::historical(config),
             publish,
         )
     }
@@ -1027,6 +1039,7 @@ impl IcedWorkData {
         focus: gitterm_core::work::summary::Focus,
         previous: Option<&Self>,
         measure_branches: bool,
+        facts_source: &crate::workspace_config::ChatFactsSource,
         mut publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         use gitterm_core::{
@@ -1107,7 +1120,11 @@ impl IcedWorkData {
                 if matches!(task_source, TaskSource::Live(_)) {
                     read_live_chat_index(config, &document.workspaces, home)
                 } else {
-                    crate::workspace_config::read_iced_chat_index(config, home)
+                    let mut entries = read_local_chat_index(home);
+                    if let Err(error) = facts_source.attach(&mut entries) {
+                        errors.push(error);
+                    }
+                    entries
                 }
             })
             .unwrap_or_else(|| previous.map_or_else(Vec::new, |data| data.indexed_chats.clone()))
@@ -1161,62 +1178,51 @@ impl IcedWorkData {
                 .chain(facts.open_chats.iter().cloned())
                 .map(|id| (id.clone(), id))
                 .collect();
+            let rows = facts_source
+                .read_tree(pending.iter().map(|(id, _)| id.clone()))
+                .unwrap_or_else(|error| {
+                    errors.push(error);
+                    Default::default()
+                });
+            let indexed: std::collections::HashSet<_> =
+                entries.iter().map(|entry| entry.id.clone()).collect();
             let mut seen = std::collections::HashSet::new();
             while let Some((chat, title)) = pending.pop() {
                 if !seen.insert(chat.clone()) {
                     continue;
                 }
-                let mut loaded = None;
-                for backend in chats::ChatBackend::ALL {
-                    let path = match gitterm_core::chat_facts::facts_path(
-                        &gitterm_core::chat_facts::facts_dir(config),
-                        backend,
-                        &chat,
-                    ) {
-                        Ok(path) => path,
-                        Err(error) => {
-                            errors.push(error);
-                            break;
-                        }
-                    };
-                    match gitterm_core::chat_facts::load_facts(&path) {
-                        Ok(Some(facts)) => {
-                            loaded = Some((backend, path, facts));
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(error) => errors.push(error),
-                    }
-                }
-                let Some((backend, path, chat_facts)) = loaded else {
+                let Some((backend, row)) =
+                    chats::ChatBackend::ALL.into_iter().find_map(|backend| {
+                        rows.get(&(backend, chat.clone())).map(|row| (backend, row))
+                    })
+                else {
                     continue;
                 };
+                let chat_facts = &row.facts;
                 pending.extend(chat_facts.children.iter().map(|c| {
                     (
                         c.session_id.clone(),
                         c.title.clone().unwrap_or_else(|| c.session_id.clone()),
                     )
                 }));
-                if entries.iter().any(|entry| entry.id == chat) {
+                if indexed.contains(&chat) {
                     continue;
                 }
                 entries.push(chats::ChatIndexEntry {
                     id: chat,
                     backend,
-                    path: path.clone(),
+                    path: row.path.clone(),
                     cwd: saved.dir.clone().into(),
                     repo_root: None,
                     is_worktree: false,
                     branch: None,
                     title,
                     latest: None,
-                    mtime: std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH),
+                    mtime: row.modified,
                     size: 0,
                     dead_cwd: !Path::new(&saved.dir).exists(),
                     root_id: None,
-                    facts: Some(chat_facts),
+                    facts: Some(chat_facts.clone()),
                 });
             }
         }

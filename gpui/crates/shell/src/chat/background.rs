@@ -319,11 +319,6 @@ impl crate::Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(source) = cx.try_global::<crate::work_sidebar::IcedWorkSource>() else {
-            state.borrow_mut().loading = false;
-            return;
-        };
-        let config = source.config.clone();
         let mut bindings = Vec::new();
         for workspace in &self.workspaces {
             for session in &workspace.sessions {
@@ -351,7 +346,8 @@ impl crate::Shell {
             let titles = cx
                 .background_executor()
                 .spawn(async move {
-                    home.map(|home| crate::workspace_config::read_iced_chat_index(&config, &home))
+                    home.as_deref()
+                        .map(crate::data::read_local_chat_index)
                         .unwrap_or_default()
                         .into_iter()
                         .map(|entry| (entry.id, entry.title))

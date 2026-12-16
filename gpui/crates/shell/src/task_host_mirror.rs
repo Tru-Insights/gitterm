@@ -757,6 +757,7 @@ impl TaskHostOwner {
         }
         mirror.revision = Some(snapshot.revision);
         mirror.workers = snapshot.workers;
+        #[cfg(test)]
         if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>()
             && let Some(json) = snapshot.pr_watch_json
         {
@@ -767,13 +768,14 @@ impl TaskHostOwner {
         }
         cx.notify();
     }
-    pub(super) fn mirror_disconnected(&mut self, cx: &mut Context<Self>) {
-        if let Some(live) = cx
+    pub(super) fn mirror_disconnected(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(live) = _cx
             .try_global::<crate::pr_live::LivePrs>()
             .filter(|p| p.is_mirror())
         {
             live.mirror_unavailable("Agent disconnected; PR state may be stale".into());
-            cx.refresh_windows();
+            _cx.refresh_windows();
         }
         self.clear_worker_snapshot();
         if let Some(mirror) = &mut self.mirror {

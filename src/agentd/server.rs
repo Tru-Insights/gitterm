@@ -722,6 +722,40 @@ impl GitTermAgentService {
         self.task_status.read().unwrap().owner.clone()
     }
 
+    fn phone_readiness(
+        &self,
+    ) -> tokio::sync::watch::Receiver<super::protocol::v6::SubsystemStatus> {
+        self.phone_host.as_ref().map_or_else(
+            || {
+                tokio::sync::watch::channel(super::task_host::subsystem(
+                    "phone",
+                    if self.phone.is_some() {
+                        ""
+                    } else {
+                        "unavailable"
+                    },
+                    "",
+                ))
+                .1
+            },
+            |phone| phone.readiness(),
+        )
+    }
+
+    fn subsystems(&self) -> Vec<super::protocol::v6::SubsystemStatus> {
+        let status = self.task_status.read().unwrap();
+        let mut result = status
+            .owner
+            .as_ref()
+            .filter(|host| host.owns_tasks())
+            .map_or_else(
+                || super::task_host::task_subsystems("unavailable", &status.error),
+                |host| host.readiness(),
+            );
+        result.push(self.phone_readiness().borrow().clone());
+        result
+    }
+
     fn try_task_host(&self, agent_root: &Path) -> Result<bool, String> {
         let root = self
             .workspace_config_root()
@@ -1014,7 +1048,115 @@ impl GitTermAgent for GitTermAgentService {
                 "WatchTasks requires local owner token",
             ));
         }
-        Ok(Response::new(host.watch()))
+        Ok(Response::new(host.watch(
+            request.into_inner().pr_deltas,
+            self.phone_readiness(),
+        )))
+    }
+
+    type WatchPrsStream =
+        tokio_stream::wrappers::ReceiverStream<Result<super::protocol::v6::WatchPrsEvent, Status>>;
+
+    async fn watch_prs(
+        &self,
+        request: Request<super::protocol::v6::WatchPrsRequest>,
+    ) -> Result<Response<Self::WatchPrsStream>, Status> {
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "WatchPrs requires local owner token",
+            ));
+        }
+        let host = self
+            .task_host()
+            .filter(|host| host.owns_tasks())
+            .ok_or_else(|| Status::unavailable("PR owner is unavailable"))?;
+        Ok(Response::new(host.watch_prs(request.into_inner())))
+    }
+
+    async fn get_plan_limits(
+        &self,
+        request: Request<super::protocol::v6::GetPlanLimitsRequest>,
+    ) -> Result<Response<super::protocol::v6::GetPlanLimitsResponse>, Status> {
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "GetPlanLimits requires local owner token",
+            ));
+        }
+        let host = self
+            .task_host()
+            .filter(|host| host.owns_tasks())
+            .ok_or_else(|| Status::unavailable("plan limits owner is unavailable"))?;
+        host.plan_limits()
+            .await
+            .map(Response::new)
+            .map_err(|error| Status::internal(format!("Encode plan limits: {error}")))
+    }
+
+    async fn list_chat_facts(
+        &self,
+        request: Request<super::protocol::v6::ListChatFactsRequest>,
+    ) -> Result<Response<super::protocol::v6::ListChatFactsResponse>, Status> {
+        use super::protocol::v6::{ChatFact, ListChatFactsResponse};
+        use gitterm_core::{chat_facts, chats::ChatBackend};
+
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "ListChatFacts requires local owner token",
+            ));
+        }
+        let ids = request.into_inner().chat_ids;
+        if ids.len() > 500 {
+            return Err(Status::invalid_argument(
+                "ListChatFacts accepts at most 500 chat IDs",
+            ));
+        }
+        let owner = self
+            .task_host()
+            .filter(|owner| owner.owns_tasks())
+            .ok_or_else(|| Status::unavailable("chat facts owner is unavailable"))?;
+        let dir = owner.chat_facts_dir();
+        let mut paths = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            let provider = ChatBackend::from_label(&id.provider).ok_or_else(|| {
+                Status::invalid_argument("ListChatFacts requires a recognized provider")
+            })?;
+            let path = chat_facts::facts_path(&dir, provider, &id.conversation_id)
+                .map_err(Status::invalid_argument)?;
+            if seen.insert(path.clone()) {
+                paths.push((id, path));
+            }
+        }
+        let facts = tokio::task::spawn_blocking(move || {
+            let mut facts = Vec::new();
+            for (id, path) in paths {
+                match chat_facts::load_facts(&path) {
+                    Ok(Some(fact)) => {
+                        let modified = std::fs::metadata(&path)
+                            .and_then(|meta| meta.modified())
+                            .ok()
+                            .map(chrono::DateTime::<chrono::Utc>::from);
+                        facts.push(ChatFact {
+                            chat_id: Some(id),
+                            facts_json: serde_json::to_string(&fact).map_err(|error| {
+                                format!("encode chat facts {}: {error}", path.display())
+                            })?,
+                            path: path.to_string_lossy().into_owned(),
+                            modified_seconds: modified.map(|time| time.timestamp()),
+                            modified_nanos: modified
+                                .map_or(0, |time| time.timestamp_subsec_nanos()),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("[chat-facts] {error}"),
+                }
+            }
+            Ok::<_, String>(facts)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("read chat facts: {error}")))?
+        .map_err(Status::internal)?;
+        Ok(Response::new(ListChatFactsResponse { facts }))
     }
 
     type TaskHostLinkStream = tokio_stream::wrappers::UnboundedReceiverStream<
@@ -1093,6 +1235,7 @@ impl GitTermAgent for GitTermAgentService {
             })
             .and_then(|pid| pid.to_str().ok())
             .and_then(|pid| pid.parse().ok());
+        let local_owner = self.is_local(&request);
         // Desktop identity is advertised only where the proof ran.
         let proven = super::local_owner_server::owner_proof(&request).is_some();
         let desktop = self.desktop.clone().filter(|_| proven);
@@ -1161,6 +1304,11 @@ impl GitTermAgent for GitTermAgentService {
         if owns_tasks {
             capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
             capabilities.push("pr_watch".into());
+            if local_owner {
+                capabilities.push(gitterm_core::remote::client::CHAT_FACTS_CAPABILITY.into());
+                capabilities.push(gitterm_core::remote::client::PRS_CAPABILITY.into());
+                capabilities.push(gitterm_core::remote::client::PLAN_LIMITS_CAPABILITY.into());
+            }
         }
         if self.phone_host.is_some() {
             capabilities.push(super::phone_http::PHONE_HOST_CAPABILITY.into());
@@ -1220,6 +1368,11 @@ impl GitTermAgent for GitTermAgentService {
             home_dir,
             owns_tasks,
             task_host_error,
+            subsystems: if local_owner {
+                self.subsystems()
+            } else {
+                Vec::new()
+            },
             task_activity: match task_host {
                 Some(tasks) if owns_tasks => tasks.task_activity().await,
                 _ => 0,
@@ -3819,7 +3972,7 @@ mod tests {
         );
         let result = service
             .watch_tasks(Request::new(
-                super::super::protocol::v6::WatchTasksRequest {},
+                super::super::protocol::v6::WatchTasksRequest::default(),
             ))
             .await;
         assert!(matches!(result, Err(status) if status.code() == tonic::Code::Unimplemented));
@@ -6179,6 +6332,104 @@ mod tests {
             .metadata_mut()
             .insert("authorization", format!("Bearer {token}").parse().unwrap());
         request
+    }
+
+    #[tokio::test]
+    async fn stage6_list_chat_facts_is_local_and_provider_qualified() {
+        use super::super::protocol::v6::{ChatFactId, ListChatFactsRequest};
+        use gitterm_core::{chat_facts, chats::ChatBackend};
+        use tonic::Code;
+
+        let desktop = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let facts_dir = chat_facts::facts_dir(desktop.path());
+        std::fs::create_dir(&facts_dir).unwrap();
+        for (provider, key) in [
+            (ChatBackend::Claude, "TRU-150"),
+            (ChatBackend::Codex, "TRU-151"),
+        ] {
+            let path = chat_facts::facts_path(&facts_dir, provider, "same-id").unwrap();
+            std::fs::write(path, serde_json::json!({"issue_keys":[key]}).to_string()).unwrap();
+        }
+
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(desktop.path().into())
+            .with_local_host(agent.path(), "own-token".into())
+            .unwrap()
+            .with_task_host(agent.path())
+            .unwrap();
+        let host = service.task_host().expect("isolated owner");
+        let request = |token, provider: &str, id: &str, count| {
+            phone_rpc_request(
+                ListChatFactsRequest {
+                    chat_ids: vec![
+                        ChatFactId {
+                            provider: provider.into(),
+                            conversation_id: id.into()
+                        };
+                        count
+                    ],
+                },
+                token,
+                "127.0.0.1:1234",
+            )
+        };
+        let denied = service
+            .list_chat_facts(request("remote-token", "claude", "same-id", 1))
+            .await;
+        let unqualified = service
+            .list_chat_facts(request("own-token", "", "same-id", 1))
+            .await;
+        let unsafe_id = service
+            .list_chat_facts(request("own-token", "claude", "../same-id", 1))
+            .await;
+        let oversized = service
+            .list_chat_facts(request("own-token", "claude", "same-id", 501))
+            .await;
+        let claude = service
+            .list_chat_facts(request("own-token", "claude", "same-id", 1))
+            .await;
+        let codex = service
+            .list_chat_facts(request("own-token", "codex", "same-id", 1))
+            .await;
+        let missing = service
+            .list_chat_facts(request("own-token", "pi", "same-id", 1))
+            .await;
+        for (token, allowed) in [("remote-token", false), ("own-token", true)] {
+            let response = service
+                .handshake(phone_rpc_request(
+                    HandshakeRequest::default(),
+                    token,
+                    "127.0.0.1:1234",
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                response.capabilities.iter().any(|capability| {
+                    capability == gitterm_core::remote::client::CHAT_FACTS_CAPABILITY
+                }),
+                allowed
+            );
+        }
+        host.shutdown().await.unwrap();
+
+        assert_eq!(denied.unwrap_err().code(), Code::PermissionDenied);
+        for invalid in [unqualified, unsafe_id, oversized] {
+            assert_eq!(invalid.unwrap_err().code(), Code::InvalidArgument);
+        }
+        for (response, provider, key) in
+            [(claude, "claude", "TRU-150"), (codex, "codex", "TRU-151")]
+        {
+            let rows = response.unwrap().into_inner().facts;
+            assert_eq!(rows.len(), 1);
+            let id = rows[0].chat_id.as_ref().unwrap();
+            assert_eq!(id.provider, provider);
+            assert_eq!(id.conversation_id, "same-id");
+            let facts: chat_facts::ChatFacts = serde_json::from_str(&rows[0].facts_json).unwrap();
+            assert_eq!(facts.issue_keys, [key]);
+        }
+        assert!(missing.unwrap().into_inner().facts.is_empty());
     }
 
     #[cfg(target_os = "macos")]

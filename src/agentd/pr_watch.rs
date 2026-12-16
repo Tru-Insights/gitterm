@@ -11,9 +11,10 @@ use std::{
 pub(super) async fn run(
     live: Arc<LivePrs>,
     local: Weak<LocalHost>,
-    snapshots: tokio::sync::watch::Sender<super::protocol::v6::WatchTasksEvent>,
+    legacy: tokio::sync::watch::Sender<Option<Arc<String>>>,
     stopped: tokio_util::sync::CancellationToken,
     settings_root: PathBuf,
+    stream: Arc<super::pr_stream::PrStream>,
 ) -> Result<(), String> {
     let registering = live.clone();
     match tokio::task::spawn_blocking(move || registering.register_background()).await {
@@ -38,9 +39,10 @@ pub(super) async fn run(
         watch(
             live.clone(),
             local,
-            snapshots,
+            legacy,
             stopped.clone(),
-            &settings_root
+            &settings_root,
+            stream,
         ),
         workers(live.clone(), stopped)
     );
@@ -129,12 +131,15 @@ async fn workers(live: Arc<LivePrs>, stopped: tokio_util::sync::CancellationToke
 async fn watch(
     live: Arc<LivePrs>,
     local: Weak<LocalHost>,
-    snapshots: tokio::sync::watch::Sender<super::protocol::v6::WatchTasksEvent>,
+    legacy: tokio::sync::watch::Sender<Option<Arc<String>>>,
     stopped: tokio_util::sync::CancellationToken,
     settings_root: &Path,
+    stream: Arc<super::pr_stream::PrStream>,
 ) {
     let mut delivery = None;
-    let mut published = None;
+    let mut stream_revision = None;
+    let mut legacy_revision = None;
+    let mut next_legacy = tokio::time::Instant::now();
     loop {
         if stopped.is_cancelled() {
             break;
@@ -190,22 +195,51 @@ async fn watch(
                 live.publish_error(error);
             }
         }
-        let snapshot = live.snapshot();
-        if published.as_ref() != Some(&snapshot) {
-            match serde_json::to_string(&snapshot) {
-                Ok(json) => {
-                    snapshots.send_modify(|event| {
-                        event.pr_watch_json = Some(json);
-                        event.revision += 1;
-                    });
-                    published = Some(snapshot);
+        let revision = live.revision();
+        let legacy_due = legacy.receiver_count() != 0 && legacy_revision != Some(revision);
+        let publish_stream = stream_revision != Some(revision);
+        let publish_legacy = legacy_due && tokio::time::Instant::now() >= next_legacy;
+        if publish_stream || publish_legacy {
+            let source = live.clone();
+            let stream = stream.clone();
+            let legacy = legacy.clone();
+            let published = tokio::task::spawn_blocking(move || {
+                source.read(|snapshot| {
+                    if publish_stream {
+                        stream.publish(snapshot)?;
+                    }
+                    if publish_legacy {
+                        let json = serde_json::to_string(snapshot)?;
+                        legacy.send_if_modified(|previous| {
+                            if previous.as_deref() == Some(&json) {
+                                return false;
+                            }
+                            *previous = Some(Arc::new(json));
+                            true
+                        });
+                    }
+                    Ok::<_, serde_json::Error>(())
+                })
+            })
+            .await;
+            match published {
+                Ok(Ok(())) => {
+                    if publish_stream {
+                        stream_revision = Some(revision);
+                    }
+                    if publish_legacy {
+                        legacy_revision = Some(revision);
+                        next_legacy = tokio::time::Instant::now() + Duration::from_secs(1);
+                    }
                 }
-                Err(error) => live.publish_error(format!("Encode PR snapshot: {error}")),
+                Ok(Err(error)) => live.publish_error(format!("Encode PR snapshot: {error}")),
+                Err(error) => live.publish_error(format!("Publish PR snapshot: {error}")),
             }
         }
         tokio::select! {
             _ = stopped.cancelled() => break,
             _ = live.notified() => {},
+            _ = tokio::time::sleep_until(next_legacy), if legacy_due && !publish_legacy => {},
             _ = tokio::time::sleep(live.delay()) => {},
         }
     }

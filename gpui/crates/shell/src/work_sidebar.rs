@@ -356,6 +356,7 @@ pub struct WorkSidebar {
     previous_data: Option<crate::data::IcedWorkData>,
     pr_plans: HashMap<String, gitterm_core::merge_plan::MergePlan>,
     pr_accounts: BTreeMap<String, String>,
+    pr_revision: Option<u64>,
     issues: gitterm_core::issues::IssueTitlesFile,
     collapsed_issue_groups: Vec<gitterm_core::issues::IssueGroup>,
     loading: bool,
@@ -479,6 +480,7 @@ impl WorkSidebar {
             previous_data: None,
             pr_plans: HashMap::new(),
             pr_accounts: BTreeMap::new(),
+            pr_revision: None,
             issues: Default::default(),
             collapsed_issue_groups: vec![],
             loading: false,
@@ -558,6 +560,9 @@ impl WorkSidebar {
                 self.load_refresh(false, cx);
             }
             return;
+        }
+        if visible && self.sync_live_prs(cx) {
+            cx.notify();
         }
         if visible && self.state.borrow().pane(self.workspace.id).is_none() {
             self.load(false, cx);
@@ -767,6 +772,7 @@ impl WorkSidebar {
         }
         let config = source.config.clone();
         let tasks = crate::data::TaskSource::resolve(&source.config, cx);
+        let facts_source = crate::workspace_config::ChatFactsSource::resolve(&source.config, cx);
         let previous = self.previous_data.clone();
         let join_target = gitterm_core::workspace_config::WorkspaceTarget::of(&saved);
         let desktop = cx
@@ -852,6 +858,7 @@ impl WorkSidebar {
                         &saved,
                         focus.clone(),
                         previous.as_ref(),
+                        &facts_source,
                         |data| {
                             _ = sender.send((
                                 Ok(data.clone()),
@@ -945,6 +952,8 @@ impl WorkSidebar {
                             this.issues = data.issues;
                             this.collapsed_issue_groups = data.collapsed_issue_groups;
                             this.error = None;
+                            this.pr_revision = None;
+                            this.sync_live_prs(cx);
                         }
                         Err(error) => {
                             let message = format!("Load Iced Work {}: {error:#}", config.display());
@@ -2378,11 +2387,19 @@ impl WorkSidebar {
         self.notice(message, cx);
     }
 
-    fn sync_live_prs(&mut self, cx: &gpui::App) {
+    fn sync_live_prs(&mut self, cx: &gpui::App) -> bool {
         let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() else {
-            return;
+            return false;
         };
+        if live.is_mirror() {
+            let revision = live.revision();
+            if self.pr_revision == Some(revision) {
+                return false;
+            }
+            self.pr_revision = Some(revision);
+        }
         live.read(|snapshot| {
+            let mut changed = false;
             let groups = self
                 .source
                 .as_ref()
@@ -2394,33 +2411,35 @@ impl WorkSidebar {
                 });
             if let Some(groups) = groups {
                 if self.pull_requests != *groups {
-                    self.pull_requests = groups.clone();
+                    self.pull_requests.clone_from(groups);
+                    changed = true;
                 }
-            } else if live.is_mirror() {
+            } else if live.is_mirror() && !self.pull_requests.is_empty() {
                 self.pull_requests.clear();
-            }
-            for group in &mut self.pull_requests {
-                for pr in &mut group.prs {
-                    if let Some(watched) = snapshot.watch.prs.get(&pr.key.id())
-                        && pr != watched
-                    {
-                        *pr = watched.clone();
-                    }
-                }
+                changed = true;
             }
             if self.pr_plans != snapshot.plans {
-                self.pr_plans = snapshot.plans.clone();
+                self.pr_plans.clone_from(&snapshot.plans);
+                changed = true;
             }
             if self.pr_accounts != snapshot.accounts {
-                self.pr_accounts = snapshot.accounts.clone();
+                self.pr_accounts.clone_from(&snapshot.accounts);
+                changed = true;
             }
-            if let Some(login) = snapshot.logins.get(&None) {
+            if let Some(login) = snapshot.logins.get(&None)
+                && self.active_login.as_ref() != Some(login)
+            {
                 self.active_login = Some(login.clone());
+                changed = true;
             }
-            if let Some(error) = &snapshot.error {
+            if let Some(error) = &snapshot.error
+                && self.error.as_ref() != Some(error)
+            {
                 self.error = Some(error.clone());
+                changed = true;
             }
-        });
+            changed
+        })
     }
 
     fn review_pr(&mut self, key: gitterm_core::merge_plan::PrKey, cx: &mut Context<Self>) {

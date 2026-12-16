@@ -1,9 +1,6 @@
 //! Complete entity preparation and bounded drains before platform termination.
 use anyhow::{Context as _, Result, ensure};
-use gitterm_core::{
-    preview::Preview,
-    state_lock::{StateLock, TASK_CUTOVER_FILE},
-};
+use gitterm_core::{preview::Preview, state_lock::StateLock};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -123,7 +120,6 @@ impl Lifetime {
                 }
             }
         }
-        check_desktop_browser(lock.root(), roots.as_deref())?;
         Ok(CheckedLifetime {
             lock,
             marker,
@@ -144,25 +140,11 @@ impl Lifetime {
         if let Some(roots) = &self.roots {
             roots.scoped(&self.marker)?;
         }
-        check_desktop_browser(self.lock.root(), self.roots.as_deref())?;
         std::fs::remove_file(&self.marker)
             .with_context(|| format!("clear GPUI recovery marker {}", self.marker.display()))?;
         // The guard drops after all completion phases.
         Ok(())
     }
-}
-
-fn check_desktop_browser(root: &std::path::Path, preview: Option<&Preview>) -> Result<()> {
-    if preview.is_none() && root.join(TASK_CUTOVER_FILE).try_exists()? {
-        return Ok(());
-    }
-    let profile = root.join("browser-profile");
-    let profile = match preview {
-        Some(roots) => roots.scoped(&profile)?,
-        None => profile,
-    };
-    gitterm_browser::browser_control::verify_profile_released(&profile)?;
-    Ok(())
 }
 
 /// Holds only a lock and read-only checks; dropping it never removes a marker.

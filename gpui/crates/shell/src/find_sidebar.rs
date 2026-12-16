@@ -3561,6 +3561,9 @@ impl crate::Shell {
                     let tasks = source
                         .as_ref()
                         .map(|source| crate::data::TaskSource::resolve(&source.config, cx));
+                    let facts = source.as_ref().map(|source| {
+                        crate::workspace_config::ChatFactsSource::resolve(&source.config, cx)
+                    });
                     let live = cx.try_global::<crate::pr_live::LivePrs>().is_some()
                         && crate::pr_live::LivePrs::local_fact_writes(cx);
                     let desktop = cx
@@ -3589,11 +3592,11 @@ impl crate::Shell {
                                             &home,
                                             &mut entries,
                                         );
+                                    } else if let Some(facts) = facts
+                                        && let Err(error) = facts.attach(&mut entries)
+                                    {
+                                        eprintln!("[chat-index] {error}");
                                     }
-                                    gitterm_core::chat_facts::attach_facts(
-                                        &mut entries,
-                                        &gitterm_core::chat_facts::facts_dir(&source.config),
-                                    );
                                     if let Some(tasks) = tasks {
                                         let tasks = tasks.load().map_err(|error| {
                                             format!("Read task links for chat index: {error}")

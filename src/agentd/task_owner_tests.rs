@@ -221,7 +221,7 @@ async fn takes_lock_archives_source_advertises_snapshot_and_shutdown_releases() 
     );
     assert_eq!(owner.recordings_dir(), root.path().join("recordings"));
     let mut watch = service
-        .watch_tasks(request(WatchTasksRequest {}))
+        .watch_tasks(request(WatchTasksRequest::default()))
         .await
         .unwrap()
         .into_inner();
@@ -591,7 +591,7 @@ async fn rpc_create_read_persists_and_watch_revisions_advance() {
     host.set_pane_chats(PaneChats { chats: vec![pane] })
         .unwrap();
     let mut watch = service
-        .watch_tasks(request(WatchTasksRequest {}))
+        .watch_tasks(request(WatchTasksRequest::default()))
         .await
         .unwrap()
         .into_inner();
@@ -872,7 +872,7 @@ async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions()
             .await
             .unwrap();
         let mut stream = service
-            .watch_tasks(request(WatchTasksRequest {}))
+            .watch_tasks(request(WatchTasksRequest::default()))
             .await
             .unwrap()
             .into_inner();
@@ -909,44 +909,122 @@ async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions()
 }
 
 #[tokio::test]
-async fn tru150_startup_failure_is_in_handshake_and_replay_while_agent_stays_up() {
-    let root = tempfile::tempdir().unwrap();
+async fn stage6_subsystem_bind_error_scoped() {
+    let desktop = tempfile::tempdir().unwrap();
     let agent = tempfile::tempdir().unwrap();
-    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = busy.local_addr().unwrap();
+    let task_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let browser_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std::fs::write(
         agent.path().join("config.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "task_mcp_bind_addr":address.to_string()
-        }))
-        .unwrap(),
+        serde_json::json!({
+            "task_mcp_bind_addr": task_port.local_addr().unwrap().to_string(),
+            "browser_mcp_bind_addr": browser_port.local_addr().unwrap().to_string(),
+        })
+        .to_string(),
     )
     .unwrap();
     let service = GitTermAgentService::new("fixture".into())
-        .with_workspace_config_root(root.path().into())
+        .with_workspace_config_root(desktop.path().into())
         .with_local_host(agent.path(), "owner-token".into())
         .unwrap()
         .with_task_host(agent.path())
         .unwrap();
-    assert!(service.task_host().is_none());
-    let response = service
+    let owner = service.task_host().unwrap();
+    let shared = service
         .handshake(Request::new(HandshakeRequest::default()))
         .await
         .unwrap()
         .into_inner();
-    assert!(!response.owns_tasks);
-    assert!(response.task_host_error.contains(&address.to_string()));
-    assert!(response.capabilities.contains(&"local_host".into()));
-    let local = &service.local.as_ref().unwrap().0;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let _guard = local.register(hello(), tx).unwrap();
-    local.snapshot();
-    let event = rx.recv().await.unwrap().unwrap();
-    let Some(task_host_event::Message::ReplayDone(replay)) = event.message else {
-        panic!("expected failure replay")
-    };
-    assert_eq!(replay.task_host_error, response.task_host_error);
-    assert!(!root.path().join("tasks.json").exists());
+    assert!(shared.owns_tasks);
+    assert!(shared.subsystems.is_empty());
+    assert!(service
+        .watch_prs(Request::new(WatchPrsRequest::default()))
+        .await
+        .is_err());
+    assert!(service
+        .get_plan_limits(Request::new(GetPlanLimitsRequest {}))
+        .await
+        .is_err());
+    assert!(service
+        .watch_prs(request(WatchPrsRequest::default()))
+        .await
+        .is_ok());
+    assert!(service
+        .get_plan_limits(request(GetPlanLimitsRequest {}))
+        .await
+        .is_ok());
+    let local = service
+        .handshake(request(HandshakeRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(local.subsystems.len(), 8);
+    for name in ["tasks", "prs", "facts", "plan_limits", "browser"] {
+        assert!(local
+            .subsystems
+            .iter()
+            .any(|row| row.name == name && row.ready));
+    }
+    for name in ["task_mcp", "browser_mcp"] {
+        assert!(local
+            .subsystems
+            .iter()
+            .any(|row| row.name == name && row.reason == "port_in_use"));
+    }
+    let failure = service
+        .host_action(request(HostActionRequest {
+            action: Some(host_action_request::Action::LaunchFromUi(
+                LaunchFromUiAction {
+                    task_id: "unknown".into(),
+                    preset_name: Some("fixture".into()),
+                },
+            )),
+        }))
+        .await
+        .unwrap_err();
+    assert!(failure.message().contains("requires the agent task MCP"));
+    let mut stream = service
+        .watch_tasks(request(WatchTasksRequest { pr_deltas: true }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(stream.next().await.unwrap().unwrap().subsystems.len(), 8);
+    drop(browser_port);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let event = stream.next().await.unwrap().unwrap();
+            if event
+                .subsystems
+                .iter()
+                .any(|row| row.name == "browser_mcp" && row.ready)
+            {
+                assert!(event
+                    .subsystems
+                    .iter()
+                    .any(|row| row.name == "task_mcp" && !row.ready));
+                assert!(event.pr_watch_json.is_none());
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(task_port);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let event = stream.next().await.unwrap().unwrap();
+            if event
+                .subsystems
+                .iter()
+                .any(|row| row.name == "task_mcp" && row.ready)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    owner.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1080,7 +1158,10 @@ async fn pending_handoff_keeps_chat_link_and_retries_live_workers_without_mistak
     ));
     local.ready().unwrap();
     assert!(service.task_host().is_none());
-    let Err(status) = service.watch_tasks(request(WatchTasksRequest {})).await else {
+    let Err(status) = service
+        .watch_tasks(request(WatchTasksRequest::default()))
+        .await
+    else {
         panic!("pending task ownership unexpectedly opened the task stream");
     };
     assert_eq!(status.code(), tonic::Code::Unavailable);

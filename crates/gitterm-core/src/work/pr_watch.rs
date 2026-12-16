@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub index: Vec<crate::chats::ChatIndexEntry>,
     pub links: Vec<chat_facts::ChildLink>,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub facts_revision: u64,
     watch_dirty: bool,
     open_prs: HashSet<String>,
     // Iced's task-branch lookup state: scoped to this admitted root, forgotten
@@ -66,6 +68,7 @@ impl Snapshot {
 }
 #[derive(Clone)]
 pub struct LivePrs {
+    revision: Arc<std::sync::atomic::AtomicU64>,
     catalog_source: Option<CatalogSource>,
     read_cache: Arc<crate::file_read_cache::ReadCache>,
     pub root: PathBuf,
@@ -273,6 +276,7 @@ impl LivePrs {
         client: ClientFactory,
     ) -> Self {
         Self {
+            revision: Default::default(),
             root: work_root,
             catalog_source: None,
             task_store_path,
@@ -373,6 +377,9 @@ impl LivePrs {
     pub async fn notified(&self) {
         self.wake.notified().await;
     }
+    pub fn notify_publication(&self) {
+        self.wake.notify_one();
+    }
     pub fn delay(&self) -> Duration {
         if lock(&self.branches_pending, "Read pending PR branches").is_ok_and(|p| !p.is_empty())
             || self.read(Snapshot::poll_due)
@@ -386,8 +393,14 @@ impl LivePrs {
     }
     pub fn publish_error(&self, error: String) {
         if let Ok(mut s) = self.snapshot.lock() {
-            s.error = Some(error);
+            if s.error.as_ref() != Some(&error) {
+                s.error = Some(error);
+                self.revision.fetch_add(1, Ordering::Release);
+            }
         }
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
     pub fn read<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> R {
         match lock(&self.snapshot, "Read PR snapshot") {
@@ -913,6 +926,7 @@ impl LivePrs {
                 }
             }
             *published = snapshot;
+            self.revision.fetch_add(1, Ordering::Release);
             break saved;
         };
         if let Some(discovered) = discovered {
@@ -1022,6 +1036,7 @@ impl LivePrs {
             &inputs.transcripts,
         )?;
         snapshot.links = links;
+        snapshot.facts_revision += 1;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
         snapshot.accounts = read_accounts(&self.root)?;
         let uid_to_chat = workspaces
@@ -1056,6 +1071,7 @@ impl LivePrs {
                 *pr = saved.clone();
             }
         }
+        self.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
     fn save_publish_watch(&self, mut snapshot: Snapshot) -> Result<(), String> {

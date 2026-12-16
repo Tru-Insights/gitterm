@@ -78,7 +78,7 @@ fn every_host_action_roundtrips() {
 
 #[test]
 fn watch_tasks_and_handshake_roundtrip_and_old_handshake_defaults() {
-    roundtrip(WatchTasksRequest {});
+    roundtrip(WatchTasksRequest::default());
     roundtrip(WatchTasksEvent {
         pr_watch_json: Some(r#"{"watch":{"prs":{}}}"#.into()),
         revision: 42,
@@ -210,7 +210,7 @@ async fn task_client_methods_roundtrip_over_loopback() {
     assert_eq!(recorded[2].0, "watch_tasks");
     assert_eq!(
         WatchTasksRequest::decode(recorded[2].1.as_slice()).unwrap(),
-        WatchTasksRequest {}
+        WatchTasksRequest::default()
     );
     server.abort();
 }

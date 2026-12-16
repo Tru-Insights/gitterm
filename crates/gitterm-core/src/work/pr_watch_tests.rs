@@ -1310,6 +1310,49 @@ fn source_safety_is_not_postponed_by_recent_config_validation() {
 }
 
 #[test]
+fn stage6_closed_workspace_catch_up_runs_in_agent_discovery() {
+    use crate::chats::ChatBackend;
+    let (root, mut live) = fixture();
+    let home = root.path().join("home");
+    let project = home.join(".claude/projects/closed");
+    std::fs::create_dir_all(&project).unwrap();
+    let lines = [
+        serde_json::json!({"type":"user","cwd":root.path(),"message":{"role":"user","content":"Closed workspace"}}),
+        serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"create","name":"Bash","input":{"command":"gh pr create --fill"}}]}}),
+        serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"create","content":"https://github.com/owner/repo/pull/82"}]}}),
+    ];
+    std::fs::write(
+        project.join("closed.jsonl"),
+        lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    crate::atomic_file::write_atomically(
+        &root.path().join("workspaces.json"),
+        serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Closed","dir":root.path(),
+            "active":false,"abbrev":"C","color":"blue","tabs":[],"chats":["closed"]}]})
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    live.home = Some(home);
+    live.register_background().unwrap();
+    live.refresh_background().unwrap();
+    let path = chat_facts::facts_path(
+        &chat_facts::facts_dir(root.path()),
+        ChatBackend::Claude,
+        "closed",
+    )
+    .unwrap();
+    let facts = chat_facts::load_facts(&path).unwrap().unwrap();
+    assert_eq!(facts.prs[0].number, 82);
+    live.finish().unwrap();
+}
+
+#[test]
 fn corrupt_facts_and_empty_plan_do_not_block_healthy_pr_discovery() {
     let (root, live) = background_fixture();
     let home = live.home.as_ref().unwrap();

@@ -572,7 +572,7 @@ pub type BrowserCallerAdmission = Arc<
 struct BrowserCallerGrant(u64);
 
 pub struct BrowserMcpServer {
-    listener: std::net::TcpListener,
+    listener: gitterm_core::loopback::ListenerReservation,
     requests: Arc<Requests>,
     token: String,
     cancellation: CancellationToken,
@@ -649,10 +649,27 @@ pub fn prepare_scoped_with_token(
     token: String,
     version: &'static str,
 ) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
-    if !listener.local_addr()?.ip().is_loopback() || token.is_empty() {
+    prepare_scoped_reserved(
+        services,
+        browser_root,
+        gitterm_core::loopback::ListenerReservation::bound(listener)?,
+        token,
+        version,
+    )
+}
+
+#[cfg(any(feature = "agent-host", test))]
+pub fn prepare_scoped_reserved(
+    services: Arc<ServiceContext>,
+    browser_root: &Path,
+    listener: gitterm_core::loopback::ListenerReservation,
+    token: String,
+    version: &'static str,
+) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
+    if token.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "browser MCP requires loopback and a bearer token",
+            "browser MCP requires a bearer token",
         ));
     }
     let default_target = if services.browser_read_only() {
@@ -669,7 +686,7 @@ pub fn prepare_scoped_with_token(
     } else {
         BrowserEngine::from_shared_config(browser_root, browser.clone())
     };
-    serve_on_with_token(listener, browser, engine, Some(services), token, version)
+    serve_reserved(listener, browser, engine, Some(services), token, version)
 }
 
 #[cfg(any(feature = "agent-host", test))]
@@ -710,9 +727,26 @@ fn serve_on_with_token(
     token: String,
     version: &'static str,
 ) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
-    listener.set_nonblocking(true)?;
-    // A V4 loopback address prints as 127.0.0.1:port; a V6 one as [::1]:port.
-    let address = listener.local_addr()?;
+    serve_reserved(
+        gitterm_core::loopback::ListenerReservation::bound(listener)?,
+        browser,
+        engine,
+        services,
+        token,
+        version,
+    )
+}
+
+#[cfg(any(feature = "agent-host", test))]
+fn serve_reserved(
+    listener: gitterm_core::loopback::ListenerReservation,
+    browser: BrowserControlService,
+    engine: BrowserEngine,
+    services: Option<Arc<ServiceContext>>,
+    token: String,
+    version: &'static str,
+) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
+    let address = listener.address();
     let endpoint = format!("http://{address}/mcp");
     let cancellation = CancellationToken::new();
     let requests = Arc::new(Requests::default());
@@ -775,9 +809,21 @@ impl BrowserMcpServer {
     }
 
     pub async fn run(self) -> Result<(), String> {
-        let listener = tokio::net::TcpListener::from_std(self.listener).map_err(|error| {
-            format!("failed to activate the GitTerm V6 browser MCP listener: {error}")
-        })?;
+        self.run_when_ready(|| {}).await
+    }
+
+    pub async fn run_when_ready(self, ready: impl FnOnce()) -> Result<(), String> {
+        let Some(listener) = self
+            .listener
+            .activate(&self.cancellation)
+            .await
+            .map_err(|error| {
+                format!("failed to activate the GitTerm V6 browser MCP listener: {error}")
+            })?
+        else {
+            return Ok(());
+        };
+        ready();
         let mut tools = BrowserMcpTools::new(self.engine, self.version);
         tools.services = self.services;
         tools.caller_admission = self.caller_admission;
@@ -2202,7 +2248,7 @@ mod tests {
             assert!(!V6_PORT_BANDS.contains(&port), "{name} bound {port}");
         }
         assert_eq!(
-            browser_server.listener.local_addr().unwrap().ip(),
+            browser_server.listener.address().ip(),
             std::net::Ipv4Addr::LOCALHOST
         );
 

@@ -559,7 +559,7 @@ pub type HtmlPreviewFuture = Pin<Box<dyn Future<Output = Result<Value, String>> 
 pub type HtmlPreviewRunner = Arc<dyn Fn(HtmlPreviewRequest) -> HtmlPreviewFuture + Send + Sync>;
 
 pub struct TaskMcpServer {
-    listener: std::net::TcpListener,
+    listener: crate::loopback::ListenerReservation,
     token: String,
     cancellation: CancellationToken,
     commands: TaskControlSender,
@@ -622,15 +622,30 @@ pub fn prepare_listener(
     html_preview: HtmlPreviewRunner,
     server_version: &'static str,
 ) -> io::Result<(TaskMcpConnection, TaskMcpServer)> {
-    if !listener.local_addr()?.ip().is_loopback() || token.is_empty() {
+    prepare_reserved(
+        crate::loopback::ListenerReservation::bound(listener)?,
+        token,
+        commands,
+        html_preview,
+        server_version,
+    )
+}
+
+#[cfg(any(feature = "agent-host", test))]
+pub fn prepare_reserved(
+    listener: crate::loopback::ListenerReservation,
+    token: String,
+    commands: TaskControlSender,
+    html_preview: HtmlPreviewRunner,
+    server_version: &'static str,
+) -> io::Result<(TaskMcpConnection, TaskMcpServer)> {
+    if token.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "task MCP requires loopback and a bearer token",
+            "task MCP requires a bearer token",
         ));
     }
-    listener.set_nonblocking(true)?;
-    // A V4 loopback address prints as 127.0.0.1:port; a V6 one as [::1]:port.
-    let address = listener.local_addr()?;
+    let address = listener.address();
     let endpoint = format!("http://{address}/mcp");
     let cancellation = CancellationToken::new();
     Ok((
@@ -676,9 +691,21 @@ fn bind_v6_loopback_listener(instance_id: &str) -> io::Result<std::net::TcpListe
 
 impl TaskMcpServer {
     pub async fn run(self) -> Result<(), String> {
-        let listener = tokio::net::TcpListener::from_std(self.listener).map_err(|error| {
-            format!("failed to activate the GitTerm V6 task MCP listener: {error}")
-        })?;
+        self.run_when_ready(|| {}).await
+    }
+
+    pub async fn run_when_ready(self, ready: impl FnOnce()) -> Result<(), String> {
+        let Some(listener) = self
+            .listener
+            .activate(&self.cancellation)
+            .await
+            .map_err(|error| {
+                format!("failed to activate the GitTerm V6 task MCP listener: {error}")
+            })?
+        else {
+            return Ok(());
+        };
+        ready();
         let notify_state = NotifyState {
             commands: self.commands.clone(),
         };
@@ -1547,10 +1574,7 @@ mod tests {
         assert_eq!(connection.terminal_environment(None)[1].1, namespace_token);
         let port = port_of(&connection);
         assert!(!crate::loopback::V6_PORT_BANDS.contains(&port), "{port}");
-        assert_eq!(
-            server.listener.local_addr().unwrap().ip(),
-            Ipv4Addr::LOCALHOST
-        );
+        assert_eq!(server.listener.address().ip(), Ipv4Addr::LOCALHOST);
     }
 
     #[test]

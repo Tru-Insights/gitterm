@@ -3,7 +3,10 @@ use std::{
     collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::Duration,
 };
 
@@ -27,7 +30,7 @@ use tonic::Status;
 use super::{
     claude_chats::DeliveryAdmission,
     local_host::LocalHost,
-    protocol::v6::{HostActionRequest, TaskWorkerRow, WatchTasksEvent},
+    protocol::v6::{HostActionRequest, SubsystemStatus, TaskWorkerRow, WatchTasksEvent},
     sessions::SessionManager,
     task_store_handoff::TaskLeases,
     worker_recovery::{self, RecoveryCheck},
@@ -264,6 +267,48 @@ impl std::fmt::Display for TaskHostStartError {
 
 impl std::error::Error for TaskHostStartError {}
 
+pub(super) fn subsystem(name: &str, reason: &str, error: &str) -> SubsystemStatus {
+    SubsystemStatus {
+        name: name.into(),
+        ready: reason.is_empty(),
+        reason: reason.into(),
+        error: error.into(),
+    }
+}
+
+pub(super) fn task_subsystems(reason: &str, error: &str) -> Vec<SubsystemStatus> {
+    [
+        "tasks",
+        "prs",
+        "facts",
+        "plan_limits",
+        "browser",
+        "task_mcp",
+        "browser_mcp",
+    ]
+    .into_iter()
+    .map(|name| subsystem(name, reason, error))
+    .collect()
+}
+
+fn mcp_status(snapshots: &watch::Sender<WatchTasksEvent>, status: SubsystemStatus) {
+    snapshots.send_if_modified(|event| {
+        let Some(current) = event
+            .subsystems
+            .iter_mut()
+            .find(|row| row.name == status.name)
+        else {
+            return false;
+        };
+        if *current == status {
+            return false;
+        }
+        *current = status;
+        event.revision += 1;
+        true
+    });
+}
+
 pub struct AgentTaskHost {
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
     prs: Arc<gitterm_core::work::pr_watch::LivePrs>,
@@ -275,6 +320,8 @@ pub struct AgentTaskHost {
     runtime: Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>,
     connection: Mutex<Option<TaskMcpConnection>>,
     snapshots: watch::Sender<WatchTasksEvent>,
+    prs_stream: Arc<super::pr_stream::PrStream>,
+    legacy_prs: watch::Sender<Option<Arc<String>>>,
     browser: super::browser_host::BrowserHost,
     stopped: tokio_util::sync::CancellationToken,
 }
@@ -307,25 +354,23 @@ impl AgentTaskHost {
                 .mcp_addresses()
                 .map_err(TaskHostStartError::McpStartup)?;
             #[cfg(test)]
-            let binds =
-                if config.task_mcp_bind_addr.is_none() && config.browser_mcp_bind_addr.is_none() {
-                    (
-                        gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
-                        gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
-                    )
-                } else {
-                    (
-                        gitterm_core::loopback::ListenerBind::Addr(task),
-                        gitterm_core::loopback::ListenerBind::Addr(browser),
-                    )
-                };
+            let binds = (
+                config.task_mcp_bind_addr.as_ref().map_or(
+                    gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+                    |_| gitterm_core::loopback::ListenerBind::Addr(task),
+                ),
+                config.browser_mcp_bind_addr.as_ref().map_or(
+                    gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+                    |_| gitterm_core::loopback::ListenerBind::Addr(browser),
+                ),
+            );
             #[cfg(not(test))]
             let binds = (
                 gitterm_core::loopback::ListenerBind::Addr(task),
                 gitterm_core::loopback::ListenerBind::Addr(browser),
             );
             let bind = |kind, address: gitterm_core::loopback::ListenerBind| {
-                address.bind().map_err(|e| {
+                gitterm_core::loopback::ListenerReservation::reserve(address).map_err(|e| {
                     TaskHostStartError::McpStartup(format!(
                         "bind agent {kind} MCP {address:?}: {e}"
                     ))
@@ -347,7 +392,9 @@ impl AgentTaskHost {
             .map_err(|e| e.to_string())?;
         let (commands, mut input) = command_channel();
         let token = tokens.task;
-        let (connection, mcp) = gitterm_core::task_mcp::prepare_listener(
+        let task_bind_error = task_listener.error().map(str::to_owned);
+        let browser_bind_error = browser_listener.error().map(str::to_owned);
+        let (connection, mcp) = gitterm_core::task_mcp::prepare_reserved(
             task_listener,
             token.clone(),
             commands.clone(),
@@ -356,7 +403,7 @@ impl AgentTaskHost {
         )
         .map_err(|e| TaskHostStartError::McpStartup(format!("prepare agent task MCP: {e}")))?;
         let services = Arc::new(services);
-        let prepared_browser = gitterm_browser::browser_mcp::prepare_scoped_with_token(
+        let prepared_browser = gitterm_browser::browser_mcp::prepare_scoped_reserved(
             services.clone(),
             browser_root,
             browser_listener,
@@ -456,15 +503,6 @@ impl AgentTaskHost {
         let prs = Arc::new(prs);
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
-        let browser = super::browser_host::BrowserHost::start(
-            browser_root,
-            Arc::downgrade(&executor),
-            callers.clone(),
-            Arc::downgrade(local),
-            prepared_browser,
-        )?;
-        let inputs =
-            super::task_executor::LaunchInputs::new(root, &connection, &browser.connection)?;
         let (actions, mut action_rx) = mpsc::unbounded_channel();
         let (events, mut event_rx) = mpsc::unbounded_channel();
         local.install_task_events(Some(events));
@@ -474,7 +512,68 @@ impl AgentTaskHost {
             pr_watch_json: None,
             store_path: wire_store_path,
             store_revision: 0,
+            subsystems: task_subsystems("", ""),
         });
+        for (name, error) in [
+            ("task_mcp", task_bind_error.as_deref()),
+            ("browser_mcp", browser_bind_error.as_deref()),
+        ] {
+            if let Some(error) = error {
+                mcp_status(&snapshots, subsystem(name, "port_in_use", error));
+            }
+        }
+        let task_ready = Arc::new(AtomicBool::new(task_bind_error.is_none()));
+        let browser_ready = Arc::new(AtomicBool::new(browser_bind_error.is_none()));
+        let inputs = super::task_executor::LaunchInputs::new(
+            root,
+            &connection,
+            &prepared_browser.0,
+            task_ready.clone(),
+            browser_ready.clone(),
+        )?;
+        let browser_descriptor = (
+            prepared_browser.0.endpoint().to_owned(),
+            prepared_browser.0.terminal_environment(None)[1].1.clone(),
+        );
+        if browser_bind_error.is_none() {
+            local.install_browser(Some(browser_descriptor.clone()));
+        }
+        let browser_local = Arc::downgrade(local);
+        let browser_snapshot = snapshots.clone();
+        let browser = super::browser_host::BrowserHost::start(
+            browser_root,
+            Arc::downgrade(&executor),
+            callers.clone(),
+            Arc::downgrade(local),
+            prepared_browser,
+            move |result| match result {
+                Ok(()) => {
+                    if let Some(local) = browser_local.upgrade() {
+                        local.install_browser(Some(browser_descriptor.clone()));
+                    }
+                    browser_ready.store(true, Ordering::Release);
+                    mcp_status(&browser_snapshot, subsystem("browser_mcp", "", ""));
+                }
+                Err(error) => {
+                    browser_ready.store(false, Ordering::Release);
+                    if let Some(local) = browser_local.upgrade() {
+                        local.install_browser(None);
+                    }
+                    mcp_status(
+                        &browser_snapshot,
+                        subsystem("browser_mcp", "unavailable", &error),
+                    );
+                }
+            },
+        )?;
+        let task_descriptor = super::mcp_proxy::OwnedTasks {
+            url: connection.endpoint().into(),
+            token,
+            callers,
+        };
+        if task_bind_error.is_none() {
+            local.install_tasks(Some(task_descriptor.clone()));
+        }
         let owner = Arc::new(Self {
             executor: executor.clone(),
             prs: prs.clone(),
@@ -486,6 +585,8 @@ impl AgentTaskHost {
             runtime: Mutex::new(Vec::new()),
             connection: Mutex::new(Some(connection)),
             snapshots,
+            prs_stream: Arc::default(),
+            legacy_prs: watch::channel(None).0,
             browser,
             stopped: tokio_util::sync::CancellationToken::new(),
         });
@@ -626,19 +727,47 @@ impl AgentTaskHost {
             }
             exec.drain_worker_exits().map(|_| ())
         });
+        let mcp_snapshots = owner.snapshots.clone();
+        let mcp_local = Arc::downgrade(local);
+        let mcp_stopped = owner.stopped.clone();
         let mcp = tokio::spawn(async move {
-            if let Err(error) = mcp.run().await {
+            if let Err(error) = mcp
+                .run_when_ready(|| {
+                    if mcp_stopped.is_cancelled() {
+                        return;
+                    }
+                    if let Some(local) = mcp_local.upgrade() {
+                        local.install_tasks(Some(task_descriptor));
+                    }
+                    task_ready.store(true, Ordering::Release);
+                    mcp_status(&mcp_snapshots, subsystem("task_mcp", "", ""));
+                })
+                .await
+            {
+                task_ready.store(false, Ordering::Release);
+                if let Some(local) = mcp_local.upgrade() {
+                    local.install_tasks(None);
+                }
+                mcp_status(&mcp_snapshots, subsystem("task_mcp", "unavailable", &error));
                 eprintln!("[agent] task MCP stopped: {error}");
             }
             Ok(())
         });
         let pr_local = Arc::downgrade(local);
-        let pr_snapshots = owner.snapshots.clone();
         let pr_stopped = owner.stopped.clone();
+        let pr_stream = owner.prs_stream.clone();
+        let legacy_prs = owner.legacy_prs.clone();
         let settings_root = root.to_path_buf();
         let pr_watch = tokio::spawn(async move {
-            let result =
-                super::pr_watch::run(prs, pr_local, pr_snapshots, pr_stopped, settings_root).await;
+            let result = super::pr_watch::run(
+                prs,
+                pr_local,
+                legacy_prs,
+                pr_stopped,
+                settings_root,
+                pr_stream,
+            )
+            .await;
             if let Err(error) = &result {
                 eprintln!("[agent] PR input shutdown failed: {error}");
             }
@@ -649,29 +778,14 @@ impl AgentTaskHost {
             .lock()
             .unwrap()
             .extend([driver, mcp, pr_watch]);
-        let url = owner
-            .connection
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .endpoint()
-            .to_owned();
-        local.install_browser(Some((
-            owner.browser.connection.endpoint().into(),
-            owner.browser.connection.terminal_environment(None)[1]
-                .1
-                .clone(),
-        )));
-        local.install_tasks(Some(super::mcp_proxy::OwnedTasks {
-            url,
-            token,
-            callers,
-        }));
         if let Some(notice) = recovery_notice {
             local.set_task_recovery_notice(notice);
         }
         Ok(owner)
+    }
+
+    pub(super) fn readiness(&self) -> Vec<SubsystemStatus> {
+        self.snapshots.borrow().subsystems.clone()
     }
 
     pub fn recordings_dir(&self) -> PathBuf {
@@ -680,6 +794,38 @@ impl AgentTaskHost {
 
     pub(super) fn task_store_path(&self) -> PathBuf {
         PathBuf::from(&self.snapshots.borrow().store_path)
+    }
+
+    pub(super) fn chat_facts_dir(&self) -> PathBuf {
+        gitterm_core::chat_facts::facts_dir(&self.prs.root)
+    }
+
+    pub(super) fn watch_prs(
+        &self,
+        request: super::protocol::v6::WatchPrsRequest,
+    ) -> tokio_stream::wrappers::ReceiverStream<Result<super::protocol::v6::WatchPrsEvent, Status>>
+    {
+        self.prs_stream.watch(request, self.stopped.clone())
+    }
+
+    pub(super) async fn plan_limits(
+        &self,
+    ) -> Result<super::protocol::v6::GetPlanLimitsResponse, serde_json::Error> {
+        let file = self
+            .executor
+            .lock()
+            .await
+            .workers
+            .plan_limits
+            .file()
+            .clone();
+        let report =
+            gitterm_core::plan_limits::evaluate_policy(&file, chrono::Utc::now().timestamp())
+                .report;
+        Ok(super::protocol::v6::GetPlanLimitsResponse {
+            file_json: serde_json::to_string(&file)?,
+            report_json: serde_json::to_string(&report)?,
+        })
     }
 
     pub async fn browser_ui(
@@ -766,20 +912,87 @@ impl AgentTaskHost {
     }
 
     #[allow(clippy::result_large_err)]
-    pub fn watch(&self) -> tokio_stream::wrappers::ReceiverStream<Result<WatchTasksEvent, Status>> {
+    pub fn watch(
+        &self,
+        pr_deltas: bool,
+        mut phone: watch::Receiver<SubsystemStatus>,
+    ) -> tokio_stream::wrappers::ReceiverStream<Result<WatchTasksEvent, Status>> {
+        let mut legacy = (!pr_deltas).then(|| {
+            let receiver = self.legacy_prs.subscribe();
+            self.prs.notify_publication();
+            receiver
+        });
         let mut snapshots = self.snapshots.subscribe();
         let stopped = self.stopped.clone();
         let (tx, rx) = mpsc::channel(1);
         tokio::spawn(async move {
+            let mut previous_prs: Option<Arc<String>> = None;
+            let mut seen = None;
+            let mut status = Vec::new();
+            let mut revision = 0u64;
+            let mut phone_closed = false;
             loop {
-                let snapshot = snapshots.borrow_and_update().clone();
-                if tx.send(Ok(snapshot)).await.is_err() {
-                    break;
+                let event = {
+                    let event = snapshots.borrow_and_update();
+                    let same_workers = seen.as_ref().is_some_and(|previous: &WatchTasksEvent| {
+                        previous.workers == event.workers
+                            && previous.store_revision == event.store_revision
+                    });
+                    let mut readiness = event.subsystems.clone();
+                    readiness.push(phone.borrow_and_update().clone());
+                    let legacy_json = legacy.as_mut().and_then(|receiver| {
+                        let next = receiver.borrow_and_update();
+                        let next = next.as_ref()?;
+                        if previous_prs
+                            .as_ref()
+                            .is_some_and(|previous| Arc::ptr_eq(previous, next))
+                        {
+                            return None;
+                        }
+                        previous_prs = Some(next.clone());
+                        Some((**next).clone())
+                    });
+                    if !same_workers || status != readiness || legacy_json.is_some() {
+                        revision = event.revision.max(revision + 1);
+                        let snapshot = WatchTasksEvent {
+                            revision,
+                            workers: event.workers.clone(),
+                            pr_watch_json: legacy_json,
+                            store_path: event.store_path.clone(),
+                            store_revision: event.store_revision,
+                            subsystems: if status == readiness {
+                                Vec::new()
+                            } else {
+                                status.clone_from(&readiness);
+                                readiness
+                            },
+                        };
+                        seen = Some(WatchTasksEvent {
+                            workers: snapshot.workers.clone(),
+                            store_revision: snapshot.store_revision,
+                            ..Default::default()
+                        });
+                        Some(snapshot)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(event) = event {
+                    tokio::select! {
+                        _ = stopped.cancelled() => break,
+                        sent = tx.send(Ok(event)) => if sent.is_err() { break; },
+                    }
                 }
                 tokio::select! {
                     _ = tx.closed() => break,
                     _ = stopped.cancelled() => break,
                     result = snapshots.changed() => if result.is_err() { break; },
+                    result = async { legacy.as_mut().expect("legacy subscription").changed().await }, if legacy.is_some() => {
+                        if result.is_err() { legacy = None; }
+                    },
+                    result = phone.changed(), if !phone_closed => {
+                        phone_closed = result.is_err();
+                    }
                 }
             }
         });

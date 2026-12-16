@@ -1,4 +1,7 @@
 //! One Live PR watch shared by every workspace, with Iced's files and services.
+#[path = "pr_stream.rs"]
+mod pr_stream;
+
 use gitterm_core::{
     chat_facts,
     merge_plan::{self, PrRef},
@@ -106,6 +109,7 @@ pub(crate) struct LivePrs {
     home: Option<PathBuf>,
     pub services: Arc<gitterm_core::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
+    revision: Arc<std::sync::atomic::AtomicU64>,
     serial: Arc<Mutex<()>>,
     /// Held by user-started PR writes (actions, told, reviews). Quit waits
     /// for these, never for the periodic polls, as Iced's periodic_task.
@@ -196,6 +200,7 @@ impl LivePrs {
             home: Some(services.state_root().join("home")),
             services,
             snapshot: Default::default(),
+            revision: Default::default(),
             serial: Default::default(),
             user_ops: Default::default(),
             stopped: Default::default(),
@@ -225,6 +230,9 @@ impl LivePrs {
                 .cloned()
                 .unwrap_or("Waiting for agent PR watch".into()),
         );
+        if let Ok(link) = link {
+            pr_stream::start(this.clone(), link.clone(), cx);
+        }
         cx.set_global(this);
     }
 
@@ -1021,6 +1029,7 @@ impl LivePrs {
                     .for_gpui_live(),
             ),
             snapshot: Arc::new(Mutex::new(snapshot)),
+            revision: Default::default(),
             serial: Default::default(),
             user_ops: Default::default(),
             stopped: Default::default(),
@@ -2526,11 +2535,26 @@ impl LivePrs {
             let _ = sender.send(command);
         }
     }
+    pub(crate) fn link(
+        &self,
+    ) -> Option<Result<Arc<dyn crate::local_agent::LocalAgentLink>, String>> {
+        self.mirror.clone()
+    }
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+    fn changed(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
     pub(crate) fn mirror_unavailable(&self, error: String) {
-        if let Ok(mut snapshot) = self.snapshot.lock() {
+        if let Ok(mut snapshot) = self.snapshot.lock()
+            && snapshot.error.as_ref() != Some(&error)
+        {
             snapshot.error = Some(error);
+            self.changed();
         }
     }
+    #[cfg(test)]
     pub(crate) fn accept_snapshot(&self, json: &str) -> Result<(), String> {
         let agent: gitterm_core::work::pr_watch::Snapshot =
             serde_json::from_str(json).map_err(|e| format!("Read agent PR snapshot: {e}"))?;
@@ -2547,6 +2571,7 @@ impl LivePrs {
             error: agent.error,
             ..Default::default()
         };
+        self.changed();
         Ok(())
     }
     pub(crate) fn facts_job(

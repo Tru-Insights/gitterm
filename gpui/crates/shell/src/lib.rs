@@ -228,6 +228,7 @@ pub struct Shell {
     usage_return_focus: Option<FocusHandle>,
     usage_page: Entity<usage::UsagePage>,
     usage_input: usage::UsageInput,
+    usage_limits_generation: u64,
     usage_cache: gitterm_core::usage::UsageCache,
     usage_scan_task: Option<gpui::Task<()>>,
     codex_limits_task: Option<gpui::Task<()>>,
@@ -859,6 +860,7 @@ impl Shell {
             usage_return_focus: None,
             usage_page,
             usage_input,
+            usage_limits_generation: 0,
             usage_cache: gitterm_core::usage::UsageCache::default(),
             usage_scan_task: None,
             codex_limits_task: None,
@@ -3635,6 +3637,11 @@ impl Shell {
         };
         let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
         let tasks = data::TaskSource::resolve(&source, cx);
+        let live_prs = cx
+            .try_global::<pr_live::LivePrs>()
+            .filter(|live| live.is_mirror())
+            .cloned();
+        let chat_facts = workspace_config::ChatFactsSource::resolve(&source, cx);
         let cache = self.read_cache.clone();
         let previous_facts = self.saved_facts.shared_snapshot();
         let previous_roster = self.roster_facts.clone();
@@ -3645,8 +3652,14 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     cache.scope(|| {
-                        let facts = workspace_bar::SavedFacts::read_from(
-                            &source, &snapshot, &roots, colors, &tasks,
+                        let facts = workspace_bar::SavedFacts::read_projected(
+                            &source,
+                            &snapshot,
+                            &roots,
+                            colors,
+                            &tasks,
+                            live_prs.as_ref(),
+                            &chat_facts,
                         );
                         let roster = data::RosterFacts::read(&snapshot, &tasks);
                         let facts_error = facts.as_ref().err().map(|error| workspace_bar::News {
@@ -5933,17 +5946,45 @@ impl Shell {
         cx.notify();
     }
     fn refresh_usage_limits(&mut self, cx: &mut Context<Self>) {
-        if let Some(source) = self
-            .owner
-            .read(cx)
-            .iced_catalog()
-            .map(|catalog| catalog.source.clone())
-            .filter(|source| source.is_absolute())
-        {
-            self.usage_input.plan_limits = gitterm_core::plan_limits::PlanLimitsFile::load(
-                &gitterm_core::plan_limits::PlanLimitsFile::path_in(&source),
-            );
+        if !crate::chat::policy::is_live(cx) {
+            if let Some(source) = self
+                .owner
+                .read(cx)
+                .iced_catalog()
+                .map(|catalog| &catalog.source)
+                .filter(|source| source.is_absolute())
+            {
+                self.usage_input.plan_limits = gitterm_core::plan_limits::PlanLimitsFile::load(
+                    &gitterm_core::plan_limits::PlanLimitsFile::path_in(source),
+                );
+            }
+            return;
         }
+        self.usage_limits_generation += 1;
+        let generation = self.usage_limits_generation;
+        let link = cx
+            .try_global::<pr_live::LivePrs>()
+            .and_then(|live| live.link());
+        let job = cx.background_spawn(async move {
+            link.ok_or("Agent plan limits unavailable")??.plan_limits()
+        });
+        cx.spawn(async move |shell, cx| {
+            let result = job.await;
+            _ = shell.update(cx, |shell, cx| {
+                if shell.usage_limits_generation != generation
+                    || shell.usage_input.pin_saving
+                    || !shell.usage_open
+                {
+                    return;
+                }
+                match result {
+                    Ok(file) => shell.usage_input.plan_limits = file,
+                    Err(error) => shell.usage_input.pin_error = Some(error),
+                }
+                shell.sync_usage(cx);
+            });
+        })
+        .detach();
     }
     fn change_routing_pin(
         &mut self,
@@ -5954,6 +5995,7 @@ impl Shell {
         if self.usage_input.pin_saving {
             return;
         }
+        self.usage_limits_generation += 1;
         self.usage_input.pin_error = None;
         let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()

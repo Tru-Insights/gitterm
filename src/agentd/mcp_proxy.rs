@@ -12,6 +12,7 @@ pub struct AppLink {
     pub tasks: Mutex<Option<OwnedTasks>>,
     pub browser: Mutex<Option<(String, String)>>,
 }
+#[derive(Clone)]
 pub struct OwnedTasks {
     pub url: String,
     pub token: String,

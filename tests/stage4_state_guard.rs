@@ -403,13 +403,17 @@ fn live_desktop_store_always_has_the_device_shard() {
 
 /// The cutover is on: this build names handoffs D and P.
 #[test]
-fn client_names_d_and_p() {
+fn client_names_stage4_and_stage6_handoffs() {
     use gitterm_core::stage4;
     assert_eq!(
         stage4::CLIENT_STORES,
         [
             stage4::HANDOFF_DESKTOP_SETTINGS,
-            stage4::HANDOFF_PRESENTATION
+            stage4::HANDOFF_PRESENTATION,
+            "r",
+            "f",
+            "l",
+            "b",
         ]
     );
 }

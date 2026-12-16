@@ -80,6 +80,22 @@ impl Drop for WorkerEvents {
     }
 }
 pub(crate) trait LocalAgentLink: Send + Sync {
+    fn watch_prs(
+        &self,
+        _after: Option<gitterm_core::remote::client::PrRevision>,
+    ) -> Result<mpsc::Receiver<Result<gitterm_core::remote::client::WatchPrsEvent, String>>, String>
+    {
+        Err("Update the GitTerm agent to watch pull requests".into())
+    }
+    fn list_chat_facts(
+        &self,
+        _ids: Vec<gitterm_core::remote::client::ChatFactId>,
+    ) -> Result<Vec<gitterm_core::remote::client::ChatFact>, String> {
+        Err("Agent chat facts unavailable".into())
+    }
+    fn plan_limits(&self) -> Result<gitterm_core::plan_limits::PlanLimitsFile, String> {
+        Err("Agent plan limits unavailable".into())
+    }
     fn phone_host(
         &self,
         _enabled: Option<bool>,
@@ -265,6 +281,85 @@ impl LocalAgentLink for SystemLink {
     }
 }
 impl LocalAgentLink for TransportLink {
+    fn watch_prs(
+        &self,
+        after: Option<gitterm_core::remote::client::PrRevision>,
+    ) -> Result<mpsc::Receiver<Result<gitterm_core::remote::client::WatchPrsEvent, String>>, String>
+    {
+        let backend = system_backend()?;
+        let (send, receive) = mpsc::channel(4);
+        std::thread::Builder::new()
+            .name("gitterm-pr-watch".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match result {
+                    Ok(runtime) => runtime.block_on(async {
+                        let result = async {
+                            let mut stream =
+                                tokio::time::timeout(REQUEST_TIMEOUT, backend.watch_prs(after))
+                                    .await
+                                    .map_err(|_| "Watch PRs timed out".to_string())?
+                                    .map_err(|error| error.to_string())?;
+                            loop {
+                                let message = tokio::select! {
+                                    _ = send.closed() => return Ok(()),
+                                    message = stream.message() => message,
+                                };
+                                let event = message
+                                    .map_err(|error| error.to_string())?
+                                    .ok_or("Agent PR stream ended")?;
+                                if send.send(Ok(event)).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        .await;
+                        if let Err(error) = result {
+                            _ = send.send(Err(error)).await;
+                        }
+                    }),
+                    Err(error) => {
+                        _ = send.blocking_send(Err(error.to_string()));
+                    }
+                }
+            })
+            .map_err(|error| format!("Start PR watch: {error}"))?;
+        Ok(receive)
+    }
+    fn list_chat_facts(
+        &self,
+        ids: Vec<gitterm_core::remote::client::ChatFactId>,
+    ) -> Result<Vec<gitterm_core::remote::client::ChatFact>, String> {
+        system_call(move |backend| {
+            Box::pin(async move {
+                let mut facts = Vec::new();
+                for batch in ids.chunks(500) {
+                    facts.extend(
+                        backend
+                            .list_chat_facts(batch.to_vec())
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .facts,
+                    );
+                }
+                Ok(facts)
+            })
+        })
+    }
+    fn plan_limits(&self) -> Result<gitterm_core::plan_limits::PlanLimitsFile, String> {
+        system_call(|backend| {
+            Box::pin(async move {
+                let response = backend
+                    .get_plan_limits()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                serde_json::from_str(&response.file_json)
+                    .map_err(|error| format!("Read agent plan limits: {error}"))
+            })
+        })
+    }
     fn phone_host(
         &self,
         enabled: Option<bool>,
@@ -387,7 +482,7 @@ impl LocalAgentLink for TransportLink {
                     runtime.block_on(async {
                         let mut stream = tokio::time::timeout(
                             std::time::Duration::from_secs(10),
-                            backend.watch_tasks(),
+                            backend.watch_tasks_with_pr_deltas(true),
                         )
                         .await
                         .map_err(|_| "Watch tasks timed out".to_string())?

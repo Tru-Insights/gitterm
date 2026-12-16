@@ -151,6 +151,13 @@ pub use super::protocol::v6::{
     TaskControlResponse, TaskWorkerRow, WatchTasksEvent, WatchTasksRequest,
 };
 
+pub const CHAT_FACTS_CAPABILITY: &str = "chat_facts_v1";
+pub const PRS_CAPABILITY: &str = "prs_v2";
+pub const PLAN_LIMITS_CAPABILITY: &str = "plan_limits_v1";
+pub use super::protocol::v6::{
+    pr_change, ChatFact, ChatFactId, PrRevision, WatchPrsEvent, WatchPrsRequest,
+};
+
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct ResumedTaskWorker {
     pub task_id: String,
@@ -818,7 +825,14 @@ impl RemoteAgentBackend {
     pub async fn watch_tasks(
         &self,
     ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
-        let mut request = Request::new(WatchTasksRequest {});
+        self.watch_tasks_with_pr_deltas(false).await
+    }
+
+    pub async fn watch_tasks_with_pr_deltas(
+        &self,
+        pr_deltas: bool,
+    ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
+        let mut request = Request::new(WatchTasksRequest { pr_deltas });
         self.authorize(&mut request)?;
         let channel = connect_channel(&self.config.endpoint).await?;
         GitTermAgentClient::new(channel)
@@ -828,6 +842,48 @@ impl RemoteAgentBackend {
             .await
             .map(|r| r.into_inner())
             .map_err(|err| rpc_failed("watch_tasks", err))
+    }
+
+    pub async fn watch_prs(
+        &self,
+        resume_revision: Option<PrRevision>,
+    ) -> Result<tonic::Streaming<WatchPrsEvent>, RemoteAgentClientError> {
+        let mut request = Request::new(WatchPrsRequest {
+            resume_revision,
+            page_size: 0,
+        });
+        self.authorize(&mut request)?;
+        GitTermAgentClient::new(connect_channel(&self.config.endpoint).await?)
+            .watch_prs(request)
+            .await
+            .map(|result| result.into_inner())
+            .map_err(|error| rpc_failed("watch_prs", error))
+    }
+
+    pub async fn get_plan_limits(
+        &self,
+    ) -> Result<super::protocol::v6::GetPlanLimitsResponse, RemoteAgentClientError> {
+        let mut request = Request::new(super::protocol::v6::GetPlanLimitsRequest {});
+        self.authorize(&mut request)?;
+        GitTermAgentClient::new(connect_channel(&self.config.endpoint).await?)
+            .get_plan_limits(request)
+            .await
+            .map(|result| result.into_inner())
+            .map_err(|error| rpc_failed("get_plan_limits", error))
+    }
+
+    pub async fn list_chat_facts(
+        &self,
+        chat_ids: Vec<super::protocol::v6::ChatFactId>,
+    ) -> Result<super::protocol::v6::ListChatFactsResponse, RemoteAgentClientError> {
+        let mut request = Request::new(super::protocol::v6::ListChatFactsRequest { chat_ids });
+        self.authorize(&mut request)?;
+        let channel = connect_channel(&self.config.endpoint).await?;
+        GitTermAgentClient::new(channel)
+            .list_chat_facts(request)
+            .await
+            .map(|response| response.into_inner())
+            .map_err(|error| rpc_failed("list_chat_facts", error))
     }
 
     /// Requires the additive `workspaces` handshake capability.

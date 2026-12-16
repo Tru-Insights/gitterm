@@ -423,9 +423,17 @@ New `Handshake` capabilities, each advertised only when served:
   start. A cursor with another epoch (from before an agent restart), or a
   `seq` older than the agent keeps, gets a `reset` followed by a fresh paged
   snapshot.
+
+  **Amendment (coordinator 12-16).** Alongside the repo-keyed rows, carry
+  the v6 Work sidebar's workspace placement, ordered root-chat groups and
+  their ordered PR IDs, and the active GitHub login used for PR approval and
+  confirmation. The agent derives these from the existing v6 discovery and
+  polling results.
 - **`ListChatFacts(ListChatFactsRequest { chat_ids })`** returns facts for at
   most 500 chat IDs. It replaces F6's file reads. Stage 7 replaces it with
-  paged Find.
+  paged Find. **Amendment (coordinator 12-16 standing rule).** For saved
+  facts without a transcript, carry the existing file path and modification
+  time used by Work to construct the attribution entry.
 - **`GetPlanLimits`** returns the policy report and the file projection from
   the agent's in-memory state. It replaces L4's file read.
 - **The routing pin and Index older chats** use the calls 1(b) round 6 ships.
@@ -470,14 +478,14 @@ another of the owner's Macs. Stage 6 gives the shared bearer no new power.
 
 | Operation | Local owner | Desktop shared bearer | Paired phone | MCP caller |
 |---|---|---|---|---|
-| `WatchPrs` | yes | yes, rows for this host's catalog workspaces | no | no (tools only) |
-| `ListChatFacts`, chat in a catalog workspace | yes | yes | no | no |
+| `WatchPrs` | yes | no | no | no (tools only) |
+| `ListChatFacts`, chat in a catalog workspace | yes | no | no | no |
 | `ListChatFacts`, chat outside every catalog workspace | yes | no | no RPC. The phone's own chat list keeps listing and attaching these chats with what it shows today (OVERNIGHT 1) | no |
 | PR confirm, execute, control, review (`HostAction.PrWatchAction`) | yes | no | no | no |
 | Routing pin (1(b)'s call) | yes | **no**: local owner only | no | no |
-| `GetPlanLimits` | yes | yes | no | `plan_limits` tool, read only |
+| `GetPlanLimits` | yes | no | no | `plan_limits` tool, read only |
 | Index older chats (1(b)'s call) | yes | **no**: local owner only | no | no |
-| `SubsystemStatus` (Handshake and update event) | name, ready, reason, error | name, ready, reason, error | only through the phone status API: name, ready and `reason`. Never `error`, a path or a port | no |
+| `SubsystemStatus` (Handshake and update event) | name, ready, reason, error | no | no | no |
 | `state-activate`, handoff retry | yes | no | no | no |
 | `merge_plan_set` / `merge_plan_get` | n/a | n/a | no | yes, within the caller's own chat tree (existing caller admission) |
 | Browser tools, `html_preview` | `BrowserUi` as today | no | no | yes, through `browser_host` admission (`A/browser_host.rs:30-58`) |
@@ -490,6 +498,10 @@ Slice 2 preserves the v6 local-owner checks on `HostAction`, `BrowserUi` and
 `WatchTasks` (O14). Each new PR or fact read gets a shared-bearer test that
 checks refusal or an empty result for data outside the catalog. Shared
 bearers receive no legacy PR index.
+
+**Amendment (coordinator 12-16).** Readiness is local-owner only. The phone
+API remains at its v6 surface. The new GPUI read projections also use the
+existing local-owner boundary and grant no additional remote access.
 
 ## 4. R4 budgets at real size
 
@@ -777,11 +789,11 @@ Tests:
   snapshot, at most once per second.
 - `stage6_principals`: each row of §3.3. The shared bearer is denied the pin
   and backfill, the phone and MCP caller are denied, and the local owner is
-  the positive control. A phone's view of readiness carries no `error`, path
-  or port.
-- `subsystem_bind_error_scoped`: an occupied 8799 leaves `tasks` and `prs`
-  ready and `browser_mcp` not ready, and an update event fires when 8799
-  frees. An occupied 8798 leaves `prs` ready and worker launch refused.
+  the positive control for readiness.
+- `subsystem_bind_error_scoped`: an occupied fixture browser MCP port leaves
+  `tasks` and `prs` ready and `browser_mcp` unavailable, and an update event
+  fires when the port frees. An occupied fixture task MCP port leaves `prs`
+  ready and worker launch refused.
 - `routing_pin_round_trip` and `backfill_runs_in_agent`, if 1(b) did not ship
   them.
 
