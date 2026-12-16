@@ -39,7 +39,7 @@ use crate::{
     phone::{PhonePanel, PhonePanelOutcome},
     remote_client::RemoteClient,
     theme::Palette,
-    workspace_bar::{self, News, SavedFacts},
+    workspace_bar::{self, News},
     workspace_sheet::FolderPickerPurpose,
 };
 
@@ -1010,6 +1010,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let generation = self.remote.begin_connection(&remote.id);
+        self.sync_machine_menus(cx);
         let client = self.remote.client.clone();
         let root = cx
             .global::<crate::connect_form::LiveConnectRoot>()
@@ -1065,6 +1066,7 @@ impl Shell {
                 {
                     return;
                 }
+                shell.sync_machine_menus(cx);
                 if form.read(cx).saved_matches(&remote, attempt) {
                     let active = shell.connect_form() == Some(&form);
                     match result {
@@ -1139,6 +1141,7 @@ impl Shell {
             return;
         };
         let generation = self.remote.begin_connection(id);
+        self.sync_machine_menus(cx);
         let client = self.remote.client.clone();
         cx.spawn(async move |shell, cx| {
             let request = remote.clone();
@@ -1167,6 +1170,7 @@ impl Shell {
                 {
                     return;
                 }
+                shell.sync_machine_menus(cx);
                 if let Ok(handshake) = result
                     && !handshake.home_dir.is_empty()
                 {
@@ -1185,14 +1189,13 @@ impl Shell {
         .detach();
     }
 
-    /// The saved facts with each configured agent's connection applied:
-    /// Iced's bar word and colour, and `serves_phones` from the handshake.
-    pub(crate) fn connected_facts(
+    /// Iced's connection words and colors, plus phone support from the handshake.
+    pub(crate) fn apply_machine_connections(
         &self,
-        mut facts: SavedFacts,
+        machines: &mut [workspace_bar::Machine],
         colors: workspace_bar::Colors,
-    ) -> SavedFacts {
-        for machine in &mut facts.repo_machines {
+    ) {
+        for machine in machines {
             let Some(connection) = machine
                 .key
                 .strip_prefix("agent:")
@@ -1213,8 +1216,6 @@ impl Shell {
             machine.serves_phones = matches!(connection, Connection::Connected { capabilities }
                 if capabilities.iter().any(|c| c == PHONE_CAPABILITY));
         }
-        facts.machines = workspace_bar::machine_news(&facts.repo_machines);
-        facts
     }
 
     /// "Pair a phone…" (machine key): Iced's panel. It lists the paired

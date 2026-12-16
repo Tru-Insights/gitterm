@@ -590,6 +590,7 @@ impl Shell {
                         }
                     }
                 }
+                shell.sync_machine_menus(cx);
                 shell.refresh_saved_facts_if_catalog_changed(cx);
                 shell.sync_task_panes(cx);
                 cx.notify();
@@ -651,6 +652,7 @@ impl Shell {
                     changed = true;
                 }
                 if changed {
+                    shell.sync_machine_menus(cx);
                     shell.select_bar_workspace(cx);
                     shell.sync_git_visibility(false, cx);
                     shell.sync_content_selection(cx);
@@ -991,6 +993,7 @@ impl Shell {
             .and_then(|id| shell.session_task(id, cx));
         shell.remember_context(shell.selected_task.clone());
         shell.restore_parked(saved_parked, cx);
+        shell.sync_machine_menus(cx);
         shell.sync_repo_snapshot(cx);
         if !safe_mode::active(cx) {
             shell.refresh_saved_facts(cx);
@@ -1403,6 +1406,7 @@ impl Shell {
                     }));
             }
             self.workspaces.push(state);
+            self.sync_workspace_machine_menu(id, cx);
         }
         self.sync_git_visibility(false, cx);
         self.focus.focus(window, cx);
@@ -3338,73 +3342,64 @@ impl Shell {
         cx: &App,
         attention: &notifications::AttentionSnapshot,
     ) -> Vec<workspace_bar::Workspace> {
-        let mut workspaces: Vec<_> = self
-            .workspaces
-            .iter()
-            .map(|state| {
-                let saved = self.owner.read(cx).iced_workspace(state.workspace.id);
-                let group = match saved.and_then(|w| w.location.as_ref()) {
-                    Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
-                        remote_id,
-                        ..
-                    }) => format!("agent:{remote_id}"),
-                    _ => saved
-                        .filter(|w| w.is_legacy_remote())
-                        .map(|w| format!("ssh:{}", w.remote_session.as_ref().unwrap().session_name))
-                        .unwrap_or_else(|| "local".into()),
-                };
-                let attention: Vec<_> = state
-                    .sessions
-                    .iter()
-                    .filter_map(|session| {
-                        self.projected_session_attention(state, session.id, cx, attention)
-                            .kind
-                    })
-                    .collect();
-                workspace_bar::Workspace {
-                    id: state.workspace.id,
-                    name: state.workspace.name.clone(),
-                    color: saved
-                        .map(|w| w.color)
-                        .unwrap_or(gitterm_core::settings::WorkspaceColor::Lavender),
-                    placement: gitterm_core::workspace::BarChip {
-                        group,
-                        host_mirror: saved.is_some_and(crate::workspace_config::stays_on_bar),
-                        work: saved.is_some_and(|w| {
-                            crate::remote_workspaces::name(w).is_some()
-                                || gitterm_core::work::catalog::is_work(
-                                    &w.chats,
-                                    self.owner
-                                        .read(cx)
-                                        .iced_catalog()
-                                        .is_some_and(|c| c.claims.contains(&state.workspace.id)),
-                                )
-                        }),
-                        parked: !state.on_bar(),
-                    },
-                    attention: attention
+        let mut workspaces =
+            self.workspaces
+                .iter()
+                .map(|state| {
+                    let saved = self.owner.read(cx).iced_workspace(state.workspace.id);
+                    let group = Self::remote_machine_group(saved)
+                        .unwrap_or_else(|| gitterm_core::workspace::LOCAL_GROUP.into());
+                    let attention: Vec<_> = state
+                        .sessions
                         .iter()
-                        .min_by_key(|kind| match kind {
-                            workspace_bar::AttentionKind::NeedsYou => 0,
-                            workspace_bar::AttentionKind::Failed => 1,
-                            workspace_bar::AttentionKind::Review => 2,
+                        .filter_map(|session| {
+                            self.projected_session_attention(state, session.id, cx, attention)
+                                .kind
                         })
-                        .map(|kind| workspace_bar::Attention {
-                            count: attention.len(),
-                            kind: *kind,
-                            reason: "Sessions need attention".into(),
-                        }),
-                    woke: self
-                        .owner
-                        .read(cx)
-                        .notifications
-                        .as_ref()
-                        .and_then(|s| s.woke.get(&state.runtime_uid))
-                        .copied(),
-                    pr_news: None,
-                }
-            })
-            .collect();
+                        .collect();
+                    workspace_bar::Workspace {
+                        id: state.workspace.id,
+                        name: state.workspace.name.clone(),
+                        color: saved
+                            .map(|w| w.color)
+                            .unwrap_or(gitterm_core::settings::WorkspaceColor::Lavender),
+                        placement: gitterm_core::workspace::BarChip {
+                            group,
+                            host_mirror: saved.is_some_and(crate::workspace_config::stays_on_bar),
+                            work: saved.is_some_and(|w| {
+                                crate::remote_workspaces::name(w).is_some()
+                                    || gitterm_core::work::catalog::is_work(
+                                        &w.chats,
+                                        self.owner.read(cx).iced_catalog().is_some_and(|c| {
+                                            c.claims.contains(&state.workspace.id)
+                                        }),
+                                    )
+                            }),
+                            parked: !state.on_bar(),
+                        },
+                        attention: attention
+                            .iter()
+                            .min_by_key(|kind| match kind {
+                                workspace_bar::AttentionKind::NeedsYou => 0,
+                                workspace_bar::AttentionKind::Failed => 1,
+                                workspace_bar::AttentionKind::Review => 2,
+                            })
+                            .map(|kind| workspace_bar::Attention {
+                                count: attention.len(),
+                                kind: *kind,
+                                reason: "Sessions need attention".into(),
+                            }),
+                        woke: self
+                            .owner
+                            .read(cx)
+                            .notifications
+                            .as_ref()
+                            .and_then(|s| s.woke.get(&state.runtime_uid))
+                            .copied(),
+                        pr_news: None,
+                    }
+                })
+                .collect::<Vec<_>>();
         if let Some(catalog) = self.owner.read(cx).iced_catalog() {
             let order = catalog.ordered_ids();
             workspaces.sort_by_key(|w| {
@@ -3416,6 +3411,56 @@ impl Shell {
         }
         workspaces
     }
+    fn remote_machine_group(
+        saved: Option<&gitterm_core::workspace_config::WorkspaceConfig>,
+    ) -> Option<String> {
+        match saved.and_then(|w| w.location.as_ref()) {
+            Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
+                remote_id,
+                ..
+            }) => Some(format!("agent:{remote_id}")),
+            _ => saved
+                .filter(|w| w.is_legacy_remote())
+                .and_then(|w| w.remote_session.as_ref())
+                .map(|session| format!("ssh:{}", session.session_name)),
+        }
+    }
+
+    fn sync_workspace_machine_menu(&self, id: WorkspaceId, cx: &mut App) {
+        if Self::remote_machine_group(self.owner.read(cx).iced_workspace(id)).is_some() {
+            self.sync_machine_menus(cx);
+        }
+    }
+
+    fn sync_machine_menus(&self, cx: &mut App) {
+        if cx.try_global::<app_menus::MachinesMenu>().is_none() {
+            return;
+        }
+        let owner = self.owner.read(cx);
+        let mounted: HashSet<_> = self
+            .workspaces
+            .iter()
+            .filter(|state| state.on_bar())
+            .map(|state| state.workspace.id)
+            .collect();
+        let groups: Vec<_> = owner
+            .iced_catalog()
+            .into_iter()
+            .flat_map(|catalog| catalog.ordered_ids())
+            .filter(|id| mounted.contains(id))
+            .filter_map(|&id| Self::remote_machine_group(owner.iced_workspace(id)))
+            .collect();
+        let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
+        let mut configured = self.saved_facts.shared_snapshot().repo_machines.clone();
+        self.apply_machine_connections(&mut configured, colors);
+        let machines = workspace_bar::ordered_machines(
+            groups.iter().map(String::as_str),
+            &configured,
+            colors.muted,
+        );
+        app_menus::MachinesMenu::update(&machines, cx);
+    }
+
     fn repos_on_bar(&self, cx: &App) -> bool {
         self.owner
             .read(cx)
@@ -3436,12 +3481,9 @@ impl Shell {
             .find(|w| Some(w.workspace.id) == self.active_workspace(cx));
         let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
         let mut workspaces = self.chrome_workspaces_with_attention(cx, attention);
-        let facts = self.connected_facts(self.saved_facts.snapshot(), colors);
-        let mut machine_news = facts.machines.clone();
-        if let Some(error) = &self.saved_facts_error {
-            machine_news.push(error.clone());
-        }
-        let mut news = facts.news.clone();
+        let mut facts = self.saved_facts.snapshot();
+        self.apply_machine_connections(&mut facts.repo_machines, colors);
+        let mut news = facts.news;
         for workspace in &mut workspaces {
             workspace.pr_news = news.remove(&workspace.id);
         }
@@ -3462,10 +3504,10 @@ impl Shell {
             workspaces,
             active: self.active_workspace(cx),
             repos_on_bar: self.repos_on_bar(cx),
-            repos_open: self.bar_menu == Some(workspace_bar::Menu::Repos),
-            machine_news,
-            repo_machines: facts.repo_machines.clone(),
-            remote_workspaces: facts.remote_workspaces.clone(),
+            all_workspaces_open: self.bar_menu == Some(workspace_bar::Menu::AllWorkspaces),
+            facts_error: self.saved_facts_error.clone(),
+            repo_machines: facts.repo_machines,
+            remote_workspaces: facts.remote_workspaces,
             pulse_bright: self.attention_pulse(cx),
             ready_count: facts.ready,
             ready_news_count: facts.news_count,
@@ -3602,6 +3644,7 @@ impl Shell {
                 self.saved_facts
                     .replace(workspace_bar::SavedFacts::default());
                 self.saved_facts_error = None;
+                self.sync_machine_menus(cx);
                 self.render_dirty = true;
                 cx.notify();
             }
@@ -3720,7 +3763,12 @@ impl Shell {
                     shell.saved_facts_error = result.2;
                     match result.0 {
                         Ok(facts) => {
+                            let machines_changed = facts.repo_machines
+                                != shell.saved_facts.shared_snapshot().repo_machines;
                             shell.saved_facts.replace(facts);
+                            if machines_changed {
+                                shell.sync_machine_menus(cx);
+                            }
                         }
                         Err(error) => {
                             eprintln!("read workspace bar facts {}: {error:#}", source.display())
@@ -5563,6 +5611,12 @@ impl Shell {
             .on_action(Self::background(cx, |this, _: &WorkspaceClose, w, cx| {
                 this.open_park_sheet(w, cx)
             }))
+            .on_action(Self::background(
+                cx,
+                |this, action: &MachineCommand, w, cx| {
+                    this.bar_outcome(action.outcome.clone(), w, cx);
+                },
+            ))
             .on_action(Self::background(cx, |this, _: &OpenFolder, w, cx| {
                 // Iced's ⌥⇧T / ⌘O: the in-app folder picker, not the new-work sheet.
                 this.bar_outcome(workspace_bar::Outcome::OpenFolder, w, cx)
@@ -6628,7 +6682,7 @@ fn install_app_menus(cx: &mut App) {
         lifetime::watch_signals(cx);
     }
     cx.bind_keys(app_menus::key_bindings());
-    cx.set_menus(app_menus::menus());
+    app_menus::MachinesMenu::install(cx);
     cx.on_action(|_: &app_menus::Hide, cx| cx.hide());
     cx.on_action(|_: &app_menus::HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &app_menus::ShowAll, cx| cx.unhide_other_apps());

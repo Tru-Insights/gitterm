@@ -559,6 +559,8 @@ impl Shell {
                     running: mode == Mode::KeepRunning,
                     done: false,
                 });
+                let id = state.workspace.id;
+                self.sync_workspace_machine_menu(id, cx);
             }
             Effect::Return {
                 uid,
@@ -594,6 +596,8 @@ impl Shell {
                         )
                     });
                 }
+                let id = state.workspace.id;
+                self.sync_workspace_machine_menu(id, cx);
             }
             Effect::RestoreStopped { .. } => {
                 let Some(state) = self.workspaces.iter_mut().find(|state| {
@@ -634,6 +638,8 @@ impl Shell {
                         cx,
                     );
                 });
+                let id = state.workspace.id;
+                self.sync_workspace_machine_menu(id, cx);
             }
             Effect::Done { stop, finish } => {
                 let finish_id = workspace.or_else(|| {

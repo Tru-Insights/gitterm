@@ -346,7 +346,7 @@ mod interaction_tests {
         }
         // "+" and "Open a repo…" open the in-app folder picker (D24, read-only).
         for selector in ["pstrip-machine-add-0", "pstrip-repo-action-0-2"] {
-            click(cx, "pstrip-repos");
+            click(cx, "pstrip-all-workspaces");
             click(cx, selector);
             assert!(cx.debug_bounds("folder-picker").is_some(), "{selector}");
             click(cx, "folder-picker-cancel");
@@ -354,13 +354,15 @@ mod interaction_tests {
         }
         for (selector, label) in [
             ("pstrip-repo-action-0-1", "Add a repo to acme-api…"),
-            ("pstrip-repo-action-0-3", "Keep repos in this menu only"),
-            ("pstrip-repo-action-1-1", "Reconnect…"),
+            (
+                "pstrip-repo-action-0-3",
+                "✓ Show folder workspaces on the bar",
+            ),
             ("pstrip-remote-workspace-0", "+ Fixture:repo"),
         ] {
-            click(cx, "pstrip-repos");
+            click(cx, "pstrip-all-workspaces");
             if selector == "pstrip-remote-workspace-0" {
-                let menu = cx.debug_bounds("pstrip-repos-list").unwrap();
+                let menu = cx.debug_bounds("pstrip-all-workspaces-list").unwrap();
                 cx.simulate_event(gpui::ScrollEvent {
                     position: menu.center(),
                     delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-500.))),
@@ -371,6 +373,8 @@ mod interaction_tests {
             click(cx, selector);
             notice(&shell, label, cx);
         }
+        click(cx, "pstrip-machine-status-agent:fixture");
+        notice(&shell, "Reconnect…", cx);
         click(cx, "pstrip-more");
         click(cx, "pstrip-more-item-1");
         notice(&shell, "Open browser", cx);
@@ -476,7 +480,7 @@ mod interaction_tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("pstrip-more-list").is_none());
-        click(cx, "pstrip-repos");
+        click(cx, "pstrip-all-workspaces");
         cx.simulate_keystrokes("escape");
         draw(cx);
         cx.read(|cx| {

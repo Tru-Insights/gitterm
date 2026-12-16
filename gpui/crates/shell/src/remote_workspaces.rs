@@ -4215,8 +4215,8 @@ mod tests {
             s.new_work_outcome(&WorkspaceSheetOutcome::Cancel, window, cx);
         });
         crate::h2_tests::draw(cx);
-        crate::h2_tests::click(cx, "pstrip-repos");
-        let menu = cx.debug_bounds("pstrip-repos-list").unwrap();
+        crate::h2_tests::click(cx, "pstrip-all-workspaces");
+        let menu = cx.debug_bounds("pstrip-all-workspaces-list").unwrap();
         cx.simulate_event(gpui::ScrollEvent {
             position: menu.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-500.))),
