@@ -667,7 +667,7 @@ fn bottom_plus_opens_sheet_create_keeps_draft_and_existing_work_selects(cx: &mut
 fn a12b_open_workspace_menu_entry_opens_the_bar_plus_sheet(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx) = fixture(cx);
-    click(cx, "pstrip-repos");
+    click(cx, "pstrip-all-workspaces");
     click(cx, "pstrip-repo-action-0-0");
     cx.read(|cx| {
         let s = shell.read(cx);
@@ -857,7 +857,6 @@ fn catalog_bar_renders_repos_folder_badge_plus_and_real_counts_read_only(cx: &mu
             input.items(),
             [
                 workspace_bar::Item::Workspace(1),
-                workspace_bar::Item::Repos,
                 workspace_bar::Item::Workspace(0),
                 workspace_bar::Item::NewWork
             ]
@@ -872,14 +871,14 @@ fn catalog_bar_renders_repos_folder_badge_plus_and_real_counts_read_only(cx: &mu
         );
         assert_eq!(input.workspaces[0].attention().unwrap().count, 7);
         assert!(input.workspaces[1].pr_news.is_some());
-        assert_eq!(input.machine_news.len(), 1);
-        assert!(input.machine_news[0].label.contains("Fixture Mac"));
+        assert_eq!(input.repo_machines.len(), 1);
+        assert_eq!(input.repo_machines[0].name, "Fixture Mac");
     });
     let selectors = [
         "pstrip-workspace-2",
-        "pstrip-repos",
         "pstrip-workspace-1",
         "pstrip-new-work",
+        "pstrip-all-workspaces",
         "pstrip-ready",
         "pstrip-parked",
         "pstrip-terminal",
@@ -897,8 +896,8 @@ fn catalog_bar_renders_repos_folder_badge_plus_and_real_counts_read_only(cx: &mu
     assert!(cx.debug_bounds("pstrip-attention-1").is_some());
     // Iced's ⋯ more menu (A18) is rendered.
     assert!(cx.debug_bounds("pstrip-more").is_some());
-    click(cx, "pstrip-repos");
-    assert!(cx.debug_bounds("pstrip-repos-list").is_some());
+    click(cx, "pstrip-all-workspaces");
+    assert!(cx.debug_bounds("pstrip-all-workspaces-list").is_some());
     click(cx, "pstrip-repo-1");
     cx.read(|cx| {
         assert_eq!(

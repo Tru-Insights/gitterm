@@ -17,8 +17,9 @@
 //! Native items are enabled in Iced's builder; GPUI additionally validates action
 //! availability, so the installer must register their handlers to keep them enabled.
 
+use crate::workspace_bar::{Machine, Outcome};
 use gitterm_core::settings::ChatWidth;
-use gpui::{Action, KeyBinding, Menu, MenuItem, SystemMenuType, actions};
+use gpui::{Action, App, Global, KeyBinding, Menu, MenuItem, SystemMenuType, actions};
 
 actions!(
     gitterm_iced,
@@ -131,8 +132,80 @@ pub struct SetChatWidth {
     pub width: ChatWidth,
 }
 
-/// Iced's actual macOS menu bar. There is deliberately no File, Edit or Help menu.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = gitterm_iced, no_json)]
+pub struct MachineCommand {
+    pub outcome: Outcome,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct MachinesMenu(Vec<(String, Option<Outcome>)>);
+
+impl Global for MachinesMenu {}
+
+impl MachinesMenu {
+    fn new(machines: &[Machine]) -> Self {
+        let mut items = Vec::new();
+        for machine in machines {
+            let header = machine.status.as_ref().map_or_else(
+                || machine.name.clone(),
+                |status| format!("{} — {}", machine.name, status.label),
+            );
+            items.push((header, None));
+            items.push((
+                format!("Show {} chats", machine.name),
+                Some(Outcome::ShowMachineChats(machine.key.clone())),
+            ));
+            if let Some(reconnect) = machine.reconnect() {
+                items.push(("Reconnect…".into(), Some(reconnect)));
+            }
+            if machine.is_local() || (machine.key.starts_with("agent:") && machine.serves_phones) {
+                items.push((
+                    "Pair a phone…".into(),
+                    Some(Outcome::PairPhone(machine.key.clone())),
+                ));
+            }
+        }
+        Self(items)
+    }
+
+    pub(crate) fn install(cx: &mut App) {
+        let initial = Self::new(&[Machine::local()]);
+        cx.set_menus(menus_with_machines(&initial));
+        cx.set_global(initial);
+    }
+
+    pub(crate) fn update(machines: &[Machine], cx: &mut App) {
+        let next = Self::new(machines);
+        if cx
+            .try_global::<Self>()
+            .is_some_and(|current| *current != next)
+        {
+            cx.set_menus(menus_with_machines(&next));
+            cx.set_global(next);
+        }
+    }
+
+    fn menu(&self) -> Menu {
+        Menu::new("Machines").items(self.0.iter().map(|(label, outcome)| match outcome {
+            Some(outcome) => MenuItem::action(
+                label.clone(),
+                MachineCommand {
+                    outcome: outcome.clone(),
+                },
+            ),
+            None => MenuItem::action(label.clone(), gpui::NoAction).disabled(true),
+        }))
+    }
+}
+
+#[cfg(test)]
 pub fn menus() -> Vec<Menu> {
+    menus_with_machines(&MachinesMenu::new(&[Machine::local()]))
+}
+
+/// The inherited macOS menu bar with the Machines menu.
+fn menus_with_machines(machines: &MachinesMenu) -> Vec<Menu> {
     vec![
         Menu::new("GitTerm V6").items([
             MenuItem::action("About GitTerm V6", About),
@@ -170,6 +243,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Plans Viewer", OpenPlansViewer),
         ]),
+        machines.menu(),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Maximize),
@@ -901,13 +975,16 @@ mod tests {
         let menus = menus();
         assert_eq!(
             menus.iter().map(|m| m.name.as_ref()).collect::<Vec<_>>(),
-            ["GitTerm V6", "View", "Window"]
+            ["GitTerm V6", "View", "Machines", "Window"]
         );
         assert!(
             matches!(&menus[0].items[1], MenuItem::Action { name, action, .. }
             if name.as_ref() == "Use V6 state…" && action.as_any().is::<UseV6State>())
         );
-        for (menu, expected) in menus.iter().zip(ICED_MENUS) {
+        for (menu, expected) in [&menus[0], &menus[1], &menus[3]]
+            .into_iter()
+            .zip(ICED_MENUS)
+        {
             // The GPUI activation entry is additional; retain exact parity for
             // every inherited Iced item and its order/separator/enabled state.
             let inherited: Vec<_> = actual_menu(menu)
@@ -916,6 +993,85 @@ mod tests {
                 .collect();
             assert_eq!(inherited, expected);
         }
+    }
+
+    #[test]
+    fn machines_menu_preserves_action_order_and_capabilities() {
+        let local = Machine::local();
+        let mini = |name: &str, status: &str, connected, serves_phones| Machine {
+            key: format!("agent:{}", name.to_lowercase()),
+            name: name.into(),
+            status: Some(crate::workspace_bar::News {
+                label: status.into(),
+                color: 0,
+            }),
+            connected,
+            serves_phones,
+        };
+        let check = |menu: Menu, expected: Vec<(&str, Option<Outcome>)>| {
+            assert_eq!(menu.items.len(), expected.len());
+            for (item, (title, outcome)) in menu.items.iter().zip(expected) {
+                let MenuItem::Action {
+                    name,
+                    action,
+                    disabled,
+                    ..
+                } = item
+                else {
+                    panic!("expected machine heading or command");
+                };
+                assert_eq!(name.as_ref(), title);
+                assert_eq!(*disabled, outcome.is_none());
+                if let Some(outcome) = outcome {
+                    assert!(action.partial_eq(&MachineCommand { outcome }));
+                }
+            }
+        };
+        let local_items = vec![
+            ("this Mac", None),
+            (
+                "Show this Mac chats",
+                Some(Outcome::ShowMachineChats("local".into())),
+            ),
+            ("Pair a phone…", Some(Outcome::PairPhone("local".into()))),
+        ];
+        check(
+            MachinesMenu::new(std::slice::from_ref(&local)).menu(),
+            local_items.clone(),
+        );
+        let menu = MachinesMenu::new(&[
+            local,
+            mini("First", "connected", true, true),
+            mini("Second", "unreachable", false, false),
+            mini("Third", "connected", true, false),
+        ]);
+        let mut all_items = local_items;
+        all_items.extend([
+            ("First — connected", None),
+            (
+                "Show First chats",
+                Some(Outcome::ShowMachineChats("agent:first".into())),
+            ),
+            (
+                "Pair a phone…",
+                Some(Outcome::PairPhone("agent:first".into())),
+            ),
+            ("Second — unreachable", None),
+            (
+                "Show Second chats",
+                Some(Outcome::ShowMachineChats("agent:second".into())),
+            ),
+            (
+                "Reconnect…",
+                Some(Outcome::Reconnect("agent:second".into())),
+            ),
+            ("Third — connected", None),
+            (
+                "Show Third chats",
+                Some(Outcome::ShowMachineChats("agent:third".into())),
+            ),
+        ]);
+        check(menu.menu(), all_items);
     }
 
     // Page-local editing, composer, slash-menu, find and review bindings:

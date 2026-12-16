@@ -1019,7 +1019,6 @@ impl crate::Shell {
                 self.open_bottom_terminal(window, cx)
             }
             O::OpenSettings(id) => self.open_settings_sheet(id, window, cx),
-            O::OpenReposMenu => self.unavailable("Repos ▾", cx),
             O::OpenReady => self.open_ready_list(window, cx),
             O::OpenParked => self.open_parked_list(window, cx),
             O::Browser(action) => self.browser_action(action, window, cx),
@@ -2460,6 +2459,7 @@ impl crate::Shell {
                                 {
                                     state.parked = None;
                                 }
+                                shell.sync_workspace_machine_menu(id, cx);
                                 shell.owner.update(cx, |owner, _| {
                                     owner.stopped_workspaces.remove(&id);
                                 });

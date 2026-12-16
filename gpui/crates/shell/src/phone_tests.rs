@@ -1,5 +1,5 @@
 //! The phone pairing panel on GPUI's test platform, opened through the
-//! workspace bar like the app does. Nothing here has a network or an Iced
+//! native Machines menu like the app does. Nothing here has a network or an Iced
 //! write to reach: the fake remote client records any call, and the Iced
 //! fixture dir must stay byte-identical.
 use super::*;
@@ -64,16 +64,33 @@ fn assert_untouched(f: &Fixture, before: &[(std::path::PathBuf, Vec<u8>)]) {
     assert!(!f.iced().join("tokens").exists());
 }
 
-/// The machine menus' second actions: Mini's is "Pair a phone…" only when
-/// its agent serves phones ("Show Mini chats" is first).
-fn second_actions(cx: &mut VisualTestContext) -> Vec<String> {
-    (1..4)
-        .map(|position| format!("pstrip-repo-action-{position}-1"))
-        .filter(|selector| {
-            cx.debug_bounds(selector.as_str().to_owned().leak())
-                .is_some()
+fn machine_menu(cx: &mut VisualTestContext) -> gpui::OwnedMenu {
+    cx.read(|cx| {
+        cx.get_menus()
+            .unwrap()
+            .into_iter()
+            .find(|menu| menu.name.as_ref() == "Machines")
+            .unwrap()
+    })
+}
+
+fn pair_phone_action(cx: &mut VisualTestContext) -> Option<Box<dyn gpui::Action>> {
+    machine_menu(cx)
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            gpui::OwnedMenuItem::Action {
+                action,
+                disabled: false,
+                ..
+            } if action.partial_eq(&crate::app_menus::MachineCommand {
+                outcome: workspace_bar::Outcome::PairPhone("agent:mini".into()),
+            }) =>
+            {
+                Some(action)
+            }
+            _ => None,
         })
-        .collect()
 }
 
 fn machine(f: &Fixture, cx: &mut VisualTestContext) -> workspace_bar::Machine {
@@ -99,10 +116,15 @@ fn phone_panel_opens_when_machine_serves_phones(cx: &mut TestAppContext) {
     assert!(mini.connected && mini.serves_phones);
     assert_eq!(mini.status.map(|s| s.label).as_deref(), Some("connected"));
     assert!(cx.debug_bounds("phone-panel").is_none());
-    click("pstrip-repos", cx);
-    let entries = second_actions(cx);
-    assert_eq!(entries.len(), 1, "{entries:?}");
-    click(&entries[0], cx);
+    f.shell
+        .update_in(cx, |shell, window, cx| shell.focus.focus(window, cx));
+    draw(cx);
+    let action = pair_phone_action(cx).expect("Pair a phone for Mini");
+    cx.update(|window, cx| {
+        assert!(window.is_action_available(action.as_ref(), cx));
+        window.dispatch_action(action, cx);
+    });
+    draw(cx);
     assert!(cx.debug_bounds("phone-panel").is_some());
     assert!(cx.debug_bounds("phone-title").is_some());
     // The entry opens the panel instead of reporting a preview notice.
@@ -118,13 +140,12 @@ fn no_pair_a_phone_entry_when_the_agent_does_not_serve_phones(cx: &mut TestAppCo
     let (f, cx) = fixture(cx);
     let mini = machine(&f, cx);
     assert!(mini.connected && !mini.serves_phones);
-    click("pstrip-repos", cx);
-    assert_eq!(second_actions(cx), Vec::<String>::new());
+    assert!(pair_phone_action(cx).is_none());
     assert_eq!(f.fake.calls(), ["handshake mini"]);
 }
 
 #[gpui::test]
-fn an_unreachable_agent_shows_iced_word_and_no_entry(cx: &mut TestAppContext) {
+fn an_unreachable_agent_updates_the_native_menu(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     // The default test client fails every call, as an agent that is down.
     let (f, cx) = fixture(cx);
@@ -137,6 +158,18 @@ fn an_unreachable_agent_shows_iced_word_and_no_entry(cx: &mut TestAppContext) {
     let mini = machine(&f, cx);
     assert!(!mini.connected && !mini.serves_phones);
     assert_eq!(mini.status.map(|s| s.label).as_deref(), Some("unreachable"));
+    let menu = machine_menu(cx);
+    assert!(menu.items.iter().any(|item| matches!(
+        item,
+        gpui::OwnedMenuItem::Action { name, disabled: true, .. } if name == "Mini — unreachable"
+    )));
+    assert!(menu.items.iter().any(|item| matches!(
+        item,
+        gpui::OwnedMenuItem::Action { name, action, disabled: false, .. }
+        if name == "Reconnect…" && action.partial_eq(&crate::app_menus::MachineCommand {
+            outcome: workspace_bar::Outcome::Reconnect("agent:mini".into()),
+        })
+    )));
 }
 
 #[gpui::test]
