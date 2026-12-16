@@ -22,8 +22,9 @@ pub enum Domain {
     Discovery,
     Workers,
     WatchFile,
+    PrDirectories,
 }
-const ALL: u8 = 15;
+const ALL: u8 = (1 << 5) - 1;
 fn bit(domain: Domain) -> u8 {
     1 << domain as usize
 }
@@ -35,8 +36,8 @@ pub struct Token {
 }
 #[derive(Default)]
 struct Epochs {
-    native: [AtomicU64; 4],
-    local: [AtomicU64; 4],
+    native: [AtomicU64; 5],
+    local: [AtomicU64; 5],
     degraded: AtomicU8,
     fallback: AtomicU8,
     timed_out: AtomicBool,
@@ -151,8 +152,16 @@ fn source_slots(home: &Path) -> Vec<Slot> {
 fn config_slots(root: &Path, _legacy_workspaces: bool) -> Vec<Slot> {
     #[allow(unused_mut)]
     let mut slots: Vec<_> = [
-        ("chat-meta", true, bit(Domain::Discovery)),
-        ("merge-plans", true, bit(Domain::Discovery)),
+        (
+            "chat-meta",
+            true,
+            bit(Domain::Discovery) | bit(Domain::PrDirectories),
+        ),
+        (
+            "merge-plans",
+            true,
+            bit(Domain::Discovery) | bit(Domain::PrDirectories),
+        ),
         ("github-accounts.json", false, bit(Domain::Discovery)),
         ("pr-watch.json", false, bit(Domain::WatchFile)),
     ]
@@ -337,6 +346,10 @@ impl Inputs {
             Ok(())
         }
     }
+    pub(crate) fn task_committed(&self) {
+        self.epochs.dirty(bit(Domain::Discovery), true);
+    }
+
     pub(crate) fn catalog_changed(&self) {
         self.epochs
             .dirty(bit(Domain::Discovery) | bit(Domain::Workers), true);
@@ -347,7 +360,7 @@ impl Inputs {
     pub(crate) fn register(&self, root: &Path) -> Result<(), String> {
         self.register_task_store(
             root,
-            &crate::tasks::TaskStore::path_for_config_root(root),
+            Some(&crate::tasks::TaskStore::path_for_config_root(root)),
             true,
         )
     }
@@ -355,7 +368,7 @@ impl Inputs {
     pub(crate) fn register_task_store(
         &self,
         root: &Path,
-        task_store_path: &Path,
+        task_store_path: Option<&Path>,
         legacy_workspaces: bool,
     ) -> Result<(), String> {
         self.check_running()?;
@@ -367,10 +380,13 @@ impl Inputs {
         if config_added {
             slots.extend(config_slots(root, legacy_workspaces));
         }
-        let task_added = !slots.iter().any(|s| s.logical == task_store_path);
-        if task_added {
-            slots.push(task_store_slot(task_store_path));
-        }
+        let task_added = task_store_path.is_some_and(|path| {
+            if slots.iter().any(|s| s.logical == path) {
+                return false;
+            }
+            slots.push(task_store_slot(path));
+            true
+        });
         if controller.is_some() && !config_added && !task_added {
             return Ok(());
         }
@@ -385,12 +401,11 @@ impl Inputs {
                 }
             }
             let writer_path = task_store_path
-                .parent()
-                .zip(task_store_path.file_name())
+                .and_then(|path| path.parent().zip(path.file_name()))
                 .and_then(|(parent, name)| {
                     std::fs::canonicalize(parent).ok().map(|dir| dir.join(name))
                 });
-            if let Some(path) = writer_path.filter(|path| path != task_store_path) {
+            if let Some(path) = writer_path.filter(|path| Some(path.as_path()) != task_store_path) {
                 routing.push(task_store_slot(&path));
             }
             let mut routes = ROUTES.lock().unwrap();

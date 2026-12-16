@@ -84,7 +84,7 @@ impl SharedLocalIndex {
     pub fn register_background(&self, config: &Path) -> Result<(), String> {
         self.register_task_store(
             config,
-            &crate::tasks::TaskStore::path_for_config_root(config),
+            Some(&crate::tasks::TaskStore::path_for_config_root(config)),
             true,
         )
     }
@@ -92,7 +92,7 @@ impl SharedLocalIndex {
     pub(crate) fn register_task_store(
         &self,
         config: &Path,
-        task_store_path: &Path,
+        task_store_path: Option<&Path>,
         legacy_workspaces: bool,
     ) -> Result<(), String> {
         {

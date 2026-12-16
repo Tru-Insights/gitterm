@@ -125,7 +125,11 @@ async fn workers(live: Arc<LivePrs>, stopped: tokio_util::sync::CancellationToke
             Ok(Err(error)) => live.publish_error(error),
             Err(error) => live.publish_error(format!("Worker PR scan: {error}")),
         }
-        tokio::select! { _ = stopped.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(5)) => {} }
+        tokio::select! {
+            _ = stopped.cancelled() => break,
+            _ = live.worker_notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+        }
     }
 }
 async fn watch(
@@ -140,6 +144,12 @@ async fn watch(
     let mut stream_revision = None;
     let mut legacy_revision = None;
     let mut next_legacy = tokio::time::Instant::now();
+    let mut recipient_revisions = local.upgrade().map(|local| local.pr_recipient_revisions());
+    let mut recipient_revision = None;
+    let mut recipients = HashMap::new();
+    let mut told_at = None;
+    let mut delivery_input = None;
+    let mut has_news = false;
     loop {
         if stopped.is_cancelled() {
             break;
@@ -150,22 +160,12 @@ async fn watch(
             live.publish_error(error);
         }
         if let Some(local) = local.upgrade() {
-            let mut recipients = HashMap::new();
-            for chat in local.agent_chats() {
-                if chat.activity == super::claude_chats::ChatActivity::Idle {
-                    if let Some(conversation) = chat.claude_session_id {
-                        recipients.entry(conversation).or_insert(chat.session_uid);
-                    }
-                }
-            }
-            for pane in local
-                .pane_chats()
-                .into_iter()
-                .filter(|p| !p.remote && !p.busy)
-            {
-                if let Some(conversation) = pane.chat_session_id {
-                    recipients.entry(conversation).or_insert(pane.session_uid);
-                }
+            let next = recipient_revisions
+                .as_mut()
+                .map(|revisions| *revisions.borrow_and_update());
+            if next != recipient_revision {
+                recipient_revision = next;
+                recipients = pr_recipients(&local);
             }
             if delivery.is_none() {
                 match AutoTell::load(&live.root) {
@@ -173,26 +173,40 @@ async fn watch(
                     Err(error) => live.publish_error(error),
                 }
             }
-            let enabled =
-                super::task_executor::read_settings(settings_root).map(|s| s.pr_watch.auto_tell);
-            let result = match enabled {
-                Ok(enabled) => match &mut delivery {
-                    Some(delivery) => {
-                        delivery
-                            .tick(
-                                &live,
-                                &AgentDeliverySink(Arc::downgrade(&local)),
-                                &recipients,
-                                enabled,
-                            )
-                            .await
+            let input = (live.revision(), recipient_revision);
+            if delivery_input != Some(input) {
+                has_news = AutoTell::has_new_delivery(&live, &recipients);
+                delivery_input = Some(input);
+            }
+            if let Some(delivery) = &mut delivery {
+                if has_news || delivery.has_pending() {
+                    let result = match super::task_executor::read_settings(settings_root) {
+                        Ok(settings) => {
+                            let enabled = settings.pr_watch.auto_tell;
+                            let revision = (input, enabled);
+                            if told_at != Some(revision) || (enabled && delivery.has_pending()) {
+                                let result = delivery
+                                    .tick(
+                                        &live,
+                                        &AgentDeliverySink(Arc::downgrade(&local)),
+                                        &recipients,
+                                        enabled,
+                                    )
+                                    .await;
+                                if result.is_ok() {
+                                    told_at = Some(revision);
+                                }
+                                result
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        live.publish_error(error);
                     }
-                    None => Ok(()),
-                },
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                live.publish_error(error);
+                }
             }
         }
         let revision = live.revision();
@@ -239,10 +253,35 @@ async fn watch(
         tokio::select! {
             _ = stopped.cancelled() => break,
             _ = live.notified() => {},
+            changed = async { recipient_revisions.as_mut().expect("recipient watch").changed().await },
+                if recipient_revisions.is_some() => {
+                if changed.is_err() { recipient_revisions = None; }
+            },
             _ = tokio::time::sleep_until(next_legacy), if legacy_due && !publish_legacy => {},
             _ = tokio::time::sleep(live.delay()) => {},
         }
     }
+}
+
+fn pr_recipients(local: &LocalHost) -> HashMap<String, String> {
+    let mut recipients = HashMap::new();
+    for chat in local.agent_chats() {
+        if chat.activity == super::claude_chats::ChatActivity::Idle {
+            if let Some(conversation) = chat.claude_session_id {
+                recipients.entry(conversation).or_insert(chat.session_uid);
+            }
+        }
+    }
+    for pane in local
+        .pane_chats()
+        .into_iter()
+        .filter(|pane| !pane.remote && !pane.busy)
+    {
+        if let Some(conversation) = pane.chat_session_id {
+            recipients.entry(conversation).or_insert(pane.session_uid);
+        }
+    }
+    recipients
 }
 
 #[cfg(test)]

@@ -1508,3 +1508,89 @@ fn read_fixture_catalog(
     file.normalize_repos();
     Ok(Arc::new(file))
 }
+
+mod stage6_incremental {
+    use super::*;
+    use crate::tasks::*;
+    use std::path::PathBuf;
+
+    include!("../../../../src/tasks/test_support.rs");
+
+    fn committed_fixture() -> (tempfile::TempDir, LivePrs, TaskStore) {
+        let (root, mut live) = fixture();
+        let home = root.path().join("home");
+        for directory in [".claude/projects", ".codex/sessions", ".pi/agent/sessions"] {
+            std::fs::create_dir_all(home.join(directory)).unwrap();
+        }
+        live.home = Some(home);
+        let mut store = TaskStore::load(&live.task_store_path).unwrap();
+        live.use_committed_tasks(&mut store);
+        live.register_background().unwrap();
+        live.refresh_background().unwrap();
+        live.refresh_background().unwrap();
+        live.poll_worker_jobs().unwrap();
+        (root, live, store)
+    }
+
+    #[test]
+    fn stage6_pr_owner_reads_no_task_file() {
+        let (_root, live, mut store) = committed_fixture();
+        let path = store.path().to_path_buf();
+        let mut task = sample_task("incremental");
+        store.insert(task.clone()).unwrap();
+        for commit in 0..100 {
+            task.title = format!("Task progress {commit}");
+            store.replace(task.clone()).unwrap();
+            live.poll_worker_jobs().unwrap();
+        }
+        let (_, current) = live.committed_tasks().unwrap();
+        assert_eq!(current.revision(), store.revision());
+        assert_eq!(
+            current.get("incremental").unwrap().title,
+            "Task progress 99"
+        );
+
+        // Independently force discovery and worker admission. An accidental
+        // fallback to the file fails even if it would otherwise hit a read cache.
+        std::fs::write(&path, "invalid task file").unwrap();
+        live.catalog_changed();
+        live.poll_worker_jobs().unwrap();
+        live.refresh_background().unwrap();
+        assert!(!live.read_cache.counts().contains_key(&path));
+        assert_eq!(live.input_gates.lock().unwrap().worker_reads, 0);
+        live.finish().unwrap();
+    }
+
+    #[test]
+    fn stage6_idle_pr_owner_no_listing() {
+        use crate::find::watch::INPUT_SAFETY_INTERVAL;
+        let (_root, live, _store) = committed_fixture();
+        let index = crate::find::shared_local_index(live.home.as_deref().unwrap());
+        let initial = live.input_gates.lock().unwrap().directory_listings;
+        for _ in 0..10 {
+            index.age_for_test(INPUT_SAFETY_INTERVAL);
+            live.refresh_background().unwrap();
+            live.poll_worker_jobs().unwrap();
+        }
+        assert_eq!(live.input_gates.lock().unwrap().directory_listings, initial);
+        live.finish().unwrap();
+    }
+
+    #[test]
+    fn stage6_one_watch_write_per_round() {
+        let (root, live) = fixture();
+        let plan: MergePlan = serde_json::from_value(serde_json::json!({
+            "root_chat_id": "root",
+            "entries": (1..=20).map(|number| serde_json::json!({
+                "repo": "owner/repo", "number": number, "step": number,
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        merge_plan::write_plan(&merge_plan::plans_dir(root.path()), &plan).unwrap();
+        live.refresh().unwrap();
+        assert_eq!(live.poll_saves.load(Ordering::Relaxed), 1);
+        let watch = prs::WatchFile::load(&prs::WatchFile::path_in(root.path()));
+        assert_eq!(watch.prs.len(), 20);
+        assert!(watch.prs.values().all(|pr| pr.snapshot.core.is_some()));
+    }
+}

@@ -3,7 +3,10 @@ use crate::{
     chat_facts,
     merge_plan::{self, PrRef},
     prs,
-    work::pr_live::{Github, Guard},
+    work::{
+        pr_live::{Github, Guard},
+        pr_task_inputs::TaskInputs,
+    },
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -73,6 +76,8 @@ pub struct LivePrs {
     read_cache: Arc<crate::file_read_cache::ReadCache>,
     pub root: PathBuf,
     task_store_path: PathBuf,
+    task_inputs: Arc<Mutex<Option<TaskInputs>>>,
+    worker_wake: Arc<tokio::sync::Notify>,
     services: Arc<crate::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
     // Refreshes serialize only with each other, never with ingress.
@@ -98,6 +103,8 @@ pub struct LivePrs {
     worker_serial: Arc<Mutex<()>>,
     #[cfg(test)]
     snapshot_copies: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    poll_saves: Arc<std::sync::atomic::AtomicU64>,
     home: Option<PathBuf>,
     background_owner: Arc<Mutex<Option<Arc<crate::find::SharedLocalIndex>>>>,
     input_gates: Arc<Mutex<InputGates>>,
@@ -109,6 +116,7 @@ type CatalogSource =
 struct InputGates {
     discovery: crate::find::watch::Gate,
     watch: crate::find::watch::Gate,
+    directories: Option<crate::find::watch::Token>,
     workers: crate::find::watch::Gate,
     worker_input: Option<Option<crate::file_read_cache::Stamp>>,
     worker_safety: bool,
@@ -118,6 +126,8 @@ struct InputGates {
     source_failed: bool,
     #[cfg(test)]
     validation_reads: usize,
+    #[cfg(test)]
+    directory_listings: usize,
     #[cfg(test)]
     worker_reads: usize,
     #[cfg(test)]
@@ -130,55 +140,116 @@ struct WorkerAdmission {
 #[derive(PartialEq, Eq)]
 struct DiscoveryInputs {
     generation: u64,
-    files: BTreeMap<PathBuf, Option<crate::file_read_cache::Stamp>>,
+    files: Arc<BTreeMap<PathBuf, Option<crate::file_read_cache::Stamp>>>,
+    task_revision: Option<u64>,
+    directory_fallback: bool,
     // Exactly the Claude chats catch_up_workspace_prs reads, including their
     // direct subagent files. Reuse ownership until the catalog/index changes.
     transcripts: BTreeMap<PathBuf, chat_facts::runtime::TranscriptInputs>,
     fallback: bool,
 }
 impl DiscoveryInputs {
+    #[cfg(test)]
     fn read(
         root: &std::path::Path,
         task_store_path: &std::path::Path,
         generation: u64,
         transcripts: &[PathBuf],
     ) -> Result<Self, String> {
-        let mut files = BTreeMap::new();
-        let mut fallback = false;
-        let inputs = [
-            task_store_path.to_path_buf(),
-            root.join("github-accounts.json"),
-        ];
-        for path in inputs {
-            let stamp = crate::file_read_cache::stamp(&path)
-                .map_err(|e| format!("Stat PR discovery input {}: {e}", path.display()))?;
-            files.insert(path, stamp);
+        Self::read_current(
+            root,
+            Some(task_store_path),
+            None,
+            generation,
+            transcripts,
+            None,
+            true,
+            false,
+        )
+        .map(|(inputs, _)| inputs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_current(
+        root: &std::path::Path,
+        task_store_path: Option<&std::path::Path>,
+        task_revision: Option<u64>,
+        generation: u64,
+        transcripts: &[PathBuf],
+        previous: Option<&Self>,
+        mut relist: bool,
+        safety: bool,
+    ) -> Result<(Self, bool), String> {
+        let dirs = [chat_facts::facts_dir(root), merge_plan::plans_dir(root)];
+        let stamp = |path: &std::path::Path| {
+            crate::file_read_cache::stamp(path)
+                .map_err(|error| format!("Stat PR input {}: {error}", path.display()))
+        };
+        if safety && !relist {
+            for dir in &dirs {
+                let current = stamp(dir)?;
+                relist |= previous.and_then(|previous| previous.files.get(dir)) != Some(&current);
+            }
         }
-        for dir in [chat_facts::facts_dir(root), merge_plan::plans_dir(root)] {
-            files.insert(
-                dir.clone(),
-                crate::file_read_cache::stamp(&dir)
-                    .map_err(|e| format!("Stat PR directory {}: {e}", dir.display()))?,
-            );
-            let leaf = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("Read PR directory {}: {e}", dir.display())),
-            };
-            for entry in entries {
-                let path = entry.map_err(|e| format!("Read PR input: {e}"))?.path();
-                if path.extension().is_some_and(|e| e == "json") {
-                    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink())
-                        && std::fs::canonicalize(&path)
-                            .is_ok_and(|target| !target.starts_with(&leaf))
-                    {
-                        fallback = true;
+        let mut files = previous
+            .map(|previous| previous.files.clone())
+            .unwrap_or_default();
+        let mut directory_fallback = previous.is_some_and(|previous| previous.directory_fallback);
+        if relist {
+            files = Arc::default();
+            directory_fallback = false;
+            let files = Arc::make_mut(&mut files);
+            for dir in &dirs {
+                files.insert(dir.clone(), stamp(dir)?);
+                let leaf = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                let entries = match std::fs::read_dir(dir) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(format!("Read PR directory {}: {error}", dir.display()))
                     }
-                    let stamp = crate::file_read_cache::stamp(&path)
-                        .map_err(|e| format!("Stat PR input {}: {e}", path.display()))?;
-                    files.insert(path, stamp);
+                };
+                for entry in entries {
+                    let path = entry
+                        .map_err(|error| format!("Read PR input: {error}"))?
+                        .path();
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "json")
+                    {
+                        directory_fallback |= std::fs::symlink_metadata(&path)
+                            .is_ok_and(|meta| meta.is_symlink())
+                            && std::fs::canonicalize(&path)
+                                .is_ok_and(|target| !target.starts_with(&leaf));
+                        files.insert(path.clone(), stamp(&path)?);
+                    }
                 }
+            }
+        } else if safety {
+            // Keep the missed-event fallback for in-place edits. Directory
+            // membership is unchanged, so there is no directory walk.
+            let mut edits = Vec::new();
+            for (path, before) in files
+                .iter()
+                .filter(|(path, _)| dirs.iter().any(|dir| path.parent() == Some(dir)))
+            {
+                let current = stamp(path)?;
+                if *before != current {
+                    edits.push((path.clone(), current));
+                }
+            }
+            if !edits.is_empty() {
+                Arc::make_mut(&mut files).extend(edits);
+            }
+        }
+        for path in task_store_path
+            .map(std::path::Path::to_path_buf)
+            .into_iter()
+            .chain([root.join("github-accounts.json")])
+        {
+            let current = stamp(&path)?;
+            if files.get(&path) != Some(&current) {
+                Arc::make_mut(&mut files).insert(path, current);
             }
         }
         let transcripts: BTreeMap<_, _> = transcripts
@@ -187,18 +258,26 @@ impl DiscoveryInputs {
                 chat_facts::runtime::transcript_inputs(path).map(|inputs| (path.clone(), inputs))
             })
             .collect::<Result<_, _>>()?;
-        fallback |= transcripts.values().any(|inputs| inputs.1);
-        Ok(Self {
-            generation,
-            files,
-            fallback,
-            transcripts,
-        })
+        let fallback = directory_fallback || transcripts.values().any(|inputs| inputs.1);
+        Ok((
+            Self {
+                generation,
+                files,
+                task_revision,
+                directory_fallback,
+                fallback,
+                transcripts,
+            },
+            relist,
+        ))
     }
 }
 impl DiscoveryInputs {
     fn verify_changed(&mut self, root: &std::path::Path, previous: Option<&Self>) {
-        for (path, stamp) in &mut self.files {
+        if previous.is_some_and(|previous| Arc::ptr_eq(&previous.files, &self.files)) {
+            return;
+        }
+        for (path, stamp) in Arc::make_mut(&mut self.files) {
             if previous.and_then(|p| p.files.get(path)) == Some(stamp) || stamp.is_none() {
                 continue;
             }
@@ -280,6 +359,8 @@ impl LivePrs {
             root: work_root,
             catalog_source: None,
             task_store_path,
+            task_inputs: Default::default(),
+            worker_wake: Default::default(),
             services,
             home,
             client,
@@ -305,6 +386,8 @@ impl LivePrs {
             worker_serial: Default::default(),
             #[cfg(test)]
             snapshot_copies: Default::default(),
+            #[cfg(test)]
+            poll_saves: Default::default(),
             background_owner: Default::default(),
             input_gates: Default::default(),
         }
@@ -320,9 +403,73 @@ impl LivePrs {
         self
     }
 
+    pub fn use_committed_tasks(&self, store: &mut crate::tasks::TaskStore) {
+        *self.task_inputs.lock().unwrap() = Some(TaskInputs::new(store));
+        let inputs = Arc::downgrade(&self.task_inputs);
+        let background = Arc::downgrade(&self.background_owner);
+        let dirty = self.discovery_dirty.clone();
+        let wake = self.wake.clone();
+        let workers = self.worker_wake.clone();
+        store.observe_commits(move |store, tasks, delegations| {
+            let Some(state) = inputs.upgrade() else {
+                return;
+            };
+            let (discover, scan) = {
+                let mut state = state.lock().unwrap();
+                let Some(inputs) = state.as_mut() else {
+                    return;
+                };
+                (
+                    inputs.apply(store, tasks, delegations),
+                    !inputs.pending_workers.is_empty(),
+                )
+            };
+            if discover {
+                let owner = background
+                    .upgrade()
+                    .and_then(|background| background.lock().unwrap().clone());
+                if let Some(owner) = owner {
+                    owner.inputs.task_committed();
+                } else {
+                    dirty.store(true, Ordering::SeqCst);
+                }
+                wake.notify_one();
+            }
+            if scan {
+                workers.notify_one();
+            }
+        });
+    }
+
+    fn committed_tasks(&self) -> Option<(u64, Arc<crate::tasks::TaskStore>)> {
+        self.task_inputs
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|inputs| (inputs.revision, inputs.store.clone()))
+    }
+
+    fn read_task_inputs(&self) -> Result<Arc<crate::tasks::TaskStore>, String> {
+        self.committed_tasks()
+            .map(|(_, store)| Ok(store))
+            .unwrap_or_else(|| {
+                crate::tasks::TaskStore::load_shared(&self.task_store_path)
+                    .map_err(|error| error.to_string())
+            })
+    }
+
+    pub async fn worker_notified(&self) {
+        self.worker_wake.notified().await;
+    }
+
     pub fn catalog_changed(&self) {
         self.catalog_dirty.store(true, Ordering::SeqCst);
-        self.worker_requested.store(true, Ordering::SeqCst);
+        if let Some(input) = self.task_inputs.lock().unwrap().as_mut() {
+            input.scan_all = true;
+        } else {
+            self.worker_requested.store(true, Ordering::SeqCst);
+        }
+        self.worker_wake.notify_one();
         if let Some(owner) = self.background_owner.lock().unwrap().as_ref() {
             owner.inputs.catalog_changed();
         }
@@ -340,7 +487,9 @@ impl LivePrs {
     }
 
     pub fn task_finished(&self, store: &crate::tasks::TaskStore, id: &str) {
-        self.worker_requested.store(true, Ordering::SeqCst);
+        if self.task_inputs.lock().unwrap().is_none() {
+            self.worker_requested.store(true, Ordering::SeqCst);
+        }
         let Some(delegation) = store.delegation(id) else {
             return;
         };
@@ -435,7 +584,13 @@ impl LivePrs {
         }
         if let Some(home) = &self.home {
             let owner = crate::find::shared_local_index(home);
-            owner.register_task_store(&self.root, &self.task_store_path, false)?;
+            let task_file = self
+                .task_inputs
+                .lock()
+                .unwrap()
+                .is_none()
+                .then_some(self.task_store_path.as_path());
+            owner.register_task_store(&self.root, task_file, false)?;
             if self.stopped.load(Ordering::SeqCst) {
                 owner.release_background()?;
                 return Err("PR watch owner stopped".into());
@@ -472,6 +627,7 @@ impl LivePrs {
         if let Some(owner) = &owner {
             owner.inputs.probe(Instant::now())?;
         }
+        let task_revision = self.committed_tasks().map(|(revision, _)| revision);
         let wall = std::time::SystemTime::from(now);
         let at = Instant::now();
         // A source safety deadline cannot drift when unrelated config writes
@@ -634,6 +790,7 @@ impl LivePrs {
             }
         }
         let mut next_inputs = None;
+        let mut directory_token = None;
         let discovered = if check_inputs {
             self.input_gates.lock().unwrap().source_failed = true;
             #[cfg(test)]
@@ -662,15 +819,31 @@ impl LivePrs {
             if let Some(owner) = &owner {
                 input_token = Some(owner.inputs.token(crate::find::watch::Domain::Discovery));
             }
-            let transcripts: Vec<_> = lock(&self.discovery_inputs, "Read PR transcript inputs")?
+            let previous = lock(&self.discovery_inputs, "Read PR transcript inputs")?;
+            let transcripts: Vec<_> = previous
                 .iter()
                 .flat_map(|inputs| inputs.transcripts.keys().cloned())
                 .collect();
-            let mut inputs = DiscoveryInputs::read(
+            directory_token = owner.as_ref().map(|owner| {
+                owner
+                    .inputs
+                    .token(crate::find::watch::Domain::PrDirectories)
+            });
+            let relist = explicit_refresh
+                || previous.is_none()
+                || directory_token.is_none()
+                || self.input_gates.lock().unwrap().directories != directory_token;
+            let (mut inputs, listed) = DiscoveryInputs::read_current(
                 &self.root,
-                &self.task_store_path,
+                task_revision
+                    .is_none()
+                    .then_some(self.task_store_path.as_path()),
+                task_revision,
                 index.generation,
                 &transcripts,
+                previous.as_ref(),
+                relist,
+                source_safety,
             )
             .inspect_err(|_| {
                 if owner.is_none() {
@@ -685,7 +858,12 @@ impl LivePrs {
                     .inputs
                     .fallback(crate::find::watch::Domain::Discovery, inputs.fallback);
             }
-            let previous = lock(&self.discovery_inputs, "Read PR discovery inputs")?;
+            #[cfg(test)]
+            if listed {
+                self.input_gates.lock().unwrap().directory_listings += 1;
+            }
+            #[cfg(not(test))]
+            let _ = listed;
             if owner.is_some() {
                 inputs.verify_changed(&self.root, previous.as_ref());
             }
@@ -696,6 +874,7 @@ impl LivePrs {
                     .as_ref()
                     .is_some_and(|d| discovery_expired(d, &snapshot.index, now));
             if !rediscover && !expired && unchanged && discovery_cache.is_some() {
+                self.input_gates.lock().unwrap().directories = directory_token;
                 discovery_cache.as_mut().unwrap().at = Instant::now();
                 None
             } else {
@@ -897,7 +1076,14 @@ impl LivePrs {
                 continue;
             }
             let saved = match prepared {
-                Some(write) => write.and_then(|p| p.commit()),
+                Some(write) => write.and_then(|p| {
+                    p.commit()?;
+                    #[cfg(test)]
+                    {
+                        self.poll_saves.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }),
                 None => Ok(()),
             };
             snapshot.watch_dirty = saved.is_err();
@@ -930,8 +1116,11 @@ impl LivePrs {
             break saved;
         };
         if let Some(discovered) = discovered {
-            self.input_gates.lock().unwrap().expiry =
-                discovery_expiry(&discovered, &self.try_snapshot()?.index);
+            let expiry = discovery_expiry(&discovered, &self.try_snapshot()?.index);
+            let mut gates = self.input_gates.lock().unwrap();
+            gates.expiry = expiry;
+            gates.directories = directory_token;
+            drop(gates);
             *discovery_cache = Some(discovered);
             *lock(&self.discovery_inputs, "Publish PR discovery inputs")? = next_inputs;
         }
@@ -980,7 +1169,11 @@ impl LivePrs {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::work::pr_discovery::Discovery, String> {
         let workers = lock(&self.worker_serial, "Serialize worker PR inputs")?;
-        let (admit_workers, worker_token) = self.admit_workers()?;
+        let (admit_workers, worker_token) = if inputs.task_revision.is_some() {
+            (false, None)
+        } else {
+            self.admit_workers()?
+        };
         let _workers = if admit_workers {
             Some(workers)
         } else {
@@ -990,8 +1183,7 @@ impl LivePrs {
         let catalog = self
             .read_catalog()
             .map_err(|e| format!("PR workspaces: {e:#}"))?;
-        let store = crate::tasks::TaskStore::load_shared(&self.task_store_path)
-            .map_err(|e| e.to_string())?;
+        let store = self.read_task_inputs()?;
         let workspaces: Vec<_> = catalog
             .workspaces
             .into_iter()
@@ -1249,6 +1441,9 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("PR worker owner stopped".into());
         }
+        if self.task_inputs.lock().unwrap().is_some() {
+            return self.scan_committed_workers();
+        }
         let owner = lock(&self.background_owner, "Read worker input owner")?.clone();
         if let Some(owner) = &owner {
             owner.inputs.probe(Instant::now())?;
@@ -1280,6 +1475,52 @@ impl LivePrs {
         self.complete_workers(token);
         Ok(())
     }
+    fn scan_committed_workers(&self) -> Result<(), String> {
+        let Some(home) = self.home.as_deref() else {
+            return Ok(());
+        };
+        let _workers = lock(&self.worker_serial, "Serialize worker PR inputs")?;
+        let dirty = self
+            .task_inputs
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|inputs| inputs.scan_all || !inputs.pending_workers.is_empty());
+        if !dirty {
+            return Ok(());
+        }
+        let catalog = self.read_catalog()?;
+        let uid_to_chat: HashMap<_, _> = catalog
+            .workspaces
+            .iter()
+            .chain(&catalog.closed)
+            .flat_map(|workspace| &workspace.tabs)
+            .filter_map(|tab| Some((tab.session_uid.clone()?, tab.chat_session_id.clone()?)))
+            .collect();
+        if self.run_worker_scans(home, |scans| {
+            let mut state = self.task_inputs.lock().unwrap();
+            let inputs = state.as_mut().expect("agent task inputs");
+            let all = std::mem::take(&mut inputs.scan_all);
+            let pending = std::mem::take(&mut inputs.pending_workers);
+            let rows = inputs.store.delegations();
+            let affected = if all { None } else { Some(pending) };
+            let now = chrono::Utc::now();
+            let parent = |uid: &str| uid_to_chat.get(uid).cloned().or_else(|| inputs.parent(uid));
+            match affected {
+                Some(rows_to_check) => scans.take_due_from(
+                    rows_to_check.iter().map(|index| &rows[*index]),
+                    |id| inputs.task(id),
+                    parent,
+                    now,
+                ),
+                None => scans.take_due_from(rows.iter(), |id| inputs.task(id), parent, now),
+            }
+        }) {
+            self.wake();
+        }
+        Ok(())
+    }
+
     fn admit_workers(&self) -> Result<(bool, Option<WorkerAdmission>), String> {
         let owner = lock(&self.background_owner, "Read worker input owner")?.clone();
         let Some(owner) = owner else {
@@ -1335,6 +1576,16 @@ impl LivePrs {
                     .or_insert_with(|| chat.clone());
             }
         }
+        self.run_worker_scans(home, |scans| {
+            scans.take_due(store.delegations(), store.tasks(), &uid_to_chat, now)
+        })
+    }
+
+    fn run_worker_scans(
+        &self,
+        home: &std::path::Path,
+        select: impl FnOnce(&mut crate::worker_prs::Scans) -> Vec<crate::worker_prs::Scan>,
+    ) -> bool {
         let mut scans = match self.worker_scans.try_lock() {
             Ok(scans) => scans,
             Err(std::sync::TryLockError::WouldBlock) => return false,
@@ -1346,7 +1597,7 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return false;
         }
-        let due = scans.take_due(store.delegations(), store.tasks(), &uid_to_chat, now);
+        let due = select(&mut scans);
         let due = due
             .into_iter()
             .filter(|scan| {
@@ -1400,8 +1651,18 @@ impl LivePrs {
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let mut snapshot = self.try_snapshot()?;
-        snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
+        let mut snapshot = {
+            let current = lock(&self.snapshot, "Read PR deliveries")?;
+            Snapshot {
+                watch: current.watch.clone(),
+                plans: current.plans.clone(),
+                watch_dirty: current.watch_dirty,
+                ..Default::default()
+            }
+        };
+        if !snapshot.watch_dirty {
+            snapshot.reload_watch(&prs::WatchFile::path_in(&self.root))?;
+        }
         for (pr, news) in items {
             if let Some(item) = snapshot
                 .watch
@@ -1616,14 +1877,17 @@ impl FocusRefreshes {
     }
 }
 
+#[cfg(any(feature = "agent-host", test))]
 pub struct Tell {
     pub root: String,
     pub prompt: String,
     pub items: Vec<(String, String)>,
 }
-pub fn auto_tells(
+#[cfg(any(feature = "agent-host", test))]
+pub(super) fn auto_tells(
     snapshot: &Snapshot,
     eligible: &HashSet<String>,
+    reserved: &HashSet<(&str, &str)>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Tell> {
     let mut seen = HashSet::new();
@@ -1633,9 +1897,11 @@ pub fn auto_tells(
             let Some(watched) = snapshot.watch.prs.get(&watched.key.id()) else {
                 continue;
             };
+            let id = watched.key.id();
             for item in &watched.news {
-                if !prs::auto_tell_due(watched, item, now)
-                    || !seen.insert((watched.key.id(), item.key.clone()))
+                if reserved.contains(&(id.as_str(), item.key.as_str()))
+                    || !prs::auto_tell_due(watched, item, now)
+                    || !seen.insert((id.clone(), item.key.clone()))
                 {
                     continue;
                 }
@@ -1657,7 +1923,7 @@ pub fn auto_tells(
                 };
                 due.entry(group.root.clone()).or_default().push((
                     item.at.clone(),
-                    watched.key.id(),
+                    id.clone(),
                     item.key.clone(),
                     format!(
                         "GitTerm PR watch: {}{title}: {}. {url}",
@@ -1878,12 +2144,7 @@ impl LivePrs {
                 })
                 .filter_map(|t| t.chat_session_id.clone()),
         );
-        let store = crate::tasks::TaskStore::load_shared(&self.task_store_path).map_err(|e| {
-            format!(
-                "Read task links from {}: {e}",
-                self.task_store_path.display()
-            )
-        })?;
+        let store = self.read_task_inputs()?;
         let links = chat_links(&file.workspaces, &store);
         let repos: Vec<_> = file
             .repos

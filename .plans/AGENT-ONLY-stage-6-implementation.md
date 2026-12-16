@@ -813,6 +813,19 @@ Tests:
   the stub client.
 - The 71-pane budget.
 
+Slice 3 implementation uses the executor's committed task revisions with
+the changed task and delegation rows. The PR owner shares each immutable
+revision without copying the document or reopening `tasks.json`. Startup
+and catalog changes admit the existing catch-up scan; ordinary commits
+queue the affected worker delegations. A chat activity transition updates
+recipient eligibility, and ordinary transcript events do not rebuild the
+recipient list. These paths leave the 70 panes and the 10,000-event
+transcript untouched. Existing safety checks can stat previously known
+facts and plans to recover missed events. An unchanged directory needs no
+listing. A poll round saves one watch file, and a delivery acknowledgement
+batch saves once with all confirmed receipts. The GitHub read order,
+admission and intervals use the existing polling code.
+
 **4. Isolated Preview agent (B9, decision O5).** GPUI Preview stops building
 task services in its own process (`S/task_host.rs:721-726`). Instead it
 starts `gitterm-v6-agent` on its own scratch root and connects to it as the

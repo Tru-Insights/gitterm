@@ -220,6 +220,8 @@ pub struct LocalHost {
     closed_path: PathBuf,
     closed: Mutex<HashMap<String, u64>>,
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
+    pr_recipients: tokio::sync::watch::Sender<u64>,
+    pr_agent_recipients: Mutex<HashMap<String, String>>,
     browser_generation: std::sync::atomic::AtomicU64,
     task_host_error: Mutex<String>,
     #[cfg(target_os = "macos")]
@@ -227,11 +229,26 @@ pub struct LocalHost {
     task_recovery_notice: Mutex<Option<String>>,
 }
 
+fn eligible_pr_pane(pane: &super::protocol::v6::PaneChat) -> Option<(&str, &str)> {
+    if pane.remote || pane.busy {
+        return None;
+    }
+    Some((pane.chat_session_id.as_deref()?, &pane.session_uid))
+}
+
 pub struct LinkGuard(Arc<LocalHost>);
 impl Drop for LinkGuard {
     fn drop(&mut self) {
         let mut link = self.0.link.lock().expect("task link poisoned");
-        *self.0.app.state.lock().expect("app link poisoned") = AppConnection::default();
+        let old_app = std::mem::take(&mut *self.0.app.state.lock().expect("app link poisoned"));
+        if old_app.ready
+            && old_app
+                .panes
+                .iter()
+                .any(|pane| eligible_pr_pane(pane).is_some())
+        {
+            self.0.pr_recipients_changed();
+        }
         link.sender = None;
         link.pane_inflight.clear();
         link.replayed.clear();
@@ -388,6 +405,8 @@ impl LocalHost {
             closed_path,
             closed: Mutex::new(closed),
             task_events: Mutex::default(),
+            pr_recipients: tokio::sync::watch::channel(0).0,
+            pr_agent_recipients: Mutex::default(),
             browser_generation: std::sync::atomic::AtomicU64::new(1),
             task_host_error: Mutex::new(String::new()),
             #[cfg(target_os = "macos")]
@@ -640,6 +659,30 @@ impl LocalHost {
         }
     }
 
+    pub(super) fn pr_recipient_revisions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.pr_recipients.subscribe()
+    }
+
+    fn pr_recipients_changed(&self) {
+        self.pr_recipients.send_modify(|revision| *revision += 1);
+    }
+
+    fn update_pr_recipient(&self, uid: &str, conversation: Option<&str>) {
+        let mut recipients = self
+            .pr_agent_recipients
+            .lock()
+            .expect("PR recipients poisoned");
+        if recipients.get(uid).map(String::as_str) == conversation {
+            return;
+        }
+        if let Some(conversation) = conversation {
+            recipients.insert(uid.into(), conversation.into());
+        } else {
+            recipients.remove(uid);
+        }
+        self.pr_recipients_changed();
+    }
+
     pub(super) fn agent_chats(&self) -> Vec<super::claude_chats::ChatInfo> {
         let Some(chats) = self.chats.upgrade() else {
             return Vec::new();
@@ -697,16 +740,21 @@ impl LocalHost {
                 ));
             }
         }
+        let recipients_changed = !app
+            .panes
+            .iter()
+            .filter_map(eligible_pr_pane)
+            .eq(panes.chats.iter().filter_map(eligible_pr_pane));
+        let busy: HashSet<_> = app
+            .panes
+            .iter()
+            .filter(|pane| pane.busy)
+            .map(|pane| pane.session_uid.as_str())
+            .collect();
         let ended: Vec<_> = panes
             .chats
             .iter()
-            .filter(|pane| {
-                !pane.busy
-                    && app
-                        .panes
-                        .iter()
-                        .any(|old| old.session_uid == pane.session_uid && old.busy)
-            })
+            .filter(|pane| !pane.busy && busy.contains(pane.session_uid.as_str()))
             .map(|pane| ChatState {
                 session_uid: pane.session_uid.clone(),
                 busy: false,
@@ -718,6 +766,9 @@ impl LocalHost {
             .collect();
         app.panes = panes.chats;
         drop(app);
+        if recipients_changed {
+            self.pr_recipients_changed();
+        }
         for state in ended {
             self.task_chat_state(state);
         }
@@ -1777,6 +1828,9 @@ impl LocalHost {
             record.tools_rejected = true;
         }
         drop(records);
+        if without_tools {
+            self.update_pr_recipient(uid, None);
+        }
         if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(&id)) {
             chat.set_launch_allowed(true, without_tools);
         }
@@ -1795,6 +1849,7 @@ impl LocalHost {
         }
     }
     fn unregistered(&self, uid: String) {
+        self.update_pr_recipient(&uid, None);
         let mut link = self.link.lock().expect("task link poisoned");
         link.replayed.remove(&uid);
         link.announced.remove(&uid);
@@ -1831,6 +1886,16 @@ impl LocalHost {
         else {
             return;
         };
+        if tools {
+            self.update_pr_recipient(
+                &info.session_uid,
+                if info.activity == ChatActivity::Idle {
+                    info.claude_session_id.as_deref()
+                } else {
+                    None
+                },
+            );
+        }
         let mut link = self.link.lock().expect("task link poisoned");
         if link.sender.is_none() {
             return;
@@ -2313,12 +2378,19 @@ impl ChatEventWatcher for LocalHost {
                     | HarnessEvent::RuntimeRequestResolved { .. }
             )
         {
-            let busy = self
+            let info = self
                 .chats
                 .upgrade()
                 .and_then(|chats| chats.get(chat_id))
-                .and_then(|chat| chat.info())
+                .and_then(|chat| chat.info());
+            let busy = info
+                .as_ref()
                 .is_some_and(|info| info.activity != ChatActivity::Idle);
+            let conversation = info
+                .as_ref()
+                .filter(|info| info.activity == ChatActivity::Idle)
+                .and_then(|info| info.claude_session_id.as_deref());
+            self.update_pr_recipient(&uid, conversation);
             self.emit(task_host_event::Message::ChatState(ChatState {
                 session_uid: uid.clone(),
                 busy,
@@ -4798,6 +4870,42 @@ mod tests {
         host.set_pane_chats(PaneChats { chats: vec![pane] })
             .unwrap();
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn stage6_pr_recipient_revisions_follow_eligibility() {
+        use super::super::protocol::v6::{PaneChat, PaneChats};
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let (tx, _link) = mpsc::unbounded_channel();
+        let guard = host.register(hello(), tx).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
+        let mut revision = host.pr_recipient_revisions();
+        let mut pane = PaneChat {
+            session_uid: uuid::Uuid::new_v4().to_string(),
+            chat_session_id: Some("chat".into()),
+            busy: true,
+            ..Default::default()
+        };
+        host.set_pane_chats(PaneChats {
+            chats: vec![pane.clone()],
+        })
+        .unwrap();
+        assert!(!revision.has_changed().unwrap());
+        pane.busy = false;
+        host.set_pane_chats(PaneChats {
+            chats: vec![pane.clone()],
+        })
+        .unwrap();
+        assert_eq!(*revision.borrow_and_update(), 1);
+        pane.cwd = "/a/different/directory".into();
+        host.set_pane_chats(PaneChats { chats: vec![pane] })
+            .unwrap();
+        assert!(!revision.has_changed().unwrap());
+        drop(guard);
+        assert_eq!(*revision.borrow_and_update(), 2);
     }
 
     #[test]

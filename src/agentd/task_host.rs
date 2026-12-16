@@ -500,6 +500,9 @@ impl AgentTaskHost {
         };
         #[cfg(not(target_os = "macos"))]
         let prs = watch_legacy_workspaces(prs, root);
+        if let Some(store) = executor.host.store_mut().as_mut() {
+            prs.use_committed_tasks(store);
+        }
         let prs = Arc::new(prs);
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
