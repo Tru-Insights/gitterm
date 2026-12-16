@@ -1,10 +1,9 @@
 //! One cutover transaction under the destination writer lock and verified
 //! legacy source lease. Only the active catalog is an admission receipt.
 use std::{
-    fs::{self, File},
-    io::{self, Read},
+    fs, io,
     ops::ControlFlow,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 
@@ -15,6 +14,7 @@ use gitterm_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::agentd::state_handoff;
 use crate::iced_retirement::{self, CatalogDrain, IcedQuiescence};
 
 use super::{disk, Activation, Catalog, CatalogError, Result, Snapshot, SourceFile, WRITER_LOCK};
@@ -211,30 +211,7 @@ fn source_copy(root: &Path, fingerprint: &SourceFile) -> PathBuf {
 }
 
 fn read_legacy_document(path: &Path) -> Result<Option<(Vec<u8>, SourceFile)>> {
-    let mut file = match disk::open_regular(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(context(path, "open legacy workspaces", error)),
-    };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| context(path, "read legacy workspaces", error))?;
-    let modified = file
-        .metadata()
-        .and_then(|meta| meta.modified())
-        .map_err(|error| context(path, "stat legacy workspaces", error))?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
-    let sha256 = digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let fingerprint = SourceFile {
-        size: bytes.len() as u64,
-        modified,
-        sha256,
-    };
-    Ok(Some((bytes, fingerprint)))
+    Ok(state_handoff::read_source_file(path)?)
 }
 
 pub(super) fn source_changed(activation: &Activation) -> bool {
@@ -275,30 +252,15 @@ fn verify_empty_source(source: &Path) -> Result<()> {
 }
 
 fn separate(path: &Path, root: &Path) -> Result<PathBuf> {
-    state_lock::separate_agent_root(path, root)
-        .map_err(|error| context(path, "verify root separation", error))
+    Ok(state_handoff::separate(path, root)?)
 }
 
 fn verify_source_identity(activation: &Activation) -> Result<()> {
-    let path = &activation.source;
-    let identity = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Some((meta.dev(), meta.ino())),
-        Ok(_) => {
-            return Err(CatalogError::Invalid(format!(
-                "unverified legacy root {}",
-                path.display()
-            )))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(context(path, "verify legacy root", error)),
-    };
-    if identity != activation.source_identity {
-        return Err(CatalogError::Invalid(format!(
-            "legacy root {} changed during catalog activation",
-            path.display()
-        )));
-    }
-    Ok(())
+    Ok(state_handoff::verify_source_identity(
+        &activation.source,
+        activation.source_identity,
+        "catalog activation",
+    )?)
 }
 
 fn verified_backup(
@@ -425,21 +387,7 @@ fn verified_backup(
 }
 
 fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let file: File = match disk::open_regular(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(context(path, "read import input", error)),
-    };
-    serde_json::from_reader(io::BufReader::new(file))
-        .map(Some)
-        .map_err(|error| {
-            CatalogError::Invalid(format!(
-                "decode {} at line {}, column {}",
-                path.display(),
-                error.line(),
-                error.column()
-            ))
-        })
+    Ok(state_handoff::read_optional(path)?)
 }
 
 fn context(path: &Path, action: &str, error: io::Error) -> CatalogError {

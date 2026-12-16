@@ -18,20 +18,17 @@ impl Shell {
         edit: impl FnOnce(&mut gitterm_core::settings::DesktopSettings) + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let Some(store) = cx.try_global::<workspace_config::LiveWorkspaces>() else {
-            return;
-        };
         let fonts = theme::font_sizes(cx);
-        let receipt = store.0.edit_settings(move |settings| {
+        let Some(receipt) = crate::stage4_live::save_settings(cx, move |settings| {
             edit(settings);
             // Iced clears the legacy combined size when saving any preference.
             settings.font_size = None;
             settings.ui_font_size = fonts.ui;
             settings.terminal_font_size = fonts.terminal;
-        });
-        let save = cx
-            .background_executor()
-            .spawn(async move { receipt.wait() });
+        }) else {
+            return;
+        };
+        let save = cx.background_executor().spawn(async move { receipt() });
         cx.spawn(async move |shell, cx| {
             if let Err(error) = save.await {
                 let _ = shell.update(cx, |shell, cx| {

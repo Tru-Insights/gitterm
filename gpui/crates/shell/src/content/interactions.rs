@@ -641,13 +641,16 @@ fn review_host_saves_marks_under_the_preview_root_and_opens_files_like_the_tree(
     let preview = config.path().join("preview");
     assert_eq!(host.preview_marks_dir.as_deref(), Some(preview.as_path()));
     (host.save_marks.unwrap())(br#"{"checkouts":{}}"#.to_vec()).unwrap();
+    // Stage 4 (try-list path 18): Preview's marks stay in memory.
     let saved = preview.join("review-viewed.json");
+    let writer = cx.read(|cx| shell.read(cx).owner.read(cx).writer().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !saved.is_file() {
-        assert!(Instant::now() < deadline, "marks were not written");
+    while writer.remembered(&saved).is_none() {
+        assert!(Instant::now() < deadline, "marks were not saved");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(std::fs::read(&saved).unwrap(), br#"{"checkouts":{}}"#);
+    assert_eq!(writer.read(&saved).unwrap(), br#"{"checkouts":{}}"#);
+    assert!(!saved.exists());
     cx.update(|_, cx| (host.open_file.unwrap())("/fixture/a.rs".into(), cx));
     assert_eq!(
         *opened.borrow(),
@@ -854,13 +857,18 @@ fn review_host_marks_mode(live: bool, cx: &mut TestAppContext) {
     } else {
         host.preview_marks_dir.clone().unwrap()
     };
+    // Stage 4 (try-list path 18): Preview's marks stay in its writer's memory.
+    let writer = cx.read(|cx| shell.read(cx).owner.read(cx).writer().unwrap());
+    let saved_marks = |dir: &std::path::Path| -> ViewedMarks {
+        match (live, writer.remembered(&dir.join(VIEWED_FILE))) {
+            (false, Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
+            (false, None) => ViewedMarks::default(),
+            (true, _) => ViewedMarks::load(dir).unwrap(),
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if ViewedMarks::load(&saved_dir)
-            .unwrap()
-            .state(repo.path(), &file)
-            == ViewedState::Viewed
-        {
+        if saved_marks(&saved_dir).state(repo.path(), &file) == ViewedState::Viewed {
             break;
         }
         assert!(Instant::now() < deadline, "viewed marks not saved");
@@ -881,9 +889,7 @@ fn review_host_marks_mode(live: bool, cx: &mut TestAppContext) {
         assert!(!root.path().join("preview").join(VIEWED_FILE).exists());
     } else {
         assert_eq!(std::fs::read(&iced_path).unwrap(), initial);
-        let merged =
-            gitterm_gpui_review::marks::load_merged(Some(&iced), Some(&saved_dir)).unwrap();
-        assert_eq!(merged.state(repo.path(), &file), ViewedState::Viewed);
+        assert!(!saved_dir.join(VIEWED_FILE).exists());
     }
 }
 

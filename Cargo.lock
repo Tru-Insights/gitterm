@@ -1221,6 +1221,7 @@ dependencies = [
  "plist",
  "portable-pty",
  "prost",
+ "prost-types",
  "protoc-bin-vendored",
  "ring",
  "rmcp",

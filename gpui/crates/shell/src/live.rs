@@ -20,7 +20,13 @@ fn live_selection_path() -> Result<PathBuf> {
     Ok(roots.scoped(&roots.root().join("live-source.json"))?)
 }
 
-pub(crate) fn remember_live_source(source: &Path) -> Result<()> {
+/// The first move into Live, from Preview: the next launch starts Live,
+/// which activates handoff D. Never once the floor names D (the agent's
+/// floor then chooses Live, and this file is historical, I9).
+pub(crate) fn remember_first_live_source(source: &Path) -> Result<()> {
+    if stage4_floor_names_desktop() {
+        return Ok(());
+    }
     let path = live_selection_path()?;
     std::fs::create_dir_all(path.parent().context("Live preference has no parent")?)?;
     gitterm_core::atomic_file::write_atomically(&path, &serde_json::to_vec(source)?)
@@ -73,7 +79,11 @@ pub fn launch_mode(
     // Cargo/debug and unbundled launches always default to Preview.
     let installed = installed_executable(&std::env::current_exe()?);
     let automatic = installed && !args.iter().any(|a| a == "--live" || a == "--preview");
-    let activated = if automatic {
+    let activated = if automatic && stage4_floor_names_desktop() {
+        // Stage 4: once the agent holds the desktop settings, this Mac runs
+        // Live; the GPUI root's launch files are historical (I9, I13).
+        true
+    } else if automatic {
         let selection = match live_selection()? {
             Some(root) => Some(root),
             None => read_activation(&prefs_path()?)?.map(|item| item.root),
@@ -92,6 +102,13 @@ pub fn launch_mode(
         crate::launch::resolve_mode(args, installed, activated),
         automatic && !activated,
     ))
+}
+/// Whether this build cut over and the agent's floor names handoff D.
+fn stage4_floor_names_desktop() -> bool {
+    crate::stage4_live::enabled()
+        && crate::live_catalog_startup::live_agent_root()
+            .and_then(|root| gitterm_core::stage4::read_floor(&root).ok())
+            .is_some_and(|active| active.contains(gitterm_core::stage4::HANDOFF_DESKTOP_SETTINGS))
 }
 fn validate_override(raw: Option<std::ffi::OsString>) -> Result<()> {
     if let Some(raw) = raw {

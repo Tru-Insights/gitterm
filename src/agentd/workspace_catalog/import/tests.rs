@@ -1,6 +1,7 @@
 use super::*;
 use crate::{agentd::workspace_catalog::tests::fixture, iced_retirement::acquire_catalog_fixture};
 use serde_json::Value;
+use std::os::unix::fs::MetadataExt;
 
 fn paths(parent: &Path) -> ImportPaths {
     let parent = parent.canonicalize().unwrap();

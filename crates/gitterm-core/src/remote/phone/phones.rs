@@ -1147,34 +1147,6 @@ mod tests {
     }
 
     #[test]
-    fn desktop_import_keeps_the_source_root_extras_without_replacing_the_agents() {
-        let dir = tempfile::tempdir().unwrap();
-        let desktop = dir.path().join("desktop");
-        let agent_dir = dir.path().join("agent");
-        std::fs::create_dir_all(&desktop).unwrap();
-        std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::write(
-            desktop.join(PHONES_FILE_NAME),
-            serde_json::json!({"from_desktop": 1, "shared": "desktop", "phones": []}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            agent_dir.join(PHONES_FILE_NAME),
-            serde_json::json!({"shared": "agent", "phones": []}).to_string(),
-        )
-        .unwrap();
-        let agent = PhoneRegistry::load(&agent_dir).unwrap();
-        agent.import_desktop(&desktop).unwrap();
-        // A later write by another path keeps them too.
-        let code = agent.create_pairing("new", PhoneScope::View).unwrap();
-        agent.redeem(&code.code).unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(agent.path()).unwrap()).unwrap();
-        assert_eq!(saved["from_desktop"], 1);
-        assert_eq!(saved["shared"], "agent");
-    }
-
-    #[test]
     fn legacy_owner_decides_which_registry_supplies_active_credentials() {
         let root = tempfile::tempdir().unwrap();
         let desktop_root = root.path().join("desktop");
@@ -1278,6 +1250,34 @@ mod tests {
         assert!(conflicted.is_cancelled());
         assert!(agent.authenticate(&revoked.token).is_none());
         assert!(agent.authenticate(&conflicting.token).is_none());
+    }
+
+    #[test]
+    fn desktop_import_keeps_the_source_root_extras_without_replacing_the_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("desktop");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&desktop).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            desktop.join(PHONES_FILE_NAME),
+            serde_json::json!({"from_desktop": 1, "shared": "desktop", "phones": []}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            agent_dir.join(PHONES_FILE_NAME),
+            serde_json::json!({"shared": "agent", "phones": []}).to_string(),
+        )
+        .unwrap();
+        let agent = PhoneRegistry::load(&agent_dir).unwrap();
+        agent.import_desktop(&desktop).unwrap();
+        // A later write by another path keeps them too.
+        let code = agent.create_pairing("new", PhoneScope::View).unwrap();
+        agent.redeem(&code.code).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(agent.path()).unwrap()).unwrap();
+        assert_eq!(saved["from_desktop"], 1);
+        assert_eq!(saved["shared"], "agent");
     }
 
     #[test]

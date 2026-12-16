@@ -44,6 +44,14 @@ fn golive19_shell<'a>(
         if !crate::chat::policy::is_live(cx) {
             crate::chat::policy::install_live(host.read(cx).host().services().clone(), cx).unwrap();
         }
+        // Stage 4: Live always runs on this Mac's agent (a fake here, kept
+        // across the simulated restarts like the real agent).
+        if cx.try_global::<crate::stage4_live::Stage4Live>().is_none() {
+            let settings = std::fs::read(fixture.iced.join("settings.json"))
+                .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+                .unwrap_or_default();
+            crate::stage4_live::fake::install(&fixture.iced, &settings, cx);
+        }
     });
     let mut store = crate::preview::tests::guarded_store(fixture.roots.root());
     let model = crate::workspace_config::load_iced_workspaces_from(&mut store, &fixture.iced);

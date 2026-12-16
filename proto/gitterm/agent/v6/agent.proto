@@ -969,3 +969,340 @@ message CatalogDesktopTabs {
   uint64 revision = 2;
   bytes rows_json = 3;
 }
+
+// ---------------------------------------------------------------------------
+// Stage 4 (TRU-150): settings, device presentation, connections, Work and
+// review marks, held by the agent. Each service is served on the
+// local-owner listener, and only while its capability (named on each
+// service) is advertised in HandshakeResponse.capabilities. Clients send
+// the request headers `gitterm-stage4: v1` and `gitterm-stage4-stores`.
+// Every mutation carries a request_id; a retry with the same ID returns
+// the original receipt. JSON payloads never carry credentials or the
+// agent's unclassified fields.
+
+// host_settings_v1. Local owner with a verified device.
+service HostSettings {
+  rpc Get(HostSettingsGetRequest) returns (HostSettingsSnapshot);
+  // Each group patch names the group revision it replaces; a mismatch
+  // fails with ABORTED and the receipt is not created.
+  rpc Patch(HostSettingsPatchRequest) returns (HostSettingsReceipt);
+  // Applies the pick to the current `chat` group (remember_last rules).
+  rpc RememberChatPick(RememberChatPickRequest) returns (HostSettingsReceipt);
+  rpc Watch(HostSettingsWatchRequest) returns (stream HostSettingsEvent);
+}
+
+message SettingsGroup {
+  string name = 1;
+  uint64 revision = 2;
+  string json = 3;
+}
+
+message HostSettingsGetRequest {}
+
+message HostSettingsSnapshot {
+  uint64 revision = 1;
+  repeated SettingsGroup groups = 2;
+}
+
+message HostSettingsGroupPatch {
+  string group = 1;
+  uint64 expected_revision = 2;
+  string json = 3;
+}
+
+message HostSettingsPatchRequest {
+  string request_id = 1;
+  repeated HostSettingsGroupPatch groups = 2;
+}
+
+message HostSettingsReceipt {
+  string request_id = 1;
+  uint64 revision = 2;
+  repeated SettingsGroup groups = 3;
+}
+
+message RememberChatPickRequest {
+  string request_id = 1;
+  oneof pick {
+    string model = 2;
+    string effort = 3;
+  }
+}
+
+message HostSettingsWatchRequest {
+  uint64 from_revision = 1;
+  // Empty means every group.
+  repeated string groups = 2;
+}
+
+message HostSettingsEvent {
+  oneof event {
+    HostSettingsSnapshot snapshot = 1;
+    SettingsGroup delta = 2;
+    // The stream fell behind: replace everything with this.
+    HostSettingsSnapshot reset = 3;
+  }
+  uint64 revision = 4;
+}
+
+// device_presentation_v1. The verified device's own record only; no
+// device selector is accepted.
+service DevicePresentation {
+  // Claims the presentation seed for the first eligible device.
+  rpc Get(PresentationGetRequest) returns (PresentationSnapshot);
+  rpc Patch(PresentationPatchRequest) returns (PresentationReceipt);
+  rpc Watch(PresentationWatchRequest) returns (stream PresentationEvent);
+}
+
+message PresentationShard {
+  // "global", "ws-<workspace uid>" or "remote-<connection>-<workspace uid>".
+  string key = 1;
+  uint64 revision = 2;
+  string json = 3;
+}
+
+message PresentationGetRequest {}
+
+message PresentationSnapshot {
+  string device_id = 1;
+  repeated PresentationShard shards = 2;
+  bool seeded = 3;
+}
+
+message PresentationPatchRequest {
+  string request_id = 1;
+  string shard = 2;
+  uint64 expected_revision = 3;
+  // The shard's fields as a JSON object; replaces the named fields.
+  string fields_json = 4;
+}
+
+message PresentationReceipt {
+  string request_id = 1;
+  PresentationShard shard = 2;
+}
+
+message PresentationWatchRequest {}
+
+message PresentationEvent {
+  oneof event {
+    PresentationSnapshot snapshot = 1;
+    PresentationShard delta = 2;
+    PresentationSnapshot reset = 3;
+  }
+  // The patch that caused a delta, so its sender can drop the echo.
+  string request_id = 4;
+}
+
+// connections_v1. Rows are redacted: credentials appear only as state.
+service Connections {
+  rpc List(ConnectionsListRequest) returns (ConnectionsSnapshot);
+  // Raw token material is accepted only here, on the local-owner channel.
+  rpc Upsert(ConnectionUpsertRequest) returns (ConnectionReceipt);
+  // The agent runs the handshake and returns a redacted result.
+  rpc Test(ConnectionTestRequest) returns (ConnectionTestResult);
+  rpc Watch(ConnectionsWatchRequest) returns (stream ConnectionsEvent);
+}
+
+message ConnectionCredential {
+  // "token_file", "keychain", "env" or "none".
+  string kind = 1;
+  bool present = 2;
+  // "ok", "needs_re_entry" or "unverified".
+  string state = 3;
+  uint64 last_verified_unix_secs = 4;
+  // Redacted reason for needs_re_entry.
+  string reason = 5;
+}
+
+message ConnectionRow {
+  string id = 1;
+  string name = 2;
+  string endpoint = 3;
+  // shell_command, session_commands and remote sessions, as JSON.
+  string json = 4;
+  ConnectionCredential credential = 5;
+  uint64 revision = 6;
+}
+
+message ConnectionsListRequest {}
+
+message ConnectionsSnapshot {
+  uint64 revision = 1;
+  repeated ConnectionRow rows = 2;
+}
+
+message ConnectionUpsertRequest {
+  string request_id = 1;
+  ConnectionRow row = 2;
+  oneof credential {
+    string token = 3;
+    string token_ref = 4;
+  }
+}
+
+message ConnectionReceipt {
+  string request_id = 1;
+  ConnectionRow row = 2;
+}
+
+message ConnectionTestRequest {
+  string id = 1;
+}
+
+message ConnectionTestResult {
+  bool ok = 1;
+  string agent_name = 2;
+  string agent_version = 3;
+  // Redacted.
+  string error = 4;
+}
+
+message ConnectionsWatchRequest {}
+
+message ConnectionsEvent {
+  oneof event {
+    ConnectionsSnapshot snapshot = 1;
+    ConnectionRow delta = 2;
+    ConnectionsSnapshot reset = 3;
+  }
+}
+
+// work_v1. Notes status and the issue titles the stream is interested in.
+service Work {
+  rpc Watch(WorkWatchRequest) returns (stream WorkEvent);
+  // Debounced and capped by the agent (at most 512 keys).
+  rpc SetInterest(WorkSetInterestRequest) returns (WorkSetInterestResponse);
+}
+
+message WorkIssue {
+  string key = 1;
+  // The cached issue as JSON.
+  string json = 2;
+}
+
+message WorkNotesStatus {
+  bool enabled = 1;
+  string text = 2;
+  string error = 3;
+}
+
+message WorkWatchRequest {
+  repeated string interest_keys = 1;
+}
+
+message WorkSnapshot {
+  string stream_id = 1;
+  WorkNotesStatus notes = 2;
+  repeated WorkIssue issues = 3;
+}
+
+message WorkEvent {
+  oneof event {
+    WorkSnapshot snapshot = 1;
+    WorkNotesStatus notes = 2;
+    WorkIssue issue = 3;
+    WorkSnapshot reset = 4;
+  }
+}
+
+message WorkSetInterestRequest {
+  string stream_id = 1;
+  repeated string keys = 2;
+}
+
+message WorkSetInterestResponse {
+  // False when a later set replaced this one before it applied.
+  bool applied = 1;
+}
+
+// review_marks_v1. Checkout-scoped; the shared bearer may use checkouts
+// admitted in this host's catalog.
+service ReviewMarks {
+  rpc Get(ReviewMarksRequest) returns (ReviewMarksSnapshot);
+  rpc Patch(ReviewMarksPatchRequest) returns (ReviewMarksReceipt);
+  rpc Watch(ReviewMarksRequest) returns (stream ReviewMarksEvent);
+}
+
+message ReviewMark {
+  string file = 1;
+  string content_id = 2;
+}
+
+message ReviewMarksRequest {
+  string checkout = 1;
+}
+
+message ReviewMarksSnapshot {
+  string checkout = 1;
+  uint64 revision = 2;
+  repeated ReviewMark marks = 3;
+}
+
+message ReviewMarkChange {
+  string file = 1;
+  string previous_id = 2;
+  oneof next {
+    string next_id = 3;
+    bool clear = 4;
+  }
+}
+
+message ReviewMarksPatchRequest {
+  string request_id = 1;
+  string checkout = 2;
+  repeated ReviewMarkChange changes = 3;
+}
+
+message ReviewMarksReceipt {
+  string request_id = 1;
+  ReviewMarksSnapshot snapshot = 2;
+}
+
+message ReviewMarksEvent {
+  oneof event {
+    ReviewMarksSnapshot snapshot = 1;
+    ReviewMarksSnapshot delta = 2;
+    ReviewMarksSnapshot reset = 3;
+  }
+}
+
+// stage4_activation_v1. Local owner (a device proof is not required, so a
+// headless bootstrap can activate).
+service Stage4Activation {
+  // Runs D, then P with the supplied GPUI root.
+  rpc ActivateDesktopState(ActivateDesktopStateRequest) returns (Stage4ActivationResponse);
+  rpc ActivateStore(ActivateStoreRequest) returns (Stage4HandoffReceipt);
+}
+
+message Stage4SourceFile {
+  // Relative to the GPUI root.
+  string name = 1;
+  uint64 size = 2;
+  int64 modified_unix_nanos = 3;
+  string sha256 = 4;
+}
+
+message ActivateDesktopStateRequest {
+  string gpui_root = 1;
+  repeated Stage4SourceFile files = 2;
+  // The owner confirmed a GPUI root that is not the default one
+  // (`state-activate --gpui-root PATH`). A GPUI never sets it.
+  bool confirmed = 3;
+}
+
+message Stage4HandoffReceipt {
+  string handoff = 1;
+  string id = 2;
+  // "pending", "staged" or "active".
+  string state = 3;
+  string message = 4;
+}
+
+message Stage4ActivationResponse {
+  repeated Stage4HandoffReceipt receipts = 1;
+}
+
+message ActivateStoreRequest {
+  string handoff = 1;
+}

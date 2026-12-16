@@ -224,6 +224,7 @@ fn restart_is_stopped_and_resume_never_replays_commands(cx: &mut TestAppContext)
     // Drain the guarded queue before simulating restart. No GUI/real config used.
     let writer = cx.read(|cx| shell.read(cx).owner.read(cx).writer().unwrap());
     writer.close().unwrap().blocking_recv().unwrap().unwrap();
+    writer.persist_for_restart();
     let mut stored = preview::tests::guarded_store(&fixture.config);
     stored.load().unwrap();
     let saved = stored.parked;
@@ -287,7 +288,7 @@ fn invalid_park_files_are_rejected_without_rewriting() {
         writer.replace_layout(&path, bytes).unwrap();
         assert!(store.load().is_err());
         assert!(store.save(&[]).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(writer.read(&path).unwrap(), bytes);
     }
     for effect in [
         gitterm_core::preview::Effect::Agent,

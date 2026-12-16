@@ -81,6 +81,24 @@ fn connect(source: &Path, activate: bool, last_saved: bool) -> Result<Prepared, 
     })
 }
 
+/// The Live agent root the startup connects to.
+pub(crate) fn live_agent_root() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".config/gitterm-v6-agent"))
+}
+
+/// The generic launcher floor check (Stage 4, plan §2.2): read-only, before
+/// anything mounts, so it also holds while the agent is down. `None` mounts.
+pub(crate) fn floor_refusal(agent_root: &Path) -> Option<String> {
+    use gitterm_core::stage4::{self, LauncherFloor};
+    match stage4::launcher_check(agent_root, stage4::CLIENT_STORES) {
+        LauncherFloor::Mount => None,
+        LauncherFloor::UpdateApp { missing } => Some(stage4::refusal(&missing)),
+        LauncherFloor::AgentUnavailable { reason } => {
+            Some(format!("{}: {reason}", stage4::AGENT_UNAVAILABLE))
+        }
+    }
+}
+
 pub(crate) fn open(source: &Path) -> Result<Prepared, Waiting> {
     connect(source, false, false)
 }
@@ -101,7 +119,9 @@ impl MovingWorkspaces {
         let source = self.source.clone();
         let task = cx.background_executor().spawn(async move {
             let prepared = connect(&source, true, last_saved)?;
-            crate::live::remember_live_source(&source).map_err(|error| Waiting {
+            // Before handoff D only: the restart must start Live once, so
+            // that Live activates D. After that the floor chooses Live.
+            crate::live::remember_first_live_source(&source).map_err(|error| Waiting {
                 inactive: false,
                 message: format!("Save Live launch preference: {error:#}"),
             })?;
@@ -218,4 +238,29 @@ pub(crate) fn show_window(
         })
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::floor_refusal;
+    use gitterm_core::stage4::{AGENT_UNAVAILABLE, FLOOR_FILE, UPDATE_APP};
+
+    #[test]
+    fn launcher_floor_refuses_before_mounting() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(floor_refusal(root.path()), None);
+        // A handoff no build names.
+        std::fs::write(
+            root.path().join(FLOOR_FILE),
+            br#"{"schema":1,"active":["zz"]}"#,
+        )
+        .unwrap();
+        assert!(floor_refusal(root.path()).unwrap().starts_with(UPDATE_APP));
+        std::fs::write(root.path().join(FLOOR_FILE), b"{").unwrap();
+        assert!(
+            floor_refusal(root.path())
+                .unwrap()
+                .starts_with(AGENT_UNAVAILABLE)
+        );
+    }
 }

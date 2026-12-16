@@ -1409,7 +1409,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
                 .any(|t| crate::session_pane_id(crate::data::SessionId::fixture(t.id)) == *run)
         );
         state.store.save(&state.dock.read(cx).dump(cx)).unwrap();
-        let mut persisted = crate::layout::LayoutStore::new(state.store.path.clone());
+        let mut persisted = state.store.reopened();
         let terminals = persisted.load_terminals().unwrap().unwrap();
         assert_eq!(terminals.len(), 2);
         assert!(terminals.iter().all(|t| t.bottom));

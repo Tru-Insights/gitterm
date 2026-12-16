@@ -364,6 +364,15 @@ pub(super) fn merge_legacy(
             .filter_map(session_id)
             .map(str::to_owned)
             .collect();
+        // What the row already holds by cwd and command, so a saved terminal
+        // with no session UID (a layout written before UIDs) is not imported
+        // a second time (review finding 11). Each held tab matches once.
+        let mut held: Vec<Option<(std::path::PathBuf, Option<String>)>> = existing
+            .iter()
+            .map(|tab| {
+                terminal_identity(tab).map(|(cwd, command)| (cwd, command.map(str::to_owned)))
+            })
+            .collect();
         for value in incoming {
             let cwd = if field == "tabs" {
                 serde_json::from_value::<WorkspaceTabConfig>(value.clone()).map(|tab| tab.dir)
@@ -379,6 +388,18 @@ pub(super) fn merge_legacy(
             {
                 return Err(super::CatalogError::Target);
             }
+            if session_id(value).is_none() {
+                if let Some((cwd, command)) = terminal_identity(value) {
+                    if let Some(slot) = held.iter_mut().find(|slot| {
+                        slot.as_ref().is_some_and(|(held_cwd, held_command)| {
+                            *held_cwd == cwd && held_command.as_deref() == command
+                        })
+                    }) {
+                        *slot = None;
+                        continue;
+                    }
+                }
+            }
             if session_id(value).is_none_or(|uid| session_uids.insert(uid.to_owned())) {
                 existing.push(value.clone());
             }
@@ -390,4 +411,77 @@ pub(super) fn merge_legacy(
 
 fn session_id(tab: &Value) -> Option<&str> {
     tab["session_uid"].as_str().filter(|id| !id.is_empty())
+}
+
+/// A terminal's canonical cwd and startup command.
+fn terminal_identity(tab: &Value) -> Option<(std::path::PathBuf, Option<&str>)> {
+    let cwd = std::path::Path::new(tab["dir"].as_str()?)
+        .canonicalize()
+        .ok()?;
+    Some((
+        cwd,
+        tab["startup_command"]
+            .as_str()
+            .filter(|command| !command.is_empty()),
+    ))
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use serde_json::{json, Map, Value};
+
+    /// Review finding 11: a saved terminal with no session UID that the
+    /// row already holds (same cwd and command) is not imported again;
+    /// a second identical one, and a different command, still are.
+    #[test]
+    fn legacy_terminals_without_a_uid_match_what_the_row_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut row: Map<String, Value> = json!({
+            "name": "w", "abbrev": "W", "dir": root, "color": "blue",
+            "tabs": [
+                {"dir": root, "session_uid": "held-1"},
+                {"dir": sub, "startup_command": "claude --resume x", "session_uid": "held-2"},
+            ],
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let workspace = serde_json::from_value(Value::Object(row.clone())).unwrap();
+        super::merge_legacy(
+            &mut row,
+            &workspace,
+            &[
+                json!({"dir": root}),
+                json!({"dir": sub, "startup_command": "claude --resume x"}),
+                json!({"dir": root}),
+                json!({"dir": sub, "startup_command": "codex"}),
+            ],
+            &[],
+        )
+        .unwrap();
+        let tabs = row["tabs"].as_array().unwrap();
+        let summary: Vec<(String, Option<&str>)> = tabs
+            .iter()
+            .map(|tab| {
+                (
+                    tab["dir"].as_str().unwrap().to_owned(),
+                    tab["startup_command"].as_str(),
+                )
+            })
+            .collect();
+        let root = root.to_string_lossy().into_owned();
+        let sub = sub.to_string_lossy().into_owned();
+        assert_eq!(
+            summary,
+            vec![
+                (root.clone(), None),
+                (sub.clone(), Some("claude --resume x")),
+                (root, None),
+                (sub, Some("codex")),
+            ]
+        );
+    }
 }
