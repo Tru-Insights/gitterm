@@ -1,4 +1,4 @@
-//! TRU-150 Stage 4 guard (handoffs D and P): the GPUI app has no write path
+//! TRU-150 Stage 4 guard (handoffs D, P and N): the GPUI app has no write path
 //! of its own for the settings, presentation and launch files the agent
 //! now holds. A source scan of the production code of every GPUI crate and
 //! the GPUI binary, so a writer that comes back fails here before it ships.
@@ -8,7 +8,19 @@ use std::path::{Path, PathBuf};
 
 /// Writers the cutover deleted, and the store calls that would reach the
 /// desktop settings writer again (method and UFCS forms).
-const FORBIDDEN: [(&str, &str); 13] = [
+const FORBIDDEN: &[(&str, &str)] = &[
+    ("remote-agents.json", "historical connections"),
+    ("remotes.json", "historical SSH sessions"),
+    ("tokens/", "historical connection credentials"),
+    ("REMOTE_AGENTS_FILE", "historical connections"),
+    ("remote::token", "the historical connection resolver"),
+    ("resolve_token_ref", "the historical connection resolver"),
+    ("save_remote_connect", "the historical connection writer"),
+    ("save_remote_agents", "the historical connection writer"),
+    (
+        "write_remote_agent_token",
+        "the historical connection credential writer",
+    ),
     ("remember_live_source", "the live-source.json writer (I9)"),
     (
         "hold_source(",
@@ -300,7 +312,7 @@ fn functions(code: &str) -> Vec<(&str, usize, &str)> {
 
 fn violations(path: &Path, code: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for (token, what) in FORBIDDEN {
+    for &(token, what) in FORBIDDEN {
         for (number, line) in code.lines().enumerate() {
             if line.contains(token) {
                 found.push(format!("{}:{}: {what}", path.display(), number + 1));
@@ -345,6 +357,10 @@ fn the_scan_catches_every_form_and_skips_comments_and_tests() {
     let caught = |text: &str| violations(path, &production(text));
     for probe in [
         "fn a(s: &S) { s.edit_settings(|_| {}); }",
+        "use gitterm_core::remote::token;",
+        "fn a() { save_remote_connect(draft); }",
+        "fn a() { let _path = \"tokens/mini.token\"; }",
+
         "fn a(s: &S) { DesktopStore::edit_settings(s, |_| {}); }",
         "fn a(s: &S) { gitterm_core::desktop_store::DesktopStore::save_settings(s); }",
         "fn a(r: &Path) { let _ = DesktopStore::open(r); }",
@@ -401,15 +417,104 @@ fn live_desktop_store_always_has_the_device_shard() {
     assert_eq!(calls, 1, "one Live desktop store construction");
 }
 
-/// The cutover is on: this build names handoffs D and P.
+/// The cutover is on for D, P and N.
 #[test]
-fn client_names_d_and_p() {
+fn client_names_d_p_and_n() {
     use gitterm_core::stage4;
     assert_eq!(
         stage4::CLIENT_STORES,
         [
             stage4::HANDOFF_DESKTOP_SETTINGS,
-            stage4::HANDOFF_PRESENTATION
+            stage4::HANDOFF_PRESENTATION,
+            stage4::HANDOFF_CONNECTIONS
         ]
+    );
+}
+
+// Keep the relay's policy tied to the metadata keys the handlers consume.
+// Whitespace and comments are ignored. A key has to be a registry constant,
+// even if an inline literal happens to have the same value.
+fn unregistered_metadata_reads(source: &str, registered: &[&str]) -> Vec<String> {
+    let text: String = production(source)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    let mut unknown = Vec::new();
+    for receiver in ["metadata().", "metadata.", "headers()."] {
+        for method in ["get(", "get_all(", "contains_key("] {
+            for (_, after) in text
+                .match_indices(&format!("{receiver}{method}"))
+                .map(|(at, prefix)| (at, &text[at + prefix.len()..]))
+            {
+                let arg = after.split(')').next().unwrap();
+                if arg.is_empty() {
+                    continue;
+                }
+                let key = arg.rsplit("::").next().unwrap();
+                if !registered.contains(&key) {
+                    unknown.push(arg.to_owned());
+                }
+            }
+        }
+    }
+    unknown
+}
+
+#[test]
+fn relay_allowlist_derived() {
+    use gitterm_core::remote::metadata::{FORWARD, STRIP};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let registry =
+        std::fs::read_to_string(root.join("crates/gitterm-core/src/remote/metadata.rs")).unwrap();
+    let mut registered: Vec<_> = registry
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.strip_prefix("pub const ")?.split_once(": &str = \"")?;
+            let value = value.strip_suffix("\";")?;
+            assert_eq!(
+                usize::from(FORWARD.contains(&value)) + usize::from(STRIP.contains(&value)),
+                1,
+                "{name}"
+            );
+            Some(name)
+        })
+        .collect();
+    // These public aliases preserve the catalog, phone and Stage 4 APIs.
+    registered.extend(["REQUEST_CAPABILITY", "CAPABILITIES_HEADER"]);
+    let mut paths = vec![
+        root.join("src/agentd"),
+        root.join("crates/gitterm-core/src/remote"),
+    ];
+    let mut unknown = Vec::new();
+    while let Some(path) = paths.pop() {
+        if path.is_dir() {
+            paths.extend(
+                std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("tests.rs")
+        {
+            let source = std::fs::read_to_string(&path).unwrap();
+            for key in unregistered_metadata_reads(&source, &registered) {
+                unknown.push(format!("{}: {key}", path.display()));
+            }
+        }
+    }
+    assert!(
+        unknown.is_empty(),
+        "metadata is missing relay policy: {unknown:?}"
+    );
+    assert_eq!(
+        unregistered_metadata_reads(
+            "fn f(request: R) { request.metadata()\n.get(UNREGISTERED); request.metadata().contains_key(\"new-key\"); }",
+            &registered,
+        ),
+        ["UNREGISTERED", "\"new-key\""]
     );
 }

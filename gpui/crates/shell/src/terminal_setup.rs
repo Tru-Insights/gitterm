@@ -34,9 +34,7 @@ pub fn standalone_terminal(mode: crate::launch::LaunchMode) -> Result<AgentTermi
     Ok(AgentTerminal {
         backend: Box::new(move || {
             let config = configured_terminal_agent(mode)?;
-            Ok(crate::remote_client::PreviewSourceHost::backend_local(
-                config,
-            ))
+            crate::local_agent::local_backend(config)
         }),
         source,
     })
@@ -193,9 +191,7 @@ pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal 
                 #[cfg(test)]
                 None => return Err("Local agent unavailable".into()),
             };
-            Ok(crate::remote_client::PreviewSourceHost::backend_local(
-                config,
-            ))
+            crate::local_agent::local_backend(config)
         }),
         source,
     }
@@ -204,14 +200,10 @@ pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal 
 pub(crate) fn remote_pty(
     source: AgentTerminalSource,
     config: gitterm_core::remote::config::RemoteAgentConfig,
+    client: std::sync::Arc<dyn crate::remote_client::RemoteClient>,
 ) -> AgentTerminal {
-    use gitterm_core::remote::source::SourceHost;
     AgentTerminal {
-        backend: Box::new(move || {
-            Ok(crate::remote_client::PreviewSourceHost::backend(
-                config.into(),
-            ))
-        }),
+        backend: Box::new(move || client.backend(&config)),
         source,
     }
 }

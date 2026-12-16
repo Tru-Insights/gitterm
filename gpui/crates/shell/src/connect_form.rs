@@ -13,97 +13,9 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 
+use crate::stage4_live::Stage4Live;
 use crate::theme::Palette;
-use gitterm_core::remote::{
-    config::RemoteAgentConfig,
-    connect::{ConnectDraft, save_remote_connect},
-    state::Identity,
-};
-use std::sync::{Arc, Condvar, Mutex};
-
-/// Installed only after Live admission, while the host retains its root lease.
-#[derive(Clone)]
-pub(crate) struct LiveConnectRoot {
-    _lease: Arc<gitterm_core::state_lock::StateLock>,
-    source: std::path::PathBuf,
-    queue: Arc<(Mutex<SaveQueue>, Condvar)>,
-    serial: Arc<Mutex<()>>,
-}
-#[derive(Default)]
-struct SaveQueue {
-    closed: bool,
-    pending: usize,
-}
-
-/// Admission happens on submit, before the background executor can queue it.
-struct ConnectSave(LiveConnectRoot);
-impl Drop for ConnectSave {
-    fn drop(&mut self) {
-        let (state, drained) = &*self.0.queue;
-        if let Ok(mut state) = crate::lock(state, "Complete remote connection save") {
-            state.pending -= 1;
-        }
-        drained.notify_all();
-    }
-}
-impl ConnectSave {
-    fn save(
-        self,
-        known: &[RemoteAgentConfig],
-        draft: ConnectDraft<'_>,
-    ) -> Result<RemoteAgentConfig, String> {
-        let _serial = crate::lock(&self.0.serial, "Save remote connection")?;
-        save_remote_connect(self.0.root(), known, draft)
-    }
-}
-impl gpui::Global for LiveConnectRoot {}
-impl LiveConnectRoot {
-    #[cfg(test)]
-    pub(crate) fn new(lease: Arc<gitterm_core::state_lock::StateLock>) -> Self {
-        let source = lease.root().to_path_buf();
-        Self::with_source(lease, source)
-    }
-
-    pub(crate) fn with_source(
-        lease: Arc<gitterm_core::state_lock::StateLock>,
-        source: std::path::PathBuf,
-    ) -> Self {
-        Self {
-            _lease: lease,
-            source,
-            queue: Arc::new((Mutex::new(SaveQueue::default()), Condvar::new())),
-            serial: Arc::new(Mutex::new(())),
-        }
-    }
-    pub(crate) fn root(&self) -> &std::path::Path {
-        &self.source
-    }
-    pub(crate) fn close(&self) -> Result<(), String> {
-        let (state, drained) = &*self.queue;
-        let mut state = crate::lock(state, "Close remote connection saves")?;
-        state.closed = true;
-        // Disk writes finish without needing a UI completion to run.
-        while state.pending != 0 {
-            state = match drained.wait(state) {
-                Ok(state) => state,
-                Err(error) => {
-                    let error = format!("Wait for remote connection saves: {error}");
-                    eprintln!("{error}");
-                    return Err(error);
-                }
-            };
-        }
-        Ok(())
-    }
-    fn admit(&self) -> Result<ConnectSave, String> {
-        let mut state = crate::lock(&self.queue.0, "Admit remote connection save")?;
-        if state.closed {
-            return Err("Remote connection save refused: GitTerm is shutting down".into());
-        }
-        state.pending += 1;
-        Ok(ConnectSave(self.clone()))
-    }
-}
+use gitterm_core::remote::{config::RemoteAgentConfig, state::Identity};
 
 pub const CONNECT_UNAVAILABLE: &str = "Connect · not available in preview";
 
@@ -122,7 +34,7 @@ pub struct ConnectForm {
     endpoint: Entity<InputState>,
     token: Entity<InputState>,
     status: Option<String>,
-    live: Option<(LiveConnectRoot, Vec<RemoteAgentConfig>)>,
+    live: Option<Stage4Live>,
     saved: Option<Identity>,
     saving: bool,
     attempt: u64,
@@ -182,8 +94,8 @@ impl ConnectForm {
         self.status.as_deref()
     }
 
-    pub(crate) fn enable_live(&mut self, root: LiveConnectRoot, known: Vec<RemoteAgentConfig>) {
-        self.live = Some((root, known));
+    pub(crate) fn enable_live(&mut self, live: Stage4Live) {
+        self.live = Some(live);
     }
 
     pub(crate) fn is_saving(&self) -> bool {
@@ -209,7 +121,7 @@ impl ConnectForm {
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        let Some((root, known)) = self.live.clone() else {
+        let Some(live) = self.live.clone() else {
             self.status = Some(CONNECT_UNAVAILABLE.into());
             cx.notify();
             return;
@@ -217,14 +129,6 @@ impl ConnectForm {
         if self.saving {
             return;
         }
-        let save = match root.admit() {
-            Ok(save) => save,
-            Err(error) => {
-                self.status = Some(error);
-                cx.notify();
-                return;
-            }
-        };
         let name = self.name.read(cx).value().to_string();
         let endpoint = self.endpoint.read(cx).value().to_string();
         let token = self.token.read(cx).value().to_string();
@@ -232,19 +136,9 @@ impl ConnectForm {
         self.saving = true;
         self.attempt += 1;
         self.saved_token = token.clone();
-        // Schedule disk work before returning to the UI: quit may drain before
-        // the foreground completion task gets its first poll.
-        let write = cx.background_executor().spawn(async move {
-            save.save(
-                &known,
-                ConnectDraft {
-                    name: &name,
-                    endpoint: &endpoint,
-                    token: &token,
-                    saved: saved.as_ref(),
-                },
-            )
-        });
+        let write = cx
+            .background_executor()
+            .spawn(async move { live.save_connection(name, endpoint, token, saved) });
         cx.spawn(async move |form, cx| {
             let result = write.await;
             _ = form.update(cx, |form, cx| {
@@ -337,19 +231,12 @@ impl Render for ConnectForm {
             .text_color(rgb(p.text))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(div().text_size(px(14.)).child("Connect Remote Host"))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(p.muted))
-                    .child("Adds a gitterm-v6-agent host to remote-agents.json"),
-            )
             .child(div().h(px(8.)))
             .child(field("Name", "connect-form-name", &self.name))
             .child(field("Endpoint", "connect-form-endpoint", &self.endpoint))
             .child(field("Token", "connect-form-token", &self.token))
             .child(div().text_size(px(10.)).text_color(rgb(p.muted)).child(
-                "Stored in ~/.config/gitterm-v6/tokens/. Or paste a ref: \
-                         env:VAR, file:~/path, keychain:service/account",
+                "This Mac's agent keeps the token. You can also enter a file: or keychain: reference.",
             ))
             .child(div().h(px(4.)))
             .child(
@@ -433,115 +320,13 @@ impl Render for ConnectForm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitterm_core::remote::{
-        config::REMOTE_AGENTS_FILE,
-        connect::{IDENTITY_CHANGED, MALFORMED, REQUIRED, load_remote_agents},
-    };
     use gpui::TestAppContext;
 
-    #[test]
-    fn poisoned_connect_queue_drain_reports_failure() {
-        let root = tempfile::tempdir().unwrap();
-        let writer = LiveConnectRoot::new(Arc::new(
-            gitterm_core::state_lock::StateLock::acquire(root.path()).unwrap(),
-        ));
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _held = writer.queue.0.lock().unwrap();
-            panic!("fixture interrupted save queue");
-        }));
-        assert!(
-            writer
-                .close()
-                .unwrap_err()
-                .contains("Close remote connection saves")
-        );
-        assert!(writer.admit().is_err());
-    }
-
-    #[test]
-    fn live_writer_keeps_the_lease_and_refuses_writes_after_shutdown_drain() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("v6");
-        let lease = Arc::new(gitterm_core::state_lock::StateLock::acquire(&root).unwrap());
-        let writer = LiveConnectRoot::new(lease.clone());
-        drop(lease);
-        assert!(gitterm_core::state_lock::StateLock::acquire(&root).is_err());
-        let queued = writer.clone();
-        writer.close().unwrap();
-        let error = queued.admit().map(drop).unwrap_err();
-        assert!(error.contains("shutting down"));
-        assert!(!root.join(REMOTE_AGENTS_FILE).exists());
-        assert!(!root.join("tokens").exists());
-        drop(writer);
-        drop(queued);
-        assert!(gitterm_core::state_lock::StateLock::acquire(&root).is_ok());
-    }
-
-    #[test]
-    fn shutdown_drains_submitted_saves_waiting_for_the_writer() {
-        let temp = tempfile::tempdir_in("/private/tmp").unwrap();
-        let root = temp.path().join("v6");
-        let writer = LiveConnectRoot::new(Arc::new(
-            gitterm_core::state_lock::StateLock::acquire(&root).unwrap(),
-        ));
-        let first = writer.admit().unwrap();
-        let second = writer.admit().unwrap();
-        let serial = writer.serial.lock().unwrap();
-        let run = |save: ConnectSave, name: &'static str| {
-            std::thread::spawn(move || {
-                save.save(
-                    &[],
-                    ConnectDraft {
-                        name,
-                        endpoint: "127.0.0.1:9",
-                        token: "synthetic-token",
-                        saved: None,
-                    },
-                )
-            })
-        };
-        let first = run(first, "First");
-        let second = run(second, "Second");
-        let closing = writer.clone();
-        let (done, drained) = std::sync::mpsc::channel();
-        let close = std::thread::spawn(move || {
-            closing.close().unwrap();
-            done.send(()).unwrap();
-        });
-        while !writer.queue.0.lock().unwrap().closed {
-            std::thread::yield_now();
-        }
-        assert!(writer.admit().is_err());
-        assert!(
-            drained.try_recv().is_err(),
-            "drain returned before queued writes"
-        );
-        drop(serial);
-        first.join().unwrap().unwrap();
-        second.join().unwrap().unwrap();
-        close.join().unwrap();
-        drained.recv().unwrap();
-        let agents = load_remote_agents(&root).unwrap();
-        assert_eq!(agents.remote_agents.len(), 2);
-        for id in ["first", "second"] {
-            assert!(agents.remote_agents.iter().any(|agent| agent.id == id));
-            assert_eq!(
-                std::fs::read(root.join(format!("tokens/{id}.token"))).unwrap(),
-                b"synthetic-token\n"
-            );
-        }
-    }
-
-    // No native window or network: GPUI's in-memory test platform.
     #[gpui::test]
-    fn live_connect_round_trip_validation_redaction_and_preview_gate(cx: &mut TestAppContext) {
+    fn preview_submit_is_disabled_and_connection_failure_is_redacted(cx: &mut TestAppContext) {
         let _test_app = crate::test_app::Cleanup::new(cx);
-        cx.background_executor.allow_parking();
         cx.update(gpui_component::init);
-        let temp = tempfile::tempdir_in("/private/tmp").unwrap();
-        let root = temp.path().join("v6");
         let (form, cx) = cx.add_window_view(ConnectForm::new);
-        // The same submit, even with complete credentials, cannot write in Preview.
         cx.update(|window, cx| {
             form.update(cx, |form, cx| {
                 form.name
@@ -554,97 +339,13 @@ mod tests {
                 });
                 form.submit(cx);
                 assert_eq!(form.status(), Some(CONNECT_UNAVAILABLE));
-            });
-        });
-        cx.run_until_parked();
-        assert!(!root.exists());
-        cx.update(|_, cx| {
-            form.update(cx, |form, cx| {
-                form.enable_live(
-                    LiveConnectRoot::new(Arc::new(
-                        gitterm_core::state_lock::StateLock::acquire(&root).unwrap(),
-                    )),
-                    vec![],
-                );
-                form.submit(cx);
-            })
-        });
-        cx.run_until_parked();
-        let agents = load_remote_agents(&root).unwrap();
-        assert_eq!(agents.remote_agents.len(), 1);
-        assert_eq!(agents.remote_agents[0].id, "mac-mini");
-        assert_eq!(
-            agents.remote_agents[0].endpoint,
-            "http://fixture.invalid:7777"
-        );
-        cx.read(|cx| assert_eq!(form.read(cx).status(), Some("Connecting…")));
-        let before = std::fs::read(root.join(REMOTE_AGENTS_FILE)).unwrap();
-        // Iced saves a second entry, and the GPUI form preserves it on retry.
-        save_remote_connect(
-            &root,
-            &[],
-            ConnectDraft {
-                name: "Other",
-                endpoint: "other.invalid:7777",
-                token: "env:SYNTHETIC_TOKEN",
-                saved: None,
-            },
-        )
-        .unwrap();
-        cx.update(|_, cx| form.update(cx, |form, cx| form.submit(cx)));
-        cx.run_until_parked();
-        assert_eq!(load_remote_agents(&root).unwrap().remote_agents.len(), 2);
-        cx.update(|window, cx| {
-            form.update(cx, |form, cx| {
+                form.saved_token = "synthetic-connect-secret".into();
                 form.connection_failed("synthetic-connect-secret rejected", cx);
                 assert_eq!(
                     form.status(),
                     Some("Connection failed: [redacted] rejected")
                 );
-                form.endpoint.update(cx, |input, cx| {
-                    input.set_value("changed.invalid:7777", window, cx)
-                });
-                form.submit(cx);
-            })
+            });
         });
-        cx.run_until_parked();
-        cx.read(|cx| assert_eq!(form.read(cx).status(), Some(IDENTITY_CHANGED)));
-        std::fs::write(root.join(REMOTE_AGENTS_FILE), "{").unwrap();
-        cx.update(|window, cx| {
-            form.update(cx, |form, cx| {
-                form.name
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                form.submit(cx);
-            })
-        });
-        cx.run_until_parked();
-        cx.read(|cx| assert_eq!(form.read(cx).status(), Some(REQUIRED)));
-        cx.update(|window, cx| {
-            form.update(cx, |form, cx| {
-                form.name
-                    .update(cx, |input, cx| input.set_value("Mac mini", window, cx));
-                form.submit(cx);
-            })
-        });
-        cx.run_until_parked();
-        cx.read(|cx| assert_eq!(form.read(cx).status(), Some(MALFORMED)));
-        assert_eq!(std::fs::read(root.join(REMOTE_AGENTS_FILE)).unwrap(), b"{");
-        assert!(
-            !String::from_utf8(before)
-                .unwrap()
-                .contains("synthetic-connect-secret")
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(root.join("tokens/mac-mini.token"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
     }
 }

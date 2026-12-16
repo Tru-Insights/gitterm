@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, ensure};
 use gitterm_core::{
     chat::runtime::RuntimeEvent,
     remote::{
-        config::{RemoteAgentAuthConfig, RemoteAgentConfig},
+        client::{RemoteAgentBackend, RemoteAgentClientConfig, RemoteAgentClientError},
         preview_chat::{MAX_BOOTSTRAP_LINE, PreviewEndpoint, PreviewStartup, PreviewTools},
     },
 };
@@ -75,32 +75,36 @@ async fn launch_with_agent(
         .await
         .context("Preview agent stopped before readiness")??;
     let config = super::live_config(cwd, &Default::default(), Vec::new(), false);
-    let agent = RemoteAgentConfig {
-        id: endpoint.workspace_uid.clone(),
-        name: "Claude Preview agent".into(),
-        endpoint: format!("http://{}", endpoint.addr),
-        auth: RemoteAgentAuthConfig::Token {
-            token_ref: format!("file:{}", endpoint.token_file.display()),
+    let backend = RemoteAgentBackend::new(
+        RemoteAgentClientConfig {
+            remote_id: endpoint.workspace_uid.clone(),
+            name: "Claude Preview agent".into(),
+            endpoint: format!("http://{}", endpoint.addr),
+            token_ref: endpoint.token_file.to_string_lossy().into_owned(),
         },
-        shell_command: None,
-        session_commands: Default::default(),
-    };
-    use crate::remote_client::RemoteClient as _;
-    let (session, mut events) = crate::remote_client::AgentClient
-        .local_chat_runtime(
-            &agent,
-            config,
-            crate::local_agent::Start {
-                workspace: "Preview".into(),
-                workspace_uid: Some(endpoint.workspace_uid),
-                session_uid: uid,
-                persist: true,
-                gitterm_tools: false,
-                allowed_tools: vec![],
-            },
-            None,
-        )
-        .map_err(anyhow::Error::msg)?;
+        |path| {
+            std::fs::read_to_string(path)
+                .map(|value| value.trim().to_owned())
+                .map_err(|_| {
+                    RemoteAgentClientError::new("Claude Preview agent credential is unavailable")
+                })
+        },
+        env!("CARGO_PKG_VERSION"),
+    );
+    let (session, mut events) = crate::remote_client::local_chat_with_backend(
+        backend,
+        config,
+        crate::local_agent::Start {
+            workspace: "Preview".into(),
+            workspace_uid: Some(endpoint.workspace_uid),
+            session_uid: uid,
+            persist: true,
+            gitterm_tools: false,
+            allowed_tools: vec![],
+        },
+        None,
+    )
+    .map_err(anyhow::Error::msg)?;
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("preview-chat-events".into())

@@ -57,7 +57,7 @@ pub const LOCAL_OWNER_LISTENER_CAPABILITY: &str = "local_owner_listener";
 /// An older agent sends neither this nor `LOCAL_OWNER_LISTENER_CAPABILITY`.
 pub const DESKTOP_IDENTITY_UNAVAILABLE_CAPABILITY: &str = "desktop_identity_unavailable";
 /// gRPC metadata carrying a device proof: `<device id>:<base64url secret>`.
-pub const DEVICE_METADATA: &str = "x-gitterm-device";
+pub use super::metadata::DEVICE_METADATA;
 /// Desktop device secrets are 256 random bits.
 pub const DEVICE_SECRET_BYTES: usize = 32;
 
@@ -524,13 +524,35 @@ pub async fn channel(
     owner_token: String,
     expected_installation: Option<String>,
 ) -> Result<tonic::transport::Channel, tonic::transport::Error> {
-    let connector = Connector {
-        address,
-        owner_token: Arc::new(owner_token),
-        expected_installation: expected_installation.map(Arc::new),
-    };
+    owner_endpoint()
+        .connect_with_connector(Connector {
+            address,
+            owner_token: Arc::new(owner_token),
+            expected_installation: expected_installation.map(Arc::new),
+            root: None,
+        })
+        .await
+}
+
+fn owner_endpoint() -> tonic::transport::Endpoint {
+    use super::metadata::{RELAY_CONNECTION_WINDOW, RELAY_STREAM_WINDOW};
     tonic::transport::Endpoint::from_static("http://gitterm-agent.local")
-        .connect_with_connector(connector)
+        .initial_connection_window_size(RELAY_CONNECTION_WINDOW)
+        .initial_stream_window_size(RELAY_STREAM_WINDOW)
+}
+
+/// Resolve the published listener again on every new transport connection.
+pub(super) async fn channel_at_root(
+    root: &std::path::Path,
+    expected_installation: Option<String>,
+) -> Result<tonic::transport::Channel, tonic::transport::Error> {
+    owner_endpoint()
+        .connect_with_connector(Connector {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            owner_token: Arc::new(String::new()),
+            expected_installation: expected_installation.map(Arc::new),
+            root: Some(Arc::new(root.to_path_buf())),
+        })
         .await
 }
 
@@ -539,6 +561,7 @@ struct Connector {
     address: SocketAddr,
     owner_token: Arc<String>,
     expected_installation: Option<Arc<String>>,
+    root: Option<Arc<std::path::PathBuf>>,
 }
 
 impl tonic::codegen::Service<tonic::codegen::http::Uri> for Connector {
@@ -558,9 +581,21 @@ impl tonic::codegen::Service<tonic::codegen::http::Uri> for Connector {
     fn call(&mut self, _uri: tonic::codegen::http::Uri) -> Self::Future {
         let this = self.clone();
         Box::pin(async move {
+            let agent = match this.root {
+                Some(root) => tokio::task::spawn_blocking(move || {
+                    super::stage4_client::LocalAgent::read(&root)
+                })
+                .await
+                .map_err(|_| fail("read the local owner address"))?
+                .map_err(|_| fail("read the local owner address"))?,
+                None => super::stage4_client::LocalAgent::new(
+                    this.address,
+                    this.owner_token.as_str().to_owned(),
+                ),
+            };
             let (stream, _) = connect(
-                this.address,
-                &this.owner_token,
+                agent.address,
+                agent.token(),
                 this.expected_installation.as_deref().map(String::as_str),
             )
             .await?;

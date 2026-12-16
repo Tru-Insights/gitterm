@@ -1,7 +1,11 @@
-//! Shared desktop connect-form persistence. Call on a blocking executor; the
-//! desktop host owns the V6 root lease. Draft credentials never implement Debug.
+//! Connect-form validation and stable connection IDs.
+//!
+//! The old file writer is built only into the historical contract tests.
+
+#[cfg(test)]
 use std::{fs, io::Write as _, path::Path};
 
+#[cfg(test)]
 use super::{
     config::{RemoteAgentAuthConfig, RemoteAgentConfig, RemoteAgentsFile, REMOTE_AGENTS_FILE},
     state::Identity,
@@ -12,9 +16,11 @@ pub const INVALID_ENDPOINT: &str =
     "Endpoint must be an http:// or https:// URL without credentials, query, or fragment";
 pub const IDENTITY_CHANGED: &str =
     "Remote agent identity changed; close this form and connect the host again";
+#[cfg(test)]
 pub const MALFORMED: &str =
     "Could not read remote-agents.json: invalid JSON; existing file was preserved";
 
+#[cfg(test)]
 pub struct ConnectDraft<'a> {
     pub name: &'a str,
     pub endpoint: &'a str,
@@ -44,6 +50,7 @@ pub fn remote_agent_id_slug(name: &str) -> String {
 }
 
 /// Update only fields edited by the form; retain hand-maintained commands.
+#[cfg(test)]
 pub fn upsert_remote_agent_config(
     definitions: &mut Vec<RemoteAgentConfig>,
     agent: RemoteAgentConfig,
@@ -61,6 +68,7 @@ pub fn upsert_remote_agent_config(
 }
 
 /// Errors deliberately exclude parser input, endpoints and credential values.
+#[cfg(test)]
 pub fn load_remote_agents(root: &Path) -> Result<RemoteAgentsFile, String> {
     match fs::read(root.join(REMOTE_AGENTS_FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| MALFORMED.into()),
@@ -76,6 +84,7 @@ pub fn load_remote_agents(root: &Path) -> Result<RemoteAgentsFile, String> {
 
 /// Iced's field order, normalization, collision suffixes, token references and
 /// pretty JSON, shared by both desktop forms. Refuse bad data before any write.
+#[cfg(test)]
 pub fn save_remote_connect(
     root: &Path,
     known: &[RemoteAgentConfig],
@@ -157,6 +166,7 @@ pub fn save_remote_connect(
 
 /// Also used by Iced's ordinary catalog/shutdown save, so a later save cannot
 /// undo the connect form's refusal to overwrite a malformed document.
+#[cfg(test)]
 pub fn save_remote_agents(root: &Path, file: &RemoteAgentsFile) -> Result<(), String> {
     load_remote_agents(root)?;
     fs::create_dir_all(root)
@@ -167,6 +177,7 @@ pub fn save_remote_agents(root: &Path, file: &RemoteAgentsFile) -> Result<(), St
         .map_err(|error| format!("Could not save remote-agents.json: {error}"))
 }
 
+#[cfg(test)]
 fn write_remote_agent_token(root: &Path, id: &str, token: &str) -> std::io::Result<String> {
     let dir = root.join("tokens");
     fs::create_dir_all(&dir)?;

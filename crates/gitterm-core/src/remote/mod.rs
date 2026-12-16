@@ -6,11 +6,14 @@ pub mod client;
 pub mod config;
 #[cfg(feature = "runtime")]
 pub mod connect;
+#[cfg(feature = "runtime")]
+pub mod connection_snapshot;
 pub mod folders;
 #[cfg(feature = "runtime")]
 pub mod launch;
 #[cfg(feature = "runtime")]
 pub mod local_owner;
+pub mod metadata;
 pub mod phone_panel;
 #[cfg(all(feature = "runtime", unix))]
 pub mod preview_chat;
@@ -23,7 +26,7 @@ pub mod ssh_sessions;
 #[cfg(feature = "runtime")]
 pub mod stage4_client;
 pub mod state;
-#[cfg(feature = "runtime")]
+#[cfg(any(all(test, feature = "runtime"), feature = "agent-connection-secrets"))]
 pub mod token;
 
 #[cfg(any(feature = "agent-host", all(test, feature = "runtime")))]

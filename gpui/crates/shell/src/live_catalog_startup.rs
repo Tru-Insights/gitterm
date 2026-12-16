@@ -36,18 +36,14 @@ fn connect(source: &Path, activate: bool, last_saved: bool) -> Result<Prepared, 
         .build()
         .map_err(|error| failure(format!("Start the workspace connection: {error}")))?;
     runtime.block_on(async {
+        let backend = crate::local_agent::local_backend(agent).map_err(failure)?;
         let handshake = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::remote_client::PreviewSourceHost::backend_local(agent.clone()).handshake_from_local_desktop(),
+            backend.handshake_from_local_desktop(),
         )
         .await
         .map_err(|_| failure("This Mac's agent did not answer. Start or update it, then retry.".into()))?
         .map_err(|error| failure(error.to_string()))?;
-        let backend = crate::local_agent::workspace_catalog_owner(
-            agent,
-            &home.join(".config/gitterm-v6-agent"),
-            &handshake,
-        ).map_err(failure)?;
         let notice = if handshake.capabilities.iter().any(|cap| cap == LEGACY_WRITER_PRESENT) {
             Some("The older GitTerm still holds the historical workspace lock. Quit it normally.".into())
         } else if handshake.capabilities.iter().any(|cap| cap == SOURCE_CHANGED) {

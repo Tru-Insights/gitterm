@@ -11,9 +11,7 @@ use crate::{
     remote::{
         catalog::{DesktopTab, Mutation, CATALOG_TAB_ID},
         client::RemoteAgentBackend,
-        config::{
-            configured_remote_agents, RemoteAgentsFile, WorkspaceLocationConfig, REMOTE_AGENTS_FILE,
-        },
+        config::WorkspaceLocationConfig,
     },
     settings::WorkspaceColor,
     stage4_settings::DeviceShard,
@@ -524,12 +522,7 @@ impl DeviceViews {
         Ok(())
     }
 
-    pub(super) fn commit_host_edits(
-        &self,
-        root: &Path,
-        previous: &WorkspacesFile,
-        preferred: &mut WorkspacesFile,
-    ) -> Result<(), String> {
+    pub(super) fn commit_host_edits(&self, preferred: &mut WorkspacesFile) -> Result<(), String> {
         let known: HashMap<_, _> = self
             .rows
             .iter()
@@ -613,31 +606,18 @@ impl DeviceViews {
         if work.is_empty() {
             return Ok(());
         }
-        let path = root.join(REMOTE_AGENTS_FILE);
-        let definitions: Option<RemoteAgentsFile> = match std::fs::read(&path) {
-            Ok(bytes) => {
-                Some(serde_json::from_slice(&bytes).map_err(|error| {
-                    format!("Read host connections {}: {error}", path.display())
-                })?)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(format!("Read host connections {}: {error}", path.display())),
+        let Backing::Shard(shard) = &self.backing else {
+            return Err("Workspace host connection relay is unavailable".into());
         };
-        let definitions = configured_remote_agents(definitions, &previous.remote_agents);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("Start host workspace update: {error}"))?;
         for (key, upsert, remove, fields) in work {
-            let host = definitions
-                .iter()
-                .find(|host| host.id == key.host)
+            let backend = shard
+                .connection_backend(&key.host)
                 .ok_or_else(|| format!("Workspace host {} is unavailable", key.host))?;
-            let backend = RemoteAgentBackend::new(
-                host.clone().into(),
-                crate::remote::token::resolve_token_ref,
-                env!("CARGO_PKG_VERSION"),
-            );
+            let host_name = &backend.config().name;
             runtime.block_on(async {
                 tokio::time::timeout(std::time::Duration::from_secs(15), async {
                     let (catalog, mut revision, rows) = backend
@@ -675,8 +655,8 @@ impl DeviceViews {
                     Ok::<_, crate::remote::client::RemoteAgentClientError>(())
                 })
                 .await
-                .map_err(|_| format!("Save workspace on {} timed out", host.name))?
-                .map_err(|error| format!("Save workspace on {}: {error}", host.name))
+                .map_err(|_| format!("Save workspace on {} timed out", host_name))?
+                .map_err(|error| format!("Save workspace on {host_name}: {error}"))
             })?;
         }
         Ok(())
@@ -786,13 +766,10 @@ fn completing_a_remote_workspace_only_persists_the_device_view() {
         root: "/fixture".into(),
     });
     views.commit(views.prepare(&presented).unwrap()).unwrap();
-    let previous = presented.clone();
     presented.workspaces[0].active = false;
     presented.workspaces[0].done_at = Some("2026-12-01T00:00:00Z".into());
     // No host is configured. Done must succeed without a host edit.
-    views
-        .commit_host_edits(root.path(), &previous, &mut presented)
-        .unwrap();
+    views.commit_host_edits(&mut presented).unwrap();
     views.commit(views.prepare(&presented).unwrap()).unwrap();
     let reopened = DeviceViews::open(root.path()).unwrap();
     let reopened = reopened.project(WorkspacesFile::default(), None);

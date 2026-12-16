@@ -1,7 +1,5 @@
-//! Remote machine access: configured remotes come from Iced's config,
-//! and every agent call goes through
-//! `RemoteClient`, which the real app backs with core's agent client and
-//! token lookup, the same calls Iced makes. Tests install a fake.
+//! Remote machines use the local agent's connection relay. Tests supply
+//! isolated backends or implement the same RemoteClient interface.
 
 pub(crate) mod source;
 
@@ -9,14 +7,12 @@ pub use crate::remote_catalog::Event as WorkspaceCatalogEvent;
 
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gitterm_core::{
     chats::ChatIndexEntry,
     remote::{
-        client::{RemoteAgentBackend, RemoteAgentClientConfig, RemoteAgentHandshake},
-        config::{
-            REMOTE_AGENTS_FILE, RemoteAgentConfig, RemoteAgentsFile, configured_remote_agents,
-        },
+        client::{RemoteAgentBackend, RemoteAgentHandshake},
+        config::RemoteAgentConfig,
         phone_panel::{PairedPhoneInfo, PhonePairing},
         source::{SourceDirListing, SourceHost, SourcePath, WorkspaceSource},
         ssh_sessions::{RemoteHostConfig, RemoteSessionsSnapshot},
@@ -28,6 +24,13 @@ pub type RunningChatList = Vec<(String, String)>;
 
 /// Blocking calls, run on the background executor. Errors are user-facing.
 pub trait RemoteClient: Send + Sync {
+    fn backend(&self, _remote: &RemoteAgentConfig) -> Result<RemoteAgentBackend, String> {
+        #[cfg(test)]
+        return Ok(fixture_backend(_remote.clone()));
+        #[cfg(not(test))]
+        Err("Connection relay unavailable".into())
+    }
+
     fn handshake(&self, remote: &RemoteAgentConfig) -> Result<RemoteAgentHandshake, String>;
     fn list_workspaces(
         &self,
@@ -301,26 +304,28 @@ impl RunningChats {
 /// The agent workspace id Iced's folder picker lists through.
 const PICKER_WORKSPACE: &str = "workspace-picker";
 
-/// Core's agent client with core's token lookup.
-pub struct AgentClient;
+#[derive(Default)]
+pub struct AgentClient {
+    session: Option<gitterm_core::remote::stage4_client::Stage4Session>,
+}
+
+impl AgentClient {
+    pub(crate) fn for_app(cx: &gpui::App) -> Self {
+        Self {
+            session: cx
+                .try_global::<crate::stage4_live::Stage4Live>()
+                .and_then(crate::stage4_live::Stage4Live::agent_session),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PreviewSourceHost;
 
-impl PreviewSourceHost {
-    pub(crate) fn backend_local(agent: RemoteAgentConfig) -> RemoteAgentBackend {
-        <Self as SourceHost>::backend(agent.into())
-    }
-}
-
 impl SourceHost for PreviewSourceHost {
-    type ClientConfig = RemoteAgentClientConfig;
-    fn backend(config: Self::ClientConfig) -> RemoteAgentBackend {
-        RemoteAgentBackend::new(
-            config,
-            gitterm_core::remote::token::resolve_token_ref,
-            env!("CARGO_PKG_VERSION"),
-        )
+    type ClientConfig = RemoteAgentBackend;
+    fn backend(backend: Self::ClientConfig) -> RemoteAgentBackend {
+        backend
     }
     fn local_display_dir(_root: &Path, dir: &Path) -> String {
         format!("{}/", dir.display())
@@ -336,6 +341,20 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> Result<T, String
 }
 
 impl RemoteClient for AgentClient {
+    fn backend(&self, remote: &RemoteAgentConfig) -> Result<RemoteAgentBackend, String> {
+        let gitterm_core::remote::config::RemoteAgentAuthConfig::Token { token_ref } = &remote.auth;
+        if remote.id == crate::local_agent::LOCAL_AGENT_ID && token_ref.starts_with("file:") {
+            return crate::local_agent::local_backend(remote.clone());
+        }
+        if let Some(session) = &self.session {
+            return Ok(session.remote_backend(remote.clone()));
+        }
+        #[cfg(test)]
+        return Ok(fixture_backend(remote.clone()));
+        #[cfg(not(test))]
+        Err("This Mac's agent connection relay is unavailable".into())
+    }
+
     fn source_list(
         &self,
         source: &source::Spec,
@@ -344,7 +363,7 @@ impl RemoteClient for AgentClient {
     ) -> Result<SourceDirListing, String> {
         block_on(
             source
-                .workspace_source()
+                .workspace_source(self.backend(&source.remote)?)
                 .list_dir(0, SourcePath::Remote(dir), hidden),
         )
     }
@@ -353,16 +372,24 @@ impl RemoteClient for AgentClient {
         source: &source::Spec,
         path: String,
     ) -> Result<gitterm_core::content::source::SourceFileContent, String> {
-        block_on(source.workspace_source().read_file(
-            &SourcePath::Remote(path),
-            gitterm_core::content::MAX_INLINE_WEBVIEW_BYTES,
-        ))?
+        block_on(
+            source
+                .workspace_source(self.backend(&source.remote)?)
+                .read_file(
+                    &SourcePath::Remote(path),
+                    gitterm_core::content::MAX_INLINE_WEBVIEW_BYTES,
+                ),
+        )?
     }
     fn source_status(
         &self,
         source: &source::Spec,
     ) -> Result<gitterm_core::content::source::SourceGitStatus, String> {
-        block_on(source.workspace_source().git_status())?
+        block_on(
+            source
+                .workspace_source(self.backend(&source.remote)?)
+                .git_status(),
+        )?
     }
     fn source_diff(
         &self,
@@ -370,11 +397,15 @@ impl RemoteClient for AgentClient {
         path: String,
         staged: bool,
     ) -> Result<Vec<gitterm_core::git_diff::FileDiffLine>, String> {
-        block_on(source.workspace_source().git_diff(path, staged))?
+        block_on(
+            source
+                .workspace_source(self.backend(&source.remote)?)
+                .git_diff(path, staged),
+        )?
     }
 
     fn handshake(&self, remote: &RemoteAgentConfig) -> Result<RemoteAgentHandshake, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(backend.handshake())?.map_err(|error| error.to_string())
     }
     fn start_session(
@@ -383,7 +414,7 @@ impl RemoteClient for AgentClient {
         workspace: String,
         launch: gitterm_core::remote::launch::AgentSessionLaunch,
     ) -> Result<String, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(backend.start_session(
             workspace,
             launch.cwd,
@@ -402,7 +433,7 @@ impl RemoteClient for AgentClient {
         workspace_uid: String,
         launch: gitterm_core::remote::launch::AgentSessionLaunch,
     ) -> Result<String, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(backend.start_workspace_terminal(workspace_uid, launch))?
             .map(|session| session.session_id)
             .map_err(|error| error.to_string())
@@ -419,7 +450,7 @@ impl RemoteClient for AgentClient {
         ),
         String,
     > {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         Ok(match attach {
             Some(id) => gitterm_core::harness::remote_chat::attach_remote(backend, config, id),
             None => gitterm_core::harness::remote_chat::spawn_remote(backend, config),
@@ -439,7 +470,7 @@ impl RemoteClient for AgentClient {
         String,
     > {
         gitterm_core::harness::remote_chat::spawn_acp(
-            PreviewSourceHost::backend_local(remote.clone()),
+            self.backend(remote)?,
             start,
             move || persist.wait(),
             visible,
@@ -451,7 +482,7 @@ impl RemoteClient for AgentClient {
         session_uid: String,
         close_tab: bool,
     ) -> Result<(), String> {
-        let backend = PreviewSourceHost::backend_local(remote.clone());
+        let backend = self.backend(remote)?;
         block_on(backend.stop_acp_chat(session_uid, close_tab))?.map_err(|e| e.to_string())
     }
     fn local_chat_runtime(
@@ -467,19 +498,7 @@ impl RemoteClient for AgentClient {
         ),
         String,
     > {
-        let backend = PreviewSourceHost::backend_local(remote.clone());
-        let mut request =
-            gitterm_core::harness::remote_chat::RemoteClaudeChatStart::from_local_config(
-                &config,
-                start.workspace,
-                start.session_uid,
-                start.persist,
-                start.allowed_tools,
-            )?;
-        request.workspace_uid = start.workspace_uid;
-        Ok(gitterm_core::harness::remote_chat::spawn_local(
-            backend, config, request, attach,
-        ))
+        local_chat_with_backend(self.backend(remote)?, config, start, attach)
     }
     fn chat_history(
         &self,
@@ -494,7 +513,7 @@ impl RemoteClient for AgentClient {
         remote: &RemoteAgentConfig,
         id: &str,
     ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         let entries = block_on(backend.claude_chat_history(id.into()))?
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
@@ -504,7 +523,7 @@ impl RemoteClient for AgentClient {
         &self,
         remote: &RemoteAgentConfig,
     ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(async {
             let catalog = backend
                 .catalog_host_rows()
@@ -528,14 +547,14 @@ impl RemoteClient for AgentClient {
         &self,
         remote: &RemoteAgentConfig,
     ) -> Result<tokio::sync::mpsc::Receiver<WorkspaceCatalogEvent>, String> {
-        super::remote_catalog::subscribe(PreviewSourceHost::backend(remote.clone().into()))
+        super::remote_catalog::subscribe(self.backend(remote)?)
     }
     fn workspace_tabs(
         &self,
         remote: &RemoteAgentConfig,
         workspace_uids: Vec<String>,
     ) -> Result<Vec<gitterm_core::remote::catalog::DesktopTabs>, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(backend.catalog_desktop_tabs(workspace_uids))?
             .map(|(_, _, rows)| rows)
             .map_err(|error| error.to_string())
@@ -545,7 +564,7 @@ impl RemoteClient for AgentClient {
         remote: &RemoteAgentConfig,
         cwd: &Path,
     ) -> Result<String, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         let cwd = cwd
             .to_str()
             .ok_or("Host checkout path is not UTF-8")?
@@ -568,7 +587,7 @@ impl RemoteClient for AgentClient {
         workspace_uid: &str,
         cwd: &Path,
     ) -> Result<(), String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         let cwd = cwd
             .to_str()
             .ok_or("Host checkout path is not UTF-8")?
@@ -586,7 +605,7 @@ impl RemoteClient for AgentClient {
         })?
     }
     fn open_host_folder(&self, remote: &RemoteAgentConfig, dir: &Path) -> Result<String, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         let directory = dir
             .to_str()
             .ok_or("Host workspace path is not UTF-8")?
@@ -630,7 +649,7 @@ impl RemoteClient for AgentClient {
         remote: &RemoteAgentConfig,
         workspace: String,
     ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkerSummary>, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(async {
             backend
                 .list_worker_summaries(workspace)
@@ -643,7 +662,7 @@ impl RemoteClient for AgentClient {
         remote: &RemoteAgentConfig,
         workspaces: Vec<String>,
     ) -> Result<Vec<gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries>, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(async {
             backend
                 .list_worker_summaries_batch(workspaces)
@@ -655,7 +674,7 @@ impl RemoteClient for AgentClient {
         &self,
         remote: &RemoteAgentConfig,
     ) -> Result<Vec<gitterm_core::remote::client::RunningClaudeChat>, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(async { backend.list_claude_chats().await.map_err(|e| e.to_string()) })?
     }
     fn chat_snapshot(
@@ -668,7 +687,7 @@ impl RemoteClient for AgentClient {
         ),
         String,
     > {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(async {
             backend
                 .claude_chat_snapshot()
@@ -677,7 +696,7 @@ impl RemoteClient for AgentClient {
         })?
     }
     fn running_chats(&self, remote: &RemoteAgentConfig) -> Result<RunningChatList, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(async {
             let handshake = backend
                 .handshake()
@@ -700,13 +719,15 @@ impl RemoteClient for AgentClient {
         })?
     }
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing {
-        let source = WorkspaceSource::<PreviewSourceHost>::RemoteAgent {
-            workspace_id: PICKER_WORKSPACE.into(),
-            root: "/".into(),
-            client: remote.clone().into(),
-        };
-        let path = SourcePath::Remote(dir.clone());
-        block_on(source.list_dir(0, path, true)).unwrap_or_else(|error| SourceDirListing {
+        let listing = self.backend(remote).and_then(|backend| {
+            let source = WorkspaceSource::<PreviewSourceHost>::RemoteAgent {
+                workspace_id: PICKER_WORKSPACE.into(),
+                root: "/".into(),
+                client: backend,
+            };
+            block_on(source.list_dir(0, SourcePath::Remote(dir.clone()), true))
+        });
+        listing.unwrap_or_else(|error| SourceDirListing {
             tab_id: 0,
             current_dir: SourcePath::Remote(dir.clone()),
             display_dir: format!("{dir}/"),
@@ -716,7 +737,7 @@ impl RemoteClient for AgentClient {
         })
     }
     fn list_chats(&self, remote: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(backend.list_chats())?.map_err(|error| error.to_string())
     }
     fn chat_preview(
@@ -725,7 +746,7 @@ impl RemoteClient for AgentClient {
         path: &Path,
         backend: gitterm_core::chats::ChatBackend,
     ) -> Result<gitterm_core::chats::ChatPreview, String> {
-        let client = PreviewSourceHost::backend(remote.clone().into());
+        let client = self.backend(remote)?;
         block_on(client.chat_preview(path.to_string_lossy().into_owned(), backend))?
             .map_err(|error| error.to_string())
     }
@@ -737,7 +758,7 @@ impl RemoteClient for AgentClient {
         }
     }
     fn list_phones(&self, remote: &RemoteAgentConfig) -> Result<Vec<PairedPhoneInfo>, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(backend.list_phones())?.map_err(|error| error.to_string())
     }
     fn create_phone_pairing(
@@ -746,62 +767,89 @@ impl RemoteClient for AgentClient {
         device_name: String,
         scope: String,
     ) -> Result<PhonePairing, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(backend.create_phone_pairing(device_name, scope))?
             .map_err(|error| error.to_string())
     }
     fn revoke_phone(&self, remote: &RemoteAgentConfig, id: String) -> Result<bool, String> {
-        let backend = PreviewSourceHost::backend(remote.clone().into());
+        let backend = self.backend(remote)?;
         block_on(backend.revoke_phone(id))?.map_err(|error| error.to_string())
     }
 }
 
-/// Explicit connection settings take precedence over imported connection records.
-pub(crate) fn read_remotes(
-    config: &Path,
-    imported: &[RemoteAgentConfig],
-) -> Result<Vec<RemoteAgentConfig>> {
-    let path = config.join(REMOTE_AGENTS_FILE);
-    let file = gitterm_core::file_read_cache::read(&path, || match std::fs::read(&path) {
-        Ok(bytes) => Ok(Some(
-            serde_json::from_slice::<RemoteAgentsFile>(&bytes)
-                .with_context(|| format!("parse {}", path.display()))?,
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    })?;
-    Ok(configured_remote_agents(file, imported))
+pub(crate) fn local_chat_with_backend(
+    backend: RemoteAgentBackend,
+    config: gitterm_core::harness::claude::ClaudeSessionConfig,
+    start: crate::local_agent::Start,
+    attach: Option<String>,
+) -> Result<
+    (
+        gitterm_core::chat::runtime::Session,
+        tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessEvent>,
+    ),
+    String,
+> {
+    let mut request = gitterm_core::harness::remote_chat::RemoteClaudeChatStart::from_local_config(
+        &config,
+        start.workspace,
+        start.session_uid,
+        start.persist,
+        start.allowed_tools,
+    )?;
+    request.workspace_uid = start.workspace_uid;
+    Ok(gitterm_core::harness::remote_chat::spawn_local(
+        backend, config, request, attach,
+    ))
 }
 
-#[test]
-fn remote_connections_use_the_catalog_projection_after_the_source_changes() {
-    let root = tempfile::tempdir().unwrap();
-    let legacy = root.path().join("workspaces.json");
-    std::fs::write(&legacy, b"invalid historical data").unwrap();
-    let imported: RemoteAgentConfig = serde_json::from_value(serde_json::json!({
-        "id": "mini",
-        "name": "Mac mini",
-        "endpoint": "http://127.0.0.1:1",
-        "auth": {"type": "token", "token_ref": "fixture"}
-    }))
-    .unwrap();
-    assert_eq!(
-        read_remotes(root.path(), std::slice::from_ref(&imported))
-            .unwrap()
-            .as_slice(),
-        std::slice::from_ref(&imported)
-    );
-    let mut configured = imported.clone();
-    configured.name = "Office Mac".into();
-    std::fs::write(
-        root.path().join(REMOTE_AGENTS_FILE),
-        serde_json::to_vec(&serde_json::json!({"remote_agents": [&configured]})).unwrap(),
+pub(crate) fn read_remotes(
+    cx: &gpui::App,
+    catalog: Option<&crate::workspace_config::IcedCatalog>,
+) -> Vec<RemoteAgentConfig> {
+    if let Some(live) = cx
+        .try_global::<crate::stage4_live::Stage4Live>()
+        .filter(|live| live.has_connection_service())
+    {
+        return live.remotes();
+    }
+    // Legacy catalog fixtures exercise presentation and host projection.
+    #[cfg(test)]
+    return catalog.map_or_else(Vec::new, fixture_remotes);
+    #[cfg(not(test))]
+    {
+        let _ = catalog;
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_remotes(
+    catalog: &crate::workspace_config::IcedCatalog,
+) -> Vec<RemoteAgentConfig> {
+    use gitterm_core::remote::config::{REMOTE_AGENTS_FILE, configured_remote_agents};
+    let file = std::fs::read(catalog.source.join(REMOTE_AGENTS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    configured_remote_agents(file, &catalog.remote_agents)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_backend(config: RemoteAgentConfig) -> RemoteAgentBackend {
+    RemoteAgentBackend::new(
+        config.into(),
+        |reference| {
+            use gitterm_core::remote::client::RemoteAgentClientError;
+            let path = reference
+                .strip_prefix("file:")
+                .map(Path::new)
+                .filter(|path| path.starts_with("/private/tmp") || path.starts_with("/tmp"))
+                .ok_or_else(|| RemoteAgentClientError::new("fixture credential unavailable"))?;
+            std::fs::read_to_string(path)
+                .map(|value| value.trim().to_owned())
+                .map_err(|_| RemoteAgentClientError::new("fixture credential unavailable"))
+        },
+        env!("CARGO_PKG_VERSION"),
     )
-    .unwrap();
-    assert_eq!(
-        read_remotes(root.path(), &[imported]).unwrap(),
-        [configured]
-    );
 }
 
 /// Tests never reach a real remote: unless a test installs its own fake,

@@ -2,8 +2,8 @@
 //! client must name every one of them in `gitterm-stage4-stores`, or its
 //! handshake is refused with "Update app" (plan §2.2).
 
-use std::collections::BTreeSet;
-use std::sync::RwLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 
 use gitterm_core::stage4::{self, FloorFile, FLOOR_FILE, FLOOR_SCHEMA};
 use gitterm_core::state_lock::StateLock;
@@ -19,6 +19,37 @@ pub struct Stage4Floor {
     /// The active set each time it rises. Open local-owner connections
     /// watch it and end when it names a handoff they do not (`session_end`).
     raised: tokio::sync::watch::Sender<BTreeSet<String>>,
+    connections: Mutex<ConnectionAdmission>,
+}
+
+pub const QUIT_OLDER: &str = "Quit the older GitTerm, then retry";
+
+#[derive(Default)]
+struct ConnectionAdmission {
+    draining: bool,
+    older: BTreeMap<usize, Weak<SessionStores>>,
+}
+
+pub struct ConnectionDrain<'a>(&'a Mutex<ConnectionAdmission>);
+
+impl ConnectionDrain<'_> {
+    pub fn has_old_sessions(&self) -> bool {
+        let mut admission = lock_admission(self.0);
+        admission
+            .older
+            .retain(|_, session| session.strong_count() > 0);
+        !admission.older.is_empty()
+    }
+}
+
+impl Drop for ConnectionDrain<'_> {
+    fn drop(&mut self) {
+        lock_admission(self.0).draining = false;
+    }
+}
+
+fn lock_admission(lock: &Mutex<ConnectionAdmission>) -> MutexGuard<'_, ConnectionAdmission> {
+    lock.lock().expect("stage 4 connection admission poisoned")
 }
 
 /// The handoffs one local-owner connection named, from the
@@ -60,6 +91,7 @@ impl Stage4Floor {
         Self {
             active: RwLock::new(active),
             raised,
+            connections: Mutex::default(),
         }
     }
 
@@ -102,12 +134,45 @@ impl Stage4Floor {
     /// Admit a local desktop client whose request carries `metadata`.
     #[allow(clippy::result_large_err)] // Tonic's Status by value.
     pub fn check(&self, metadata: &MetadataMap) -> Result<(), Status> {
+        self.admit(metadata, None)
+    }
+
+    /// Check the floor and register an admitted slice-2 owner connection
+    /// against the same gate that starts the N drain.
+    #[allow(clippy::result_large_err)]
+    pub fn admit(
+        &self,
+        metadata: &MetadataMap,
+        session: Option<&Arc<SessionStores>>,
+    ) -> Result<(), Status> {
         let named = metadata
             .get(stage4::STORES_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(stage4::parse_stores)
             .unwrap_or_default();
-        check_named(&self.active(), &named)
+        let mut admission = lock_admission(&self.connections);
+        check_named(&self.active(), &named)?;
+        if !named.contains(stage4::HANDOFF_CONNECTIONS) {
+            if admission.draining {
+                return Err(Status::failed_precondition(QUIT_OLDER));
+            }
+            if let Some(session) = session {
+                admission
+                    .older
+                    .retain(|_, session| session.strong_count() > 0);
+                admission
+                    .older
+                    .insert(Arc::as_ptr(session) as usize, Arc::downgrade(session));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn drain_connections(&self) -> ConnectionDrain<'_> {
+        let mut admission = lock_admission(&self.connections);
+        assert!(!admission.draining, "overlapping N activations");
+        admission.draining = true;
+        ConnectionDrain(&self.connections)
     }
 
     /// Add `handoff` to the floor file, then to memory, then end every open

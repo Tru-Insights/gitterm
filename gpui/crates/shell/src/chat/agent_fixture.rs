@@ -18,7 +18,7 @@ pub(crate) struct AgentFixture {
 
 impl AgentFixture {
     fn catalog_owner(&self) -> gitterm_core::remote::client::RemoteAgentBackend {
-        let handshake = AgentClient.handshake(&self.config).unwrap();
+        let handshake = AgentClient::default().handshake(&self.config).unwrap();
         crate::local_agent::workspace_catalog_owner(
             self.config.clone(),
             &self.state_dir,
@@ -129,7 +129,7 @@ wait "$child"
         };
         let deadline = Instant::now() + Duration::from_secs(15);
         let handshake = loop {
-            match AgentClient.handshake(&fixture.config) {
+            match AgentClient::default().handshake(&fixture.config) {
                 Ok(handshake) => break handshake,
                 Err(error) => {
                     assert!(
@@ -391,12 +391,29 @@ fn remote_workspace_views_keep_tabs_on_the_owning_agent() {
             },
         ))
         .unwrap();
-    let connection = serde_json::json!({ "remote_agents": [mini.config.clone()] });
-    fs::write(
-        laptop_state.join("remote-agents.json"),
-        connection.to_string(),
-    )
-    .unwrap();
+    use gitterm_core::stage4_settings::DeviceShard;
+    struct FixtureShard {
+        fields: std::sync::Mutex<serde_json::Map<String, serde_json::Value>>,
+        mini: gitterm_core::remote::client::RemoteAgentBackend,
+    }
+    impl DeviceShard for FixtureShard {
+        fn global(&self) -> serde_json::Map<String, serde_json::Value> {
+            self.fields.lock().unwrap().clone()
+        }
+        fn stage_global(&self, fields: serde_json::Map<String, serde_json::Value>) {
+            self.fields.lock().unwrap().extend(fields);
+        }
+        fn connection_backend(
+            &self,
+            id: &str,
+        ) -> Option<gitterm_core::remote::client::RemoteAgentBackend> {
+            (id == "mini").then(|| self.mini.clone())
+        }
+    }
+    let device = Arc::new(FixtureShard {
+        fields: Default::default(),
+        mini: crate::remote_client::fixture_backend(mini.config.clone()),
+    });
     let agent = laptop.catalog_owner();
     let connect = || {
         let snapshot = runtime.block_on(agent.catalog_snapshot()).unwrap();
@@ -405,7 +422,7 @@ fn remote_workspace_views_keep_tabs_on_the_owning_agent() {
             &laptop_state,
             agent.clone(),
             snapshot,
-            None,
+            Some(device.clone()),
         )
         .unwrap()
     };
@@ -452,7 +469,7 @@ fn remote_workspace_views_keep_tabs_on_the_owning_agent() {
     let owner_document = runtime.block_on(agent.catalog_snapshot()).unwrap();
     let owner_document = gitterm_core::remote::catalog::decode_document(&owner_document).unwrap();
     assert!(owner_document.workspaces.is_empty());
-    let devices = fs::read_to_string(presentation.join("remote-workspace-views.json")).unwrap();
+    let devices = serde_json::to_string(&device.global()).unwrap();
     assert!(devices.contains("Mini work"));
     assert!(!devices.contains(&expected_caller));
     assert!(!devices.contains(CATALOG_TAB_ID));
@@ -486,11 +503,7 @@ fn retained_agent_terminal_exit_wakes_workspace_with_no_desktop_connected() {
     .unwrap();
     let agent = AgentFixture::start(&home, &desktop, &root);
     let backend = agent.catalog_owner();
-    let sessions = gitterm_core::remote::client::RemoteAgentBackend::new(
-        agent.config.clone().into(),
-        gitterm_core::remote::token::resolve_token_ref,
-        env!("CARGO_PKG_VERSION"),
-    );
+    let sessions = crate::remote_client::fixture_backend(agent.config.clone());
     let dir = checkout.to_string_lossy().into_owned();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

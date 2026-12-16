@@ -292,11 +292,30 @@ pub struct RemoteAgentFileContent {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RemoteAgentBackend {
     config: RemoteAgentClientConfig,
-    resolve_token_ref: fn(&str) -> Result<String, RemoteAgentClientError>,
+    transport: BackendTransport,
     client_version: &'static str,
+}
+
+#[derive(Clone)]
+enum BackendTransport {
+    Direct(fn(&str) -> Result<String, RemoteAgentClientError>),
+    OwnerRoot(std::path::PathBuf),
+    Enrolled {
+        session: super::stage4_client::Stage4Session,
+        relay: bool,
+    },
+}
+
+impl std::fmt::Debug for RemoteAgentBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteAgentBackend")
+            .field("remote_id", &self.config.remote_id)
+            .field("endpoint", &self.config.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 
 pub use super::protocol::v6::PhoneHostResponse;
@@ -309,7 +328,7 @@ impl RemoteAgentBackend {
     ) -> Result<PhoneHostResponse, RemoteAgentClientError> {
         let mut request = Request::new(super::protocol::v6::PhoneHostRequest { enabled });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config().endpoint).await?;
+        let channel = self.channel().await?;
         GitTermAgentClient::new(channel)
             .phone_host(request)
             .await
@@ -340,7 +359,7 @@ impl RemoteAgentBackend {
             chat_start_grant,
         });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config().endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .create_phone_pairing(request)
             .await
@@ -364,7 +383,7 @@ impl RemoteAgentBackend {
     pub async fn list_phones(&self) -> Result<Vec<PairedPhoneInfo>, RemoteAgentClientError> {
         let mut request = Request::new(ListPhonesRequest {});
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config().endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .list_phones(request)
             .await
@@ -390,7 +409,7 @@ impl RemoteAgentBackend {
     pub async fn revoke_phone(&self, id: String) -> Result<bool, RemoteAgentClientError> {
         let mut request = Request::new(RevokePhoneRequest { id });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config().endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .revoke_phone(request)
             .await
@@ -407,8 +426,68 @@ impl RemoteAgentBackend {
     ) -> Self {
         Self {
             config,
-            resolve_token_ref,
+            transport: BackendTransport::Direct(resolve_token_ref),
             client_version,
+        }
+    }
+
+    pub fn local_owner(
+        mut config: RemoteAgentClientConfig,
+        agent_root: std::path::PathBuf,
+        client_version: &'static str,
+    ) -> Self {
+        config.token_ref.clear();
+        Self {
+            config,
+            transport: BackendTransport::OwnerRoot(agent_root),
+            client_version,
+        }
+    }
+
+    pub(super) fn enrolled(
+        mut config: RemoteAgentClientConfig,
+        session: super::stage4_client::Stage4Session,
+        relay: bool,
+    ) -> Self {
+        config.token_ref.clear();
+        Self {
+            config,
+            transport: BackendTransport::Enrolled { session, relay },
+            client_version: env!("CARGO_PKG_VERSION"),
+        }
+    }
+
+    pub fn for_connection(&self, config: RemoteAgentClientConfig) -> Option<Self> {
+        match &self.transport {
+            BackendTransport::Enrolled { session, .. } => {
+                Some(Self::enrolled(config, session.clone(), true))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) async fn channel(&self) -> Result<Channel, RemoteAgentClientError> {
+        match &self.transport {
+            BackendTransport::Direct(_) => connect_channel(&self.config.endpoint).await,
+            BackendTransport::OwnerRoot(root) => super::local_owner::channel_at_root(root, None)
+                .await
+                .map_err(|_| RemoteAgentClientError {
+                    transport_unavailable: true,
+                    ..RemoteAgentClientError::new("This Mac's agent is unavailable")
+                }),
+            BackendTransport::Enrolled { session, .. } => Ok(session.channel()),
+        }
+    }
+
+    pub(super) async fn stream_channel(
+        &self,
+        receive_window: Option<u32>,
+    ) -> Result<Channel, RemoteAgentClientError> {
+        match &self.transport {
+            BackendTransport::Direct(_) => {
+                connect_long_lived_channel(&self.config.endpoint, receive_window).await
+            }
+            _ => self.channel().await,
         }
     }
 
@@ -453,20 +532,22 @@ impl RemoteAgentBackend {
         &self,
         desktop_pid: Option<u32>,
     ) -> Result<(RemoteAgentHandshake, u64), RemoteAgentClientError> {
-        let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
-        let mut client = GitTermAgentClient::new(channel);
         let mut request = Request::new(HandshakeRequest {
             client_name: "GitTerm V6 desktop".to_string(),
             client_version: self.client_version.to_string(),
             protocol_version: PROTOCOL_VERSION,
         });
 
-        let auth_header = format!("Bearer {token}");
-        let auth_value = auth_header
-            .parse()
-            .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
-        request.metadata_mut().insert("authorization", auth_value);
+        self.authorize_route(&mut request)?;
+        let token = request
+            .metadata()
+            .get(super::metadata::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_owned();
+        let channel = self.channel().await?;
+        let mut client = GitTermAgentClient::new(channel);
         if let Some(pid) = desktop_pid {
             request.metadata_mut().insert(
                 crate::remote::catalog::LOCAL_DESKTOP_PID,
@@ -525,9 +606,6 @@ impl RemoteAgentBackend {
         current_dir: String,
         show_hidden: bool,
     ) -> Result<RemoteAgentDirectory, RemoteAgentClientError> {
-        let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
-        let mut client = GitTermAgentClient::new(channel);
         let mut request = Request::new(ListDirRequest {
             workspace_id,
             root,
@@ -535,11 +613,8 @@ impl RemoteAgentBackend {
             show_hidden,
         });
 
-        let auth_header = format!("Bearer {token}");
-        let auth_value = auth_header
-            .parse()
-            .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
-        request.metadata_mut().insert("authorization", auth_value);
+        self.authorize_route(&mut request)?;
+        let mut client = GitTermAgentClient::new(self.channel().await?);
 
         let response = client
             .list_dir(request)
@@ -572,9 +647,6 @@ impl RemoteAgentBackend {
         path: String,
         max_bytes: u64,
     ) -> Result<RemoteAgentFileContent, RemoteAgentClientError> {
-        let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
-        let mut client = GitTermAgentClient::new(channel);
         let mut request = Request::new(ReadFileRequest {
             workspace_id,
             root,
@@ -582,11 +654,8 @@ impl RemoteAgentBackend {
             max_bytes,
         });
 
-        let auth_header = format!("Bearer {token}");
-        let auth_value = auth_header
-            .parse()
-            .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
-        request.metadata_mut().insert("authorization", auth_value);
+        self.authorize_route(&mut request)?;
+        let mut client = GitTermAgentClient::new(self.channel().await?);
 
         let mut stream = client
             .read_file(request)
@@ -621,16 +690,10 @@ impl RemoteAgentBackend {
         workspace_id: String,
         root: String,
     ) -> Result<RemoteAgentGitStatus, RemoteAgentClientError> {
-        let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
-        let mut client = GitTermAgentClient::new(channel);
         let mut request = Request::new(GitStatusRequest { workspace_id, root });
 
-        let auth_header = format!("Bearer {token}");
-        let auth_value = auth_header
-            .parse()
-            .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
-        request.metadata_mut().insert("authorization", auth_value);
+        self.authorize_route(&mut request)?;
+        let mut client = GitTermAgentClient::new(self.channel().await?);
 
         let response = client
             .git_status(request)
@@ -662,9 +725,6 @@ impl RemoteAgentBackend {
         file_path: String,
         staged: bool,
     ) -> Result<RemoteAgentDiff, RemoteAgentClientError> {
-        let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
-        let mut client = GitTermAgentClient::new(channel);
         let mut request = Request::new(GitDiffRequest {
             workspace_id,
             root,
@@ -672,11 +732,8 @@ impl RemoteAgentBackend {
             staged,
         });
 
-        let auth_header = format!("Bearer {token}");
-        let auth_value = auth_header
-            .parse()
-            .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
-        request.metadata_mut().insert("authorization", auth_value);
+        self.authorize_route(&mut request)?;
+        let mut client = GitTermAgentClient::new(self.channel().await?);
 
         let response = client
             .git_diff(request)
@@ -717,7 +774,7 @@ impl RemoteAgentBackend {
     ) -> Result<Vec<crate::chats::ChatIndexEntry>, RemoteAgentClientError> {
         let mut request = Request::new(ListChatsRequest {});
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .list_chats(request)
             .await
@@ -740,7 +797,7 @@ impl RemoteAgentBackend {
             backend: backend.label().to_string(),
         });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .chat_preview(request)
             .await
@@ -768,7 +825,7 @@ impl RemoteAgentBackend {
     ) -> Result<TaskControlResponse, RemoteAgentClientError> {
         let mut request = Request::new(request);
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         GitTermAgentClient::new(channel)
             .task_control(request)
             .await
@@ -788,9 +845,9 @@ impl RemoteAgentBackend {
         });
         self.authorize(&mut request)?;
         let channel = if backfill {
-            connect_long_lived_channel(&self.config.endpoint, None).await?
+            self.stream_channel(None).await?
         } else {
-            connect_channel(&self.config.endpoint).await?
+            self.channel().await?
         };
         GitTermAgentClient::new(channel)
             .host_action(request)
@@ -803,7 +860,7 @@ impl RemoteAgentBackend {
     pub async fn browser_ui(&self, request_json: String) -> Result<String, RemoteAgentClientError> {
         let mut request = Request::new(super::protocol::v6::BrowserUiRequest { request_json });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         GitTermAgentClient::new(channel)
             // Six retained full-page captures can exceed tonic's default 4 MiB.
             .max_decoding_message_size(usize::MAX)
@@ -820,7 +877,7 @@ impl RemoteAgentBackend {
     ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
         let mut request = Request::new(WatchTasksRequest {});
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         GitTermAgentClient::new(channel)
             // PR snapshots include the local chat/facts index.
             .max_decoding_message_size(usize::MAX)
@@ -834,7 +891,7 @@ impl RemoteAgentBackend {
     pub async fn list_workspaces(&self) -> Result<Vec<AgentWorkspace>, RemoteAgentClientError> {
         let mut request = Request::new(super::protocol::v6::ListWorkspacesRequest {});
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .list_workspaces(request)
             .await
@@ -864,7 +921,7 @@ impl RemoteAgentBackend {
             ..Default::default()
         });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         Ok(GitTermAgentClient::new(channel)
             .list_worker_summaries(request)
             .await
@@ -883,7 +940,7 @@ impl RemoteAgentBackend {
             ..Default::default()
         });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         Ok(GitTermAgentClient::new(channel)
             .list_worker_summaries(request)
             .await
@@ -898,7 +955,7 @@ impl RemoteAgentBackend {
     ) -> Result<Vec<RemoteAgentSession>, RemoteAgentClientError> {
         let mut request = Request::new(ListSessionsRequest { workspace_id });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .list_sessions(request)
             .await
@@ -1043,7 +1100,7 @@ impl RemoteAgentBackend {
                 tonic::metadata::MetadataValue::from_static("1"),
             );
         }
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .start_session(request)
             .await
@@ -1055,7 +1112,7 @@ impl RemoteAgentBackend {
     pub async fn stop_session(&self, session_id: String) -> Result<bool, RemoteAgentClientError> {
         let mut request = Request::new(StopSessionRequest { session_id });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .stop_session(request)
             .await
@@ -1109,7 +1166,11 @@ impl RemoteAgentBackend {
                 expected_launch,
                 live_from_start,
             },
-            Some(channels.channel(&self.config.endpoint)?),
+            if matches!(self.transport, BackendTransport::Direct(_)) {
+                Some(channels.channel(&self.config.endpoint)?)
+            } else {
+                None
+            },
         )
         .await
     }
@@ -1120,12 +1181,6 @@ impl RemoteAgentBackend {
         shared: Option<std::sync::Arc<Channel>>,
     ) -> Result<TerminalAttachment, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
-
-        let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        let channel = match &shared {
-            Some(channel) => Channel::clone(channel),
-            None => connect_long_lived_channel(&self.config.endpoint, Some(1024 * 1024)).await?,
-        };
 
         let (input_tx, input_rx) = tokio::sync::mpsc::channel::<TerminalSend>(64);
         let attach = TerminalInput {
@@ -1146,10 +1201,11 @@ impl RemoteAgentBackend {
         );
 
         let mut request = Request::new(outbound);
-        let auth_value = format!("Bearer {token}")
-            .parse()
-            .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
-        request.metadata_mut().insert("authorization", auth_value);
+        self.authorize_route(&mut request)?;
+        let channel = match &shared {
+            Some(channel) => Channel::clone(channel),
+            None => self.stream_channel(Some(1024 * 1024)).await?,
+        };
 
         let stream = GitTermAgentClient::new(channel)
             .attach_terminal(request)
@@ -1169,8 +1225,14 @@ impl RemoteAgentBackend {
                             | tonic::Code::Unavailable
                             | tonic::Code::Unknown
                     );
+                    let relay_busy = err.code() == tonic::Code::ResourceExhausted
+                        && err.message() == "relay stream limit"
+                        && matches!(
+                            self.transport,
+                            BackendTransport::Enrolled { relay: true, .. }
+                        );
                     let mut error = rpc_failed("attach_terminal", err);
-                    error.transport_unavailable = retryable;
+                    error.transport_unavailable = retryable || relay_busy;
                     error
                 }
             })?
@@ -1205,7 +1267,7 @@ impl RemoteAgentBackend {
         &self,
         messages: tokio::sync::mpsc::UnboundedReceiver<super::protocol::v6::TaskHostRequest>,
     ) -> Result<tonic::Streaming<super::protocol::v6::TaskHostEvent>, RemoteAgentClientError> {
-        let channel = connect_long_lived_channel(&self.config.endpoint, None).await?;
+        let channel = self.stream_channel(None).await?;
         let mut request = Request::new(tokio_stream::wrappers::UnboundedReceiverStream::new(
             messages,
         ));
@@ -1231,7 +1293,7 @@ impl RemoteAgentBackend {
     ) -> Result<ClaudeChatEventStream, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
 
-        let channel = connect_long_lived_channel(&self.config.endpoint, None).await?;
+        let channel = self.stream_channel(None).await?;
         let start = ClaudeChatClientMessage {
             message: Some(claude_chat_client_message::Message::StartJson(start_json)),
         };
@@ -1287,7 +1349,7 @@ impl RemoteAgentBackend {
             close_tab,
         });
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         GitTermAgentClient::new(channel)
             .stop_acp_chat(request)
             .await
@@ -1303,7 +1365,7 @@ impl RemoteAgentBackend {
     ) -> Result<ClaudeChatFrameStream, RemoteAgentClientError> {
         use tokio_stream::StreamExt;
 
-        let channel = connect_long_lived_channel(&self.config.endpoint, None).await?;
+        let channel = self.stream_channel(None).await?;
         let attach = match open {
             ClaudeChatOpen::Chat { chat_id, after_seq } => ClaudeChatAttach {
                 chat_id,
@@ -1389,7 +1451,7 @@ impl RemoteAgentBackend {
     ) -> Result<(Vec<RunningClaudeChat>, Vec<String>), RemoteAgentClientError> {
         let mut request = Request::new(ListClaudeChatsRequest {});
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         let response = GitTermAgentClient::new(channel)
             .list_claude_chats(request)
             .await
@@ -1435,8 +1497,8 @@ impl RemoteAgentBackend {
         let mut request = Request::new(ClaudeChatHistoryRequest {
             session_id: session_id.clone(),
         });
-        self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        self.authorize_route(&mut request)?;
+        let channel = self.channel().await?;
         let response = match GitTermAgentClient::new(channel)
             // Claude timelines can exceed tonic's default 4 MiB response limit.
             .max_decoding_message_size(usize::MAX)
@@ -1456,12 +1518,36 @@ impl RemoteAgentBackend {
             })
     }
 
+    fn authorize_route<T>(&self, request: &mut Request<T>) -> Result<(), RemoteAgentClientError> {
+        use super::metadata::{AUTHORIZATION, CONNECTION};
+        match &self.transport {
+            BackendTransport::Direct(resolve) => {
+                let token = resolve(&self.config.token_ref)?;
+                let mut bearer = format!("Bearer {token}")
+                    .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
+                    .map_err(|_| RemoteAgentClientError::new("Invalid agent bearer"))?;
+                bearer.set_sensitive(true);
+                request.metadata_mut().insert(AUTHORIZATION, bearer);
+            }
+            BackendTransport::OwnerRoot(_) => {
+                super::stage4_client::Stage4Headers::new(crate::stage4::CLIENT_STORES, None)
+                    .apply_to(request);
+            }
+            BackendTransport::Enrolled { session, relay } => {
+                session.authorize(request);
+                if *relay {
+                    let id = super::metadata::connection_selector(&self.config.remote_id)
+                        .parse()
+                        .map_err(|_| RemoteAgentClientError::new("Invalid connection ID"))?;
+                    request.metadata_mut().insert(CONNECTION, id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn authorize<T>(&self, request: &mut Request<T>) -> Result<(), RemoteAgentClientError> {
-        let token = (self.resolve_token_ref)(&self.config.token_ref)?;
-        let auth_value = format!("Bearer {token}")
-            .parse()
-            .map_err(|err| RemoteAgentClientError::new(format!("invalid token metadata: {err}")))?;
-        request.metadata_mut().insert("authorization", auth_value);
+        self.authorize_route(request)?;
         request.metadata_mut().insert(
             super::catalog::REQUEST_CAPABILITY,
             tonic::metadata::MetadataValue::from_static(super::catalog::CAPABILITY),

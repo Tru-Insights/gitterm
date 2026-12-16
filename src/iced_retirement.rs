@@ -1088,6 +1088,78 @@ fn write_record(path: &Path, record: &impl Serialize) -> Result<(), String> {
 
 struct System;
 
+/// An older Live GPUI can hold its lifetime lease outside the desktop root
+/// and keep writing that root after it disconnects. Inspect descriptors of
+/// GPUI processes without opening their files or reading their environment.
+#[cfg(not(test))]
+pub(crate) fn old_connection_writer(timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    let mut command = tokio::process::Command::new("/bin/ps");
+    command
+        .args(["-ww", "-axo", "uid=,pid=,ppid=,comm="])
+        .env("LC_ALL", "C");
+    let processes = blocking_lsof(command, timeout)?;
+    if !processes.status.success() || !processes.stderr.is_empty() || processes.stdout.is_empty() {
+        return Err("could not verify the GitTerm process inventory".into());
+    }
+    let processes = std::str::from_utf8(&processes.stdout)
+        .map_err(|_| "could not decode the GitTerm process inventory")?;
+    let mut pids = Vec::new();
+    for line in processes.lines() {
+        let process = parse_process(line).ok_or("unrecognized GitTerm process inventory")?;
+        if process.is_gpui() {
+            pids.push(process.pid.to_string());
+        }
+    }
+    if pids.is_empty() {
+        return Ok(false);
+    }
+    let mut command = tokio::process::Command::new("/usr/sbin/lsof");
+    command.args(["-nP", "-p", &pids.join(","), "-F0pn"]);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let output = blocking_lsof(command, remaining)?;
+    if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
+        return Err("could not verify the older GitTerm lifetime leases".into());
+    }
+    Ok(old_gpui_lease_in_inventory(&output.stdout))
+}
+
+pub(crate) fn old_gpui_lease_in_inventory(output: &[u8]) -> bool {
+    use gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE;
+
+    let mut lifetime_roots = Vec::new();
+    let mut connections_roots = Vec::new();
+    for field in output.split(|byte| *byte == 0) {
+        match field.strip_prefix(b"\n").unwrap_or(field) {
+            [b'p', ..] => {
+                if lifetime_roots
+                    .iter()
+                    .any(|root| !connections_roots.contains(root))
+                {
+                    return true;
+                }
+                lifetime_roots.clear();
+                connections_roots.clear();
+            }
+            [b'n', path @ ..] => {
+                let path = path.strip_suffix(b" (deleted)").unwrap_or(path);
+                if let Some(index) = path.iter().rposition(|byte| *byte == b'/') {
+                    let (root, name) = (&path[..index], &path[index + 1..]);
+                    if name == state_lock::LOCK_FILE.as_bytes() {
+                        lifetime_roots.push(root);
+                    } else if name == CONNECTIONS_CLIENT_LEASE.as_bytes() {
+                        connections_roots.push(root);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    lifetime_roots
+        .iter()
+        .any(|root| !connections_roots.contains(root))
+}
+
 impl Inventory for System {
     fn processes(&self) -> Result<Vec<Process>, String> {
         let output = command_output("/bin/ps", &["-ww", "-axo", "uid=,pid=,ppid=,comm="])?;

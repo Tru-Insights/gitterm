@@ -160,11 +160,31 @@ impl From<Status> for Stage4Error {
 pub struct LocalAgent {
     pub address: SocketAddr,
     token: String,
+    root: Option<std::path::PathBuf>,
 }
 
 impl LocalAgent {
+    pub(super) fn token(&self) -> &str {
+        &self.token
+    }
+
+    async fn owner_channel(
+        &self,
+        installation: Option<String>,
+    ) -> Result<Channel, tonic::transport::Error> {
+        if let Some(root) = &self.root {
+            local_owner::channel_at_root(root, installation).await
+        } else {
+            local_owner::channel(self.address, self.token.clone(), installation).await
+        }
+    }
+
     pub fn new(address: SocketAddr, token: String) -> Self {
-        Self { address, token }
+        Self {
+            address,
+            token,
+            root: None,
+        }
     }
 
     /// Read `local-owner-addr` and `token` from the agent root. A missing
@@ -192,7 +212,11 @@ impl LocalAgent {
             })?
             .trim()
             .to_owned();
-        Ok(Self { address, token })
+        Ok(Self {
+            address,
+            token,
+            root: Some(agent_root.to_owned()),
+        })
     }
 }
 
@@ -204,7 +228,7 @@ pub struct Stage4Headers {
 }
 
 impl Stage4Headers {
-    fn new(stores: &[&str], device: Option<MetadataValue<Ascii>>) -> Self {
+    pub(super) fn new(stores: &[&str], device: Option<MetadataValue<Ascii>>) -> Self {
         Self {
             device,
             stores: stage4::stores_header_value(stores)
@@ -214,6 +238,11 @@ impl Stage4Headers {
     }
 
     fn apply<T>(&self, mut request: Request<T>) -> Request<T> {
+        self.apply_to(&mut request);
+        request
+    }
+
+    pub(super) fn apply_to<T>(&self, request: &mut Request<T>) {
         let metadata = request.metadata_mut();
         metadata.insert(
             stage4::REQUEST_CAPABILITY,
@@ -223,7 +252,6 @@ impl Stage4Headers {
         if let Some(device) = &self.device {
             metadata.insert(DEVICE_METADATA, device.clone());
         }
-        request
     }
 }
 
@@ -306,13 +334,10 @@ pub async fn open(
             .map_err(Stage4Error::Vault)?,
     }
     // From here every connection must present the trusted installation.
-    let channel = local_owner::channel(
-        agent.address,
-        agent.token.clone(),
-        Some(installation_id.clone()),
-    )
-    .await
-    .map_err(|error| Stage4Error::AgentDown(error.to_string()))?;
+    let channel = agent
+        .owner_channel(Some(installation_id.clone()))
+        .await
+        .map_err(|error| Stage4Error::AgentDown(error.to_string()))?;
     let credential = enroll(&channel, vault, &installation_id, label).await?;
     let secret = credential.secret_bytes()?;
     let device = local_owner::device_proof(&credential.device_id, &secret)
@@ -399,6 +424,72 @@ pub fn forget_device(vault: &dyn DeviceVault, installation_id: &str) -> Result<(
 }
 
 impl Stage4Session {
+    pub(super) fn authorize<T>(&self, request: &mut Request<T>) {
+        self.headers.apply_to(request);
+    }
+
+    pub(super) fn channel(&self) -> Channel {
+        self.channel.clone()
+    }
+
+    pub fn remote_backend(
+        &self,
+        agent: super::config::RemoteAgentConfig,
+    ) -> super::client::RemoteAgentBackend {
+        super::client::RemoteAgentBackend::enrolled(agent.into(), self.clone(), true)
+    }
+
+    pub fn owner_backend(
+        &self,
+        config: super::client::RemoteAgentClientConfig,
+    ) -> super::client::RemoteAgentBackend {
+        super::client::RemoteAgentBackend::enrolled(config, self.clone(), false)
+    }
+
+    pub async fn connections(&self) -> Result<pb::ConnectionsSnapshot, Stage4Error> {
+        Ok(
+            pb::connections_client::ConnectionsClient::new(self.channel.clone())
+                .list(self.request(pb::ConnectionsListRequest {}))
+                .await?
+                .into_inner(),
+        )
+    }
+
+    pub async fn watch_connections(
+        &self,
+    ) -> Result<tonic::Streaming<pb::ConnectionsEvent>, Stage4Error> {
+        Ok(
+            pb::connections_client::ConnectionsClient::new(self.channel.clone())
+                .watch(self.request(pb::ConnectionsWatchRequest {}))
+                .await?
+                .into_inner(),
+        )
+    }
+
+    pub async fn upsert_connection(
+        &self,
+        request: pb::ConnectionUpsertRequest,
+    ) -> Result<pb::ConnectionReceipt, Stage4Error> {
+        Ok(
+            pb::connections_client::ConnectionsClient::new(self.channel.clone())
+                .upsert(self.request(request))
+                .await?
+                .into_inner(),
+        )
+    }
+
+    pub async fn test_connection(
+        &self,
+        id: String,
+    ) -> Result<pb::ConnectionTestResult, Stage4Error> {
+        Ok(
+            pb::connections_client::ConnectionsClient::new(self.channel.clone())
+                .test(self.request(pb::ConnectionTestRequest { id }))
+                .await?
+                .into_inner(),
+        )
+    }
+
     pub fn has_capability(&self, name: &str) -> bool {
         self.capabilities
             .iter()
