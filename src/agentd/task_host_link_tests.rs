@@ -356,7 +356,13 @@ for line in sys.stdin:
         )
         .unwrap();
     let (sender, _commands) = gitterm_core::task_commands::runtime::command_channel();
-    let mut app = TaskHost::new(Some(store), services.clone(), sender);
+    let mut app = TaskHost::new(
+        Some(store),
+        services.clone(),
+        sender,
+        services.state_root(),
+        services.state_root(),
+    );
     let chats = vec![DeliveryChat {
         tab_id: 7,
         session_uid: uid.clone(),
@@ -403,6 +409,8 @@ for line in sys.stdin:
         Some(TaskStore::load(&task_path).unwrap()),
         services.clone(),
         sender,
+        services.state_root(),
+        services.state_root(),
     );
     assert_eq!(
         app.pending_agent_deliveries(),

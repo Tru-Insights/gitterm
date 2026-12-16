@@ -287,6 +287,17 @@ impl AgentTaskHost {
         sessions: Arc<SessionManager>,
         local: &Arc<LocalHost>,
     ) -> Result<Arc<Self>, TaskHostStartError> {
+        Self::start_with_roots(root, agent_root, root, root, sessions, local)
+    }
+
+    fn start_with_roots(
+        root: &Path,
+        agent_root: &Path,
+        work_root: &Path,
+        browser_root: &Path,
+        sessions: Arc<SessionManager>,
+        local: &Arc<LocalHost>,
+    ) -> Result<Arc<Self>, TaskHostStartError> {
         let prepare_listeners = || {
             let config =
                 super::config::AgentConfigFile::load_from_path(&agent_root.join("config.json"))
@@ -347,6 +358,7 @@ impl AgentTaskHost {
         let services = Arc::new(services);
         let prepared_browser = gitterm_browser::browser_mcp::prepare_scoped_with_token(
             services.clone(),
+            browser_root,
             browser_listener,
             tokens.browser,
             super::config::AGENT_VERSION,
@@ -394,15 +406,22 @@ impl AgentTaskHost {
             Vec::new()
         };
         let callers = Arc::new(AgentCallerFacts::new(Arc::downgrade(local)));
-        let mut task_host = TaskHost::new(Some(store), services.as_ref().clone(), commands.clone());
+        let mut task_host = TaskHost::new(
+            Some(store),
+            services.as_ref().clone(),
+            commands.clone(),
+            root,
+            work_root,
+        );
         task_host.restore_launch_queue(queue);
         let mut executor = Executor::new(
             task_host,
             terminals,
             WorkerResultSink(AgentDeliverySink(Arc::downgrade(local))),
             callers.clone(),
-        )
-        .with_task_store_lock(lock.destination());
+            lock.destination().root(),
+            root.join("worktrees"),
+        );
         executor.initialize_workers()?;
         #[cfg(not(test))]
         let pr_client: gitterm_core::work::pr_watch::ClientFactory =
@@ -414,8 +433,13 @@ impl AgentTaskHost {
         let pr_home = dirs::home_dir();
         #[cfg(test)]
         let pr_home = None;
-        let prs = gitterm_core::work::pr_watch::LivePrs::new(services.clone(), pr_home, pr_client)
-            .with_task_store_path(task_store_path);
+        let prs = gitterm_core::work::pr_watch::LivePrs::new(
+            work_root.to_path_buf(),
+            task_store_path,
+            services,
+            pr_home,
+            pr_client,
+        );
         #[cfg(target_os = "macos")]
         let prs = if let Some(catalog) = local.workspace_catalog().cloned() {
             prs.with_catalog_source(move || {
@@ -433,7 +457,7 @@ impl AgentTaskHost {
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
         let browser = super::browser_host::BrowserHost::start(
-            services,
+            browser_root,
             Arc::downgrade(&executor),
             callers.clone(),
             Arc::downgrade(local),
@@ -611,8 +635,10 @@ impl AgentTaskHost {
         let pr_local = Arc::downgrade(local);
         let pr_snapshots = owner.snapshots.clone();
         let pr_stopped = owner.stopped.clone();
+        let settings_root = root.to_path_buf();
         let pr_watch = tokio::spawn(async move {
-            let result = super::pr_watch::run(prs, pr_local, pr_snapshots, pr_stopped).await;
+            let result =
+                super::pr_watch::run(prs, pr_local, pr_snapshots, pr_stopped, settings_root).await;
             if let Err(error) = &result {
                 eprintln!("[agent] PR input shutdown failed: {error}");
             }
@@ -1277,10 +1303,11 @@ fn legacy_pr_watch_reads_current_workspaces_for_workers_and_older_chats() {
     use gitterm_core::work::pr_watch::LivePrs;
 
     let root = tempfile::tempdir().unwrap();
-    let services = Arc::new(ServiceContext::production(root.path(), "legacy-pr-test").unwrap());
     let watch = watch_legacy_workspaces(
         LivePrs::new(
-            services,
+            root.path().into(),
+            gitterm_core::tasks::TaskStore::path_for_config_root(root.path()),
+            Arc::new(ServiceContext::production(root.path(), "legacy-pr-test").unwrap()),
             Some(root.path().into()),
             Arc::new(|| Err("PR client not supplied by test".into())),
         ),
@@ -1301,6 +1328,119 @@ fn legacy_pr_watch_reads_current_workspaces_for_workers_and_older_chats() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stage6_work_root_is_explicit_in_agent() {
+        use gitterm_browser::browser_engine::BrowserEngineKind;
+        use gitterm_core::{
+            chat_facts,
+            plan_limits::{PlanLimitsFile, Provider, RoutingPin},
+        };
+
+        let desktop = tempfile::tempdir().unwrap();
+        let lease = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let browser = tempfile::tempdir().unwrap();
+        let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
+        let local = LocalHost::new(&chats, lease.path(), "fixture".into()).unwrap();
+        let invalid_browser = desktop.path().join("browser.json");
+        std::fs::write(&invalid_browser, b"invalid").unwrap();
+        std::fs::write(
+            browser.path().join("browser.json"),
+            br#"{"engine":"gitterm"}"#,
+        )
+        .unwrap();
+        let initial_pin = RoutingPin {
+            provider: Provider::Claude,
+            until: chrono::Utc::now().timestamp() + 3_600,
+        };
+        let limits_path = PlanLimitsFile::path_in(work.path());
+        PlanLimitsFile {
+            pin: Some(initial_pin.clone()),
+            ..Default::default()
+        }
+        .save(&limits_path)
+        .unwrap();
+        let owner = AgentTaskHost::start_with_roots(
+            desktop.path(),
+            lease.path(),
+            work.path(),
+            browser.path(),
+            Arc::new(SessionManager::default()),
+            &local,
+        )
+        .unwrap();
+
+        {
+            let mut executor = owner.executor.lock().await;
+            assert_eq!(
+                executor.workers.plan_limits.file().pin,
+                Some(initial_pin.clone())
+            );
+            let pin = RoutingPin {
+                provider: Provider::Codex,
+                ..initial_pin
+            };
+            executor
+                .set_worker_routing_pin(Some(pin.clone()))
+                .await
+                .unwrap();
+            assert_eq!(PlanLimitsFile::load(&limits_path).pin, Some(pin));
+        }
+        assert_eq!(owner.task_store_path(), lease.path().join("tasks.json"));
+        assert_eq!(owner.recordings_dir(), browser.path().join("recordings"));
+        assert_eq!(
+            owner.browser.connection.engine().kind(),
+            Some(BrowserEngineKind::Gitterm)
+        );
+        assert_eq!(
+            owner.browser.connection.browser().profile_dir().await,
+            browser.path().join("browser-profile")
+        );
+
+        owner
+            .prs
+            .note_live_prs(
+                "fixture",
+                &[gitterm_core::merge_plan::PrRef {
+                    repo: "owner/repo".into(),
+                    number: 53,
+                    url: "https://github.com/owner/repo/pull/53".into(),
+                    extra: Default::default(),
+                }],
+            )
+            .unwrap();
+        let path = chat_facts::facts_path(
+            &chat_facts::facts_dir(work.path()),
+            gitterm_core::chats::ChatBackend::Claude,
+            "fixture",
+        )
+        .unwrap();
+        let facts = chat_facts::load_facts(&path).unwrap().unwrap();
+        assert_eq!(facts.prs[0].key().id(), "owner/repo#53");
+
+        let watch_path = gitterm_core::prs::WatchFile::path_in(work.path());
+        let mut watch = gitterm_core::prs::WatchFile::default();
+        let pr = gitterm_core::prs::WatchedPr::new(facts.prs[0].key());
+        watch.prs.insert(pr.key.id(), pr);
+        watch.save(&watch_path).unwrap();
+        owner.prs.mark_told(&[]).unwrap();
+        assert!(gitterm_core::prs::WatchFile::load(&watch_path)
+            .prs
+            .contains_key("owner/repo#53"));
+
+        owner.shutdown().await.unwrap();
+        for name in [
+            "chat-meta",
+            "pr-watch.json",
+            "plan-limits.json",
+            "pr-deliveries.json",
+            "browser-profile",
+            "recordings",
+        ] {
+            assert!(!desktop.path().join(name).exists(), "{name}");
+        }
+    }
 
     #[test]
     fn worker_recovery_backs_off_per_row_and_can_take_one_early() {

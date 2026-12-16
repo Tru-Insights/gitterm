@@ -340,8 +340,8 @@ pub(super) async fn chat_state(exec: &mut AgentExecutor, state: ChatState) {
         exec.workers.plan_limits.observe_claude_rate_limit(&reading);
     }
     if state.turn_ended {
-        let result = read_settings(exec.host.services().state_root())
-            .map(|settings| settings.delegations.auto_tell);
+        let result =
+            read_settings(exec.host.desktop_root()).map(|settings| settings.delegations.auto_tell);
         match result {
             Ok(auto_tell) => report(exec.chat_turn_ended(&state.session_uid, auto_tell).await),
             Err(error) => report(Err(error)),
@@ -567,4 +567,31 @@ pub(super) async fn action(
         }
     }
     Ok(ActionResult::Ready(json!({"ok":true})))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn stage6_auto_tell_reads_host_settings() {
+    let desktop = tempfile::tempdir().unwrap();
+    let mut stored = DesktopSettings::default();
+    stored.pr_watch.auto_tell = false;
+    stored.delegations.auto_tell = true;
+    std::fs::write(
+        desktop.path().join("settings.json"),
+        serde_json::to_vec(&stored).unwrap(),
+    )
+    .unwrap();
+    stored.pr_watch.auto_tell = true;
+    stored.delegations.auto_tell = false;
+    gitterm_core::host_view::publish(
+        desktop.path(),
+        gitterm_core::host_view::HostView {
+            settings: std::sync::Arc::new(stored),
+            guidelines: Default::default(),
+            profiles: None,
+        },
+    );
+    let settings = read_settings(desktop.path()).unwrap();
+    assert!(settings.pr_watch.auto_tell);
+    assert!(!settings.delegations.auto_tell);
 }

@@ -57,8 +57,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     pub fn initialize_workers(&mut self) -> Result<(), String> {
         if self.workers.exits.is_none() {
             self.workers.exits = Some(self.terminals.take_exit_events()?);
-            self.workers.plan_limits =
-                crate::limits::PlanLimitsState::load(self.host.services().state_root());
+            self.workers.plan_limits = crate::limits::PlanLimitsState::load(self.host.work_root());
         }
         Ok(())
     }
@@ -818,7 +817,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         task: &crate::tasks::TaskRecord,
         context: &LaunchContext<'_>,
     ) -> Result<(TerminalCommand, ObjectiveDeliveryState), String> {
-        let root = self.host.services().state_root();
+        let root = self.host.desktop_root();
         let cwd = task
             .worktree
             .path
@@ -1519,7 +1518,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             self.workers
                 .plan_limits
                 .begin_save(crate::plan_limits::PlanLimitsFile::path_in(
-                    self.host.services().state_root(),
+                    self.host.work_root(),
                 ))
         {
             let event = job.run().await;
@@ -1534,7 +1533,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     pub fn update_worker_plan_limits(&mut self, event: crate::limits::PlanLimitsEvent) {
         self.workers.plan_limits.complete_event(
             event,
-            &crate::plan_limits::PlanLimitsFile::path_in(self.host.services().state_root()),
+            &crate::plan_limits::PlanLimitsFile::path_in(self.host.work_root()),
             chrono::Utc::now().timestamp(),
         );
     }
@@ -1548,7 +1547,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         if pin.as_ref().is_some_and(|pin| pin.until <= now) {
             return Err("Routing pin expiry must be in the future".into());
         }
-        let path = crate::plan_limits::PlanLimitsFile::path_in(self.host.services().state_root());
+        let path = crate::plan_limits::PlanLimitsFile::path_in(self.host.work_root());
         // The executor serializes writes. Publish the new policy only once it
         // is durable, so a failed click cannot affect worker admission later.
         let mut staged = self.workers.plan_limits.clone();

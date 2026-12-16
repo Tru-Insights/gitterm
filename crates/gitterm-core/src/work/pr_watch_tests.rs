@@ -44,12 +44,17 @@ pub(crate) fn fixture() -> (tempfile::TempDir, LivePrs) {
     std::fs::write(root.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Example","dir":root,"abbrev":"E","color":"blue","tabs":[],"chats":["root"]}]}).to_string()).unwrap();
     let plan: MergePlan = serde_json::from_value(serde_json::json!({"root_chat_id":"root","entries":[{"repo":"owner/repo","number":53,"step":1}]})).unwrap();
     merge_plan::write_plan(&merge_plan::plans_dir(root), &plan).unwrap();
-    let services = Arc::new(
-        crate::preview::service::ServiceContext::production(root, "pr-watch-test").unwrap(),
-    );
     let catalog_path = root.join("workspaces.json");
-    let live = LivePrs::new(services, None, Arc::new(|| Ok(Box::new(FakeGh))))
-        .with_catalog_source(move || read_fixture_catalog(&catalog_path));
+    let live = LivePrs::new(
+        root.into(),
+        crate::tasks::TaskStore::path_for_config_root(root),
+        Arc::new(
+            crate::preview::service::ServiceContext::production(root, "pr-watch-test").unwrap(),
+        ),
+        None,
+        Arc::new(|| Ok(Box::new(FakeGh))),
+    )
+    .with_catalog_source(move || read_fixture_catalog(&catalog_path));
     (dir, live)
 }
 pub(crate) fn news(live: &LivePrs, key: &str) {
@@ -389,9 +394,11 @@ fn serialized_confirmation_replays_recorded_result_after_agent_restart() {
         live.command(serde_json::from_str(&json).unwrap()).unwrap(),
         first
     );
+    let root = live.root.clone();
+    let task_store_path = live.task_store_path.clone();
     let services = live.services.clone();
     drop(live);
-    let restarted = LivePrs::new(services, None, client);
+    let restarted = LivePrs::new(root, task_store_path, services, None, client);
     assert_eq!(
         restarted
             .command(serde_json::from_str(&json).unwrap())
@@ -1432,10 +1439,13 @@ fn discovery_and_worker_admission_stamp_the_agent_task_store() {
     }
     let path = agent.join("tasks.json");
     std::fs::write(&path, b"{}").unwrap();
-    let services =
-        Arc::new(crate::preview::service::ServiceContext::production(&desktop, "stamps").unwrap());
-    let live = LivePrs::new(services, Some(home), Arc::new(|| Ok(Box::new(FakeGh))))
-        .with_task_store_path(path.clone());
+    let live = LivePrs::new(
+        desktop.clone(),
+        path.clone(),
+        Arc::new(crate::preview::service::ServiceContext::production(&desktop, "stamps").unwrap()),
+        Some(home),
+        Arc::new(|| Ok(Box::new(FakeGh))),
+    );
     live.register_background().unwrap();
     let (_, before) = live.admit_workers().unwrap();
     let before = before.unwrap();

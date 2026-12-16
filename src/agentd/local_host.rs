@@ -2766,12 +2766,24 @@ mod tests {
             .unwrap();
         };
         save_workspace(vec![workspace.clone()]);
+        let save_settings_document = |source: &str| {
+            std::fs::write(directory.join("settings.json"), source).unwrap();
+            #[cfg(target_os = "macos")]
+            if let Ok(settings) = serde_json::from_str(source) {
+                gitterm_core::host_view::publish(
+                    directory,
+                    gitterm_core::host_view::HostView {
+                        settings: Arc::new(settings),
+                        guidelines: Default::default(),
+                        profiles: None,
+                    },
+                );
+            }
+        };
         let save_settings = |model: &str| {
-            std::fs::write(
-                directory.join("settings.json"),
-                json!({"chat":{"last":{"model":model,"effort":"high"}}}).to_string(),
-            )
-            .unwrap();
+            save_settings_document(
+                &json!({"chat":{"last":{"model":model,"effort":"high"}}}).to_string(),
+            );
         };
         let phones = PhoneRegistry::load(directory).unwrap();
         let pair = |scope, grant| {
@@ -2841,7 +2853,7 @@ mod tests {
             Some(r#"{"chat":{"last":{"model":"opus","effort":"max"}}}"#),
         ] {
             if let Some(source) = source {
-                std::fs::write(directory.join("settings.json"), source).unwrap();
+                save_settings_document(source);
             }
             let response = options().reply(&http).await;
             assert_eq!(response.status(), 200, "{:?}", response.body());

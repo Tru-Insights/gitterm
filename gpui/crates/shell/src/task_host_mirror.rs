@@ -605,12 +605,17 @@ impl TaskHostOwner {
             let _entered = servers.runtime.enter();
             if self.ephemeral_listeners {
                 gitterm_browser::browser_mcp::prepare_scoped(
-                    services,
+                    services.clone(),
+                    services.state_root(),
                     ListenerBind::LoopbackEphemeral,
                     SERVER_VERSION,
                 )
             } else {
-                gitterm_browser::browser_mcp::prepare_production_scoped(services, SERVER_VERSION)
+                gitterm_browser::browser_mcp::prepare_production_scoped(
+                    services.clone(),
+                    services.state_root(),
+                    SERVER_VERSION,
+                )
             }
         }
         .context("bind browser MCP after ownership changed")?;

@@ -779,11 +779,13 @@ impl TaskHostOwner {
             let (connection, server) = if live && !ephemeral_listeners {
                 gitterm_browser::browser_mcp::prepare_production_scoped(
                     services.clone(),
+                    services.state_root(),
                     SERVER_VERSION,
                 )
             } else {
                 gitterm_browser::browser_mcp::prepare_scoped(
                     services.clone(),
+                    services.state_root(),
                     ListenerBind::LoopbackEphemeral,
                     SERVER_VERSION,
                 )
@@ -911,9 +913,20 @@ impl TaskHostOwner {
             Default::default()
         };
         #[cfg(test)]
-        let mut host = TaskHost::new(Some(store), (*services).clone(), sender);
+        let mut host = TaskHost::new(
+            Some(store),
+            (*services).clone(),
+            sender,
+            services.state_root(),
+            services.state_root(),
+        );
         #[cfg(not(test))]
-        let mut host = TaskHost::read_only(Some(store), (*services).clone(), sender);
+        let mut host = TaskHost::read_only(
+            Some(store),
+            (*services).clone(),
+            sender,
+            services.state_root(),
+        );
         if live && !task_read_only && !crate::safe_mode::active(cx) {
             launch::restore_task_launch_queue(&mut host, &iced_config)?;
         }

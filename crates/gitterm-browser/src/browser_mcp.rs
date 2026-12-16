@@ -601,7 +601,7 @@ pub fn prepare(
 /// The browser server for a host's [`ServiceContext`] (the GPUI preview),
 /// on a bind the host chose (an OS-assigned loopback port) instead of the V6
 /// band, with its own bearer token. Its config dir is
-/// `services.state_root()`, its profile `services.browser_profile_dir()`,
+/// the browser root supplied by the host,
 /// and every tool call is checked against
 /// `services` in the server's dispatch, so a client that ignores
 /// `--allowedTools` is refused too. A preview context always runs the
@@ -612,35 +612,39 @@ pub fn prepare(
 #[cfg(any(feature = "agent-host", test))]
 pub fn prepare_scoped(
     services: Arc<ServiceContext>,
+    browser_root: &Path,
     bind: ListenerBind,
     version: &'static str,
 ) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
-    prepare_scoped_listener(services, bind.bind()?, version)
+    prepare_scoped_listener(services, browser_root, bind.bind()?, version)
 }
 
 /// GPUI Live shares its admitted service context and the production V6 bind.
 #[cfg(any(feature = "agent-host", test))]
 pub fn prepare_production_scoped(
     services: Arc<ServiceContext>,
+    browser_root: &Path,
     version: &'static str,
 ) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
     let listener = bind_v6_loopback_listener(services.task_mcp().instance_id())?;
-    prepare_scoped_listener(services, listener, version)
+    prepare_scoped_listener(services, browser_root, listener, version)
 }
 
 #[cfg(any(feature = "agent-host", test))]
 fn prepare_scoped_listener(
     services: Arc<ServiceContext>,
+    browser_root: &Path,
     listener: std::net::TcpListener,
     version: &'static str,
 ) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
-    prepare_scoped_with_token(services, listener, fresh_token(), version)
+    prepare_scoped_with_token(services, browser_root, listener, fresh_token(), version)
 }
 
 /// A host-reserved loopback listener and persisted bearer, used by the agent.
 #[cfg(any(feature = "agent-host", test))]
 pub fn prepare_scoped_with_token(
     services: Arc<ServiceContext>,
+    browser_root: &Path,
     listener: std::net::TcpListener,
     token: String,
     version: &'static str,
@@ -656,12 +660,14 @@ pub fn prepare_scoped_with_token(
     } else {
         DefaultTarget::OpenOnFirstUse
     };
-    let browser =
-        BrowserControlService::with_profile_dir(services.browser_profile_dir()?, default_target);
+    let browser = BrowserControlService::with_profile_dir(
+        services.browser_profile_dir_at(browser_root)?,
+        default_target,
+    );
     let engine = if services.browser_read_only() {
         BrowserEngine::GitTerm(browser.clone())
     } else {
-        BrowserEngine::from_shared_config(services.state_root(), browser.clone())
+        BrowserEngine::from_shared_config(browser_root, browser.clone())
     };
     serve_on_with_token(listener, browser, engine, Some(services), token, version)
 }
@@ -1994,6 +2000,15 @@ fn tool_error(error: impl std::fmt::Display) -> CallToolResult {
 
 #[cfg(test)]
 mod tests {
+    fn prepare_fixture_scoped(
+        services: Arc<ServiceContext>,
+        bind: ListenerBind,
+        version: &'static str,
+    ) -> std::io::Result<(BrowserMcpConnection, BrowserMcpServer)> {
+        let browser_root = services.state_root().to_path_buf();
+        prepare_scoped(services, &browser_root, bind, version)
+    }
+
     use super::*;
     use rmcp::{
         transport::{
@@ -2148,7 +2163,7 @@ mod tests {
             TEST_VERSION,
         )
         .unwrap();
-        let (browser, browser_server) = prepare_scoped(
+        let (browser, browser_server) = prepare_fixture_scoped(
             services.clone(),
             ListenerBind::LoopbackEphemeral,
             TEST_VERSION,
@@ -2999,7 +3014,8 @@ mod tests {
         let services = live_services(root.path());
         let devtools = fake_chrome_in(&services.browser_profile_dir().unwrap()).await;
         let (connection, server) =
-            prepare_scoped(services, ListenerBind::LoopbackEphemeral, TEST_VERSION).unwrap();
+            prepare_fixture_scoped(services, ListenerBind::LoopbackEphemeral, TEST_VERSION)
+                .unwrap();
         let (a, task) = serve_and_connect(&connection, server, "fixture-chat-a").await;
         let descriptor = connection.claude_mcp_server(Some("fixture-chat-b"));
         let transport = StreamableHttpClientTransport::from_config(
@@ -3113,7 +3129,7 @@ mod tests {
         let preview = preview_services(root.path());
         let devtools = fake_chrome_in(&preview.browser_profile_dir().unwrap()).await;
         let (connection, server) =
-            prepare_scoped(preview, ListenerBind::LoopbackEphemeral, TEST_VERSION).unwrap();
+            prepare_fixture_scoped(preview, ListenerBind::LoopbackEphemeral, TEST_VERSION).unwrap();
         let (client, task) = serve_and_connect(&connection, server, "fixture-chat").await;
         let result = call(&client, "browser_open", serde_json::json!({})).await;
         assert_eq!(error_text(&result), preview_notice("browser_open"));
@@ -3134,7 +3150,7 @@ mod tests {
         )
         .unwrap();
         let services = live_services(root.path());
-        let (connection, _) = prepare_scoped(
+        let (connection, _) = prepare_fixture_scoped(
             services.clone(),
             ListenerBind::LoopbackEphemeral,
             TEST_VERSION,
@@ -3168,7 +3184,8 @@ mod tests {
         let profile = services.browser_profile_dir().unwrap();
         let devtools = fake_chrome_in(&profile).await;
         let (connection, server) =
-            prepare_scoped(services, ListenerBind::LoopbackEphemeral, TEST_VERSION).unwrap();
+            prepare_fixture_scoped(services, ListenerBind::LoopbackEphemeral, TEST_VERSION)
+                .unwrap();
         let server_task = tokio::spawn(server.run());
         // The owned startup child exits only when fake CDP receives Browser.close.
         // Open has not verified its endpoint yet, and must not launch Chrome.
@@ -3283,7 +3300,7 @@ mod tests {
         use gitterm_core::preview::service::preview_notice;
         let dir = tempdir().unwrap();
         let services = preview_services(dir.path());
-        let (connection, server) = prepare_scoped(
+        let (connection, server) = prepare_fixture_scoped(
             services.clone(),
             ListenerBind::LoopbackEphemeral,
             TEST_VERSION,
@@ -3341,7 +3358,7 @@ mod tests {
         let services = preview_services(dir.path());
         let profile = services.browser_profile_dir().unwrap();
         let devtools = fake_chrome_in(&profile).await;
-        let (connection, server) = prepare_scoped(
+        let (connection, server) = prepare_fixture_scoped(
             services.clone(),
             ListenerBind::LoopbackEphemeral,
             TEST_VERSION,
@@ -3418,7 +3435,7 @@ mod tests {
             r#"{"engine": "agent-browser"}"#,
         )
         .unwrap();
-        let (connection, _server) = prepare_scoped(
+        let (connection, _server) = prepare_fixture_scoped(
             services.clone(),
             ListenerBind::LoopbackEphemeral,
             TEST_VERSION,
@@ -3462,7 +3479,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let services = preview_services(dir.path());
         let devtools = fake_chrome_in(&services.browser_profile_dir().unwrap()).await;
-        let (connection, server) = prepare_scoped(
+        let (connection, server) = prepare_fixture_scoped(
             services.clone(),
             ListenerBind::LoopbackEphemeral,
             TEST_VERSION,

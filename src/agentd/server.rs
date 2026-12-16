@@ -821,10 +821,15 @@ impl GitTermAgentService {
         desktop_root: PathBuf,
         transcript_home: PathBuf,
     ) -> Result<Self, String> {
-        let recordings = self.task_host().map_or_else(
-            || desktop_root.join("recordings"),
-            |host| host.recordings_dir(),
-        );
+        let task_status = self.task_status.clone();
+        let recordings = move || {
+            task_status
+                .read()
+                .unwrap()
+                .owner
+                .as_ref()
+                .map(|host| host.recordings_dir())
+        };
         let root = config.app_config_root.clone().unwrap_or(desktop_root);
         let local = self
             .local
@@ -837,7 +842,7 @@ impl GitTermAgentService {
         #[cfg(target_os = "macos")]
         let policy_catalog = self.catalog.clone();
         let policy_path = config.store_dir.join("config.json");
-        let host = super::phone_http::AgentPhoneHost::new(
+        let host = super::phone_http::AgentPhoneHost::with_recordings_source(
             (*self.claude_chats()).clone(),
             recordings,
             root.clone(),
@@ -6190,11 +6195,18 @@ mod tests {
         let desktop = dir.path().join("desktop");
         std::fs::create_dir(&desktop).unwrap();
         workspace_fixture(&desktop, &[json!({})]);
-        std::fs::write(
-            desktop.join("settings.json"),
-            r#"{"chat":{"last":{"model":"sonnet","effort":"high"}}}"#,
-        )
+        let settings = serde_json::from_value(json!({
+            "chat": {"last": {"model": "sonnet", "effort": "high"}}
+        }))
         .unwrap();
+        gitterm_core::host_view::publish(
+            &desktop,
+            gitterm_core::host_view::HostView {
+                settings: Arc::new(settings),
+                guidelines: Default::default(),
+                profiles: None,
+            },
+        );
         let config = PhoneServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             store_dir: dir.path().join("agent"),

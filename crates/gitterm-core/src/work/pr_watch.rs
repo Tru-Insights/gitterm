@@ -70,7 +70,7 @@ pub struct LivePrs {
     read_cache: Arc<crate::file_read_cache::ReadCache>,
     pub root: PathBuf,
     task_store_path: PathBuf,
-    pub services: Arc<crate::preview::service::ServiceContext>,
+    services: Arc<crate::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
     // Refreshes serialize only with each other, never with ingress.
     refresh_serial: Arc<Mutex<()>>,
@@ -266,14 +266,16 @@ pub struct PullRequestGroup {
 impl LivePrs {
     #[cfg(any(feature = "agent-host", test))]
     pub fn new(
+        work_root: PathBuf,
+        task_store_path: PathBuf,
         services: Arc<crate::preview::service::ServiceContext>,
         home: Option<PathBuf>,
         client: ClientFactory,
     ) -> Self {
         Self {
-            root: services.state_root().into(),
+            root: work_root,
             catalog_source: None,
-            task_store_path: crate::tasks::TaskStore::path_for_config_root(services.state_root()),
+            task_store_path,
             services,
             home,
             client,
@@ -331,11 +333,6 @@ impl LivePrs {
         let file = source()?;
         let (workspaces, closed) = file.workspaces.iter().cloned().partition(|w| w.active);
         Ok(Catalog { workspaces, closed })
-    }
-
-    pub fn with_task_store_path(mut self, path: PathBuf) -> Self {
-        self.task_store_path = path;
-        self
     }
 
     pub fn task_finished(&self, store: &crate::tasks::TaskStore, id: &str) {

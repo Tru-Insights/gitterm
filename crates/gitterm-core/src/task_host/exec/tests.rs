@@ -58,7 +58,8 @@ fn adapters_and_executor_are_implementable_without_a_frontend() {
     // Type-check the constructor without opening an ingress or creating a host.
     assert_send_sync::<Callers>();
     type TestExecutor = Executor<Terminals, Sink>;
-    let _: fn(TaskHost, Terminals, Sink, Arc<dyn CallerFacts>) -> TestExecutor = Executor::new;
+    let _: fn(TaskHost, Terminals, Sink, Arc<dyn CallerFacts>, &Path, PathBuf) -> TestExecutor =
+        Executor::new;
     // Both traits remain object-safe for a host's adapter boundary.
     let _: &dyn WorkerTerminals = &Terminals;
     let _: &dyn DeliverySink = &Sink;
@@ -178,7 +179,7 @@ impl Fixture {
         std::fs::write(root.join("settings.json"),serde_json::to_vec(&json!({"agent_presets":[{"name":"Codex","command":"codex"},{"name":"Claude","command":"claude"}],"review":{"max_concurrent_reviews":1}})).unwrap()).unwrap();
         let store = TaskStore::load(root.join("tasks.json")).unwrap();
         let (commands, receiver) = command_channel();
-        let host = TaskHost::new(Some(store), services, commands);
+        let host = TaskHost::new(Some(store), services, commands, &root, &root);
         host.issue_caller("caller");
         let caller = Caller {
             tab: CallerTab {
@@ -200,7 +201,14 @@ impl Fixture {
             local_root: Some(fixture.clone()),
         };
         let callers = Arc::new(LiveCallers(Mutex::new(vec![caller]), Mutex::default()));
-        let mut executor = Executor::new(host, Terminals, Sink, callers.clone());
+        let mut executor = Executor::new(
+            host,
+            Terminals,
+            Sink,
+            callers.clone(),
+            &root,
+            root.join("worktrees"),
+        );
         executor.effects.fixtures = vec![fixture];
         executor.effects.preview = Some(preview);
         Self {
@@ -1030,6 +1038,8 @@ async fn executor_merge_plan_get_overlays_agent_live_prs_and_discovered_prs() {
     );
     let live = Arc::new(
         crate::work::pr_watch::LivePrs::new(
+            f.root.clone(),
+            f.root.join("tasks.json"),
             Arc::new(f.executor.host.services().clone()),
             None,
             Arc::new(|| Ok(Box::new(crate::work::pr_watch::tests::FakeGh))),

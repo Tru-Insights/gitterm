@@ -406,7 +406,11 @@ impl ServiceContext {
     /// The same relative name as production's `browser-profile`, so cutover
     /// changes only the root. In preview it is checked to stay inside it.
     pub fn browser_profile_dir(&self) -> io::Result<PathBuf> {
-        let dir = self.root.join("browser-profile");
+        self.browser_profile_dir_at(&self.root)
+    }
+
+    pub fn browser_profile_dir_at(&self, browser_root: &Path) -> io::Result<PathBuf> {
+        let dir = browser_root.join("browser-profile");
         match &self.mode {
             Mode::Preview(preview) | Mode::FixtureLaunch { preview, .. } => preview.scoped(&dir),
             Mode::Production => Ok(dir),

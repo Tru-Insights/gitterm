@@ -3,6 +3,7 @@ use super::{local_host::LocalHost, task_host::AgentDeliverySink};
 use gitterm_core::work::{pr_watch::LivePrs, pr_watch_delivery::AutoTell};
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -12,6 +13,7 @@ pub(super) async fn run(
     local: Weak<LocalHost>,
     snapshots: tokio::sync::watch::Sender<super::protocol::v6::WatchTasksEvent>,
     stopped: tokio_util::sync::CancellationToken,
+    settings_root: PathBuf,
 ) -> Result<(), String> {
     let registering = live.clone();
     match tokio::task::spawn_blocking(move || registering.register_background()).await {
@@ -33,7 +35,13 @@ pub(super) async fn run(
     #[cfg(target_os = "macos")]
     let _catalog_watch = tokio::spawn(catalog_changes(live.clone(), catalog, stopped.clone()));
     tokio::join!(
-        watch(live.clone(), local, snapshots, stopped.clone()),
+        watch(
+            live.clone(),
+            local,
+            snapshots,
+            stopped.clone(),
+            &settings_root
+        ),
         workers(live.clone(), stopped)
     );
     tokio::task::spawn_blocking(move || live.finish())
@@ -123,6 +131,7 @@ async fn watch(
     local: Weak<LocalHost>,
     snapshots: tokio::sync::watch::Sender<super::protocol::v6::WatchTasksEvent>,
     stopped: tokio_util::sync::CancellationToken,
+    settings_root: &Path,
 ) {
     let mut delivery = None;
     let mut published = None;
@@ -160,7 +169,7 @@ async fn watch(
                 }
             }
             let enabled =
-                super::task_executor::read_settings(&live.root).map(|s| s.pr_watch.auto_tell);
+                super::task_executor::read_settings(settings_root).map(|s| s.pr_watch.auto_tell);
             let result = match enabled {
                 Ok(enabled) => match &mut delivery {
                     Some(delivery) => {

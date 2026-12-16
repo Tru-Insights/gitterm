@@ -328,7 +328,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 .as_ref()
                 .and_then(|store| store.delegation(id))
                 .ok_or_else(|| format!("delegation {id} is not stored"))?;
-            let root = self.host.services().state_root();
+            let root = self.host.work_root();
             let mut run = crate::delegations::codex_run(delegation, root)?;
             run.guidelines = self.run_instructions(&run.cwd, &delegation.parent.workspace)?;
             let stop = CodexStop::new();
@@ -532,7 +532,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         cwd: &Path,
         workspace: &str,
     ) -> Result<Option<crate::guidelines::Guidelines>, String> {
-        let root = self.host.services().state_root();
+        let root = self.host.desktop_root();
         if self.host.services().is_preview() {
             self.preview_roots()?
                 .scoped(root)
@@ -619,7 +619,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
     }
     pub(super) fn policy(&self) -> PolicyNow {
         let file = crate::plan_limits::PlanLimitsFile::load(
-            &crate::plan_limits::PlanLimitsFile::path_in(self.host.services().state_root()),
+            &crate::plan_limits::PlanLimitsFile::path_in(self.host.work_root()),
         );
         let evaluation = crate::plan_limits::evaluate_policy(&file, chrono::Utc::now().timestamp());
         PolicyNow {
@@ -628,7 +628,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         }
     }
     pub(super) fn settings(&self) -> crate::settings::DesktopSettings {
-        let root = self.host.services().state_root();
+        let root = self.host.desktop_root();
         // After Stage 4 handoff D the agent's snapshot is the source (S11).
         if let Some(view) = crate::host_view::current(root) {
             return (*view.settings).clone();

@@ -1,14 +1,14 @@
 //! Browser MCP lifetime follows task ownership, independently of desktop links.
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
 
 use gitterm_browser::browser_mcp::{
     BrowserCallerAdmission, BrowserMcpConnection, BrowserMcpServer,
 };
-use gitterm_core::{preview::service::ServiceContext, task_host::exec::CallerFacts};
+use gitterm_core::task_host::exec::CallerFacts;
 
 use super::{local_host::LocalHost, task_host::AgentExecutor};
 
@@ -21,13 +21,13 @@ pub(super) struct BrowserHost {
 }
 impl BrowserHost {
     pub fn start(
-        services: Arc<ServiceContext>,
+        browser_root: &Path,
         executor: Weak<tokio::sync::Mutex<AgentExecutor>>,
         callers: Arc<dyn CallerFacts>,
         local: Weak<LocalHost>,
         prepared: (BrowserMcpConnection, BrowserMcpServer),
     ) -> Result<Self, String> {
-        let recordings = services.state_root().join("recordings");
+        let recordings = browser_root.join("recordings");
         let active = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
         let grants = active.clone();
         let (connection, server) = prepared;

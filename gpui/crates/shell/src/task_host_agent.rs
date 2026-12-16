@@ -792,7 +792,13 @@ impl TaskHostOwner {
         self.agent_disconnected(cx);
         let services = self.host.services().clone();
         let store = TaskStore::load(self.host.store().as_ref().unwrap().path()).unwrap();
-        self.host = TaskHost::new(Some(store), services, sender);
+        self.host = TaskHost::new(
+            Some(store),
+            services.clone(),
+            sender,
+            services.state_root(),
+            services.state_root(),
+        );
         self.agent = AgentHost::recover(&self.host).unwrap();
     }
 

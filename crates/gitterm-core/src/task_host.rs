@@ -219,6 +219,8 @@ pub struct TaskHost {
     read_only_store: Option<TaskStore>,
     authority: TaskAuthority,
     services: ServiceContext,
+    desktop_root: std::path::PathBuf,
+    work_root: std::path::PathBuf,
     commands: TaskControlSender,
     launch_queue: Vec<QueuedTaskLaunch>,
     delegations: crate::delegation_state::State,
@@ -233,20 +235,26 @@ impl TaskHost {
         store: Option<TaskStore>,
         services: ServiceContext,
         commands: TaskControlSender,
+        desktop_root: &std::path::Path,
+        work_root: &std::path::Path,
     ) -> Self {
-        Self::with_store(store, services, commands)
+        Self::with_store(store, services, commands, desktop_root, work_root)
     }
 
     fn with_store(
         store: Option<TaskStore>,
         services: ServiceContext,
         commands: TaskControlSender,
+        desktop_root: &std::path::Path,
+        work_root: &std::path::Path,
     ) -> Self {
         Self {
             read_only: false,
             read_only_store: None,
             authority: store.into(),
             services,
+            desktop_root: desktop_root.into(),
+            work_root: work_root.into(),
             commands,
             launch_queue: Vec::new(),
             delegations: Default::default(),
@@ -260,8 +268,9 @@ impl TaskHost {
         store: Option<TaskStore>,
         services: ServiceContext,
         commands: TaskControlSender,
+        desktop_root: &std::path::Path,
     ) -> Self {
-        let mut view = Self::with_store(None, services, commands);
+        let mut view = Self::with_store(None, services, commands, desktop_root, desktop_root);
         view.read_only = true;
         view.read_only_store = store;
         view
@@ -273,6 +282,14 @@ impl TaskHost {
 
     pub fn services(&self) -> &ServiceContext {
         &self.services
+    }
+
+    pub fn desktop_root(&self) -> &std::path::Path {
+        &self.desktop_root
+    }
+
+    pub fn work_root(&self) -> &std::path::Path {
+        &self.work_root
     }
 
     /// Register only when the frontend issues this session's MCP descriptors.
@@ -639,8 +656,22 @@ impl TaskHost {
                     .ok_or_else(|| format!("delegation {id} does not exist"))
             })
             .and_then(|delegation| {
-                let record =
-                    delegations::delegation_record(delegation, self.services.state_root())?;
+                let log_exists = |root: &std::path::Path| {
+                    let path = delegations::log_path(root, &delegation.delegation_id);
+                    path.try_exists().map_err(|error| {
+                        format!("inspect delegation log {}: {error}", path.display())
+                    })
+                };
+                let root = if delegation.codex_child().is_some()
+                    && self.work_root != self.desktop_root
+                    && !log_exists(&self.work_root)?
+                    && log_exists(&self.desktop_root)?
+                {
+                    &self.desktop_root
+                } else {
+                    &self.work_root
+                };
+                let record = delegations::delegation_record(delegation, root)?;
                 Ok((Box::new(delegation.clone()), record))
             });
         match found {
