@@ -59,14 +59,11 @@ runs in GPUI (decision O4).
   task/PR/delivery journal to Stage 6, and this plan does not build one
   (§2.5): PR, delivery and task stores stay separate files, each with its own
   idempotent receipt, so no cross-file transaction is needed.
-- **Stage 3.** The catalog lives in the agent root. Stage 6 never reads
-  desktop `workspaces.json`. Stage 3 owns the agent's remaining reads of it.
-  The macOS PR source is the catalog (`A/task_host.rs:419-428`,
-  `C/work/pr_watch.rs:325-334,1252,1847-1852`). See the non-macOS gap in §5
-  and the other catalog consumers in §1.8 X4.
-  Slice 0 confirms that Stage 3 re-pointed them to the catalog. Any it did not
-  is reported to the coordinator as a Stage 3 gap, and slice 1 re-points it to
-  Stage 3's catalog handle.
+- **Stage 3.** On macOS, PR discovery, worker discovery and backfill use the
+  catalog in the agent root (`A/task_host.rs:419-428`,
+  `C/work/pr_watch.rs:325-334,1252,1847-1852`). On other targets, these
+  consumers keep the v6 legacy sources (O13). See the other catalog
+  consumers in §1.8 X4.
 - **1(b) round 6** fixed the Usage routing pin (L3) and **Index older
   chats** (F3). Both calls are present on this base in `465484e0`.
   Slice 2 uses the existing calls.
@@ -199,7 +196,7 @@ explicit root.
 | X1 | `C/delegations.rs:1212-1216` (`log_path`, `delegations/<id>.jsonl`), set for a run by `C/task_host/exec/runs.rs:331` (`codex_run`); reported as `log_path` by `delegation_record` (`C/delegations.rs:1304`, called at `C/task_host.rs:643`) | Agent-started Codex runs append their log in the desktop root | **Stage 6.** New runs use the work root, so they switch at R/F/L activation. A run in flight at the switch keeps its open file. Logs from earlier runs stay where they are as history. `delegation_record` names the file that exists: the agent root first, then the desktop root (decision O12). Never copied |
 | X2 | `recordings/`: `A/browser_host.rs:30` (browser recordings), `B/browser_recording.rs:59-64` (`Recordings::new`), `A/server.rs:824-827` (the phone listener serves them; falls back to `desktop_root/recordings` when there is no task host), `C/remote/phone/phone_http.rs:1129` (`/api/recordings/<name>`). `A/phone_http.rs:314,499` are test fixtures | Desktop root | **Stage 6, handoff B.** Renamed with the profile (decision O2). The phone listener takes the browser root from the task host. With no task host, recordings report "unavailable" and no longer fall back to the desktop root. The fixtures follow the code |
 | X3 | `B/browser_mcp.rs:664` (`BrowserEngine::from_shared_config(services.state_root(), ..)`, reads `browser.json`, TRU-177, once at start) | Desktop `browser.json`. No GitTerm writer: the owner edits it by hand | **Stage 6, handoff B.** Copied verbatim into the agent root. The source stays as history. After B is `active` the agent reads the agent-root file. The owner is told, as for O1 |
-| X4 | `A/task_panel.rs:405-409` → `C/task_host/create.rs:86-110` (`task_workspace_gh_account`), `C/task_host/exec/launch.rs:827-834` (workspace environment), `C/task_host/exec/effects.rs:816-823` (`saved_workspaces`), and `C/remote/phone/agent_host.rs:369-403,502-505,862-870` (phone catalog consumers) | Task callers use the catalog through `A/task_host.rs:1116-1127`. Phone uses the catalog installed at `A/server.rs:860-869`. The PR owner uses the catalog on macOS and the desktop workspace file elsewhere (`A/task_host.rs:419-431,897-914`) | **Stage 3** (catalog). See the non-macOS gap in §5 |
+| X4 | `A/task_panel.rs:405-409` → `C/task_host/create.rs:86-110` (`task_workspace_gh_account`), `C/task_host/exec/launch.rs:827-834` (workspace environment), `C/task_host/exec/effects.rs:816-823` (`saved_workspaces`), and `C/remote/phone/agent_host.rs:369-403,502-505,862-870` (phone catalog consumers) | Task callers use the catalog through `A/task_host.rs:1116-1127`. Phone uses the catalog installed at `A/server.rs:860-869`. The PR owner uses the catalog on macOS and the desktop workspace file elsewhere (`A/task_host.rs:419-431,897-914`) | **Stage 3** (catalog). See O13 for non-macOS |
 | X5 | `C/task_host/exec/effects.rs:474` → `C/task_host/create.rs:17-42` (`saved_task_worktree_root`) | The activated host settings supply `task_worktree_root`. Before activation the desktop setting supplies it. The default path is `<desktop root>/worktrees` | **Stage 4** owns the setting (it comes from `HostSettings`). **Stage 6, slice 1** makes the worktree root explicit. The default path stays `~/.config/gitterm-v6/worktrees/`, because existing worktrees are registered in their repositories and task rows hold their absolute paths (decision O11). Nothing moves |
 | X6 | Settings read from the services root: `C/task_host/exec/runs.rs:630-640` (`settings()`), `A/task_executor.rs:84-86,351-362` (launch settings), `:343` (`delegations.auto_tell`), `A/task_host.rs:390-392` (`agent_presets`), `A/pr_watch.rs:162-163` (`pr_watch.auto_tell`), `C/remote/phone/agent_host.rs:433-442` (`host_chat_defaults`) | Launch settings, presets and both auto-tell consumers already use the activated host view through the Stage 4 settings reader, with desktop fallback before activation. Phone chat defaults read the desktop file | `HostSettings` snapshot. **Stage 4** owns launch settings and presets, and slice 0 confirms them. **Stage 6, slice 1** owns `pr_watch.auto_tell`, `delegations.auto_tell` and the phone's chat defaults (O10) |
 | X7 | `C/task_host/exec/mod.rs:205` (`task_store_root` starts as the services root; `:218` replaces it with the lease root) | Initial value only | **Stage 6, slice 1:** initialised from the lease root, with no services-root default |
@@ -433,7 +430,7 @@ New `Handshake` capabilities, each advertised only when served:
   the agent's in-memory state. It replaces L4's file read.
 - **The routing pin and Index older chats** use the calls 1(b) round 6 ships.
   Stage 6 adds no second path. §3.3 applies to whatever calls carry them.
-- **`TaskControl.PrWatchAction { command_json }`** stays for confirm,
+- **`HostAction.PrWatchAction { command_json }`** stays for confirm,
   execute, control, review, note and flush. `Note` and `FlushFacts` from a
   client are accepted for compatibility. After 1(d) the agent produces them
   itself from its own chats.
@@ -475,30 +472,31 @@ another of the owner's Macs. Stage 6 gives the shared bearer no new power.
 |---|---|---|---|---|
 | `WatchPrs` | yes | yes, rows for this host's catalog workspaces | no | no (tools only) |
 | `ListChatFacts`, chat in a catalog workspace | yes | yes | no | no |
-| `ListChatFacts`, chat outside every catalog workspace | yes | yes, the same chats the legacy `pr_watch_json` index already sends it (no narrowing, no widening) | no RPC. The phone's own chat list keeps listing and attaching these chats with what it shows today (OVERNIGHT 1) | no |
-| PR confirm, execute, control, review | yes | yes; `execute` requires a confirm token bound to the same principal and request | no | no |
+| `ListChatFacts`, chat outside every catalog workspace | yes | no | no RPC. The phone's own chat list keeps listing and attaching these chats with what it shows today (OVERNIGHT 1) | no |
+| PR confirm, execute, control, review (`HostAction.PrWatchAction`) | yes | no | no | no |
 | Routing pin (1(b)'s call) | yes | **no**: local owner only | no | no |
 | `GetPlanLimits` | yes | yes | no | `plan_limits` tool, read only |
 | Index older chats (1(b)'s call) | yes | **no**: local owner only | no | no |
 | `SubsystemStatus` (Handshake and update event) | name, ready, reason, error | name, ready, reason, error | only through the phone status API: name, ready and `reason`. Never `error`, a path or a port | no |
 | `state-activate`, handoff retry | yes | no | no | no |
 | `merge_plan_set` / `merge_plan_get` | n/a | n/a | no | yes, within the caller's own chat tree (existing caller admission) |
-| Browser tools, `html_preview` | `BrowserUi` as today | `BrowserUi` as today | no | yes, through `browser_host` admission (`A/browser_host.rs:30-58`) |
+| Browser tools, `html_preview` | `BrowserUi` as today | no | no | yes, through `browser_host` admission (`A/browser_host.rs:30-58`) |
 | Phone list, attach, start, pair, revoke | as 1(b) | as 1(b) | as 1(b), PHONE-MODES tiers | no |
 
 An MCP credential (`mcp-tokens.json` or the proxy bearer) carries no PR
 action, settings, pin or catalog authority. A phone credential carries none
 of the authorities above. A proxy from a local socket cannot raise either.
-Slice 2 checks the shared-bearer rows against what `TaskControl` accepts in
-v6 today and changes none of them. If 1(b) round 6 lets a shared bearer set
-the pin or run a backfill, slice 2 adds the local-owner check.
+Slice 2 preserves the v6 local-owner checks on `HostAction`, `BrowserUi` and
+`WatchTasks` (O14). Each new PR or fact read gets a shared-bearer test that
+checks refusal or an empty result for data outside the catalog. Shared
+bearers receive no legacy PR index.
 
 ## 4. R4 budgets at real size
 
 Sizes: 70 panes, about 40 workspaces, thousands of chats and fact files, a
-10,000-event chat, the 23.7 MB task store (Stage 5 fixture) and the owner's
-real PR set (about 150 watched PRs). Slice 0 measures the real counts on a
-fixture copy the coordinator makes. Workers never read `~/.config/gitterm-v6`.
+10,000-event chat and the 23.7 MB task store (Stage 5 fixture). The 12-16
+owner-size counts for the synthetic fixture are in the slice 0 record.
+Workers never read `~/.config/gitterm-v6`.
 
 **PR polling: v6's code and cadence, moved and not changed** (STAGE6-CALLS).
 
@@ -516,24 +514,26 @@ fixture copy the coordinator makes. Workers never read `~/.config/gitterm-v6`.
   7. issue comments;
   8. review comments.
 
-  That is **8 spawns for an open PR** (7 if it has no head or base yet) and
-  **1 for a merged or closed one**. The reads send ETags, so a 304 costs no
-  rate limit (`C/prs.rs:11-12`). It still costs a process.
+  That is **8 spawns for an open PR** with a head and base (two fewer for
+  each missing ref) and **1 for a merged or closed one**. The reads send
+  ETags, so a 304 costs no rate limit (`C/prs.rs:11-12`). It still costs a
+  process.
 - **Spawns per account.** Each round adds one spawn per account:
   `gh auth token --user` for a mapped account, or `gh api user` for gh's
   active one (`C/prs.rs:1740-1752`).
-- **Round time.** `poll` takes accounts, then PRs, then reads, all one after
-  another (`C/prs.rs:1727-1784`). A round of N due open PRs over A accounts
-  takes about (A + 8·N)·t, where t is the wall time of one `gh` spawn. After
-  `POLL_DEADLINE` (90 s) it starts no more PRs: the rest are counted `skipped`
-  and wait for the next round.
-- **The known slip is v6 behaviour.** v6 skips PRs at about 150 open PRs due
-  together. Stage 6 does not change that and treats it as v6 behaviour, not a
-  new problem.
-- **Slice 0 measures it**, on the owner-size PR set with real read-only `gh`
-  calls. It runs the same set on the v6 build and on the Stage 6 build and
-  records, per round: spawns, median and p95 t, round time, PRs `skipped`, and
-  spawns per hour at steady state. The numbers go in the PR.
+- **Round time.** The v6 owner admits up to 25 due PRs per round
+  (`C/work/pr_live.rs:268-311`). Within that batch, `poll` takes accounts,
+  PRs and reads sequentially (`C/prs.rs:1727-1784`). A round of N admitted
+  open PRs over A accounts takes about (A + 8·N)·t, where t is the wall
+  time of one `gh` invocation. Once `POLL_DEADLINE` (90 s) is reached, it
+  finishes the current PR and counts the remaining admitted PRs as
+  `skipped`. Both admission deferrals and deadline skips wait for a later
+  round.
+- **Slice 0 measures the v6 behavior** on the synthetic owner-size PR set
+  with a controlled, seeded `gh` stub on PATH (O15). It records spawns,
+  median and p95 timings, round duration, deferrals and deadline skips at
+  about 150 due PRs, and the steady-state rate with a backlog. Slice 3 checks
+  the same read sequence and cadence against this baseline.
 - **Pass mark.** Stage 6 is within noise of v6. If it is worse, that is a
   blocker. If it is equal, optimisation (fewer reads per PR, parallel reads, a
   GraphQL batch) is out of scope.
@@ -639,28 +639,29 @@ Record the numbers and any changed rows in the PR. No code.
   `crates/gitterm-core/src/stage4.rs:23` (`stage4-floor.json`) are present.
   The shared `origin/v6` at inspection was `dfd2fba8`. The inventory uses
   the assigned base, which includes `v6` through `a763d239`.
-- **Stage 3 gap.** PR discovery, worker scans and **Index older chats**
-  still receive a legacy `workspaces.json` source on non-macOS through
+- **Stage 3 platform behavior.** PR discovery, worker scans and **Index
+  older chats** receive a legacy `workspaces.json` source on non-macOS through
   `A/task_host.rs:419-431,897-914`. The Stage 3 catalog handle is installed
   on macOS (`A/server.rs:3215-3230,3267-3269`). The separate non-macOS
   host workspace listing also retains its legacy source
-  (`A/server.rs:381-398`). Slice 1 needs a decision on the workspace
-  and settings sources to use on non-macOS.
+  (`A/server.rs:381-398`). The coordinator confirmed the legacy
+  non-macOS sources on 12-16 (O13).
 - **Stage 4 check.** X5 resolves the configured worktree root from the host
   snapshot after handoff D. X6 launch settings and presets use the same
   snapshot after D. Both auto-tell consumers also use the Stage 4 settings
-  reader on this base. Phone chat defaults still read the desktop settings
-  file, as accounted for by slice 1. The Stage 4 host snapshot is installed
-  on macOS (`A/server.rs:3215-3251`). The non-macOS task settings reader
+  reader on this base. Phone chat defaults use `desktop_store::read_settings`,
+  which already prefers a published host snapshot and falls back to the
+  desktop settings file when there is no snapshot (`C/desktop_store.rs:1117-1123`).
+  The Stage 4 host snapshot is installed on macOS (`A/server.rs:3215-3251`).
+  The non-macOS task settings reader
   falls back to desktop settings (`A/task_executor.rs:351-362`).
-- **Slice 2 authorization discrepancy.** `PrWatchAction` is part of
+- **Slice 2 authorization decision.** `PrWatchAction` is part of
   `HostAction` (`agent.proto:720,741`). The shipped GPUI forwards it through
   `HostAction` (`S/pr_live.rs:2416-2419`). The base and `origin/v6` require
   local owner for `TaskControl`, `HostAction`, `BrowserUi` and `WatchTasks`
-  (`A/server.rs:915-1012` on the base). Section 3.3 gives the shared bearer
-  PR mutations and `BrowserUi` access and assumes an existing shared-bearer
-  PR index when describing outside-catalog facts. The coordinator needs to
-  resolve those rows before the wire changes.
+  (`A/server.rs:915-1012` on the base). On 12-16 the coordinator confirmed
+  these checks and denied outside-catalog facts and the legacy PR index to
+  shared bearers (§3.3, O14).
 - **Static limits and polling evidence.** The polling implementation in
   `C/prs.rs` and `C/work/pr_live.rs` matches the checked `origin/v6` files
   byte for byte. This gives code parity for the cadence and request sequence.
@@ -673,11 +674,46 @@ Record the numbers and any changed rows in the PR. No code.
   existing chat agent (`S/chat.rs:741-762`,
   `S/chat/preview_agent.rs:162-177`). Source inspection covers Preview
   under the instruction to leave the app closed.
-- **Fixture measurements pending.** PR count and watch-file size, live
-  read-only `gh` polling metrics, fact counts and bytes, pre-copy and stat
-  timings, profile and recording sizes, and source and destination volume
-  identity require the coordinator's isolated fixture. The task supplies
-  no fixture path.
+- **Synthetic owner-size fixture (12-16).** Generated under `/private/tmp`
+  using the saved shapes in `WorkspaceConfig`, `WatchFile` and `ChatFacts`.
+  It contains 45 workspaces, 170 repos, 905 PRs, a 2,000,000-byte
+  `pr-watch.json` and three synthetic account mappings.
+- **Facts.** 601 files, 264,332 bytes. Over ten passes, the file stat pass
+  took 1.82–2.01 ms (median 1.87 ms) and the pre-copy took 52.82–57.08 ms
+  (median 55.19 ms). Every copy was checked for byte equality outside the
+  timing. These are filesystem timings for the fixture.
+- **Browser and recordings.** The profile has three sparse files totaling
+  1,900,000,000 logical bytes and zero allocated file blocks. Its directory
+  rename took 0.064 ms. The empty recordings directory renamed in 0.042 ms.
+  The three-recording case totaled 6,000,000 logical bytes and renamed in
+  0.043 ms. The source and destination shared device 16777234 and the moved
+  files kept their inodes. These are scratch-root volume and rename checks.
+- **Controlled polling benchmark (12-16).** The scratch harness ran the
+  unchanged v6 `work::pr_live::poll_reads` and `prs::poll` against the
+  905-PR fixture. A PATH-first `gh` stub allowed only the fixture's read
+  paths and synthetic account token lookups. It served canned JSON and
+  supported conditional 304s without network access. A Python PRNG seeded
+  by `150:<round>:<invocation ordinal>` sampled a piecewise
+  uniform sleep from 150–600 ms with a 300 ms population median. The
+  observed per-invocation percentiles below run from entry into the stub
+  through response output. Round times include process launch and exit.
+
+  | Path and fixture inputs | Admitted | Polled | Deferred by cap | Deadline skips | gh processes | Stub median / p95 | Round |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | Owner, 150 | 25 | 23 | 125 | 2 | 186 | 427 / 676 ms | 90.03 s |
+  | Direct poll, 150 | 150 | 22 | 0 | 128 | 179 | 437 / 710 ms | 93.01 s |
+  | Owner, 905 (round 1) | 25 | 24 | — | 1 | 193 | 426 / 704 ms | 92.36 s |
+  | Owner, 905 (round 2) | 25 | 22 | — | 3 | 177 | 446 / 732 ms | 94.71 s |
+  | Owner, 905 (round 3) | 25 | 21 | — | 4 | 169 | 454 / 723 ms | 92.55 s |
+  | Owner, 905 (round 4) | 25 | 21 | — | 4 | 169 | 457 / 706 ms | 91.23 s |
+  | Owner, 905 (round 5) | 25 | 21 | — | 4 | 169 | 454 / 714 ms | 91.55 s |
+
+  Each completed open PR used eight API processes. Each round also used
+  1–3 account-token processes. The first round used one additional
+  `gh --version` discovery process. The five owner rounds used 877 spawns
+  over 462.41 s, about 6,828 spawns/hour with a continuously due backlog
+  and the owner's 200 ms delay between rounds. GitHub latency and actual
+  rate-limit consumption: not measurable with stub.
 
 **1. Explicit roots and settings consumers.**
 
@@ -958,12 +994,23 @@ technical; the coordinator confirms them.
     Earlier logs stay as history, and `delegation_record` names whichever
     file exists. Copying a log a live Codex run still appends to would lose
     its tail. *Technical.*
+13. **O13 · Non-macOS sources (coordinator 12-16).** Keep v6 workspace and
+    settings inputs for PR discovery, worker discovery and backfill behind
+    the existing macOS and non-macOS cfg branches. The catalog and
+    `HostSettings` work in this slice applies to macOS.
+14. **O14 · Authorization (coordinator 12-16).** PR mutations and
+    `BrowserUi` stay local-owner only. Shared bearers receive no facts
+    outside the catalog and no legacy PR index.
+15. **O15 · Fixture and polling (coordinator 12-16).** Generate the
+    owner-size fixture in a scratch directory. Benchmark with a seeded
+    latency stub and synthetic responses. Keep the v6 cadence and read
+    sequence.
 
 Out of scope:
 
 - a cross-store journal (§2.5);
 - a `--replace` re-import;
 - an accounts or browser-config editor;
-- PR polling optimisation, unless slice 0 shows Stage 6 is worse than v6;
+- PR polling optimisation;
 - Find and transcript discovery (Stage 7);
 - the log server (Stage 8).
