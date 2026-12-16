@@ -34,10 +34,9 @@ handoff and Done checklist. This plan also builds on:
 
 This plan does not restate those documents.
 
-**Line references** are pinned to `a0c33cf8`, the Stage 5 branch head. That
-head contains `origin/v6` at `3a4208fc` (1(a), 1(c), 2(b)), 1(b) round 5 and
-Stage 5. It does not contain Stage 3, Stage 4 or 1(d). Slice 0 re-pins every
-reference.
+**Line references** are pinned to the assigned Stage 4 base, `f77e7f7c`.
+Iced references use `iced-final-v6` (`e56894b2`). Slice 0 records the base
+check, stage gaps and measurement status below.
 
 **When implementation can start.** Slices 0 to 5 start once 1(b), Stage 2,
 Stage 3, Stage 4 and Stage 5 are on `v6` (the master plan's list). Slice 6 (Q)
@@ -61,13 +60,16 @@ runs in GPUI (decision O4).
   (§2.5): PR, delivery and task stores stay separate files, each with its own
   idempotent receipt, so no cross-file transaction is needed.
 - **Stage 3.** The catalog lives in the agent root. Stage 6 never reads
-  desktop `workspaces.json`. Stage 3 owns the agent's remaining reads of it
-  (`crates/gitterm-core/src/work/pr_watch.rs:140,1242,1658` and §1.8 X4).
+  desktop `workspaces.json`. Stage 3 owns the agent's remaining reads of it.
+  The macOS PR source is the catalog (`A/task_host.rs:419-428`,
+  `C/work/pr_watch.rs:325-334,1252,1847-1852`). See the non-macOS gap in §5
+  and the other catalog consumers in §1.8 X4.
   Slice 0 confirms that Stage 3 re-pointed them to the catalog. Any it did not
   is reported to the coordinator as a Stage 3 gap, and slice 1 re-points it to
   Stage 3's catalog handle.
-- **1(b) round 6** is fixing the Usage routing pin (L3) and **Index older
-  chats** (F3). Slice 2 uses whatever call 1(b) ships and adds no second path.
+- **1(b) round 6** fixed the Usage routing pin (L3) and **Index older
+  chats** (F3). Both calls are present on this base in `465484e0`.
+  Slice 2 uses the existing calls.
 
 ## 1. Inventory (done is measured against this list)
 
@@ -76,22 +78,22 @@ runs in GPUI (decision O4).
 is `config_paths::desktop_config_dir()` (`~/.config/gitterm-v6`). The
 **agent root** is the agent's `store_dir`. The **services root** is
 `ServiceContext::state_root()`. The agent builds it from the desktop root
-(`A/task_host.rs:128`).
+(`A/task_host.rs:335`).
 
 **The main finding.** 1(b) moved the PR loop, worker PR discovery, auto-tell,
 fact writes, worker plan-limit writes and the browser into the agent process.
 It did not move them into the agent root. `AgentTaskHost::start` builds
 `ServiceContext::production(root, ..)` from the desktop root
-(`A/task_host.rs:128`). `LivePrs` uses `services.state_root()`
-(`C/work/pr_watch.rs:261-296`), and `browser_profile_dir` is
+(`A/task_host.rs:335`). `LivePrs` uses `services.state_root()`
+(`C/work/pr_watch.rs:268-336`), and `browser_profile_dir` is
 `<state_root>/browser-profile` (`C/preview/service.rs:408-415`). So today the
 agent writes all of these stores in the **desktop** root, and Stage 6 moves
 them. Some stores are already in the agent root:
 
-- tasks (`TaskLeases::open`, `A/task_host.rs:118`);
+- tasks (`TaskLeases::open`, `A/task_host.rs:325`);
 - `mcp-tokens.json` (`A/mcp_credentials.rs:10`);
-- `deliveries.json` (`A/local_host.rs:266`, rooted at `store_dir` by
-  `server.rs:2730`);
+- `deliveries.json` (`A/local_host.rs:296`, rooted at `store_dir` by
+  `server.rs:3214`);
 - `phones.json` and `phone-host.json` (`A/phone_http.rs:136-140`, under the
   lease root).
 
@@ -99,16 +101,16 @@ them. Some stores are already in the agent root:
 
 | ID | Where | Process | Today | Stage 6 destination |
 |---|---|---|---|---|
-| P1 | `A/pr_watch.rs:10-36` (`run`), `:37-50` (worker scan, 5 s), `:51-131` (watch loop: 200 ms while a poll is due, else ≤5 s, `C/work/pr_watch.rs:338-347`); started at `A/task_host.rs:193-205,386-401` | agent | Agent PR owner on the **desktop** root | Same loop on the agent root (R/F/L activation) |
-| P2 | `C/work/pr_watch.rs:520,829,1020,1120,1142,1348,1403` (`pr-watch.json`), `:1045` (`pr-actions.json`), `:983,1460` (`merge-plans/`), `:984,1078,1504-1520` (`github-accounts.json`), `:130-160` (discovery inputs: task store, catalog, accounts, `chat-meta/`, `merge-plans/`) | core, run by the agent | Whole-file `pr-watch.json` save after each poll publish | Agent root. Saves coalesced to one per poll round (§4) |
-| P3 | `C/work/pr_watch.rs:1187-1256` (`poll_worker_jobs_cached`), `:268` (`task_store_path` from the services root) | agent | On any `tasks.json` or catalog stamp change, reloads the whole task store with `TaskStore::load_shared` (`:1207-1208`), about 23.7 MB | In-process task revisions from the executor (§4) |
-| P4 | `C/find_watch.rs:153-161` | core, PR owner's watch registration (`C/work/pr_watch.rs:377`) | Watches desktop `chat-meta/`, `github-accounts.json`, `pr-watch.json` | Watches the agent root |
-| P5 | `S/pr_live.rs:173-224` (`install`; non-test forces a mirror at `:180-181`), `:602-700` (confirm, execute, control forward), `:2504-2548` (`local_fact_writes`, `forward`, `accept_snapshot`) | GPUI | Mirror of the agent's `pr_watch_json` | **Slice 2:** reads `WatchPrs` (§3). Keeps forwarding actions. Slice 7 deletes the mirror code |
-| P6 | `S/pr_live.rs:75` (`save_watch`), `:795-869` (`scan_workers`), `:870` (`mark_told`), `:903-945` (local `note_live_prs`, merge-plan write `:932`), `:1081-1098` (`read_accounts`), `:1155-1290` (`auto_tells`, `auto_tell_pr_news`; called each tick from `S/lib.rs:890`, returns early on mirror at `:1225`), `:228-286,329` (fixture loops, `cfg(test)`) | GPUI | Dead in shipped builds behind the mirror check, but compiled and linked | Deleted. Guarded (slice 7) |
-| P7 | `S/work_sidebar.rs:2794` | GPUI | Reads desktop `github-accounts.json` directly | **Slice 2:** accounts come from the `WatchPrs` snapshot |
-| P8 | `S/task_host.rs:1679-1740` (`merge_plan_set` writing desktop `merge-plans/`) | GPUI | Reachable only from GPUI's own task MCP ingress, which is unbound in shipped builds (`S/task_host.rs:723-766` are `cfg(test)`) | Deleted (slice 7) |
-| P9 | `C/task_host/exec/effects.rs:895-896,942,965` | core, run by the agent executor | `merge_plan_set` and `merge_plan_get` resolve the root chat from desktop `chat-meta/` | Agent root |
-| P10 | `src/config.rs:67-74`; `src/main.rs:7395,24222`; `src/work_prs.rs` | Iced | Reads accounts; polls worker PRs on Tick when writable | Historical. Fenced (§2.3) |
+| P1 | `A/pr_watch.rs:10-42` (`run`), `:107-120` (worker scan, 5 s), `:121-201` (watch loop: 200 ms while a poll is due, else ≤5 s, `C/work/pr_watch.rs:379-388`); started at `A/task_host.rs:408-431,610-625` | agent | Agent PR owner on the **desktop** root | Same loop on the agent root (R/F/L activation) |
+| P2 | `C/work/pr_watch.rs:564,872,1065,1165,1187,1391,1446` (`pr-watch.json`), `:1090` (`pr-actions.json`), `:1028,1503` (`merge-plans/`), `:1029,1123,1547-1563` (`github-accounts.json`), `:137-167` (discovery inputs: task store, catalog, accounts, `chat-meta/`, `merge-plans/`) | core, run by the agent | Whole-file `pr-watch.json` save after each poll publish | Agent root. Saves coalesced to one per poll round (§4) |
+| P3 | `C/work/pr_watch.rs:1232-1299` (`poll_worker_jobs_cached`), `:276,336-339` (constructor default and explicit task-store path, set by the agent from the leased store at `A/task_host.rs:327,417-418`) | agent | A changed task file or catalog event admits a scan that reloads the whole task store with `TaskStore::load_shared` (`C/work/pr_watch.rs:1252-1254,1269-1296`) | In-process task revisions from the executor (§4) |
+| P4 | `C/find_watch.rs:153-157` | core, PR owner's watch registration (`C/work/pr_watch.rs:418`) | Watches desktop `chat-meta/`, `merge-plans/`, `github-accounts.json` and `pr-watch.json` | Watches the agent root |
+| P5 | `S/pr_live.rs:174-228` (`install`; non-test forces a mirror at `:181-182`), `:604-702` (confirm, execute, control forward), `:2506-2550` (`local_fact_writes`, `forward`, `accept_snapshot`) | GPUI | Mirror of the agent's `pr_watch_json` | **Slice 2:** reads `WatchPrs` (§3). Keeps forwarding actions. Slice 7 deletes the mirror code |
+| P6 | `S/pr_live.rs:75` (`save_watch`), `:796-870` (`scan_workers`), `:871` (`mark_told`), `:904-946` (local `note_live_prs`, merge-plan write `:933`), `:1083-1100` (`read_accounts`), `:1157-1292` (`auto_tells`, `auto_tell_pr_news`; called each tick from `S/lib.rs:961`, returns early on mirror at `S/pr_live.rs:1223-1230`), `:233-292,335` (fixture loops, `cfg(test)`) | GPUI | Dead in shipped builds behind the mirror check, but compiled and linked | Deleted. Guarded (slice 7) |
+| P7 | `S/work_sidebar.rs:2813` | GPUI | Reads desktop `github-accounts.json` directly | **Slice 2:** accounts come from the `WatchPrs` snapshot |
+| P8 | `S/task_host.rs:1731-1792` (`merge_plan_set` writing desktop `merge-plans/`) | GPUI | Reachable only from GPUI's own task MCP ingress, which is unbound in shipped builds (`S/task_host.rs:770-813` are `cfg(test)`) | Deleted (slice 7) |
+| P9 | `C/task_host/exec/effects.rs:884-885,931,954` | core, run by the agent executor | `merge_plan_set` and `merge_plan_get` resolve the root chat from desktop `chat-meta/` | Agent root |
+| P10 | `src/config.rs:67-74`; `src/main.rs:7402,24230`; `src/work_prs.rs` | Iced | Reads accounts; polls worker PRs on Tick when writable | Historical. Fenced (§2.3) |
 | P11 | `C/work/pr_actions.rs:142` | core | The error text says "fix github-accounts.json" | Names the agent-root path |
 
 `github-accounts.json` has **no GitTerm writer**. Every match is a read. The
@@ -122,13 +124,13 @@ both `note_live_prs` copies. `facts_dir` is `C/chat_facts.rs:619`.
 
 | ID | Where | Process | Today | Stage 6 destination |
 |---|---|---|---|---|
-| F1 | `C/work/pr_watch.rs:1803` (`Command::Note` → `note_live_prs` `:1366`), `:1810-1835` (`Command::FlushFacts` → `flush_live`, `C/chat_facts/runtime.rs:908`), `:1709-1735` (`read_pr_index` → `catch_up_workspace_prs`, `runtime.rs:1094-1111`), `:1302` (`record_worker_prs`, `runtime.rs:1260`), `:1309-1314` (parent bootstrap file) | core, run by the agent | Writes desktop `chat-meta/` | Agent root (R/F/L activation) |
+| F1 | `C/work/pr_watch.rs:1926` (`Command::Note` → `note_live_prs` `:1409`), `:1933-1958` (`Command::FlushFacts` → `flush_live`, `C/chat_facts/runtime.rs:908`), `C/work/pr_watch.rs:1741-1767` (`read_pr_index` → `catch_up_workspace_prs_with_inputs`, `runtime.rs:1111`), `C/work/pr_watch.rs:1345` (`record_worker_prs`, `runtime.rs:1260`), `C/work/pr_watch.rs:1352-1358` (parent bootstrap file) | core, run by the agent | Writes desktop `chat-meta/` | Agent root (R/F/L activation) |
 | F2 | `C/chat_facts/runtime.rs:564,713` (`ensure_issue_keys_backup`, `recompute_issue_keys`) | core, run by the agent | `chat-meta.bak-issue-keys-*` beside `chat-meta/` | Agent root. Existing backups are copied to recovery |
-| F3 | `S/sessions.rs:3242-3248,3321` (**Index older chats** → `backfill_claude`, `runtime.rs:2145`) | GPUI | On the 1(b) branch, refuses with "PR facts are owned by the agent" | 1(b) round 6 fixes it. Slice 2 uses 1(b)'s call |
-| F4 | `S/chat.rs:1034-1095` (`flush_live`; forwards when `LivePrs` is a mirror, writes locally when the global is absent), `S/chat.rs:1848` (pane `created_prs` → `note_live_prs`, forwarded) | GPUI | The local fallback is reachable when `LivePrs` is not installed | Fallback deleted in slice 7. After 1(d) the agent derives both from its own chats |
-| F5 | `S/find_sidebar.rs:3565-3585` (`catch_up_workspace_index`), `S/data.rs:1644,1059` (`read_live_chat_index`, reached through `TaskSource::resolve` `:131`) | GPUI | Gated by `local_fact_writes` or the mirror | Deleted (slice 7) |
-| F6 | `S/workspace_config.rs:1066-1076` (`read_iced_chat_index` → `attach_facts`), called from `S/sessions.rs:1479`, `S/data.rs:1061`, `S/chat/background.rs:354` | GPUI read | Reads desktop facts to decorate the chat index | **Slice 2:** `ListChatFacts` by chat ID (§3). Stage 7 replaces the whole index |
-| F7 | `src/main.rs:16368,16463,16526,24222` | Iced | `flush_live`, `backfill_claude`, catch-up and worker PRs. Only catch-up checks `is_read_only()` | Historical. Fenced |
+| F3 | `S/sessions.rs:3489-3537` (**Index older chats** → `HostAction.IndexOlderChats`, `A/task_host.rs:774-783`, `C/work/pr_watch.rs:1821-1907`, `C/chat_facts/runtime.rs:2145`) | GPUI and agent | Round 6 ships the agent backfill route | Slice 2 uses that call |
+| F4 | `S/chat.rs:1034-1095` (`flush_live`; forwards when `LivePrs` is a mirror, writes locally when the global is absent), `S/chat.rs:1868` (pane `created_prs` → `note_live_prs`, forwarded) | GPUI | The local fallback is reachable when `LivePrs` is not installed | Fallback deleted in slice 7. After 1(d) the agent derives both from its own chats |
+| F5 | `S/find_sidebar.rs:3565-3586` (`catch_up_workspace_index`), `S/data.rs:1693,1108` (`read_live_chat_index`, reached through `TaskSource::resolve` `:131`) | GPUI | Gated by `local_fact_writes` or the mirror | Deleted (slice 7) |
+| F6 | `S/workspace_config.rs:1218-1228` (`read_iced_chat_index` → `attach_facts`), called from `S/sessions.rs:1683`, `S/data.rs:1110`, `S/chat/background.rs:354` | GPUI read | Reads desktop facts to decorate the chat index | **Slice 2:** `ListChatFacts` by chat ID (§3). Stage 7 replaces the whole index |
+| F7 | `src/main.rs:16376,16471,16534,24230` | Iced | `flush_live`, `backfill_claude`, catch-up and worker PRs. Only catch-up checks `is_read_only()` | Historical. Fenced |
 
 Cadence today: the agent catch-up runs inside each PR refresh. Worker PR scan
 runs every 5 s, gated by stamps. Backfill is the explicit button, in batches of
@@ -138,38 +140,38 @@ runs every 5 s, gated by stamps. Backfill is the explicit button, in batches of
 
 | ID | Where | Process | Today | Stage 6 destination |
 |---|---|---|---|---|
-| L1 | `C/task_host/exec/launch.rs:59` (`PlanLimitsState::load`), `:1460-1495` (`poll_worker_plan_limits`, saves to `services().state_root()`), `C/task_host/exec/runs.rs:622` (`policy()` reads the file), `A/task_executor.rs:340,385` | core, run by the agent | Agent reads and writes desktop `plan-limits.json` | Agent root (R/F/L activation) |
-| L2 | `S/task_host.rs:958-959` (state exists only when `!task_read_only`), `S/task_host_launch.rs:1840-1945` (`save_live_plan_limits`, `update_live_plan_limits`) | GPUI | Shipped GPUI is always read-only (`S/task_host_mirror.rs:28-33`; takeover is `cfg(test)`, `:486-498`), so this is dead | Deleted (slice 7) |
-| L3 | `S/lib.rs:5714-5730` → `S/task_host_launch.rs:1917-1925` (`routing_pin_changed`) | GPUI | On the 1(b) branch the state is `None`, so a pin change is dropped | 1(b) round 6 fixes it. Slice 2 uses 1(b)'s call |
-| L4 | `S/lib.rs:5686-5695` (`refresh_usage_limits` reads desktop `plan-limits.json`), `S/lib.rs:5604-5630` (Codex limits read from provider rollouts), `S/task_host.rs:1335-1345,2551` (MCP `plan_limits` effect, dead) | GPUI | Direct file read | **Slice 2:** `GetPlanLimits` snapshot. The Codex rollout read moves with Stage 7 provider parsing (O6). Slice 7 deletes the dead effect |
-| L5 | `src/main.rs:9098` (`save_plan_limits`) | Iced | Writer | Historical. Fenced |
+| L1 | `C/task_host/exec/launch.rs:61` (`PlanLimitsState::load`), `:1504-1539` (`poll_worker_plan_limits`, saves to `services().state_root()`), `C/task_host/exec/runs.rs:622` (`policy()` reads the file), `A/task_executor.rs:340,390` | core, run by the agent | Agent reads and writes desktop `plan-limits.json` | Agent root (R/F/L activation) |
+| L2 | `S/task_host.rs:1006-1007` (state exists only when `!task_read_only`), `S/task_host_launch.rs:2034-2139` (`save_live_plan_limits`, `update_live_plan_limits`) | GPUI | Shipped GPUI is always read-only (`S/task_host_mirror.rs:28-33`; takeover is `cfg(test)`, `:481-493`), so this is dead | Deleted (slice 7) |
+| L3 | `S/lib.rs:5948-6000` → `HostAction.SetRoutingPin` (`A/task_executor.rs:443-450`). The local fixture path is `S/task_host_launch.rs:2111-2119` (`routing_pin_changed`) | GPUI and agent | Round 6 ships the agent routing pin route | Slice 2 uses that call |
+| L4 | `S/lib.rs:5937-5946` (`refresh_usage_limits` reads desktop `plan-limits.json`), `S/lib.rs:5855-5881` (Codex limits read from provider rollouts), `S/task_host.rs:1383-1393,2615` (MCP `plan_limits` effect, dead) | GPUI | Direct file read | **Slice 2:** `GetPlanLimits` snapshot. The Codex rollout read moves with Stage 7 provider parsing (O6). Slice 7 deletes the dead effect |
+| L5 | `src/main.rs:9105` (`save_plan_limits`) | Iced | Writer | Historical. Fenced |
 
 ### 1.4 Delivery: auto-tell, task results, pane delivery and phone
 
 | ID | Where | Process | Today | Stage 6 destination |
 |---|---|---|---|---|
-| D1 | `A/local_host.rs:266,313,1835` (`deliveries.json`) | agent | Agent root | Kept in place |
-| D2 | `C/work/pr_watch_delivery.rs:21-36` (`pr-deliveries.json`), loaded at `A/pr_watch.rs:87` from `live.root` | core, run by the agent | Desktop root | Agent root (handoff R) |
+| D1 | `A/local_host.rs:296,343,1977` (`deliveries.json`) | agent | Agent root | Kept in place |
+| D2 | `C/work/pr_watch_delivery.rs:21-36` (`pr-deliveries.json`), loaded at `A/pr_watch.rs:157` from `live.root` | core, run by the agent | Desktop root | Agent root (handoff R) |
 | D3 | `C/tasks/store.rs:1470-1494` (`agent_outbox`) | core, run by the agent | Agent task store (1(b)) | Kept in place |
-| D4 | Agent: `A/local_host.rs:623` (`set_pane_chats`), `:688` (`deliver_to_pane`), `A/mcp_proxy.rs:25` (`AppConnection.panes`), `A/server.rs:878-879`, `A/pr_watch.rs:76-84` (pane recipients). GPUI: `S/task_host_mirror.rs:801-1005` (writes `pane-deliveries.json` in the desktop root, `:889,1005`), `S/task_host_agent.rs:372,433`. Proto: `PaneChats`, `DeliverToPane`, `PaneDeliveryResult` (`agent.proto:465,491,640`) | agent + **GPUI, live** | The agent asks GPUI to type a result into an app-hosted pane. GPUI keeps the only receipt ledger | Retired in slice 6 after 1(d). The ledger is resolved into agent receipts once (handoff Q) |
+| D4 | Agent: `A/local_host.rs:684` (`set_pane_chats`), `:749` (`deliver_to_pane`), `A/mcp_proxy.rs:25` (`AppConnection.panes`), `A/server.rs:1053-1054`, `A/pr_watch.rs:146-154` (pane recipients). GPUI: `S/task_host_mirror.rs:790-994` (writes `pane-deliveries.json` in the desktop root, `:878,994`), `S/task_host_agent.rs:372,433`. Proto: `PaneChats`, `DeliverToPane`, `PaneDeliveryResult` (`agent.proto:616,642,796`) | agent + **GPUI, live** | The agent asks GPUI to type a result into an app-hosted pane. GPUI keeps the only receipt ledger | Retired in slice 6 after 1(d). The ledger is resolved into agent receipts once (handoff Q) |
 | D5 | `S/task_host_delivery.rs:44-172,403` (`deliver_results`, `chat_turn_ended`, `flush_chat`), gated by `delivers()` `:139`; `S/task_host_agent.rs:672` (`reserve_agent_delivery`) | GPUI | Dead: always read-only in shipped builds | Deleted (slice 7) |
-| D6 | `A/phone_http.rs:130-160` (listener, lease, `phones.json` in the agent root), `:59-66` (one-time import from the desktop root), `A/server.rs:676-716` (wiring), `C/remote/phone/phone_push.rs:201-347` and `A/server.rs:709-714` (APNs), `A/keep_awake.rs:7-60`, `A/server.rs:2768` (sleep prevention) | agent | Done by 1(b). Phone policy is the agent's `config.json` (`A/server.rs:689`) | Kept. Re-checked by the guard |
-| D7 | `S/phone.rs:517-640`, `S/local_agent.rs:85-93,236-275` | GPUI | Phone panel: List, Create pairing, Revoke and enable toggle over gRPC. No bind, file or push | Kept (client UI) |
-| D8 | `S/notifications.rs:474-490,646`; `C/attention_notifications.rs:115-146`; `src/main.rs:15138,23830` | GPUI and Iced decide and present | Desktop "needs you" notifications | **Stage 7** (decision O9). Not changed here |
+| D6 | `A/phone_http.rs:130-160` (listener, lease, `phones.json` in the agent root), `:59-66` (one-time import from the desktop root), `A/server.rs:823-886` (wiring), `C/remote/phone/phone_push.rs:201-347` and `A/server.rs:879-884` (APNs), `A/keep_awake.rs:7-60`, `A/server.rs:3321` (sleep prevention) | agent | Done by 1(b). Phone policy is the agent's `config.json` (`A/server.rs:839`) | Kept. Re-checked by the guard |
+| D7 | `S/phone.rs:517-636`, `S/local_agent.rs:85-93,271-315` | GPUI | Phone panel: List, Create pairing, Revoke and enable toggle over gRPC. No bind, file or push | Kept (client UI) |
+| D8 | `S/notifications.rs:474-490,646`; `C/attention_notifications.rs:115-146`; `src/main.rs:15146,23838` | GPUI and Iced decide and present | Desktop "needs you" notifications | **Stage 7** (decision O9). Not changed here |
 
 ### 1.5 Managed browser, MCP binds, credentials and the proxy
 
 | ID | Where | Process | Today | Stage 6 destination |
 |---|---|---|---|---|
-| B1 | `A/task_host.rs:83-120` (binds under the lease; `LoopbackEphemeral` is `cfg(test)`, `:91-99`), `A/config.rs:23-25,52-88` (`127.0.0.1:8798`/`:8799`, loopback only) | agent | Agent binds task and browser MCP. Either bind failure fails `AgentTaskHost::start` | A failed browser bind disables only `browser_mcp`. A failed task bind disables worker launches (§3.1, behaviour change 8) |
-| B2 | `A/mcp_credentials.rs:10-110` (`mcp-tokens.json`, 0600, `.mcp-tokens.lock`), `A/task_host.rs:126-146`, `A/task_executor.rs:75-76` (worker env) | agent | Agent-issued, agent root | Kept |
-| B3 | `A/mcp_proxy.rs:42-84` (proxy bind and per-process bearer), `A/local_host.rs:785-796` (proxy URLs in Claude chats), `A/browser_host.rs:19-95` (browser admission) | agent | Agent proxy reaches only agent backends in shipped builds (`mcp_proxy.rs:163-198`) | Kept |
-| B4 | `A/mcp_proxy.rs:90-133` (`validate_hello` rejects app MCP URLs in non-test), `:199-` (`cfg(test)` forward to an app backend); `TaskHostHello` MCP fields (`agent.proto:469-476`), `A/local_host.rs:1490-1493` (`register`); the agent-to-app `TaskMcp` event (`agent.proto:490`) consumed by `S/task_host_agent.rs:383-405` (`from_local_owner`) | agent + GPUI | App registration is test-only. **The agent still sends its task and browser MCP URLs and tokens to the desktop client** | Slice 7: the test branch is deleted and the agent stops sending service tokens to clients. A `TaskHostHello` with MCP fields gets a specific conflict |
+| B1 | `A/task_host.rs:290-327` (binds under the lease; `LoopbackEphemeral` is `cfg(test)`, `:298-306`), `A/config.rs:23-25,52-88` (`127.0.0.1:8798`/`:8799`, loopback only) | agent | Agent binds task and browser MCP. Either bind failure fails `AgentTaskHost::start` | A failed browser bind disables only `browser_mcp`. A failed task bind disables worker launches (§3.1, behaviour change 8) |
+| B2 | `A/mcp_credentials.rs:10-110` (`mcp-tokens.json`, 0600, `.mcp-tokens.lock`), `A/task_host.rs:333-353`, `A/task_executor.rs:75-76` (worker env) | agent | Agent-issued, agent root | Kept |
+| B3 | `A/mcp_proxy.rs:42-84` (proxy bind and per-process bearer), `A/local_host.rs:846-857` (proxy URLs in Claude chats), `A/browser_host.rs:19-95` (browser admission) | agent | Agent proxy reaches only agent backends in shipped builds (`mcp_proxy.rs:163-198`) | Kept |
+| B4 | `A/mcp_proxy.rs:90-133` (`validate_hello` rejects app MCP URLs in non-test), `:199-` (`cfg(test)` forward to an app backend); `TaskHostHello` MCP fields (`agent.proto:620-627`), `A/local_host.rs:1628-1631` (`register`); the agent-to-app `TaskMcp` event (`agent.proto:641`) consumed by `S/task_host_agent.rs:383-405` (`from_local_owner`) | agent + GPUI | App registration is test-only. **The agent still sends its task and browser MCP URLs and tokens to the desktop client** | Slice 7: the test branch is deleted and the agent stops sending service tokens to clients. A `TaskHostHello` with MCP fields gets a specific conflict |
 | B5 | `C/preview/service.rs:408-415`; `B/browser_control.rs:1042-1090` (Chrome launch, `--user-data-dir`), `:4063-4067` | core and browser crate, run by the agent | Profile in the **desktop** root | Agent root (handoff B) |
-| B6 | `S/task_host.rs:723-766` (test MCP hosts), `S/task_host_mirror.rs:491-620` (`resume_task_host`, `resume_browser_host`, `cfg(test)`), `S/task_host_agent.rs:83-100` (`start_agent_link`, invoked at `S/task_host.rs:1034`, sends empty servers), `S/browser.rs:30-70` (`LocalHost`, `cfg(test)`), `S/task_host.rs:1136-1160` (`Host::Local`, `cfg(test)`) | GPUI | Dead or test-only. The test code keeps `gitterm_browser` launch and bind in GPUI's dependency graph | Deleted (slice 7). Tests move to agent fixtures |
-| B7 | `S/lifetime.rs:150-160,710` (`check_desktop_browser` → `B/browser_control.rs:3932-3962`) | GPUI | Read-only check that desktop `browser-profile` is released | **Slice 2:** removed from GPUI. The agent's handoff B quiescence check replaces it |
-| B8 | `src/main.rs:21202-21235`; `C/task_mcp.rs:574-592` (`GITTERM_TASK_MCP_TOKEN` or random) | Iced | Binds its own browser and task MCP with its own profile | Historical. Fenced |
-| B9 | `S/task_host.rs:676-681` (`ServiceContext::preview`), `C/preview/service.rs:278` (`TaskMcpNamespace::fresh`); preview-scoped executor roots `C/task_host/exec/runs.rs:535,586`, `effects.rs:806-814`; `B/browser_mcp.rs:3412` (Preview ignores `browser.json`) | GPUI Preview | Preview task services in the GPUI process | Isolated Preview agent (slice 4, decision O5) |
+| B6 | `S/task_host.rs:770-813` (test MCP hosts), `S/task_host_mirror.rs:486-615` (`resume_task_host`, `resume_browser_host`, `cfg(test)`), `S/task_host_agent.rs:83-100` (`start_agent_link`, invoked at `S/task_host.rs:1082`, sends empty servers), `S/browser.rs:30-70` (`LocalHost`, `cfg(test)`), `S/task_host.rs:1184-1208` (`Host::Local`, `cfg(test)`) | GPUI | Dead or test-only. The test code keeps `gitterm_browser` launch and bind in GPUI's dependency graph | Deleted (slice 7). Tests move to agent fixtures |
+| B7 | `S/lifetime.rs:155-165,723` (`check_desktop_browser` → `B/browser_control.rs:3932-3962`) | GPUI | Read-only check that desktop `browser-profile` is released | **Slice 2:** removed from GPUI. The agent's handoff B quiescence check replaces it |
+| B8 | `src/main.rs:21210-21243`; `C/task_mcp.rs:574-592` (`GITTERM_TASK_MCP_TOKEN` or random) | Iced | Binds its own browser and task MCP with its own profile | Historical. Fenced |
+| B9 | `S/task_host.rs:721-726` (`ServiceContext::preview`), `C/preview/service.rs:278` (`TaskMcpNamespace::fresh`); preview-scoped executor roots `C/task_host/exec/runs.rs:535,586`, `effects.rs:806-814`; `B/browser_mcp.rs:3412` (Preview ignores `browser.json`) | GPUI Preview | Preview task services in the GPUI process | Isolated Preview agent (slice 4, decision O5) |
 
 ### 1.6 Catalog cleanup assigned by Stage 4
 
@@ -181,7 +183,7 @@ runs every 5 s, gated by stamps. Backfill is the explicit button, in batches of
 
 - Desktop notification decisions (D8) and provider transcript discovery,
   including the Usage page's Codex rollout read (L4): **Stage 7**.
-- The GPUI log server (`S/task_host.rs:794`, unauthenticated preview-log HTTP):
+- The GPUI log server (`S/task_host.rs:841`, unauthenticated preview-log HTTP):
   **Stage 8** content.
 - Phone creation actions: none exist. Any later one uses the same service
   APIs and grants.
@@ -195,19 +197,21 @@ explicit root.
 | ID | Where | Today | Owner stage and destination |
 |---|---|---|---|
 | X1 | `C/delegations.rs:1212-1216` (`log_path`, `delegations/<id>.jsonl`), set for a run by `C/task_host/exec/runs.rs:331` (`codex_run`); reported as `log_path` by `delegation_record` (`C/delegations.rs:1304`, called at `C/task_host.rs:643`) | Agent-started Codex runs append their log in the desktop root | **Stage 6.** New runs use the work root, so they switch at R/F/L activation. A run in flight at the switch keeps its open file. Logs from earlier runs stay where they are as history. `delegation_record` names the file that exists: the agent root first, then the desktop root (decision O12). Never copied |
-| X2 | `recordings/`: `A/browser_host.rs:30` (browser recordings), `B/browser_recording.rs:59-64` (`Recordings::new`), `A/server.rs:677-680` (the phone listener serves them; falls back to `desktop_root/recordings` when there is no task host), `C/remote/phone/phone_http.rs:1106` (`/api/recordings/<name>`). `A/phone_http.rs:307,490` are test fixtures | Desktop root | **Stage 6, handoff B.** Renamed with the profile (decision O2). The phone listener takes the browser root from the task host. With no task host, recordings report "unavailable" and no longer fall back to the desktop root. The fixtures follow the code |
+| X2 | `recordings/`: `A/browser_host.rs:30` (browser recordings), `B/browser_recording.rs:59-64` (`Recordings::new`), `A/server.rs:824-827` (the phone listener serves them; falls back to `desktop_root/recordings` when there is no task host), `C/remote/phone/phone_http.rs:1129` (`/api/recordings/<name>`). `A/phone_http.rs:314,499` are test fixtures | Desktop root | **Stage 6, handoff B.** Renamed with the profile (decision O2). The phone listener takes the browser root from the task host. With no task host, recordings report "unavailable" and no longer fall back to the desktop root. The fixtures follow the code |
 | X3 | `B/browser_mcp.rs:664` (`BrowserEngine::from_shared_config(services.state_root(), ..)`, reads `browser.json`, TRU-177, once at start) | Desktop `browser.json`. No GitTerm writer: the owner edits it by hand | **Stage 6, handoff B.** Copied verbatim into the agent root. The source stays as history. After B is `active` the agent reads the agent-root file. The owner is told, as for O1 |
-| X4 | `A/task_panel.rs:406` → `C/task_host/create.rs:77-97` (`task_workspace_gh_account` reads desktop `workspaces.json`); also `C/task_host/exec/launch.rs:781-787` (workspace environment) and `effects.rs:816-817` (`saved_workspaces`); and the phone host `C/remote/phone/agent_host.rs:349-355,414,740` (`local_workspaces`) | Desktop `workspaces.json` | **Stage 3** (catalog). Slice 0 confirms each one reads the catalog. Any that does not is reported as a Stage 3 gap and re-pointed to the catalog handle in slice 1 |
-| X5 | `C/task_host/exec/effects.rs:474` → `C/task_host/create.rs:17-34` (`saved_task_worktree_root`: `task_worktree_root` from desktop `settings.json`, default `<desktop root>/worktrees`) | Desktop root | **Stage 4** owns the setting (it comes from `HostSettings`). **Stage 6, slice 1** makes the worktree root explicit. The default path stays `~/.config/gitterm-v6/worktrees/`, because existing worktrees are registered in their repositories and task rows hold their absolute paths (decision O11). Nothing moves |
-| X6 | Settings read from the services root: `C/task_host/exec/runs.rs:631` (`settings()`), `A/task_executor.rs:85` (launch settings), `:343` (`delegations.auto_tell`), `A/task_host.rs:175` (`agent_presets`), `A/pr_watch.rs:93` (`pr_watch.auto_tell`), `C/remote/phone/agent_host.rs:358-367` (`host_chat_defaults`) | Desktop `settings.json` | `HostSettings` snapshot. **Stage 4** owns launch settings and presets, and slice 0 confirms them. **Stage 6, slice 1** owns `pr_watch.auto_tell`, `delegations.auto_tell` and the phone's chat defaults (O10) |
-| X7 | `C/task_host/exec/mod.rs:192` (`task_store_root` starts as the services root; `:205` replaces it with the lease root) | Initial value only | **Stage 6, slice 1:** initialised from the lease root, with no services-root default |
+| X4 | `A/task_panel.rs:405-409` → `C/task_host/create.rs:86-110` (`task_workspace_gh_account`), `C/task_host/exec/launch.rs:827-834` (workspace environment), `C/task_host/exec/effects.rs:816-823` (`saved_workspaces`), and `C/remote/phone/agent_host.rs:369-403,502-505,862-870` (phone catalog consumers) | Task callers use the catalog through `A/task_host.rs:1116-1127`. Phone uses the catalog installed at `A/server.rs:860-869`. The PR owner uses the catalog on macOS and the desktop workspace file elsewhere (`A/task_host.rs:419-431,897-914`) | **Stage 3** (catalog). See the non-macOS gap in §5 |
+| X5 | `C/task_host/exec/effects.rs:474` → `C/task_host/create.rs:17-42` (`saved_task_worktree_root`) | The activated host settings supply `task_worktree_root`. Before activation the desktop setting supplies it. The default path is `<desktop root>/worktrees` | **Stage 4** owns the setting (it comes from `HostSettings`). **Stage 6, slice 1** makes the worktree root explicit. The default path stays `~/.config/gitterm-v6/worktrees/`, because existing worktrees are registered in their repositories and task rows hold their absolute paths (decision O11). Nothing moves |
+| X6 | Settings read from the services root: `C/task_host/exec/runs.rs:630-640` (`settings()`), `A/task_executor.rs:84-86,351-362` (launch settings), `:343` (`delegations.auto_tell`), `A/task_host.rs:390-392` (`agent_presets`), `A/pr_watch.rs:162-163` (`pr_watch.auto_tell`), `C/remote/phone/agent_host.rs:433-442` (`host_chat_defaults`) | Launch settings, presets and both auto-tell consumers already use the activated host view through the Stage 4 settings reader, with desktop fallback before activation. Phone chat defaults read the desktop file | `HostSettings` snapshot. **Stage 4** owns launch settings and presets, and slice 0 confirms them. **Stage 6, slice 1** owns `pr_watch.auto_tell`, `delegations.auto_tell` and the phone's chat defaults (O10) |
+| X7 | `C/task_host/exec/mod.rs:205` (`task_store_root` starts as the services root; `:218` replaces it with the lease root) | Initial value only | **Stage 6, slice 1:** initialised from the lease root, with no services-root default |
 
 **Phone-delivery settings consumers** (Stage 4 assigned them to Stage 6). The
 agent has exactly one: `host_chat_defaults`
-(`C/remote/phone/agent_host.rs:358-367`). It gives a phone-started chat its
+(`C/remote/phone/agent_host.rs:433-442`). It gives a phone-started chat its
 default model, effort and permission mode from desktop `settings.json`.
-Phone pairing, push and wake policy read the agent's own `config.json`
-(`A/server.rs:689`), not settings. Slice 1 re-points `host_chat_defaults` to
+Phone pairing and push use the agent configuration (`A/phone_http.rs:75-98`,
+`A/server.rs:823-839,871-886`). The wake-policy callback uses the catalog
+policy when present and the agent `config.json` otherwise
+(`A/server.rs:846-856`). Slice 1 re-points `host_chat_defaults` to
 the `HostSettings` snapshot. A missing snapshot gives defaults, as a missing
 file does today. A refused snapshot is still logged.
 
@@ -296,7 +300,7 @@ effect, so their sources stay in place as history.
   do not, and never did.
 - **Facts validity.** A fact file that fails `load_facts`, or a merge plan
   that fails `read_plan`, is copied unchanged and listed in the receipt, as
-  `verify_changed` already skips it (`C/work/pr_watch.rs:190-218`). Partial
+  `verify_changed` already skips it (`C/work/pr_watch.rs:197-225`). Partial
   issue-key backups and `.chat-meta.issue-keys-incomplete-*` go to
   `stage6-recovery/` and are never read as active facts.
 - **Backup.** R's archive is its backup. F, L and Q sources stay in place, and
@@ -340,7 +344,7 @@ executor mutex for the whole copy.
    (nanoseconds), inode and SHA-256.
 2. **Stop the PR owner, without the executor mutex.** Cancel it. It stops at
    its next `poll_checkpoint` (`C/prs.rs:932-941`). Await `LivePrs::finish`
-   (`A/pr_watch.rs:33-35`). Task commands keep running during this step.
+   (`A/pr_watch.rs:39-41`). Task commands keep running during this step.
 3. **Hold the executor mutex** so that `PrWatchAction`, `merge_plan_set`,
    plan-limit saves and new Codex runs queue behind the handoff. Under the
    mutex, and only under it, the agent:
@@ -385,7 +389,7 @@ The master plan asks the 1(b) task lease to cover coupled task, PR and
 delivery mutations. These already run in one process under that lease. Each
 store has its own idempotent receipt:
 
-- the PR cursor and told marks (`mark_told`, `C/work/pr_watch.rs:1342`);
+- the PR cursor and told marks (`mark_told`, `C/work/pr_watch.rs:1385`);
 - pending entries in `pr-deliveries.json`;
 - `deliveries.json`;
 - the task outbox.
@@ -545,7 +549,7 @@ The PR owner's own work around the polls:
   per task commit is proportional to the tasks that changed, not to the
   23.7 MB store.
 - Auto-tell recipients are recomputed when chat activity changes, not rebuilt
-  from every chat at each wake (`A/pr_watch.rs:70-85`).
+  from every chat at each wake (`A/pr_watch.rs:140-155`).
 
 **Persistence.** No whole-store write per event.
 
@@ -623,6 +627,57 @@ fixture, measure:
 - what Preview binds and spawns today (B9).
 
 Record the numbers and any changed rows in the PR. No code.
+
+### Slice 0 record for the assigned base
+
+- `f77e7f7c` contains the Stage 3 merge (`a763d239`), Stage 4 slice 2C
+  (`6b76574f`), Stage 5 (`d24a3eb8`), Stage 2(a–c)
+  (`031813f7`, `c8f87e0c`, `ec61aa77`) and 1(a–d)
+  (`682e3fad`, `daf78067`, `3a4208fc`, `b6cb8775`). Round 6 of
+  1(b) is present at `465484e0`. Stage 4's
+  `src/agentd/state_handoff.rs` and
+  `crates/gitterm-core/src/stage4.rs:23` (`stage4-floor.json`) are present.
+  The shared `origin/v6` at inspection was `dfd2fba8`. The inventory uses
+  the assigned base, which includes `v6` through `a763d239`.
+- **Stage 3 gap.** PR discovery, worker scans and **Index older chats**
+  still receive a legacy `workspaces.json` source on non-macOS through
+  `A/task_host.rs:419-431,897-914`. The Stage 3 catalog handle is installed
+  on macOS (`A/server.rs:3215-3230,3267-3269`). The separate non-macOS
+  host workspace listing also retains its legacy source
+  (`A/server.rs:381-398`). Slice 1 needs a decision on the workspace
+  and settings sources to use on non-macOS.
+- **Stage 4 check.** X5 resolves the configured worktree root from the host
+  snapshot after handoff D. X6 launch settings and presets use the same
+  snapshot after D. Both auto-tell consumers also use the Stage 4 settings
+  reader on this base. Phone chat defaults still read the desktop settings
+  file, as accounted for by slice 1. The Stage 4 host snapshot is installed
+  on macOS (`A/server.rs:3215-3251`). The non-macOS task settings reader
+  falls back to desktop settings (`A/task_executor.rs:351-362`).
+- **Slice 2 authorization discrepancy.** `PrWatchAction` is part of
+  `HostAction` (`agent.proto:720,741`). The shipped GPUI forwards it through
+  `HostAction` (`S/pr_live.rs:2416-2419`). The base and `origin/v6` require
+  local owner for `TaskControl`, `HostAction`, `BrowserUi` and `WatchTasks`
+  (`A/server.rs:915-1012` on the base). Section 3.3 gives the shared bearer
+  PR mutations and `BrowserUi` access and assumes an existing shared-bearer
+  PR index when describing outside-catalog facts. The coordinator needs to
+  resolve those rows before the wire changes.
+- **Static limits and polling evidence.** The polling implementation in
+  `C/prs.rs` and `C/work/pr_live.rs` matches the checked `origin/v6` files
+  byte for byte. This gives code parity for the cadence and request sequence.
+  Round timings and skipped counts require the owner-size fixture.
+- **Preview, from source.** GPUI creates the Preview task services in
+  process (`S/task_host.rs:721-726`). The Preview log listener binds to an
+  ephemeral loopback address (`S/task_host.rs:833-846`). The in-process
+  browser and task MCP listeners are test-only
+  (`S/task_host.rs:770-813`). Opening a Claude Preview pane can spawn its
+  existing chat agent (`S/chat.rs:741-762`,
+  `S/chat/preview_agent.rs:162-177`). Source inspection covers Preview
+  under the instruction to leave the app closed.
+- **Fixture measurements pending.** PR count and watch-file size, live
+  read-only `gh` polling metrics, fact counts and bytes, pre-copy and stat
+  timings, profile and recording sizes, and source and destination volume
+  identity require the coordinator's isolated fixture. The task supplies
+  no fixture path.
 
 **1. Explicit roots and settings consumers.**
 
@@ -711,7 +766,7 @@ Tests:
 - The 71-pane budget.
 
 **4. Isolated Preview agent (B9, decision O5).** GPUI Preview stops building
-task services in its own process (`S/task_host.rs:676-681`). Instead it
+task services in its own process (`S/task_host.rs:721-726`). Instead it
 starts `gitterm-v6-agent` on its own scratch root and connects to it as the
 local owner, as Stage 4 does for Preview settings. That agent binds only
 ephemeral loopback ports, has its own `mcp-tokens.json` and never opens the
@@ -864,7 +919,7 @@ Tests:
    owner's stop to the restart on the agent root.
 8. **MCP bind failures are scoped.** A `browser_mcp` bind failure disables
    only the browser. Today any bind failure fails `AgentTaskHost::start`
-   (`A/task_host.rs:83-120`). A `task_mcp` bind failure still blocks worker
+   (`A/task_host.rs:290-327`). A `task_mcp` bind failure still blocks worker
    launches, but no longer stops PRs, facts or plan limits.
 9. **Each Stage 6 install is one-way.** A GPUI that does not name an active
    handoff is refused. A rolled-back agent stays quiet (§2.1) but polls as
