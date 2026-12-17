@@ -77,7 +77,7 @@ fn stage4_proto_additive() {
             );
         }
     }
-    // The Stage 4 services are the only additions to the service list.
+    // Keep the service additions since the pre-Stage-4 fixture explicit.
     let mut added: Vec<_> = after
         .service
         .iter()
@@ -91,6 +91,7 @@ fn stage4_proto_additive() {
             "Connections",
             "DevicePresentation",
             "HostSettings",
+            "Repo",
             "ReviewMarks",
             "Stage4Activation",
             "Work"

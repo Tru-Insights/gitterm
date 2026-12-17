@@ -170,6 +170,8 @@ for line in sys.stdin:
         #[cfg(target_os = "macos")]
         catalog: None,
         #[cfg(target_os = "macos")]
+        repo_feeds: Arc::new(crate::agentd::repo_feed::checkout::Feeds::new()),
+        #[cfg(target_os = "macos")]
         stage4_floor: None,
         #[cfg(target_os = "macos")]
         stage4: None,

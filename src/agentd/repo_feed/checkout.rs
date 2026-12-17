@@ -1,0 +1,851 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use gitterm_core::{
+    git_status::{collect_repo_status_with, StatusReadOptions},
+    status::{GitStatusSnapshot, GitStatusState, RepoStatus, StatusCommand, StatusEvent},
+};
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
+use tonic::Status;
+
+use super::{pb, require_scoped_path, wire};
+use pb::{
+    repo_checkout_event::Update, RepoCheckoutDelta, RepoCheckoutEvent, RepoCheckoutSnapshot,
+    RepoCursor, RepoDemandEvent, RepoSetDemandRequest,
+};
+
+const DEMAND_INTERVAL: Duration = Duration::from_millis(100);
+const WORKTREE_INTERVAL: Duration = Duration::from_secs(15);
+pub(super) const HISTORY_LIMIT: usize = 256;
+
+pub(in crate::agentd) struct Feeds {
+    pub epoch: String,
+    serial: AtomicU64,
+    registry: Mutex<Registry>,
+    pub(super) branches: super::branches::BranchFeeds,
+    #[cfg(test)]
+    pub collects: AtomicU64,
+}
+
+#[derive(Default)]
+struct Registry {
+    feeds: HashMap<PathBuf, Arc<CheckoutFeed>>,
+    streams: HashMap<String, PathBuf>,
+}
+
+struct CheckoutFeed {
+    root: PathBuf,
+    state: Mutex<FeedState>,
+    wake: Notify,
+    published: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct FeedState {
+    viewers: HashMap<String, Viewer>,
+    pending: HashSet<String>,
+    focused: usize,
+    worktrees: usize,
+    force_worktrees: bool,
+    snapshot: Option<Arc<Snapshot>>,
+    history: VecDeque<Change>,
+}
+
+impl FeedState {
+    fn push_change(&mut self, change: Change) {
+        if self.history.len() == HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(change);
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Snapshot {
+    revision: u64,
+    status_revision: u64,
+    status: Arc<RepoStatus>,
+    worktrees: Option<Arc<pb::RepoWorktrees>>,
+    worktree_access: WorktreeAccess,
+}
+
+#[derive(Clone)]
+pub(super) struct Change {
+    prior: u64,
+    revision: u64,
+    delta: Arc<RepoCheckoutDelta>,
+}
+
+struct Viewer {
+    principal: super::Principal,
+    focused: bool,
+    fields: Fields,
+    grants: Option<Arc<[PathBuf]>>,
+    last_demand: Option<Instant>,
+    pending: Demand,
+}
+
+#[derive(Clone, Default)]
+enum WorktreeAccess {
+    All,
+    #[default]
+    NoDemand,
+    Granted(std::collections::BTreeSet<PathBuf>),
+}
+
+impl WorktreeAccess {
+    fn allows(&self, path: &Path) -> bool {
+        match self {
+            Self::All => true,
+            Self::NoDemand => false,
+            Self::Granted(grants) => path.ancestors().any(|parent| grants.contains(parent)),
+        }
+    }
+
+    fn covers(&self, demand: &Self) -> bool {
+        match demand {
+            Self::NoDemand => true,
+            Self::All => matches!(self, Self::All),
+            Self::Granted(grants) => grants.iter().all(|grant| self.allows(grant)),
+        }
+    }
+
+    fn for_viewers<'a>(viewers: impl Iterator<Item = &'a Viewer>) -> Self {
+        let mut paths = std::collections::BTreeSet::new();
+        for viewer in viewers.filter(|viewer| viewer.fields.worktrees) {
+            let Some(grants) = &viewer.grants else {
+                return Self::All;
+            };
+            paths.extend(grants.iter().cloned());
+        }
+        if paths.is_empty() {
+            Self::NoDemand
+        } else {
+            Self::Granted(paths)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Fields {
+    pub status: bool,
+    pub worktrees: bool,
+}
+
+#[derive(Default)]
+struct Demand {
+    focused: Option<bool>,
+    reset: bool,
+    wake: bool,
+    input: bool,
+}
+
+impl Demand {
+    fn merge(&mut self, request: RepoSetDemandRequest, event: RepoDemandEvent) {
+        self.focused = request.focused.or(self.focused);
+        match event {
+            RepoDemandEvent::Unspecified => {}
+            RepoDemandEvent::Wake | RepoDemandEvent::EnterGit => self.wake = true,
+            RepoDemandEvent::Input => self.input = true,
+            RepoDemandEvent::ContextChanged => {
+                self.reset = true;
+                self.wake = true;
+            }
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.focused.is_some() || self.reset || self.wake || self.input
+    }
+
+    fn reduce(self, reducer: &mut GitStatusState, now: Instant) {
+        for (apply, event) in [
+            (self.reset, StatusEvent::Reset),
+            (self.wake, StatusEvent::Wake),
+            (self.input, StatusEvent::Input),
+        ] {
+            if apply {
+                reducer.reduce(event, now.into_std());
+            }
+        }
+    }
+}
+
+pub(super) struct Subscription {
+    registry: Arc<Feeds>,
+    feed: Arc<CheckoutFeed>,
+    pub id: String,
+    pub updates: watch::Receiver<u64>,
+    fields: Fields,
+    required_worktrees: WorktreeAccess,
+}
+
+pub(super) enum Published {
+    Snapshot { current: Arc<Snapshot>, reset: bool },
+    Change(Change),
+    Resumed(u64),
+}
+
+impl Feeds {
+    pub fn new() -> Self {
+        Self {
+            epoch: uuid::Uuid::new_v4().to_string(),
+            serial: AtomicU64::new(0),
+            registry: Mutex::default(),
+            branches: super::branches::BranchFeeds::default(),
+            #[cfg(test)]
+            collects: AtomicU64::new(0),
+        }
+    }
+
+    pub fn next_revision(&self) -> u64 {
+        self.serial.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(super) fn subscribe(
+        self: &Arc<Self>,
+        root: PathBuf,
+        principal: super::Principal,
+        fields: Fields,
+        focused: bool,
+        grants: Option<Arc<[PathBuf]>>,
+    ) -> Subscription {
+        let id = uuid::Uuid::new_v4().to_string();
+        let required_worktrees = if fields.worktrees {
+            grants.as_ref().map_or(WorktreeAccess::All, |grants| {
+                WorktreeAccess::Granted(grants.iter().cloned().collect())
+            })
+        } else {
+            WorktreeAccess::NoDemand
+        };
+        let mut registry = self.registry.lock().unwrap();
+        let feed = registry
+            .feeds
+            .entry(root.clone())
+            .or_insert_with(|| {
+                let feed = Arc::new(CheckoutFeed {
+                    root: root.clone(),
+                    state: Mutex::default(),
+                    wake: Notify::new(),
+                    published: watch::channel(0).0,
+                });
+                tokio::spawn(run(self.clone(), feed.clone()));
+                feed
+            })
+            .clone();
+        registry.streams.insert(id.clone(), root);
+        {
+            let mut state = feed.state.lock().unwrap();
+            state.focused += usize::from(focused);
+            state.worktrees += usize::from(fields.worktrees);
+            if fields.worktrees
+                && state
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|snapshot| !snapshot.worktree_access.covers(&required_worktrees))
+            {
+                state.force_worktrees = true;
+            }
+            state.viewers.insert(
+                id.clone(),
+                Viewer {
+                    principal,
+                    focused,
+                    fields,
+                    grants,
+                    last_demand: None,
+                    pending: Demand::default(),
+                },
+            );
+        }
+        feed.wake.notify_one();
+        let updates = feed.published.subscribe();
+        Subscription {
+            registry: self.clone(),
+            feed,
+            id,
+            updates,
+            fields,
+            required_worktrees,
+        }
+    }
+
+    pub(super) fn demand(
+        &self,
+        principal: &super::Principal,
+        request: RepoSetDemandRequest,
+    ) -> Result<(), Status> {
+        let event = RepoDemandEvent::try_from(request.event)
+            .map_err(|_| Status::invalid_argument("unknown Repo demand event"))?;
+        let registry = self.registry.lock().unwrap();
+        let feed = registry
+            .streams
+            .get(&request.stream_id)
+            .and_then(|root| registry.feeds.get(root))
+            .ok_or_else(|| Status::not_found("Repo checkout stream ended"))?;
+        let mut state = feed.state.lock().unwrap();
+        let viewer = state
+            .viewers
+            .get_mut(&request.stream_id)
+            .expect("registered stream");
+        if &viewer.principal != principal {
+            return Err(Status::permission_denied(
+                "Repo demand must name the caller's stream",
+            ));
+        }
+        let pending = viewer.pending.ready();
+        let id = request.stream_id.clone();
+        viewer.pending.merge(request, event);
+        if !pending && viewer.pending.ready() {
+            state.pending.insert(id);
+            feed.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub fn refresh_worktrees(&self, root: &Path) {
+        let registry = self.registry.lock().unwrap();
+        if let Some(feed) = registry.feeds.get(root) {
+            feed.state.lock().unwrap().force_worktrees = true;
+            feed.wake.notify_one();
+        }
+    }
+
+    pub fn current_revision(&self, root: &Path) -> u64 {
+        self.current(root).map_or(0, |snapshot| snapshot.revision)
+    }
+
+    fn current(&self, root: &Path) -> Option<Arc<Snapshot>> {
+        let registry = self.registry.lock().unwrap();
+        let snapshot = registry
+            .feeds
+            .get(root)?
+            .state
+            .lock()
+            .unwrap()
+            .snapshot
+            .clone();
+        snapshot
+    }
+
+    pub fn status_at(&self, root: &Path, revision: u64) -> Result<Arc<RepoStatus>, Status> {
+        let registry = self.registry.lock().unwrap();
+        let feed = registry.feeds.get(root).ok_or_else(|| wire::stale(0))?;
+        let state = feed.state.lock().unwrap();
+        let snapshot = state.snapshot.as_ref().ok_or_else(|| wire::stale(0))?;
+        if revision == snapshot.revision
+            || revision == snapshot.status_revision
+            || (revision > snapshot.status_revision
+                && state.history.iter().any(|event| event.prior == revision))
+        {
+            return Ok(snapshot.status.clone());
+        }
+        Err(wire::stale(snapshot.revision))
+    }
+
+    fn retire_if_idle(&self, feed: &CheckoutFeed) -> bool {
+        let mut registry = self.registry.lock().unwrap();
+        if !feed.state.lock().unwrap().viewers.is_empty() {
+            return false;
+        }
+        registry.feeds.remove(&feed.root);
+        true
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut registry = self.registry.registry.lock().unwrap();
+        registry.streams.remove(&self.id);
+        let mut state = self.feed.state.lock().unwrap();
+        state.pending.remove(&self.id);
+        if let Some(viewer) = state.viewers.remove(&self.id) {
+            state.focused -= usize::from(viewer.focused);
+            state.worktrees -= usize::from(viewer.fields.worktrees);
+        }
+        self.feed.wake.notify_one();
+    }
+}
+
+impl Subscription {
+    pub fn next(&self, cursor: Option<&RepoCursor>, initial: bool) -> Option<Published> {
+        let state = self.feed.state.lock().unwrap();
+        let snapshot = state.snapshot.as_ref()?;
+        if self.fields.worktrees && !snapshot.worktree_access.covers(&self.required_worktrees) {
+            return None;
+        }
+        let Some(cursor) = cursor else {
+            return Some(Published::Snapshot {
+                current: snapshot.clone(),
+                reset: false,
+            });
+        };
+        if cursor.agent_epoch == self.registry.epoch {
+            if cursor.seq == snapshot.revision {
+                return initial.then_some(Published::Resumed(cursor.seq));
+            }
+            if let Some(change) = state.history.iter().find(|event| event.prior == cursor.seq) {
+                return Some(Published::Change(change.clone()));
+            }
+        }
+        Some(Published::Snapshot {
+            current: snapshot.clone(),
+            reset: true,
+        })
+    }
+}
+
+impl Published {
+    pub fn encode(
+        self,
+        epoch: String,
+        id: String,
+        workspace_uid: String,
+        fields: Fields,
+        grants: Option<&[PathBuf]>,
+    ) -> (RepoCursor, Option<RepoCheckoutEvent>) {
+        let resumed = matches!(self, Self::Resumed(_));
+        let (seq, reset, mut update) = match self {
+            Self::Resumed(revision) => (revision, false, None),
+            Self::Snapshot { current, reset } => (
+                current.revision,
+                reset,
+                Some(Update::Snapshot(RepoCheckoutSnapshot {
+                    status: fields
+                        .status
+                        .then(|| wire::status(&current.status, &workspace_uid)),
+                    worktrees: fields
+                        .worktrees
+                        .then(|| current.worktrees.as_deref().cloned())
+                        .flatten(),
+                })),
+            ),
+            Self::Change(change) => {
+                let delta = RepoCheckoutDelta {
+                    status: fields.status.then(|| change.delta.status.clone()).flatten(),
+                    worktrees: fields
+                        .worktrees
+                        .then(|| change.delta.worktrees.clone())
+                        .flatten(),
+                };
+                let update = (delta.status.is_some() || delta.worktrees.is_some())
+                    .then_some(Update::Delta(delta));
+                (change.revision, false, update)
+            }
+        };
+        if let Some(grants) = grants {
+            match &mut update {
+                Some(Update::Snapshot(snapshot)) => {
+                    if let Some(rows) = &mut snapshot.worktrees {
+                        wire::project_worktrees(rows, grants);
+                    }
+                }
+                Some(Update::Delta(delta)) => {
+                    wire::project_delta(delta, grants);
+                    if delta.status.is_none() && delta.worktrees.is_none() {
+                        update = None;
+                    }
+                }
+                None => {}
+            }
+        }
+        let cursor = RepoCursor {
+            agent_epoch: epoch,
+            seq,
+        };
+        let event = (update.is_some() || resumed).then(|| RepoCheckoutEvent {
+            stream_id: id,
+            cursor: Some(cursor.clone()),
+            revision: seq,
+            reset,
+            update,
+        });
+        (cursor, event)
+    }
+}
+
+fn status_schedule(
+    reducer: &mut GitStatusState,
+    focused: bool,
+    root: &Path,
+    now: Instant,
+) -> Option<StatusCommand> {
+    reducer
+        .reduce(
+            StatusEvent::VisibilityChanged {
+                focused,
+                root: root.into(),
+            },
+            now.into_std(),
+        )
+        .into_iter()
+        .next()
+}
+
+async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
+    let mut reducer = GitStatusState::new(String::new(), true, Instant::now().into_std());
+    let mut status_ready = false;
+    let mut worktrees_collected = None;
+    loop {
+        if registry.retire_if_idle(&feed) {
+            break;
+        }
+        let now = Instant::now();
+        let (focused, worktrees, force_worktrees, pending_at, previous) = {
+            let mut state = feed.state.lock().unwrap();
+            let mut focused = state.focused;
+            let mut pending_at = None;
+            let pending = std::mem::take(&mut state.pending);
+            for id in pending {
+                let viewer = state
+                    .viewers
+                    .get_mut(&id)
+                    .expect("pending demand has a viewer");
+                let due = viewer
+                    .last_demand
+                    .map_or(now, |last| last + DEMAND_INTERVAL);
+                if due > now {
+                    pending_at = Some(pending_at.map_or(due, |at: Instant| at.min(due)));
+                    state.pending.insert(id);
+                    continue;
+                }
+                let demand = std::mem::take(&mut viewer.pending);
+                if let Some(next) = demand.focused {
+                    focused = focused - usize::from(viewer.focused) + usize::from(next);
+                    viewer.focused = next;
+                }
+                demand.reduce(&mut reducer, now);
+                viewer.last_demand = Some(now);
+            }
+            state.focused = focused;
+            (
+                focused > 0,
+                state.worktrees > 0,
+                state.force_worktrees,
+                pending_at,
+                state.snapshot.clone(),
+            )
+        };
+        if !worktrees {
+            worktrees_collected = None;
+        }
+        let worktrees_at =
+            worktrees.then(|| worktrees_collected.map_or(now, |last| last + WORKTREE_INTERVAL));
+        let read_worktrees = worktrees_at.is_some_and(|at| at <= now || force_worktrees);
+        let status_due = status_schedule(&mut reducer, focused, &feed.root, now);
+        let read_status =
+            !status_ready || matches!(status_due, Some(StatusCommand::CollectStatus { .. }));
+        if read_status || read_worktrees {
+            if read_worktrees {
+                feed.state.lock().unwrap().force_worktrees = false;
+            }
+            let root = feed.root.clone();
+            #[cfg(test)]
+            if read_status {
+                registry.collects.fetch_add(1, Ordering::Relaxed);
+            }
+            let worktree_access = if read_worktrees {
+                WorktreeAccess::for_viewers(feed.state.lock().unwrap().viewers.values())
+            } else {
+                WorktreeAccess::NoDemand
+            };
+            let work = tokio::task::spawn_blocking(move || {
+                if root.canonicalize().ok().as_deref() != Some(root.as_path()) {
+                    return None;
+                }
+                let status = read_status.then(|| {
+                    collect_repo_status_with(&root, StatusReadOptions { fsmonitor: false })
+                });
+                if status.as_ref().is_some_and(|status| status.root != root) {
+                    return None;
+                }
+                let trees = read_worktrees.then(|| {
+                    wire::collect_worktrees(&root, status.as_ref(), |path| {
+                        worktree_access.allows(path)
+                    })
+                });
+                let delta = previous.as_ref().map(|previous| RepoCheckoutDelta {
+                    status: status
+                        .as_ref()
+                        .and_then(|next| wire::status_delta(&previous.status, next)),
+                    worktrees: trees
+                        .as_ref()
+                        .and_then(|next| wire::worktree_delta(previous.worktrees.as_deref(), next)),
+                });
+                if let Some(status) = &status {
+                    reducer.reduce(
+                        StatusEvent::Completed(GitStatusSnapshot {
+                            tab_id: 0,
+                            repo_path: status.root.clone(),
+                            repo_name: status.repo_name.clone(),
+                            branch_name: status.branch_name.clone(),
+                            is_git_repo: status.is_git_repo,
+                            staged: status.staged.clone(),
+                            unstaged: status.unstaged.clone(),
+                            untracked: status.untracked.clone(),
+                            error: None,
+                        }),
+                        Instant::now().into_std(),
+                    );
+                }
+                Some((previous, status, trees, delta, reducer, worktree_access))
+            })
+            .await;
+            let Ok(Some((previous, status, trees, delta, updated, worktree_access))) = work else {
+                let mut state = registry.registry.lock().unwrap();
+                state.feeds.remove(&feed.root);
+                for viewer in feed.state.lock().unwrap().viewers.keys() {
+                    state.streams.remove(viewer);
+                }
+                feed.published.send_replace(u64::MAX);
+                break;
+            };
+            reducer = updated;
+            status_ready |= status.is_some();
+            if trees.is_some() {
+                worktrees_collected = Some(Instant::now());
+            }
+            if previous.is_none()
+                || delta
+                    .as_ref()
+                    .is_some_and(|delta| delta.status.is_some() || delta.worktrees.is_some())
+            {
+                let revision = registry.next_revision();
+                let status_revision = match (&previous, &delta) {
+                    (Some(previous), Some(delta)) if delta.status.is_none() => {
+                        previous.status_revision
+                    }
+                    _ => revision,
+                };
+                let mut state = feed.state.lock().unwrap();
+                let prior = previous.as_ref().map_or(0, |snapshot| snapshot.revision);
+                state.snapshot = Some(Arc::new(Snapshot {
+                    revision,
+                    status_revision,
+                    status: status
+                        .map(Arc::new)
+                        .or_else(|| previous.as_ref().map(|item| item.status.clone()))
+                        .expect("initial status"),
+                    worktrees: trees
+                        .map(Arc::new)
+                        .or_else(|| previous.as_ref().and_then(|item| item.worktrees.clone())),
+                    worktree_access: if read_worktrees {
+                        worktree_access
+                    } else {
+                        previous.map_or(WorktreeAccess::NoDemand, |item| {
+                            item.worktree_access.clone()
+                        })
+                    },
+                }));
+                if let Some(delta) = delta {
+                    state.push_change(Change {
+                        prior,
+                        revision,
+                        delta: Arc::new(delta),
+                    });
+                }
+                feed.published.send_replace(revision);
+            } else if read_worktrees {
+                let mut state = feed.state.lock().unwrap();
+                let snapshot = state.snapshot.as_mut().expect("first collection publishes");
+                let revision = snapshot.revision;
+                Arc::make_mut(snapshot).worktree_access = worktree_access;
+                feed.published.send_replace(revision);
+            }
+            continue;
+        }
+        let status_at = match status_due {
+            Some(StatusCommand::SchedulePoll { after }) => Some(now + after),
+            _ => None,
+        };
+        let deadline = [status_at, worktrees_at, pending_at]
+            .into_iter()
+            .flatten()
+            .min();
+        tokio::select! {
+            () = feed.wake.notified() => {},
+            () = async {
+                if let Some(at) = deadline { tokio::time::sleep_until(at).await; }
+                else { std::future::pending::<()>().await; }
+            } => {},
+        }
+    }
+}
+
+pub(super) fn validate_file(root: &Path, file: &str) -> Result<(), Status> {
+    let path = Path::new(file);
+    if path.as_os_str().is_empty()
+        || !path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(Status::invalid_argument("diff file must be repo-relative"));
+    }
+    require_scoped_path(root, &root.join(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitterm_core::status::GitFileStatus;
+
+    async fn fixture() -> (tempfile::TempDir, Arc<Feeds>, Subscription) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-qb", "main"])
+            .status()
+            .unwrap()
+            .success());
+        let feeds = Arc::new(Feeds::new());
+        let mut sub = feeds.subscribe(
+            root,
+            super::super::Principal::Shared,
+            Fields {
+                status: true,
+                worktrees: false,
+            },
+            true,
+            None,
+        );
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            sub.updates.wait_for(|revision| *revision != 0),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        (temp, feeds, sub)
+    }
+
+    #[tokio::test]
+    async fn repo_feed_last_unsubscribe_stops_git() {
+        let (_temp, feeds, sub) = fixture().await;
+        assert_eq!(feeds.collects.load(Ordering::Relaxed), 1);
+        drop(sub);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !feeds.registry.lock().unwrap().feeds.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        assert_eq!(feeds.collects.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn repo_feed_slow_subscriber_reset() {
+        let (_temp, feeds, sub) = fixture().await;
+        let old = *sub.updates.borrow();
+        let cursor = |seq| RepoCursor {
+            agent_epoch: feeds.epoch.clone(),
+            seq,
+        };
+        let from = cursor(old);
+        let mut state = sub.feed.state.lock().unwrap();
+        for _ in 0..=HISTORY_LIMIT {
+            let snapshot = Arc::make_mut(state.snapshot.as_mut().unwrap());
+            let prior = snapshot.revision;
+            let revision = feeds.next_revision();
+            snapshot.revision = revision;
+            state.push_change(Change {
+                prior,
+                revision,
+                delta: Arc::new(RepoCheckoutDelta::default()),
+            });
+        }
+        let current = state.snapshot.as_ref().unwrap().revision;
+        assert_eq!(state.history.len(), HISTORY_LIMIT);
+        drop(state);
+        assert!(matches!(
+            sub.next(Some(&from), false),
+            Some(Published::Snapshot { reset: true, .. })
+        ));
+        assert!(matches!(
+            sub.next(Some(&cursor(current - 1)), false),
+            Some(Published::Change(_))
+        ));
+    }
+
+    #[test]
+    fn repo_feed_cadence_matches_v6() {
+        let root = Path::new("/checkout");
+        let now = Instant::now();
+        for (is_repo, dirty, streak, focused, expect_seconds) in [
+            (true, true, 0, true, 5),
+            (true, true, 3, true, 10),
+            (true, true, 9, true, 15),
+            (true, false, 0, false, 15),
+            (true, false, 0, true, 5),
+            (true, false, 2, true, 10),
+            (true, false, 5, true, 15),
+            (true, false, 9, true, 30),
+            (false, false, 0, true, 20),
+        ] {
+            let mut reducer = GitStatusState::new("test".into(), is_repo, now.into_std());
+            for _ in 0..=streak {
+                reducer.reduce(
+                    StatusEvent::Completed(GitStatusSnapshot {
+                        tab_id: 0,
+                        repo_path: root.into(),
+                        repo_name: "test".into(),
+                        branch_name: "main".into(),
+                        is_git_repo: is_repo,
+                        staged: vec![],
+                        unstaged: vec![],
+                        untracked: if dirty {
+                            vec![GitFileStatus {
+                                path: "new.txt".into(),
+                                status: "?".into(),
+                                is_staged: false,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        error: None,
+                    }),
+                    now.into_std(),
+                );
+            }
+            assert_eq!(
+                status_schedule(&mut reducer, focused, root, now),
+                Some(StatusCommand::SchedulePoll {
+                    after: Duration::from_secs(expect_seconds)
+                })
+            );
+            Demand {
+                input: true,
+                ..Demand::default()
+            }
+            .reduce(&mut reducer, now);
+            assert_eq!(
+                status_schedule(&mut reducer, true, root, now),
+                Some(StatusCommand::SchedulePoll {
+                    after: Duration::from_secs(5)
+                })
+            );
+            Demand {
+                wake: true,
+                ..Demand::default()
+            }
+            .reduce(&mut reducer, now);
+            assert_eq!(
+                status_schedule(&mut reducer, focused, root, now),
+                Some(StatusCommand::CollectStatus { root: root.into() })
+            );
+        }
+    }
+}

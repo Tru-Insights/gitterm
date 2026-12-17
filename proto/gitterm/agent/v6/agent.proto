@@ -1306,3 +1306,311 @@ message Stage4ActivationResponse {
 message ActivateStoreRequest {
   string handoff = 1;
 }
+
+// Stage 7, slice 1. Requires gitterm-stage7: v1 and an admitted catalog checkout.
+service Repo {
+  rpc WatchCheckout(RepoWatchCheckoutRequest) returns (stream RepoCheckoutEvent);
+  rpc SetDemand(RepoSetDemandRequest) returns (RepoSetDemandResponse);
+  rpc GetDiff(RepoGetDiffRequest) returns (GitDiffResponse);
+  rpc Review(RepoReviewRequest) returns (stream RepoReviewEvent);
+  rpc AggregateReview(RepoAggregateReviewRequest) returns (RepoAggregateReviewResponse);
+  rpc ListBranches(RepoListBranchesRequest) returns (RepoListBranchesResponse);
+  rpc WatchBranches(RepoWatchBranchesRequest) returns (stream RepoBranchesEvent);
+  rpc WorktreeAction(RepoWorktreeActionRequest) returns (RepoWorktreeReceipt);
+}
+
+message RepoCursor {
+  string agent_epoch = 1;
+  uint64 seq = 2;
+}
+
+enum RepoField {
+  REPO_FIELD_UNSPECIFIED = 0;
+  REPO_FIELD_STATUS = 1;
+  REPO_FIELD_WORKTREES = 2;
+}
+
+message RepoWatchCheckoutRequest {
+  string workspace_uid = 1;
+  string checkout = 2;
+  repeated RepoField fields = 3;
+  bool focused = 4;
+  RepoCursor from = 5;
+}
+
+message RepoWorktreeRow {
+  string path = 1;
+  string branch = 2;
+  string head = 3;
+  bool current = 4;
+  bool detached = 5;
+  bool prunable = 6;
+  bool available = 7;
+  uint64 staged = 8;
+  uint64 unstaged = 9;
+  uint64 untracked = 10;
+}
+
+message RepoBranchRow {
+  string name = 1;
+  string head = 2;
+  bool current = 3;
+  optional string upstream = 4;
+  optional string worktree = 5;
+}
+
+message RepoWorktrees {
+  repeated RepoWorktreeRow worktrees = 1;
+  repeated RepoBranchRow branches = 2;
+  optional string error = 3;
+}
+
+message RepoCheckoutSnapshot {
+  GitStatusResponse status = 1;
+  RepoWorktrees worktrees = 2;
+}
+
+message RepoFileChange {
+  enum Group {
+    GROUP_UNSPECIFIED = 0;
+    GROUP_STAGED = 1;
+    GROUP_UNSTAGED = 2;
+    GROUP_UNTRACKED = 3;
+  }
+  Group group = 1;
+  string path = 2;
+  // Distinguishes duplicate path spellings from the v6 porcelain parser.
+  uint32 occurrence = 3;
+  // A missing row is a removal. Positions refer to the result after all edits.
+  GitFileStatus row = 4;
+  uint32 position = 5;
+}
+
+message RepoStatusDelta {
+  optional string root = 1;
+  optional string repo_name = 2;
+  optional string branch_name = 3;
+  optional bool is_git_repo = 4;
+  repeated RepoFileChange files = 5;
+}
+
+message RepoWorktreeDelta {
+  repeated RepoWorktreeRow worktrees = 1;
+  repeated string removed_worktrees = 2;
+  repeated RepoBranchRow branches = 3;
+  repeated string removed_branches = 4;
+  optional string error = 5;
+  bool cleared_error = 6;
+}
+
+message RepoCheckoutDelta {
+  RepoStatusDelta status = 1;
+  RepoWorktreeDelta worktrees = 2;
+}
+
+message RepoCheckoutEvent {
+  // A fresh ID valid only for the lifetime of this stream.
+  string stream_id = 1;
+  RepoCursor cursor = 2;
+  uint64 revision = 3;
+  bool reset = 4;
+  oneof update {
+    RepoCheckoutSnapshot snapshot = 5;
+    RepoCheckoutDelta delta = 6;
+  }
+}
+
+enum RepoDemandEvent {
+  REPO_DEMAND_EVENT_UNSPECIFIED = 0;
+  REPO_DEMAND_EVENT_WAKE = 1;
+  REPO_DEMAND_EVENT_INPUT = 2;
+  REPO_DEMAND_EVENT_ENTER_GIT = 3;
+  REPO_DEMAND_EVENT_CONTEXT_CHANGED = 4;
+}
+
+message RepoSetDemandRequest {
+  string stream_id = 1;
+  optional bool focused = 2;
+  RepoDemandEvent event = 3;
+}
+message RepoSetDemandResponse {}
+
+message RepoGetDiffRequest {
+  string workspace_uid = 1;
+  string checkout = 2;
+  uint64 revision = 3;
+  string file = 4;
+  bool staged = 5;
+}
+message RepoReviewRequest {
+  string workspace_uid = 1;
+  string checkout = 2;
+  uint64 revision = 3;
+}
+message RepoReviewPatch {
+  RepoFileChange.Group group = 1;
+  string path = 2;
+  optional string old_path = 3;
+  string patch = 4;
+  bool binary = 5;
+  bool truncated = 6;
+}
+message RepoReviewEvent {
+  uint64 revision = 1;
+  oneof update {
+    GitStatusResponse status = 2;
+    RepoReviewPatch patch = 3;
+  }
+}
+
+message RepoReviewBase {
+  enum Source {
+    SOURCE_UNSPECIFIED = 0;
+    SOURCE_TASK = 1;
+    SOURCE_TRACKING = 2;
+    SOURCE_LOCAL = 3;
+    SOURCE_REMOTE = 4;
+  }
+  string reference = 1;
+  Source source = 2;
+  uint64 considered = 3;
+}
+message RepoCommitRange {
+  string first = 1;
+  string last = 2;
+  bool pending = 3;
+}
+message RepoCommitReview {
+  RepoCommitRange range = 1;
+}
+message RepoTurnReview {
+  string chat = 1;
+  optional uint64 selected = 2;
+}
+message RepoAggregateReviewRequest {
+  string workspace_uid = 1;
+  string checkout = 2;
+  RepoReviewBase base = 3;
+  oneof source {
+    bool uncommitted = 4;
+    bool vs_base = 5;
+    RepoCommitReview commits = 6;
+    RepoTurnReview turns = 7;
+  }
+}
+message RepoReviewLine {
+  GitDiffLineKind kind = 1;
+  optional uint32 old_no = 2;
+  optional uint32 new_no = 3;
+  string text = 4;
+}
+message RepoReviewHunk {
+  string header = 1;
+  repeated RepoReviewLine lines = 2;
+}
+message RepoAggregateReviewFile {
+  string path = 1;
+  optional string old_path = 2;
+  string status = 3;
+  string kind = 4;
+  uint64 additions = 5;
+  uint64 deletions = 6;
+  bool truncated = 7;
+  bool omitted = 8;
+  optional string note = 9;
+  repeated RepoReviewHunk hunks = 10;
+  optional string content_id = 11;
+}
+message RepoReviewCommit {
+  string sha = 1;
+  string short_sha = 2;
+  string subject = 3;
+  string author = 4;
+  int64 authored_at = 5;
+}
+message RepoReviewTurn {
+  uint64 number = 1;
+  optional string start = 2;
+  optional string end = 3;
+  int64 timestamp = 4;
+}
+message RepoReviewLivePaths {
+  repeated string paths = 1;
+}
+message RepoAggregateReviewResponse {
+  string checkout = 1;
+  string branch = 2;
+  RepoReviewBase base = 3;
+  optional string merge_base = 4;
+  repeated RepoAggregateReviewFile files = 5;
+  uint64 unlisted = 6;
+  repeated RepoReviewCommit commits = 7;
+  repeated RepoReviewTurn turns = 8;
+  bool commits_truncated = 9;
+  optional string commits_error = 10;
+  RepoReviewLivePaths live_paths = 11;
+}
+message RepoListBranchesRequest {
+  string workspace_uid = 1;
+  string checkout = 2;
+}
+message RepoListBranchesResponse {
+  repeated RepoBranchRow branches = 1;
+}
+message RepoWatchBranch {
+  string checkout = 1;
+  optional string task_base = 2;
+}
+message RepoWatchBranchesRequest {
+  string workspace_uid = 1;
+  repeated RepoWatchBranch branches = 2;
+  RepoCursor from = 3;
+}
+message RepoAheadBehind {
+  uint32 ahead = 1;
+  uint32 behind = 2;
+}
+message RepoWorkBranch {
+  string checkout = 1;
+  optional string head = 2;
+  optional string upstream = 3;
+  RepoAheadBehind upstream_ab = 4;
+  uint64 staged = 5;
+  uint64 unstaged = 6;
+  uint64 untracked = 7;
+  uint64 conflicted = 8;
+  uint64 files = 9;
+  bool capped = 10;
+  RepoReviewBase base = 11;
+  RepoAheadBehind base_ab = 12;
+  optional string error = 13;
+  bool status_available = 14;
+  optional int64 git_activity_unix_millis = 15;
+  int64 checked_at_unix_millis = 16;
+  bool gone = 17;
+}
+message RepoBranchesEvent {
+  RepoCursor cursor = 1;
+  bool snapshot = 2;
+  bool reset = 3;
+  repeated RepoWorkBranch branches = 4;
+}
+message RepoAdoptWorktree {}
+message RepoRemoveWorktree {
+  bool force = 1;
+  uint64 revision = 2;
+}
+message RepoWorktreeActionRequest {
+  string request_id = 1;
+  string workspace_uid = 2;
+  string checkout = 3;
+  string worktree = 4;
+  oneof action {
+    RepoAdoptWorktree adopt = 5;
+    RepoRemoveWorktree remove = 6;
+  }
+}
+message RepoWorktreeReceipt {
+  string request_id = 1;
+  optional string task_id = 2;
+}

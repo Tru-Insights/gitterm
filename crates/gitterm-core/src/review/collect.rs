@@ -20,6 +20,20 @@ pub use super::model::ReviewLoad;
 // ---------------------------------------------------------------------------
 // Untracked file reads.
 
+fn untracked_path(checkout: &Path, relative: &str, scoped: bool) -> Result<PathBuf, String> {
+    let path = checkout.join(relative);
+    if !scoped {
+        return Ok(path);
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("cannot read: {error}"))?;
+    if !canonical.starts_with(checkout) {
+        return Err("path is outside the registered Git checkout".into());
+    }
+    Ok(canonical)
+}
+
 fn read_untracked(path: &Path, budget: &mut Budget) -> Result<AddedLines, String> {
     let mut bytes = Vec::new();
     let file = std::fs::File::open(path).map_err(|e| format!("cannot read: {e}"))?;
@@ -323,6 +337,23 @@ pub async fn load_review_source(
     .await
 }
 
+/// The agent reads content only inside the checkout admitted for this RPC.
+pub async fn load_scoped_review_source(
+    target: ReviewTarget,
+    source: ReviewSource,
+    roots: &SnapshotRoots,
+) -> Result<ReviewLoad, String> {
+    let checkout = target.checkout.clone();
+    let snapshot_source = source.clone();
+    load_review_source_with_access(
+        target,
+        source,
+        read_snapshots(roots, &checkout, &snapshot_source),
+        true,
+    )
+    .await
+}
+
 /// Read-only turn input over C4's store. An absent store is never initialized.
 /// Base and commit sources do not consult the snapshot roots.
 pub async fn read_snapshots(
@@ -362,10 +393,24 @@ pub async fn load_review_source_with_snapshots(
         Output = Result<(Vec<crate::turn_snapshots::Turn>, PathBuf), String>,
     >,
 ) -> Result<ReviewLoad, String> {
+    load_review_source_with_access(target, source, snapshot_read, false).await
+}
+
+async fn load_review_source_with_access(
+    target: ReviewTarget,
+    source: ReviewSource,
+    snapshot_read: impl std::future::Future<
+        Output = Result<(Vec<crate::turn_snapshots::Turn>, PathBuf), String>,
+    >,
+    scoped: bool,
+) -> Result<ReviewLoad, String> {
     let checkout = target.checkout.clone();
     let canonical_checkout = tokio::fs::canonicalize(&checkout)
         .await
         .map_err(|error| format!("cannot resolve {}: {error}", checkout.display()))?;
+    if scoped && canonical_checkout != checkout {
+        return Err("the admitted review checkout moved".into());
+    }
     let base = match &source {
         ReviewSource::Uncommitted | ReviewSource::Commits(_) | ReviewSource::Turns { .. } => None,
         ReviewSource::VsBase => Some(target.base.clone().ok_or_else(|| {
@@ -461,6 +506,9 @@ pub async fn load_review_source_with_snapshots(
         "--no-abbrev",
         "-z",
     ];
+    if scoped {
+        summary_args.push("--no-textconv");
+    }
     summary_args.extend(diff_args.iter().map(String::as_str));
     summary_args.push("--");
     let summary = git_bytes(&diff_checkout, &summary_args).await?;
@@ -488,7 +536,10 @@ pub async fn load_review_source_with_snapshots(
     let pending = tokio::task::spawn_blocking(move || {
         for item in &mut pending {
             if let Pending::Untracked { path, sniff } = item {
-                *sniff = Some(sniff_untracked(&sniff_dir.join(&*path)));
+                *sniff = Some(match untracked_path(&sniff_dir, path, scoped) {
+                    Ok(path) => sniff_untracked(&path),
+                    Err(error) => Sniff::Unreadable(error),
+                });
             }
         }
         pending
@@ -541,6 +592,9 @@ pub async fn load_review_source_with_snapshots(
             "--no-ext-diff",
             "-M",
         ];
+        if scoped {
+            args.push("--no-textconv");
+        }
         args.extend(diff_args.iter().map(String::as_str));
         args.push("--");
         args.extend(pathspecs.iter().map(String::as_str));
@@ -576,7 +630,11 @@ pub async fn load_review_source_with_snapshots(
             } = item
             {
                 if admitted_for_read.contains(&index) && !budget.exhausted() {
-                    out.insert(index, read_untracked(&read_dir.join(path), &mut budget));
+                    out.insert(
+                        index,
+                        untracked_path(&read_dir, path, scoped)
+                            .and_then(|path| read_untracked(&path, &mut budget)),
+                    );
                 }
             }
         }

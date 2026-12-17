@@ -269,6 +269,8 @@ pub struct AgentTaskHost {
     prs: Arc<gitterm_core::work::pr_watch::LivePrs>,
     commands: TaskControlSender,
     actions: mpsc::UnboundedSender<super::task_executor::ActionRequest>,
+    #[cfg(target_os = "macos")]
+    worktree_actions: mpsc::Sender<super::repo_feed::actions::WorktreeJob>,
     lock: Mutex<Option<Arc<TaskLeases>>>,
     marker: PathBuf,
     local: Weak<LocalHost>,
@@ -442,6 +444,10 @@ impl AgentTaskHost {
         let inputs =
             super::task_executor::LaunchInputs::new(root, &connection, &browser.connection)?;
         let (actions, mut action_rx) = mpsc::unbounded_channel();
+        #[cfg(target_os = "macos")]
+        let (worktree_actions, mut worktree_rx) = mpsc::channel(16);
+        #[cfg(not(target_os = "macos"))]
+        let mut worktree_rx = mpsc::channel::<()>(1).1;
         let (events, mut event_rx) = mpsc::unbounded_channel();
         local.install_task_events(Some(events));
         let (snapshots, _) = watch::channel(WatchTasksEvent {
@@ -456,6 +462,8 @@ impl AgentTaskHost {
             prs: prs.clone(),
             commands,
             actions,
+            #[cfg(target_os = "macos")]
+            worktree_actions,
             lock: Mutex::new(Some(Arc::new(lock))),
             marker,
             local: Arc::downgrade(local),
@@ -476,6 +484,8 @@ impl AgentTaskHost {
             let mut runs = super::task_executor::Runs::default();
             let mut publishes = super::task_panel::Publishes::default();
             let mut cleanups = super::task_panel::Cleanups::default();
+            #[cfg(target_os = "macos")]
+            let mut worktree_actions = super::repo_feed::actions::WorktreeActions::default();
             loop {
                 tokio::select! {
                     envelope = input.recv() => {
@@ -518,6 +528,12 @@ impl AgentTaskHost {
                                 }
                             }
                         }
+                    }
+                    Some(worktree_action) = worktree_rx.recv() => {
+                        #[cfg(target_os = "macos")]
+                        worktree_actions.run(&executor, worktree_action).await;
+                        #[cfg(not(target_os = "macos"))]
+                        let () = worktree_action;
                     }
                     Some(state) = event_rx.recv() => {
                         let mut exec = executor.lock().await;
@@ -758,6 +774,24 @@ impl AgentTaskHost {
             }
         });
         tokio_stream::wrappers::ReceiverStream::new(rx)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn submit_repo_worktree(
+        &self,
+        request: super::repo_feed::actions::WorktreeJob,
+    ) -> Result<(), Status> {
+        self.worktree_actions
+            .try_send(request)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    Status::resource_exhausted("worktree action queue is full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    Status::unavailable("Agent task store stopped")
+                }
+            })
     }
 
     pub async fn action(&self, request: HostActionRequest) -> Result<Value, String> {

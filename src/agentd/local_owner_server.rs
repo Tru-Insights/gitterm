@@ -224,6 +224,8 @@ pub async fn serve(
     };
     #[cfg(target_os = "macos")]
     let stage4 = service.stage4();
+    #[cfg(target_os = "macos")]
+    let repo = service.repo_service();
     let router = Server::builder()
         .http2_keepalive_interval(Some(super::server::KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(super::server::KEEPALIVE_TIMEOUT))
@@ -242,6 +244,9 @@ pub async fn serve(
         };
         use super::stage4::rpc::{DevicePresentationRpc, HostSettingsRpc, Stage4ActivationRpc};
         router
+            .add_optional_service(repo.map(|repo| {
+                super::protocol::v6::repo_server::RepoServer::with_interceptor(repo, owner_only)
+            }))
             .add_optional_service(stage4.clone().map(|services| {
                 HostSettingsServer::with_interceptor(HostSettingsRpc(services), owner_only)
             }))

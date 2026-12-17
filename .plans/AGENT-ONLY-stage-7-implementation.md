@@ -53,10 +53,9 @@ defines `SubsystemStatus` in `HandshakeResponse` and readiness updates in
 (`proto/gitterm/agent/v6/agent.proto:62-80,776-783`). The required
 `ranking_key_missing_visible` test covers that readiness row as well as
 the typed Rank error. A typed error alone would leave the readiness part
-of the reviewed contract out. The build stops here under the Stage 6
-dependency rule. The coordination question is whether to resume slice 3
-after both prerequisites land or explicitly revise §2.3 and D5 to stage
-the ranking work.
+of the reviewed contract out. The 12-17 coordinator boundary advances
+slice 1 alone from the merge of v6 at `f601ddd5`. Slice 3 resumes after both
+prerequisites land on v6, with its ranking contract intact.
 
 Slices 2, 4, 5 and 6 remain cutovers with their own prerequisites. The repo
 and Find cutovers remove desktop code that reads chat facts and PR state,
@@ -719,6 +718,42 @@ which the agent links. They still live in core after Iced removal because GPUI c
 The attention guard keeps GPUI from calling them, and an agent
 guard over `src/agentd` forbids them too, since the agent presents nothing.
 The notifier and title classifiers stay in core.
+
+### 5.2 Slice 1 record (12-17)
+
+- Baseline `05b2f926` merges v6 `f601ddd5` (#511). Slice 1 uses Stage 3
+  admission, the existing local-owner device proof and the existing task
+  store authority.
+- The shared bearer reads canonical catalog checkouts. A verified local
+  owner can also read a linked worktree registered to one of that
+  workspace's admitted repositories, preserving local worktree follow.
+  Worktree actions require that verified local owner. Removal rechecks
+  task ownership and the published revision. A force retry requires a
+  prior force-eligible failure. Adoption writes the existing ready task
+  record once and returns its task ID.
+- The feed carries the v6 status groups, worktree counts and branch
+  metadata. Work rows carry status counts, base and upstream divergence,
+  timestamps and missing-checkout state. Aggregate review carries the
+  existing commit, turn, file and viewed-mark inputs. Scoped diff and
+  review reads refuse paths escaping the checkout.
+- At 70 panes across eight checkouts, there are at most eight checkout
+  collectors for that workspace. The status reducer runs per due
+  checkout, Git and delta construction run on a blocking worker, and
+  each outbound status delta describes that checkout's changed rows.
+  Demand updates touch pending viewers of that feed. The last
+  unsubscribe removes its schedule. The feed reads no chat events, so a
+  10,000-event chat adds no per-collect cost. Work feeds share a schedule
+  for the same requested branch set and retain up to 256 changes.
+- Baseline run exited 101. `repo_feed_shared_by_two_clients`,
+  `repo_feed_no_change_no_delta`, `repo_diff_stale_revision_aborted`
+  and `repo_feed_shared_cannot_remove_worktrees` failed with
+  `Unimplemented` on the merged agent. All four pass with the Repo
+  service. The targeted suite also covers final unsubscribe, the v6
+  reducer cadence, slow-subscriber reset, resumed stream demand,
+  task-managed removal, branch snapshots, checkout and principal
+  admission, and an aggregate-review symlink escape.
+- Gate-machine measurements remain assigned to slice 2. D8 remains
+  approved for slice 6.
 
 ## 6. Behaviour changes versus v6
 

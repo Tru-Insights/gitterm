@@ -92,6 +92,8 @@ pub struct GitTermAgentService {
     workspace_config_root: Option<PathBuf>,
     #[cfg(target_os = "macos")]
     catalog: Option<CatalogService>,
+    #[cfg(target_os = "macos")]
+    repo_feeds: Arc<super::repo_feed::checkout::Feeds>,
     /// Stage 4 client floor (TRU-150): the handoffs a local desktop must
     /// name on its handshake.
     #[cfg(target_os = "macos")]
@@ -124,6 +126,22 @@ struct TaskHostStatus {
 }
 
 impl GitTermAgentService {
+    #[cfg(target_os = "macos")]
+    pub(super) fn repo_service(&self) -> Option<super::repo_feed::RepoService> {
+        (self.catalog.is_some() && self.preview_session.is_none())
+            .then(|| super::repo_feed::RepoService::new(self.clone()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn repo_feeds(&self) -> &Arc<super::repo_feed::checkout::Feeds> {
+        &self.repo_feeds
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn desktop_identity(&self) -> Option<Arc<super::device_identity::DesktopIdentity>> {
+        self.desktop.clone()
+    }
+
     /// A Preview agent confines one Claude chat, so it never hosts ACP
     /// providers, even for a caller that ignores the capability list.
     #[allow(clippy::result_large_err)]
@@ -151,6 +169,8 @@ impl GitTermAgentService {
             workspace_config_root: None,
             #[cfg(target_os = "macos")]
             catalog: None,
+            #[cfg(target_os = "macos")]
+            repo_feeds: Arc::new(super::repo_feed::checkout::Feeds::new()),
             #[cfg(target_os = "macos")]
             stage4_floor: None,
             #[cfg(target_os = "macos")]
@@ -208,7 +228,7 @@ impl GitTermAgentService {
     }
 
     #[allow(clippy::result_large_err)]
-    fn workspace_config_root(&self) -> Result<&Path, Status> {
+    pub(super) fn workspace_config_root(&self) -> Result<&Path, Status> {
         match &self.workspace_config_root {
             Some(root) => Ok(root.as_path()),
             None => gitterm_core::config_paths::desktop_config_dir()
@@ -232,7 +252,7 @@ impl GitTermAgentService {
 
     #[cfg(target_os = "macos")]
     #[allow(clippy::result_large_err)]
-    fn workspace_catalog(&self) -> Result<&CatalogService, Status> {
+    pub(super) fn workspace_catalog(&self) -> Result<&CatalogService, Status> {
         self.catalog
             .as_ref()
             .ok_or_else(|| Status::unavailable("workspace catalog unavailable"))
@@ -513,7 +533,7 @@ impl GitTermAgentService {
         Ok(root)
     }
 
-    fn checkout_grants(
+    pub(super) fn checkout_grants(
         workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
     ) -> std::collections::BTreeSet<PathBuf> {
         gitterm_core::remote::phone::agent_host::workspace_checkout_dirs(
@@ -524,7 +544,7 @@ impl GitTermAgentService {
     }
 
     #[allow(clippy::result_large_err)]
-    fn workspace_git_checkout(
+    pub(super) fn workspace_git_checkout(
         root: PathBuf,
         grants: &std::collections::BTreeSet<PathBuf>,
     ) -> Result<(PathBuf, Option<PathBuf>), Status> {
@@ -718,7 +738,7 @@ impl GitTermAgentService {
         Ok(self)
     }
 
-    fn task_host(&self) -> Option<Arc<super::task_host::AgentTaskHost>> {
+    pub(super) fn task_host(&self) -> Option<Arc<super::task_host::AgentTaskHost>> {
         self.task_status.read().unwrap().owner.clone()
     }
 
@@ -1137,6 +1157,9 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         if let Some(catalog) = &self.catalog {
             capabilities.push(gitterm_core::remote::catalog::CAPABILITY.into());
+            if self.preview_session.is_none() && catalog.writer().snapshot().is_ok() {
+                capabilities.push(super::repo_feed::CAPABILITY.into());
+            }
             capabilities.extend(catalog.source_notices().await);
         }
         if self.local.is_some() {
@@ -2770,7 +2793,7 @@ fn proto_session(info: super::sessions::SessionInfo) -> Session {
     }
 }
 
-fn proto_diff_line(line: super::git::FileDiffLine) -> super::protocol::v6::GitDiffLine {
+pub(super) fn proto_diff_line(line: super::git::FileDiffLine) -> super::protocol::v6::GitDiffLine {
     use super::git::DiffLineKind;
     use super::protocol::v6::GitDiffLineKind;
     super::protocol::v6::GitDiffLine {
@@ -3470,6 +3493,22 @@ pub(super) async fn serve_address(
         .catalog
         .clone()
         .map(super::protocol::v6::workspace_catalog_server::WorkspaceCatalogServer::new);
+    #[cfg(target_os = "macos")]
+    let repo = service.repo_service().map(|repo| {
+        let token = expected.clone();
+        super::protocol::v6::repo_server::RepoServer::with_interceptor(
+            repo,
+            move |request: Request<()>| {
+                if is_authorized_metadata(request.metadata(), &token) {
+                    Ok(request)
+                } else {
+                    Err(Status::unauthenticated(
+                        "missing or invalid desktop bearer token",
+                    ))
+                }
+            },
+        )
+    });
     let authenticated_service =
         GitTermAgentServer::with_interceptor(service, move |request: Request<()>| {
             if is_authorized_metadata(request.metadata(), &expected)
@@ -3488,7 +3527,9 @@ pub(super) async fn serve_address(
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT));
     let router = server.add_service(authenticated_service);
     #[cfg(target_os = "macos")]
-    let router = router.add_optional_service(catalog);
+    let router = router
+        .add_optional_service(catalog)
+        .add_optional_service(repo);
     router.serve(address).await
 }
 
@@ -4542,6 +4583,8 @@ mod tests {
             workspace_config_root: None,
             #[cfg(target_os = "macos")]
             catalog: None,
+            #[cfg(target_os = "macos")]
+            repo_feeds: Arc::new(crate::agentd::repo_feed::checkout::Feeds::new()),
             #[cfg(target_os = "macos")]
             stage4_floor: None,
             #[cfg(target_os = "macos")]
@@ -6713,3 +6756,7 @@ mod r4_tests;
 #[cfg(test)]
 #[path = "task_owner_tests.rs"]
 mod task_owner_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "repo_feed_tests.rs"]
+mod repo_feed_tests;
