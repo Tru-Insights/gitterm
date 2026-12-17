@@ -872,7 +872,10 @@ impl AgentTaskHost {
                 runtime_errors.push(error);
             }
         }
-        self.browser.shutdown().await?;
+        if let Err(error) = self.browser.shutdown().await {
+            // A browser can outlive this agent independently of its task leases.
+            eprintln!("[agent] browser shutdown: {error}");
+        }
         if let Some(local) = self.local.upgrade() {
             local.install_browser(None);
         }

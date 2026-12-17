@@ -132,6 +132,7 @@ impl MovingWorkspaces {
             _ = view.update(cx, |view, cx| match result {
                 Ok(_) => cx.restart(),
                 Err(waiting) => {
+                    eprintln!("[gpui-startup] {}", waiting.message);
                     view.running = false;
                     view.message = waiting.message;
                     cx.notify();
@@ -224,6 +225,7 @@ pub(crate) fn show_window(
     waiting: Waiting,
     cx: &mut gpui::App,
 ) -> anyhow::Result<()> {
+    eprintln!("[gpui-startup] {}", waiting.message);
     cx.open_window(WindowOptions::default(), |_, cx| {
         cx.new(|cx| {
             let mut view = MovingWorkspaces {

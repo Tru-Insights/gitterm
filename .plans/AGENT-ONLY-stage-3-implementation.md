@@ -52,11 +52,11 @@ provider-session adoption and retain history while continuation is blocked.
   release. `.agent-tasks.lock` is not part of the catalog lease. A current agent
   may exclude a legacy task-worker record only when its task host proves
   ownership of that exact task session and process identity. Keep the
-  remaining worker and browser profile checks.
+  remaining worker checks.
 - Require normal quit and flush from prior GPUI before import. The installer
   requests normal Quit before bundle replacement. An Iced failed-flush receipt
   or a GPUI shutdown marker blocks activation unless the local owner explicitly
-  accepts the last saved state. Process identity, worker, profile, source lease
+  accepts the last saved state. Process identity, worker, source lease
   and verified backup checks still apply. A GPUI acknowledgement requires the
   source lifetime lock and proof that the recorded process is gone.
 - Resolve and verify source and agent root identities, refuse overlap,
@@ -70,7 +70,12 @@ provider-session adoption and retain history while continuation is blocked.
 - Read the existing Live activation record using the format in GPUI
   `live.rs`. Reuse its backup only after core `backup::verify` for the
   same canonical source. Otherwise create and verify a backup outside both
-  roots. Keep existing backup and record untouched. Bind the verified backup
+  roots. **coordinator 12-16** amended the browser release requirement. Reuse
+  a verified backup even while Chrome holds the profile. For a new backup,
+  include the profile only if release is verified. Otherwise use the existing
+  backup manifest rule to skip it and record that ownership has not been
+  released. The migration leaves Chrome open and the source profile untouched.
+  Keep existing backup and record untouched. Bind the verified backup
   path and source identity to the agent activation receipt. Record the intended
   backup path before creating it so an interrupted import can resume or clean
   up its partial output. Keep the exact source bytes beside the catalog, in
