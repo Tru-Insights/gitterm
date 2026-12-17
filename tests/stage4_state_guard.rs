@@ -1,4 +1,4 @@
-//! TRU-150 Stage 4 guard (handoffs D, P, N and K): the GPUI app has no write path
+//! TRU-150 Stage 4 guard (handoffs D, P, N, K and V): the GPUI app has no write path
 //! of its own for the settings, presentation and launch files the agent
 //! now holds. A source scan of the production code of every GPUI crate and
 //! the GPUI binary, so a writer that comes back fails here before it ships.
@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 /// Writers the cutover deleted, and the store calls that would reach the
 /// desktop settings writer again (method and UFCS forms).
 const FORBIDDEN: &[(&str, &str)] = &[
+    ("shared_marks_writer", "the desktop review marks writer"),
+    ("review-viewed.json", "the historical review marks file"),
+    ("VIEWED_FILE", "the historical review marks filename"),
+    ("ViewedMarks::save", "the historical review marks writer"),
+    (".save_changes(", "the historical review marks writer"),
     ("work_background", "the desktop Work scheduler"),
     ("NotesWriter", "the desktop notes writer"),
     ("work_notes::run", "the desktop notes git runner"),
@@ -366,6 +371,11 @@ fn the_scan_catches_every_form_and_skips_comments_and_tests() {
     let caught = |text: &str| violations(path, &production(text));
     for probe in [
         "fn a(s: &S) { s.edit_settings(|_| {}); }",
+        "fn a(marks: ViewedMarks, p: &Path) { ViewedMarks::save(&marks, p); }",
+        "fn a(marks: ViewedMarks, p: &Path) { marks.save_changes(&marks, p); }",
+        "fn a(p: &Path) { let _ = p.join(\"review-viewed.json\"); }",
+        "fn a(p: &Path) { let _ = p.join(VIEWED_FILE); }",
+
         "use gitterm_core::remote::token;",
         "fn a() { save_remote_connect(draft); }",
         "fn a() { let _path = \"tokens/mini.token\"; }",
@@ -426,9 +436,9 @@ fn live_desktop_store_always_has_the_device_shard() {
     assert_eq!(calls, 1, "one Live desktop store construction");
 }
 
-/// The cutover is on for D, P, N and K.
+/// The client names every handoff it has cut over to.
 #[test]
-fn client_names_d_p_n_and_k() {
+fn client_names_d_p_n_k_and_v() {
     use gitterm_core::stage4;
     assert_eq!(
         stage4::CLIENT_STORES,
@@ -437,6 +447,7 @@ fn client_names_d_p_n_and_k() {
             stage4::HANDOFF_PRESENTATION,
             stage4::HANDOFF_CONNECTIONS,
             stage4::HANDOFF_WORK,
+            stage4::HANDOFF_REVIEW_MARKS,
         ]
     );
 }

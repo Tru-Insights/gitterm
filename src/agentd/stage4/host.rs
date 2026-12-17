@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use super::work_jobs::WorkJobs;
 use super::work_notes_jobs::NotesConfig;
 use gitterm_core::issues::{self, IssueTitlesFile};
-use gitterm_core::stage4::HANDOFF_WORK;
+use gitterm_core::stage4::{HANDOFF_REVIEW_MARKS, HANDOFF_WORK};
 use gitterm_core::state_lock::StateLock;
 
 use super::connections::ConnectionsStore;
@@ -25,6 +25,7 @@ use super::floor::Stage4Floor;
 use super::host_settings::{ChatPick, HostSettingsStore, Receipt};
 use super::import_d::{self, CatalogFolder, SOURCES_DIR, STAGING_DIR, STORE_DIR};
 use super::receipt::{self, HandoffReceipt, ReceiptState};
+use super::review_marks::{self, ReviewMarks};
 use super::store::{GroupPatch, PatchError};
 use super::writer::StoreWriter;
 use super::{import_n, import_p};
@@ -71,6 +72,7 @@ pub struct Stage4Host {
     connections: RwLock<Option<Arc<ConnectionsStore>>>,
     jobs: StoreWriter,
     work: RwLock<Option<Arc<WorkJobs>>>,
+    marks: RwLock<Option<Arc<ReviewMarks>>>,
 }
 
 /// Refused while another desktop holds the desktop root.
@@ -130,6 +132,7 @@ impl Stage4Host {
             host_settings: RwLock::new(None),
             connections: RwLock::new(None),
             work: RwLock::new(None),
+            marks: RwLock::new(None),
             jobs: StoreWriter::spawn("host-settings")
                 .map_err(|error| HandoffError::Io(format!("start settings writer: {error}")))?,
         }))
@@ -430,6 +433,134 @@ impl Stage4Host {
         Ok(receipt)
     }
 
+    pub(super) fn marks(&self) -> Option<Arc<ReviewMarks>> {
+        self.marks.read().expect("stage 4 host poisoned").clone()
+    }
+
+    pub(super) fn activate_v(
+        &self,
+        source: &DesktopSource,
+        catalog: &crate::agentd::workspace_catalog::CatalogWriter,
+        wait: Duration,
+        old_writer: impl Fn(Duration) -> std::result::Result<bool, String>,
+    ) -> Result<HandoffReceipt> {
+        if self.floor.is_active(HANDOFF_REVIEW_MARKS) {
+            return self.resume_v(source);
+        }
+        if !self.floor.is_active(HANDOFF_WORK) {
+            return Err(HandoffError::Invalid(
+                "move Work before review marks".into(),
+            ));
+        }
+        self.hold_fence(source)?;
+        let drain = self.floor.drain(HANDOFF_REVIEW_MARKS);
+        if let Some(existing) = receipt::load(&self.writer, HANDOFF_REVIEW_MARKS)? {
+            Self::check_v_source(source, &existing)?;
+        }
+        let (id, dir) = self.new_staging(HANDOFF_REVIEW_MARKS, None)?;
+        let mut receipt = HandoffReceipt {
+            handoff: HANDOFF_REVIEW_MARKS.into(),
+            id,
+            source: source.root.clone(),
+            source_identity: source.identity,
+            files: Vec::new(),
+            state: ReceiptState::Staged,
+            catalog_receipt: None,
+            notes: Vec::new(),
+            extra: Default::default(),
+        };
+        receipt::save(&self.writer, &receipt)?;
+        let until = Instant::now() + wait;
+        loop {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(HandoffError::Invalid(super::floor::QUIT_OLDER.into()));
+            }
+            if !drain.has_old_sessions()
+                && matches!(old_writer(remaining.min(Duration::from_secs(2))), Ok(false))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250).min(remaining));
+        }
+        let snapshot = catalog
+            .snapshot()
+            .map_err(|_| HandoffError::Invalid("the workspace catalog is not active".into()))?;
+        if snapshot.activation.source != source.root
+            || snapshot.activation.source_identity != source.identity
+        {
+            return Err(HandoffError::Invalid(
+                "the desktop source changed during activation; retry".into(),
+            ));
+        }
+        let path = source.root.join(gitterm_core::review::viewed::VIEWED_FILE);
+        let marks = if let Some((bytes, fingerprint)) = state_handoff::read_source_file(&path)? {
+            let marks = serde_json::from_slice(&bytes)
+                .map_err(|error| state_handoff::decode_error(&path, &error))?;
+            receipt.files.push(receipt::SourceRecord {
+                path: path.clone(),
+                size: fingerprint.size,
+                modified: fingerprint.modified,
+                sha256: Some(fingerprint.sha256.clone()),
+            });
+            self.copy_sources(&[(path, bytes, fingerprint)])?;
+            marks
+        } else {
+            Default::default()
+        };
+        state_handoff::verify_source_identity(
+            &source.root,
+            source.identity,
+            "the review marks move",
+        )?;
+        {
+            let staging = StateLock::acquire_named_in_existing_root(&dir, STORE_LOCK)
+                .map_err(|error| HandoffError::Io(error.to_string()))?;
+            review_marks::stage(&staging, &snapshot, marks)?;
+            state_handoff::sync_root(&staging)?;
+        }
+        receipt::save(&self.writer, &receipt)?;
+        // Keep admission closed across the floor change and the store rename.
+        // With the floor durable, a restart can complete the staged move.
+        self.floor.raise(&self.writer, HANDOFF_REVIEW_MARKS)?;
+        self.finish_v(receipt)
+    }
+
+    fn check_v_source(source: &DesktopSource, receipt: &HandoffReceipt) -> Result<()> {
+        if source.root != receipt.source || source.identity != receipt.source_identity {
+            return Err(HandoffError::Invalid(
+                "handoff V belongs to a different desktop source".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn resume_v(&self, source: &DesktopSource) -> Result<HandoffReceipt> {
+        let receipt = receipt::load(&self.writer, HANDOFF_REVIEW_MARKS)?
+            .ok_or_else(|| HandoffError::Invalid("the review marks receipt is missing".into()))?;
+        Self::check_v_source(source, &receipt)?;
+        if self.marks().is_some() {
+            return Ok(receipt);
+        }
+        self.hold_fence(source)?;
+        self.finish_v(receipt)
+    }
+
+    fn finish_v(&self, mut receipt: HandoffReceipt) -> Result<HandoffReceipt> {
+        if receipt.state == ReceiptState::Staged {
+            self.commit_staging(HANDOFF_REVIEW_MARKS, &receipt.id, review_marks::STORE)?;
+            receipt.state = ReceiptState::Active;
+            receipt::save(&self.writer, &receipt)?;
+        } else if receipt.state != ReceiptState::Active {
+            return Err(HandoffError::Invalid(
+                "handoff V has no pending state".into(),
+            ));
+        }
+        let marks = ReviewMarks::open(&self.root().join(review_marks::STORE))?;
+        *self.marks.write().expect("stage 4 host poisoned") = Some(marks);
+        Ok(receipt)
+    }
+
     /// After a restart: serve every active handoff again. The desktop root
     /// is fenced first; while another desktop holds it, nothing is served.
     pub fn resume(&self, source: &DesktopSource) -> Result<()> {
@@ -474,6 +605,15 @@ impl Stage4Host {
             for path in diverged(&receipt) {
                 eprintln!(
                     "[stage4] {} changed after the move; the agent keeps its own issue titles",
+                    path.display()
+                );
+            }
+        }
+        if self.floor.is_active(HANDOFF_REVIEW_MARKS) && self.marks().is_none() {
+            let receipt = self.resume_v(source)?;
+            for path in diverged(&receipt) {
+                eprintln!(
+                    "[stage4] {} changed after the move; the agent keeps its own review marks",
                     path.display()
                 );
             }

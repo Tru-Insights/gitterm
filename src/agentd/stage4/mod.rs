@@ -19,6 +19,8 @@ pub mod presentation;
 pub mod principal;
 pub mod receipt;
 pub(super) mod relay;
+mod review_marks;
+pub(super) mod review_marks_rpc;
 pub mod rpc;
 pub mod settings_split;
 pub mod store;
@@ -41,6 +43,8 @@ mod import_n_tests;
 mod import_p_tests;
 #[cfg(test)]
 mod relay_tests;
+#[cfg(test)]
+mod review_marks_tests;
 #[cfg(test)]
 mod rpc_tests;
 #[cfg(test)]

@@ -62,7 +62,7 @@ pub(super) fn admit(
     Ok((row, cwd))
 }
 
-pub(super) fn resolve_checkout(
+pub(in crate::agentd) fn resolve_checkout(
     snapshot: &Snapshot,
     host_id: &str,
     cwd: &str,

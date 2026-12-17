@@ -261,13 +261,25 @@ pub async fn serve(
         use super::protocol::v6::{
             connections_server::ConnectionsServer,
             device_presentation_server::DevicePresentationServer,
-            host_settings_server::HostSettingsServer,
+            host_settings_server::HostSettingsServer, review_marks_server::ReviewMarksServer,
             stage4_activation_server::Stage4ActivationServer, work_server::WorkServer,
             workspace_catalog_server::WorkspaceCatalogServer,
         };
         use super::stage4::rpc::{DevicePresentationRpc, HostSettingsRpc, Stage4ActivationRpc};
         use super::stage4::{connections_rpc::ConnectionsRpc, relay::Relayed, work_rpc::WorkRpc};
         router
+            .add_optional_service(stage4.clone().map(|services| {
+                Relayed::new(
+                    ReviewMarksServer::with_interceptor(
+                        super::stage4::review_marks_rpc::ReviewMarksRpc {
+                            services,
+                            shared: false,
+                        },
+                        owner_only,
+                    ),
+                    stage4.clone(),
+                )
+            }))
             .add_optional_service(catalog.map(|catalog| {
                 Relayed::new(
                     WorkspaceCatalogServer::with_interceptor(catalog, owner_only),

@@ -365,7 +365,14 @@ pub(crate) fn connect(
         if !session.has_capability(stage4::WORK_CAPABILITY) {
             session.activate_work().await.map_err(connect_error)?;
         }
-        if desktop_move || !session.has_capability(stage4::WORK_CAPABILITY) {
+        let move_marks = !session.has_capability(stage4::REVIEW_MARKS_CAPABILITY);
+        if move_marks {
+            session
+                .activate_review_marks()
+                .await
+                .map_err(connect_error)?;
+        }
+        if desktop_move || !session.has_capability(stage4::WORK_CAPABILITY) || move_marks {
             session.capabilities = session
                 .handshake()
                 .await
