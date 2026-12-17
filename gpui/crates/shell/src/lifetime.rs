@@ -176,7 +176,11 @@ impl CheckedLifetime {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        options.open(&marker).and_then(|mut file| file.write_all(b"GPUI owner active; startup checks recorded launch identities and Chrome ownership\n"))
+        options
+            .open(&marker)
+            .and_then(|mut file| {
+                file.write_all(b"GPUI owner active; startup checks recorded launch identities\n")
+            })
             .with_context(|| format!("record GPUI lifetime {}", marker.display()))?;
         if recovering {
             eprintln!(
@@ -396,6 +400,56 @@ mod tests {
             .unwrap(),
         )
     }
+
+    #[test]
+    fn tru150_gpui_lifetime_allows_a_live_browser_profile() {
+        use std::{
+            fs,
+            os::unix::fs::symlink,
+            process::{Command, Stdio},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let profile = roots.root().join("browser-profile");
+        fs::create_dir_all(&profile).unwrap();
+        let executable = dir.path().join("Chromium");
+        fs::copy("/bin/cat", &executable).unwrap();
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&executable)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut browser = Command::new(executable)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lock = profile.join("SingletonLock");
+        let singleton = format!("fixture-host-{}", browser.id());
+        symlink(&singleton, &lock).unwrap();
+        let refusal =
+            gitterm_browser::browser_control::verify_profile_released(&profile).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("refuse live browser-profile ownership")
+        );
+
+        let lifetime = Lifetime::acquire(&roots).and_then(Lifetime::finish);
+        assert!(browser.try_wait().unwrap().is_none());
+        drop(browser.stdin.take());
+        assert!(browser.wait().unwrap().success());
+        lifetime.unwrap();
+        assert_eq!(
+            fs::read_link(lock).unwrap(),
+            std::path::Path::new(&singleton)
+        );
+        assert!(!roots.root().join(RECOVERY).exists());
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn tru274_w6a_bg111_signal_child(cx: &mut gpui::TestAppContext) {

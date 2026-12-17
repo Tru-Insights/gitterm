@@ -185,7 +185,13 @@ fn activate_on_writer_with(
         // Validate before starting an expensive backup.
         let mut catalog = Catalog::imported(activation.clone(), document)?;
         if activation.source_identity.is_some() {
-            activation.backup = Some(verified_backup(paths, owner, &activation, progress)?);
+            activation.backup = Some(verified_backup(
+                paths,
+                owner,
+                &activation,
+                lease.browser_released(),
+                progress,
+            )?);
         }
         verify_source_identity(&activation)?;
         if let Some((bytes, fingerprint)) = saved_source {
@@ -267,6 +273,7 @@ fn verified_backup(
     paths: &ImportPaths,
     owner: &StateLock,
     activation: &Activation,
+    browser_released: bool,
     progress: impl FnMut(u64, u64, u64, u64) -> ControlFlow<()>,
 ) -> Result<PathBuf> {
     let source = &activation.source;
@@ -350,20 +357,26 @@ fn verified_backup(
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(context(&parent, "create Live backup directory", error)),
             }
-            backup::create_with_reservation(source, &parent, progress, |destination| {
-                disk::persist(
-                    owner,
-                    &receipt_path,
-                    &BackupReceipt {
-                        activation: Activation {
-                            backup: Some(destination.into()),
-                            ..activation.clone()
+            backup::create_with_reservation(
+                source,
+                &parent,
+                browser_released,
+                progress,
+                |destination| {
+                    disk::persist(
+                        owner,
+                        &receipt_path,
+                        &BackupReceipt {
+                            activation: Activation {
+                                backup: Some(destination.into()),
+                                ..activation.clone()
+                            },
+                            preparing: true,
                         },
-                        preparing: true,
-                    },
-                )
-                .map_err(|error| io::Error::other(format!("save planned backup: {error:?}")))
-            })
+                    )
+                    .map_err(|error| io::Error::other(format!("save planned backup: {error:?}")))
+                },
+            )
             .map_err(|error| context(&parent, "create Live backup", error))?
             .path()
             .to_owned()

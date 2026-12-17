@@ -105,6 +105,107 @@ fn initialize() -> Value {
     }})
 }
 
+#[cfg(target_os = "macos")]
+fn live_browser(root: &Path) -> (tokio::process::Child, std::path::PathBuf) {
+    use std::{fs, os::unix::fs::symlink, process::Stdio};
+
+    let profile = root.join("browser-profile");
+    fs::create_dir(&profile).unwrap();
+    let executable = root.join("Chromium");
+    fs::copy("/bin/cat", &executable).unwrap();
+    // A relocated copy cannot keep its macOS platform signature.
+    assert!(std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&executable)
+        .status()
+        .unwrap()
+        .success());
+    let browser = tokio::process::Command::new(executable)
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let lock = profile.join("SingletonLock");
+    let singleton = std::path::PathBuf::from(format!("fixture-host-{}", browser.id().unwrap()));
+    symlink(&singleton, &lock).unwrap();
+    let refusal = gitterm_browser::browser_control::verify_profile_released(&profile).unwrap_err();
+    assert!(refusal
+        .to_string()
+        .contains("refuse live browser-profile ownership"));
+    (browser, singleton)
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn tru150_task_host_restarts_while_an_unowned_browser_holds_the_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let (mut browser, singleton) = live_browser(root.path());
+
+    let local = local(agent.path());
+    let start = || {
+        AgentTaskHost::start(
+            root.path(),
+            agent.path(),
+            Arc::new(SessionManager::default()),
+            &local,
+        )
+        .unwrap()
+    };
+    let first = start();
+    first
+        .shutdown()
+        .await
+        .expect("shut down with Chrome still open");
+    assert!(!agent.path().join(super::CRASH_MARKER).exists());
+    assert!(!first.owns_tasks());
+    drop(first);
+    let second = start();
+    second.shutdown().await.unwrap();
+    assert!(browser.try_wait().unwrap().is_none());
+    assert_eq!(
+        std::fs::read_link(root.path().join("browser-profile/SingletonLock")).unwrap(),
+        singleton
+    );
+    drop(browser.stdin.take());
+    assert!(browser.wait().await.unwrap().success());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn tru150_refused_browser_profile_still_completes_task_host_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let (mut browser, _) = live_browser(root.path());
+    let local = local(agent.path());
+    let owner = AgentTaskHost::start(
+        root.path(),
+        agent.path(),
+        Arc::new(SessionManager::default()),
+        &local,
+    )
+    .unwrap();
+    let marker = agent.path().join(CRASH_MARKER);
+    let open_lease = |path| StateLock::try_acquire(path, TASK_LOCK_FILE).unwrap();
+    assert!(marker.is_file());
+    for path in [root.path(), agent.path()] {
+        assert!(open_lease(path).is_none());
+    }
+
+    let result = owner.shutdown().await;
+    assert!(!marker.exists(), "browser refusal left the crash marker");
+    for path in [root.path(), agent.path()] {
+        assert!(
+            open_lease(path).is_some(),
+            "task lease still held: {path:?}"
+        );
+    }
+    result.unwrap();
+    assert!(browser.try_wait().unwrap().is_none());
+    drop(browser.stdin.take());
+    assert!(browser.wait().await.unwrap().success());
+}
+
 #[tokio::test]
 async fn tru150_fixed_endpoints_and_credentials_survive_two_host_starts() {
     let root = tempfile::tempdir().unwrap();
