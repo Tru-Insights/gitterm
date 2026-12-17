@@ -22,6 +22,9 @@ pub(super) mod relay;
 pub mod rpc;
 pub mod settings_split;
 pub mod store;
+mod work_jobs;
+mod work_notes_jobs;
+pub(super) mod work_rpc;
 pub mod writer;
 
 /// The Stage 4 writer lock in the agent root; every handoff and store

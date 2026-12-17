@@ -308,6 +308,7 @@ pub(super) fn owner_edit(
         }
     }
     Ok(Some(Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+        work_park_claim: None,
         workspaces: rows,
         closed,
         order: order_changed.then_some(order),

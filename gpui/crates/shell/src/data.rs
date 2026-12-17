@@ -633,7 +633,6 @@ pub(crate) struct IcedWorkData {
     pub repo_recency: Vec<(std::path::PathBuf, std::time::SystemTime)>,
     pub pull_requests: Vec<crate::work_sidebar::PullRequestGroup>,
     pub indexed_chats: Vec<gitterm_core::chats::ChatIndexEntry>,
-    pub issues: gitterm_core::issues::IssueTitlesFile,
     pub collapsed_issue_groups: Vec<gitterm_core::issues::IssueGroup>,
     inputs: gitterm_core::work::state::Inputs,
     summary: gitterm_core::work::summary::WorkSummary,
@@ -678,9 +677,7 @@ fn task_in_workspace(
         a == b || paths.canonicalized(a) == paths.canonicalized(b)
     };
     match (&task.workspace.location, &saved.location) {
-        (WorkspaceLocationIdentity::Local { directory }, _)
-            if crate::work_background::local(saved) =>
-        {
+        (WorkspaceLocationIdentity::Local { directory }, _) if crate::work_focus::local(saved) => {
             let root = match &saved.location {
                 Some(gitterm_core::remote::config::WorkspaceLocationConfig::Local { root }) => {
                     Path::new(root)
@@ -890,7 +887,6 @@ impl IcedWorkData {
             repo_recency: Vec::<(PathBuf, SystemTime)>::new(),
             pull_requests: vec![],
             indexed_chats: vec![],
-            issues: Default::default(),
             collapsed_issue_groups: saved.collapsed_issue_groups.clone(),
             inputs: Inputs {
                 workspace: id,
@@ -1423,9 +1419,6 @@ impl IcedWorkData {
                 })
             })
             .collect();
-        let issues = gitterm_core::issues::IssueTitlesFile::load(
-            &gitterm_core::issues::IssueTitlesFile::path_in(config),
-        );
         let mut data = Self {
             facts,
             tasks,
@@ -1438,7 +1431,6 @@ impl IcedWorkData {
             repo_recency,
             pull_requests,
             indexed_chats,
-            issues,
             collapsed_issue_groups: saved.collapsed_issue_groups.clone(),
             inputs,
             summary,
@@ -1707,12 +1699,12 @@ pub(crate) fn catch_up_workspace_index(
 ) {
     let owned = workspaces
         .iter()
-        .filter(|w| crate::work_background::local(w))
+        .filter(|w| crate::work_focus::local(w))
         .flat_map(|w| w.chats.iter().cloned())
         .collect();
     let hosted = workspaces
         .iter()
-        .filter(|w| w.active && crate::work_background::local(w))
+        .filter(|w| w.active && crate::work_focus::local(w))
         .flat_map(|w| &w.tabs)
         .filter(|t| {
             t.tab_kind.as_deref() == Some("agent")
@@ -2376,7 +2368,7 @@ mod background_parity_tests {
     use super::*;
     #[test]
     fn row85_workspace_pr_catchup_includes_parked_and_cli_but_skips_hosted() {
-        crate::work_background::tests::fixture_process(
+        crate::work_process_tests::fixture_process(
             "data::background_parity_tests::row85_workspace_pr_catchup_includes_parked_and_cli_but_skips_hosted",
             |root| {
                 let config = root.join("config");

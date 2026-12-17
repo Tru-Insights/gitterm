@@ -2415,7 +2415,6 @@ fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_chec
     });
     facts.issue_keys = vec!["TEST-42".into()];
     std::fs::write(facts_path, serde_json::to_vec(&facts).unwrap()).unwrap();
-    std::fs::write(fixture.config.join("issue-titles.json"), br#"{"issues":{"TEST-42":{"title":"Synthetic issue","state":"In Progress","fetched_at":"2026-11-20T12:00:00Z"}}}"#).unwrap();
     let mut watch = gitterm_core::prs::WatchFile::default();
     let mut pr = gitterm_core::prs::WatchedPr::new(gitterm_core::merge_plan::PrKey::new(
         "example/project",
@@ -2474,7 +2473,15 @@ fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_chec
             }
             let mut sidebar = WorkSidebar::new(data.facts.clone(), state);
             sidebar.pull_requests = data.pull_requests.clone();
-            sidebar.issues = data.issues.clone();
+            sidebar.apply_work(crate::work_client::Update::Issue(
+                "TEST-42".into(),
+                gitterm_core::issues::CachedIssue {
+                    title: Some("Synthetic issue".into()),
+                    state: Some("In Progress".into()),
+                    fetched_at: "2026-11-20T12:00:00Z".into(),
+                    ..Default::default()
+                },
+            ));
             let rows = sidebar.rows();
             let headings: Vec<_> = rows
                 .iter()
@@ -4220,7 +4227,8 @@ fn remaining_work_make_workspace_moves_retained_chat_and_saves_iced_contract(
 fn tru274_review_f3_notes_failures_show_above_prs_only_in_covered_work(
     cx: &mut gpui::TestAppContext,
 ) {
-    use gitterm_core::work_notes::{JobResult, WorkNotes};
+    use crate::work_client::Update;
+    use gitterm_core::remote::protocol::v6::WorkNotesStatus;
     let _test_app = crate::test_app::Cleanup::new(cx);
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("Work");
@@ -4234,45 +4242,39 @@ fn tru274_review_f3_notes_failures_show_above_prs_only_in_covered_work(
         }];
         sidebar
     });
-    for (result, expected) in [
-        (
-            JobResult::Commit(Err("fixture commit failure".into())),
-            "notes not committed: fixture commit failure",
-        ),
-        (
-            JobResult::Push(Err("fixture offline".into())),
-            "notes not pushed: fixture offline",
-        ),
+    for expected in [
+        "notes not committed: fixture commit failure",
+        "notes not pushed: fixture offline",
     ] {
-        let mut notes = WorkNotes::new(root.clone(), true);
-        notes.finish(result, Instant::now());
-        let work = crate::work_background::tests::with_notes(notes);
-        cx.update(|cx| cx.set_global(work.clone()));
-        sidebar.update(cx, |sidebar, cx| {
-            sidebar.load(false, cx);
+        let status = WorkNotesStatus {
+            enabled: true,
+            root: root.to_string_lossy().into_owned(),
+            text: expected.into(),
+            ..Default::default()
+        };
+        sidebar.update(cx, |sidebar, _| {
+            assert!(sidebar.apply_work(Update::Notes(status)));
             let rows = sidebar.rows();
             assert_eq!(rows[1].label, expected);
             assert!(rows[1].small && rows[1].quiet);
             assert_eq!(rows[2].label, "Pull requests");
             sidebar.workspace.local = false;
-            sidebar.load(false, cx);
             assert!(!sidebar.rows().iter().any(|row| row.label == expected));
             sidebar.workspace.local = true;
             let owned = std::mem::take(&mut sidebar.workspace.owned_chats);
-            sidebar.load(false, cx);
             assert!(!sidebar.rows().iter().any(|row| row.label == expected));
             sidebar.workspace.owned_chats = owned;
             sidebar.workspace.dir = temp.path().join("outside");
-            sidebar.load(false, cx);
             assert!(!sidebar.rows().iter().any(|row| row.label == expected));
             sidebar.workspace.dir = root.join("example");
         });
         // Successful retry clears the same published line.
-        let mut clean = WorkNotes::new(root.clone(), true);
-        clean.finish(JobResult::Push(Ok(())), Instant::now());
-        cx.update(|cx| cx.set_global(crate::work_background::tests::with_notes(clean)));
-        sidebar.update(cx, |sidebar, cx| {
-            sidebar.load(false, cx);
+        sidebar.update(cx, |sidebar, _| {
+            sidebar.apply_work(Update::Notes(WorkNotesStatus {
+                enabled: true,
+                root: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            }));
             assert!(!sidebar.rows().iter().any(|row| row.label == expected));
         });
     }
