@@ -3261,6 +3261,7 @@ impl IcedFixture {
             &Default::default(),
             crate::workspace_bar::Colors::new(true),
             tasks,
+            None,
         )
         .unwrap();
         let roster = crate::data::RosterFacts::read(&catalog, tasks).unwrap();

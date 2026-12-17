@@ -76,6 +76,17 @@ pub fn configured_remote_agents(
     agents
 }
 
+#[cfg(feature = "runtime")]
+/// A leading `~/` expanded to the user's home directory.
+pub fn expand_home_path(path: &str) -> std::path::PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    std::path::PathBuf::from(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

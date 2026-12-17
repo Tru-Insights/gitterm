@@ -143,6 +143,8 @@ impl Access {
 }
 impl gpui::Global for Access {}
 
+pub(crate) const LOCAL_AGENT_ID: &str = "gitterm-v6-local-agent";
+
 /// Read only the agent's own configuration. Never send its token to a saved
 /// remote, hostname, wildcard, or non-loopback address.
 pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, String> {
@@ -176,7 +178,7 @@ pub(crate) fn agent_from_config_dir(root: &std::path::Path) -> Result<RemoteAgen
     }
     let addr = gitterm_core::remote::task_host_link::local_address(addr);
     Ok(RemoteAgentConfig {
-        id: "gitterm-v6-local-agent".into(),
+        id: LOCAL_AGENT_ID.into(),
         name: "This Mac's agent".into(),
         endpoint: format!("http://{addr}"),
         auth: gitterm_core::remote::config::RemoteAgentAuthConfig::Token {
@@ -187,6 +189,34 @@ pub(crate) fn agent_from_config_dir(root: &std::path::Path) -> Result<RemoteAgen
     })
 }
 
+#[cfg(not(test))]
+pub(crate) fn local_backend(
+    agent: RemoteAgentConfig,
+) -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
+    use gitterm_core::remote::{client::RemoteAgentBackend, config::RemoteAgentAuthConfig};
+    let RemoteAgentAuthConfig::Token { token_ref } = &agent.auth;
+    let root = token_ref
+        .strip_prefix("file:")
+        .map(std::path::Path::new)
+        .filter(|path| agent.id == LOCAL_AGENT_ID && path.is_absolute() && path.ends_with("token"))
+        .and_then(std::path::Path::parent)
+        .ok_or("Local owner channel requires this Mac's agent configuration")?
+        .to_path_buf();
+    Ok(RemoteAgentBackend::local_owner(
+        agent.into(),
+        root,
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn local_backend(
+    agent: RemoteAgentConfig,
+) -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
+    Ok(crate::remote_client::fixture_backend(agent))
+}
+
+#[cfg(test)]
 pub(crate) fn workspace_catalog_owner(
     mut agent: RemoteAgentConfig,
     agent_root: &std::path::Path,
@@ -215,9 +245,7 @@ pub(crate) fn workspace_catalog_owner(
     agent.auth = RemoteAgentAuthConfig::Token {
         token_ref: format!("file:{path}"),
     };
-    Ok(crate::remote_client::PreviewSourceHost::backend_local(
-        agent,
-    ))
+    Ok(crate::remote_client::fixture_backend(agent))
 }
 /// P1 bundles the bridge beside the desktop executable. Development installs
 /// use the per-user binary, never an arbitrary executable from PATH.
@@ -451,9 +479,7 @@ fn system_agent() -> Result<RemoteAgentConfig, String> {
 }
 
 fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
-    Ok(crate::remote_client::PreviewSourceHost::backend_local(
-        system_agent()?,
-    ))
+    local_backend(system_agent()?)
 }
 // These synchronous transport methods run on background workers (startup is
 // before publishing the UI). No GPUI handle enters a Tokio runtime.
@@ -513,7 +539,13 @@ fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, 
                 }
             };
             runtime.block_on(async move {
-                let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.clone());
+                let backend = match local_backend(agent.clone()) {
+                    Ok(backend) => backend,
+                    Err(error) => {
+                        let _ = started.send(Err(LinkError::Other(error)));
+                        return;
+                    }
+                };
                 let connected = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
                     gitterm_core::remote::task_host_link::connect(&backend, hello),
@@ -525,7 +557,7 @@ fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, 
                         if started
                             .send(Ok(Connection {
                                 agent,
-                                client: Arc::new(crate::remote_client::AgentClient),
+                                client: Arc::new(crate::remote_client::AgentClient::default()),
                                 commands: link.commands,
                                 events: link.events,
                             }))

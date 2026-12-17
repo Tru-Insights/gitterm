@@ -72,7 +72,7 @@ impl RemoteClient for BarRemote {
         self.0.list_chats(remote)
     }
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
-        crate::remote_client::AgentClient.list_sessions(host)
+        crate::remote_client::AgentClient::default().list_sessions(host)
     }
     fn list_phones(&self, remote: &RemoteAgentConfig) -> Result<Vec<PairedPhoneInfo>, String> {
         self.0.list_phones(remote)

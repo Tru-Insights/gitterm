@@ -354,7 +354,7 @@ impl WorkspaceOwner {
             reviews: Default::default(),
             file_jobs: Default::default(),
             #[cfg(not(test))]
-            source_client: Arc::new(crate::remote_client::AgentClient),
+            source_client: Arc::new(crate::remote_client::AgentClient::for_app(cx)),
             #[cfg(test)]
             source_client: Arc::new(crate::remote_client::Offline),
             file_sender,
@@ -1184,14 +1184,24 @@ impl WorkspaceOwner {
                     .into(),
             );
         };
-        let catalog = self.iced_catalog().ok_or("Remote catalog is unavailable")?;
-        let remote = crate::remote_client::read_remotes(&catalog.source, &catalog.remote_agents)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|remote| &remote.id == remote_id)
-            .ok_or_else(|| {
-                format!("Remote \"{remote_id}\" is not configured in remote-agents.json")
-            })?;
+        let remote = if let Some(live) = cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .filter(|live| live.has_connection_service())
+        {
+            live.remote(remote_id)
+        } else {
+            #[cfg(test)]
+            {
+                crate::remote_client::read_remotes(cx, self.iced_catalog())
+                    .into_iter()
+                    .find(|remote| &remote.id == remote_id)
+            }
+            #[cfg(not(test))]
+            {
+                None
+            }
+        }
+        .ok_or_else(|| format!("Remote \"{remote_id}\" is unavailable in Connections"))?;
         Ok(Some(crate::remote_client::source::RemoteSource {
             spec: crate::remote_client::source::Spec {
                 remote,

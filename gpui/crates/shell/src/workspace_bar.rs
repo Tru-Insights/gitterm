@@ -48,6 +48,25 @@ pub(crate) struct SavedParked {
     pub info: Option<gitterm_core::park::Info>,
     pub news: Option<News>,
 }
+pub(crate) fn repo_machines(
+    remotes: &[gitterm_core::remote::config::RemoteAgentConfig],
+    colors: Colors,
+) -> Vec<Machine> {
+    remotes
+        .iter()
+        .map(|machine| Machine {
+            key: format!("agent:{}", machine.id),
+            name: machine.name.clone(),
+            status: Some(News {
+                label: "not connected".into(),
+                color: colors.muted,
+            }),
+            connected: false,
+            serves_phones: false,
+        })
+        .collect()
+}
+
 impl SavedFacts {
     pub(crate) fn read_from(
         source: &std::path::Path,
@@ -55,6 +74,7 @@ impl SavedFacts {
         roots: &std::collections::HashMap<WorkspaceId, Vec<String>>,
         colors: Colors,
         tasks: &crate::data::TaskSource,
+        connections: Option<&crate::stage4_live::Stage4Live>,
     ) -> anyhow::Result<Self> {
         use gitterm_core::{chat_facts, chats::ChatBackend, merge_plan, prs};
         use std::collections::{HashMap, HashSet};
@@ -81,21 +101,20 @@ impl SavedFacts {
         };
         let mut parked_news: HashMap<WorkspaceId, News> = HashMap::new();
         result.attention_counts = iced_tab_attention_counts(catalog.open(), &tasks);
-        result.repo_machines = crate::remote_client::read_remotes(source, &catalog.remote_agents)?
-            .iter()
-            .map(|machine| Machine {
-                key: format!("agent:{}", machine.id),
-                name: machine.name.clone(),
-                status: Some(News {
-                    label: "not connected".into(),
-                    color: colors.muted,
-                }),
-                connected: false,
-                serves_phones: false,
-            })
-            .collect();
-        result.remote_workspaces = catalog
-            .remote_sessions
+        #[cfg(test)]
+        if connections.is_none() {
+            result.repo_machines =
+                repo_machines(&crate::remote_client::fixture_remotes(catalog), colors);
+        }
+        let remote_sessions = connections
+            .map(|live| live.remote_sessions())
+            .unwrap_or_else(|| {
+                #[cfg(test)]
+                return catalog.remote_sessions.to_vec();
+                #[cfg(not(test))]
+                Vec::new()
+            });
+        result.remote_workspaces = remote_sessions
             .iter()
             .filter(|session| {
                 !catalog.workspaces().iter().any(|workspace| {

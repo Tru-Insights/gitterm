@@ -346,6 +346,7 @@ fn measure_fixture_files(source: &std::path::Path) {
             &Default::default(),
             workspace_bar::Colors::new(true),
             &data::TaskSource::iced(source),
+            None,
         )
         .unwrap();
         data::RosterFacts::read_from(source).unwrap();

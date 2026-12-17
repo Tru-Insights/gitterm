@@ -3,7 +3,6 @@ use crate::{AgentTerminal, AgentTerminalSource, Backend, BackendSettings, Termin
 use gitterm_core::remote::{
     client::{RemoteAgentBackend, RemoteAgentClientConfig, TerminalRecv, TerminalSend},
     launch::AgentSessionLaunch,
-    token::resolve_token_ref,
 };
 use std::{
     net::{SocketAddr, TcpListener},
@@ -12,6 +11,26 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_stream::StreamExt;
+
+fn read_fixture_token(
+    reference: &str,
+) -> Result<String, gitterm_core::remote::client::RemoteAgentClientError> {
+    use gitterm_core::remote::client::RemoteAgentClientError;
+    let path = reference
+        .strip_prefix("file:")
+        .map(Path::new)
+        // Fixture tokens live in a test temp dir: /tmp, or the system temp dir
+        // (/private/var/folders/... on a Mac whose TMPDIR is not /tmp).
+        .filter(|path| {
+            let temp = std::env::temp_dir();
+            let temp = temp.canonicalize().unwrap_or(temp);
+            path.starts_with("/private/tmp") || path.starts_with("/tmp") || path.starts_with(&temp)
+        })
+        .ok_or_else(|| RemoteAgentClientError::new("fixture credential unavailable"))?;
+    std::fs::read_to_string(path)
+        .map(|value| value.trim().to_owned())
+        .map_err(|_| RemoteAgentClientError::new("fixture credential unavailable"))
+}
 
 const COLS: usize = 80;
 const ROWS: usize = 24;
@@ -145,7 +164,7 @@ fn launch_agent(
             endpoint: format!("http://{address}"),
             token_ref: format!("file:{}", token.display()),
         },
-        resolve_token_ref,
+        read_fixture_token,
         "pty-benchmark",
     );
     let mut agent = TestAgent(child, address);
@@ -167,7 +186,7 @@ fn launch_agent(
         let mut owner = backend.config().clone();
         let owner_token = config.join(gitterm_core::remote::catalog::OWNER_TOKEN_FILE);
         owner.token_ref = format!("file:{}", owner_token.display());
-        let owner = RemoteAgentBackend::new(owner, resolve_token_ref, "pty-benchmark");
+        let owner = RemoteAgentBackend::new(owner, read_fixture_token, "pty-benchmark");
         let source = desktop.canonicalize().unwrap();
         runtime.block_on(async {
             tokio::time::timeout(
@@ -848,7 +867,7 @@ fn close_after_start_error_stops_the_agent_session() {
         if REQUESTS.fetch_add(1, Ordering::Relaxed) == 1 {
             return Err(RemoteAgentClientError::new("fixture start failure"));
         }
-        resolve_token_ref(token_ref)
+        read_fixture_token(token_ref)
     }
 
     let root = tempfile::tempdir().unwrap();

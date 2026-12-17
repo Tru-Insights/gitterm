@@ -65,6 +65,7 @@ impl DesktopPrincipal {
 
 struct ReadAccess {
     full: bool,
+    connection_snapshot: bool,
     revoked: CancellationToken,
 }
 
@@ -295,9 +296,16 @@ impl CatalogService {
 
     fn desktop<T>(&self, request: &Request<T>) -> Option<DesktopPrincipal> {
         if request
-            .remote_addr()
-            .is_some_and(|address| address.ip().is_loopback())
-            && is_authorized_metadata(request.metadata(), &self.local_token)
+            .metadata()
+            .contains_key(gitterm_core::remote::metadata::CONNECTION)
+        {
+            return None;
+        }
+        if crate::agentd::local_owner_server::owner_proof(request).is_some()
+            || request
+                .remote_addr()
+                .is_some_and(|address| address.ip().is_loopback())
+                && is_authorized_metadata(request.metadata(), &self.local_token)
         {
             Some(DesktopPrincipal::LocalOwner)
         } else if is_authorized_metadata(request.metadata(), &self.remote_token) {
@@ -320,15 +328,25 @@ impl CatalogService {
 
     #[allow(clippy::result_large_err)] // Tonic handlers return Status by value.
     async fn read_access<T: Sync>(&self, request: &Request<T>) -> Result<ReadAccess, Status> {
+        if request
+            .metadata()
+            .contains_key(gitterm_core::remote::metadata::CONNECTION)
+        {
+            return Err(Status::permission_denied(
+                "connection relay requires the local owner listener",
+            ));
+        }
         if let Some(principal) = self.desktop(request) {
             return Ok(ReadAccess {
                 full: principal == DesktopPrincipal::LocalOwner,
+                connection_snapshot: crate::agentd::local_owner_server::owner_proof(request)
+                    .is_some(),
                 revoked: CancellationToken::new(),
             });
         }
         let token = request
             .metadata()
-            .get("authorization")
+            .get(gitterm_core::remote::metadata::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(|header| header.strip_prefix("Bearer "))
             .map(str::to_owned);
@@ -349,6 +367,7 @@ impl CatalogService {
         .ok_or_else(denied)?;
         Ok(ReadAccess {
             full: false,
+            connection_snapshot: false,
             revoked,
         })
     }
@@ -361,6 +380,8 @@ impl WorkspaceCatalog for CatalogService {
         request: Request<CatalogActivateRequest>,
     ) -> Result<Response<CatalogDocument>, Status> {
         self.require_owner(&request)?;
+        let connection_snapshot =
+            crate::agentd::local_owner_server::owner_proof(&request).is_some();
         let request = request.into_inner();
         if std::path::Path::new(&request.source_root) != self.paths.source {
             return Err(Status::failed_precondition(
@@ -384,7 +405,7 @@ impl WorkspaceCatalog for CatalogService {
             )
             .await
             .map_err(status)?;
-        encode_snapshot(Arc::new(snapshot), true)
+        encode_snapshot(Arc::new(snapshot), true, connection_snapshot)
             .await
             .map(Response::new)
             .map_err(status)
@@ -395,10 +416,14 @@ impl WorkspaceCatalog for CatalogService {
         request: Request<CatalogSnapshotRequest>,
     ) -> Result<Response<CatalogDocument>, Status> {
         let access = self.read_access(&request).await?;
-        encode_snapshot(self.writer.snapshot().map_err(status)?, access.full)
-            .await
-            .map(Response::new)
-            .map_err(status)
+        encode_snapshot(
+            self.writer.snapshot().map_err(status)?,
+            access.full,
+            access.connection_snapshot,
+        )
+        .await
+        .map(Response::new)
+        .map_err(status)
     }
 
     type WatchStream = ReceiverStream<Result<CatalogWatchEvent, Status>>;
@@ -409,9 +434,13 @@ impl WorkspaceCatalog for CatalogService {
     ) -> Result<Response<Self::WatchStream>, Status> {
         let access = self.read_access(&request).await?;
         let mut changes = self.writer.subscribe();
-        let initial = encode_snapshot(self.writer.snapshot().map_err(status)?, access.full)
-            .await
-            .map_err(status)?;
+        let initial = encode_snapshot(
+            self.writer.snapshot().map_err(status)?,
+            access.full,
+            access.connection_snapshot,
+        )
+        .await
+        .map_err(status)?;
         let mut projection = (!access.full)
             .then(|| WatchProjection::new(&initial.document_json))
             .transpose()
@@ -652,11 +681,26 @@ impl WorkspaceCatalog for CatalogService {
     }
 }
 
-async fn encode_snapshot(snapshot: Arc<Snapshot>, full: bool) -> super::Result<CatalogDocument> {
+async fn encode_snapshot(
+    snapshot: Arc<Snapshot>,
+    full: bool,
+    connection_snapshot: bool,
+) -> super::Result<CatalogDocument> {
     tokio::task::spawn_blocking(move || {
         let (document_json, activation_json) = if full {
             (
-                serde_json::to_vec(&snapshot.document).map_err(encoding_error)?,
+                if connection_snapshot {
+                    // Proven clients read Connections. The agent's original catalog
+                    // retains these rows as historical input for handoff N.
+                    let document: std::collections::BTreeMap<_, _> = snapshot
+                        .document
+                        .iter()
+                        .filter(|(key, _)| key.as_str() != "remote_agents")
+                        .collect();
+                    serde_json::to_vec(&document).map_err(encoding_error)?
+                } else {
+                    serde_json::to_vec(&snapshot.document).map_err(encoding_error)?
+                },
                 serde_json::to_vec(&snapshot.activation).map_err(encoding_error)?,
             )
         } else {

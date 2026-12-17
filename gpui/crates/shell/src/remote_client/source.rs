@@ -13,11 +13,14 @@ pub struct Spec {
     pub root: String,
 }
 impl Spec {
-    pub(super) fn workspace_source(&self) -> WorkspaceSource<PreviewSourceHost> {
+    pub(super) fn workspace_source(
+        &self,
+        backend: gitterm_core::remote::client::RemoteAgentBackend,
+    ) -> WorkspaceSource<PreviewSourceHost> {
         WorkspaceSource::RemoteAgent {
             workspace_id: self.workspace_id.clone(),
             root: self.root.clone(),
-            client: self.remote.clone().into(),
+            client: backend,
         }
     }
 }

@@ -66,9 +66,10 @@ impl LocalOwnerIo {
         stream: local_owner::ServerStream,
         peer: SocketAddr,
         floor: Option<&super::stage4::floor::Stage4Floor>,
+        closing: tokio_util::sync::CancellationToken,
     ) -> Self {
         let stores = Arc::<super::stage4::floor::SessionStores>::default();
-        let ended: Pin<Box<dyn Future<Output = ()> + Send>> = match floor {
+        let raised: Pin<Box<dyn Future<Output = ()> + Send>> = match floor {
             Some(floor) => Box::pin(floor.session_end(stores.clone())),
             None => Box::pin(std::future::pending()),
         };
@@ -76,7 +77,12 @@ impl LocalOwnerIo {
             stream,
             peer,
             stores,
-            ended,
+            ended: Box::pin(async move {
+                tokio::select! {
+                    () = closing.cancelled() => {},
+                    () = raised => {},
+                }
+            }),
             below: false,
         }
     }
@@ -163,6 +169,8 @@ pub async fn serve(
     let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_PROOFS));
     let accepting = identity.clone();
     let session_floor = service.stage4_floor();
+    let closing = tokio_util::sync::CancellationToken::new();
+    let _close_connections = closing.clone().drop_guard();
     let acceptor = async move {
         loop {
             let (tcp, peer) = match listener.accept().await {
@@ -184,6 +192,7 @@ pub async fn serve(
                 tx.clone(),
                 session_floor.clone(),
             );
+            let closing = closing.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 // A failed proof closes the connection; nothing else, and no
@@ -205,7 +214,7 @@ pub async fn serve(
                     };
                 match proven.admit(&installation).await {
                     Ok(stream) => {
-                        let io = LocalOwnerIo::new(stream, peer, floor.as_deref());
+                        let io = LocalOwnerIo::new(stream, peer, floor.as_deref(), closing);
                         let _ = tx.send(Ok(io)).await;
                     }
                     Err(error) => eprintln!("[agent] local owner admission of {peer}: {error}"),
@@ -215,6 +224,12 @@ pub async fn serve(
     };
     #[allow(clippy::result_large_err)] // Tonic's interceptor signature.
     let owner_only = |request: Request<()>| {
+        if request
+            .metadata()
+            .contains_key(gitterm_core::remote::metadata::CONNECTION)
+        {
+            return Err(Status::permission_denied("service cannot be relayed"));
+        }
         if let Some(connection) = request.extensions().get::<LocalOwnerConnection>() {
             connection.stores.note(request.metadata());
             Ok(request)
@@ -224,10 +239,18 @@ pub async fn serve(
     };
     #[cfg(target_os = "macos")]
     let stage4 = service.stage4();
-    let router = Server::builder()
+    let builder = Server::builder()
         .http2_keepalive_interval(Some(super::server::KEEPALIVE_INTERVAL))
-        .http2_keepalive_timeout(Some(super::server::KEEPALIVE_TIMEOUT))
-        .add_service(GitTermAgentServer::with_interceptor(service, owner_only))
+        .http2_keepalive_timeout(Some(super::server::KEEPALIVE_TIMEOUT));
+    #[cfg(target_os = "macos")]
+    let catalog = service.workspace_catalog_rpc();
+    let agent = GitTermAgentServer::with_interceptor(service, owner_only);
+    #[cfg(target_os = "macos")]
+    let agent = super::stage4::relay::Relayed::new(agent, stage4.clone());
+    let router = builder
+        .initial_connection_window_size(gitterm_core::remote::metadata::RELAY_CONNECTION_WINDOW)
+        .initial_stream_window_size(gitterm_core::remote::metadata::RELAY_STREAM_WINDOW)
+        .add_service(agent)
         .add_service(DesktopIdentityServer::with_interceptor(
             DesktopIdentityService { identity },
             owner_only,
@@ -236,12 +259,24 @@ pub async fn serve(
     #[cfg(target_os = "macos")]
     let router = {
         use super::protocol::v6::{
+            connections_server::ConnectionsServer,
             device_presentation_server::DevicePresentationServer,
             host_settings_server::HostSettingsServer,
             stage4_activation_server::Stage4ActivationServer,
+            workspace_catalog_server::WorkspaceCatalogServer,
         };
         use super::stage4::rpc::{DevicePresentationRpc, HostSettingsRpc, Stage4ActivationRpc};
+        use super::stage4::{connections_rpc::ConnectionsRpc, relay::Relayed};
         router
+            .add_optional_service(catalog.map(|catalog| {
+                Relayed::new(
+                    WorkspaceCatalogServer::with_interceptor(catalog, owner_only),
+                    stage4.clone(),
+                )
+            }))
+            .add_optional_service(stage4.clone().map(|services| {
+                ConnectionsServer::with_interceptor(ConnectionsRpc(services), owner_only)
+            }))
             .add_optional_service(stage4.clone().map(|services| {
                 HostSettingsServer::with_interceptor(HostSettingsRpc(services), owner_only)
             }))
