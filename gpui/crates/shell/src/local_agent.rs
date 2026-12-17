@@ -1,7 +1,10 @@
 //! Task-host link to the local agent. Preview has its own isolated agent.
 #[path = "agent_lifecycle.rs"]
 pub(crate) mod lifecycle;
-use gitterm_core::{harness::claude::ClaudeSessionConfig, remote::config::RemoteAgentConfig};
+use gitterm_core::{
+    harness::claude::ClaudeSessionConfig,
+    remote::{client::RemoteAgentBackend, config::RemoteAgentConfig},
+};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -162,6 +165,8 @@ impl Access {
 }
 impl gpui::Global for Access {}
 
+pub(crate) const LOCAL_AGENT_ID: &str = "gitterm-v6-local-agent";
+
 /// Read only the agent's own configuration. Never send its token to a saved
 /// remote, hostname, wildcard, or non-loopback address.
 pub(crate) fn agent_under(home: &std::path::Path) -> Result<RemoteAgentConfig, String> {
@@ -195,7 +200,7 @@ pub(crate) fn agent_from_config_dir(root: &std::path::Path) -> Result<RemoteAgen
     }
     let addr = gitterm_core::remote::task_host_link::local_address(addr);
     Ok(RemoteAgentConfig {
-        id: "gitterm-v6-local-agent".into(),
+        id: LOCAL_AGENT_ID.into(),
         name: "This Mac's agent".into(),
         endpoint: format!("http://{addr}"),
         auth: gitterm_core::remote::config::RemoteAgentAuthConfig::Token {
@@ -206,6 +211,34 @@ pub(crate) fn agent_from_config_dir(root: &std::path::Path) -> Result<RemoteAgen
     })
 }
 
+#[cfg(not(test))]
+pub(crate) fn local_backend(
+    agent: RemoteAgentConfig,
+) -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
+    use gitterm_core::remote::{client::RemoteAgentBackend, config::RemoteAgentAuthConfig};
+    let RemoteAgentAuthConfig::Token { token_ref } = &agent.auth;
+    let root = token_ref
+        .strip_prefix("file:")
+        .map(std::path::Path::new)
+        .filter(|path| agent.id == LOCAL_AGENT_ID && path.is_absolute() && path.ends_with("token"))
+        .and_then(std::path::Path::parent)
+        .ok_or("Local owner channel requires this Mac's agent configuration")?
+        .to_path_buf();
+    Ok(RemoteAgentBackend::local_owner(
+        agent.into(),
+        root,
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn local_backend(
+    agent: RemoteAgentConfig,
+) -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
+    Ok(crate::remote_client::fixture_backend(agent))
+}
+
+#[cfg(test)]
 pub(crate) fn workspace_catalog_owner(
     mut agent: RemoteAgentConfig,
     agent_root: &std::path::Path,
@@ -234,9 +267,7 @@ pub(crate) fn workspace_catalog_owner(
     agent.auth = RemoteAgentAuthConfig::Token {
         token_ref: format!("file:{path}"),
     };
-    Ok(crate::remote_client::PreviewSourceHost::backend_local(
-        agent,
-    ))
+    Ok(crate::remote_client::fixture_backend(agent))
 }
 /// P1 bundles the bridge beside the desktop executable. Development installs
 /// use the per-user binary, never an arbitrary executable from PATH.
@@ -478,27 +509,25 @@ impl LocalAgentLink for TransportLink {
     }
 }
 
-pub(crate) struct PreviewTaskLink(pub(crate) RemoteAgentConfig);
+pub(crate) struct PreviewTaskLink {
+    pub(crate) agent: RemoteAgentConfig,
+    pub(crate) backend: RemoteAgentBackend,
+}
 
 impl LocalAgentLink for PreviewTaskLink {
     fn connect(&self, hello: Hello) -> Result<Connection, String> {
-        connect_system(self.0.clone(), hello).map_err(|e| e.to_string())
+        connect_agent(self.agent.clone(), self.backend.clone(), hello).map_err(|e| e.to_string())
     }
 
     fn task_control(
         &self,
         request: gitterm_core::remote::client::TaskControlRequest,
     ) -> Result<serde_json::Value, String> {
-        task_control_at(
-            crate::remote_client::PreviewSourceHost::backend_local(self.0.clone()),
-            request,
-        )
+        task_control_at(self.backend.clone(), request)
     }
 
     fn watch_tasks(&self) -> Result<WorkerEvents, String> {
-        watch_agent_tasks(crate::remote_client::PreviewSourceHost::backend_local(
-            self.0.clone(),
-        ))
+        watch_agent_tasks(self.backend.clone())
     }
 }
 
@@ -595,9 +624,7 @@ fn system_agent() -> Result<RemoteAgentConfig, String> {
 }
 
 fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
-    Ok(crate::remote_client::PreviewSourceHost::backend_local(
-        system_agent()?,
-    ))
+    local_backend(system_agent()?)
 }
 // These synchronous transport methods run on background workers (startup is
 // before publishing the UI). No GPUI handle enters a Tokio runtime.
@@ -649,6 +676,15 @@ fn agent_call<T: Send + 'static>(
 }
 
 fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, LinkError> {
+    let backend = local_backend(agent.clone()).map_err(LinkError::Other)?;
+    connect_agent(agent, backend, hello)
+}
+
+fn connect_agent(
+    agent: RemoteAgentConfig,
+    backend: RemoteAgentBackend,
+    hello: Hello,
+) -> Result<Connection, LinkError> {
     let (started, result) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("gitterm-local-agent-link".into())
@@ -666,7 +702,6 @@ fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, 
                 }
             };
             runtime.block_on(async move {
-                let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.clone());
                 let connected = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
                     gitterm_core::remote::task_host_link::connect(&backend, hello),
@@ -678,7 +713,7 @@ fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, 
                         if started
                             .send(Ok(Connection {
                                 agent,
-                                client: Arc::new(crate::remote_client::AgentClient),
+                                client: Arc::new(crate::remote_client::AgentClient::default()),
                                 commands: link.commands,
                                 events: link.events,
                             }))

@@ -183,10 +183,28 @@ impl GitTermAgentService {
         self
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn with_stage4_fixture(
+        mut self,
+        services: Arc<super::stage4::rpc::Stage4Services>,
+        catalog: CatalogService,
+    ) -> Self {
+        self.stage4_floor = Some(services.host.floor().clone());
+        self.desktop = services.identity.clone();
+        self.stage4 = Some(services);
+        self.catalog = Some(catalog);
+        self
+    }
+
     /// The Stage 4 services, when this agent runs them.
     #[cfg(target_os = "macos")]
     pub(crate) fn stage4(&self) -> Option<Arc<super::stage4::rpc::Stage4Services>> {
         self.stage4.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn workspace_catalog_rpc(&self) -> Option<CatalogService> {
+        self.catalog.clone()
     }
 
     /// The Stage 4 client floor, once the agent loaded it.
@@ -1296,7 +1314,11 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         if proven || desktop_pid.is_some() {
             if let Some(floor) = &self.stage4_floor {
-                floor.check(request.metadata())?;
+                let session = request
+                    .extensions()
+                    .get::<super::local_owner_server::LocalOwnerConnection>()
+                    .map(|connection| &connection.stores);
+                floor.admit(request.metadata(), session)?;
             }
         }
         let request = request.into_inner();
@@ -3721,6 +3743,14 @@ pub(super) async fn serve_address(
         .map(super::protocol::v6::workspace_catalog_server::WorkspaceCatalogServer::new);
     let authenticated_service =
         GitTermAgentServer::with_interceptor(service, move |request: Request<()>| {
+            if request
+                .metadata()
+                .contains_key(gitterm_core::remote::metadata::CONNECTION)
+            {
+                return Err(Status::permission_denied(
+                    "connection relay requires the local owner listener",
+                ));
+            }
             if is_authorized_metadata(request.metadata(), &expected)
                 || (request
                     .remote_addr()
@@ -3750,7 +3780,7 @@ fn has_workspace_capability(metadata: &MetadataMap) -> bool {
 }
 
 pub fn is_authorized_metadata(metadata: &MetadataMap, expected_token: &str) -> bool {
-    let Some(value) = metadata.get("authorization") else {
+    let Some(value) = metadata.get(gitterm_core::remote::metadata::AUTHORIZATION) else {
         return false;
     };
     let Ok(value) = value.to_str() else {

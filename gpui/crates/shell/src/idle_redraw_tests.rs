@@ -341,13 +341,13 @@ fn measure_fixture_files(source: &std::path::Path) {
     let catalog = workspace_config::IcedCatalog::from_document(source, file.clone());
     let saved_round = || {
         let saved = workspace_bar::SavedFacts::read_projected(
-            source,
             &catalog,
             &Default::default(),
             workspace_bar::Colors::new(true),
             &data::TaskSource::iced(source),
             None,
             &workspace_config::ChatFactsSource::Preview,
+            None,
         )
         .unwrap();
         assert!(saved.ready_groups.is_empty());

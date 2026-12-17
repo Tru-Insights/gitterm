@@ -529,19 +529,18 @@ impl TaskHostOwner {
             });
         // Start on the background executor before quit can wait on the barrier.
         let start = cx.background_executor().spawn(async move {
-            let (child, agent) = preview_child::start(&roots, &source)?;
+            let (child, link) = preview_child::start(&roots, &source)?;
             supervisor
                 .send(child)
                 .map_err(|_| anyhow::anyhow!("Preview is closing"))?;
-            Ok::<_, anyhow::Error>(agent)
+            Ok::<_, anyhow::Error>(link)
         });
         owner.update(cx, |_, cx| {
             cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                 let started = start.await;
                 _ = owner.update(cx, |owner, cx| match started {
-                    Ok(agent) if !owner.is_shut_down() => {
-                        let link = Arc::new(crate::local_agent::PreviewTaskLink(agent));
-                        owner.mirror = mirror::Decision::Mirror(link).into_mirror();
+                    Ok(link) if !owner.is_shut_down() => {
+                        owner.mirror = mirror::Decision::Mirror(Arc::new(link)).into_mirror();
                         owner._mirror_poll = owner.start_mirror_poll(None, cx);
                     }
                     Err(error) if !owner.is_shut_down() => {

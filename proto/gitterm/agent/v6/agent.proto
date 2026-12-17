@@ -1244,6 +1244,7 @@ message ConnectionsListRequest {}
 message ConnectionsSnapshot {
   uint64 revision = 1;
   repeated ConnectionRow rows = 2;
+  string remote_sessions_json = 3;
 }
 
 message ConnectionUpsertRequest {

@@ -17,7 +17,7 @@ impl RemoteHostConfig {
         Self {
             name: config.host_name.clone(),
             ssh_target: config.ssh_target.clone(),
-            identity_file: super::token::expand_home_path(&config.identity_file),
+            identity_file: super::config::expand_home_path(&config.identity_file),
             tmux_path: config.tmux_path.clone(),
         }
     }

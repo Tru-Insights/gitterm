@@ -111,7 +111,7 @@ async fn forward(
 ) -> Result<Response<Body>, std::convert::Infallible> {
     if request
         .headers()
-        .get("authorization")
+        .get(gitterm_core::remote::metadata::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         != Some(format!("Bearer {token}").as_str())
     {

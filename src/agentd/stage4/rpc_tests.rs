@@ -17,10 +17,10 @@ use crate::agentd::protocol::v6::device_presentation_server::DevicePresentation;
 use crate::agentd::protocol::v6::host_settings_server::HostSettings;
 use gitterm_core::remote::local_owner::{device_proof, DEVICE_METADATA};
 
-struct Fixture {
-    _dir: tempfile::TempDir,
-    services: Arc<Stage4Services>,
-    proofs: Vec<String>,
+pub(super) struct Fixture {
+    pub(super) _dir: tempfile::TempDir,
+    pub(super) services: Arc<Stage4Services>,
+    pub(super) proofs: Vec<String>,
 }
 
 async fn fixture() -> Fixture {
@@ -33,7 +33,7 @@ async fn fixture() -> Fixture {
 
 /// `settings` as the desktop `settings.json`; with `default_gpui`, an empty
 /// `gpui` directory beside the agent root is the agent's default GPUI root.
-async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture {
+pub(super) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let agent = base.join("agent");
@@ -456,6 +456,16 @@ async fn an_empty_default_gpui_root_activates_p() {
             .is_active(gitterm_core::stage4::HANDOFF_PRESENTATION),
         "{receipts:?}"
     );
+    assert!(receipts.iter().any(|receipt| {
+        receipt.handoff == gitterm_core::stage4::HANDOFF_CONNECTIONS && receipt.state == "active"
+    }));
+    assert!(!fixture
+        .services
+        .catalog
+        .snapshot()
+        .unwrap()
+        .document
+        .contains_key("active_workspace"));
     let rpc = DevicePresentationRpc(fixture.services.clone());
     let get = || async {
         let snapshot = rpc

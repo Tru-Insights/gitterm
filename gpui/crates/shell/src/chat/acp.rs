@@ -338,7 +338,7 @@ pub(super) fn acp_binding(cx: &gpui::App) -> Result<super::remote::Binding> {
             agent_local: true,
             tools_workspace: None,
             agent: crate::local_agent::agent_under(&home).map_err(anyhow::Error::msg)?,
-            client: Arc::new(crate::remote_client::AgentClient),
+            client: Arc::new(crate::remote_client::AgentClient::default()),
             running_chats: Default::default(),
         })
     }

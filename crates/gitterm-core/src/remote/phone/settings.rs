@@ -16,7 +16,7 @@ use super::phones::PhoneInfo;
 
 pub const START_CAPABILITY: &str = "chat_start_v1";
 pub const SETTINGS_CAPABILITY: &str = "chat_settings_v1";
-pub const CAPABILITIES_HEADER: &str = "x-gitterm-phone-capabilities";
+pub use crate::remote::metadata::PHONE_CAPABILITIES as CAPABILITIES_HEADER;
 pub const CAPABILITIES: &[&str] = &[START_CAPABILITY, SETTINGS_CAPABILITY];
 
 pub fn require_start(phone: &PhoneInfo) -> Result<(), &'static str> {

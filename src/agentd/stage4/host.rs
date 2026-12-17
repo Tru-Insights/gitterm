@@ -12,16 +12,18 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use gitterm_core::state_lock::StateLock;
 
+use super::connections::ConnectionsStore;
 use super::floor::Stage4Floor;
 use super::host_settings::{ChatPick, HostSettingsStore, Receipt};
 use super::import_d::{self, CatalogFolder, SOURCES_DIR, STAGING_DIR, STORE_DIR};
-use super::import_p;
 use super::receipt::{self, HandoffReceipt, ReceiptState};
 use super::store::{GroupPatch, PatchError};
 use super::writer::StoreWriter;
+use super::{import_n, import_p};
 use super::{STORE_LOCK, WRITER_LOCK};
 use crate::agentd::state_handoff::{self, HandoffError, Result};
 
@@ -62,6 +64,7 @@ pub struct Stage4Host {
     /// active or one is being run.
     fence: Mutex<Option<state_handoff::Fence>>,
     host_settings: RwLock<Option<(Arc<HostSettingsStore>, PathBuf)>>,
+    connections: RwLock<Option<Arc<ConnectionsStore>>>,
     jobs: StoreWriter,
 }
 
@@ -75,7 +78,7 @@ pub const LAST_GOOD_FILE: &str = "host-settings.last-good.json";
 pub const DESKTOP_BUSY: &str =
     "An older GitTerm still holds the desktop settings; quit it and retry";
 
-fn private_dir(path: &Path) -> Result<()> {
+pub(super) fn private_dir(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
@@ -120,6 +123,7 @@ impl Stage4Host {
             floor,
             fence: Mutex::new(None),
             host_settings: RwLock::new(None),
+            connections: RwLock::new(None),
             jobs: StoreWriter::spawn("host-settings")
                 .map_err(|error| HandoffError::Io(format!("start settings writer: {error}")))?,
         }))
@@ -150,6 +154,129 @@ impl Stage4Host {
             .expect("stage 4 host poisoned")
             .as_ref()
             .map(|(store, _)| store.clone())
+    }
+
+    pub fn connections(&self) -> Option<Arc<ConnectionsStore>> {
+        self.connections
+            .read()
+            .expect("stage 4 host poisoned")
+            .clone()
+    }
+
+    pub fn drain_n(
+        &self,
+        source: &DesktopSource,
+        wait: Duration,
+        old_writer: impl Fn(Duration) -> std::result::Result<bool, String>,
+    ) -> Result<Option<super::floor::ConnectionDrain<'_>>> {
+        if self.floor.is_active(import_n::HANDOFF) {
+            return Ok(None);
+        }
+        let drain = self.floor.drain_connections();
+        let until = Instant::now() + wait;
+        loop {
+            let remaining = until.saturating_duration_since(Instant::now());
+            let desktop_busy = match self.hold_fence(source) {
+                Ok(()) => false,
+                Err(HandoffError::Invalid(message)) if message == DESKTOP_BUSY => true,
+                Err(error) => return Err(error),
+            };
+            if !desktop_busy
+                && !drain.has_old_sessions()
+                && !remaining.is_zero()
+                && matches!(old_writer(remaining.min(Duration::from_secs(2))), Ok(false))
+            {
+                break;
+            }
+            if Instant::now() >= until {
+                if !self.any_active() {
+                    *self.fence.lock().expect("stage 4 fence poisoned") = None;
+                }
+                return Err(HandoffError::Invalid(super::floor::QUIT_OLDER.into()));
+            }
+            std::thread::sleep(
+                Duration::from_millis(250).min(until.saturating_duration_since(Instant::now())),
+            );
+        }
+
+        Ok(Some(drain))
+    }
+
+    pub fn activate_n(
+        &self,
+        source: &DesktopSource,
+        catalog: &serde_json::Map<String, serde_json::Value>,
+        drain: Option<super::floor::ConnectionDrain<'_>>,
+    ) -> Result<HandoffReceipt> {
+        let Some(_drain) = drain else {
+            return self.resume_n(source);
+        };
+        if let Some(receipt) = receipt::load(&self.writer, import_n::HANDOFF)? {
+            self.check_n_source(source, &receipt)?;
+        }
+        // A prior attempt may have staged data before a crash at the floor.
+        // Older writers could have run again while N was inactive.
+        let (id, dir) = self.new_staging(import_n::HANDOFF, None)?;
+        let imported = import_n::stage(&source.root, catalog, &dir)?;
+        self.copy_sources(&imported.files)?;
+        state_handoff::verify_source_identity(
+            &source.root,
+            source.identity,
+            "the connections move",
+        )?;
+        let receipt = HandoffReceipt {
+            handoff: import_n::HANDOFF.into(),
+            id,
+            source: source.root.clone(),
+            source_identity: source.identity,
+            files: imported.records,
+            state: ReceiptState::Staged,
+            catalog_receipt: None,
+            notes: if imported.redacted_backups {
+                vec!["Credential material omitted from source backup".into()]
+            } else {
+                Vec::new()
+            },
+            extra: Default::default(),
+        };
+        receipt::save(&self.writer, &receipt)?;
+        self.floor.raise(&self.writer, import_n::HANDOFF)?;
+        self.finish_n(receipt)
+    }
+
+    fn check_n_source(&self, source: &DesktopSource, receipt: &HandoffReceipt) -> Result<()> {
+        if source.root != receipt.source || source.identity != receipt.source_identity {
+            return Err(HandoffError::Invalid(
+                "handoff N belongs to a different desktop source".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn resume_n(&self, source: &DesktopSource) -> Result<HandoffReceipt> {
+        let receipt = receipt::load(&self.writer, import_n::HANDOFF)?
+            .ok_or_else(|| HandoffError::Invalid("the connections receipt is missing".into()))?;
+        self.check_n_source(source, &receipt)?;
+        if self.connections().is_some() {
+            return Ok(receipt);
+        }
+        self.hold_fence(source)?;
+        self.finish_n(receipt)
+    }
+
+    fn finish_n(&self, mut receipt: HandoffReceipt) -> Result<HandoffReceipt> {
+        if receipt.state == ReceiptState::Staged {
+            self.commit_staging(import_n::HANDOFF, &receipt.id, super::connections::STORE)?;
+            receipt.state = ReceiptState::Active;
+            receipt::save(&self.writer, &receipt)?;
+        } else if receipt.state != ReceiptState::Active {
+            return Err(HandoffError::Invalid(
+                "handoff N has no pending state".into(),
+            ));
+        }
+        let store = ConnectionsStore::open(&self.root().join(super::connections::STORE))?;
+        *self.connections.write().expect("stage 4 host poisoned") = Some(Arc::new(store));
+        Ok(receipt)
     }
 
     /// After a restart: serve every active handoff again. The desktop root
@@ -187,6 +314,9 @@ impl Stage4Host {
         self.serve_d(source)?;
         if let Err(error) = self.hold_fence(source) {
             eprintln!("[stage4] desktop root not fenced yet: {error}");
+        }
+        if self.floor.is_active(import_n::HANDOFF) {
+            self.resume_n(source)?;
         }
         Ok(())
     }

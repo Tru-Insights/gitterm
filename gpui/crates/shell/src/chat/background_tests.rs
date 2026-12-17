@@ -574,7 +574,7 @@ fn row16_agent_facts_rpc_preserves_child_links(cx: &mut gpui::TestAppContext) {
         let fixture = &cx
             .global::<super::agent_fixture::AgentFixtureOwner>()
             ._process;
-        crate::remote_client::PreviewSourceHost::backend_local(fixture.config.clone())
+        crate::remote_client::fixture_backend(fixture.config.clone())
     });
     let child = ChatChild {
         extra: Default::default(),

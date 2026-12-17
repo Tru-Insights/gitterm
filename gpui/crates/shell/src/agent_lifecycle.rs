@@ -89,8 +89,8 @@ impl Platform for System {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        let backend = crate::local_agent::local_backend(agent)?;
         let result = runtime.block_on(async {
-            let backend = crate::remote_client::PreviewSourceHost::backend_local(agent);
             tokio::time::timeout(Duration::from_secs(5), async {
                 let (handshake, workers) = backend.handshake_with_task_activity().await?;
                 if handshake.protocol_version != gitterm_core::remote::client::PROTOCOL_VERSION

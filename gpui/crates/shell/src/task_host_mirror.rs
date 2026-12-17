@@ -496,6 +496,7 @@ impl TaskHostOwner {
                 stop_on_close: false,
             },
             self.agent.config()?.clone(),
+            std::sync::Arc::new(crate::remote_client::AgentClient::for_app(cx)),
         );
         let cwd = PathBuf::from(&tab.dir);
         let mut launched = self.open_remote_terminal(tab, cwd, terminal, cx)?;

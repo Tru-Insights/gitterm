@@ -287,9 +287,7 @@ impl FolderPicker {
                         let path = path.clone();
                         Ok(Box::new(move || client.list_dir(&remote, path)))
                     }
-                    None => Err(format!(
-                        "Remote \"{id}\" is not configured in remote-agents.json"
-                    )),
+                    None => Err(format!("Remote \"{id}\" is unavailable in Connections")),
                 },
                 (machine, dir) => Err(format!(
                     "internal error: path {} does not belong to machine {machine:?}",

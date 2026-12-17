@@ -1,5 +1,8 @@
 use anyhow::{Context as _, Result, ensure};
-use gitterm_core::remote::config::{RemoteAgentAuthConfig, RemoteAgentConfig};
+use gitterm_core::remote::{
+    client::{RemoteAgentBackend, RemoteAgentClientError},
+    config::{RemoteAgentAuthConfig, RemoteAgentConfig},
+};
 use std::{net::SocketAddr, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader},
@@ -24,7 +27,7 @@ impl Child {
 pub(super) fn start(
     roots: &gitterm_core::preview::Preview,
     source: &Path,
-) -> Result<(Child, RemoteAgentConfig)> {
+) -> Result<(Child, crate::local_agent::PreviewTaskLink)> {
     #[cfg(not(test))]
     let executable = {
         let home = dirs::home_dir().context("resolve home for Preview task agent")?;
@@ -77,18 +80,32 @@ pub(super) fn start(
     let token = token
         .to_str()
         .context("Preview task agent token path must be UTF-8")?;
+    let agent = RemoteAgentConfig {
+        id: "preview-task-agent".into(),
+        name: "Preview task agent".into(),
+        endpoint: format!("http://{address}"),
+        auth: RemoteAgentAuthConfig::Token {
+            token_ref: format!("file:{token}"),
+        },
+        shell_command: None,
+        session_commands: Default::default(),
+    };
+    let backend = RemoteAgentBackend::new(
+        agent.clone().into(),
+        |reference| {
+            reference
+                .strip_prefix("file:")
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .map(|token| token.trim().to_owned())
+                .ok_or_else(|| {
+                    RemoteAgentClientError::new("Preview task agent credential is unavailable")
+                })
+        },
+        env!("CARGO_PKG_VERSION"),
+    );
     Ok((
         child,
-        RemoteAgentConfig {
-            id: "preview-task-agent".into(),
-            name: "Preview task agent".into(),
-            endpoint: format!("http://{address}"),
-            auth: RemoteAgentAuthConfig::Token {
-                token_ref: format!("file:{token}"),
-            },
-            shell_command: None,
-            session_commands: Default::default(),
-        },
+        crate::local_agent::PreviewTaskLink { agent, backend },
     ))
 }
 

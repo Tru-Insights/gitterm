@@ -262,7 +262,7 @@ fn terminal_agent_fixture(
                 agent: agent.config.clone(),
                 agent_local: true,
                 tools_workspace: None,
-                client: std::sync::Arc::new(crate::remote_client::AgentClient),
+                client: std::sync::Arc::new(crate::remote_client::AgentClient::default()),
                 running_chats: Default::default(),
             },
             &commands,
@@ -384,7 +384,7 @@ fn quitting_gpui_closes_agent_run_tabs(cx: &mut TestAppContext) {
         pane.session.as_ref().unwrap().session_uid.clone()
     });
     let id = gitterm_core::remote::launch::managed_terminal_id(&uid).unwrap();
-    let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.config.clone());
+    let backend = crate::local_agent::local_backend(agent.config.clone()).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let list = || runtime.block_on(backend.list_sessions("Placeholder".into())).unwrap();
     wait_until(vcx, |_| list().iter().any(|session| session.session_id == id && session.running));
@@ -420,7 +420,7 @@ fn bottom_resume_replaces_the_exited_agent_pty_and_saves_its_uid(cx: &mut TestAp
     wait_until(vcx, |cx| view.read_with(cx, |view, _| {
         view.backend().get_all_text().is_some_and(|text| !text.trim().is_empty())
     }));
-    let backend = crate::remote_client::PreviewSourceHost::backend_local(agent.config.clone());
+    let backend = crate::local_agent::local_backend(agent.config.clone()).unwrap();
     let session = gitterm_core::remote::launch::managed_terminal_id(&old_uid).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     assert!(runtime.block_on(backend.stop_session(session)).unwrap());

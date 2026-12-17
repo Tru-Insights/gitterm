@@ -49,7 +49,7 @@ const PHONE_CAPABILITY: &str = "phone";
 
 fn saved_remote_terminal_source(
     saved: &gitterm_core::workspace_config::WorkspaceConfig,
-    remote: &RemoteAgentConfig,
+    connection: (&RemoteAgentConfig, Arc<dyn RemoteClient>),
     workspace: &str,
     uid: &str,
     startup: Option<&str>,
@@ -60,6 +60,7 @@ fn saved_remote_terminal_source(
     use gitterm_core::remote::launch::{self, SessionKind};
     use gitterm_terminal::AgentTerminalSource;
 
+    let (remote, client) = connection;
     let startup = startup.ok_or("Saved remote terminal has no attach identity")?;
     // Iced saved attach requests as shell strings. Interpret the old DTO
     // only as an identifier and use the configured host's current token.
@@ -91,6 +92,7 @@ fn saved_remote_terminal_source(
                     .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
             },
             remote.clone(),
+            client,
         ));
     }
 
@@ -121,6 +123,7 @@ fn saved_remote_terminal_source(
                 reattach: true,
             },
             remote.clone(),
+            client,
         ));
     }
 
@@ -177,6 +180,7 @@ fn saved_remote_terminal_source(
                     reattach: true,
                 },
                 remote.clone(),
+                client,
             ));
         }
     }
@@ -205,7 +209,10 @@ fn saved_terminal_uses_only_the_configured_agent() {
     let command = "'/old bundle/gitterm-v6-agent' attach --endpoint 'http://fixture.invalid:7777' --token-ref 'env:FIXTURE_OLD_TOKEN' --session 'fixture session'";
     let attached = saved_remote_terminal_source(
         &saved,
-        &remote,
+        (
+            &remote,
+            Arc::new(crate::remote_client::AgentClient::default()),
+        ),
         "fixture",
         "uid",
         Some(command),
@@ -222,7 +229,10 @@ fn saved_terminal_uses_only_the_configured_agent() {
     assert!(
         saved_remote_terminal_source(
             &saved,
-            &remote,
+            (
+                &remote,
+                Arc::new(crate::remote_client::AgentClient::default())
+            ),
             "fixture",
             "uid",
             Some(&mismatched),
@@ -234,7 +244,10 @@ fn saved_terminal_uses_only_the_configured_agent() {
     assert!(
         saved_remote_terminal_source(
             &saved,
-            &remote,
+            (
+                &remote,
+                Arc::new(crate::remote_client::AgentClient::default())
+            ),
             "fixture",
             "uid",
             Some("exec ssh fixture.invalid"),
@@ -277,7 +290,10 @@ fn saved_legacy_shell_attaches_its_named_tmux_session_on_the_agent() {
     let startup = launch::remote_attach_command(&legacy, &name, &command);
     let terminal = saved_remote_terminal_source(
         &saved,
-        &remote,
+        (
+            &remote,
+            Arc::new(crate::remote_client::AgentClient::default()),
+        ),
         "fixture",
         "uid",
         Some(&startup),
@@ -337,7 +353,7 @@ impl Default for RemoteState {
     fn default() -> Self {
         Self {
             #[cfg(not(test))]
-            client: Arc::new(crate::remote_client::AgentClient),
+            client: Arc::new(crate::remote_client::AgentClient::default()),
             #[cfg(test)]
             client: Arc::new(crate::remote_client::Offline),
             running_chats: Default::default(),
@@ -475,27 +491,13 @@ impl Shell {
         &self.remote.remotes
     }
 
-    /// Re-read Iced's configured remotes (read-only); a config that cannot
-    /// be read keeps no remotes and shows the error.
     pub(crate) fn reload_remotes(&mut self, cx: &mut Context<Self>) -> Vec<RemoteAgentConfig> {
-        let configured = self.owner.read(cx).iced_catalog().map(|catalog| {
-            crate::remote_client::read_remotes(&catalog.source, &catalog.remote_agents)
-        });
-        self.remote.remotes = match configured {
-            None => vec![],
-            Some(Ok(remotes)) => remotes,
-            Some(Err(error)) => {
-                let error = format!("Remote machines: {error:#}");
-                eprintln!("{error}");
-                self.owner.update(cx, |owner, cx| {
-                    owner.error = Some(error);
-                    cx.notify();
-                });
-                vec![]
-            }
-        };
+        let remotes = crate::remote_client::read_remotes(cx, self.owner.read(cx).iced_catalog());
+        if remotes != self.remote.remotes {
+            self.remote.remotes = remotes;
+            cx.notify();
+        }
         self.sync_mirror_workers(cx);
-        cx.notify();
         self.remote.remotes.clone()
     }
 
@@ -934,13 +936,13 @@ impl Shell {
         self.bar_menu = None;
         self.retain_pending_connect(cx);
         let live = cx
-            .try_global::<crate::connect_form::LiveConnectRoot>()
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .filter(|live| live.has_connection_service())
             .cloned();
-        let known = self.configured_remotes().to_vec();
         let form = cx.new(|cx| {
             let mut form = ConnectForm::new(window, cx);
             if let Some(root) = live {
-                form.enable_live(root, known);
+                form.enable_live(root);
             }
             form
         });
@@ -1014,40 +1016,29 @@ impl Shell {
         let generation = self.remote.begin_connection(&remote.id);
         self.sync_machine_menus(cx);
         let client = self.remote.client.clone();
-        let root = cx
-            .global::<crate::connect_form::LiveConnectRoot>()
-            .root()
-            .to_path_buf();
-        let imported = self
-            .owner
-            .read(cx)
-            .iced_catalog()
-            .map(|catalog| catalog.remote_agents.clone())
-            .unwrap_or_default();
+        let live = cx.global::<crate::stage4_live::Stage4Live>().clone();
         cx.spawn(async move |shell, cx| {
             let request = remote.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = client.handshake(&request);
-                    let current = crate::remote_client::read_remotes(&root, &imported)
-                        .ok()
-                        .is_some_and(|agents| {
-                            agents.iter().any(|agent| {
-                                agent.id == request.id && agent.endpoint == request.endpoint
-                            })
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        let result = live
+                            .test_connection(request.id.clone())
+                            .and_then(|()| client.handshake(&request));
+                        let current = live.remotes().iter().any(|agent| {
+                            agent.id == request.id && agent.endpoint == request.endpoint
                         });
-                    if !current
-                        || result.as_ref().is_ok_and(|h| {
-                            h.remote_id != request.id || h.endpoint != request.endpoint
-                        })
-                    {
-                        Err(gitterm_core::remote::connect::IDENTITY_CHANGED.into())
-                    } else {
-                        result
-                    }
-                })
-                .await;
+                        if !current
+                            || result.as_ref().is_ok_and(|h| {
+                                h.remote_id != request.id || h.endpoint != request.endpoint
+                            })
+                        {
+                            Err(gitterm_core::remote::connect::IDENTITY_CHANGED.into())
+                        } else {
+                            result
+                        }
+                    })
+                    .await;
             _ = shell.update(cx, |shell, cx| {
                 if !shell
                     .configured_remotes()
@@ -1236,12 +1227,10 @@ impl Shell {
         let remote_id = key.strip_prefix("agent:").unwrap_or(key);
         // Iced names the machine from its config, else by its id.
         let machine_name = self
-            .saved_facts
-            .snapshot()
-            .repo_machines
-            .into_iter()
-            .find(|machine| machine.key == key)
-            .map_or_else(|| remote_id.to_string(), |machine| machine.name);
+            .configured_remotes()
+            .iter()
+            .find(|machine| machine.id == remote_id)
+            .map_or_else(|| remote_id.to_owned(), |machine| machine.name.clone());
         let panel = cx.new(|cx| PhonePanel::new(remote_id.to_string(), machine_name, window, cx));
         let subscription = cx.subscribe_in(
             &panel,
@@ -1293,9 +1282,7 @@ impl Shell {
                 .iter()
                 .find(|remote| remote.id == id)
                 .cloned()
-                .ok_or_else(|| {
-                    format!("No remote agent named {id} is configured in remote-agents.json.")
-                })
+                .ok_or_else(|| format!("No remote agent named {id} is configured in Connections."))
         };
         let call = panel.update(cx, |panel, cx| {
             let call = rule(&mut panel.panel, &resolve);
@@ -1735,9 +1722,7 @@ impl Shell {
         let agent = self
             .fresh_remote_launch_config(&remote_id, cx)
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No remote agent named {remote_id} is configured in remote-agents.json."
-                )
+                anyhow::anyhow!("No remote agent named {remote_id} is configured in Connections.")
             })?;
         Ok(Some(crate::chat::remote::Binding {
             agent_local: false,
@@ -1958,6 +1943,7 @@ impl Shell {
                 stop_on_close: true,
             },
             remote,
+            self.remote.client.clone(),
         );
         let tab = gitterm_core::workspace_config::WorkspaceTabConfig {
             dir: cwd.to_string_lossy().into_owned(),
@@ -2556,6 +2542,7 @@ impl Shell {
                                             reattach: false,
                                         },
                                         remote,
+                                        shell.remote.client.clone(),
                                     );
                                     shell.mount_remote_terminal(workspace, tab, terminal, label, window, cx)
                                 }
@@ -2697,6 +2684,7 @@ impl Shell {
                         stop_on_close: true,
                     },
                     remote,
+                    self.remote.client.clone(),
                 );
                 host.update(cx, |host, cx| {
                     host.open_remote_terminal(&tab, paths.cwd.clone(), terminal, cx)
@@ -2727,7 +2715,7 @@ impl Shell {
                     .and_then(|(remote, remote_workspace)| {
                         saved_remote_terminal_source(
                             saved,
-                            remote,
+                            (remote, self.remote.client.clone()),
                             remote_workspace,
                             uid,
                             tab.startup_command.as_deref(),
@@ -2968,8 +2956,6 @@ impl Shell {
 #[cfg(test)]
 mod connect_tests {
     use super::*;
-    use crate::remote_shell_tests::{click, draw, fixture};
-    use gpui::TestAppContext;
 
     #[test]
     fn golive19_remote_tab_save_rejects_changed_identity_without_overwrite() {
@@ -3017,128 +3003,6 @@ mod connect_tests {
         let newer = state.begin_connection("mini");
         assert!(!state.finish_connection("mini", retry, connected));
         assert!(state.finish_connection("mini", newer, Connection::Unreachable));
-    }
-
-    #[gpui::test]
-    fn closed_form_delivers_save_success_and_failure_to_the_shell(cx: &mut TestAppContext) {
-        let _test_app = crate::test_app::Cleanup::new(cx);
-        let (f, cx) = fixture(cx);
-        let source = f.iced();
-        cx.update(|window, cx| {
-            cx.set_global(crate::connect_form::LiveConnectRoot::new(Arc::new(
-                gitterm_core::state_lock::StateLock::acquire(&source).unwrap(),
-            )));
-            f.shell.update(cx, |shell, cx| {
-                shell.open_folder_picker(FolderPickerPurpose::NewWorkspace, None, window, cx)
-            });
-        });
-        for fail in [false, true] {
-            cx.update(|window, cx| {
-                f.shell
-                    .update(cx, |shell, cx| shell.open_connect_form(window, cx))
-            });
-            click("connect-form-name", cx);
-            cx.simulate_input(if fail { "Failed Mac" } else { "Saved Mac" });
-            click("connect-form-endpoint", cx);
-            cx.simulate_input("127.0.0.1:9");
-            click("connect-form-token", cx);
-            cx.simulate_input("synthetic-closed-form-token");
-            if fail {
-                std::fs::write(source.join("remote-agents.json"), "{ malformed").unwrap();
-            }
-            cx.update(|_, cx| {
-                let form = f.shell.read(cx).connect_form().unwrap().clone();
-                form.update(cx, |form, cx| {
-                    form.submit(cx);
-                    cx.emit(ConnectFormOutcome::Close);
-                });
-            });
-            cx.read(|cx| {
-                assert!(f.shell.read(cx).connect_form().is_none());
-                assert_eq!(f.shell.read(cx).remote.pending_connect.len(), 1);
-            });
-            draw(cx);
-            if !fail {
-                assert!(
-                    cx.debug_bounds("folder-picker-machine-2").is_some(),
-                    "picker did not refresh the saved remote"
-                );
-            }
-            cx.read(|cx| {
-                let shell = f.shell.read(cx);
-                assert!(shell.remote.pending_connect.is_empty());
-                if fail {
-                    let error = shell.owner.read(cx).error.as_deref().unwrap();
-                    assert!(error.contains(gitterm_core::remote::connect::MALFORMED));
-                    assert!(!error.contains("synthetic-closed-form-token"));
-                    assert_eq!(
-                        std::fs::read(source.join("remote-agents.json")).unwrap(),
-                        b"{ malformed"
-                    );
-                } else {
-                    assert!(
-                        shell
-                            .configured_remotes()
-                            .iter()
-                            .any(|remote| remote.id == "saved-mac")
-                    );
-                    assert!(f.fake.calls().contains(&"handshake saved-mac".to_string()));
-                    assert!(matches!(
-                        shell.remote.connections.get("saved-mac"),
-                        Some(Connection::Connected { .. })
-                    ));
-                }
-            });
-        }
-    }
-
-    #[gpui::test]
-    fn live_form_save_reloads_remotes_and_closes_only_after_matching_handshake(
-        cx: &mut TestAppContext,
-    ) {
-        let _test_app = crate::test_app::Cleanup::new(cx);
-        let (f, cx) = fixture(cx);
-        let source = f.iced();
-        cx.update(|window, cx| {
-            cx.set_global(crate::connect_form::LiveConnectRoot::new(Arc::new(
-                gitterm_core::state_lock::StateLock::acquire(&source).unwrap(),
-            )));
-            f.shell
-                .update(cx, |shell, cx| shell.open_connect_form(window, cx));
-        });
-        draw(cx);
-        // Drive the actual fields/buttons, not a second implementation of submit.
-        click("connect-form-name", cx);
-        cx.simulate_input("Another Mac");
-        click("connect-form-endpoint", cx);
-        cx.simulate_input("fixture.invalid:7777");
-        click("connect-form-token", cx);
-        cx.simulate_input("synthetic-connect-secret");
-        click("connect-form-connect", cx);
-        draw(cx);
-        let file = gitterm_core::remote::connect::load_remote_agents(&source).unwrap();
-        let form_state = cx.read(|cx| {
-            f.shell.read(cx).connect_form().map(|form| {
-                (
-                    form.read(cx).draft(cx),
-                    form.read(cx).status().map(str::to_string),
-                )
-            })
-        });
-        assert_eq!(file.remote_agents.len(), 2, "form: {form_state:?}");
-        assert_eq!(file.remote_agents[1].id, "another-mac");
-        assert!(
-            f.fake
-                .calls()
-                .contains(&"handshake another-mac".to_string())
-        );
-        cx.read(|cx| {
-            assert!(f.shell.read(cx).connect_form().is_none());
-            assert!(matches!(
-                f.shell.read(cx).remote.connections.get("another-mac"),
-                Some(Connection::Connected { .. })
-            ));
-        });
     }
 }
 

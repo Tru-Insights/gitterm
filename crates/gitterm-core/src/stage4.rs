@@ -14,14 +14,17 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// Request header a Stage 4 client sends on every call (value `v1`).
-pub const REQUEST_CAPABILITY: &str = "gitterm-stage4";
+pub use crate::remote::metadata::STAGE4_CAPABILITY as REQUEST_CAPABILITY;
 pub const REQUEST_VERSION: &str = "v1";
 /// Request header naming the handoffs a client has cut over to, as a comma
 /// separated list such as `d,p`.
-pub const STORES_HEADER: &str = "gitterm-stage4-stores";
+pub use crate::remote::metadata::STORES_HEADER;
 /// The active handoffs, in the agent root. Missing means none.
 pub const FLOOR_FILE: &str = "stage4-floor.json";
 pub const FLOOR_SCHEMA: u32 = 1;
+/// Held alongside the GPUI root lifetime lock by a Live build with no N
+/// writer. Before activation the agent identifies it by the open descriptor.
+pub const CONNECTIONS_CLIENT_LEASE: &str = ".stage4-n-client.lock";
 
 /// The five handoffs, in activation order.
 pub const HANDOFF_DESKTOP_SETTINGS: &str = "d";
@@ -42,6 +45,7 @@ pub const HANDOFFS: [&str; 5] = [
 pub const CLIENT_STORES: &[&str] = &[
     HANDOFF_DESKTOP_SETTINGS,
     HANDOFF_PRESENTATION,
+    HANDOFF_CONNECTIONS,
     "r",
     "f",
     "l",

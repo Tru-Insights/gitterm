@@ -966,7 +966,7 @@ fn live_claude_first_send_launches_once_under_the_pinned_service(cx: &mut TestAp
                 .agent_connected(
                     local_agent::Connection {
                         agent,
-                        client: Arc::new(AgentClient),
+                        client: Arc::new(AgentClient::default()),
                         commands,
                         events,
                     },

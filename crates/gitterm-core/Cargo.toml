@@ -13,6 +13,7 @@ runtime = ["dep:notify", "dep:base64", "dep:futures-util", "dep:hyper", "dep:hyp
 # Process hosts (task host, worker processes, task MCP), for the agent, GPUI
 # and mobile builds.
 agent-host = ["runtime"]
+agent-connection-secrets = ["runtime"]
 
 excalidraw = []
 claude-native-host = ["runtime"]

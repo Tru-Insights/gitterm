@@ -195,10 +195,7 @@ impl StoreState {
             .as_ref()
             .expect("catalog presentation views");
         if host_tabs {
-            let LoadState::Valid(source) = &self.snapshot.workspaces.loaded else {
-                return Err("The owning agent's workspace catalog is unavailable".into());
-            };
-            views.commit_host_edits(root, source, &mut candidate)?;
+            views.commit_host_edits(&mut candidate)?;
         }
         let device_edit = views.prepare(&candidate)?;
         if host_tabs {
