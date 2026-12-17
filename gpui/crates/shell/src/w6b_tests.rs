@@ -4,7 +4,7 @@ use gpui::{TestAppContext, VisualTestContext};
 
 #[gpui::test]
 fn w6b_review_f1_malformed_settings_load_fresh_chat_defaults(cx: &mut TestAppContext) {
-    crate::work_background::tests::fixture_process(
+    crate::work_process_tests::fixture_process(
         "w6b_tests::w6b_review_f1_malformed_settings_load_fresh_chat_defaults",
         |root| {
             let _cleanup = crate::test_app::Cleanup::new(cx);

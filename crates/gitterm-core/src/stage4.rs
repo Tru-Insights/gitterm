@@ -46,6 +46,7 @@ pub const CLIENT_STORES: &[&str] = &[
     HANDOFF_DESKTOP_SETTINGS,
     HANDOFF_PRESENTATION,
     HANDOFF_CONNECTIONS,
+    HANDOFF_WORK,
 ];
 
 /// Capabilities, each advertised only while its store is active.

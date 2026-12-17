@@ -2017,7 +2017,7 @@ pub(crate) fn save_live_workspace(
     action: LiveWorkspaceAction,
     active: Option<gitterm_core::park::Key>,
 ) -> Result<LiveWorkspaceSaved, String> {
-    save_live_workspace_for(store, action, active, None, false)
+    save_live_workspace_for(store, action, active, None, false, None)
 }
 
 pub(crate) fn save_live_workspace_for(
@@ -2026,6 +2026,7 @@ pub(crate) fn save_live_workspace_for(
     active: Option<gitterm_core::park::Key>,
     bound: Option<SavedWorkspaceTarget>,
     keep_running: bool,
+    work_park_claim: Option<String>,
 ) -> Result<LiveWorkspaceSaved, String> {
     use gitterm_core::{park, workspace_config::ParkedInfo};
     if store.uses_agent_catalog()
@@ -2088,7 +2089,8 @@ pub(crate) fn save_live_workspace_for(
         LiveWorkspaceAction::LocalFolder { session_uid, .. } => Some(session_uid.clone()),
         _ => None,
     };
-    let result = LiveWorkspaceSaved::wait(store.transact_workspaces_with(
+    let result = LiveWorkspaceSaved::wait(store.transact_workspaces_parking(
+        work_park_claim,
         move |file| {
             let previous_active = active
                 .as_ref()

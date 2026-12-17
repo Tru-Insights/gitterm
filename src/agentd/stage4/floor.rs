@@ -26,25 +26,31 @@ pub const QUIT_OLDER: &str = "Quit the older GitTerm, then retry";
 
 #[derive(Default)]
 struct ConnectionAdmission {
-    draining: bool,
-    older: BTreeMap<usize, Weak<SessionStores>>,
+    draining: Option<&'static str>,
+    sessions: BTreeMap<usize, (Weak<SessionStores>, BTreeSet<String>)>,
 }
 
 pub struct ConnectionDrain<'a>(&'a Mutex<ConnectionAdmission>);
+
+pub const QUIT_OLDER_WORK: &str = "An older GitTerm is still connected; quit it and retry";
 
 impl ConnectionDrain<'_> {
     pub fn has_old_sessions(&self) -> bool {
         let mut admission = lock_admission(self.0);
         admission
-            .older
-            .retain(|_, session| session.strong_count() > 0);
-        !admission.older.is_empty()
+            .sessions
+            .retain(|_, (session, _)| session.strong_count() > 0);
+        let handoff = admission.draining.expect("drain is active");
+        admission
+            .sessions
+            .values()
+            .any(|(_, named)| !named.contains(handoff))
     }
 }
 
 impl Drop for ConnectionDrain<'_> {
     fn drop(&mut self) {
-        lock_admission(self.0).draining = false;
+        lock_admission(self.0).draining = None;
     }
 }
 
@@ -151,27 +157,44 @@ impl Stage4Floor {
             .map(stage4::parse_stores)
             .unwrap_or_default();
         let mut admission = lock_admission(&self.connections);
-        check_named(&self.active(), &named)?;
-        if !named.contains(stage4::HANDOFF_CONNECTIONS) {
-            if admission.draining {
-                return Err(Status::failed_precondition(QUIT_OLDER));
-            }
-            if let Some(session) = session {
-                admission
-                    .older
-                    .retain(|_, session| session.strong_count() > 0);
-                admission
-                    .older
-                    .insert(Arc::as_ptr(session) as usize, Arc::downgrade(session));
-            }
+        let active = self.active();
+        check_named(&active, &named)?;
+        if let Some(handoff) = admission
+            .draining
+            .filter(|handoff| !named.contains(*handoff))
+        {
+            let message = if handoff == stage4::HANDOFF_WORK {
+                QUIT_OLDER_WORK
+            } else {
+                QUIT_OLDER
+            };
+            return Err(Status::failed_precondition(message));
+        }
+        if let Some(session) =
+            session.filter(|_| active.is_ok_and(|active| !active.contains(stage4::HANDOFF_WORK)))
+        {
+            admission
+                .sessions
+                .retain(|_, (session, _)| session.strong_count() > 0);
+            admission.sessions.insert(
+                Arc::as_ptr(session) as usize,
+                (Arc::downgrade(session), named),
+            );
         }
         Ok(())
     }
 
     pub fn drain_connections(&self) -> ConnectionDrain<'_> {
+        self.drain(stage4::HANDOFF_CONNECTIONS)
+    }
+
+    pub(super) fn drain(&self, handoff: &'static str) -> ConnectionDrain<'_> {
         let mut admission = lock_admission(&self.connections);
-        assert!(!admission.draining, "overlapping N activations");
-        admission.draining = true;
+        assert!(
+            admission.draining.is_none(),
+            "overlapping Stage 4 activations"
+        );
+        admission.draining = Some(handoff);
         ConnectionDrain(&self.connections)
     }
 

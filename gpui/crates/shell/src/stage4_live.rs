@@ -352,23 +352,25 @@ pub(crate) fn connect(
         // it; another root needs the owner's confirmation), so the app
         // offers it whenever P is not active. Nothing of this app writes
         // while it runs (nothing is mounted).
-        if !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
+        let mut session = session;
+        let desktop_move = !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
             || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)
-            || !session.has_capability(stage4::CONNECTIONS_CAPABILITY)
-        {
+            || !session.has_capability(stage4::CONNECTIONS_CAPABILITY);
+        if desktop_move {
             session
                 .activate_desktop_state(&gpui)
                 .await
                 .map_err(connect_error)?;
-            return session
+        }
+        if !session.has_capability(stage4::WORK_CAPABILITY) {
+            session.activate_work().await.map_err(connect_error)?;
+        }
+        if desktop_move || !session.has_capability(stage4::WORK_CAPABILITY) {
+            session.capabilities = session
                 .handshake()
                 .await
-                .map_err(connect_error)
-                .map(|hello| {
-                    let mut session = session;
-                    session.capabilities = hello.capabilities;
-                    session
-                });
+                .map_err(connect_error)?
+                .capabilities;
         }
         Ok(session)
     })?;
@@ -868,6 +870,21 @@ impl Stage4Live {
 
     pub(crate) fn has_connection_service(&self) -> bool {
         matches!(&self.0.transport, Transport::Agent(_))
+    }
+
+    pub(crate) fn watch_work(
+        &self,
+        keys: Vec<String>,
+    ) -> Option<(
+        crate::work_client::Watch,
+        tokio::sync::mpsc::Receiver<crate::work_client::Update>,
+    )> {
+        let session = self.agent_session()?;
+        Some(crate::work_client::Watch::start(
+            self.0.runtime.handle(),
+            session,
+            keys,
+        ))
     }
 
     pub(crate) fn agent_session(&self) -> Option<Stage4Session> {
@@ -1472,15 +1489,12 @@ mod tests {
         );
         let live = live(agent.clone(), desktop.path(), gpui.path(), json!({}));
         assert_eq!(
-            crate::work_background::shard_focus(&live, Some("ws-1")),
+            crate::work_focus::shard_focus(&live, Some("ws-1")),
             Focus::AllRecent
         );
-        assert_eq!(
-            crate::work_background::shard_focus(&live, None),
-            Focus::Latest
-        );
-        crate::work_background::stage_focus(&live, "ws-2", &Focus::Coordinator("chat".into()));
-        crate::work_background::stage_focus(&live, "ws-1", &Focus::Latest);
+        assert_eq!(crate::work_focus::shard_focus(&live, None), Focus::Latest);
+        crate::work_focus::stage_focus(&live, "ws-2", &Focus::Coordinator("chat".into()));
+        crate::work_focus::stage_focus(&live, "ws-1", &Focus::Latest);
         assert_eq!(
             live.shard(GLOBAL_SHARD).unwrap()["overview_focus"],
             json!({"ws-2": {"coordinator": "chat"}})

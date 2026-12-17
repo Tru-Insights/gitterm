@@ -423,6 +423,8 @@ pub fn forget_device(vault: &dyn DeviceVault, installation_id: &str) -> Result<(
     vault.delete(installation_id)
 }
 
+pub type WorkStream = tonic::Streaming<pb::WorkEvent>;
+
 impl Stage4Session {
     pub(super) fn authorize<T>(&self, request: &mut Request<T>) {
         self.headers.apply_to(request);
@@ -543,6 +545,38 @@ impl Stage4Session {
                 .into_inner()
                 .receipts,
         )
+    }
+
+    pub async fn activate_work(&self) -> Result<(), Stage4Error> {
+        pb::stage4_activation_client::Stage4ActivationClient::new(self.channel.clone())
+            .activate_store(self.request(pb::ActivateStoreRequest {
+                handoff: stage4::HANDOFF_WORK.into(),
+            }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn watch_work(&self, keys: Vec<String>) -> Result<WorkStream, Stage4Error> {
+        Ok(pb::work_client::WorkClient::new(self.channel.clone())
+            .watch(self.request(pb::WorkWatchRequest {
+                interest_keys: keys,
+            }))
+            .await?
+            .into_inner())
+    }
+
+    pub async fn set_work_interest(
+        &self,
+        stream_id: &str,
+        keys: Vec<String>,
+    ) -> Result<(), Stage4Error> {
+        pb::work_client::WorkClient::new(self.channel.clone())
+            .set_interest(self.request(pb::WorkSetInterestRequest {
+                stream_id: stream_id.into(),
+                keys,
+            }))
+            .await?;
+        Ok(())
     }
 
     pub async fn host_settings(&self) -> Result<pb::HostSettingsSnapshot, Stage4Error> {
