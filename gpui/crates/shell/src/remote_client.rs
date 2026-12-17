@@ -842,7 +842,15 @@ pub(crate) fn fixture_backend(config: RemoteAgentConfig) -> RemoteAgentBackend {
             let path = reference
                 .strip_prefix("file:")
                 .map(Path::new)
-                .filter(|path| path.starts_with("/private/tmp") || path.starts_with("/tmp"))
+                // Fixture tokens live in a test temp dir: /tmp, or the system temp dir
+                // (/private/var/folders/... on a Mac whose TMPDIR is not /tmp).
+                .filter(|path| {
+                    let temp = std::env::temp_dir();
+                    let temp = temp.canonicalize().unwrap_or(temp);
+                    path.starts_with("/private/tmp")
+                        || path.starts_with("/tmp")
+                        || path.starts_with(&temp)
+                })
                 .ok_or_else(|| RemoteAgentClientError::new("fixture credential unavailable"))?;
             std::fs::read_to_string(path)
                 .map(|value| value.trim().to_owned())
