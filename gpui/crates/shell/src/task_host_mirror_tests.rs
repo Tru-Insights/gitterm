@@ -25,6 +25,8 @@ struct MirrorFake {
     controls: MirrorMutex<Vec<gitterm_core::remote::client::TaskControlRequest>>,
     fail_action: std::sync::atomic::AtomicBool,
     action_reply: MirrorMutex<Option<serde_json::Value>>,
+    facts: MirrorMutex<Vec<gitterm_core::remote::client::ChatFact>>,
+    limits: MirrorMutex<gitterm_core::plan_limits::PlanLimitsFile>,
     resumed: MirrorMutex<Option<serde_json::Value>>,
     handshakes: std::sync::atomic::AtomicUsize,
 }
@@ -61,6 +63,17 @@ impl MirrorLink for MirrorFake {
             return Err(MirrorError::OwnershipChanged);
         }
         self.connect(hello).map_err(MirrorError::Other)
+    }
+    fn list_chat_facts(
+        &self,
+        ids: Vec<gitterm_core::remote::client::ChatFactId>,
+    ) -> Result<Vec<gitterm_core::remote::client::ChatFact>, String> {
+        Ok(self.facts.lock().unwrap().iter().filter(|fact| {
+            fact.chat_id.as_ref().is_some_and(|id| ids.contains(id))
+        }).cloned().collect())
+    }
+    fn plan_limits(&self) -> Result<gitterm_core::plan_limits::PlanLimitsFile, String> {
+        Ok(self.limits.lock().unwrap().clone())
     }
     fn watch_tasks(&self) -> Result<MirrorWorkers, String> {
         self.watch
@@ -231,38 +244,15 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
     let hello = fake.hellos.lock().unwrap()[0].clone();
     assert!(hello.task_mcp_url.is_empty() && hello.task_mcp_token.is_empty());
     assert!(hello.browser_mcp_url.is_empty() && hello.browser_mcp_token.is_empty());
-    peer.events
-        .send(MirrorEvent::TaskMcp {
-            browser_url: "http://127.0.0.1:23458/mcp".into(),
-            browser_token: "browser-bearer".into(),
-            link_generation: "first-link".into(),
-            url: "http://127.0.0.1:23456/mcp".into(),
-            token: "fixture-agent-bearer".into(),
-        })
-        .unwrap();
-    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
+    peer.events.send(MirrorEvent::ReplayDone {
+        task_host_error: String::new(),
+        link_generation: "first-link".into(),
+    }).unwrap();
     assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
-    mirror_wait(cx, |cx| {
-        owner.read_with(cx, |owner, _| owner.claude_mcp_servers("pane").len() == 2)
-    });
     owner.read_with(cx, |owner, _| {
-        let descriptor = &owner.claude_mcp_servers("pane")[0];
-        assert_eq!(
-            descriptor.config["mcpServers"]["gitterm_tasks"]["url"],
-            "http://127.0.0.1:23456/mcp?caller=pane"
-        );
-        assert!(descriptor.env.contains(&(
-            gitterm_core::task_mcp::TASK_MCP_TOKEN_ENV.into(),
-            "fixture-agent-bearer".into()
-        )));
         assert!(!owner.has_browser_listener());
-        assert!(owner.chat_mcp_ready());
+        assert!(owner.claude_mcp_servers("pane").is_empty());
         assert!(matches!(owner.browser_host(), Some(crate::browser::Host::Agent { link_generation, .. }) if link_generation == "first-link"));
-        assert_eq!(owner.browser_environment("pane"), vec![
-            (gitterm_browser::browser_mcp::BROWSER_MCP_URL_ENV.into(), "http://127.0.0.1:23458/mcp?caller=pane".into()),
-            (gitterm_browser::browser_mcp::BROWSER_MCP_TOKEN_ENV.into(), "browser-bearer".into()),
-        ]);
-        assert_eq!(owner.claude_mcp_servers("pane")[1].config["mcpServers"]["gitterm_browser"]["url"], "http://127.0.0.1:23458/mcp?caller=pane");
     });
     peer.workers
         .send(Ok(MirrorSnapshot {
@@ -466,9 +456,9 @@ fn tru150_s6_switch_off_does_not_handshake_and_rejected_hello_can_host_with_lock
         });
         let (owner, _) = start_mirror(&fixture, fake.clone(), enabled, cx);
         owner.read_with(cx, |owner, _| {
-            assert_eq!(owner.test_mirror_state(), (false, false, true, true));
+            assert_eq!(owner.test_mirror_state(), (false, false, false, true));
             assert!(owner.task_endpoint().is_some());
-            assert!(owner.has_browser_listener());
+            assert!(!owner.has_browser_listener());
         });
         assert_eq!(
             fake.handshakes.load(std::sync::atomic::Ordering::Relaxed),
@@ -486,8 +476,8 @@ fn tru150_s6_switch_off_does_not_handshake_and_rejected_hello_can_host_with_lock
 }
 
 #[gpui::test]
-fn tru150_s6_rejected_reconnect_rechecks_task_lock(cx: &mut TestAppContext) {
-    if child("tru150_s6_rejected_reconnect_rechecks_task_lock") {
+fn tru150_s6_rejected_reconnect_keeps_tasks_read_only(cx: &mut TestAppContext) {
+    if child("tru150_s6_rejected_reconnect_keeps_tasks_read_only") {
         return;
     }
     cx.background_executor.allow_parking();
@@ -501,25 +491,25 @@ fn tru150_s6_rejected_reconnect_rechecks_task_lock(cx: &mut TestAppContext) {
         let fake = Arc::new(MirrorFake::default());
         let mut peer = mirror_peer(&fake, &fixture);
         let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
-        peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
+        peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new(), link_generation: String::new(),}).unwrap();
         assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
         fake.reject_later
             .store(true, std::sync::atomic::Ordering::Relaxed);
         drop(peer.events);
         mirror_wait(cx, |cx| {
-            owner.read_with(cx, |owner, _| !owner.test_mirror_state().0)
+            owner.read_with(cx, |owner, _| {
+                owner.notice.as_ref().is_some_and(|notice| notice.contains("read-only"))
+            })
         });
         owner.read_with(cx, |owner, _| {
-            assert_eq!(owner.test_mirror_state(), (false, busy, !busy, !busy));
-            assert_eq!(owner.task_endpoint().is_none(), busy);
-            if busy {
-                assert!(owner.notice.as_ref().unwrap().contains("task lock"));
-            }
+            assert_eq!(owner.test_mirror_state(), (true, true, false, false));
+            assert!(owner.task_endpoint().is_none());
         });
-        assert!(
+        assert_eq!(
             HostLock::try_acquire(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE)
                 .unwrap()
-                .is_none()
+                .is_none(),
+            busy,
         );
         owner.update(cx, |owner, _| owner.shutdown());
         drop(task_lock);
@@ -556,7 +546,7 @@ fn tru150_s7_worker_rows_attach_detach_and_reopen(cx: &mut TestAppContext) {
     let fake = Arc::new(MirrorFake::default());
     let mut peer = mirror_peer(&fake, &fixture);
     let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
-    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
+    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new(), link_generation: String::new(),}).unwrap();
     assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
     let (shell, vcx) = caller_shell(&fixture, &owner, cx);
     let workspace = shell.read_with(vcx, |shell, cx| shell.active(cx).workspace.name.clone());
@@ -728,31 +718,16 @@ fn tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files(cx: &mu
     let mut peer = mirror_peer(&fake, &fixture);
     let _task_lock = HostLock::acquire_named(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE).unwrap();
     let (owner, _sender) = start_mirror(&fixture, fake.clone(), true, cx);
-    let services = Arc::new(ServiceContext::production(&fixture.iced, "pr-mirror-fixture").unwrap().for_gpui_live());
     cx.update(|cx| {
         let link = owner.read(cx).pr_watch_link();
-        crate::pr_live::LivePrs::install(services, true, link, cx);
+        crate::pr_live::LivePrs::install(link, cx);
     });
-    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
+    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new(), link_generation: String::new(),}).unwrap();
     mirror_until(&mut peer, cx, |c| matches!(c, MirrorCommand::Ready));
-    let mut snapshot = gitterm_core::work::pr_watch::Snapshot::default();
     let key = gitterm_core::merge_plan::PrKey::new("owner/repo", 53);
-    snapshot.watch.prs.insert(key.id(), gitterm_core::prs::WatchedPr::new(key.clone()));
-    snapshot.groups.insert("workspace".into(), vec![gitterm_core::work::pr_watch::PullRequestGroup { root: "root".into(), title: "Example".into(), prs: vec![snapshot.watch.prs[&key.id()].clone()] }]);
-    peer.workers.send(Ok(MirrorSnapshot { revision: 1, workers: vec![], pr_watch_json: Some(serde_json::to_string(&snapshot).unwrap()), ..Default::default() })).unwrap();
-    mirror_wait(cx, |cx| cx.update(|cx| cx.global::<crate::pr_live::LivePrs>().read(|s| s.groups.contains_key("workspace"))));
     let live = cx.update(|cx| cx.global::<crate::pr_live::LivePrs>().clone());
-    assert!(live.is_mirror());
-    // No default test client exists; a local loop would fail and overwrite the
-    // streamed error state. Calling its scan explicitly must also be read-only.
-    live.poll_worker_jobs().unwrap();
-    assert!(live.read(|s| s.error.is_none()));
     let control = gitterm_core::work::pr_actions::LocalControl::ClearHold { root: "root".into(), key };
-    let other = tempfile::tempdir().unwrap();
-    let desktop = gitterm_core::desktop_store::DesktopStore::with_lock(Arc::new(HostLock::acquire(other.path()).unwrap())).unwrap();
-    live.local_control(&desktop, control.clone()).unwrap();
-    live.note_live_prs("root", &[]).unwrap();
-    live.facts_job(gitterm_core::work::pr_watch::Command::FlushFacts { chat: "root".into(), pending: Default::default(), children: vec![], transcript: None, home: None, repos: vec![] })().unwrap();
+    live.local_control(control.clone()).unwrap();
     assert!(matches!(cx.update(|cx| crate::data::TaskSource::resolve(&fixture.iced, cx)), crate::data::TaskSource::Mirror(_)));
 
     let actions = fake.actions.lock().unwrap();
@@ -791,13 +766,27 @@ fn round6_usage_pin_uses_agent_result(cx: &mut TestAppContext) {
     let (host, _) = start_mirror(&fixture, fake.clone(), true, cx);
     peer.events
         .send(MirrorEvent::ReplayDone {
-            task_host_error: String::new(),
+            task_host_error: String::new(), link_generation: String::new(),
         })
         .unwrap();
     mirror_until(&mut peer, cx, |command| {
         matches!(command, MirrorCommand::Ready)
     });
+    cx.update(|cx| crate::pr_live::LivePrs::install(host.read(cx).pr_watch_link(), cx));
+    let observed = chrono::Utc::now().timestamp();
+    fake.limits.lock().unwrap().absorb(gitterm_core::plan_limits::codex_limits(
+        &json!({"limit_id":"codex","plan_type":"pro","primary":{
+            "used_percent":42,"window_minutes":300,"resets_at": observed + 3600
+        }}),
+        observed,
+    ).unwrap());
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    shell.update_in(vcx, |shell, window, cx| shell.toggle_usage(window, cx));
+    wait_until(vcx, |cx| shell.read_with(cx, |shell, _| {
+        shell.usage_input.plan_limits.codex.as_ref().is_some_and(|limits| {
+            limits.windows[0].used_percent == Some(42.0)
+        })
+    }));
     let pin = gitterm_core::plan_limits::RoutingPin {
         provider: gitterm_core::plan_limits::Provider::Codex,
         until: chrono::Utc::now().timestamp() + 3600,
@@ -887,13 +876,12 @@ fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppConte
     let host = cx.update(|cx| {
         TaskHostOwner::start_agent_tasks_for_test(config, lock, services, true, fake.clone(), cx)
     }).unwrap();
-    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
+    peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new(), link_generation: String::new(),}).unwrap();
     mirror_until(&mut peer, cx, |command| matches!(command, MirrorCommand::Ready));
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
     vcx.update(|_, cx| {
         cx.set_global(crate::workspace_config::LiveWorkspaces(desktop));
-        let services = Arc::new(ServiceContext::production(&fixture.iced, "find-mirror-test").unwrap().for_gpui_live());
-        crate::pr_live::LivePrs::install(services, true, host.read(cx).pr_watch_link(), cx);
+        crate::pr_live::LivePrs::install(host.read(cx).pr_watch_link(), cx);
     });
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let projects = home.join(".claude/projects/fixture");
@@ -1014,7 +1002,7 @@ fn tru150_startup_failure_warning_survives_app_fallback(cx: &mut TestAppContext)
     let connection = fake.connections.lock().unwrap().pop_front().unwrap();
     let (owner, _) = start_mirror(&fixture, fake, true, cx);
     owner.read_with(cx, |owner, _| {
-        assert_eq!(owner.test_mirror_state(), (false, false, true, true));
+        assert_eq!(owner.test_mirror_state(), (false, false, false, true));
         assert!(owner.task_endpoint().is_some());
         assert!(owner.notice.as_ref().unwrap().contains(cause));
         assert!(owner.notice.as_ref().unwrap().contains("need a restart"));
@@ -1023,7 +1011,7 @@ fn tru150_startup_failure_warning_survives_app_fallback(cx: &mut TestAppContext)
     // Replay after a reconnect must retain the warning despite successful app tools.
     owner.update(cx, |owner, cx| {
         let (generation, _events) = owner.agent_connected(connection, cx);
-        owner.agent_event(generation, MirrorEvent::ReplayDone { task_host_error: cause.into() }, cx);
+        owner.agent_event(generation, MirrorEvent::ReplayDone { task_host_error: cause.into(), link_generation: String::new(),}, cx);
         assert!(owner.agent_task_failure.as_ref().unwrap().contains(cause));
         assert!(owner.notice.as_ref().unwrap().contains(cause));
     });

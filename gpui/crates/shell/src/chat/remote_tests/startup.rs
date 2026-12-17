@@ -92,6 +92,7 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
                     generation,
                     local_agent::Event::ReplayDone {
                         task_host_error: String::new(),
+                        link_generation: String::new(),
                     },
                     cx,
                 )
@@ -119,6 +120,7 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
                 generation,
                 local_agent::Event::ReplayDone {
                     task_host_error: String::new(),
+                    link_generation: String::new(),
                 },
                 cx,
             )
@@ -211,6 +213,7 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
             generation,
             local_agent::Event::ReplayDone {
                 task_host_error: String::new(),
+                link_generation: String::new(),
             },
             cx,
         );

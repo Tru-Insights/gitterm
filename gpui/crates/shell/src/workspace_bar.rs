@@ -57,14 +57,23 @@ impl SavedFacts {
         colors: Colors,
         tasks: &crate::data::TaskSource,
     ) -> anyhow::Result<Self> {
+        let live = crate::pr_live::LivePrs::from_snapshot(crate::pr_live::Snapshot {
+            watch: gitterm_core::prs::WatchFile::load(&gitterm_core::prs::WatchFile::path_in(
+                source,
+            )),
+            plans: gitterm_core::merge_plan::load_plans(&gitterm_core::merge_plan::plans_dir(
+                source,
+            )),
+            ..Default::default()
+        });
         Self::read_projected(
             source,
             catalog,
             roots,
             colors,
             tasks,
-            None,
-            &crate::workspace_config::ChatFactsSource::historical(source),
+            Some(&live),
+            &crate::workspace_config::ChatFactsSource::fixture(source),
         )
     }
 
@@ -80,14 +89,9 @@ impl SavedFacts {
     ) -> anyhow::Result<Self> {
         use gitterm_core::{chats::ChatBackend, merge_plan, prs};
         use std::collections::{HashMap, HashSet};
-        let (watch, plans) = if let Some(live) = live {
-            live.read(|snapshot| (snapshot.watch.clone(), snapshot.plans.clone()))
-        } else {
-            (
-                prs::WatchFile::load(&prs::WatchFile::path_in(source)),
-                merge_plan::load_plans(&merge_plan::plans_dir(source)),
-            )
-        };
+        let (watch, plans) = live
+            .map(|live| live.read(|snapshot| (snapshot.watch.clone(), snapshot.plans.clone())))
+            .unwrap_or_default();
         let tasks = tasks.load().map_err(anyhow::Error::msg)?;
         let briefs: HashMap<_, _> = watch
             .prs

@@ -517,7 +517,6 @@ pub(crate) struct ChatPane {
     view: Entity<ChatView>,
     pending: Vec<Update>,
     shutdown: Arc<RuntimeShutdown>,
-    facts_home: Option<PathBuf>,
     /// The roster's cards as last projected, before `held` is applied.
     cards: Vec<gitterm_gpui_chat::delegation::DelegationCard>,
     cards_ready: bool,
@@ -532,15 +531,12 @@ pub(crate) struct ChatPane {
     _delegation_subscription: gpui::Subscription,
     _review_subscription: gpui::Subscription,
     _review_context_load: Option<gpui::Task<()>>,
-    created_prs: gitterm_core::work::pr_created::CreatedPrs,
     pub(crate) find_revision: u64,
 }
-/// The provider finished a turn (Iced's `HarnessEvent::TurnCompleted`).
-#[derive(Clone, Debug)]
-pub(crate) struct TurnEnded(pub Option<gitterm_core::chat::types::RateLimitReading>);
 impl EventEmitter<SavedChat> for ChatPane {}
-impl EventEmitter<TurnEnded> for ChatPane {}
 impl EventEmitter<gitterm_gpui_chat::model::roster::RosterOutcome> for ChatPane {}
+pub(crate) struct TurnEnded;
+impl EventEmitter<TurnEnded> for ChatPane {}
 impl ChatPane {
     pub(crate) fn set_acp_visible(&self, visible: bool) {
         self.acp_visible.send_if_modified(|previous| {
@@ -717,13 +713,11 @@ impl ChatPane {
             head_read_for: vec![],
             _head_load: None,
             _external_watch: None,
-            facts_home: dirs::home_dir(),
             _release: cx.on_release(|pane, cx| pane.quit_runtime(cx)),
             _roster_subscription: roster_subscription,
             _delegation_subscription: delegation_subscription,
             _review_subscription: review_subscription,
             _review_context_load: None,
-            created_prs: Default::default(),
             find_revision: 0,
         };
         if pane.controller.live {
@@ -748,17 +742,15 @@ impl ChatPane {
             let root = preview.root().to_path_buf();
             let cwd = self.saved.cwd.clone();
             let uid = self.controller.target.session_uid.clone();
-            let tools = cx
-                .try_global::<crate::task_host::GpuiTaskHost>()
-                .map_or_else(Default::default, |host| {
-                    host.0.read(cx).preview_claude_tools(&uid)
-                });
             self.view.update(cx, |view, cx| {
                 view.set_read_only(Some("Starting Claude Preview agent".into()), cx);
             });
-            let launch = cx
-                .background_executor()
-                .spawn(preview_agent::launch(root, cwd, uid, tools));
+            let launch = cx.background_executor().spawn(preview_agent::launch(
+                root,
+                cwd,
+                uid,
+                Default::default(),
+            ));
             self.preview_start = Some(cx.spawn(async move |pane, cx| {
                 let result = launch.await;
                 let _ = pane.update(cx, |pane, cx| {
@@ -1007,151 +999,7 @@ impl ChatPane {
         }
         self.pending.push(update);
         self.changed(cx);
-        self.flush_chat_facts(true, host, cx);
         receipt
-    }
-    /// Capture a job synchronously, so quit can drain it without UI callbacks.
-    fn chat_facts_job(
-        &mut self,
-        force: bool,
-        host: Option<&crate::task_host::TaskHostOwner>,
-        cx: &gpui::App,
-    ) -> Option<FactsJob> {
-        use gitterm_core::{chat_facts::runtime as facts, chats::ChatBackend};
-        if !self.controller.live
-            || self.is_remote()
-            || self.controller.config.backend() != gitterm_core::chat::types::AgentBackend::Claude
-        {
-            return None;
-        }
-        let tab = self.live_tab.as_ref()?;
-        let id = tab.tab.chat_session_id.clone()?;
-        let now = std::time::Instant::now();
-        let (pending, catch_up) = match self.controller.chat_facts.take_catch_up(now) {
-            Some(pending) => (pending, true),
-            None => (self.controller.chat_facts.take_due(now, force)?, false),
-        };
-        let dir = facts::facts_dir(tab.services.state_root());
-        let home = self.facts_home.clone();
-        let repos = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .map(|source| {
-                source
-                    .repos
-                    .iter()
-                    .filter(|repo| {
-                        matches!(
-                            repo.location,
-                            None | Some(
-                                gitterm_core::remote::config::WorkspaceLocationConfig::Local { .. }
-                            )
-                        )
-                    })
-                    .map(|repo| PathBuf::from(&repo.dir))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let host = host
-            .map(|host| host.host())
-            .or_else(|| crate::task_panel::host(cx));
-        let children = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .zip(host.and_then(|host| host.store().as_ref()))
-            .map(|(source, store)| {
-                facts::links_for_parent(
-                    &crate::data::iced_chat_links(&source.workspaces, store),
-                    &id,
-                )
-            })
-            .unwrap_or_default();
-        let pr_mirror = cx
-            .try_global::<crate::pr_live::LivePrs>()
-            .filter(|l| l.is_mirror())
-            .cloned();
-        Some(Box::new(move || {
-            facts::facts_path(&dir, ChatBackend::Claude, &id)?;
-            #[cfg(not(test))]
-            let transcript = if catch_up {
-                provider::live_transcript_path(&id).map_err(|error| format!("{error:#}"))?
-            } else {
-                None
-            };
-            // Fixture tests never discover a host provider directory.
-            #[cfg(test)]
-            let transcript = {
-                let _ = catch_up;
-                None::<PathBuf>
-            };
-            if let Some(live) = pr_mirror {
-                return live.facts_job(gitterm_core::work::pr_watch::Command::FlushFacts {
-                    chat: id,
-                    pending: Box::new(pending),
-                    children,
-                    transcript,
-                    home,
-                    repos,
-                })();
-            }
-            facts::flush_live(
-                &dir,
-                ChatBackend::Claude,
-                &id,
-                pending,
-                children,
-                transcript.as_deref(),
-                facts::FactPaths {
-                    home: home.as_deref(),
-                    repos: &repos,
-                },
-            )
-            .map(|_| ())
-        }))
-    }
-    fn flush_chat_facts(
-        &mut self,
-        force: bool,
-        host: Option<&crate::task_host::TaskHostOwner>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(job) = self.chat_facts_job(force, host, cx) else {
-            return;
-        };
-        let source = self.controller.source.clone();
-        let result = self.shutdown.enqueue_facts(job);
-        cx.spawn(async move |pane, cx| {
-            let result = match result {
-                Ok(receipt) => receipt
-                    .await
-                    .unwrap_or_else(|_| Err("facts queue stopped".into())),
-                Err(error) => Err(error),
-            };
-            _ = pane.update(cx, |pane, cx| {
-                // The collector and its serialized write queue outlive a runtime.
-                // An old runtime's receipt releases the same collector's slot.
-                pane.controller.chat_facts.flush_done();
-                if let Err(error) = result
-                    && pane.controller.source == source
-                {
-                    eprintln!("[chat-facts] GPUI live flush: {error}");
-                    pane.view
-                        .update(cx, |view, cx| view.set_status_error(error, cx));
-                }
-                if pane.controller.chat_facts.has_pending() {
-                    pane.flush_chat_facts(true, None, cx);
-                }
-            });
-        })
-        .detach();
-    }
-    fn finish_chat_facts(&mut self, cx: &gpui::App) {
-        // Earlier jobs already own their observations and precede this one in
-        // the queue. Don't wait for their UI acknowledgements during quit.
-        self.controller.chat_facts.flush_done();
-        if let Some(job) = self.chat_facts_job(true, None, cx)
-            && let Err(error) = self.shutdown.enqueue_facts(job)
-        {
-            eprintln!("[chat-facts] final GPUI flush: {error}");
-        }
     }
     fn launch_live(
         &mut self,
@@ -1172,26 +1020,7 @@ impl ChatPane {
         }
         self.launch_remote(None, host, cx)
     }
-    /// Sends `text` as a user turn the way the composer does, for the task
-    /// host's result delivery. The receipt is the composer's own:
-    /// `ChannelAccepted` means the runtime took the prompt, as Iced's
-    /// `submit_prompt` Ok does; any other state means nothing was sent.
-    pub(crate) fn submit_prompt_from_host(
-        &mut self,
-        text: String,
-        host: &crate::task_host::TaskHostOwner,
-        cx: &mut Context<Self>,
-    ) -> Receipt {
-        self.dispatch_from(
-            ChatIntent::Send {
-                text,
-                images: vec![],
-            },
-            gitterm_core::chat_facts::runtime::PromptSource::Application,
-            Some(host),
-            cx,
-        )
-    }
+    #[cfg(test)]
     pub(crate) fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) -> Receipt {
         self.dispatch_from(
             ChatIntent::Send {
@@ -1288,13 +1117,11 @@ impl ChatPane {
             head_read_for: vec![],
             _head_load: None,
             _external_watch: None,
-            facts_home: dirs::home_dir(),
             _release: cx.on_release(|pane, cx| pane.quit_runtime(cx)),
             _roster_subscription: roster_subscription,
             _delegation_subscription: delegation_subscription,
             _review_subscription: review_subscription,
             _review_context_load: None,
-            created_prs: Default::default(),
             find_revision: 0,
         }
     }
@@ -1311,19 +1138,6 @@ impl ChatPane {
         }
         self.view
             .update(cx, |view, cx| view.set_roster(projection.rows, cx));
-    }
-
-    /// The delegations whose result is held for this chat's turn end, as
-    /// core's delivery state has them; their cards show it.
-    pub(crate) fn set_delivery_held(
-        &mut self,
-        held: std::collections::HashSet<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.held != held {
-            self.held = held;
-            self.show_cards(cx);
-        }
     }
 
     /// Iced's `refresh_delegation_head`: read the checkout's HEAD off the
@@ -1358,11 +1172,6 @@ impl ChatPane {
         let cards = with_held(&self.cards, &self.held);
         self.view
             .update(cx, |view, cx| view.set_delegations(cards, cx));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn delivery_held(&self) -> &std::collections::HashSet<String> {
-        &self.held
     }
 
     /// Read-only source for Find's shared Iced projections.
@@ -1576,7 +1385,6 @@ impl ChatPane {
         self.live_claim = None;
         self.unregister_acp_attention(cx);
         self.controller.ready = false;
-        self.finish_chat_facts(cx);
         self.shutdown_runtime(cx);
         true
     }
@@ -1586,7 +1394,6 @@ impl ChatPane {
         {
             self.preview_start = None;
         }
-        self.finish_chat_facts(cx);
         self._history_load = None;
         self.history_loading = false;
         self.deferred_live = None;
@@ -1794,12 +1601,6 @@ impl ChatPane {
             &event,
             RuntimeEvent::Harness(HarnessEvent::ProcessExited { .. })
         );
-        let rate_limit = match &event {
-            RuntimeEvent::Harness(HarnessEvent::TurnCompleted { rate_limit, .. }) => {
-                rate_limit.clone()
-            }
-            _ => None,
-        };
         let turn_ended = matches!(
             &event,
             RuntimeEvent::Harness(HarnessEvent::TurnCompleted { .. })
@@ -1838,41 +1639,6 @@ impl ChatPane {
             RuntimeEvent::Harness(HarnessEvent::ConversationReset { .. })
         ) {
             crate::task_host::revoke_caller(&self.controller.target.session_uid, cx);
-        }
-        if self.controller.live
-            && let RuntimeEvent::Harness(event) = &event
-        {
-            if !self.is_remote()
-                && self.controller.config.backend()
-                    == gitterm_core::chat::types::AgentBackend::Claude
-            {
-                self.controller.chat_facts.observe_with_cwd(
-                    event,
-                    self.facts_home.as_deref(),
-                    Some(&self.saved.cwd),
-                );
-            }
-            let prs = self.created_prs.observe(event);
-            if !prs.is_empty()
-                && let Some(chat) = self
-                    .live_tab
-                    .as_ref()
-                    .and_then(|t| t.tab.chat_session_id.clone())
-                && let Some(watch) = cx.try_global::<crate::pr_live::LivePrs>().cloned()
-            {
-                let job = cx
-                    .background_executor()
-                    .spawn(async move { watch.note_live_prs(&chat, &prs) });
-                cx.spawn(async move |pane, cx| {
-                    if let Err(error) = job.await {
-                        _ = pane.update(cx, |pane, cx| {
-                            pane.view
-                                .update(cx, |view, cx| view.set_status_error(error, cx))
-                        });
-                    }
-                })
-                .detach();
-            }
         }
         let attention_event = match &event {
             RuntimeEvent::Harness(
@@ -1942,10 +1708,9 @@ impl ChatPane {
         if history_gap {
             self.reload_remote_history(false, cx);
         }
-        self.flush_chat_facts(turn_ended || exited, None, cx);
         if turn_ended {
             self.refresh_checkout_head(cx);
-            cx.emit(TurnEnded(rate_limit));
+            cx.emit(TurnEnded);
         }
         if exited {
             self.agent_delivery_open_failed(cx);
@@ -2309,20 +2074,16 @@ pub(crate) struct RuntimeShutdown {
     sender: std::sync::mpsc::Sender<ShutdownCommand>,
     maintenance: gitterm_core::shutdown::Operations,
 }
-type FactsJob = Box<dyn FnOnce() -> std::result::Result<(), String> + Send>;
+type ShutdownJob = Box<dyn FnOnce() -> std::result::Result<(), String> + Send>;
 type SnapshotJob = Box<
     dyn FnOnce(gitterm_core::turn_snapshots::MaintenanceControl) -> std::result::Result<(), String>
         + Send,
 >;
 enum ShutdownCommand {
     SnapshotMaintenance(SnapshotJob),
-    Facts(
-        FactsJob,
-        tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
-    ),
     Session(OwnedRuntime),
     StopRemote(Box<remote::PendingStop>),
-    StopAcp(FactsJob),
+    StopAcp(ShutdownJob),
     Persist(
         gitterm_core::desktop_store::Receipt<()>,
         std::sync::mpsc::Sender<std::result::Result<(), String>>,
@@ -2386,14 +2147,6 @@ impl RuntimeShutdown {
                                 }
                             }
                         }
-                    }
-                    ShutdownCommand::Facts(job, reply) => {
-                        let result = job();
-                        if let Err(error) = &result {
-                            eprintln!("[chat-facts] GPUI flush: {error}");
-                            errors.push(error.clone());
-                        }
-                        let _ = reply.send(result);
                     }
                     ShutdownCommand::StopRemote(stop) => {
                         if let Err(error) = stop.run(&executor) {
@@ -2472,8 +2225,7 @@ impl RuntimeShutdown {
             .send(ShutdownCommand::Session(session))
             .map_err(|error| match error.0 {
                 ShutdownCommand::Session(session) => session,
-                ShutdownCommand::Facts(..)
-                | ShutdownCommand::SnapshotMaintenance(_)
+                ShutdownCommand::SnapshotMaintenance(_)
                 | ShutdownCommand::Drain(_)
                 | ShutdownCommand::Persist(..)
                 | ShutdownCommand::StopRemote(_)
@@ -2481,17 +2233,6 @@ impl RuntimeShutdown {
                 #[cfg(test)]
                 ShutdownCommand::Wait(_) => unreachable!(),
             })
-    }
-    fn enqueue_facts(
-        &self,
-        job: FactsJob,
-    ) -> std::result::Result<tokio::sync::oneshot::Receiver<std::result::Result<(), String>>, String>
-    {
-        let (reply, receipt) = tokio::sync::oneshot::channel();
-        self.sender
-            .send(ShutdownCommand::Facts(job, reply))
-            .map_err(|_| "facts queue stopped".to_string())?;
-        Ok(receipt)
     }
     pub(crate) fn drain(&self) -> Result<()> {
         use anyhow::Context as _;
@@ -2774,7 +2515,7 @@ fn live_mcp_servers(
         host.claude_mcp_tools(caller)
     };
     anyhow::ensure!(
-        (host.tasks_read_only() && !host.is_shut_down()) || servers.len() == 2,
+        (host.tasks_read_only() && !host.is_shut_down()) || (cfg!(test) && servers.len() == 1),
         "Live Claude task/browser host has shut down"
     );
     Ok(servers)
@@ -2887,10 +2628,5 @@ fn failed_chat_shutdown_thread_reports_queue_error() {
             .unwrap_err()
             .to_string()
             .contains("shutdown queue stopped")
-    );
-    assert!(
-        shutdown
-            .enqueue_facts(Box::new(|| panic!("failed queue cannot run facts")))
-            .is_err()
     );
 }

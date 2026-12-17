@@ -13,17 +13,28 @@ const SNAPSHOT_SWEEP: Duration = Duration::from_secs(3600);
 #[path = "quit_tests.rs"]
 mod quit_tests;
 
+fn snapshot_agent(
+    cx: &gpui::App,
+) -> Option<Result<Arc<dyn crate::local_agent::LocalAgentLink>, String>> {
+    cx.try_global::<crate::pr_live::LivePrs>()
+        .map(|live| live.link())
+}
+
 fn snapshot_job(
     root: PathBuf,
     workspaces: Vec<gitterm_core::workspace_config::WorkspaceConfig>,
     chats: Option<Vec<String>>,
+    agent: Option<Result<Arc<dyn crate::local_agent::LocalAgentLink>, String>>,
 ) -> SnapshotJob {
     Box::new(move |control| {
+        if (control.cancelled)() {
+            return Err("snapshot maintenance cancelled at shutdown".into());
+        }
         let roots = gitterm_core::turn_snapshots::SnapshotRoots::new(
             root.join("turn-snapshots"),
             std::env::temp_dir(),
         )?;
-        let dirs = workspaces
+        let mut dirs: std::collections::BTreeSet<PathBuf> = workspaces
             .iter()
             .filter(|w| {
                 !w.is_legacy_remote()
@@ -37,17 +48,21 @@ fn snapshot_job(
             .flat_map(|w| &w.tabs)
             .map(|t| PathBuf::from(t.repo_dir.as_ref().unwrap_or(&t.dir)))
             .collect();
+        if let Some(agent) = agent {
+            match agent.and_then(|link| link.snapshot_checkouts()) {
+                Ok(paths) => dirs.extend(paths.into_iter().map(PathBuf::from)),
+                Err(error) => eprintln!("[turns] read recorded snapshot checkouts: {error}"),
+            }
+        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("snapshot maintenance runtime: {e}"))?
-            .block_on(gitterm_core::turn_snapshots::maintain_cancellable(
-                &roots,
-                gitterm_core::chat_facts::facts_dir(&root),
-                dirs,
-                chats,
-                control,
-            ))
+            .block_on(
+                gitterm_core::turn_snapshots::maintain_projected_cancellable(
+                    &roots, dirs, chats, control,
+                ),
+            )
     })
 }
 
@@ -78,6 +93,7 @@ impl ChatPane {
             tab.services.state_root().into(),
             workspaces,
             Some(vec![id]),
+            snapshot_agent(cx),
         )) {
             eprintln!("[turns] cleanup failed: {error}");
         }
@@ -191,6 +207,7 @@ impl crate::Shell {
                 source.config.clone(),
                 workspaces,
                 Some(chats),
+                snapshot_agent(cx),
             ))
         {
             eprintln!("[turns] cleanup failed: {error}");
@@ -209,6 +226,7 @@ impl crate::Shell {
                 source.config.clone(),
                 source.workspaces.to_vec(),
                 None,
+                snapshot_agent(cx),
             ))
         {
             eprintln!("[turns] cleanup failed: {error}");

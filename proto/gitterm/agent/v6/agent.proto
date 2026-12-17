@@ -330,6 +330,9 @@ message StartSessionRequest {
   // Presence requests the non-quitting Iced check. An empty value is a
   // resume preset which selects its own conversation.
   optional string adopt_codex_session_id = 9;
+  // A local desktop launch may request its existing browser integration.
+  // The agent configures the child environment and restricts terminal attachment.
+  bool local_browser = 10;
 }
 
 message EnvVar {
@@ -648,11 +651,10 @@ message TaskHostEvent {
     TaskMcp task_mcp = 7;
     ChatClosed chat_closed = 8;
     string task_recovery_notice = 9;
+    string task_host_error_changed = 10;
   }
 }
-// Agent -> app, before ReplayDone on every link while the agent owns tasks:
-// its loopback task and browser MCP endpoints and bearers, for pane descriptors.
-// A new link (reconnect or agent restart) always carries the current value.
+// Retired agent-to-client credential event. Keep its wire tag for older agents.
 message TaskMcp {
   string url = 1;
   string token = 2;
@@ -691,7 +693,11 @@ message DeliveryResult {
   string detail = 3;
 }
 
-message ReplayDone { string task_host_error = 1; }
+message ReplayDone {
+  string task_host_error = 1;
+  // Opaque per-link identity for browser caller snapshots; renewed on reconnect.
+  string link_generation = 2;
+}
 message TaskHostReady {}
 message TaskHostAck { string session_uid = 1; }
 message TaskHostReject { string session_uid = 1; string reason = 2; }
@@ -860,6 +866,8 @@ message ChatFactId {
 
 message ListChatFactsRequest {
   repeated ChatFactId chat_ids = 1;
+  // Existing checkout candidates for turn snapshot maintenance.
+  bool include_snapshot_checkouts = 2;
 }
 
 message ChatFact {
@@ -873,6 +881,7 @@ message ChatFact {
 
 message ListChatFactsResponse {
   repeated ChatFact facts = 1;
+  repeated string snapshot_checkouts = 2;
 }
 
 // Full snapshot on subscription and each change; revision is monotonic within

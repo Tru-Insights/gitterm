@@ -95,7 +95,7 @@ fn clear_terminal_targets_the_active_main_tab_only(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn usage_refresh_reads_fresh_codex_limits_without_writing(cx: &mut TestAppContext) {
+fn preview_usage_refresh_does_not_project_rollout_limits(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = h6_tests::sample(cx);
     let day = root.path().join(".codex/sessions/2026/11/21");
@@ -123,15 +123,15 @@ fn usage_refresh_reads_fresh_codex_limits_without_writing(cx: &mut TestAppContex
     });
     draw(cx);
     cx.read(|cx| {
-        let reading = shell
-            .read(cx)
-            .usage_input
-            .plan_limits
-            .get(gitterm_core::plan_limits::Provider::Codex)
-            .cloned()
-            .expect("fresh Codex reading");
-        assert_eq!(reading.windows[0].used_percent, Some(42.0));
+        let shell = shell.read(cx);
+        assert!(shell.usage_input.limits_unavailable);
+        assert!(
+            shell
+                .usage_input
+                .plan_limits
+                .get(gitterm_core::plan_limits::Provider::Codex)
+                .is_none()
+        );
     });
-    // Iced saves its plan-limits file after a read; GPUI keeps it in memory.
     assert!(!root.path().join("plan-limits.json").exists());
 }

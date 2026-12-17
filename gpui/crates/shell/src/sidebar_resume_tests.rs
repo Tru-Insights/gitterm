@@ -157,11 +157,11 @@ fn work_sidebar_find_sidebar_live_index_older_chats_refreshes_agent_facts(cx: &m
         .unwrap();
     cx.update(|cx| {
         cx.set_global(crate::workspace_config::LiveWorkspaces(desktop));
-        crate::pr_live::LivePrs::install(services, true, host.read(cx).pr_watch_link(), cx);
+        crate::pr_live::LivePrs::install(host.read(cx).pr_watch_link(), cx);
     });
     peer.events
         .send(MirrorEvent::ReplayDone {
-            task_host_error: String::new(),
+            task_host_error: String::new(), link_generation: String::new(),
         })
         .unwrap();
     mirror_until(&mut peer, cx, |command| {
@@ -174,23 +174,19 @@ fn work_sidebar_find_sidebar_live_index_older_chats_refreshes_agent_facts(cx: &m
     for (id, work) in [("placeholder-work", true), ("placeholder-find", false)] {
         let transcript = json!({"type":"user", "cwd":git.repo, "timestamp":"2026-01-01T00:00:00Z", "message":{"content":"Implement TRU-274 placeholder"}}).to_string()+"\n";
         std::fs::write(projects.join(format!("{id}.jsonl")), transcript).unwrap();
-        let path = chat_facts::facts_path(
-            &chat_facts::facts_dir(&fixture.iced),
-            ChatBackend::Claude,
-            id,
-        )
-        .unwrap();
-        // Stand in for the agent's persisted result while GPUI still has a stale index.
-        chat_facts::write_facts(
-            &path,
-            &chat_facts::ChatFacts {
+        agent.facts.lock().unwrap().push(gitterm_core::remote::client::ChatFact {
+            chat_id: Some(gitterm_core::remote::client::ChatFactId {
+                provider: ChatBackend::Claude.label().into(),
+                conversation_id: id.into(),
+            }),
+            facts_json: serde_json::to_string(&chat_facts::ChatFacts {
                 backfilled: true,
                 documents_backfilled: true,
                 issue_keys: vec!["TRU-274".into()],
                 ..Default::default()
-            },
-        )
-        .unwrap();
+            }).unwrap(),
+            ..Default::default()
+        });
         *agent.action_reply.lock().unwrap() = Some(json!(chat_facts::runtime::BackfillReport {
             scanned: 1,
             ..Default::default()

@@ -93,6 +93,9 @@ pub(crate) trait LocalAgentLink: Send + Sync {
     ) -> Result<Vec<gitterm_core::remote::client::ChatFact>, String> {
         Err("Agent chat facts unavailable".into())
     }
+    fn snapshot_checkouts(&self) -> Result<Vec<String>, String> {
+        Err("Agent snapshot checkout paths unavailable".into())
+    }
     fn plan_limits(&self) -> Result<gitterm_core::plan_limits::PlanLimitsFile, String> {
         Err("Agent plan limits unavailable".into())
     }
@@ -327,6 +330,16 @@ impl LocalAgentLink for TransportLink {
             })
             .map_err(|error| format!("Start PR watch: {error}"))?;
         Ok(receive)
+    }
+    fn snapshot_checkouts(&self) -> Result<Vec<String>, String> {
+        system_call(|backend| {
+            Box::pin(async move {
+                backend
+                    .snapshot_checkouts()
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        })
     }
     fn list_chat_facts(
         &self,

@@ -82,6 +82,17 @@ pub async fn maintain_cancellable(
         .await
 }
 
+pub async fn maintain_projected_cancellable(
+    root: &SnapshotRoots,
+    dirs: BTreeSet<PathBuf>,
+    chats: Option<Vec<String>>,
+    control: MaintenanceControl,
+) -> Result<(), String> {
+    MAINTENANCE
+        .scope(control, maintain_checkouts(root, dirs, chats, Vec::new()))
+        .await
+}
+
 async fn git(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
     git_input(dir, index, args, None).await
 }
@@ -1414,9 +1425,18 @@ pub async fn maintain(
     mut dirs: BTreeSet<PathBuf>,
     chats: Option<Vec<String>>,
 ) -> Result<(), String> {
+    let (recorded, errors) = recorded_snapshot_checkouts(&facts_dir).await?;
+    dirs.extend(recorded);
+    maintain_checkouts(root, dirs, chats, errors).await
+}
+
+pub async fn recorded_snapshot_checkouts(
+    facts_dir: &Path,
+) -> Result<(BTreeSet<PathBuf>, Vec<String>), String> {
     maintenance_checkpoint()?;
     let mut errors = Vec::new();
-    match tokio::fs::read_dir(&facts_dir).await {
+    let mut dirs = BTreeSet::new();
+    match tokio::fs::read_dir(facts_dir).await {
         Ok(mut entries) => {
             while let Some(entry) = entries
                 .next_entry()
@@ -1448,6 +1468,16 @@ pub async fn maintain(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("list snapshot facts {}: {e}", facts_dir.display())),
     }
+    Ok((dirs, errors))
+}
+
+async fn maintain_checkouts(
+    root: &SnapshotRoots,
+    dirs: BTreeSet<PathBuf>,
+    chats: Option<Vec<String>>,
+    mut errors: Vec<String>,
+) -> Result<(), String> {
+    maintenance_checkpoint()?;
     let now = chrono::Utc::now().timestamp();
     for dir in dirs {
         maintenance_checkpoint()?;

@@ -25,8 +25,13 @@ pub(super) fn start(
     roots: &gitterm_core::preview::Preview,
     source: &Path,
 ) -> Result<(Child, RemoteAgentConfig)> {
-    let home = dirs::home_dir().context("resolve home for Preview task agent")?;
-    let executable = crate::local_agent::attach_binary(&std::env::current_exe()?, &home);
+    #[cfg(not(test))]
+    let executable = {
+        let home = dirs::home_dir().context("resolve home for Preview task agent")?;
+        crate::local_agent::attach_binary(&std::env::current_exe()?, &home)
+    };
+    #[cfg(test)]
+    let executable = crate::chat::agent_fixture::fixture_binary();
     ensure!(
         executable.is_file(),
         "Install the GitTerm agent to use Preview tasks"

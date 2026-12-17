@@ -215,6 +215,7 @@ fn launch_spec(root: &Path, active: bool) -> AgentSessionLaunch {
         cols: COLS as u16,
         rows: ROWS as u16,
         adopt_codex_session_id: None,
+        local_browser: false,
     }
 }
 

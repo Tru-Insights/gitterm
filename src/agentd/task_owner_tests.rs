@@ -39,10 +39,6 @@ fn service(root: &Path, agent: &Path) -> GitTermAgentService {
 }
 fn hello() -> TaskHostHello {
     TaskHostHello {
-        task_mcp_url: "http://127.0.0.1:1/mcp".into(),
-        task_mcp_token: "tasks".into(),
-        browser_mcp_url: "http://127.0.0.1:2/mcp".into(),
-        browser_mcp_token: "browser".into(),
         ..Default::default()
     }
 }
@@ -1027,10 +1023,16 @@ async fn pending_handoff_keeps_chat_link_and_retries_live_workers_without_mistak
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        rx.recv().await.unwrap().unwrap().message,
-        Some(task_host_event::Message::TaskMcp(_))
-    ));
+    let mut status_changes = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        let Some(task_host_event::Message::TaskHostErrorChanged(error)) = event.unwrap().message
+        else {
+            panic!("ownership activation may publish status only");
+        };
+        status_changes.push(error);
+    }
+    assert_eq!(status_changes.last().map(String::as_str), Some(""));
+
     let owner = service.task_host().unwrap();
     assert!(owner.owns_tasks());
     assert!(unrelated.try_wait().unwrap().is_none());

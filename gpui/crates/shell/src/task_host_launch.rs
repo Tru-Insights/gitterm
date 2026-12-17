@@ -1416,15 +1416,9 @@ impl TaskHostOwner {
             return Err(preview_notice("Terminal"));
         }
         self.authorize_process("Launch session", &[cwd.to_path_buf()])?;
-        let browser_caller = if bottom {
-            format!("terminal-{}", target.tab_id)
-        } else {
-            target.session_uid.clone()
-        };
         let env = self.live_terminal_env_for(
             workspace,
             cwd,
-            &browser_caller,
             (!bottom).then_some(target.session_uid.as_str()),
         )?;
         let command = command
@@ -1872,6 +1866,7 @@ impl TaskHostOwner {
                     kind.into(),
                     reattach_terminal,
                     catalog_workspace,
+                    true,
                 )?;
                 if let AgentTerminalSource::Start { launch, .. } = &mut source {
                     launch.adopt_codex_session_id = adopt_codex_session_id;
@@ -1943,14 +1938,13 @@ impl TaskHostOwner {
         cwd: &Path,
         session: &str,
     ) -> Result<Vec<(OsString, OsString)>, String> {
-        self.live_terminal_env_for(workspace, cwd, session, Some(session))
+        self.live_terminal_env_for(workspace, cwd, Some(session))
     }
 
     fn live_terminal_env_for(
         &self,
         workspace: &str,
         cwd: &Path,
-        browser_caller: &str,
         task_caller: Option<&str>,
     ) -> Result<Vec<(OsString, OsString)>, String> {
         let file = self.workspace_document()?;
@@ -1970,14 +1964,6 @@ impl TaskHostOwner {
             .map(|(key, value)| (key.into(), value.into()))
             .collect();
         let servers = self.servers.as_ref().ok_or(SHUT_DOWN)?;
-        if let Some(browser) = self.browser_connection() {
-            env.extend(
-                browser
-                    .terminal_environment(Some(browser_caller))
-                    .into_iter()
-                    .map(|(k, v)| (k.into(), v.into())),
-            );
-        }
         if servers.task_available {
             env.extend(
                 servers
@@ -1996,9 +1982,6 @@ impl TaskHostOwner {
     pub(crate) fn live_worker_tick(&mut self, cx: &mut Context<Self>) {
         if !self.is_live() || self.is_shut_down() {
             return;
-        }
-        if !crate::safe_mode::active(cx) {
-            self.poll_live_plan_limits(cx);
         }
         self.flush_task_progress(cx);
         self.persist_live_worker_identities();
@@ -2030,118 +2013,6 @@ impl TaskHostOwner {
             self.unpublished_stops.push(stop);
         }
         Ok(())
-    }
-
-    /// Iced's poll_plan_limits: same state, cadence, rollout source and
-    /// serialized jobs. Admission reads this state even before a save completes.
-    pub(super) fn poll_live_plan_limits(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = self.plan_limits.as_mut() else {
-            return;
-        };
-        let Some(servers) = self.servers.as_mut() else {
-            return;
-        };
-        state.evaluate(&[], chrono::Utc::now().timestamp());
-        if let Some(job) = state.begin_scheduled_codex_read(std::time::Instant::now()) {
-            let (done, result) = tokio::sync::oneshot::channel();
-            servers.limits_jobs.retain(|job| !job.is_finished());
-            servers.limits_jobs.push(servers.runtime.spawn(async move {
-                _ = done.send(job.run().await);
-            }));
-            cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                let event = result.await.unwrap_or_else(|error| {
-                    eprintln!("[plan-limits] Codex job failed: {error}");
-                    gitterm_core::limits::PlanLimitsEvent::CodexRead(None)
-                });
-                _ = owner.update(cx, |owner, cx| owner.update_live_plan_limits(event, cx));
-            })
-            .detach();
-        }
-        self.save_live_plan_limits(cx);
-    }
-
-    pub(super) fn observe_claude_rate_limit(
-        &mut self,
-        reading: &gitterm_core::chat::types::RateLimitReading,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(state) = self.plan_limits.as_mut()
-            && state.observe_claude_rate_limit(reading)
-        {
-            state.evaluate(&[], chrono::Utc::now().timestamp());
-            self.save_live_plan_limits(cx);
-        }
-    }
-
-    fn save_live_plan_limits(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = self.plan_limits.as_mut() else {
-            return;
-        };
-        let Some(servers) = self.servers.as_mut() else {
-            return;
-        };
-        let path = gitterm_core::plan_limits::PlanLimitsFile::path_in(&self.iced_config);
-        let Some(job) = state.begin_save(path) else {
-            return;
-        };
-        let receipt = cx
-            .try_global::<crate::workspace_config::LiveWorkspaces>()
-            .ok_or_else(|| "Live plan limits store unavailable".to_string())
-            .and_then(|store| job.submit_to(&store.0));
-        let (done, result) = tokio::sync::oneshot::channel();
-        servers.limits_jobs.retain(|job| !job.is_finished());
-        servers.limits_jobs.push(servers.runtime.spawn(async move {
-            let saved = match receipt {
-                Ok(receipt) => tokio::task::spawn_blocking(move || receipt.wait())
-                    .await
-                    .unwrap_or_else(|error| Err(format!("plan limits save task failed: {error}"))),
-                Err(error) => Err(error),
-            };
-            _ = done.send(gitterm_core::limits::PlanLimitsEvent::Saved(saved));
-        }));
-        cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-            let event = result.await.unwrap_or_else(|error| {
-                gitterm_core::limits::PlanLimitsEvent::Saved(Err(error.to_string()))
-            });
-            _ = owner.update(cx, |owner, cx| owner.update_live_plan_limits(event, cx));
-        })
-        .detach();
-    }
-
-    pub(crate) fn routing_pin_changed(
-        &mut self,
-        pin: Option<gitterm_core::plan_limits::RoutingPin>,
-        cx: &mut Context<Self>,
-    ) -> Option<gitterm_core::plan_limits::PlanLimitsFile> {
-        self.update_live_plan_limits(gitterm_core::limits::PlanLimitsEvent::PinChanged(pin), cx);
-        cx.notify();
-        self.plan_limits.as_ref().map(|state| state.file().clone())
-    }
-
-    pub(super) fn update_live_plan_limits(
-        &mut self,
-        event: gitterm_core::limits::PlanLimitsEvent,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_shut_down() {
-            return;
-        }
-        let Some(state) = self.plan_limits.as_mut() else {
-            return;
-        };
-        let before = state.file().clone();
-        let drain = state.complete_event(
-            event,
-            &gitterm_core::plan_limits::PlanLimitsFile::path_in(&self.iced_config),
-            chrono::Utc::now().timestamp(),
-        );
-        let changed = state.file() != &before;
-        if drain {
-            self.save_live_plan_limits(cx);
-        }
-        if changed {
-            cx.notify();
-        }
     }
 
     pub(super) fn persist_live_worker_identities(&mut self) {
@@ -3123,23 +2994,14 @@ pub(crate) fn with_preassigned_session_id(command: &str) -> (String, Option<Stri
 
 #[cfg(test)]
 impl TaskHostOwner {
+    pub(crate) fn test_promote_queued_tasks(&mut self, cx: &mut Context<Self>) {
+        self.promote_queued_tasks(cx);
+    }
+
     pub(crate) fn test_set_terminal_needs_input(&mut self, session: &str, needs_input: bool) {
         self.launched[session]
             .needs_input
             .store(needs_input, Ordering::Relaxed);
-    }
-    pub(crate) fn test_plan_limits(&mut self) -> &mut gitterm_core::limits::PlanLimitsState {
-        self.plan_limits.as_mut().unwrap()
-    }
-    pub(crate) fn test_reset_plan_limits(&mut self, root: &Path) {
-        self.plan_limits = Some(gitterm_core::limits::PlanLimitsState::load(root));
-    }
-    pub(crate) fn test_claude_limit(
-        &mut self,
-        reading: &gitterm_core::chat::types::RateLimitReading,
-        cx: &mut Context<Self>,
-    ) {
-        self.observe_claude_rate_limit(reading, cx);
     }
     pub(crate) fn test_set_terminal_idle(&mut self, session: &str) {
         self.launched.get_mut(session).unwrap().live = None;

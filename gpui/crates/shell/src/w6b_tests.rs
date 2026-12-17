@@ -148,36 +148,6 @@ fn w6b_bg87_git_focus_is_git_mode_or_selected_file(cx: &mut TestAppContext) {
     });
 }
 #[gpui::test]
-fn w6b_bg105_opening_usage_reads_codex_limits_immediately(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    let (root, shell, cx) = h6_tests::sample(cx);
-    let sessions = root.path().join(".codex/sessions/2026/11/29");
-    std::fs::create_dir_all(&sessions).unwrap();
-    let event = serde_json::json!({"timestamp":"2026-11-29T10:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":42,"window_minutes":300,"resets_at":4_000_000_000i64}}}});
-    std::fs::write(
-        sessions.join("rollout-placeholder.jsonl"),
-        format!("{event}\n"),
-    )
-    .unwrap();
-    shell.update(cx, |shell, _| shell.usage_home = Some(root.path().into()));
-    cx.update(|window, cx| shell.update(cx, |shell, cx| shell.toggle_usage(window, cx)));
-    draw(cx);
-    cx.read(|cx| {
-        assert_eq!(
-            shell
-                .read(cx)
-                .usage_input
-                .plan_limits
-                .codex
-                .as_ref()
-                .unwrap()
-                .windows[0]
-                .used_percent,
-            Some(42.)
-        )
-    });
-}
-#[gpui::test]
 fn w6b_ev84_theme_rerenders_open_file_and_preserves_terminal(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = h5_tests::fixture(cx);

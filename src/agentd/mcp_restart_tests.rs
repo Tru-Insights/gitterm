@@ -50,6 +50,43 @@ fn local(agent: &Path) -> Arc<LocalHost> {
     LocalHost::new(&chats, agent, "fixture".into()).unwrap()
 }
 
+#[tokio::test]
+async fn no_tokens_to_client() {
+    use super::super::protocol::v6::{task_host_event::Message, TaskHostHello};
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let (_held, task, browser) = reserve_ports();
+    write_config(
+        agent.path(),
+        task.local_addr().unwrap(),
+        browser.local_addr().unwrap(),
+    );
+    drop((task, browser));
+    let local = local(agent.path());
+    let owner = AgentTaskHost::start(
+        desktop.path(),
+        agent.path(),
+        Arc::new(SessionManager::default()),
+        &local,
+    )
+    .unwrap();
+    let (send, mut events) = mpsc::unbounded_channel();
+    let _link = local.register(TaskHostHello::default(), send).unwrap();
+    local.snapshot();
+    let Some(Message::ReplayDone(replay)) = events.recv().await.unwrap().unwrap().message else {
+        panic!("a fresh local link should start with replay, without credentials");
+    };
+    assert!(!replay.link_generation.is_empty());
+    local.set_task_host_error("fixture failure".into());
+    local.set_task_host_error(String::new());
+    for expected in ["fixture failure", ""] {
+        assert!(matches!(events.try_recv().unwrap().unwrap().message,
+            Some(Message::TaskHostErrorChanged(error)) if error == expected));
+    }
+    assert!(events.try_recv().is_err());
+    owner.shutdown().await.unwrap();
+}
+
 fn endpoints(owner: &AgentTaskHost) -> (String, String, String, String) {
     let connection = owner.connection.lock().unwrap();
     let task = connection.as_ref().unwrap();
@@ -293,17 +330,18 @@ async fn tru150_fixed_endpoints_and_credentials_survive_two_host_starts() {
         .unwrap();
     local.snapshot();
     let event = rx.recv().await.unwrap().unwrap();
-    let Some(super::super::protocol::v6::task_host_event::Message::TaskMcp(mcp)) = event.message
+    let Some(super::super::protocol::v6::task_host_event::Message::ReplayDone(replay)) =
+        event.message
     else {
-        panic!("expected endpoints")
+        panic!("first link event must be replay without MCP credentials")
     };
     local.ready().unwrap();
     local
-        .set_browser_callers(&["closed".into()], &mcp.link_generation)
+        .set_browser_callers(&["closed".into()], &replay.link_generation)
         .unwrap();
     assert!(local.browser_terminal_caller("closed"));
     local
-        .set_browser_callers(&[], &mcp.link_generation)
+        .set_browser_callers(&[], &replay.link_generation)
         .unwrap();
     for caller in ["unregistered", "closed"] {
         let browser_url = format!("{}?caller={caller}", before.2);

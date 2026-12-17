@@ -666,6 +666,7 @@ pub(super) fn live_provider_root() -> Result<PathBuf> {
 
 /// Iced's session-existence check and LiveFacts catch-up use the same provider
 /// projects. Directory discovery only; callers run this off the UI thread.
+#[cfg(test)]
 pub(super) fn live_transcript_path(id: &str) -> Result<Option<PathBuf>> {
     ensure!(
         !id.is_empty()

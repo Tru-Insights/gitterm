@@ -551,6 +551,7 @@ impl SessionManager {
         mut launch: AgentSessionLaunch,
         uid: &str,
         catalog_workspace: bool,
+        browser_env: Option<[(String, String); 2]>,
     ) -> Result<SessionInfo, String> {
         let id = managed_terminal_id(uid)?;
         let cwd = std::path::Path::new(&launch.cwd);
@@ -597,6 +598,17 @@ impl SessionManager {
             if !pending.insert(id.clone()) {
                 return Err("Desktop terminal is still starting; reopen it to attach".into());
             }
+        }
+        if let Some([url, token]) = browser_env {
+            for (name, value) in &mut launch.env {
+                if name == "GITTERM_STARTUP_CMD" {
+                    *value = gitterm_browser::browser_mcp::configure_browser_command(value, &url.1);
+                }
+            }
+            launch
+                .env
+                .retain(|(name, _)| name != &url.0 && name != &token.0);
+            launch.env.extend([url, token]);
         }
         let result = self.spawn_session(
             workspace_id,
@@ -1236,6 +1248,12 @@ impl SessionHandle {
         }
     }
 
+    pub(crate) fn local_only(&self) -> bool {
+        self.managed_launch
+            .as_ref()
+            .is_some_and(|launch| launch.local_browser)
+    }
+
     pub(crate) fn matches_launch(
         &self,
         expected: &gitterm_core::remote::protocol::v6::TerminalLaunchIdentity,
@@ -1841,10 +1859,11 @@ mod tests {
             cols: 80,
             rows: 24,
             adopt_codex_session_id: None,
+            local_browser: false,
         };
         let uid = "pty-placeholder";
         let started = manager
-            .start_managed_terminal("ws".into(), launch.clone(), uid, false)
+            .start_managed_terminal("ws".into(), launch.clone(), uid, false, None)
             .unwrap();
         let attach = manager.attach(&started.session_id, 80, 24).unwrap();
         drop(attach);
@@ -1857,12 +1876,13 @@ mod tests {
                 },
                 uid,
                 false,
+                None,
             )
             .unwrap();
         assert_eq!(retry.session_id, started.session_id);
         assert_eq!(manager.list_sessions("ws").len(), 1);
         assert!(manager
-            .start_managed_terminal("another workspace".into(), launch.clone(), uid, false)
+            .start_managed_terminal("another workspace".into(), launch.clone(), uid, false, None)
             .is_err());
         assert!(manager
             .start_managed_terminal(
@@ -1873,6 +1893,7 @@ mod tests {
                 },
                 uid,
                 false,
+                None,
             )
             .is_err());
 
@@ -1909,10 +1930,60 @@ mod tests {
         assert!(output.contains("35 104\r\nfinished"), "{output:?}");
         assert!(
             !manager
-                .start_managed_terminal("ws".into(), launch, uid, false)
+                .start_managed_terminal("ws".into(), launch, uid, false, None)
                 .unwrap()
                 .running
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stage6_terminal_browser_credentials_stay_in_the_child_environment() {
+        use gitterm_browser::browser_mcp::{BROWSER_MCP_TOKEN_ENV, BROWSER_MCP_URL_ENV};
+        let manager = SessionManager::default();
+        let root = tempfile::tempdir().unwrap();
+        let uid = "pty-browser-fixture";
+        let browser_url = format!("http://127.0.0.1:1/mcp?caller={uid}");
+        let launch = AgentSessionLaunch {
+            kind: "shell".into(),
+            cwd: root.path().to_string_lossy().into_owned(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    r#"test -n "${BROWSER_MCP_TOKEN_ENV}" && test "${BROWSER_MCP_URL_ENV}" = '{browser_url}'"#
+                ),
+            ],
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            adopt_codex_session_id: None,
+            local_browser: true,
+        };
+        let info = manager
+            .start_managed_terminal(
+                "ws".into(),
+                launch.clone(),
+                uid,
+                false,
+                Some([
+                    (BROWSER_MCP_URL_ENV.into(), browser_url),
+                    (BROWSER_MCP_TOKEN_ENV.into(), "fixture-secret".into()),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(wait_for_exit(&manager, &info.session_id), 0);
+        let handle = manager.session(&info.session_id).unwrap();
+        assert!(handle.local_only());
+        assert_eq!(
+            handle.managed_launch.as_ref(),
+            Some(&AgentSessionLaunch {
+                cols: 0,
+                rows: 0,
+                ..launch
+            })
+        );
+        assert!(!info.command.contains("fixture-secret"));
     }
 
     #[test]

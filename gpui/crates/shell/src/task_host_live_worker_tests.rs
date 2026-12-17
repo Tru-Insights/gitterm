@@ -309,36 +309,6 @@ fn live_workers_launch_record_identity_and_restart_without_adoption(cx: &mut Tes
 }
 
 #[gpui::test]
-fn live_plan_hold_and_queue_promotion(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("live_plan_hold_and_queue_promotion") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let fake = LiveFake::new();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    fresh_limits(&fixture, true);
-    let (owner, sender) = start(&fixture, cx);
-    fake.prepare_recorder(&owner, cx);
-    let created = create(cx, &sender, &git.repo);
-    let id = created["task_id"].as_str().unwrap();
-    assert_eq!(
-        launch_live(cx, &sender, id, "Codex").unwrap()["queued"],
-        true
-    );
-    owner.update(cx, |owner, cx| owner.live_worker_tick(cx));
-    assert!(!fake.file("ready", 1).exists());
-    fresh_limits(&fixture, false);
-    owner.update(cx, |owner, cx| {
-        owner.test_reset_plan_limits(&fixture.iced);
-        owner.live_worker_tick(cx);
-    });
-    wait_until(cx, |_| fake.file("ready", 1).exists());
-    owner.update(cx, |owner, cx| owner.quit(cx));
-}
-
-#[gpui::test]
 fn live_save_failure_stops_unpublished_fake(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     if child("live_save_failure_stops_unpublished_fake") {
@@ -487,16 +457,6 @@ fn live_review_consult_match_iced_runner_argv_env_cwd(cx: &mut TestAppContext) {
             );
         }
     }
-    let delivered = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let captured = delivered.clone();
-    owner.update(cx, |owner, cx| {
-        owner.submit_hook = Some(Box::new(move |submission| { captured.borrow_mut().push(submission.clone()); Some(true) }));
-        owner.deliver_results(cx);
-        owner.deliver_results(cx);
-    });
-    assert_eq!(delivered.borrow().len(), 1);
-    assert_eq!(delivered.borrow()[0].batch.delegation_ids.len(), 2);
-    assert!(TaskStore::load(fixture.source()).unwrap().delegations().iter().all(|d| d.is_delivered()));
     owner.update(cx, |owner, cx| owner.quit(cx));
 }
 
@@ -523,6 +483,7 @@ fn live_delegate_final_stop_grace_and_reused_identity_refusal(cx: &mut TestAppCo
         assert_eq!(result["queued"], false, "{result}");
         let session = result["task_session_id"].as_str().unwrap();
         let id = result["task_id"].as_str().unwrap();
+        let delegation_id = result["delegation_id"].as_str().unwrap();
         wait_until(cx, |_| fake.file("ready", n).exists());
         wait_until(cx, |cx| {
             owner.update(cx, |owner, cx| {
@@ -548,8 +509,8 @@ fn live_delegate_final_stop_grace_and_reused_identity_refusal(cx: &mut TestAppCo
         assert!(!fake.file("term", n).exists(), "open parent must receive its result before final close");
         let began = Instant::now();
         owner.update(cx, |owner, cx| {
-            owner.submit_hook = Some(Box::new(|_| Some(true)));
-            owner.deliver_results(cx);
+            owner.host_mut().store_mut().as_mut().unwrap()
+                .mark_delegation_delivered(delegation_id, &chrono::Utc::now().to_rfc3339()).unwrap();
             owner.live_worker_tick(cx);
         });
         assert!(owner.read_with(cx, |owner, _| {
@@ -694,23 +655,11 @@ fn tru274_row60_worker_deadline_logs_attention_pr_lookup_and_stop(cx: &mut TestA
         repo: "placeholder/repo".into(),
         branch: "placeholder-branch".into(),
     };
-    let other = gitterm_core::work::pr_discovery::TaskBranch {
-        repo: "placeholder/other".into(),
-        branch: "other-branch".into(),
-    };
-    let mut snapshot = crate::pr_live::Snapshot::default();
-    snapshot
-        .branch_reads
-        .insert(branch.clone(), ("already-read".into(), vec![]));
-    snapshot
-        .branch_reads
-        .insert(other.clone(), ("unrelated-read".into(), vec![]));
-    let prs = crate::pr_live::LivePrs::with_client(
-        &fixture.iced,
-        snapshot,
-        Arc::new(|| Err("fake PR lookup: must only request on the owner".into())),
-    );
-    cx.update(|cx| cx.set_global(prs.clone()));
+    let commands = cx.update(|cx| {
+        let (live, commands) = crate::pr_live::LivePrs::fixture_commands(cx, serde_json::Value::Null);
+        cx.set_global(live);
+        commands
+    });
     edit_background_store(&owner, cx, |doc| {
         doc["tasks"][0]["repository"]["remote_url"] = json!("https://github.com/placeholder/repo");
         doc["tasks"][0]["branch"] = json!("placeholder-branch");
@@ -754,20 +703,17 @@ fn tru274_row60_worker_deadline_logs_attention_pr_lookup_and_stop(cx: &mut TestA
             gitterm_core::tasks::DelegationKind::Implement
         ))
     );
-    assert!(
-        prs.read(|snapshot| snapshot.branch_reads[&branch].0.is_empty()),
-        "deadline must request its task branch PR lookup"
-    );
-    assert_eq!(
-        prs.read(|snapshot| snapshot.branch_reads[&other].0.clone()),
-        "unrelated-read"
-    );
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        gitterm_core::work::pr_watch::Command::TaskBranch(sent) if sent == branch
+    ));
+    assert!(commands.try_recv().is_err());
     assert!(record.time_limit_reached_at.is_some());
     assert!(record.status.is_final());
     assert!(!record.is_delivered());
     owner.update(cx, |owner, cx| {
-        owner.submit_hook = Some(Box::new(|_| Some(true)));
-        owner.deliver_results(cx);
+        owner.host_mut().store_mut().as_mut().unwrap()
+            .mark_delegation_delivered(id, &chrono::Utc::now().to_rfc3339()).unwrap();
         owner.live_worker_tick(cx);
     });
     wait_until(cx, |cx| {
@@ -919,76 +865,6 @@ fn live_worker_notify_releases_slot_but_imported_notify_stays_closed(cx: &mut Te
     );
     owner.update(cx, |owner, cx| owner.live_worker_tick(cx));
     wait_until(cx, |_| fake.file("ready", 2).exists());
-    owner.update(cx, |owner, cx| owner.quit(cx));
-}
-
-#[gpui::test]
-fn live_observed_limits_hold_later_launches(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("live_observed_limits_hold_later_launches") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let fake = LiveFake::new();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    fresh_limits(&fixture, false);
-    let (owner, sender) = start(&fixture, cx);
-    fake.prepare_recorder(&owner, cx);
-    let now = chrono::Utc::now().timestamp() + 1;
-    let sessions = gitterm_core::limits::local_codex_sessions().unwrap();
-    assert!(sessions.starts_with(std::env::var_os("HOME").unwrap()));
-    std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(sessions.join("rollout-placeholder.jsonl"), serde_json::to_string(&json!({
-        "timestamp": chrono::DateTime::from_timestamp(now, 0).unwrap().to_rfc3339(),
-        "type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
-            "limit_id": "codex", "primary": {"used_percent": 100, "window_minutes": 300, "resets_at": now + 3600},
-            "rate_limit_reached_type": "primary"
-        }}
-    })).unwrap() + "\n").unwrap();
-    let polled_at = Instant::now();
-    owner.update(cx, |owner, cx| owner.live_worker_tick(cx));
-    wait_until(cx, |cx| {
-        owner.update(cx, |owner, _| {
-            owner
-                .test_plan_limits()
-                .file()
-                .codex
-                .as_ref()
-                .is_some_and(|limits| limits.observed_at == now)
-        })
-    });
-    let first = create(cx, &sender, &git.repo);
-    assert_eq!(
-        launch_live(cx, &sender, first["task_id"].as_str().unwrap(), "Codex").unwrap()["queued"],
-        true
-    );
-    owner.update(cx, |owner, cx| {
-        owner.test_claude_limit(
-            &gitterm_core::chat::types::RateLimitReading {
-                observed_at: now,
-                info: json!({
-                    "status": "rejected", "rateLimitType": "five_hour", "resetsAt": now + 3600
-                }),
-            },
-            cx,
-        )
-    });
-    let second = dispatch(cx, &sender, TaskControlOperation::Create(req(json!({
-        "title": "Claude held", "objective": "Placeholder", "repository_path": git.repo, "issue_key": "TRU-274"
-    })))).unwrap();
-    assert_eq!(
-        launch_live(cx, &sender, second["task_id"].as_str().unwrap(), "Claude").unwrap()["queued"],
-        true
-    );
-    assert!(!fake.file("ready", 1).exists());
-    owner.update(cx, |owner, _| {
-        let state = owner.test_plan_limits();
-        assert!(!state.codex_read_due(polled_at + Duration::from_secs(59)));
-        assert!(state.codex_read_due(
-            polled_at + gitterm_core::limits::CODEX_READ_EVERY + Duration::from_secs(1)
-        ));
-    });
     owner.update(cx, |owner, cx| owner.quit(cx));
 }
 

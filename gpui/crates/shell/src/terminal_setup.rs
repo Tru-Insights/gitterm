@@ -30,6 +30,7 @@ pub fn standalone_terminal(mode: crate::launch::LaunchMode) -> Result<AgentTermi
         "shell".into(),
         false,
         false,
+        false,
     )?;
     Ok(AgentTerminal {
         backend: Box::new(move || {
@@ -223,6 +224,7 @@ pub(crate) fn managed_start(
     kind: String,
     reattach: bool,
     catalog_workspace: bool,
+    local_browser: bool,
 ) -> Result<AgentTerminalSource, String> {
     use gitterm_core::remote::launch::AgentSessionLaunch;
     let cwd = launch
@@ -249,6 +251,7 @@ pub(crate) fn managed_start(
             cols: 0,
             rows: 0,
             adopt_codex_session_id: None,
+            local_browser,
         },
     })
 }

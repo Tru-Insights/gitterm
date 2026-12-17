@@ -86,23 +86,6 @@ async fn message(stream: &mut tonic::Streaming<TaskHostEvent>) -> task_host_even
         .message
         .unwrap()
 }
-async fn proxy(host: &super::super::local_host::LocalHost, uid: &str) -> hyper::StatusCode {
-    hyper::Client::new()
-        .request(
-            hyper::Request::builder()
-                .method("POST")
-                .uri(format!("{}/tasks/mcp?caller={uid}", host.proxy.endpoint))
-                .header("authorization", format!("Bearer {}", host.proxy.token))
-                .header("content-type", "application/json")
-                .body(hyper::Body::from(
-                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-        .status()
-}
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::result_large_err)] // Tonic interceptors require Status by value.
@@ -184,7 +167,6 @@ for line in sys.stdin:
     let service = workspace_test_service(service, &config).await;
     #[cfg(target_os = "macos")]
     let fixture_service = service.clone();
-    let host = service.local.as_ref().unwrap().0.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -211,27 +193,8 @@ for line in sys.stdin:
             .code(),
         tonic::Code::Unauthenticated
     );
-    let calls = Arc::new(AtomicUsize::new(0));
-    let reached = calls.clone();
-    let backend = hyper::Server::bind(&"127.0.0.1:0".parse().unwrap());
-    let app_addr = backend.local_addr();
-    let app = tokio::spawn(backend.serve(hyper::service::make_service_fn(move |_| {
-        let reached = reached.clone();
-        async move {
-            Ok::<_, std::convert::Infallible>(hyper::service::service_fn(move |_request| {
-                reached.fetch_add(1, Ordering::SeqCst);
-                async {
-                    Ok::<_, std::convert::Infallible>(hyper::Response::new(hyper::Body::from("{}")))
-                }
-            }))
-        }
-    })));
     let hello = TaskHostRequest {
         message: Some(task_host_request::Message::Hello(TaskHostHello {
-            task_mcp_url: format!("http://{app_addr}/mcp"),
-            task_mcp_token: "tasks".into(),
-            browser_mcp_url: format!("http://{app_addr}/mcp"),
-            browser_mcp_token: "browser".into(),
             ..Default::default()
         })),
     };
@@ -300,11 +263,6 @@ for line in sys.stdin:
             repo.canonicalize().unwrap().to_string_lossy()
         );
         assert_eq!(
-            proxy(&host, &uid).await,
-            hyper::StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), if sequenced { 1 } else { 0 });
-        assert_eq!(
             spawned.load(Ordering::SeqCst),
             if sequenced { 1 } else { 0 }
         );
@@ -315,16 +273,6 @@ for line in sys.stdin:
                 })),
             })
             .unwrap();
-        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if proxy(&host, &uid).await == hyper::StatusCode::OK {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert!(ready.is_ok());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if stream.message().await.unwrap().is_none() {
@@ -400,30 +348,9 @@ for line in sys.stdin:
         tonic::Code::PermissionDenied
     );
     // Denying new ambiguous requests leaves admitted callers attached.
-    let uid = chats.list()[0].session_uid.clone();
-    assert_eq!(proxy(&host, &uid).await, hyper::StatusCode::OK);
-    link_tx
-        .send(TaskHostRequest {
-            message: Some(task_host_request::Message::Reject(TaskHostReject {
-                session_uid: uid.clone(),
-                reason: "test".into(),
-            })),
-        })
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if proxy(&host, &uid).await == hyper::StatusCode::SERVICE_UNAVAILABLE {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
     drop(link_tx);
     drop(link);
     server.abort();
-    app.abort();
     for chat in chats.list() {
         chats
             .get(&chat.chat_id)

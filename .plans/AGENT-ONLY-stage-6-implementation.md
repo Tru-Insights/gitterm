@@ -140,7 +140,7 @@ runs every 5 s, gated by stamps. Backfill is the explicit button, in batches of
 | L1 | `C/task_host/exec/launch.rs:61` (`PlanLimitsState::load`), `:1504-1539` (`poll_worker_plan_limits`, saves to `services().state_root()`), `C/task_host/exec/runs.rs:622` (`policy()` reads the file), `A/task_executor.rs:340,390` | core, run by the agent | Agent reads and writes desktop `plan-limits.json` | Agent root (R/F/L activation) |
 | L2 | `S/task_host.rs:1006-1007` (state exists only when `!task_read_only`), `S/task_host_launch.rs:2034-2139` (`save_live_plan_limits`, `update_live_plan_limits`) | GPUI | Shipped GPUI is always read-only (`S/task_host_mirror.rs:28-33`; takeover is `cfg(test)`, `:481-493`), so this is dead | Deleted (slice 7) |
 | L3 | `S/lib.rs:5948-6000` → `HostAction.SetRoutingPin` (`A/task_executor.rs:443-450`). The local fixture path is `S/task_host_launch.rs:2111-2119` (`routing_pin_changed`) | GPUI and agent | Round 6 ships the agent routing pin route | Slice 2 uses that call |
-| L4 | `S/lib.rs:5937-5946` (`refresh_usage_limits` reads desktop `plan-limits.json`), `S/lib.rs:5855-5881` (Codex limits read from provider rollouts), `S/task_host.rs:1383-1393,2615` (MCP `plan_limits` effect, dead) | GPUI | Direct file read | **Slice 2:** `GetPlanLimits` snapshot. The Codex rollout read moves with Stage 7 provider parsing (O6). Slice 7 deletes the dead effect |
+| L4 | `S/lib.rs:5937-5946` (`refresh_usage_limits` reads desktop `plan-limits.json`), `S/lib.rs:5855-5881` (Codex limits read from provider rollouts), `S/task_host.rs:1383-1393,2615` (MCP `plan_limits` effect, dead) | GPUI | Direct file read | **Slice 2:** `GetPlanLimits` snapshot. Slice 7 uses the agent's existing Codex readings and deletes the desktop rollout reader and dead MCP effect. Provider parsing moves in Stage 7 (O6) |
 | L5 | `src/main.rs:9105` (`save_plan_limits`) | Iced | Writer | Historical. Fenced |
 
 ### 1.4 Delivery: auto-tell, task results, pane delivery and phone
@@ -934,14 +934,45 @@ Tests:
 - `q_fence_waits_for_results`: an outstanding `PaneDeliveryResult` within
   10 s is recorded, and a later one is refused.
 
-**7. Deletions and guard (needs 1(d)).** This slice only deletes code and
-adds the guard. No reads move here; slice 2 moved them.
+**7. Deletions and guard (needs 1(d)).** Retire the desktop implementations
+after the agent reads from slice 2 are in use. Add a guard for the shipped
+client.
+
+During the deletion pass, the old credential event exposed two independent
+inputs. The per-link browser caller generation belongs in `ReplayDone`, and
+updates to the task-host startup error stay on the same local-owner stream.
+Neither event needs a service endpoint or secret. Older agents' events can
+still supply the caller generation to the decoder, which drops the credentials.
+
+Live desktop terminal launches used the browser token from the old event.
+The managed launch request carries an additive browser integration flag. Only
+the local macOS owner can set it. The owning agent supplies browser credentials
+to the child environment and restricts attaching to that PTY to the local owner.
+It uses the existing per-terminal caller identity and browser admission checks.
+The turn-snapshot maintenance job also used the old facts directory to find
+historical checkouts. `ListChatFacts` now supplies those checkout paths on
+request over its existing local-owner gate. GPUI retains its snapshot cleanup
+cadence and passes the existing workspace plus recorded checkout paths to the
+maintenance job without opening the facts directory.
 
 - **GPUI deletes** P5's mirror code, P6, P8, F4's fallback, F5, F6's file
   read, L2, L4's file read and the dead MCP effect, D5, and B6.
 - **The agent** stops the `TaskMcp` event and deletes the `cfg(test)`
   app-backend branch of the proxy.
-- The deleted GPUI tests move to agent fixtures.
+- Exercise ownership in agent tests. GPUI fixtures use agent RPCs or
+  synthetic RPC responses for client behavior.
+
+**Plain Preview (coordinator 12-16).** With no Live owner, saved chat facts,
+pull requests, merge plans and plan limits show **Not available in Preview
+without the agent**. Remove the historical desktop readers. The isolated
+Preview task child stays on scratch data. There is no seed projection or
+new read path for these services.
+
+**Browser install (coordinator 12-16, #511).** Preserve inherited Chrome and
+complete shutdown even if the browser profile is still held. The catalog
+backup skips a live profile and GPUI has no lifetime browser gate. Handoff B
+leaves browser tools unavailable until the user releases the profile and
+the move can resume.
 
 **The guard** extends the 1(b) task and phone guards. It fails if the shipped
 GPUI graph contains any of these symbols:
@@ -999,8 +1030,9 @@ Tests:
 4. **Clients no longer receive task or browser MCP tokens.** Nothing in GPUI
    needs them after 1(d).
 5. **The managed browser moves** (O2), with its sign-ins and recordings. It
-   **closes once during handoff B**, and browser tools are unavailable until
-   B is active. The old path is empty.
+   stays open if inherited. Handoff B waits for the user to close it, and
+   browser tools are unavailable until B is active. The old path is empty
+   after the move.
 6. **PR updates on the wire are deltas** for new clients. Old remote Macs
    still get the full snapshot, **delayed up to 1 s** by the
    once-per-second coalescing.
@@ -1031,7 +1063,8 @@ technical; the coordinator confirms them.
    1(d).
 5. **O5 · Preview mode's task services:** an isolated Preview agent
    (slice 4).
-6. **O6 · The Usage page's Codex rollout read:** deferred to Stage 7.
+6. **O6 · Usage provider parsing:** remains in Stage 7. The Usage page
+   consumes the Stage 6 agent's existing limits snapshot.
 7. **O7 · Issue-key backup directories** go to the agent's
    `stage6-recovery/`, not active facts. Agreed.
 8. **O8:** not a decision. Scoped bind failures are part of the design (§3.1,

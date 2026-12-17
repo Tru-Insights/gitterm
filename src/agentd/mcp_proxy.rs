@@ -20,7 +20,6 @@ pub struct OwnedTasks {
 }
 #[derive(Default)]
 pub struct AppConnection {
-    pub hello: Option<TaskHostHello>,
     pub ready: bool,
     pub accepted: HashSet<String>,
     pub browser_callers: HashMap<String, u64>,
@@ -87,48 +86,15 @@ impl McpProxy {
 
 // Preserve the gRPC status code for the link RPC.
 #[allow(clippy::result_large_err)]
-pub fn validate_hello(hello: &TaskHostHello, tasks_ready: bool) -> Result<(), tonic::Status> {
-    let mirror = hello.task_mcp_url.is_empty() && hello.task_mcp_token.is_empty();
-    let browser_mirror = hello.browser_mcp_url.is_empty() && hello.browser_mcp_token.is_empty();
-    #[cfg(not(test))]
+pub fn validate_hello(hello: &TaskHostHello) -> Result<(), tonic::Status> {
+    if !hello.task_mcp_url.is_empty()
+        || !hello.task_mcp_token.is_empty()
+        || !hello.browser_mcp_url.is_empty()
+        || !hello.browser_mcp_token.is_empty()
     {
-        let _ = tasks_ready;
-        if !mirror || !browser_mirror {
-            return Err(tonic::Status::failed_precondition(
-                "Update GitTerm GPUI to use the agent-owned task and browser services",
-            ));
-        }
-    }
-    #[cfg(test)]
-    let task = (!mirror).then_some((&hello.task_mcp_url, &hello.task_mcp_token));
-    #[cfg(test)]
-    let browser = (!(browser_mirror && (mirror || tasks_ready)))
-        .then_some((&hello.browser_mcp_url, &hello.browser_mcp_token));
-    #[cfg(test)]
-    for (url, token) in task.into_iter().chain(browser) {
-        let parsed = url::Url::parse(url)
-            .map_err(|_| tonic::Status::invalid_argument("invalid MCP backend URL"))?;
-        let loopback = parsed
-            .host_str()
-            .and_then(|host| {
-                host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .ok()
-            })
-            .is_some_and(|ip| ip.is_loopback());
-        if parsed.scheme() != "http"
-            || !loopback
-            || parsed.path() != "/mcp"
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-            || token.is_empty()
-        {
-            return Err(tonic::Status::invalid_argument(
-                "MCP backend must be loopback http /mcp with a bearer token",
-            ));
-        }
+        return Err(tonic::Status::failed_precondition(
+            "Update GitTerm GPUI to use the agent-owned task and browser services",
+        ));
     }
     Ok(())
 }
@@ -186,7 +152,6 @@ async fn forward(
     } else {
         None
     };
-    #[cfg(not(test))]
     let (url, bearer) = match owned {
         Some(backend) => backend,
         None if matches!(request.uri().path(), "/tasks/mcp" | "/browser/mcp") => {
@@ -196,48 +161,6 @@ async fn forward(
             ));
         }
         None => return Ok(error(StatusCode::NOT_FOUND, "unknown MCP endpoint")),
-    };
-    #[cfg(test)]
-    let backend = if let Some(backend) = owned {
-        Some(Some(backend))
-    } else {
-        let link = app.state.lock().expect("app link poisoned");
-        if link.hello.is_some() {
-            let caller = request.uri().query().and_then(|query| {
-                url::form_urlencoded::parse(query.as_bytes())
-                    .find(|(key, _)| key == "caller")
-                    .map(|(_, value)| value.into_owned())
-            });
-            if !link.ready
-                || caller
-                    .as_ref()
-                    .is_none_or(|caller| !link.accepted.contains(caller))
-            {
-                return Ok(error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "agent link starting; caller is not acknowledged",
-                ));
-            }
-        }
-        link.hello.as_ref().map(|hello| match request.uri().path() {
-            "/tasks/mcp" => Some((hello.task_mcp_url.clone(), hello.task_mcp_token.clone())),
-            "/browser/mcp" => Some((
-                hello.browser_mcp_url.clone(),
-                hello.browser_mcp_token.clone(),
-            )),
-            _ => None,
-        })
-    };
-    #[cfg(test)]
-    let (url, bearer) = match backend {
-        None => {
-            return Ok(error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("GitTerm app is closed on {machine}"),
-            ))
-        }
-        Some(None) => return Ok(error(StatusCode::NOT_FOUND, "unknown MCP endpoint")),
-        Some(Some(backend)) => backend,
     };
     let uri = match request.uri().query() {
         Some(query) => format!("{url}?{query}"),
@@ -278,20 +201,9 @@ async fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn hello(url: &str) -> TaskHostHello {
-        TaskHostHello {
-            task_mcp_url: url.into(),
-            task_mcp_token: "backend-secret".into(),
-            browser_mcp_url: url.into(),
-            browser_mcp_token: "backend-secret".into(),
-            ..Default::default()
-        }
-    }
 
     #[tokio::test]
-    async fn forwards_methods_bearer_caller_and_session_id_and_closed_error() {
+    async fn forwards_browser_methods_bearer_caller_and_session_id_without_an_app() {
         let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", backend.local_addr().unwrap());
         backend.set_nonblocking(true).unwrap();
@@ -311,18 +223,10 @@ mod tests {
             },
         )));
         let app = Arc::new(AppLink::default());
-        {
-            let mut link = app.state.lock().unwrap();
-            link.hello = Some(hello(&url));
-            link.ready = true;
-            link.accepted.insert("chat/uid".into());
-        }
+        *app.browser.lock().unwrap() = Some((url, "backend-secret".into()));
         let proxy = McpProxy::start("fixture-mac".into(), app.clone()).unwrap();
         let client = Client::new();
         for (route, method) in [
-            ("tasks", Method::POST),
-            ("tasks", Method::GET),
-            ("tasks", Method::DELETE),
             ("browser", Method::POST),
             ("browser", Method::GET),
             ("browser", Method::DELETE),
@@ -345,12 +249,12 @@ mod tests {
                 method.as_str()
             );
         }
-        *app.state.lock().unwrap() = AppConnection::default();
+        *app.browser.lock().unwrap() = None;
         let response = client
             .request(
                 Request::builder()
                     .method(Method::POST)
-                    .uri(format!("{}/tasks/mcp", proxy.endpoint))
+                    .uri(format!("{}/browser/mcp", proxy.endpoint))
                     .header("authorization", format!("Bearer {}", proxy.token))
                     .body(Body::empty())
                     .unwrap(),
@@ -361,201 +265,36 @@ mod tests {
         assert!(
             String::from_utf8(hyper::body::to_bytes(response).await.unwrap().to_vec())
                 .unwrap()
-                .contains("GitTerm app is closed on fixture-mac")
+                .contains("The agent MCP service is unavailable")
         );
         task.abort();
     }
 
-    #[tokio::test]
-    async fn proxy_fences_unready_and_unacknowledged_callers() {
-        let app = Arc::new(AppLink::default());
-        app.state.lock().unwrap().hello = Some(hello("http://127.0.0.1:1/mcp"));
-        let proxy = McpProxy::start("fixture".into(), app.clone()).unwrap();
-        let request = || {
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("{}/tasks/mcp?caller=uid", proxy.endpoint))
-                .header("authorization", format!("Bearer {}", proxy.token))
-                .body(Body::empty())
-                .unwrap()
-        };
-        let client = Client::new();
-        for ready in [false, true] {
-            app.state.lock().unwrap().ready = ready;
-            let response = client.request(request()).await.unwrap();
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert!(
-                String::from_utf8(hyper::body::to_bytes(response).await.unwrap().to_vec())
-                    .unwrap()
-                    .contains("agent link starting")
+    #[test]
+    fn legacy_backend_forwarding_rejected() {
+        assert!(validate_hello(&TaskHostHello::default()).is_ok());
+        for hello in [
+            TaskHostHello {
+                task_mcp_url: "http://127.0.0.1:1/mcp".into(),
+                ..Default::default()
+            },
+            TaskHostHello {
+                task_mcp_token: "fixture".into(),
+                ..Default::default()
+            },
+            TaskHostHello {
+                browser_mcp_url: "http://127.0.0.1:2/mcp".into(),
+                ..Default::default()
+            },
+            TaskHostHello {
+                browser_mcp_token: "fixture".into(),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                validate_hello(&hello).unwrap_err().code(),
+                tonic::Code::FailedPrecondition
             );
         }
-        app.state.lock().unwrap().accepted.insert("uid".into());
-        // Now the same call reaches the intentionally unavailable backend.
-        assert_eq!(
-            client.request(request()).await.unwrap().status(),
-            StatusCode::BAD_GATEWAY
-        );
-    }
-
-    #[test]
-    fn rejects_non_loopback_backend_and_credential_in_url() {
-        for url in [
-            "http://example.com/mcp",
-            "https://127.0.0.1/mcp",
-            "http://user@127.0.0.1/mcp",
-            "http://127.0.0.1/mcp?caller=x",
-        ] {
-            assert!(validate_hello(&hello(url), false).is_err());
-        }
-        assert!(validate_hello(&hello("http://127.0.0.1:123/mcp"), false).is_ok());
-    }
-
-    #[test]
-    fn mirror_hello_accepts_a_pending_owner_and_rejects_partial_endpoints() {
-        let mut mirror = hello("http://127.0.0.1:123/mcp");
-        mirror.task_mcp_url.clear();
-        mirror.task_mcp_token.clear();
-        assert!(validate_hello(&mirror, true).is_ok());
-        mirror.browser_mcp_token.clear();
-        assert!(validate_hello(&mirror, true).is_err());
-        mirror.browser_mcp_url.clear();
-        assert!(validate_hello(&mirror, false).is_ok());
-        assert!(validate_hello(&mirror, true).is_ok());
-        let mut browserless = hello("http://127.0.0.1:123/mcp");
-        browserless.browser_mcp_url.clear();
-        browserless.browser_mcp_token.clear();
-        assert!(validate_hello(&browserless, false).is_err());
-        let mut half = hello("http://127.0.0.1:123/mcp");
-        half.task_mcp_token.clear();
-        assert!(validate_hello(&half, true).is_err());
-    }
-
-    fn task_backend() -> (
-        gitterm_core::task_mcp::TaskMcpConnection,
-        tokio::task::JoinHandle<Result<(), String>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let (commands, mut requests) = gitterm_core::task_commands::runtime::command_channel();
-        let (connection, server) = gitterm_core::task_mcp::prepare_on(
-            gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
-            "backend-secret".into(),
-            commands,
-            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
-            "spike",
-        )
-        .unwrap();
-        let bridge = tokio::spawn(async move {
-            while let Some(request) = requests.recv().await {
-                request
-                    .reply
-                    .send(Ok(json!({"tasks":[], "spike":"backend reached"})));
-            }
-        });
-        (connection, tokio::spawn(server.run()), bridge)
-    }
-
-    /// Explicit real-client spike, never part of the ordinary test gate.
-    #[tokio::test]
-    #[ignore = "runs a real Claude client against disposable app task MCP servers"]
-    async fn claude_backend_restart_spike() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let cwd = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppLink::default());
-        let (connection, server, bridge) = task_backend();
-        {
-            let mut link = app.state.lock().unwrap();
-            link.hello = Some(hello(connection.endpoint()));
-            link.ready = true;
-            link.accepted.insert("spike".into());
-        }
-        let proxy = McpProxy::start("spike".into(), app.clone()).unwrap();
-        let config = json!({"mcpServers":{"gitterm_tasks":{"type":"http","url":format!("{}/tasks/mcp?caller=spike",proxy.endpoint),"headers":{"Authorization":"Bearer ${GITTERM_V6_AGENT_MCP_TOKEN}"}}}});
-        let mut child = tokio::process::Command::new(
-            gitterm_core::harness::local_launch::resolve_claude_program().unwrap(),
-        )
-        .args([
-            "-p",
-            "--verbose",
-            "--output-format",
-            "stream-json",
-            "--input-format",
-            "stream-json",
-            "--model",
-            "haiku",
-            "--strict-mcp-config",
-            "--no-chrome",
-            "--allowedTools=mcp__gitterm_tasks__task_list",
-        ])
-        .arg(format!("--mcp-config={config}"))
-        .env("GITTERM_V6_AGENT_MCP_TOKEN", &proxy.token)
-        .env_remove("CLAUDECODE")
-        .current_dir(cwd.path())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        async fn turn(
-            input: &mut tokio::process::ChildStdin,
-            lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-        ) -> Vec<serde_json::Value> {
-            let prompt = json!({"type":"user","message":{"role":"user","content":"Call the gitterm_tasks task_list tool exactly once with {}. Do not use any other tools. Report the returned spike field."}});
-            input
-                .write_all(format!("{prompt}\n").as_bytes())
-                .await
-                .unwrap();
-            let mut frames = Vec::new();
-            loop {
-                let line =
-                    tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line())
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .expect("Claude exited before result");
-                if let Ok(frame) = serde_json::from_str::<serde_json::Value>(&line) {
-                    let done = frame["type"] == "result";
-                    frames.push(frame);
-                    if done {
-                        return frames;
-                    }
-                }
-            }
-        }
-        let first = turn(&mut input, &mut lines).await;
-        assert!(
-            first
-                .iter()
-                .any(|v| v.to_string().contains("backend reached")),
-            "first tool did not reach backend"
-        );
-        drop(connection);
-        server.abort();
-        bridge.abort();
-        let (connection, server, bridge) = task_backend();
-        {
-            let mut link = app.state.lock().unwrap();
-            link.hello = Some(hello(connection.endpoint()));
-            link.ready = true;
-            link.accepted.insert("spike".into());
-        }
-        let second = turn(&mut input, &mut lines).await;
-        let recovered = second
-            .iter()
-            .any(|v| v.to_string().contains("backend reached") && v["type"] == "user");
-        println!("Claude MCP backend restart recovered via passthrough: {recovered}");
-        for frame in second {
-            if frame["type"] == "user" || frame["type"] == "result" {
-                println!("{frame}");
-            }
-        }
-        drop(input);
-        child.kill().await.unwrap();
-        drop(connection);
-        server.abort();
-        bridge.abort();
     }
 }

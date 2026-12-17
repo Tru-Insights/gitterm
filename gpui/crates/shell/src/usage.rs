@@ -1,8 +1,7 @@
 //! Iced's Usage dashboard over host-owned data. No paths are discovered and no
 //! files are written here. The host runs core `usage::scan_usage_in` off-thread
 //! with explicit UsageSources, local date/timezone and configured Pricing, then
-//! replaces this input. Plan limits come from `PlanLimitsFile::load` at the
-//! host's explicit config path and subsequent local limit observations.
+//! replaces this input. Plan limits come from the local agent.
 //! Subscribe to UsageIntent: SelectWindow/Refresh request scans; filters and
 //! chart mode update locally; PinChanged goes to the host's existing limits
 //! authority. The host preserves its latest report while a scan is running.
@@ -56,6 +55,7 @@ pub struct UsageInput {
     pub error: Option<String>,
     pub pin_saving: bool,
     pub pin_error: Option<String>,
+    pub limits_unavailable: bool,
     pub plan_limits: PlanLimitsFile,
     pub now: i64,
 }
@@ -72,6 +72,7 @@ impl Default for UsageInput {
             error: None,
             pin_saving: false,
             pin_error: None,
+            limits_unavailable: false,
             plan_limits: PlanLimitsFile::default(),
             now: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -193,47 +194,51 @@ impl UsagePage {
             lines.push(format!("Usage scan failed: {error}"));
         }
         lines.push("Plan limits".into());
-        lines.extend(self.pin_status().map(str::to_owned));
-        lines.push(routing_reason(i));
-        for snapshot in i.plan_limits.usage_snapshot(i.now) {
-            lines.push(snapshot.provider.label().into());
-            if let Some(freshness) = &snapshot.freshness {
-                lines.push(freshness.clone());
-            }
-            lines.push(snapshot.weekly_status.clone());
-            if let Some(reading) = i.plan_limits.get(snapshot.provider) {
-                lines.extend(reading.active_alerts(i.now).iter().map(|a| a.text()));
-                for window in snapshot.windows {
-                    lines.push(format!(
-                        "{} · {} · {}",
-                        window.label, window.figure, window.reset
-                    ));
-                    if window.daily.is_some() {
-                        lines.push("by day".into());
-                    }
+        if i.limits_unavailable {
+            lines.push(crate::workspace_config::PREVIEW_AGENT_UNAVAILABLE.into());
+        } else {
+            lines.extend(self.pin_status().map(str::to_owned));
+            lines.push(routing_reason(i));
+            for snapshot in i.plan_limits.usage_snapshot(i.now) {
+                lines.push(snapshot.provider.label().into());
+                if let Some(freshness) = &snapshot.freshness {
+                    lines.push(freshness.clone());
                 }
-            } else {
-                lines.push(empty_limits(snapshot.provider).into());
+                lines.push(snapshot.weekly_status.clone());
+                if let Some(reading) = i.plan_limits.get(snapshot.provider) {
+                    lines.extend(reading.active_alerts(i.now).iter().map(|a| a.text()));
+                    for window in snapshot.windows {
+                        lines.push(format!(
+                            "{} · {} · {}",
+                            window.label, window.figure, window.reset
+                        ));
+                        if window.daily.is_some() {
+                            lines.push("by day".into());
+                        }
+                    }
+                } else {
+                    lines.push(empty_limits(snapshot.provider).into());
+                }
+                if pin_overridden(i, snapshot.provider) {
+                    lines.push(PIN_OVERRIDDEN.into());
+                }
+                lines.push(format!("Send work to {} until", snapshot.provider.label()));
+                lines.extend(["1h".into(), "4h".into(), "24h".into()]);
+                if let Some(pin) = reset_pin(i, snapshot.provider) {
+                    lines.push(format!("Send work to {} until reset", pin.provider.label()));
+                }
+                if i.plan_limits
+                    .pin
+                    .as_ref()
+                    .is_some_and(|pin| pin.provider == snapshot.provider)
+                {
+                    lines.push("clear".into());
+                }
+                if let Some(facts) = plan_facts(i, snapshot.provider) {
+                    lines.push(facts);
+                }
+                lines.push(limit_source(snapshot.provider).into());
             }
-            if pin_overridden(i, snapshot.provider) {
-                lines.push(PIN_OVERRIDDEN.into());
-            }
-            lines.push(format!("Send work to {} until", snapshot.provider.label()));
-            lines.extend(["1h".into(), "4h".into(), "24h".into()]);
-            if let Some(pin) = reset_pin(i, snapshot.provider) {
-                lines.push(format!("Send work to {} until reset", pin.provider.label()));
-            }
-            if i.plan_limits
-                .pin
-                .as_ref()
-                .is_some_and(|pin| pin.provider == snapshot.provider)
-            {
-                lines.push("clear".into());
-            }
-            if let Some(facts) = plan_facts(i, snapshot.provider) {
-                lines.push(facts);
-            }
-            lines.push(limit_source(snapshot.provider).into());
         }
         let Some(report) = &i.report else {
             lines.push("Reading transcripts…".into());
@@ -559,22 +564,26 @@ impl Render for UsagePage {
                     .child(format!("Usage scan failed: {error}")),
             );
         }
-        let mut limits = row().gap(px(12.)).items_start();
-        for snapshot in i.plan_limits.usage_snapshot(i.now) {
-            limits = limits.child(self.limits_block(snapshot, cx));
-        }
-        body = body.child(
-            column()
-                .gap(px(8.))
-                .child(div().text_size(px(font)).child("Plan limits"))
+        let limits_section = column()
+            .gap(px(8.))
+            .child(div().text_size(px(font)).child("Plan limits"));
+        let limits_section = if i.limits_unavailable {
+            limits_section.child(crate::workspace_config::PREVIEW_AGENT_UNAVAILABLE)
+        } else {
+            let mut limits = row().gap(px(12.)).items_start();
+            for snapshot in i.plan_limits.usage_snapshot(i.now) {
+                limits = limits.child(self.limits_block(snapshot, cx));
+            }
+            limits_section
                 .children(self.pin_status().map(|status| {
                     div()
                         .text_color(rgb(if i.pin_saving { p.subtext0 } else { p.red }))
                         .child(status.to_owned())
                 }))
                 .child(div().text_color(rgb(p.subtext0)).child(routing_reason(i)))
-                .child(limits),
-        );
+                .child(limits)
+        };
+        body = body.child(limits_section);
         let Some(report) = &i.report else {
             return body.child(
                 div()

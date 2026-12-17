@@ -1,6 +1,6 @@
 //! Agent registrations are link-scoped authority; delivery reservations outlive a link.
 use super::*;
-use crate::local_agent::{Command, Connection, Deliver, Event, Hello, LocalAgentLink};
+use crate::local_agent::{Command, Connection, Deliver, Event, LocalAgentLink};
 use gitterm_core::task_host::{DeliveryChat, DeliveryCompletion, DeliveryReceipt, Submission};
 use gitterm_core::tasks::{AgentDelivery, AgentDeliveryRecipient};
 use std::collections::HashMap;
@@ -88,17 +88,8 @@ impl TaskHostOwner {
         if !self.is_live() || crate::safe_mode::active(cx) {
             return None;
         }
-        let servers = self.servers.as_ref()?;
-        let task_mcp = servers.task_mcp.as_ref()?;
-        let browser = servers.browser.as_ref()?;
-        let hello = Hello {
-            task_mcp_url: task_mcp.endpoint().into(),
-            task_mcp_token: task_mcp.terminal_environment(None)[1].1.clone(),
-            browser_mcp_url: browser.endpoint().into(),
-            browser_mcp_token: browser.terminal_environment(None)[1].1.clone(),
-            app_pid: std::process::id(),
-            app_version: SERVER_VERSION.into(),
-        };
+        self.servers.as_ref()?;
+        let hello = super::mirror::hello();
         Some(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
             let mut backoff = Duration::from_secs(1);
             loop {
@@ -252,6 +243,20 @@ impl TaskHostOwner {
         // Unknown delivery outcomes retain both UUID and core reservation.
     }
 
+    fn apply_task_host_error(&mut self, cause: &str, cx: &mut Context<Self>) {
+        let next = super::mirror::startup_failure(cause);
+        if self.agent_task_failure == next {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.agent_task_failure, next.clone());
+        if let Some(failure) = next {
+            self.raise(failure, cx);
+        } else if self.notice == previous {
+            self.notice = None;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn agent_event(&mut self, generation: u64, event: Event, cx: &mut Context<Self>) {
         if generation != self.agent.generation
             || !self
@@ -376,35 +381,26 @@ impl TaskHostOwner {
                 }
                 return;
             }
-            Event::TaskMcp {
-                url,
-                token,
-                browser_url,
-                browser_token,
-                link_generation,
-            } => {
+            Event::LegacyLinkGeneration(link_generation) => {
                 if let Some(mirror) = &mut self.mirror {
-                    let connections =
-                        TaskMcpConnection::from_local_owner(url, token).and_then(|task| {
-                            BrowserMcpEndpoint::from_local_owner(browser_url, browser_token)
-                                .map(|browser| (task, browser))
-                        });
-                    match connections {
-                        Ok((task, browser)) => {
-                            self.agent_task_failure = None;
-                            mirror.mcp = Some(task);
-                            mirror.browser = Some(browser);
-                            mirror.link_generation = link_generation;
-                        }
-                        Err(error) => self.raise(error, cx),
-                    }
+                    mirror.link_generation = link_generation;
+                    mirror.mcp_ready = true;
                 }
                 return;
             }
-            Event::ReplayDone { task_host_error } => {
-                if let Some(failure) = super::mirror::startup_failure(&task_host_error) {
-                    self.agent_task_failure = Some(failure.clone());
-                    self.raise(failure, cx);
+            Event::TaskHostErrorChanged(error) => {
+                self.apply_task_host_error(&error, cx);
+                return;
+            }
+            Event::ReplayDone {
+                task_host_error,
+                link_generation,
+            } => {
+                self.apply_task_host_error(&task_host_error, cx);
+                if let Some(mirror) = &mut self.mirror
+                    && !link_generation.is_empty()
+                {
+                    mirror.link_generation = link_generation;
                 }
                 if self.agent.ready {
                     return;
@@ -445,8 +441,8 @@ impl TaskHostOwner {
             Event::State {
                 session_uid,
                 busy,
-                turn_ended,
-                rate_limit_json,
+                turn_ended: _,
+                rate_limit_json: _,
                 acp_awaiting_input,
                 acp_attention,
             } => {
@@ -466,19 +462,6 @@ impl TaskHostOwner {
                     return;
                 };
                 registration.busy = busy;
-                let tab_id = registration.chat.tab_id;
-                if let Some(json) = rate_limit_json {
-                    match serde_json::from_str::<gitterm_core::chat::types::RateLimitReading>(&json)
-                    {
-                        Ok(reading) => self.observe_claude_rate_limit(&reading, cx),
-                        Err(error) => {
-                            eprintln!("[local-agent] invalid rate-limit reading: {error}")
-                        }
-                    }
-                }
-                if turn_ended {
-                    self.chat_turn_ended(tab_id, cx);
-                }
             }
             Event::DeliveryResult { id, status, detail } => {
                 if !self.agent.linked() {
@@ -681,11 +664,6 @@ impl TaskHostOwner {
     }
 
     fn register_agent_delivery_target(&mut self, submission: &Submission, cx: &mut App) -> bool {
-        // Fixture hooks stand in for the actual write and its receipt.
-        #[cfg(test)]
-        if self.submit_hook.is_some() {
-            return false;
-        }
         let Some(pane) = delivery::chat_pane(submission.tab_id, cx) else {
             return false;
         };
@@ -724,8 +702,8 @@ impl TaskHostOwner {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_pending_agent_open(&self, uid: &str) -> bool {
-        self.agent.pending_opens.contains_key(uid)
+    pub(crate) fn test_agent_conversation(&self, uid: &str) -> Option<String> {
+        self.agent.registrations.get(uid)?.chat.conversation.clone()
     }
 
     pub(crate) fn agent_delivery_open_failed(&mut self, uid: &str) {
@@ -781,24 +759,6 @@ impl TaskHostOwner {
 
 #[cfg(test)]
 impl TaskHostOwner {
-    pub(crate) fn test_restart_agent_delivery(
-        &mut self,
-        sender: TaskControlSender,
-        cx: &mut Context<Self>,
-    ) {
-        self.agent_disconnected(cx);
-        let services = self.host.services().clone();
-        let store = TaskStore::load(self.host.store().as_ref().unwrap().path()).unwrap();
-        self.host = TaskHost::new(
-            Some(store),
-            services.clone(),
-            sender,
-            services.state_root(),
-            services.state_root(),
-        );
-        self.agent = AgentHost::recover(&self.host).unwrap();
-    }
-
     pub(crate) fn test_caller_admission(
         &self,
         uid: &str,
@@ -806,12 +766,6 @@ impl TaskHostOwner {
         cx: &App,
     ) -> std::result::Result<u64, String> {
         self.caller_admission(uid, expected, cx)
-    }
-
-    pub(crate) fn test_agent_limits(&mut self, root: &Path) {
-        // Observer persistence must stay in the synthetic writable test root.
-        self.iced_config = root.to_path_buf();
-        self.plan_limits = Some(gitterm_core::limits::PlanLimitsState::load(root));
     }
 
     pub(crate) fn test_replace_agent_link(
@@ -822,12 +776,5 @@ impl TaskHostOwner {
         self._agent_link = None;
         self.agent_disconnected(cx);
         self._agent_link = self.start_agent_link(link, cx);
-    }
-}
-
-#[cfg(test)]
-impl TaskHostOwner {
-    pub(crate) fn test_mirror_event(&mut self, event: Event, cx: &mut Context<Self>) {
-        self.agent_event(self.agent.generation, event, cx);
     }
 }

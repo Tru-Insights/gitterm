@@ -126,16 +126,12 @@ pub enum Event {
     },
     ReplayDone {
         task_host_error: String,
-    },
-    TaskRecoveryNotice(String),
-    /// The agent owns tasks: pane chats use this task MCP endpoint + bearer.
-    TaskMcp {
-        url: String,
-        token: String,
-        browser_url: String,
-        browser_token: String,
         link_generation: String,
     },
+    TaskRecoveryNotice(String),
+    TaskHostErrorChanged(String),
+    /// Older agents carry the browser caller generation in the retired event.
+    LegacyLinkGeneration(String),
     DeliverToPane(DeliverToPane),
     Registered {
         session_uid: String,
@@ -288,15 +284,11 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
         Message::DeliverToPane(delivery) => Event::DeliverToPane(delivery),
         Message::ReplayDone(m) => Event::ReplayDone {
             task_host_error: m.task_host_error,
-        },
-        Message::TaskRecoveryNotice(notice) => Event::TaskRecoveryNotice(notice),
-        Message::TaskMcp(m) => Event::TaskMcp {
-            url: m.url,
-            token: m.token,
-            browser_url: m.browser_url,
-            browser_token: m.browser_token,
             link_generation: m.link_generation,
         },
+        Message::TaskRecoveryNotice(notice) => Event::TaskRecoveryNotice(notice),
+        Message::TaskHostErrorChanged(error) => Event::TaskHostErrorChanged(error),
+        Message::TaskMcp(m) => Event::LegacyLinkGeneration(m.link_generation),
         Message::ChatRegistered(r) => Event::Registered {
             session_uid: r.session_uid,
             agent_chat_id: r.agent_chat_id,
@@ -356,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn task_mcp_browser_endpoint_roundtrips_through_client_codec() {
+    fn client_codec_discards_legacy_mcp_credentials() {
         use prost::Message;
         let event = wire::TaskHostEvent {
             message: Some(wire::task_host_event::Message::TaskMcp(wire::TaskMcp {
@@ -369,13 +361,7 @@ mod tests {
         };
         assert_eq!(
             decode(wire::TaskHostEvent::decode(event.encode_to_vec().as_slice()).unwrap()),
-            Some(Event::TaskMcp {
-                url: "http://127.0.0.1:1/mcp".into(),
-                token: "task-fixture".into(),
-                browser_url: "http://127.0.0.1:2/mcp".into(),
-                browser_token: "browser-fixture".into(),
-                link_generation: "link-fixture".into(),
-            })
+            Some(Event::LegacyLinkGeneration("link-fixture".into()))
         );
     }
 

@@ -1108,7 +1108,10 @@ impl GitTermAgent for GitTermAgentService {
                 "ListChatFacts requires local owner token",
             ));
         }
-        let ids = request.into_inner().chat_ids;
+        let super::protocol::v6::ListChatFactsRequest {
+            chat_ids: ids,
+            include_snapshot_checkouts,
+        } = request.into_inner();
         if ids.len() > 500 {
             return Err(Status::invalid_argument(
                 "ListChatFacts accepts at most 500 chat IDs",
@@ -1160,7 +1163,28 @@ impl GitTermAgent for GitTermAgentService {
         .await
         .map_err(|error| Status::internal(format!("read chat facts: {error}")))?
         .map_err(Status::internal)?;
-        Ok(Response::new(ListChatFactsResponse { facts }))
+        let snapshot_checkouts = if include_snapshot_checkouts {
+            let (dirs, errors) = gitterm_core::turn_snapshots::recorded_snapshot_checkouts(&dir)
+                .await
+                .map_err(Status::internal)?;
+            for error in errors {
+                eprintln!("[turns] {error}");
+            }
+            dirs.into_iter()
+                .map(|path| {
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|path| format!("Snapshot checkout path is not UTF-8: {path:?}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Status::internal)?
+        } else {
+            Vec::new()
+        };
+        Ok(Response::new(ListChatFactsResponse {
+            facts,
+            snapshot_checkouts,
+        }))
     }
 
     type TaskHostLinkStream = tokio_stream::wrappers::UnboundedReceiverStream<
@@ -1719,6 +1743,21 @@ impl GitTermAgent for GitTermAgentService {
                 "This host does not support the workspace catalog",
             ));
         }
+        let local_browser = if request.get_ref().local_browser {
+            if !cfg!(target_os = "macos") || !self.is_local(&request) {
+                return Err(Status::permission_denied(
+                    "Terminal browser integration requires the local desktop owner",
+                ));
+            }
+            if request.get_ref().terminal_uid.is_empty() {
+                return Err(Status::invalid_argument(
+                    "Local browser integration requires a managed terminal UID",
+                ));
+            }
+            self.local.as_ref().map(|(local, _)| local.clone())
+        } else {
+            None
+        };
         let mut request = request.into_inner();
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
@@ -1759,6 +1798,7 @@ impl GitTermAgent for GitTermAgentService {
                 request,
                 catalog_workspace,
                 home.as_deref(),
+                local_browser.as_deref(),
                 || {
                     let root = match &desktop_root {
                         Some(root) => root.as_path(),
@@ -1807,6 +1847,7 @@ impl GitTermAgent for GitTermAgentService {
     ) -> Result<Response<Self::AttachTerminalStream>, Status> {
         use tokio_stream::StreamExt;
 
+        let local = self.is_local(&request);
         let mut input = request.into_inner();
 
         let first = input
@@ -1833,6 +1874,11 @@ impl GitTermAgent for GitTermAgentService {
                 Status::not_found(error)
             }
         })?;
+        if session.local_only() && !local {
+            return Err(Status::permission_denied(
+                "This desktop terminal requires the local owner token",
+            ));
+        }
         let handle = session.clone();
         let handles = tokio::task::spawn_blocking(move || {
             if let Some(expected) = &attach.expected_launch {
@@ -2833,6 +2879,7 @@ fn start_terminal_request<Lease>(
     request: StartSessionRequest,
     catalog_workspace: bool,
     home: Option<&Path>,
+    local_browser: Option<&super::local_host::LocalHost>,
     probe: impl FnOnce() -> Result<Option<Lease>, String>,
 ) -> Result<Session, String> {
     use gitterm_core::remote::launch::{ICED_PROBE_ERROR_NOTICE, ICED_RUNNING_NOTICE};
@@ -2866,13 +2913,19 @@ fn start_terminal_request<Lease>(
         cols: request.cols.min(u16::MAX as u32) as u16,
         rows: request.rows.min(u16::MAX as u32) as u16,
         adopt_codex_session_id: request.adopt_codex_session_id,
+        local_browser: request.local_browser,
     };
     let info = if !request.terminal_uid.is_empty() {
+        let browser_env = local_browser
+            .map(|local| local.browser_terminal_environment(&request.terminal_uid))
+            .transpose()?
+            .flatten();
         sessions.start_managed_terminal(
             request.workspace_id,
             launch,
             &request.terminal_uid,
             catalog_workspace,
+            browser_env,
         )
     } else if catalog_workspace {
         sessions.start_catalog_terminal(request.workspace_id, launch)
@@ -3897,6 +3950,20 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn stage6_terminal_browser_integration_requires_local_owner() {
+        let service = GitTermAgentService::new("fixture".into());
+        let status = service
+            .start_session(Request::new(StartSessionRequest {
+                terminal_uid: "pty-fixture".into(),
+                local_browser: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    }
+
     #[cfg(unix)]
     #[test]
     fn saved_codex_checks_each_launch_and_returns_read_only_history_when_blocked() {
@@ -3928,9 +3995,14 @@ mod tests {
             ..Default::default()
         };
         let start = |terminal_uid| {
-            start_terminal_request(&manager, request(terminal_uid), false, Some(root), || {
-                StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string())
-            })
+            start_terminal_request(
+                &manager,
+                request(terminal_uid),
+                false,
+                Some(root),
+                None,
+                || StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string()),
+            )
             .unwrap()
         };
         let adopted = start("first");
@@ -3947,10 +4019,11 @@ mod tests {
         assert_eq!(manager.list_sessions("ws").len(), 1);
         assert_eq!(start("second").session_id, "term-second");
 
-        let error = start_terminal_request(&manager, request("third"), false, Some(root), || {
-            Err::<Option<StateLock>, _>("fixture probe error".into())
-        })
-        .unwrap();
+        let error =
+            start_terminal_request(&manager, request("third"), false, Some(root), None, || {
+                Err::<Option<StateLock>, _>("fixture probe error".into())
+            })
+            .unwrap();
         assert!(error.session_id.is_empty());
         let read_only = error.read_only.unwrap();
         assert_eq!(read_only.notice, ICED_PROBE_ERROR_NOTICE);
@@ -4117,10 +4190,6 @@ mod tests {
         let mut client = GitTermAgentClient::new(channel);
         let hello = TaskHostRequest {
             message: Some(task_host_request::Message::Hello(TaskHostHello {
-                task_mcp_url: "http://127.0.0.1:1/mcp".into(),
-                task_mcp_token: "tasks".into(),
-                browser_mcp_url: "http://127.0.0.1:2/mcp".into(),
-                browser_mcp_token: "browser".into(),
                 ..Default::default()
             })),
         };
@@ -5649,10 +5718,6 @@ mod tests {
         );
         let hello = TaskHostRequest {
             message: Some(task_host_request::Message::Hello(TaskHostHello {
-                task_mcp_url: "http://127.0.0.1:1/mcp".into(),
-                task_mcp_token: "fixture".into(),
-                browser_mcp_url: "http://127.0.0.1:2/mcp".into(),
-                browser_mcp_token: "fixture".into(),
                 ..Default::default()
             })),
         };
@@ -6387,7 +6452,10 @@ mod tests {
             (ChatBackend::Codex, "TRU-151"),
         ] {
             let path = chat_facts::facts_path(&facts_dir, provider, "same-id").unwrap();
-            std::fs::write(path, serde_json::json!({"issue_keys":[key]}).to_string()).unwrap();
+            std::fs::write(path, serde_json::json!({
+                "issue_keys": [key],
+                "checkouts": [{"dir":"/fixture/worktree","repo":"/fixture/main","edits":1,"last":"2026-12-16T00:00:00Z"}]
+            }).to_string()).unwrap();
         }
 
         let service = GitTermAgentService::new("fixture".into())
@@ -6397,9 +6465,38 @@ mod tests {
             .with_task_host(agent.path())
             .unwrap();
         let host = service.task_host().expect("isolated owner");
+        let snapshot_checkout_request = |token| {
+            phone_rpc_request(
+                ListChatFactsRequest {
+                    chat_ids: vec![],
+                    include_snapshot_checkouts: true,
+                },
+                token,
+                "127.0.0.1:1234",
+            )
+        };
+        assert_eq!(
+            service
+                .list_chat_facts(snapshot_checkout_request("remote-token"))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        let projection = service
+            .list_chat_facts(snapshot_checkout_request("own-token"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(projection.facts.is_empty());
+        assert_eq!(
+            projection.snapshot_checkouts,
+            ["/fixture/main", "/fixture/worktree"]
+        );
         let request = |token, provider: &str, id: &str, count| {
             phone_rpc_request(
                 ListChatFactsRequest {
+                    include_snapshot_checkouts: false,
                     chat_ids: vec![
                         ChatFactId {
                             provider: provider.into(),

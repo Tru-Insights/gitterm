@@ -1351,10 +1351,10 @@ impl crate::Shell {
     }
 
     fn load_iced_strip_titles(&self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
-        let Some(catalog) = self.owner.read(cx).iced_catalog() else {
+        if self.owner.read(cx).iced_catalog().is_none() {
             return;
-        };
-        let facts_source = crate::workspace_config::ChatFactsSource::resolve(&catalog.source, cx);
+        }
+        let facts_source = crate::workspace_config::ChatFactsSource::resolve(cx);
         let mut bindings = vec![];
         let mut conversations = vec![];
         for state in &self.workspaces {
@@ -2037,8 +2037,7 @@ impl crate::Shell {
         use gpui::AppContext as _;
         let target = view.read(cx).target();
         let title = view.read(cx).backend_label();
-        self._subscriptions
-            .push(crate::task_host::forward_turn_ends(&view, cx));
+
         let id = existing.unwrap_or_else(crate::SessionId::allocate);
         view.update(cx, |view, cx| view.bind_tab_context(workspace, id, cx));
         self.owner.update(cx, |owner, cx| {
@@ -3807,7 +3806,7 @@ mod tests {
             )
             .collect();
         let titles = read_iced_strip_titles(
-            &crate::workspace_config::ChatFactsSource::historical(&config),
+            &crate::workspace_config::ChatFactsSource::fixture(&config),
             Some(&home),
             &conversations,
         );

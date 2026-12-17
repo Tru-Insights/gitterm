@@ -1084,15 +1084,8 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
                 command = gitterm_core::guidelines::configure_terminal_command(&command, &g);
             }
             command = gitterm_core::harness::claude::configure_terminal_chrome(&command, false);
-            let caller = saved.session_uid.as_deref().unwrap();
-            assert_eq!(
-                spec.env["GITTERM_V6_TASK_MCP_URL"],
-                format!("{}?caller={caller}", host.task_endpoint().unwrap())
-            );
-            assert_eq!(
-                spec.env["GITTERM_V6_BROWSER_MCP_URL"],
-                format!("{}?caller={caller}", host.browser_endpoint().unwrap())
-            );
+            assert!(!spec.env.contains_key("GITTERM_V6_BROWSER_MCP_URL"));
+            assert!(!spec.env.contains_key("GITTERM_V6_BROWSER_MCP_TOKEN"));
             let mut env = std::collections::BTreeMap::from([
                 ("PLACEHOLDER_ENV".to_string(), "workspace".to_string()),
                 ("PLACEHOLDER_REPO".to_string(), "yes".to_string()),
@@ -1100,8 +1093,6 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
             for key in [
                 "GITTERM_V6_TASK_MCP_URL",
                 "GITTERM_V6_TASK_MCP_TOKEN",
-                "GITTERM_V6_BROWSER_MCP_URL",
-                "GITTERM_V6_BROWSER_MCP_TOKEN",
             ] {
                 env.insert(key.to_string(), spec.env[key].clone());
             }
@@ -1372,7 +1363,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
         .filter(|s| !s.env.contains_key("GITTERM_STARTUP_CMD"))
     {
         assert!(!spec.env["GITTERM_V6_TASK_MCP_URL"].contains("caller="));
-        assert!(spec.env["GITTERM_V6_BROWSER_MCP_URL"].contains("caller="));
+        assert!(!spec.env.contains_key("GITTERM_V6_BROWSER_MCP_URL"));
     }
     let before = specs.borrow().len();
     shell.update_in(vcx, |shell, window, cx| {

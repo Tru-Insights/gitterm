@@ -579,16 +579,42 @@ impl LocalHost {
         }
     }
 
+    pub(super) fn browser_terminal_environment(
+        &self,
+        uid: &str,
+    ) -> Result<Option<[(String, String); 2]>, String> {
+        use gitterm_browser::browser_mcp::BrowserMcpEndpoint;
+        self.app
+            .browser
+            .lock()
+            .expect("browser MCP poisoned")
+            .clone()
+            .map(|(url, token)| {
+                BrowserMcpEndpoint::from_local_owner(url, token)
+                    .map(|endpoint| endpoint.terminal_environment(Some(uid)))
+            })
+            .transpose()
+    }
+
     pub(super) fn install_browser(&self, browser: Option<(String, String)>) {
         *self.app.browser.lock().expect("browser MCP poisoned") = browser;
-        self.emit_ready_endpoints();
     }
 
     pub(super) fn set_task_host_error(&self, error: String) {
-        *self
+        let link = self.link.lock().expect("task link poisoned");
+        let mut current = self
             .task_host_error
             .lock()
-            .expect("task host status poisoned") = error;
+            .expect("task host status poisoned");
+        if *current == error {
+            return;
+        }
+        *current = error.clone();
+        if let (true, Some(sender)) = (link.replay_done, &link.sender) {
+            let _ = sender.send(Ok(TaskHostEvent {
+                message: Some(task_host_event::Message::TaskHostErrorChanged(error)),
+            }));
+        }
     }
 
     pub(super) fn set_task_recovery_notice(&self, notice: String) {
@@ -616,54 +642,6 @@ impl LocalHost {
 
     pub(super) fn install_tasks(&self, tasks: Option<super::mcp_proxy::OwnedTasks>) {
         *self.app.tasks.lock().expect("task MCP poisoned") = tasks;
-        self.emit_ready_endpoints();
-    }
-
-    fn emit_ready_endpoints(&self) {
-        let link = self.link.lock().expect("task link poisoned");
-        if link.replay_done {
-            self.send_endpoints(&link);
-        }
-    }
-
-    // Caller holds the replay gate, so readiness cannot overtake replay or be
-    // lost between the replay's endpoint read and ReplayDone.
-    fn send_endpoints(&self, link: &LinkState) {
-        let Some(sender) = &link.sender else {
-            return;
-        };
-        let tasks = self.app.tasks.lock().expect("task MCP poisoned");
-        let Some(tasks) = tasks.as_ref() else {
-            return;
-        };
-        // The desktop accepts the task/browser pair together. Defer a partial
-        // installation until both endpoints can pass its validation.
-        let Some(browser) = self
-            .app
-            .browser
-            .lock()
-            .expect("browser MCP poisoned")
-            .clone()
-        else {
-            return;
-        };
-        let _ = sender.send(Ok(TaskHostEvent {
-            message: Some(task_host_event::Message::TaskMcp(
-                super::protocol::v6::TaskMcp {
-                    url: tasks.url.clone(),
-                    token: tasks.token.clone(),
-                    browser_url: browser.0,
-                    browser_token: browser.1,
-                    link_generation: self
-                        .app
-                        .state
-                        .lock()
-                        .expect("app link poisoned")
-                        .link_generation
-                        .clone(),
-                },
-            )),
-        }));
     }
 
     pub(super) fn install_task_events(&self, sender: Option<mpsc::UnboundedSender<ChatState>>) {
@@ -1656,7 +1634,7 @@ impl LocalHost {
         hello: TaskHostHello,
         sender: LinkSender,
     ) -> Result<LinkGuard, Status> {
-        validate_hello(&hello, self.owns_tasks())?;
+        validate_hello(&hello)?;
         let mut link = self.link.lock().expect("task link poisoned");
         if link.sender.is_some() {
             return Err(Status::already_exists("another GitTerm app is linked"));
@@ -1665,7 +1643,6 @@ impl LocalHost {
             .browser_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.app.state.lock().expect("app link poisoned") = AppConnection {
-            hello: Some(hello),
             link_generation: uuid::Uuid::new_v4().to_string(),
             browser_generation,
             ..Default::default()
@@ -1709,12 +1686,18 @@ impl LocalHost {
             self.registered(&id);
         }
         let mut link = self.link.lock().expect("task link poisoned");
-        self.send_endpoints(&link);
         link.replay_done = true;
         if let Some(sender) = &link.sender {
             let _ = sender.send(Ok(TaskHostEvent {
                 message: Some(task_host_event::Message::ReplayDone(
                     super::protocol::v6::ReplayDone {
+                        link_generation: self
+                            .app
+                            .state
+                            .lock()
+                            .expect("app link poisoned")
+                            .link_generation
+                            .clone(),
                         task_host_error: self
                             .task_host_error
                             .lock()
@@ -2638,10 +2621,6 @@ mod tests {
     }
     fn hello() -> TaskHostHello {
         TaskHostHello {
-            task_mcp_url: "http://127.0.0.1:1/mcp".into(),
-            task_mcp_token: "tasks".into(),
-            browser_mcp_url: "http://127.0.0.1:2/mcp".into(),
-            browser_mcp_token: "browser".into(),
             ..Default::default()
         }
     }
@@ -4101,7 +4080,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owning_agent_accepts_mirror_hello_and_sends_task_mcp_before_replay_done() {
+    async fn stage6_owning_agent_replays_without_publishing_credentials() {
         struct NoCallers;
         impl gitterm_core::task_host::exec::CallerFacts for NoCallers {
             fn caller(&self, uid: &str) -> Result<gitterm_core::delegation_state::Caller, String> {
@@ -4132,24 +4111,21 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let _guard = host.register(mirror, tx).unwrap();
         host.snapshot();
-        match rx.recv().await.unwrap().unwrap().message {
-            Some(task_host_event::Message::TaskMcp(m)) => {
-                assert_eq!(m.url, "http://127.0.0.1:9/mcp");
-                assert_eq!(m.token, "agent-tasks");
-                assert_eq!(m.browser_url, "http://127.0.0.1:10/mcp");
-                assert_eq!(m.browser_token, "agent-browser");
-            }
-            other => panic!("expected TaskMcp first, got {other:?}"),
-        }
-        assert!(matches!(
-            rx.recv().await.unwrap().unwrap().message,
-            Some(task_host_event::Message::ReplayDone(_))
-        ));
+        let Some(task_host_event::Message::ReplayDone(replay)) =
+            rx.try_recv().unwrap().unwrap().message
+        else {
+            panic!("first event must be replay completed");
+        };
+        assert!(!replay.link_generation.is_empty());
+        assert!(
+            rx.try_recv().is_err(),
+            "credentials must remain inside the agent"
+        );
         host.ready().unwrap();
     }
 
     #[tokio::test]
-    async fn endpoints_installed_after_link_reemit_after_replay_in_both_orders() {
+    async fn stage6_installing_endpoints_after_replay_does_not_publish_credentials() {
         struct NoCallers;
         impl gitterm_core::task_host::exec::CallerFacts for NoCallers {
             fn caller(&self, _: &str) -> Result<gitterm_core::delegation_state::Caller, String> {
@@ -4186,16 +4162,10 @@ mod tests {
                 assert!(rx.try_recv().is_err());
                 host.install_tasks(tasks);
             }
-            let Some(task_host_event::Message::TaskMcp(ready)) =
-                rx.recv().await.unwrap().unwrap().message
-            else {
-                panic!("missing endpoint update");
-            };
-            assert_eq!(ready.url, "tasks-endpoint");
-            assert_eq!(ready.browser_url, "browser-endpoint");
-            assert_eq!(ready.token, "tasks-token");
-            assert_eq!(ready.browser_token, "browser-token");
-            assert!(!ready.link_generation.is_empty());
+            assert!(
+                rx.try_recv().is_err(),
+                "installing endpoints must not send credentials"
+            );
             host.ready().unwrap();
             assert!(rx.try_recv().is_err());
         }
