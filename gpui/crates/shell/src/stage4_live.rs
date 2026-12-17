@@ -261,6 +261,7 @@ struct Inner {
     desktop_root: PathBuf,
     gpui_root: PathBuf,
     snapshot: Mutex<Snapshot>,
+    connections: crate::connections_live::Inventory,
     outbox: Mutex<Outbox>,
     wake: tokio::sync::Notify,
     /// Bumped by every staged presentation change, so the sender waits for
@@ -353,6 +354,7 @@ pub(crate) fn connect(
         // while it runs (nothing is mounted).
         if !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
             || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)
+            || !session.has_capability(stage4::CONNECTIONS_CAPABILITY)
         {
             session
                 .activate_desktop_state(&gpui)
@@ -377,15 +379,20 @@ pub(crate) fn connect(
     }
     let transport = Transport::Agent(session.clone());
     let live = Stage4Live::new(runtime, transport, desktop_root, gpui_root);
-    let (settings, presentation) = live.0.runtime.block_on(async {
+    let (settings, presentation, connections) = live.0.runtime.block_on(async {
         let settings = session.host_settings().await.map_err(connect_error)?;
         let presentation = if session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY) {
             Some(session.presentation().await.map_err(connect_error)?)
         } else {
             None
         };
-        Ok::<_, ConnectError>((settings, presentation))
+        let connections = session.connections().await.map_err(connect_error)?;
+        Ok::<_, ConnectError>((settings, presentation, connections))
     })?;
+    live.0
+        .connections
+        .replace(connections)
+        .map_err(ConnectError::Waiting)?;
     live.load(settings.groups, presentation)
         .map_err(ConnectError::Waiting)?;
     live.restore_outbox();
@@ -397,7 +404,7 @@ pub(crate) fn connect(
 fn try_connect(source: &Path, trust_new: bool) -> Result<(), ConnectError> {
     let waiting = |error: anyhow::Error| ConnectError::Waiting(format!("{error:#}"));
     let roots = crate::preview::roots_from_environment(false).map_err(waiting)?;
-    let _lease = crate::lifetime::Lifetime::check_startup(&roots).map_err(waiting)?;
+    let _lease = crate::lifetime::Lifetime::check_live_startup(&roots).map_err(waiting)?;
     let agent_root = crate::live_catalog_startup::live_agent_root()
         .ok_or_else(|| ConnectError::Waiting("Cannot resolve this Mac's home directory".into()))?;
     connect(&agent_root, source, roots.root(), trust_new).map(drop)
@@ -520,6 +527,16 @@ impl view::DeviceShard for Stage4Live {
     fn stage_global(&self, fields: Map<String, Value>) {
         self.stage_presentation(GLOBAL_SHARD, fields);
     }
+
+    fn connection_backend(
+        &self,
+        id: &str,
+    ) -> Option<gitterm_core::remote::client::RemoteAgentBackend> {
+        Some(
+            self.agent_session()?
+                .remote_backend(self.0.connections.get(id)?),
+        )
+    }
 }
 
 impl Stage4Live {
@@ -535,6 +552,7 @@ impl Stage4Live {
             desktop_root: desktop_root.to_path_buf(),
             gpui_root: gpui_root.to_path_buf(),
             snapshot: Mutex::new(Snapshot::default()),
+            connections: Default::default(),
             outbox: Mutex::new(Outbox::default()),
             wake: tokio::sync::Notify::new(),
             staged: Default::default(),
@@ -834,6 +852,11 @@ impl Stage4Live {
             self.0
                 .runtime
                 .spawn(async move { live.watch_settings(watching).await });
+            let inventory = self.0.connections.clone();
+            let watching = session.clone();
+            self.0
+                .runtime
+                .spawn(async move { inventory.watch(watching).await });
             if self.presentation_saved() {
                 let live = self.clone();
                 self.0
@@ -843,12 +866,67 @@ impl Stage4Live {
         }
     }
 
-    fn agent_session(&self) -> Option<Stage4Session> {
+    pub(crate) fn has_connection_service(&self) -> bool {
+        matches!(&self.0.transport, Transport::Agent(_))
+    }
+
+    pub(crate) fn agent_session(&self) -> Option<Stage4Session> {
         match &self.0.transport {
             Transport::Agent(session) => Some(session.clone()),
             #[cfg(test)]
             Transport::Fake(_) => None,
         }
+    }
+
+    pub(crate) fn remote(
+        &self,
+        id: &str,
+    ) -> Option<gitterm_core::remote::config::RemoteAgentConfig> {
+        self.0.connections.get(id)
+    }
+
+    pub(crate) fn remotes(&self) -> Vec<gitterm_core::remote::config::RemoteAgentConfig> {
+        self.0.connections.remotes()
+    }
+
+    pub(crate) fn remote_sessions(
+        &self,
+    ) -> Vec<gitterm_core::workspace_config::RemoteSessionConfig> {
+        self.0.connections.remote_sessions()
+    }
+
+    pub(crate) fn connection_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.connections.changes()
+    }
+
+    pub(crate) fn save_connection(
+        &self,
+        name: String,
+        endpoint: String,
+        token: String,
+        saved: Option<gitterm_core::remote::state::Identity>,
+    ) -> Result<gitterm_core::remote::config::RemoteAgentConfig, String> {
+        let session = self
+            .agent_session()
+            .ok_or("This Mac's agent is unavailable")?;
+        self.0.runtime.handle().block_on(
+            self.0
+                .connections
+                .save(session, name, endpoint, token, saved),
+        )
+    }
+
+    pub(crate) fn test_connection(&self, id: String) -> Result<(), String> {
+        let session = self
+            .agent_session()
+            .ok_or("This Mac's agent is unavailable")?;
+        let tested = self
+            .0
+            .runtime
+            .handle()
+            .block_on(session.test_connection(id))
+            .map_err(|error| error.to_string())?;
+        if tested.ok { Ok(()) } else { Err(tested.error) }
     }
 
     async fn watch_settings(&self, session: Stage4Session) {

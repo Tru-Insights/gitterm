@@ -6,14 +6,19 @@
 //! no handoff runs and the floor is empty.
 
 pub mod cli;
+mod connection_credentials;
+mod connections;
+pub(super) mod connections_rpc;
 pub mod floor;
 pub mod host;
 pub mod host_settings;
 pub mod import_d;
+mod import_n;
 pub mod import_p;
 pub mod presentation;
 pub mod principal;
 pub mod receipt;
+pub(super) mod relay;
 pub mod rpc;
 pub mod settings_split;
 pub mod store;
@@ -28,7 +33,11 @@ pub const STORE_LOCK: &str = ".stage4-store.lock";
 #[cfg(test)]
 mod import_d_tests;
 #[cfg(test)]
+mod import_n_tests;
+#[cfg(test)]
 mod import_p_tests;
+#[cfg(test)]
+mod relay_tests;
 #[cfg(test)]
 mod rpc_tests;
 #[cfg(test)]

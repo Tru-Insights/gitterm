@@ -65,6 +65,7 @@ pub(crate) struct Lifetime {
     marker: PathBuf,
     roots: Option<Arc<Preview>>,
     active: bool,
+    _connections_lease: Option<StateLock>,
 }
 impl Lifetime {
     pub(crate) fn acquire(roots: &Arc<Preview>) -> Result<Self> {
@@ -76,6 +77,17 @@ impl Lifetime {
         let lock = Arc::new(StateLock::acquire(roots.root())?);
         let marker = roots.scoped(&roots.root().join(RECOVERY))?;
         Self::check(lock, marker, Some(roots.clone()))
+    }
+
+    pub(crate) fn check_live_startup(roots: &Arc<Preview>) -> Result<CheckedLifetime> {
+        roots.create_private_dir(roots.root())?;
+        let name = gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE;
+        roots.scoped(&roots.root().join(name))?;
+        // Hold the N lease before the lifetime lock is visible to activation.
+        let lease = StateLock::acquire_named_in_existing_root(roots.root(), name)?;
+        let mut lifetime = Self::check_startup(roots)?;
+        lifetime.connections_lease = Some(lease);
+        Ok(lifetime)
     }
 
     #[cfg(test)]
@@ -125,6 +137,7 @@ impl Lifetime {
             marker,
             roots,
             recovering,
+            connections_lease: None,
         })
     }
     pub(crate) fn finish(self) -> Result<()> {
@@ -153,6 +166,7 @@ pub(crate) struct CheckedLifetime {
     marker: PathBuf,
     roots: Option<Arc<Preview>>,
     recovering: bool,
+    connections_lease: Option<StateLock>,
 }
 impl CheckedLifetime {
     pub(crate) fn publish(self) -> Result<Lifetime> {
@@ -161,6 +175,7 @@ impl CheckedLifetime {
             marker,
             roots,
             recovering,
+            connections_lease,
         } = self;
         use std::io::Write as _;
         if recovering {
@@ -194,6 +209,7 @@ impl CheckedLifetime {
             marker,
             roots,
             active: true,
+            _connections_lease: connections_lease,
         })
     }
 }

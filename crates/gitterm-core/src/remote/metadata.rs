@@ -1,0 +1,64 @@
+//! Request metadata read by agent handlers, with its policy at the relay.
+pub const AUTHORIZATION: &str = "authorization";
+pub const DEVICE_METADATA: &str = "x-gitterm-device";
+pub const LOCAL_DESKTOP_PID: &str = "gitterm-local-desktop-pid";
+pub const WORKSPACE_CAPABILITY: &str = "gitterm-workspace-catalog";
+pub const WORKSPACE_UID_SELECTOR: &str = "gitterm-workspace-uid";
+pub const PHONE_CAPABILITIES: &str = "x-gitterm-phone-capabilities";
+pub const STAGE4_CAPABILITY: &str = "gitterm-stage4";
+pub const STORES_HEADER: &str = "gitterm-stage4-stores";
+pub const CONNECTION: &str = "gitterm-connection";
+
+/// gRPC protocol headers and agent metadata safe to send to a shared bearer.
+pub const FORWARD: &[&str] = &[
+    "content-type",
+    "te",
+    "grpc-timeout",
+    "grpc-encoding",
+    "grpc-accept-encoding",
+    "user-agent",
+    WORKSPACE_CAPABILITY,
+    WORKSPACE_UID_SELECTOR,
+];
+
+pub const STRIP: &[&str] = &[
+    AUTHORIZATION,
+    DEVICE_METADATA,
+    LOCAL_DESKTOP_PID,
+    PHONE_CAPABILITIES,
+    STAGE4_CAPABILITY,
+    STORES_HEADER,
+    CONNECTION,
+];
+
+pub const RELAY_STREAM_WINDOW: u32 = 1024 * 1024;
+pub const RELAY_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
+
+#[cfg(feature = "runtime")]
+pub fn connection_selector(id: &str) -> String {
+    // gRPC ASCII metadata cannot carry non-ASCII IDs or leading/trailing
+    // whitespace. Escape the selector without changing the stored ID.
+    const ESCAPED: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS.add(b' ').add(b'%');
+    percent_encoding::utf8_percent_encode(id, ESCAPED).to_string()
+}
+
+#[cfg(feature = "runtime")]
+pub fn connection_id(selector: &str) -> Option<std::borrow::Cow<'_, str>> {
+    percent_encoding::percent_decode_str(selector)
+        .decode_utf8()
+        .ok()
+}
+
+#[cfg(all(test, feature = "runtime"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_selector_round_trips_historical_ids() {
+        let id = " mini 50% 日本 ";
+        let selector = connection_selector(id);
+        assert_eq!(selector, "%20mini%2050%25%20%E6%97%A5%E6%9C%AC%20");
+        assert_eq!(connection_id(&selector).as_deref(), Some(id));
+        assert_eq!(connection_selector("mini"), "mini");
+    }
+}

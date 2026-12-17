@@ -43,6 +43,7 @@ mod browser;
 mod center_tests;
 mod chat;
 pub mod connect_form;
+mod connections_live;
 pub mod content;
 #[cfg(test)]
 mod content_shell_tests;
@@ -984,6 +985,31 @@ impl Shell {
         })
         .detach();
         shell.start_browser_poll(cx);
+        if let Some(live) = cx
+            .try_global::<stage4_live::Stage4Live>()
+            .filter(|live| live.has_connection_service())
+        {
+            let mut updates = live.connection_changes();
+            shell.remote.client = std::sync::Arc::new(remote_client::AgentClient::for_app(cx));
+            cx.spawn(async move |shell, cx| {
+                while updates.changed().await.is_ok() {
+                    if shell
+                        .update(cx, |shell, cx| {
+                            let remotes = shell.reload_remotes(cx);
+                            if let Some(picker) = shell.folder_picker().cloned() {
+                                picker.update(cx, |picker, cx| picker.set_remotes(remotes, cx));
+                            }
+                            shell.connect_remotes(cx);
+                            shell.sync_machine_menus(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         shell.reload_remotes(cx);
         shell.selected_task = shell
             .active_workspace(cx)
@@ -3449,7 +3475,14 @@ impl Shell {
             .filter_map(|&id| Self::remote_machine_group(owner.iced_workspace(id)))
             .collect();
         let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
-        let mut configured = self.saved_facts.shared_snapshot().repo_machines.clone();
+        let mut configured = if cx
+            .try_global::<stage4_live::Stage4Live>()
+            .is_some_and(stage4_live::Stage4Live::has_connection_service)
+        {
+            workspace_bar::repo_machines(&self.remote.remotes, colors)
+        } else {
+            self.saved_facts.shared_snapshot().repo_machines.clone()
+        };
         self.apply_machine_connections(&mut configured, colors);
         let machines = workspace_bar::ordered_machines(
             groups.iter().map(String::as_str),
@@ -3480,6 +3513,12 @@ impl Shell {
         let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
         let mut workspaces = self.chrome_workspaces_with_attention(cx, attention);
         let mut facts = self.saved_facts.snapshot();
+        if cx
+            .try_global::<stage4_live::Stage4Live>()
+            .is_some_and(stage4_live::Stage4Live::has_connection_service)
+        {
+            facts.repo_machines = workspace_bar::repo_machines(&self.remote.remotes, colors);
+        }
         self.apply_machine_connections(&mut facts.repo_machines, colors);
         let mut news = facts.news;
         for workspace in &mut workspaces {
@@ -3683,13 +3722,22 @@ impl Shell {
         let previous_roster = self.roster_facts.clone();
         let previous_error = self.saved_facts_error.clone();
         let previous_roster_error = self.roster_facts_error.clone();
+        let connections = cx
+            .try_global::<stage4_live::Stage4Live>()
+            .filter(|live| live.has_connection_service())
+            .cloned();
         cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     cache.scope(|| {
                         let facts = workspace_bar::SavedFacts::read_from(
-                            &source, &snapshot, &roots, colors, &tasks,
+                            &source,
+                            &snapshot,
+                            &roots,
+                            colors,
+                            &tasks,
+                            connections.as_ref(),
                         );
                         let roster = data::RosterFacts::read(&snapshot, &tasks);
                         let facts_error = facts.as_ref().err().map(|error| workspace_bar::News {
@@ -6680,7 +6728,7 @@ impl LiveStartup {
         use gitterm_core::desktop_store::DesktopStore;
 
         let roots = preview::roots_from_environment(false)?;
-        let lifetime = lifetime::Lifetime::check_startup(&roots)?;
+        let lifetime = lifetime::Lifetime::check_live_startup(&roots)?;
         // Stage 4 (review finding 4): connect, and move the settings on first
         // use, holding only this app's GPUI root lease with nothing mounted.
         // From then on the agent holds the desktop `.task-host.lock` as its
@@ -6692,10 +6740,14 @@ impl LiveStartup {
             Ok(live) => live,
             Err(error) => return Ok(Err(error)),
         };
+        let prepared_backend = live
+            .agent_session()
+            .map(|session| session.owner_backend(prepared.backend.config().clone()))
+            .unwrap_or(prepared.backend);
         let desktop = DesktopStore::with_workspace_catalog(
             lifetime.lock.clone(),
             source,
-            prepared.backend,
+            prepared_backend,
             prepared.document,
             Some(std::sync::Arc::new(live.clone())
                 as std::sync::Arc<
@@ -6957,18 +7009,6 @@ fn open_shell(
     cx.set_global(barrier);
     cx.set_global(app_shutdown);
     preview.release_on_quit(cx);
-    if let Some(services) = &live_services {
-        let connect = connect_form::LiveConnectRoot::with_source(
-            host_lock.clone(),
-            services.state_root().to_path_buf(),
-        );
-        let draining = connect.clone();
-        cx.global::<lifetime::Barrier>()
-            .register("remote-connect", move || {
-                draining.close().map_err(anyhow::Error::msg)
-            });
-        cx.set_global(connect);
-    }
     // Before the window's workspace owner, so the host's quit callback
     // runs ahead of its chat drains.
     if let Some(config) = task_host {

@@ -1,8 +1,6 @@
 //! Runtime token lookup for a saved `token_ref`: every desktop host reads a
 //! remote's credential through this one path and never copies or stores it.
 
-use std::path::PathBuf;
-
 use super::client::RemoteAgentClientError;
 
 /// Read the token a `token_ref` names: `env:VAR`, `file:~/path` or
@@ -31,7 +29,7 @@ pub fn resolve_token_ref(token_ref: &str) -> Result<String, RemoteAgentClientErr
     }
 
     if let Some(path) = token_ref.strip_prefix("file:") {
-        let path = expand_home_path(path.trim());
+        let path = super::config::expand_home_path(path.trim());
         let token = std::fs::read_to_string(&path).map_err(|err| {
             RemoteAgentClientError::new(format!(
                 "could not read token file {}: {err}",
@@ -55,16 +53,6 @@ pub fn resolve_token_ref(token_ref: &str) -> Result<String, RemoteAgentClientErr
     Err(RemoteAgentClientError::new(format!(
         "unsupported token_ref {token_ref}; expected env:, file:, or keychain:"
     )))
-}
-
-/// A leading `~/` expanded to the user's home directory.
-pub fn expand_home_path(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(path)
 }
 
 #[cfg(target_os = "macos")]

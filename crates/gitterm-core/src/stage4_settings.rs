@@ -43,6 +43,10 @@ pub trait DeviceShard: Send + Sync {
     fn global(&self) -> Map<String, Value>;
     /// Change fields: applied in memory now, sent to the agent once settled.
     fn stage_global(&self, fields: Map<String, Value>);
+    #[cfg(feature = "runtime")]
+    fn connection_backend(&self, _id: &str) -> Option<crate::remote::client::RemoteAgentBackend> {
+        None
+    }
 }
 
 fn settings_object(groups: &BTreeMap<String, Value>) -> Map<String, Value> {

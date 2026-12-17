@@ -258,6 +258,61 @@ Implementation starts only after these are on `v6`:
   `review-viewed.json` until handoff V.
   The per-path try-list is `AGENT-ONLY-stage-4-slice2c-trylist.md`.
 
+**Slice 3 record (2026-12-16).**
+
+- Parent `65b6bcc174d1588c9047dfedf93c3b9a5cd3ba90`. Sections 2.2 and 5
+  conflict on this parent. The slice-2 connect writer holds the GPUI
+  lifetime lease and writes to the separate desktop root. The desktop
+  root fence can already be held by the agent. The connect save queue
+  closes on app shutdown, so ending the local-owner connection leaves
+  both queued saves and new submissions able to write.
+- Parent fixture `n_cannot_fence_the_parent_connect_writer_by_ending_its_session`
+  used the parent `LiveConnectRoot` writer and `Stage4Floor` in an isolated
+  checkout. With the desktop root fenced, the fixture raised N, waited
+  for the old session's termination signal and verified that the floor
+  refused a new `d,p` handshake. The queued save and a new submission
+  both succeeded, changing `remote-agents.json` and adding token files.
+  The niced fixture run exited 101, with 0 passed and 1 failed.
+- The coordinator resolved the fence in §2.2 on 12-16.
+- `relay_bench` on arm64 Mac17,7, 2026-12-16. 70 streams and 256 MiB of
+  fixture PTY output. The niced run exited 0.
+
+  | Measurement | Direct | Relay | Difference |
+  |---|---:|---:|---:|
+  | PTY throughput | 113.2 MiB/s | 108.6 MiB/s | 96.0% of direct |
+  | Terminal output p95 | 0.134 ms | 0.338 ms | +0.204 ms |
+  | Chat event p95 | 0.071 ms | 0.140 ms | +0.069 ms |
+  | Quiet stream p95 with hot PTY | 0.087 ms | 0.240 ms | +0.153 ms |
+
+- The sustained relay fixture delivered ordered catalog and terminal frames
+  for 60.22 s. The restart fixture kept the remote PTY alive and received
+  its replay on the new local listener.
+- The retained probe ran again against `65b6bcc1` and exited 101. Ending the
+  old transport left both old saves able to change the source. The niced
+  scratch runs below also exited 101 with the slice behavior reverted.
+
+  | Reverted behavior | Failed regressions |
+  |---|---|
+  | N drain and activation unavailable | `n_waits_for_old_sessions`, `old_writers_fenced_n`, `n_excludes_new_old_sessions_until_source_ownership_switches`, `import_n_precedence`, `credential_copied_not_moved`, `tokens_not_in_backups`, `env_ref_needs_re_entry` |
+  | Relay and connection test RPC unavailable | `relay_owner_only`, `relay_strips_credentials`, `list_is_redacted`, `relay_stream_cap`, `relay_cap_slot_freed`, `relay_streams`, `relay_reattach_after_agent_restart`, `relay_bench`, `missing_endpoint`, `gpui_never_reads_token` |
+  | Keychain deadline bypassed | `keychain_never_hangs` |
+  | Handler reads an unregistered header | `relay_allowlist_derived` |
+  | GPUI projection carries a legacy token ref | `gpui_never_reads_token` in the GPUI workspace |
+
+- The default and Excalidraw root workspace tests, focused Stage 4 tests
+  and guard, root build, and the GPUI workspace tests exited 0. GPUI's shell suite
+  passed 1,396 tests, including the 71-pane idle redraw budget and the
+  parked terminal fixture. Formatting and Clippy with `-D warnings`
+  passed in both workspaces.
+- Relay work is constant per frame and independent of catalog size or chat
+  history. A new stream does one device check and one connection lookup.
+  The 70-stream fixture exercises a shared upstream channel. Connection
+  snapshot changes update the machine menu and open picker when the rows
+  they display change.
+- Coordinator live checks remain the laptop-to-mini relay benchmark and
+  stream reattach across a local-agent restart.
+
+
 ## 1. Inventory (done is measured against this list)
 
 `S/` is `gpui/crates/shell/src/` and `C/` is `crates/gitterm-core/src/`. "Desktop
@@ -562,8 +617,17 @@ active and leaves the decision to the agent; neither side counts files.
     So activation of K first waits, up to 30 s, until no local client session
     below the new floor is still connected. If one remains, activation is
     refused with "An older GitTerm is still connected; quit it and retry", and
-    the receipt stays `staged`. Handoffs whose old writers only write host
-    files (D, P, N, V) end old sessions and proceed, as above.
+    the receipt stays `staged`. D, P and V end old sessions and proceed.
+  - **N waits for older connection writers (coordinator 12-16).** A slice-2
+    Live GPUI can finish queued connection saves and submit more while its
+    lifetime lease is held, including under an overridden GPUI root. N
+    pauses admission of older clients and waits up to 30 s for existing
+    sessions that lack `n` and any possible older writers still holding
+    their desktop or GPUI lease. If one remains, return "Quit the older
+    GitTerm, then retry" and leave N inactive. Headless `state-activate`
+    applies the same check. The final source read follows the drain and
+    runs while older clients are fenced. Once N activates, the historical
+    connection and token files stay unchanged (§5).
   - A GPUI mounts Live, and with it every desktop writer (notes, issue poller,
     connect form, marks, layout), only after an accepted handshake. Slice 2
     also verifies that a Stage 3 GPUI with the agent down starts no
@@ -669,7 +733,7 @@ its store is active. Clients send `gitterm-stage4: v1`, following the catalog
 | Connection relay (`connection_relay_v1`) | Not a new RPC set. A local-owner call to the agent carrying `gitterm-connection: <id>` is forwarded to that connection's endpoint under the rules in §3.3 |
 | `Work` (`work_v1`) | `Watch{interest_keys[]}` → snapshot of notes status and the interesting issues, then deltas; `SetInterest{stream_id, keys[]}` (debounced and capped, §4) |
 | `ReviewMarks` (`review_marks_v1`) | `Get{checkout}`; `Patch{request_id, checkout, [{file, previous_id, next_id or clear}]}`; `Watch{checkout}` |
-| Activation (`stage4_activation_v1`) | `ActivateDesktopState{gpui_root, files[]}` (runs D, then P); `ActivateStore{handoff}` → receipt |
+| Activation (`stage4_activation_v1`) | `ActivateDesktopState{gpui_root, files[]}` (runs D, P and N in slice 3); `ActivateStore{handoff}` → receipt |
 
 Rules that apply to every service:
 
@@ -729,8 +793,8 @@ authority.
   agent writes it to `connection-credentials/<id>` with `create_new`, 0600 and
   an atomic replace, as `C/remote/connect.rs:170-202` does today.
 - **Keychain refs.** No `keychain:` refs exist today, so Stage 4 builds only
-  a bound: the agent runs today's resolver (`C/remote/token.rs:72-82`) on a
-  blocking thread with a 5 s timeout. A failure or timeout sets
+  a bound. The agent looks up the same service and account using a
+  non-interactive Keychain query with a 5 s caller deadline. A failure or timeout sets
   `state: needs_re_entry` with a redacted reason, and the relay refuses that
   connection's calls with "Re-enter token". A relay call never waits on the
   Keychain past the bound.
@@ -746,7 +810,8 @@ remote-listener TLS (§7, skipped).
 
 - The relay replaces C3 to C6. In `C/remote/client.rs`, `RemoteAgentBackend`
   gains a relay endpoint mode: connect to the local agent with
-  `gitterm-connection: <id>` and no bearer. RPC code is unchanged.
+  `gitterm-connection: <id>` and no bearer. The selector uses UTF-8 percent
+  encoding for legacy IDs that are not safe in ASCII metadata. RPC code is unchanged.
 - The relay layer authorizes the local owner with a verified device, resolves
   the credential, opens or reuses one channel per connection, and forwards
   unary and streaming calls. Streams pass through under HTTP/2 flow control,
@@ -857,7 +922,8 @@ failure against the parent commit.
 
 Each `old_writers_fenced` test covers the same three cases against its
 handoff: a GPUI handshake that does not name the handoff is refused when new;
-an open session that does not name it is ended at activation; and a launcher
+an open session that does not name it is ended at activation (N and K wait
+for the writer to drain as described in §2.2); and a launcher
 with the agent down reads `stage4-floor.json` and refuses to mount. In all
 three, the refused client starts no writer and the active store and the
 historical files are unchanged.
@@ -867,7 +933,7 @@ historical files are unchanged.
 | 0 | Merge and re-verify | `git merge origin/v6` (never rebase); precondition check (top); re-pin every line reference against the Stage 3 branch head at that time. Doc-only update of this plan | n/a |
 | 1 | Contracts and store kernel (dormant) | Proto services and messages; `src/agentd/state_handoff.rs` (helpers moved from Stage 3, behaviour unchanged); store writer, record files, `extra` preservation, receipts with the `pending` state; the `LocalPrincipal` extractor (§3.2); the `gitterm-stage4-stores` floor check and `stage4-floor.json` writer, with an empty floor. Nothing advertised or reachable | `stage4_proto_additive`: an old `HandshakeResponse` and every pre-existing RPC fixture decode unchanged against the new descriptor. `store_preserves_unknown`: raw JSON with unknown keys round-trips through load, patch and save. `shard_write_bounded`: one settings group patch writes only `host-settings.json` and keeps untouched group bytes. `floor_refuses_unnamed`: with a test floor of `{x}`, a handshake naming `{}` is refused and one naming `{x}` passes. `floor_file_corrupt`: a truncated or unreadable `stage4-floor.json` makes the launcher check return "Agent unavailable", not "Update app", and mount nothing. `local_principal_split`: owner-only and owner-plus-device requests are told apart; a forged device proof yields neither device. Stage 3 import tests still pass after the helper move |
 | 2 | Desktop settings, presentation, inventory (handoffs D and P) | Agent: import D and P, `HostSettings` with `RememberChatPick`, `DevicePresentation` (part 2 of device identity), seed claim, activation RPC and CLI, agent consumers S8–S12 and S17 on the snapshot, park → presentation. GPUI: S1–S7, S17 and I1–I9, I13 on the service, "Moving settings" state, the Live layout writer and `desktop_store` settings writer deleted, `load_iced_settings` replaced by the snapshot, the `console_expanded` side write removed, the presentation outbox, the generic launcher floor check, Preview on its isolated service or memory transport. Guard: no GPUI symbol for `edit_settings`, `save_view_preferences`, `LayoutStore::save_async`, `save_global_geometry`, `remember_live_source`, the `live-activation.json` writer, the `DeviceViews` writer, or the file names `settings.json`, `layout-`, `remote-workspace-views.json` and `overview-focus.json` | `import_d_split`: a fixture with all settings fields, legacy scalar and split fonts, an unknown key and `chat.last` (lands in group `chat`). `import_p_layouts`: conflicting layout and settings geometry (Live precedence keeps settings; isolated Preview keeps the newest divider), an orphan local layout terminal (one catalog tab added, zero launches) and an ambiguous layout (kept in recovery). `import_p_remote_layout`: a layout for a remote workspace matches on the device-view key into a `remote-<host>-<uid>` shard; its orphan `terminal_sessions` produce a `host-tab-imports/<host>/<uid>.json` file in `catalog-import-legacy` format and zero local catalog tabs. `headless_d_then_p`: `state-activate` without a GPUI root activates D and leaves P `pending` with no seed claimable; `ActivateDesktopState` with a non-default root leaves P `pending` (an empty default root activates P from the settings: `an_empty_default_root_activates_p_from_settings`, `an_empty_default_gpui_root_activates_p`, review fix 2); a later `ActivateDesktopState` with the default root holding `layout-*.json` activates P and imports those layouts; `state-activate --gpui-root PATH` without confirmation changes nothing. `import_d_second_run_noop`: byte-identical stores, with no historical read after activation (the source directory is made unreadable). `import_d_interrupted` and `import_p_interrupted` at staged and at after-rename. `old_writers_fenced` (D and P): Iced against the source root gets busy; a Stage 3 GPUI handshake is refused while connected and when new; a Stage 3 GPUI with the agent down starts no desktop-root writer; the active store is unchanged. `chat_last_host_level`: with `remember_last` on, a GPUI pick followed by a phone start uses the pick; with it off, the default; a defaults edit racing a pick keeps both. `agent_reads_active_settings`: after activation, editing historical settings.json changes no task launch or phone default. `two_devices_independent`: two enrolled local devices patch geometry independently, and a cross-device selector is denied. `settings_principals`: shared bearer (loopback and remote), phone and owner-only callers are denied Patch, with the local owner plus device as positive control. `presentation_no_write_on_resize`: 1,000 resize frames give 0 writes, and mouse-up gives 1 shard write. `presentation_outbox`: patches made with the agent down survive a quit and are applied once, by request ID, on the next launch; a replayed patch that returns `Aborted` is dropped and the agent's shard kept; an outbox over 64 KB drops shards least recently changed first and logs them; an unwritable GPUI root still lets quit finish. `settled_selection_skips_catalog`: a tab switch leaves the catalog revision unchanged. Idle budget plus the Stage 4 assertion |
-| 3 | Connections and relay (handoff N) | Agent: import N, `Connections` with `Test`, credential store with the bounded Keychain read, relay layer with the derived metadata allowlist, explicit HTTP/2 windows and the stream cap. Core: `RemoteAgentBackend` relay mode; `resolve_token_ref` reachable only from agent code. GPUI: connect form → `Upsert` and `Test`; `read_remotes` → snapshot; all remote calls (C4–C7) through the relay; `save_remote_connect` and `write_remote_agent_token` unused by the client. Guard: no GPUI path to `remote::token`, `connect::save_*`, `remote-agents.json`, `remotes.json` or `tokens/` | `import_n_precedence`: remote-agents.json beats an embedded row with the same ID, and unknown row keys are kept. `credential_copied_not_moved`: the agent copy is 0600 and the source is untouched. `tokens_not_in_backups`: after import N, a scan of `stage4-sources/`, every receipt and every `extra` map finds no token bytes. `env_ref_needs_re_entry`: an `env:` row imports with `needs_re_entry`. `keychain_never_hangs`: a resolver stub that blocks past 5 s gives `needs_re_entry` within the timeout. `list_is_redacted`: no token bytes in List, Watch, errors or logs (a scan of captured output). `relay_owner_only`: owner plus device succeeds; shared bearer, phone, owner-only and chained relay are denied. `relay_strips_credentials`: a client-sent fake `authorization` and device proof never reach the fixture remote, which sees exactly the agent's bearer and allowlisted keys. `relay_allowlist_derived`: every metadata key the agent's handlers read is either on the forwarding allowlist or on the strip list, and a fixture source that reads an unlisted key makes the scan fail (negative control, §3.3). `relay_stream_cap`: the 257th stream fails with `ResourceExhausted` and the first 256 keep flowing. `relay_cap_slot_freed`: a client stream dropped mid-flight (cancel, client disconnect, and the local agent connection lost then reconnected) frees its slot, so after 256 opens, 256 drops and a reconnect, 256 new streams open and the 257th still fails. `relay_streams`: catalog watch and terminal attach pass through for 60 s with ordered frames. `relay_reattach_after_agent_restart`: restarting the local agent mid-stream leaves the fixture's PTY running, and the pane reattaches and receives the replay. `relay_bench`: the bar in §3.3 (recorded, gating). `missing_endpoint`: an unreachable or replaced endpoint gives a redacted error and the row is kept. `gpui_never_reads_token`: a GPUI fixture with the token file unreadable still connects via the relay. `old_writers_fenced` (N): a slice-2 GPUI (naming `d,p` only) is refused, and remote-agents.json and `tokens/` are unchanged |
+| 3 | Connections and relay (handoff N) | Agent: import N, `Connections` with `Test`, credential store with the bounded Keychain read, relay layer with the derived metadata allowlist, explicit HTTP/2 windows and the stream cap. Core: `RemoteAgentBackend` relay mode; `resolve_token_ref` reachable only from agent code. GPUI: connect form → `Upsert` and `Test`; `read_remotes` → snapshot; all remote calls (C4–C7) through the relay; `save_remote_connect` and `write_remote_agent_token` unused by the client. Guard: no GPUI path to `remote::token`, `connect::save_*`, `remote-agents.json`, `remotes.json` or `tokens/` | `import_n_precedence`: remote-agents.json beats an embedded row with the same ID, and unknown row keys are kept. `credential_copied_not_moved`: the agent copy is 0600 and the source is untouched. `tokens_not_in_backups`: after import N, a scan of `stage4-sources/`, every receipt and every `extra` map finds no token bytes. `env_ref_needs_re_entry`: an `env:` row imports with `needs_re_entry`. `keychain_never_hangs`: a resolver stub that blocks past 5 s gives `needs_re_entry` within the timeout. `list_is_redacted`: no token bytes in List, Watch, errors or logs (a scan of captured output). `relay_owner_only`: owner plus device succeeds; shared bearer, phone, owner-only and chained relay are denied. `relay_strips_credentials`: a client-sent fake `authorization` and device proof never reach the fixture remote, which sees exactly the agent's bearer and allowlisted keys. `relay_allowlist_derived`: every metadata key the agent's handlers read is either on the forwarding allowlist or on the strip list, and a fixture source that reads an unlisted key makes the scan fail (negative control, §3.3). `relay_stream_cap`: the 257th stream fails with `ResourceExhausted` and the first 256 keep flowing. `relay_cap_slot_freed`: a client stream dropped mid-flight (cancel, client disconnect, and the local agent connection lost then reconnected) frees its slot, so after 256 opens, 256 drops and a reconnect, 256 new streams open and the 257th still fails. `relay_streams`: catalog watch and terminal attach pass through for 60 s with ordered frames. `relay_reattach_after_agent_restart`: restarting the local agent mid-stream leaves the fixture's PTY running, and the pane reattaches and receives the replay. `relay_bench`: the bar in §3.3 (recorded, gating). `missing_endpoint`: an unreachable or replaced endpoint gives a redacted error and the row is kept. `gpui_never_reads_token`: a GPUI fixture with the token file unreadable still connects via the relay. `old_writers_fenced` (N): a slice-2 GPUI (naming `d,p` only) is refused, and remote-agents.json and `tokens/` are unchanged. `n_waits_for_old_sessions`: with a `d,p` session and a queued connection save, N stays inactive, the source files are unchanged and the refusal follows the wait. After the old app drains and quits, retry activates |
 | 4 | Work notes and issue titles (handoff K) | **Entry gate: the launchd spike** (below). Agent: `WorkJobs` scheduler (`C/work_notes.rs` unchanged), park-triggered commit inside the Stage 3 park transition, `IssueTitles` one-file store and interest-driven rounds with the `SetInterest` debounce and cap, shutdown drain. Spike failures show in the notes status. GPUI: `work_background.rs` scheduler, notes writer and issue poller deleted; the Work sidebar uses `Work.Watch` and sends shown keys on `SetInterest`; focus picks use presentation (from slice 2). The K floor fences both the notes writer and the issue poller of older builds. Guard: no GPUI use of `NotesWriter`, `work_notes::run`, `issues::fetch_round`, `issues::save` or `issue-titles.json` | `notes_headless`: with no client connected, a dirty `~/Work` fixture (temporary root and bare remote) commits after the quiet period and pushes. `park_commits`: parking a workspace under the notes root requests a commit in-process. `notes_conflict_kept`: a rebase conflict surfaces the existing message and never force-pushes. `notes_env_failure_status`: a push that fails for lack of credentials or PATH shows in the notes status and is retried at the normal cadence. `issue_dedupe_across_clients`: two watchers with overlapping keys give one round and one CLI invocation per key (stub CLI). `issue_fanout_scoped`: a changed issue reaches only streams interested in it. `issue_failure_backoff`: a failed key is not retried within 10 min. `set_interest_bounded`: 100 `SetInterest` calls in 1 s give at most 4 applied sets, and a 513-key set is refused. `import_k_round_trip`: the 431-issue fixture round-trips, and a 20-key round writes the file once. `idle_no_cli`: all-fresh keys over 10 idle minutes (paused clock) give zero CLI calls and zero wakes before the earliest due time. `old_writers_fenced` (K): a GPUI naming `d,p,n` only is refused, and `~/Work` sees no git operation from it and `issue-titles.json` is unchanged. `k_waits_for_old_sessions`: with a `d,p,n` session connected, K activation does not activate and returns the refusal after the wait; once that session disconnects, a retry activates |
 | 5 | Review marks (handoff V) | Agent: import V, `ReviewMarks` with checkout-scoped shards and containment checks. GPUI: `shared_marks_writer` and `marks::load_merged` for Live → service; the toggle saves asynchronously and keeps content-change invalidation (`C/review/collect.rs:604-622`). Guard: no GPUI use of `ViewedMarks::save*` or `review-viewed.json` | `import_v_checkout_keyed`: two checkouts, one deleted file and one submodule keep their content IDs; an unmatched path, including a remote-host path, goes to recovery and nothing is sent to another host. `marks_toggle_off_ui_thread`: the GPUI toggle does no file I/O on the UI thread (an I/O probe in the test host). `marks_shared_across_devices`: device A's mark is visible to device B on the same checkout and not on another checkout. `marks_bearer_containment`: shared bearer denied for an unrelated root, a symlink escape and another host's checkout. `content_change_invalidates`: an edited file shows unviewed. `old_writers_fenced` (V): a GPUI naming `d,p,n,k` only is refused, and review-viewed.json is unchanged |
 | 6 | Audit | A trace of startup, ordinary use, reconnect, quit, agent down, agent outdated and agent restarted, against isolated roots (`GITTERM_V6_CONFIG_DIR`, `GITTERM_V6_AGENT_CONFIG_DIR`, `GITTERM_GPUI_CONFIG_DIR`). Assert zero client writes under any of the Stage 4 file names, except `presentation-outbox.json` on quit with the agent down, with a negative control (re-enable one deleted writer in a test build, and the trace must catch it). Re-run the idle budget. Tick the Done checklist rows for settings, layout, other desktop state and Work background work | `stage4_trace_client_writes` (with the negative control). Full guard file |
