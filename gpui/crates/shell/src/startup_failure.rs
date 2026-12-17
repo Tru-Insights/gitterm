@@ -91,6 +91,11 @@ impl Render for StartupFailure {
 }
 
 pub(crate) fn show(cx: &mut App, error: &str) {
+    eprintln!("[gpui-startup] {error}");
+    show_prompt(cx, error);
+}
+
+fn show_prompt(cx: &mut App, error: &str) {
     let (label, root) = root_for_message();
     let (title, message) = prompt_text(error, label, &root);
     let opened = cx.open_window(WindowOptions::default(), move |window, cx| {
@@ -121,13 +126,43 @@ pub(crate) fn show(cx: &mut App, error: &str) {
 
 /// Used when startup failed before there was a GPUI event loop or state writer.
 pub fn show_startup_failure(error: &str) -> ! {
+    eprintln!("[gpui-startup] {error}");
     let error = error.to_owned();
-    gpui_kit::application().run(move |cx| show(cx, &error));
+    gpui_kit::application().run(move |cx| show_prompt(cx, &error));
     std::process::exit(1);
 }
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn tru150_in_app_startup_failure_is_logged(cx: &mut gpui::TestAppContext) {
+        const CHILD: &str = "GITTERM_GPUI_STARTUP_FAILURE_FIXTURE";
+        const EXAMPLE: &str = "refuse live browser-profile ownership: fixture Chromium";
+        if std::env::var_os(CHILD).is_some() {
+            let _app = crate::test_app::Cleanup::new(cx);
+            cx.update(|cx| super::show(cx, EXAMPLE));
+            assert!(cx.has_pending_prompt());
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "startup_failure::tests::tru150_in_app_startup_failure_is_logged",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("GITTERM_GPUI_CONFIG_DIR", dir.path())
+            .env("GITTERM_V6_CONFIG_DIR", dir.path().join("desktop"))
+            .env("GITTERM_V6_AGENT_CONFIG_DIR", dir.path().join("agent"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{output:?}");
+        assert!(stderr.contains(EXAMPLE), "{stderr}");
+    }
+
     #[test]
     fn startup_failure_presented_to_user_contains_error_and_preview_root() {
         let text = super::detail(

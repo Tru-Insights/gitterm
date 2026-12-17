@@ -86,6 +86,7 @@ fn agent_fences(root: &Path) -> bool {
 pub struct IcedQuiescence {
     source: PathBuf,
     locks: Option<SourceLocks>,
+    browser_released: bool,
 }
 
 #[derive(Debug)]
@@ -103,6 +104,10 @@ impl IcedQuiescence {
 
     pub fn source_identity(&self) -> Option<(u64, u64)> {
         self.locks.as_ref().map(|locks| locks.state.identity())
+    }
+
+    pub(crate) fn browser_released(&self) -> bool {
+        self.browser_released
     }
 }
 
@@ -245,7 +250,7 @@ fn blocking_lsof(
 }
 
 #[cfg(test)]
-pub(crate) use tests::acquire_catalog_fixture;
+pub(crate) use tests::{acquire_catalog_fixture, acquire_catalog_with_browser_fixture};
 
 /// Iced holds this alongside the desktop state lock. GPUI Live also holds
 /// the desktop state lock, so that lock alone cannot identify Iced.
@@ -556,6 +561,7 @@ fn acquire_with(
             return Ok(IcedQuiescence {
                 source,
                 locks: None,
+                browser_released: true,
             });
         }
         Err(error) => return Err(format!("verify legacy root {}: {error}", source.display())),
@@ -662,7 +668,12 @@ fn acquire_with(
     }
     verify_flush(&source, &request, catalog)?;
     verify_workers(&source, &request, &after, catalog)?;
-    verify_profile(&source, system, &listeners)?;
+    let browser_released = match verify_profile(&source, system, &listeners) {
+        Ok(()) => true,
+        // Catalog activation can back up the rest of the source without Chrome.
+        Err(_) if catalog.is_some() => false,
+        Err(error) => return Err(error),
+    };
 
     if request.owner.is_some() || request.gpui.is_some() {
         fs::remove_file(&request_path).map_err(|error| {
@@ -674,6 +685,7 @@ fn acquire_with(
     }
     Ok(IcedQuiescence {
         source,
+        browser_released,
         locks: Some(SourceLocks {
             state,
             _workspaces: workspaces,
@@ -1451,6 +1463,24 @@ mod tests {
         )
     }
 
+    pub(crate) fn acquire_catalog_with_browser_fixture(
+        source: &Path,
+    ) -> Result<IcedQuiescence, String> {
+        let profile = source.join("browser-profile");
+        let mut inventory = Fixture::default();
+        inventory.chrome_pid = Some(std::process::id());
+        inventory.argv.extend([
+            "Chromium".into(),
+            format!("--user-data-dir={}", profile.display()),
+        ]);
+        acquire_with(
+            source,
+            &inventory,
+            Duration::ZERO,
+            Some(&CatalogDrain::default()),
+        )
+    }
+
     #[test]
     fn catalog_keeps_agent_task_lock_and_fences_source_writers() {
         let root = tempfile::tempdir().unwrap();
@@ -1470,6 +1500,25 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn tru150_catalog_can_activate_while_chrome_holds_the_desktop_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        fs::create_dir(&profile).unwrap();
+        let singleton = profile.join("SingletonLock");
+        let pid = std::process::id();
+        let lock_target = format!("fixture-host-{pid}");
+        std::os::unix::fs::symlink(&lock_target, &singleton).unwrap();
+        let while_open = acquire_catalog_with_browser_fixture(root.path()).map(|lease| {
+            assert!(!lease.browser_released());
+        });
+        assert_eq!(fs::read_link(singleton).unwrap(), Path::new(&lock_target));
+        let released = acquire_catalog_fixture(root.path())
+            .expect("a stale singleton must allow catalog activation");
+        assert!(released.browser_released());
+        while_open.expect("activate catalog with Chrome still open");
     }
 
     #[test]

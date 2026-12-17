@@ -1,5 +1,8 @@
 use super::*;
-use crate::{agentd::workspace_catalog::tests::fixture, iced_retirement::acquire_catalog_fixture};
+use crate::{
+    agentd::workspace_catalog::tests::fixture,
+    iced_retirement::{acquire_catalog_fixture, acquire_catalog_with_browser_fixture},
+};
 use serde_json::Value;
 use std::os::unix::fs::MetadataExt;
 
@@ -156,11 +159,63 @@ fn cancelled_backup_or_corrupt_record_never_activates() {
 }
 
 #[test]
-fn reuses_existing_verified_backup_and_retains_historical_record() {
+fn tru150_catalog_backup_records_the_skipped_live_profile() {
     let sandbox = tempfile::tempdir().unwrap();
     let paths = paths(sandbox.path());
+    let profile = paths.source.join("browser-profile");
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("Cookies"), b"live profile data").unwrap();
+    let lock_target = format!("fixture-host-{}", std::process::id());
+    std::os::unix::fs::symlink(&lock_target, profile.join("SingletonLock")).unwrap();
+    let historical = serde_json::to_vec(&fixture()).unwrap();
+    fs::write(paths.source.join(LEGACY_DOCUMENT), &historical).unwrap();
+    fs::write(paths.source.join("settings.json"), b"{}").unwrap();
+
+    let snapshot = activate_with(
+        &paths,
+        acquire_catalog_with_browser_fixture,
+        |_, _, _, _| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    let saved = snapshot.activation.backup.unwrap();
+    let manifest = backup::verify(&saved, &paths.source).unwrap();
+    assert!(manifest.entries.iter().any(|entry| {
+        entry.path == Path::new("browser-profile")
+            && matches!(&entry.kind, backup::Kind::Skipped { reason }
+                if reason == "Chrome profile ownership has not been released")
+    }));
+    assert!(!saved.join("state/browser-profile").exists());
+    assert_eq!(
+        fs::read(saved.join("state").join(LEGACY_DOCUMENT)).unwrap(),
+        historical
+    );
+    assert_eq!(fs::read(saved.join("state/settings.json")).unwrap(), b"{}");
+    assert_eq!(
+        fs::read(profile.join("Cookies")).unwrap(),
+        b"live profile data"
+    );
+    assert_eq!(
+        fs::read_link(profile.join("SingletonLock")).unwrap(),
+        Path::new(&lock_target)
+    );
+}
+
+#[test]
+fn tru150_catalog_reuses_existing_verified_backup_with_a_live_profile() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let paths = paths(sandbox.path());
+    let profile = paths.source.join("browser-profile");
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("Cookies"), b"backed up before Chrome opened").unwrap();
+    fs::write(
+        paths.source.join(LEGACY_DOCUMENT),
+        serde_json::to_vec(&fixture()).unwrap(),
+    )
+    .unwrap();
     fs::create_dir(&paths.backups).unwrap();
     let saved = backup::create(&paths.source, &paths.backups, true).unwrap();
+    let lock_target = format!("fixture-host-{}", std::process::id());
+    std::os::unix::fs::symlink(&lock_target, profile.join("SingletonLock")).unwrap();
     let record = serde_json::to_vec(&json!({
         "root": paths.source,
         "backup": saved,
@@ -168,7 +223,14 @@ fn reuses_existing_verified_backup_and_retains_historical_record() {
     }))
     .unwrap();
     fs::write(&paths.legacy_live_record, &record).unwrap();
-    let snapshot = import(&paths).unwrap();
+    let snapshot = activate_with(
+        &paths,
+        acquire_catalog_with_browser_fixture,
+        |_, _, _, _| {
+            panic!("activation should reuse the verified backup");
+        },
+    )
+    .unwrap();
     assert_eq!(snapshot.activation.backup.as_ref(), Some(&saved));
     assert_eq!(fs::read(&paths.legacy_live_record).unwrap(), record);
     assert_eq!(fs::read_dir(&paths.backups).unwrap().count(), 1);
@@ -187,9 +249,13 @@ fn retries_at_the_verified_backup_receipt_after_interruption() {
         source_file: None,
         replaces: None,
     };
-    let saved = verified_backup(&paths, &owner, &pending, |_, _, _, _| {
-        ControlFlow::Continue(())
-    })
+    let saved = verified_backup(
+        &paths,
+        &owner,
+        &pending,
+        source.browser_released(),
+        |_, _, _, _| ControlFlow::Continue(()),
+    )
     .unwrap();
     drop(source);
     drop(owner);

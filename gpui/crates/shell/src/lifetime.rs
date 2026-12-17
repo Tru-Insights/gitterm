@@ -1,9 +1,6 @@
 //! Complete entity preparation and bounded drains before platform termination.
 use anyhow::{Context as _, Result, ensure};
-use gitterm_core::{
-    preview::Preview,
-    state_lock::{StateLock, TASK_CUTOVER_FILE},
-};
+use gitterm_core::{preview::Preview, state_lock::StateLock};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -135,7 +132,6 @@ impl Lifetime {
                 }
             }
         }
-        check_desktop_browser(lock.root(), roots.as_deref())?;
         Ok(CheckedLifetime {
             lock,
             marker,
@@ -157,25 +153,11 @@ impl Lifetime {
         if let Some(roots) = &self.roots {
             roots.scoped(&self.marker)?;
         }
-        check_desktop_browser(self.lock.root(), self.roots.as_deref())?;
         std::fs::remove_file(&self.marker)
             .with_context(|| format!("clear GPUI recovery marker {}", self.marker.display()))?;
         // The guard drops after all completion phases.
         Ok(())
     }
-}
-
-fn check_desktop_browser(root: &std::path::Path, preview: Option<&Preview>) -> Result<()> {
-    if preview.is_none() && root.join(TASK_CUTOVER_FILE).try_exists()? {
-        return Ok(());
-    }
-    let profile = root.join("browser-profile");
-    let profile = match preview {
-        Some(roots) => roots.scoped(&profile)?,
-        None => profile,
-    };
-    gitterm_browser::browser_control::verify_profile_released(&profile)?;
-    Ok(())
 }
 
 /// Holds only a lock and read-only checks; dropping it never removes a marker.
@@ -209,7 +191,11 @@ impl CheckedLifetime {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        options.open(&marker).and_then(|mut file| file.write_all(b"GPUI owner active; startup checks recorded launch identities and Chrome ownership\n"))
+        options
+            .open(&marker)
+            .and_then(|mut file| {
+                file.write_all(b"GPUI owner active; startup checks recorded launch identities\n")
+            })
             .with_context(|| format!("record GPUI lifetime {}", marker.display()))?;
         if recovering {
             eprintln!(
@@ -430,6 +416,56 @@ mod tests {
             .unwrap(),
         )
     }
+
+    #[test]
+    fn tru150_gpui_lifetime_allows_a_live_browser_profile() {
+        use std::{
+            fs,
+            os::unix::fs::symlink,
+            process::{Command, Stdio},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots(dir.path());
+        let profile = roots.root().join("browser-profile");
+        fs::create_dir_all(&profile).unwrap();
+        let executable = dir.path().join("Chromium");
+        fs::copy("/bin/cat", &executable).unwrap();
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&executable)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut browser = Command::new(executable)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lock = profile.join("SingletonLock");
+        let singleton = format!("fixture-host-{}", browser.id());
+        symlink(&singleton, &lock).unwrap();
+        let refusal =
+            gitterm_browser::browser_control::verify_profile_released(&profile).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("refuse live browser-profile ownership")
+        );
+
+        let lifetime = Lifetime::acquire(&roots).and_then(Lifetime::finish);
+        assert!(browser.try_wait().unwrap().is_none());
+        drop(browser.stdin.take());
+        assert!(browser.wait().unwrap().success());
+        lifetime.unwrap();
+        assert_eq!(
+            fs::read_link(lock).unwrap(),
+            std::path::Path::new(&singleton)
+        );
+        assert!(!roots.root().join(RECOVERY).exists());
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn tru274_w6a_bg111_signal_child(cx: &mut gpui::TestAppContext) {
