@@ -121,7 +121,6 @@ fn main() {
     }
     text_smoothing::initialize();
     if let Err(error) = run() {
-        eprintln!("{error}");
         gitterm_gpui_shell::show_startup_failure(&error);
     }
 }

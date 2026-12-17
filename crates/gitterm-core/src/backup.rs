@@ -464,10 +464,18 @@ pub fn create_with_progress(
 pub fn create_with_reservation(
     root: &Path,
     parent: &Path,
+    browser_released: bool,
     progress: impl FnMut(u64, u64, u64, u64) -> ControlFlow<()>,
     reserve: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<CreatedBackup> {
-    create_with(root, parent, true, progress, reserve, |_| Ok(()))
+    create_with(
+        root,
+        parent,
+        browser_released,
+        progress,
+        reserve,
+        |_| Ok(()),
+    )
 }
 
 /// Remove the partial destination recorded by a reservation. Completed

@@ -436,6 +436,7 @@ impl MovingSettings {
             _ = view.update(cx, |view, cx| match result {
                 Ok(()) => cx.restart(),
                 Err(error) => {
+                    eprintln!("[gpui-startup] {error}");
                     view.running = false;
                     view.new_installation = matches!(error, ConnectError::NewInstallation(_));
                     view.message = error.to_string();
@@ -504,6 +505,7 @@ pub(crate) fn show_window(
     cx: &mut gpui::App,
 ) -> anyhow::Result<()> {
     use gpui::AppContext as _;
+    eprintln!("[gpui-startup] {error}");
     cx.open_window(gpui::WindowOptions::default(), |_, cx| {
         cx.new(|_| MovingSettings {
             source,
