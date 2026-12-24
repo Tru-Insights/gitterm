@@ -1274,3 +1274,221 @@ fn tru150_startup_failure_warning_survives_app_fallback(cx: &mut TestAppContext)
     });
     owner.update(cx, |owner, _| owner.shutdown());
 }
+
+#[gpui::test]
+fn roster_and_pr_snapshot_budgets_at_live_scale(cx: &mut TestAppContext) {
+    if child("roster_and_pr_snapshot_budgets_at_live_scale") {
+        return;
+    }
+    use crate::roster_sync_tests::{
+        FACTS_READS, INPUT_CLONES, PR_PARSES, PR_REFRESHES, PROJECTIONS, SYNCS, WORKERS, WORKERS_VISITED,
+        live_scale_fixture,
+    };
+    use gitterm_core::merge_plan::PrState;
+    use gitterm_core::prs::{PullCore, WatchedPr};
+    use gitterm_core::work::pr_watch::{PullRequestGroup, Snapshot};
+    use gitterm_gpui_chat::model::roster::WorkerState;
+
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
+    cx.update(|cx| {
+        let link = owner.read(cx).pr_watch_link();
+        let services = Arc::new(owner.read(cx).host().services().clone());
+        crate::pr_live::LivePrs::install(services, true, link, cx);
+        cx.set_global(crate::task_host::GpuiTaskHost(owner.clone()));
+    });
+    let ready = |peer: &mut MirrorPeer, cx: &mut TestAppContext| {
+        peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new() }).unwrap();
+        mirror_until(peer, cx, |command| matches!(command, MirrorCommand::Ready));
+    };
+    ready(&mut peer, cx);
+    let (root, shell, chat, cx) = live_scale_fixture(cx);
+    let path = root.path().join("tasks.json");
+    let mut document = shell.read_with(cx, |shell, _| {
+        let facts = shell.roster_facts.as_ref().unwrap();
+        gitterm_core::tasks::TaskStoreDocument {
+            tasks: facts.tasks.clone(),
+            delegations: facts.workers.iter().rev().cloned().collect(),
+            ..Default::default()
+        }
+    });
+    let write = |document: &gitterm_core::tasks::TaskStoreDocument| {
+        std::fs::write(&path, serde_json::to_vec(document).unwrap()).unwrap();
+    };
+    write(&document);
+    let live = cx.update(|_, cx| cx.global::<crate::pr_live::LivePrs>().clone());
+    let mut row = MirrorWorker {
+        task_id: "placeholder-task-0".into(),
+        task_session_id: "placeholder-worker-session-0".into(),
+        workspace: "Placeholder 0".into(),
+        live: true,
+        needs_input: false,
+        agent_session_id: "placeholder-worker".into(),
+    };
+    let mut revision = 0;
+    let mut send = |peer: &MirrorPeer, cx: &mut gpui::VisualTestContext, mut snapshot: MirrorSnapshot| {
+        revision += 1;
+        snapshot.revision = revision;
+        peer.workers.send(Ok(snapshot)).unwrap();
+        mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| {
+            owner.test_worker_revision() == Some(revision)
+        }));
+    };
+    let event = |row: Option<&MirrorWorker>, store_revision, pr_watch_json| MirrorSnapshot {
+        workers: row.into_iter().cloned().collect(),
+        store_path: path.to_string_lossy().into_owned(),
+        store_revision,
+        pr_watch_json,
+        ..Default::default()
+    };
+    let assert_worker = |cx: &mut gpui::VisualTestContext, card_state, roster_state| {
+        chat.read_with(cx, |chat, _| {
+            let card = chat.test_cards().iter().find(|card| {
+                card.delegation.delegation_id == "placeholder-worker-0"
+            }).unwrap();
+            assert_eq!(card.worker.as_ref().unwrap()["session_state"], card_state);
+        });
+        shell.read_with(cx, |shell, _| {
+            let row = shell.roster_projections_seen[&chat.entity_id()].rows.iter().find(|row| {
+                row.id == "dlg:placeholder-worker-0"
+            }).unwrap();
+            assert_eq!(row.state, roster_state);
+        });
+    };
+    let counts = || [SYNCS.get(), WORKERS_VISITED.get(), INPUT_CLONES.get(), PROJECTIONS.get(), FACTS_READS.get()];
+    let budget = |label, before: [usize; 5]| {
+        let after = counts();
+        let delta = std::array::from_fn::<_, 5, _>(|n| after[n] - before[n]);
+        eprintln!("TRU-303 {label} (syncs, visits, inputs, projections, facts reads): {delta:?}");
+        delta
+    };
+    send(&peer, cx, event(None, 1, None));
+    assert_worker(cx, "exited", WorkerState::Failed);
+
+    let before = counts();
+    send(&peer, cx, event(Some(&row), 1, None));
+    // Two parent chats own a delegation using this worker session.
+    assert_eq!(budget("worker started", before), [1, WORKERS, 2, 2, 1]);
+    assert_worker(cx, "running", WorkerState::Running);
+
+    let before = counts();
+    send(&peer, cx, event(Some(&row), 1, None));
+    assert_eq!(budget("unchanged worker snapshot", before), [0; 5]);
+
+    row.needs_input = true;
+    send(&peer, cx, event(Some(&row), 1, None));
+    assert_worker(cx, "waiting", WorkerState::Waiting);
+    send(&peer, cx, event(None, 1, None));
+    assert_worker(cx, "exited", WorkerState::Failed);
+
+    send(&peer, cx, event(Some(&row), 1, None));
+    owner.update(cx, |owner, _| owner.test_clear_worker_snapshot());
+    let before = counts();
+    send(&peer, cx, event(None, 1, None));
+    assert_eq!(budget("clear followed by empty snapshot", before), [1, WORKERS, 2, 2, 1]);
+    assert_worker(cx, "exited", WorkerState::Failed);
+
+    let finished = document.delegations.last_mut().unwrap();
+    finished.status = gitterm_core::tasks::DelegationStatus::Completed;
+    finished.result = Some(serde_json::from_value(json!({
+        "handoff": {"summary": "Placeholder result", "updated_at": "2026-01-01T00:00:00Z"}
+    })).unwrap());
+    write(&document);
+    send(&peer, cx, event(None, 2, None));
+    assert_worker(cx, "done", WorkerState::Done);
+
+    let before = counts();
+    const EVENTS: usize = 12;
+    for _ in 0..EVENTS {
+        owner.update(cx, |_, cx| cx.notify());
+    }
+    cx.run_until_parked();
+    let noisy = budget("unchanged host notifications", before);
+    assert_eq!(&noisy[..4], &[EVENTS, WORKERS * EVENTS, 0, 0]);
+    assert!(noisy[4] <= 2);
+
+    let before = counts();
+    shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
+    cx.run_until_parked();
+    assert_eq!(budget("unchanged saved facts", before), [0, 0, 0, 0, 1]);
+    let before = counts();
+    shell.update_in(cx, |shell, window, cx| {
+        shell.select_workspace_id(shell.workspaces[1].workspace.id, window, cx);
+    });
+    crate::h2_tests::draw(cx);
+    let switched = budget("workspace switch", before);
+    assert!(switched[0] <= 1 && switched[1] <= WORKERS);
+    assert!(switched[4] <= 2);
+
+    let key = gitterm_core::merge_plan::PrKey::new("placeholder/repo", 1);
+    let id = key.id();
+    let mut pr = WatchedPr::new(key);
+    pr.snapshot.core = Some(PullCore { state: Some(PrState::Open), ..Default::default() });
+    let mut snapshot = Snapshot::default();
+    let mut pr_json = |pr: &WatchedPr| {
+        snapshot.watch.prs.insert(id.clone(), pr.clone());
+        snapshot.groups.insert("placeholder".into(), vec![PullRequestGroup {
+            root: "placeholder".into(), title: "Placeholder PR".into(), prs: vec![pr.clone()],
+        }]);
+        serde_json::to_string(&snapshot).unwrap()
+    };
+    let before = counts();
+    let parses = PR_PARSES.get();
+    let refreshes = PR_REFRESHES.get();
+    let identical = pr_json(&pr);
+    send(&peer, cx, event(None, 2, Some(identical.clone())));
+    assert_eq!(budget("PR-only snapshot", before), [1, WORKERS, 0, 0, 1]);
+    assert_eq!(PR_PARSES.get(), parses + 1);
+    assert_eq!(PR_REFRESHES.get(), refreshes + 1);
+    let before = counts();
+    send(&peer, cx, event(None, 2, Some(identical)));
+    assert_eq!(budget("identical PR JSON", before), [0; 5]);
+    assert_eq!(PR_PARSES.get(), parses + 1);
+    assert_eq!(PR_REFRESHES.get(), refreshes + 1);
+
+    pr.checked_at = Some("2026-01-01T00:00:00Z".into());
+    let before = counts();
+    send(&peer, cx, event(None, 2, Some(pr_json(&pr))));
+    assert_eq!(budget("PR heartbeat within 60 seconds", before), [0; 5]);
+    assert_eq!(PR_REFRESHES.get(), refreshes + 1);
+    assert_eq!(live.read(|snapshot| snapshot.watch.prs[&id].checked_at.clone()), pr.checked_at);
+    assert_eq!(live.read(|snapshot| snapshot.groups["placeholder"][0].prs[0].checked_at.clone()), pr.checked_at);
+
+    owner.update(cx, |owner, _| {
+        owner.test_expire_pr_refresh();
+    });
+    pr.checked_at = Some("2026-01-01T00:01:00Z".into());
+    send(&peer, cx, event(None, 2, Some(pr_json(&pr))));
+    assert_eq!(PR_REFRESHES.get(), refreshes + 2);
+    pr.snapshot.core.as_mut().unwrap().state = Some(PrState::Merged);
+    let merged = pr_json(&pr);
+    send(&peer, cx, event(None, 2, Some(merged.clone())));
+    assert_eq!(PR_REFRESHES.get(), refreshes + 3);
+    assert_eq!(live.read(|snapshot| snapshot.watch.prs[&id].snapshot.core.as_ref().unwrap().state), Some(PrState::Merged));
+
+    for _ in 0..2 {
+        let parses = PR_PARSES.get();
+        owner.update(cx, |owner, _| owner.notice = None);
+        send(&peer, cx, event(None, 2, Some("{".into())));
+        assert_eq!(PR_PARSES.get(), parses + 1, "failed parses never enter the deduplication state");
+        owner.read_with(cx, |owner, _| {
+            assert!(owner.notice.as_ref().unwrap().contains("Read agent PR snapshot"));
+        });
+    }
+
+    let mut next = mirror_peer(&fake, &fixture);
+    peer.events.send(MirrorEvent::Disconnected { reason: "Placeholder disconnect".into() }).unwrap();
+    ready(&mut next, cx);
+    assert!(live.read(|snapshot| snapshot.error.is_some()));
+    let parses = PR_PARSES.get();
+    let refreshes = PR_REFRESHES.get();
+    send(&next, cx, event(None, 2, Some(merged)));
+    assert_eq!(PR_PARSES.get(), parses + 1);
+    assert_eq!(PR_REFRESHES.get(), refreshes + 1);
+    assert!(live.read(|snapshot| snapshot.error.is_none()));
+    owner.update(cx, |owner, _| owner.shutdown());
+}
