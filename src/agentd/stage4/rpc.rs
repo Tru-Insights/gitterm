@@ -187,13 +187,7 @@ impl Stage4Services {
             .catalog
             .snapshot()
             .map_err(|_| Status::failed_precondition("the workspace catalog is not active"))?;
-        Ok((
-            DesktopSource {
-                root: snapshot.activation.source.clone(),
-                identity: snapshot.activation.source_identity,
-            },
-            snapshot,
-        ))
+        Ok((DesktopSource::saved(&snapshot.activation), snapshot))
     }
 
     /// Serve the stores that were active before this start.
@@ -230,9 +224,7 @@ impl Stage4Services {
             let snapshot = catalog
                 .snapshot()
                 .map_err(|_| HandoffError::Invalid("the workspace catalog is not active".into()))?;
-            if snapshot.activation.source != source.root
-                || snapshot.activation.source_identity != source.identity
-            {
+            if DesktopSource::saved(&snapshot.activation) != source {
                 return Err(HandoffError::Invalid(
                     "the desktop source changed during activation; retry".into(),
                 ));

@@ -295,7 +295,8 @@ fn verified_backup(
     let mut recorded = None;
     if let Some(pending) = read_optional::<BackupReceipt>(&receipt_path)? {
         if pending.activation.source != *source
-            || pending.activation.source_identity != activation.source_identity
+            || state_handoff::resume_identity(source, pending.activation.source_identity)
+                != activation.source_identity
         {
             return Err(CatalogError::Invalid(
                 "pending catalog import belongs to a different source".into(),
