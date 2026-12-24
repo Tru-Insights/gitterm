@@ -346,15 +346,16 @@ enum EditKey {
     SelectAll,
 }
 
-/// `key` ignores modifiers; Caps Lock does not change the command.
-fn edit_key(key: &str, modifiers: NSEventModifierFlags) -> Option<EditKey> {
+/// `key` ignores modifiers; Caps Lock does not change the command. A web page may
+/// have its own Cmd+A, so only a local document gives that one to WebKit.
+fn edit_key(key: &str, modifiers: NSEventModifierFlags, local: bool) -> Option<EditKey> {
     let held = modifiers & NSEventModifierFlags::DeviceIndependentFlagsMask;
     if held & !NSEventModifierFlags::CapsLock != NSEventModifierFlags::Command {
         return None;
     }
     match key.to_ascii_lowercase().as_str() {
         "c" => Some(EditKey::Copy),
-        "a" => Some(EditKey::SelectAll),
+        "a" if local => Some(EditKey::SelectAll),
         _ => None,
     }
 }
@@ -364,7 +365,7 @@ fn edit_key(key: &str, modifiers: NSEventModifierFlags) -> Option<EditKey> {
 struct EditKeys(Option<Retained<AnyObject>>);
 
 impl EditKeys {
-    fn new(view: Retained<WKWebView>) -> Self {
+    fn new(view: Retained<WKWebView>, local: bool) -> Self {
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a live event, on the main thread.
             let key = unsafe { event.as_ref() };
@@ -380,7 +381,7 @@ impl EditKeys {
                 && key.windowNumber() == view.window().map_or(0, |w| w.windowNumber()))
             .then(|| key.charactersIgnoringModifiers())
             .flatten()
-            .and_then(|text| edit_key(&text.to_string(), key.modifierFlags()));
+            .and_then(|text| edit_key(&text.to_string(), key.modifierFlags(), local));
             let sender = None::<&AnyObject>;
             // SAFETY: WKWebView implements both standard responder actions.
             match command {
@@ -466,7 +467,7 @@ impl LocalWebKitHost {
         view.setHidden(true);
         parent.addSubview(&view);
         Ok(Self {
-            _edit_keys: EditKeys::new(view.clone()),
+            _edit_keys: EditKeys::new(view.clone(), local),
             view,
             parent,
             navigation,
@@ -671,18 +672,21 @@ mod edit_key_tests {
     #[test]
     fn only_plain_command_c_and_a_are_taken() {
         let command = NSEventModifierFlags::Command;
-        assert_eq!(edit_key("c", command), Some(EditKey::Copy));
-        assert_eq!(edit_key("a", command), Some(EditKey::SelectAll));
+        assert_eq!(edit_key("c", command, true), Some(EditKey::Copy));
+        assert_eq!(edit_key("c", command, false), Some(EditKey::Copy));
+        assert_eq!(edit_key("a", command, true), Some(EditKey::SelectAll));
+        // A web page keeps its own Cmd+A.
+        assert_eq!(edit_key("a", command, false), None);
         let caps = command | NSEventModifierFlags::CapsLock;
-        assert_eq!(edit_key("C", caps), Some(EditKey::Copy));
+        assert_eq!(edit_key("C", caps, true), Some(EditKey::Copy));
         for modifiers in [
             NSEventModifierFlags::empty(),
             NSEventModifierFlags::Control,
             command | NSEventModifierFlags::Shift,
             command | NSEventModifierFlags::Option,
         ] {
-            assert_eq!(edit_key("c", modifiers), None);
+            assert_eq!(edit_key("c", modifiers, true), None);
         }
-        assert_eq!(edit_key("k", command), None);
+        assert_eq!(edit_key("k", command, true), None);
     }
 }
