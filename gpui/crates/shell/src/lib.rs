@@ -5547,6 +5547,12 @@ impl Shell {
             .on_action(Self::background(cx, |_, _: &Fullscreen, w, _| {
                 w.toggle_fullscreen()
             }))
+            .on_action(Self::background(
+                cx,
+                |this, a: &SetSelectionColor, window, cx| {
+                    this.set_selection_color(a.color, window, cx)
+                },
+            ))
             .on_action(Self::background(cx, |this, a: &SetChatWidth, _, cx| {
                 this.set_chat_width(a.width, cx)
             }))
@@ -6549,8 +6555,8 @@ impl Render for Shell {
                                 .children(
                                     self.owner
                                         .read(cx)
-                                        .error
-                                        .clone()
+                                        .notice()
+                                        .map(str::to_owned)
                                         .map(|error| div().text_color(rgb(p.red)).child(error)),
                                 ),
                         )
@@ -6562,6 +6568,10 @@ impl Render for Shell {
                 .into_any_element();
         }
         let state = self.active(cx);
+        // AppKit draws embedded pages over GPUI, so a floating notice would be
+        // hidden behind one that reaches the bottom of the window.
+        let native_below = !self.bottom.read(cx).input.visible()
+            && (self.plans_open || self.content.read(cx).shows_viewer(state.workspace.id));
         let mut content = div()
             .flex_1()
             .min_w_0()
@@ -6624,7 +6634,7 @@ impl Render for Shell {
                     .child(self.workspace_slide(cx))
                     .child(self.bottom.clone())
                     .children(self.owner.read(cx).notice().map(|error| {
-                        div()
+                        let notice = div()
                             .id("preview-notice")
                             .debug_selector(|| "preview-notice".into())
                             .px_2()
@@ -6643,7 +6653,29 @@ impl Render for Shell {
                                         this.owner.update(cx, |owner, _| owner.dismiss_notice());
                                         cx.notify();
                                     })),
+                            );
+                        if native_below {
+                            return notice.into_any_element();
+                        }
+                        // Float over the page, so a notice never moves it.
+                        div()
+                            .relative()
+                            .h_0()
+                            .w_full()
+                            .child(
+                                notice
+                                    .occlude()
+                                    .absolute()
+                                    .bottom(px(8.))
+                                    .right(px(8.))
+                                    .max_w(gpui::relative(0.7))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .bg(rgb(p.mantle))
+                                    .shadow_md(),
                             )
+                            .into_any_element()
                     }))
                     .child(self.chrome.workspace_bar()),
             )

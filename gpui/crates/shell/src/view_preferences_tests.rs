@@ -146,6 +146,21 @@ fn gap2_fonts_and_chat_width_are_global_v6_preferences(cx: &mut TestAppContext) 
         shell.resize_font(false, -1., cx);
         shell.resize_chat_font(1., cx);
         shell.set_chat_width(gitterm_core::settings::ChatWidth::Wide, cx);
+    });
+    cx.update(|window, cx| {
+        window.dispatch_action(
+            Box::new(app_menus::SetSelectionColor {
+                color: gitterm_core::settings::SelectionColor::Teal,
+            }),
+            cx,
+        )
+    });
+    h2_tests::draw(cx);
+    shell.update(cx, |shell, cx| {
+        assert_eq!(
+            theme::selection_color(cx),
+            gitterm_core::settings::SelectionColor::Teal
+        );
         assert!(
             shell
                 .workspaces
@@ -160,10 +175,20 @@ fn gap2_fonts_and_chat_width_are_global_v6_preferences(cx: &mut TestAppContext) 
     expected.terminal_font_size = 17.;
     expected.chat_font_size = 16.;
     expected.chat_width = gitterm_core::settings::ChatWidth::Wide;
+    expected.selection_color = gitterm_core::settings::SelectionColor::Teal;
     saved(root.path(), cx, &expected);
     let iced = workspace_config::load_iced_settings_from(&root.path().join("v6"));
     cx.update(|window, cx| {
+        theme::set_selection_color(Default::default(), cx);
         theme::apply_settings(&iced, Some(window), cx);
+        assert_eq!(
+            gpui_component::Theme::global(cx).selection,
+            rgb(theme::selection_rgb(
+                gitterm_core::settings::SelectionColor::Teal,
+                gpui_component::Theme::global(cx).mode.is_dark()
+            ))
+            .into()
+        );
         assert_eq!(
             theme::font_sizes(cx),
             theme::FontSizes {

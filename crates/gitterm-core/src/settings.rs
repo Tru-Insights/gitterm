@@ -224,6 +224,43 @@ impl std::fmt::Display for ChatWidth {
     }
 }
 
+/// The highlight behind selected text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SelectionColor {
+    #[default]
+    Blue,
+    Purple,
+    Teal,
+    Amber,
+    Pink,
+    Subtle,
+}
+
+impl SelectionColor {
+    pub const ALL: [Self; 6] = [
+        Self::Blue,
+        Self::Purple,
+        Self::Teal,
+        Self::Amber,
+        Self::Pink,
+        Self::Subtle,
+    ];
+}
+
+impl std::fmt::Display for SelectionColor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Blue => "Blue",
+            Self::Purple => "Purple",
+            Self::Teal => "Teal",
+            Self::Amber => "Amber",
+            Self::Pink => "Pink",
+            Self::Subtle => "Subtle",
+        })
+    }
+}
+
 /// The PR watch (TRU-197). Edit the `pr_watch` object in `settings.json`:
 ///
 /// ```json
@@ -601,6 +638,9 @@ macro_rules! settings_data {
             /// ~/Work committing and pushing itself (TRU-201).
             #[serde(default)]
             pub work_notes: WorkNotesConfig,
+            /// Last, so settings saved as a sequence keep their positions.
+            #[serde(default)]
+            pub selection_color: SelectionColor,
         }
 
         impl<C: From<WorkspaceColor>, U: Default, R: Default> Default for $name<C, U, R> {
@@ -632,6 +672,7 @@ macro_rules! settings_data {
                     pr_watch: PrWatchConfig::default(),
                     delegations: DelegationsConfig::default(),
                     work_notes: WorkNotesConfig::default(),
+                    selection_color: SelectionColor::default(),
                 }
             }
         }
