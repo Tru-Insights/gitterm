@@ -371,3 +371,67 @@ fn recover_an_interrupted_backup_reservation() {
     assert!(!incomplete.exists());
     assert!(backup::verify(activated.activation.backup.as_ref().unwrap(), &paths.source).is_ok());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn pending_import_finishes_after_a_restart_changed_the_device_number() {
+    for (preparing, replaced) in [(true, false), (false, false), (true, true)] {
+        let sandbox = tempfile::tempdir().unwrap();
+        let paths = paths(sandbox.path());
+        fs::write(
+            paths.source.join(LEGACY_DOCUMENT),
+            serde_json::to_vec(&fixture()).unwrap(),
+        )
+        .unwrap();
+        let owner = StateLock::acquire_named_in_existing_root(&paths.agent, WRITER_LOCK).unwrap();
+        let source = acquire_catalog_fixture(&paths.source).unwrap();
+        let mut activation = Activation {
+            source: paths.source.clone(),
+            source_identity: source.source_identity(),
+            backup: None,
+            source_file: None,
+            replaces: None,
+        };
+        let backup = if preparing {
+            let reserved = paths.backups.join("reserved");
+            fs::create_dir_all(&reserved).unwrap();
+            reserved
+        } else {
+            verified_backup(
+                &paths,
+                &owner,
+                &activation,
+                source.browser_released(),
+                |_, _, _, _| ControlFlow::Continue(()),
+            )
+            .unwrap()
+        };
+        let (device, inode) = activation.source_identity.unwrap();
+        activation.source_identity = Some((device + 2, inode + u64::from(replaced)));
+        activation.backup = Some(backup.clone());
+        disk::persist(
+            &owner,
+            &paths.agent.join(IMPORT_RECEIPT),
+            &BackupReceipt {
+                activation,
+                preparing,
+            },
+        )
+        .unwrap();
+        drop(source);
+        drop(owner);
+        if replaced {
+            assert!(matches!(import(&paths), Err(CatalogError::Invalid(error))
+                if error.contains("different source")));
+            assert!(backup.exists());
+            continue;
+        }
+        let snapshot = import(&paths).unwrap();
+        // The new catalog records the identity as it is now.
+        assert_eq!(snapshot.activation.source_identity, Some((device, inode)));
+        assert_eq!(
+            snapshot.activation.backup.as_ref() == Some(&backup),
+            !preparing
+        );
+    }
+}
