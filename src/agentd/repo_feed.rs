@@ -86,19 +86,9 @@ impl Scope {
         mut changes: tokio::sync::broadcast::Receiver<Arc<workspace_catalog::Delta>>,
     ) {
         loop {
-            let Ok(snapshot) = self.writer.snapshot() else {
-                return;
-            };
-            if snapshot.catalog_id != self.catalog_id
-                || !snapshot.workspace_row(&self.uid).is_some_and(|row| {
-                    authority_fields(row)
-                        .zip(self.authority.iter())
-                        .all(|(current, expected)| current == expected)
-                })
-            {
+            if !self.is_current() {
                 return;
             }
-            drop(snapshot);
             if matches!(
                 changes.recv().await,
                 Err(tokio::sync::broadcast::error::RecvError::Closed)
@@ -106,6 +96,17 @@ impl Scope {
                 return;
             }
         }
+    }
+
+    fn is_current(&self) -> bool {
+        self.writer.snapshot().is_ok_and(|snapshot| {
+            snapshot.catalog_id == self.catalog_id
+                && snapshot.workspace_row(&self.uid).is_some_and(|row| {
+                    authority_fields(row)
+                        .zip(self.authority.iter())
+                        .all(|(current, expected)| current == expected)
+                })
+        })
     }
 }
 

@@ -461,6 +461,145 @@ async fn repo_feed_shared_cannot_remove_worktrees() {
 }
 
 #[tokio::test]
+async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path() {
+    use super::super::{
+        device_identity::{DesktopIdentity, MemoryBinding, OwnerProof},
+        local_owner_server::LocalOwnerConnection,
+    };
+    use gitterm_core::{
+        remote::local_owner::{device_proof, DEVICE_METADATA},
+        task_mcp::{CreateTaskRequest, ListTasksRequest, TaskControlOperation},
+    };
+    use pb::{repo_server::Repo, repo_worktree_action_request::Action};
+
+    let mut fixture = Fixture::new().await;
+    fixture.worktrees(&["trees/removable"]);
+    let worktree = fixture.checkout.join("trees/removable");
+    let mut checkout = fixture.watch().await;
+    let revision = event(&mut checkout).await.revision;
+    let agent_state = tempfile::tempdir().unwrap();
+    let agent_root = agent_state.path();
+    let identity = DesktopIdentity::new(agent_root, Arc::new(MemoryBinding::default()));
+    let secret = [17; 32];
+    let owner = identity
+        .enroll(
+            &OwnerProof::from_local_owner_connection(),
+            "fixture-device",
+            &secret,
+            "fixture",
+        )
+        .unwrap();
+    let proof = device_proof(&owner.device_id, &secret);
+    let service = fixture
+        .service
+        .clone()
+        .with_desktop_identity(identity)
+        .with_local_host(agent_root, "fixture-own".into())
+        .unwrap();
+    service
+        .local
+        .as_ref()
+        .unwrap()
+        .0
+        .install_workspace_catalog(service.workspace_catalog().unwrap().writer());
+    let service = service.with_task_host(agent_root).unwrap();
+    let host = service.task_host().unwrap();
+    let repo = service.repo_service().unwrap();
+    let request = |id: &str, action| {
+        let mut request = shared(pb::RepoWorktreeActionRequest {
+            request_id: id.into(),
+            workspace_uid: "repo-fixture".into(),
+            checkout: fixture.checkout.to_string_lossy().into_owned(),
+            worktree: worktree.to_string_lossy().into_owned(),
+            action: Some(action),
+        });
+        request.extensions_mut().insert(LocalOwnerConnection {
+            peer: "127.0.0.1:12345".parse().unwrap(),
+            stores: Default::default(),
+        });
+        request
+            .metadata_mut()
+            .insert(DEVICE_METADATA, proof.parse().unwrap());
+        request
+    };
+    let (started, worker_ready) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    *service.repo_feeds().before_worktree_git.lock().unwrap() = Some(Box::new(move || {
+        let _ = started.send(());
+        let _ = held.recv_timeout(Duration::from_secs(8));
+    }));
+    let remove = || {
+        request(
+            "remove",
+            Action::Remove(pb::RepoRemoveWorktree {
+                revision,
+                force: false,
+            }),
+        )
+    };
+    let removal = tokio::spawn({
+        let repo = repo.clone();
+        let request = remove();
+        async move { repo.worktree_action(request).await }
+    });
+    timeout(Duration::from_secs(3), worker_ready)
+        .await
+        .unwrap()
+        .unwrap();
+
+    timeout(
+        Duration::from_secs(3),
+        host.control(
+            None,
+            TaskControlOperation::List(ListTasksRequest {
+                include_archived: false,
+            }),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let conflict = timeout(
+        Duration::from_secs(3),
+        repo.worktree_action(request("adopt", Action::Adopt(pb::RepoAdoptWorktree {}))),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(conflict.code(), tonic::Code::FailedPrecondition);
+    assert!(conflict.message().contains("already pending"));
+    let create = TaskControlOperation::Create(CreateTaskRequest {
+        title: "conflict".into(),
+        objective: "Create from the pending checkout".into(),
+        repository_path: worktree.clone(),
+        workspace_name: None,
+        issue_key: None,
+        base_reference: None,
+        stopping_boundary: None,
+    });
+    let conflict = timeout(Duration::from_secs(3), host.control(None, create))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(conflict.contains("already pending"));
+    assert!(!removal.is_finished());
+    release.send(()).unwrap();
+    let receipt = timeout(Duration::from_secs(3), removal)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert_eq!(receipt.request_id, "remove");
+    assert!(!worktree.exists());
+    assert_eq!(
+        repo.worktree_action(remove()).await.unwrap().into_inner(),
+        receipt
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn repo_feed_principals_and_checkout_scope() {
     use super::super::{
         device_identity::{DesktopIdentity, MemoryBinding, OwnerProof},

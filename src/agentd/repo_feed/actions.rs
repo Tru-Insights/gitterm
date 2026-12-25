@@ -9,12 +9,15 @@ use gitterm_core::{
     tasks::{TaskLifecycle, TaskRecord, TaskStore, TaskWorktree, TaskWorktreeState},
     workspace_config::RepoKey,
 };
-use tokio::sync::{oneshot, Mutex};
+use tokio::{
+    sync::oneshot,
+    task::{Id, JoinSet},
+};
 use tonic::Status;
 
 use crate::agentd::task_host::{AgentExecutor, AgentTaskHost};
 
-use super::{admit, checkout::Feeds, job, pb, wire, Scope};
+use super::{admit, checkout::Feeds, pb, wire, Scope};
 use pb::{repo_worktree_action_request::Action, RepoWorktreeReceipt};
 
 pub(in crate::agentd) struct WorktreeJob {
@@ -24,13 +27,29 @@ pub(in crate::agentd) struct WorktreeJob {
     request_id: String,
     worktree: PathBuf,
     action: Action,
-    reply: oneshot::Sender<Result<RepoWorktreeReceipt, Status>>,
+    reply: Reply,
+}
+
+type Reply = oneshot::Sender<Result<RepoWorktreeReceipt, Status>>;
+type WorktreeResult = Result<Option<TaskRecord>, Status>;
+pub(in crate::agentd) type WorktreeEvent = Result<(Id, WorktreeResult), tokio::task::JoinError>;
+
+struct PendingWorktree {
+    request_key: (String, String),
+    retry_key: (String, PathBuf, PathBuf),
+    target: PathBuf,
+    feeds: Arc<Feeds>,
+    scope: Scope,
+    force: bool,
+    reply: Reply,
 }
 
 #[derive(Default)]
 pub(in crate::agentd) struct WorktreeActions {
     receipts: HashMap<(String, String), RepoWorktreeReceipt>,
     failed_removals: HashMap<(String, PathBuf, PathBuf), String>,
+    jobs: JoinSet<WorktreeResult>,
+    pending: HashMap<Id, PendingWorktree>,
 }
 
 pub(super) async fn submit(
@@ -74,160 +93,217 @@ pub(super) async fn submit(
 }
 
 impl WorktreeActions {
-    pub(in crate::agentd) async fn run(
-        &mut self,
-        executor: &Arc<Mutex<AgentExecutor>>,
-        request: WorktreeJob,
-    ) {
+    pub(in crate::agentd) fn start(&mut self, exec: &AgentExecutor, request: WorktreeJob) {
+        let key = (request.device.clone(), request.request_id.clone());
+        if let Some(receipt) = self.receipts.get(&key) {
+            let _ = request.reply.send(Ok(receipt.clone()));
+            return;
+        }
+        let (target, force) = match self.check(exec, &request, &key) {
+            Ok(checked) => checked,
+            Err(error) => {
+                let _ = request.reply.send(Err(error));
+                return;
+            }
+        };
         let WorktreeJob {
             feeds,
             device,
             scope,
-            request_id,
             worktree,
             action,
             reply,
+            ..
         } = request;
-        let key = (device.clone(), request_id.clone());
-        let result = if let Some(receipt) = self.receipts.get(&key) {
-            Ok(receipt.clone())
-        } else {
-            self.act(executor, &feeds, device, scope, worktree, action)
-                .await
-                .map(|task_id| {
-                    let receipt = RepoWorktreeReceipt {
-                        request_id,
-                        task_id,
-                    };
-                    self.receipts.insert(key, receipt.clone());
-                    receipt
-                })
-        };
-        let _ = reply.send(result);
-    }
-
-    async fn act(
-        &mut self,
-        executor: &Arc<Mutex<AgentExecutor>>,
-        feeds: &Feeds,
-        device: String,
-        scope: Scope,
-        worktree: PathBuf,
-        action: Action,
-    ) -> Result<Option<String>, Status> {
-        let scope = job(move || {
-            let fresh = admit(
-                scope.writer.clone(),
-                scope.uid.clone(),
-                &scope.checkout.to_string_lossy(),
-                scope.allow_linked,
-            )?;
-            if fresh.catalog_id != scope.catalog_id || fresh.checkout != scope.checkout {
+        let root = scope.checkout.clone();
+        let retry_key = (device, root.clone(), worktree.clone());
+        let writer = scope.writer.clone();
+        let uid = scope.uid.clone();
+        let catalog_id = scope.catalog_id.clone();
+        let allow_linked = scope.allow_linked;
+        #[cfg(test)]
+        let before_git = feeds.before_worktree_git.lock().unwrap().take();
+        let job = self.jobs.spawn_blocking(move || {
+            let fresh = admit(writer, uid, &root.to_string_lossy(), allow_linked)?;
+            if fresh.catalog_id != catalog_id || fresh.repo()? != root {
                 return Err(Status::permission_denied(
                     "worktree action checkout grant changed",
                 ));
             }
-            Ok(fresh)
-        })
-        .await?;
-        let root = scope.repo()?.to_path_buf();
-        let owned = {
-            let exec = executor.lock().await;
-            let store = exec
-                .host
-                .store()
-                .as_ref()
-                .ok_or_else(task_store_unavailable)?;
+            #[cfg(test)]
+            if let Some(before_git) = before_git {
+                before_git();
+            }
+            match action {
+                Action::Adopt(_) => adopted_task(&root, &fresh.name, &worktree).map(Some),
+                Action::Remove(_) => {
+                    task_worktree::remove_unmanaged_worktree_blocking(&root, &worktree, force)
+                        .map(|()| None)
+                        .map_err(Status::failed_precondition)
+                }
+            }
+        });
+        self.pending.insert(
+            job.id(),
+            PendingWorktree {
+                request_key: key,
+                retry_key,
+                target,
+                feeds,
+                scope,
+                force,
+                reply,
+            },
+        );
+    }
+
+    fn check(
+        &self,
+        exec: &AgentExecutor,
+        request: &WorktreeJob,
+        key: &(String, String),
+    ) -> Result<(PathBuf, bool), Status> {
+        let root = request.scope.repo()?;
+        let path = &request.worktree;
+        let target = resolve_existing_prefix(path);
+        if self.pending.values().any(|entry| {
+            &entry.request_key == key
+                || target.starts_with(&entry.target)
+                || entry.target.starts_with(&target)
+                || root.starts_with(&entry.target)
+                || entry.scope.checkout.starts_with(&target)
+        }) {
+            return Err(Status::failed_precondition(
+                "A worktree action is already pending on this path",
+            ));
+        }
+        let store = exec
+            .host
+            .store()
+            .as_ref()
+            .ok_or_else(task_store_unavailable)?;
+        let owner = owning_task(
+            path,
             store
                 .tasks()
                 .iter()
-                .filter_map(|task| {
-                    task.worktree
-                        .path
-                        .as_ref()
-                        .map(|path| (path.clone(), task.title.clone()))
-                })
-                .collect::<Vec<_>>()
-        };
-        let owner = job({
-            let worktree = worktree.clone();
-            move || Ok(owning_task(&worktree, &owned))
-        })
-        .await?;
-
-        match action {
+                .filter_map(|task| Some((task.worktree.path.as_deref()?, task.title.as_str()))),
+        );
+        let force = match &request.action {
             Action::Adopt(_) => {
                 if owner.is_some() {
                     return Err(Status::failed_precondition(
                         "Worktree already belongs to a task",
                     ));
                 }
-                let root = root.clone();
-                let task = job(move || adopted_task(&root, &scope.name, &worktree)).await?;
-                let task_id = task.task_id.clone();
-                let executor = executor.clone();
-                job(move || {
-                    let mut exec = executor.blocking_lock();
-                    let store = exec
-                        .host
-                        .store_mut()
-                        .as_mut()
-                        .ok_or_else(task_store_unavailable)?;
-                    insert_task(store, task)
-                })
-                .await?;
-                Ok(Some(task_id))
+                false
             }
             Action::Remove(remove) => {
-                check_removal(&root, &worktree, owner.as_deref())?;
-                let current = feeds.current_revision(&root);
+                check_removal(root, path, owner)?;
+                let current = request.feeds.current_revision(root);
                 if current == 0 || current != remove.revision {
                     return Err(wire::stale(current));
                 }
-                let retry = (device, root.clone(), worktree.clone());
-                let force = task_worktree::removal_force(
+                let retry = (request.device.clone(), root.to_path_buf(), path.clone());
+                task_worktree::removal_force(
                     remove.force,
                     self.failed_removals.get(&retry).map(String::as_str),
                 )
-                .map_err(Status::failed_precondition)?;
-                let result = job({
-                    let worktree = worktree.clone();
-                    let root = root.clone();
-                    move || {
-                        task_worktree::remove_unmanaged_worktree_blocking(&root, &worktree, force)
-                            .map_err(Status::failed_precondition)
-                    }
-                })
-                .await;
-                match result {
-                    Ok(()) => {
-                        self.failed_removals.remove(&retry);
-                        feeds.refresh_worktrees(&root);
-                        Ok(None)
-                    }
-                    Err(error) => {
-                        if !force && task_worktree::offer_force(error.message()) {
-                            self.failed_removals
-                                .insert(retry, error.message().to_owned());
-                        }
-                        Err(error)
-                    }
+                .map_err(Status::failed_precondition)?
+            }
+        };
+        Ok((target, force))
+    }
+
+    pub(in crate::agentd) fn blocks_creation(&self, path: &Path) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        let path = resolve_existing_prefix(path);
+        self.pending
+            .values()
+            .any(|entry| path.starts_with(&entry.target))
+    }
+
+    pub(in crate::agentd) async fn next(&mut self) -> Option<WorktreeEvent> {
+        self.jobs.join_next_with_id().await
+    }
+
+    pub(in crate::agentd) fn finish(&mut self, exec: &mut AgentExecutor, event: WorktreeEvent) {
+        let (id, result) = match event {
+            Ok((id, result)) => (id, result),
+            Err(error) => (
+                error.id(),
+                Err(Status::internal(format!("Repo worktree worker: {error}"))),
+            ),
+        };
+        let pending = self
+            .pending
+            .remove(&id)
+            .expect("pending Repo worktree action");
+        let result = match result {
+            Ok(Some(task)) => {
+                let task_id = task.task_id.clone();
+                if pending.scope.is_current() {
+                    exec.host
+                        .store_mut()
+                        .as_mut()
+                        .ok_or_else(task_store_unavailable)
+                        .and_then(|store| insert_task(store, task))
+                        .map(|()| Some(task_id))
+                } else {
+                    Err(Status::permission_denied(
+                        "worktree action checkout grant changed",
+                    ))
                 }
             }
-        }
+            Ok(None) => {
+                self.failed_removals.remove(&pending.retry_key);
+                pending.feeds.refresh_worktrees(&pending.scope.checkout);
+                Ok(None)
+            }
+            Err(error) => {
+                if !pending.force && task_worktree::offer_force(error.message()) {
+                    self.failed_removals
+                        .insert(pending.retry_key, error.message().to_owned());
+                }
+                Err(error)
+            }
+        };
+        let result = result.map(|task_id| {
+            let receipt = RepoWorktreeReceipt {
+                request_id: pending.request_key.1.clone(),
+                task_id,
+            };
+            self.receipts.insert(pending.request_key, receipt.clone());
+            receipt
+        });
+        let _ = pending.reply.send(result);
     }
+}
+
+// Keep the same reservation key while the worker is deleting the target.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            let prefix = ancestor.canonicalize().ok()?;
+            Some(prefix.join(path.strip_prefix(ancestor).ok()?))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn task_store_unavailable() -> Status {
     Status::unavailable("Agent task store is unavailable; reconnect before changing a worktree")
 }
 
-fn owning_task(worktree: &Path, owned: &[(PathBuf, String)]) -> Option<String> {
+fn owning_task<'a>(
+    worktree: &Path,
+    mut owned: impl Iterator<Item = (&'a Path, &'a str)>,
+) -> Option<&'a str> {
     let target = RepoKey::local(worktree);
     owned
-        .iter()
         .find(|(path, _)| RepoKey::local(path) == target)
-        .map(|(_, title)| title.clone())
+        .map(|(_, title)| title)
 }
 
 fn check_removal(root: &Path, worktree: &Path, owner: Option<&str>) -> Result<(), Status> {
@@ -279,8 +355,8 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let alias = temp.path().join("alias");
         std::os::unix::fs::symlink(&path, &alias).unwrap();
-        let task = owning_task(&alias, &[(path, "existing task".into())]).unwrap();
-        let refusal = check_removal(temp.path(), &alias, Some(&task)).unwrap_err();
+        let task = owning_task(&alias, std::iter::once((path.as_path(), "existing task"))).unwrap();
+        let refusal = check_removal(temp.path(), &alias, Some(task)).unwrap_err();
         assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
         assert!(refusal
             .message()

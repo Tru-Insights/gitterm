@@ -491,7 +491,11 @@ impl AgentTaskHost {
                     envelope = input.recv() => {
                         let Some(envelope) = envelope else { break };
                         let mut exec = executor.lock().await;
-                        super::task_executor::dispatch(&mut exec, envelope, &inputs, &mut runs).await;
+                        super::task_executor::dispatch(
+                            &mut exec, envelope, &inputs, &mut runs,
+                            #[cfg(target_os = "macos")]
+                            &worktree_actions,
+                        ).await;
                     }
                     Some((action, conversation, reply)) = action_rx.recv() => {
                         use super::protocol::v6::host_action_request::Action;
@@ -531,9 +535,20 @@ impl AgentTaskHost {
                     }
                     Some(worktree_action) = worktree_rx.recv() => {
                         #[cfg(target_os = "macos")]
-                        worktree_actions.run(&executor, worktree_action).await;
+                        worktree_actions.start(&*executor.lock().await, worktree_action);
                         #[cfg(not(target_os = "macos"))]
                         let () = worktree_action;
+                    }
+                    Some(event) = async {
+                        #[cfg(target_os = "macos")]
+                        { worktree_actions.next().await }
+                        #[cfg(not(target_os = "macos"))]
+                        { std::future::pending::<Option<()>>().await }
+                    } => {
+                        #[cfg(target_os = "macos")]
+                        worktree_actions.finish(&mut *executor.lock().await, event);
+                        #[cfg(not(target_os = "macos"))]
+                        let () = event;
                     }
                     Some(state) = event_rx.recv() => {
                         let mut exec = executor.lock().await;
@@ -609,7 +624,18 @@ impl AgentTaskHost {
                     cleanups.finish(&mut exec, event, true);
                 }
             };
-            tokio::join!(runs.shutdown(), drain_publishes, drain_cleanups);
+            let drain_worktrees = async {
+                #[cfg(target_os = "macos")]
+                while let Some(event) = worktree_actions.next().await {
+                    worktree_actions.finish(&mut *executor.lock().await, event);
+                }
+            };
+            tokio::join!(
+                runs.shutdown(),
+                drain_publishes,
+                drain_cleanups,
+                drain_worktrees
+            );
             let mut exec = executor.lock().await;
             if let Err(error) = exec.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");

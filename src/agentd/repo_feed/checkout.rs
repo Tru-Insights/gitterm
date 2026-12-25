@@ -37,6 +37,8 @@ pub(in crate::agentd) struct Feeds {
     pub(super) branches: super::branches::BranchFeeds,
     #[cfg(test)]
     pub collects: AtomicU64,
+    #[cfg(test)]
+    pub before_worktree_git: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
@@ -210,6 +212,8 @@ impl Feeds {
             branches: super::branches::BranchFeeds::default(),
             #[cfg(test)]
             collects: AtomicU64::new(0),
+            #[cfg(test)]
+            before_worktree_git: Mutex::new(None),
         }
     }
 

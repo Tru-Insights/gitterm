@@ -755,6 +755,46 @@ The notifier and title classifiers stay in core.
 - Gate-machine measurements remain assigned to slice 2. D8 remains
   approved for slice 6.
 
+#### Slice 1 code review fixes (12-25)
+
+- `repo_feed_nested_plain_folder_runs_zero_git_and_detects_init` admits a
+  workspace folder inside a parent repo. It checks the non-repo snapshot
+  and counts zero Git launches, then initializes the folder and receives a
+  repo status delta on the same stream at the 20-second non-repo poll.
+  Previously the Git status collector
+  would discover and scan the parent, and the root mismatch ended the feed.
+- `repo_feed_slow_worktree_sweep_publishes_status_and_stops_without_demand`
+  holds up a linked worktree's status read. A combined subscription gets
+  its status snapshot and a changed-file delta while the sweep is blocked.
+  It then receives all worktrees, including the linked checkouts whose
+  `.git` is a file. On the next sweep, dropping worktree demand while
+  retaining a status viewer stops collection before the next checkout.
+  The original combined job and stream readiness gate held back status.
+- `repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path`
+  pauses a verified owner's removal before Git runs. The task driver
+  answers an unrelated list command and refuses adoption and creation
+  using the reserved path. Removal finishes through the driver and the
+  same request ID replays its receipt. Awaiting removal inside the driver
+  previously held all of those commands behind it.
+- `repo_feed_review_marks_escaping_symlink_and_continues` receives a
+  truncated row with an empty patch for the escaping link, followed by
+  the ordinary file's patch. The escaping entry previously terminated the
+  stream with a containment error.
+- `repo_feed_kills_hung_git_and_allows_reconnect` runs a stub Git that hangs
+  in status. It checks that the feed terminates within its deadline, the
+  Git process exits, and reconnecting after Git recovers works. The
+  original CLI path waited indefinitely for output. The checkout feed uses
+  the existing 10-second Git deadline for each command.
+- Across 70 panes and eight checkouts with steady demand, the feed
+  schedules at most one status read and one sweep per checkout at a time.
+  Sweeps reuse the collected status for the current checkout and stop
+  before the next worktree when demand ends. Any in-flight Git command
+  still has its deadline. Status and delta construction stay on blocking
+  workers. Status-only subscribers receive no sweep updates, and chat
+  history size adds no collection work.
+- A focused run with the five fixes temporarily disabled exited 101.
+  Each of the five new tests failed, and the 12 existing tests passed.
+
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else
