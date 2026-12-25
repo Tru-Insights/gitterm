@@ -575,7 +575,10 @@ fn work_repo_row_run_launches_like_iced_without_a_notice(cx: &mut TestAppContext
         assert_eq!(shell.bottom.read(cx).input.tabs.len(), 1);
         assert_eq!(shell.owner.read(cx).error, None);
     });
-    // Preview notices (from controls still unavailable) sit below the session strip.
+    // Preview notices (from controls still unavailable) sit below the session strip
+    // and never move the page.
+    draw(cx);
+    let panel = cx.debug_bounds("standalone-bottom-panel").unwrap();
     let owner = cx.read(|cx| shell.read(cx).owner.clone());
     owner.update(cx, |owner, cx| {
         owner.error = Some("Open in editor · not available in preview".into());
@@ -585,6 +588,8 @@ fn work_repo_row_run_launches_like_iced_without_a_notice(cx: &mut TestAppContext
     let notice = cx.debug_bounds("preview-notice").unwrap();
     let strip = cx.debug_bounds("pstrip-session-strip").unwrap();
     assert!(notice.origin.y > strip.bottom());
+    assert_eq!(cx.debug_bounds("standalone-bottom-panel").unwrap(), panel);
+    assert!(notice.bottom() <= panel.bottom());
 }
 
 #[gpui::test]

@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    ptr::NonNull,
     rc::Rc,
     sync::Arc,
 };
@@ -11,9 +12,13 @@ use block2::{DynBlock, RcBlock};
 use gpui::{Image, ImageFormat, Window};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-    rc::Retained, runtime::ProtocolObject,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
 };
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSView};
+use objc2_app_kit::{
+    NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask, NSEventModifierFlags, NSImage,
+    NSView,
+};
 use objc2_foundation::{
     NSDictionary, NSError, NSObject, NSObjectProtocol, NSOperatingSystemVersion, NSPoint,
     NSProcessInfo, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSUUID,
@@ -335,6 +340,73 @@ pub(super) fn uuid_string(bytes: [u8; 16]) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKey {
+    Copy,
+    SelectAll,
+}
+
+/// `key` ignores modifiers; Caps Lock does not change the command. A web page may
+/// have its own Cmd+A, so only a local document gives that one to WebKit.
+fn edit_key(key: &str, modifiers: NSEventModifierFlags, local: bool) -> Option<EditKey> {
+    let held = modifiers & NSEventModifierFlags::DeviceIndependentFlagsMask;
+    if held & !NSEventModifierFlags::CapsLock != NSEventModifierFlags::Command {
+        return None;
+    }
+    match key.to_ascii_lowercase().as_str() {
+        "c" => Some(EditKey::Copy),
+        "a" if local => Some(EditKey::SelectAll),
+        _ => None,
+    }
+}
+
+/// WebKit takes Copy and Select All from an Edit menu, which GitTerm does not
+/// have, so the page never saw them. Give them to it while it holds the keyboard.
+struct EditKeys(Option<Retained<AnyObject>>);
+
+impl EditKeys {
+    fn new(view: Retained<WKWebView>, local: bool) -> Self {
+        let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: AppKit passes a live event, on the main thread.
+            let key = unsafe { event.as_ref() };
+            let focused = view
+                .window()
+                .and_then(|window| window.firstResponder())
+                .is_some_and(|responder| {
+                    responder
+                        .downcast_ref::<NSView>()
+                        .is_some_and(|responder| responder.isDescendantOf(&view))
+                });
+            let command = (focused
+                && key.windowNumber() == view.window().map_or(0, |w| w.windowNumber()))
+            .then(|| key.charactersIgnoringModifiers())
+            .flatten()
+            .and_then(|text| edit_key(&text.to_string(), key.modifierFlags(), local));
+            let sender = None::<&AnyObject>;
+            // SAFETY: WKWebView implements both standard responder actions.
+            match command {
+                Some(EditKey::Copy) => unsafe { msg_send![&*view, copy: sender] },
+                Some(EditKey::SelectAll) => unsafe { msg_send![&*view, selectAll: sender] },
+                None => return event.as_ptr(),
+            }
+            std::ptr::null_mut()
+        });
+        // SAFETY: the handler returns the event it was given, or null.
+        Self(unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
+        })
+    }
+}
+
+impl Drop for EditKeys {
+    fn drop(&mut self) {
+        if let Some(monitor) = self.0.take() {
+            // SAFETY: AppKit returned this monitor, and it is removed once.
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+    }
+}
+
 /// One hidden-on-construction child view with an immutable store: nonpersistent
 /// for local documents, the Page's login store for a remote Page.
 /// Drop before its GPUI window. PR9 drains results on the UI thread and feeds
@@ -344,6 +416,7 @@ pub struct LocalWebKitHost {
     parent: Retained<NSView>,
     navigation: Retained<LocalNavigation>,
     results: Rc<RefCell<VecDeque<SnapshotResult>>>,
+    _edit_keys: EditKeys,
 }
 
 impl LocalWebKitHost {
@@ -394,6 +467,7 @@ impl LocalWebKitHost {
         view.setHidden(true);
         parent.addSubview(&view);
         Ok(Self {
+            _edit_keys: EditKeys::new(view.clone(), local),
             view,
             parent,
             navigation,
@@ -588,5 +662,31 @@ mod page_policy_tests {
         }
         assert!(policy.decide(Some(origin), false, true));
         assert_eq!(policy.drain(), vec![PageRequest::Navigated(origin.into())]);
+    }
+}
+
+#[cfg(test)]
+mod edit_key_tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_command_c_and_a_are_taken() {
+        let command = NSEventModifierFlags::Command;
+        assert_eq!(edit_key("c", command, true), Some(EditKey::Copy));
+        assert_eq!(edit_key("c", command, false), Some(EditKey::Copy));
+        assert_eq!(edit_key("a", command, true), Some(EditKey::SelectAll));
+        // A web page keeps its own Cmd+A.
+        assert_eq!(edit_key("a", command, false), None);
+        let caps = command | NSEventModifierFlags::CapsLock;
+        assert_eq!(edit_key("C", caps, true), Some(EditKey::Copy));
+        for modifiers in [
+            NSEventModifierFlags::empty(),
+            NSEventModifierFlags::Control,
+            command | NSEventModifierFlags::Shift,
+            command | NSEventModifierFlags::Option,
+        ] {
+            assert_eq!(edit_key("c", modifiers, true), None);
+        }
+        assert_eq!(edit_key("k", command, true), None);
     }
 }

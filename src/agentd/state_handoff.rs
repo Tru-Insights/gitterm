@@ -165,6 +165,19 @@ pub fn source_identity(path: &Path) -> Result<Option<(u64, u64)>> {
     }
 }
 
+/// The live identity of `path` when a saved record still names it, so later
+/// checks can stay exact. Otherwise the saved value, which those checks refuse
+/// with the reason.
+#[cfg(unix)]
+pub fn resume_identity(path: &Path, saved: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (saved, source_identity(path)) {
+        (Some(saved), Ok(Some(live))) if state_lock::same_saved_directory(saved, live) => {
+            Some(live)
+        }
+        _ => saved,
+    }
+}
+
 /// Refuse a source root whose identity changed since it was recorded.
 #[cfg(unix)]
 pub fn verify_source_identity(
@@ -313,6 +326,10 @@ pub struct Fence {
 }
 
 impl Fence {
+    pub fn identity(&self) -> Option<(u64, u64)> {
+        self.lock.as_ref().map(StateLock::identity)
+    }
+
     /// Take `root`'s desktop `.task-host.lock` as the fence. `Ok(None)` when
     /// another process holds it.
     pub fn acquire(root: &Path) -> std::result::Result<Option<Self>, state_lock::LockError> {
