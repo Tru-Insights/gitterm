@@ -918,8 +918,8 @@ impl AgentTaskHost {
     async fn stop_prs(&self) -> Result<(), String> {
         let running = self.pr_runtime.lock().unwrap().take();
         if let Some(running) = running {
-            self.prs().stop_requests();
             running.cancel.cancel();
+            self.prs().stop_requests();
             running
                 .job
                 .await
@@ -1692,6 +1692,25 @@ fn legacy_pr_watch_reads_current_workspaces_for_workers_and_older_chats() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    // The data move and shutdown both stop the PR owner. This runtime is
+    // single-threaded, so the owner has not registered yet when asked to stop.
+    #[tokio::test]
+    async fn stopping_prs_before_they_register_is_clean() {
+        let desktop = tempfile::tempdir().unwrap();
+        let lease = tempfile::tempdir().unwrap();
+        let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
+        let local = LocalHost::new(&chats, lease.path(), "fixture".into()).unwrap();
+        let owner = AgentTaskHost::start(
+            desktop.path(),
+            lease.path(),
+            Arc::new(SessionManager::default()),
+            &local,
+        )
+        .unwrap();
+        owner.stop_prs().await.unwrap();
+        owner.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn stage6_work_root_is_explicit_in_agent() {

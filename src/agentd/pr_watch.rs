@@ -19,6 +19,8 @@ pub(super) async fn run(
     let registering = live.clone();
     match tokio::task::spawn_blocking(move || registering.register_background()).await {
         Ok(Ok(())) => {}
+        // Asked to stop before it registered: a clean stop, not a failure.
+        Ok(Err(_)) if stopped.is_cancelled() => return finish(live).await,
         Ok(Err(error)) => {
             live.publish_error(error.clone());
             return Err(error);
@@ -46,6 +48,10 @@ pub(super) async fn run(
         ),
         workers(live.clone(), stopped)
     );
+    finish(live).await
+}
+
+async fn finish(live: Arc<LivePrs>) -> Result<(), String> {
     tokio::task::spawn_blocking(move || live.finish())
         .await
         .map_err(|e| format!("Finish PR owner: {e}"))?
