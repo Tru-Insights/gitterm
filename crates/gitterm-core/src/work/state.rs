@@ -267,6 +267,38 @@ impl State {
         changed
     }
 
+    pub fn apply_repo_activity<'a>(
+        &mut self,
+        workspace: u64,
+        candidates: impl Iterator<Item = &'a super::summary::BranchCandidate>,
+    ) -> bool {
+        let Some(pane) = self.pane_mut(workspace) else {
+            return false;
+        };
+        let mut changed = false;
+        for candidate in candidates {
+            let Some(row) = pane
+                .repo_positions
+                .get(&candidate.checkout)
+                .and_then(|&index| pane.branches.get_mut(index))
+            else {
+                continue;
+            };
+            if row.owned.last != candidate.last
+                || row.owned.edits != candidate.edits
+                || row.owned.owner != candidate.owner
+                || row.owned.task != candidate.task
+            {
+                row.owned.last.clone_from(&candidate.last);
+                row.owned.edits = candidate.edits;
+                row.owned.owner.clone_from(&candidate.owner);
+                row.owned.task.clone_from(&candidate.task);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn pane_mut(&mut self, workspace: u64) -> Option<&mut Pane> {
         let key = self.inputs.get(&workspace)?.key();
         self.panes.get_mut(&key)

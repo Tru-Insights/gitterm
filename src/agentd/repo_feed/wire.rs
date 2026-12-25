@@ -26,7 +26,7 @@ pub(super) fn stale(revision: u64) -> Status {
     ));
     status
         .metadata_mut()
-        .insert("gitterm-repo-revision", revision.into());
+        .insert(gitterm_core::remote::repo::REVISION, revision.into());
     status
 }
 
@@ -208,38 +208,54 @@ impl Git {
     }
 }
 
-pub(super) fn branches(root: &Path) -> Result<Vec<RepoBranchRow>, String> {
-    read_branches(&Git::default(), root)
+pub(super) fn branches(root: &Path) -> Result<(Vec<RepoBranchRow>, Vec<String>), String> {
+    read_branch_refs(&Git::default(), root, true)
 }
 
 fn read_branches(git: &Git, root: &Path) -> Result<Vec<RepoBranchRow>, String> {
-    let text = git.text(
-        root,
-        &[
-            "--no-optional-locks",
-            "for-each-ref",
-            "refs/heads",
-            "--format=%(refname:short)%00%(objectname)%00%(HEAD)%00%(upstream:short)",
-        ],
-    )?;
-    text.lines()
-        .map(|line| {
-            let parts: Vec<_> = line.split('\0').collect();
-            let [name, head, marker, upstream] = parts.as_slice() else {
-                return Err(format!(
-                    "Read branches in {}: invalid ref record",
-                    root.display()
-                ));
-            };
-            Ok(RepoBranchRow {
+    read_branch_refs(git, root, false).map(|(branches, _)| branches)
+}
+
+fn read_branch_refs(
+    git: &Git,
+    root: &Path,
+    include_remotes: bool,
+) -> Result<(Vec<RepoBranchRow>, Vec<String>), String> {
+    let mut args = vec![
+        "--no-optional-locks",
+        "for-each-ref",
+        "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(HEAD)%00%(upstream:short)",
+        "refs/heads",
+    ];
+    if include_remotes {
+        args.push("refs/remotes");
+    }
+    let text = git.text(root, &args)?;
+    let mut branches = Vec::new();
+    let mut remote_refs = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<_> = line.split('\0').collect();
+        let [reference, name, head, marker, upstream] = parts.as_slice() else {
+            return Err(format!(
+                "Read branches in {}: invalid ref record",
+                root.display()
+            ));
+        };
+        if let Some(remote) = reference.strip_prefix("refs/remotes/") {
+            if !remote.ends_with("/HEAD") {
+                remote_refs.push(remote.to_owned());
+            }
+        } else {
+            branches.push(RepoBranchRow {
                 name: (*name).into(),
                 head: (*head).into(),
                 current: *marker == "*",
                 upstream: (!upstream.is_empty()).then(|| (*upstream).into()),
                 worktree: None,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok((branches, remote_refs))
 }
 
 pub(super) fn collect_worktrees(

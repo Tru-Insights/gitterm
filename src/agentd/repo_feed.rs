@@ -68,6 +68,7 @@ struct Scope {
     checkout: PathBuf,
     is_repo: bool,
     allow_linked: bool,
+    saved_tab_path: Option<String>,
     name: String,
 }
 
@@ -105,6 +106,14 @@ impl Scope {
                     authority_fields(row)
                         .zip(self.authority.iter())
                         .all(|(current, expected)| current == expected)
+                        && self.saved_tab_path.as_ref().is_none_or(|path| {
+                            row["tabs"].as_array().is_some_and(|tabs| {
+                                tabs.iter().any(|tab| {
+                                    tab["dir"].as_str() == Some(path)
+                                        || tab["repo_dir"].as_str() == Some(path)
+                                })
+                            })
+                        })
                 })
         })
     }
@@ -172,7 +181,7 @@ impl RepoService {
     ) -> Result<Scope, Status> {
         let writer = self.writer()?;
         let allow_linked = matches!(principal, Principal::Owner(_));
-        job(move || admit(writer, uid, &checkout, allow_linked)).await
+        job(move || admit(writer, uid, &checkout, allow_linked, allow_linked)).await
     }
 }
 
@@ -181,14 +190,23 @@ fn admit(
     uid: String,
     checkout: &str,
     allow_linked: bool,
+    allow_saved_tab: bool,
 ) -> Result<Scope, Status> {
     use workspace_catalog::{admission, rpc::status};
     let snapshot = writer.snapshot().map_err(status)?;
     let row = admission::workspace(&snapshot, &snapshot.catalog_id, &uid).map_err(status)?;
     let root = PathBuf::from(admission::canonical_checkout(checkout).map_err(status)?);
     let grants = GitTermAgentService::checkout_grants(&row);
+    let mut saved_tab_path = None;
     let (checkout, is_repo) = if root.ancestors().any(|ancestor| grants.contains(ancestor)) {
         let (root, repo) = GitTermAgentService::workspace_git_checkout(root, &grants)?;
+        let is_repo = repo.is_some();
+        (repo.unwrap_or(root), is_repo)
+    } else if let Some((path, repo)) = allow_saved_tab
+        .then(|| saved_tab_checkout(&row, &root))
+        .flatten()
+    {
+        saved_tab_path = Some(path);
         let is_repo = repo.is_some();
         (repo.unwrap_or(root), is_repo)
     } else if allow_linked {
@@ -198,9 +216,11 @@ fn admit(
             .ok()
             .and_then(|repo| repo.workdir()?.canonicalize().ok())
             .filter(|checkout| {
-                grants.iter().any(|grant| {
-                    gitterm_core::task_worktree::check_open_worktree(grant, checkout).is_ok()
-                })
+                gitterm_core::workers::trust_main_repository(checkout)
+                    .is_ok_and(|main| grants.contains(&main))
+                    || grants.iter().any(|grant| {
+                        gitterm_core::task_worktree::check_open_worktree(grant, checkout).is_ok()
+                    })
             })
             .ok_or_else(|| status(workspace_catalog::CatalogError::Target))?;
         (repo, true)
@@ -215,9 +235,30 @@ fn admit(
         grants,
         is_repo,
         allow_linked,
+        saved_tab_path,
         checkout,
         name: row.name,
     })
+}
+
+fn saved_tab_checkout(
+    row: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+    requested: &Path,
+) -> Option<(String, Option<PathBuf>)> {
+    row.tabs
+        .iter()
+        .flat_map(|tab| std::iter::once(&tab.dir).chain(tab.repo_dir.as_ref()))
+        .find_map(|path| {
+            let canonical = Path::new(path).canonicalize().ok()?;
+            if !canonical.starts_with(requested) {
+                return None;
+            }
+            let repo = git2::Repository::discover(&canonical)
+                .ok()
+                .and_then(|repo| repo.workdir()?.canonicalize().ok());
+            (canonical == requested || repo.as_deref() == Some(requested))
+                .then(|| (path.clone(), repo))
+        })
 }
 
 // A Work view can have no owned branches. It still has to name a local
@@ -234,6 +275,7 @@ fn empty_branch_scope(writer: CatalogWriter, uid: String) -> Result<Scope, Statu
         grants: BTreeSet::new(),
         is_repo: false,
         allow_linked: false,
+        saved_tab_path: None,
         checkout: row.dir.into(),
         name: row.name,
     })
@@ -458,14 +500,26 @@ impl Repo for RepoService {
             .admit(request.workspace_uid, request.checkout, &access.principal)
             .await?;
         let response = job(move || {
+            if !scope.is_repo {
+                return Ok(pb::RepoListBranchesResponse {
+                    is_git_repo: Some(false),
+                    ..Default::default()
+                });
+            }
             let root = scope.repo()?;
-            let branches = wire::branches(root).map_err(Status::failed_precondition)?;
+            let (branches, remote_refs) =
+                wire::branches(root).map_err(Status::failed_precondition)?;
             let head = branches
                 .iter()
                 .find(|row| row.current)
                 .map(|row| row.head.clone())
                 .or_else(|| gitterm_core::delegations::current_head(root).ok());
-            Ok(pb::RepoListBranchesResponse { branches, head })
+            Ok(pb::RepoListBranchesResponse {
+                branches,
+                head,
+                remote_refs,
+                is_git_repo: Some(true),
+            })
         })
         .await?;
         Ok(Response::new(response))
@@ -520,6 +574,11 @@ impl Repo for RepoService {
         let scope = self
             .admit(request.workspace_uid, request.checkout, &access.principal)
             .await?;
+        if scope.saved_tab_path.is_some() {
+            return Err(Status::permission_denied(
+                "Worktree actions need a workspace repository grant",
+            ));
+        }
         actions::submit(
             host,
             self.feeds().clone(),

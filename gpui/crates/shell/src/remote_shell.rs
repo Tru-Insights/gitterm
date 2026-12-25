@@ -1164,6 +1164,23 @@ impl Shell {
                     return;
                 }
                 shell.sync_machine_menus(cx);
+                if let Ok(handshake) = &result
+                    && handshake
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == gitterm_core::remote::repo::CAPABILITY)
+                    && shell
+                        .active_workspace(cx)
+                        .and_then(|id| shell.owner.read(cx).iced_workspace(id))
+                        .and_then(crate::workspace_config::workspace_remote_id)
+                        .as_deref()
+                        == Some(remote.id.as_str())
+                {
+                    shell
+                        .owner
+                        .update(cx, |owner, cx| owner.refresh_repo_scope(cx));
+                    shell.sync_git_visibility(false, cx);
+                }
                 if let Ok(handshake) = result
                     && !handshake.home_dir.is_empty()
                 {

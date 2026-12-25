@@ -619,7 +619,9 @@ fn linked_worktree_main(dot_git_file: &Path) -> Option<PathBuf> {
     let commondir = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
     let common = gitdir.join(commondir.trim());
     let common = std::fs::canonicalize(&common).ok()?;
-    common.parent().map(Path::to_path_buf)
+    (common.file_name()? == ".git")
+        .then(|| common.parent().map(Path::to_path_buf))
+        .flatten()
 }
 
 #[cfg(test)]

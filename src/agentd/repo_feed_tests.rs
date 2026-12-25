@@ -837,6 +837,112 @@ async fn repo_feed_principals_and_checkout_scope() {
 }
 
 #[tokio::test]
+async fn repo_feed_saved_external_tab_is_local_owner_only() {
+    use super::super::{
+        device_identity::{DesktopIdentity, MemoryBinding, OwnerProof},
+        local_owner_server::LocalOwnerConnection,
+        phones::{PhoneRegistry, PhoneScope},
+    };
+    use gitterm_core::remote::local_owner::{device_proof, DEVICE_METADATA};
+    use pb::repo_server::Repo;
+    use tonic::Code;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("workspace");
+    let other_repo = root.path().join("external");
+    let nested = other_repo.join("nested");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&other_repo, &["init", "-qb", "external-branch"]);
+    std::fs::write(other_repo.join("external.txt"), "fixture").unwrap();
+    let document = serde_json::json!({"active_workspace":0,"workspaces":[{
+        "workspace_uid":"fixture-saved-tab", "name":"Fixture", "abbrev":"F", "color":"blue", "dir":home,
+        "tabs":[{"dir":nested,"session_uid":"external-tab"}]
+    }]});
+    std::fs::write(root.path().join("workspaces.json"), document.to_string()).unwrap();
+    let identity = DesktopIdentity::new(root.path(), Arc::new(MemoryBinding::default()));
+    let secret = [23; 32];
+    let enrollment = identity
+        .enroll(
+            &OwnerProof::from_local_owner_connection(),
+            "fixture",
+            &secret,
+            "fixture",
+        )
+        .unwrap();
+    let proof = device_proof(&enrollment.device_id, &secret);
+    let service =
+        tests::workspace_test_service(GitTermAgentService::new("fixture".into()), root.path())
+            .await
+            .with_desktop_identity(identity);
+    let repo = service.repo_service().unwrap();
+    let request = |path: &Path| {
+        shared(pb::RepoWatchCheckoutRequest {
+            workspace_uid: "fixture-saved-tab".into(),
+            checkout: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+    };
+    let owner = |path: &Path| {
+        let mut request = request(path);
+        request.extensions_mut().insert(LocalOwnerConnection {
+            peer: "127.0.0.1:12345".parse().unwrap(),
+            stores: Default::default(),
+        });
+        request
+            .metadata_mut()
+            .insert(DEVICE_METADATA, proof.parse().unwrap());
+        request
+    };
+    let phones = PhoneRegistry::load(root.path()).unwrap();
+    let pairing = phones.create_pairing("fixture", PhoneScope::Full).unwrap();
+    let phone = phones.redeem(&pairing.code).unwrap();
+    let mut handheld = request(&nested);
+    handheld.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", phone.token).parse().unwrap(),
+    );
+    for (request, code) in [
+        (request(&nested), Code::PermissionDenied),
+        (handheld, Code::PermissionDenied),
+    ] {
+        assert_eq!(
+            repo.watch_checkout(request).await.err().unwrap().code(),
+            code
+        );
+    }
+    let unrelated = root.path().join("unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    assert_eq!(
+        repo.watch_checkout(owner(&unrelated))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        Code::PermissionDenied
+    );
+    for path in [&nested, &other_repo] {
+        use tokio_stream::StreamExt as _;
+        let mut stream = repo.watch_checkout(owner(path)).await.unwrap().into_inner();
+        let status = snapshot(
+            timeout(Duration::from_secs(3), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .status
+        .unwrap();
+        assert!(status.is_git_repo);
+        assert_eq!(Path::new(&status.root), other_repo.canonicalize().unwrap());
+        assert!(status
+            .untracked
+            .iter()
+            .any(|file| file.path == "external.txt"));
+    }
+}
+
+#[tokio::test]
 async fn repo_feed_aggregate_review_does_not_read_external_untracked_symlinks() {
     let mut fixture = Fixture::new().await;
     let output = std::process::Command::new("git")
@@ -1161,4 +1267,36 @@ async fn repo_feed_branch_watch_scoped_snapshot_and_reset() {
     assert_eq!(snapshot.branches.len(), 1);
     assert_eq!(snapshot.branches[0].untracked, 1);
     assert!(snapshot.branches[0].status_available);
+}
+
+#[tokio::test]
+async fn repo_feed_lists_untracked_remote_branches_for_review() {
+    let mut fixture = Fixture::new().await;
+    fixture.worktrees(&[]);
+    git(
+        &fixture.checkout,
+        &["update-ref", "refs/remotes/origin/review-base", "HEAD"],
+    );
+    git(
+        &fixture.checkout,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/review-base",
+        ],
+    );
+    let reply = fixture
+        .client
+        .list_branches(shared(pb::RepoListBranchesRequest {
+            workspace_uid: "repo-fixture".into(),
+            checkout: fixture.checkout.to_string_lossy().into_owned(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.remote_refs, ["origin/review-base"]);
+    assert!(reply
+        .branches
+        .iter()
+        .all(|branch| branch.upstream.is_none()));
 }

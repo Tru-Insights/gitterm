@@ -177,13 +177,18 @@ fn stage4_path(path: &Path) -> bool {
 struct Trace {
     violations: Vec<String>,
     outbox_publications: usize,
+    git_launches: Option<usize>,
 }
+
+#[path = "stage7_repo_launch_tests.rs"]
+mod repo_launch_tests;
 
 fn inspect(roots: &Roots, stderr: &str, cold: bool) -> Trace {
     let mut phase = "before startup";
     let mut trace = Trace {
         violations: Vec::new(),
         outbox_publications: 0,
+        git_launches: None,
     };
     assert_eq!(
         stderr.lines().filter(|l| *l == "stage4-fs-ready").count(),
@@ -191,6 +196,9 @@ fn inspect(roots: &Roots, stderr: &str, cold: bool) -> Trace {
         "the client process must load the tracer exactly once:\n{stderr}"
     );
     for line in stderr.lines() {
+        if let Some(count) = line.strip_prefix("stage7-git-launches\t") {
+            trace.git_launches = Some(count.parse().unwrap());
+        }
         if let Some(next) = line.strip_prefix("stage4-phase\t") {
             phase = next;
         }
@@ -252,7 +260,9 @@ fn run_audit(scenario: &str) -> Trace {
         "name": "Audit checkout", "dir": roots.checkout, "tabs": [],
         "abbrev": "A", "color": "blue",
     })];
-    if scenario.starts_with("repo-") {
+    if scenario.starts_with("repo-launch-") {
+        rows = vec![repo_launch_tests::seed(root, &roots)];
+    } else if scenario.starts_with("repo-") {
         let output = Command::new("/usr/bin/git")
             .args(["init", "-q", "-b", "fixture"])
             .current_dir(&roots.checkout)
@@ -267,10 +277,75 @@ fn run_audit(scenario: &str) -> Trace {
         fs::write(roots.checkout.join("before.txt"), b"before").unwrap();
         let second = root.join("inactive");
         fs::create_dir(&second).unwrap();
+        rows[0]["tabs"] =
+            serde_json::json!([{"dir": roots.checkout, "session_uid":"fixture-first"}]);
         rows.push(serde_json::json!({
-            "name": "Inactive checkout", "dir": second, "tabs": [],
+            "name": "Inactive checkout", "dir": second, "tabs": [{"dir": second, "session_uid":"fixture-second"}],
             "abbrev": "B", "color": "blue",
         }));
+        if scenario == "repo-adopt" {
+            let git = |args: &[&str]| {
+                let output = Command::new("/usr/bin/git")
+                    .current_dir(&roots.checkout)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "fixture git {args:?}: {output:?}");
+            };
+            git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ]);
+            let linked = root.join("linked");
+            git(&[
+                "worktree",
+                "add",
+                "-qb",
+                "fixture-adopt",
+                linked.to_str().unwrap(),
+            ]);
+            let nested = linked.join("nested");
+            fs::create_dir(&nested).unwrap();
+            rows[0]["tabs"].as_array_mut().unwrap().push(
+                serde_json::json!({"dir":nested,"repo_dir":linked,"session_uid":"fixture-adopted"}),
+            );
+        }
+        if scenario == "repo-failed-tab" {
+            rows[0]["tabs"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "dir":root.join("missing-checkout"), "session_uid":"fixture-failed"
+                }));
+        }
+        if scenario == "repo-edits" {
+            let bin = root.join("bin");
+            fs::create_dir(&bin).unwrap();
+            let git = bin.join("git");
+            fs::write(
+                &git,
+                format!(
+                    r#"#!/bin/sh
+case " $* " in
+  *'--git-dir='*) ;;
+  *' status --porcelain=v2 --branch '*) printf '.\n' >> {counter} ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+                    counter = gitterm_core::workers::shell_word(
+                        &root.join("work-branch-launches").to_string_lossy()
+                    )
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(git, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
     fs::write(
         roots.desktop.join("workspaces.json"),
@@ -332,7 +407,14 @@ fn run_audit(scenario: &str) -> Trace {
         .current_dir(root)
         .envs(roots.environment())
         .env("TMPDIR", root)
-        .env("PATH", "/usr/bin:/bin")
+        .env(
+            "PATH",
+            if scenario.starts_with("repo-launch-") {
+                format!("{}/bin:/usr/bin:/bin", root.display())
+            } else {
+                "/usr/bin:/bin".into()
+            },
+        )
         .env("DYLD_INSERT_LIBRARIES", dylib)
         .env(CHILD_MODE, scenario)
         .stderr(Stdio::from(fs::File::create(&output).unwrap()))
@@ -344,7 +426,12 @@ fn run_audit(scenario: &str) -> Trace {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if start.elapsed() > Duration::from_secs(100) {
+        let timeout = if scenario.starts_with("repo-launch-") {
+            320
+        } else {
+            100
+        };
+        if start.elapsed() > Duration::from_secs(timeout) {
             child.kill().unwrap();
             child.wait().unwrap();
             panic!(
@@ -406,6 +493,26 @@ fn inactive_workspace_no_repo_stream() {
 #[test]
 fn work_overview_hidden_no_branch_stream() {
     assert_clean(&run_audit("repo-hidden-work"));
+}
+
+#[test]
+fn worktree_watch_reopens_after_catalog_scope_changes() {
+    assert_clean(&run_audit("repo-scope"));
+}
+
+#[test]
+fn selecting_tab_with_failed_repo_watch_displays_its_error() {
+    assert_clean(&run_audit("repo-failed-tab"));
+}
+
+#[test]
+fn work_repo_twenty_chat_edits_do_not_restart_agent_git() {
+    assert_clean(&run_audit("repo-edits"));
+}
+
+#[test]
+fn adopted_worktree_attaches_open_catalog_tab() {
+    assert_clean(&run_audit("repo-adopt"));
 }
 
 #[test]
@@ -568,6 +675,12 @@ fn stage4_trace_child() {
     let fixture =
         AgentFixture::start_for_stage4_audit(&roots.home, &roots.desktop, &temporary, &roots.gpui);
     let vault = MemoryVault::default();
+    if scenario.starts_with("repo-launch-") {
+        repo_launch_tests::measure(&roots, &temporary, &vault, &scenario);
+        drop(fixture);
+        phase("finished");
+        return;
+    }
     if scenario.starts_with("repo-") {
         repo_audit(&roots, &temporary, fixture, &vault, &scenario);
         phase("finished");
@@ -773,8 +886,29 @@ fn repo_audit(
             .iter()
             .any(|file| file.path == "before.txt")
     });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let scope = cx.read(|cx| owner.read(cx).repo_scope(first, cx).unwrap());
+    let subscribed = |stream_id: &str| {
+        runtime.block_on(async {
+            let mut client = scope.client().await.unwrap();
+            let request = scope
+                .request(pb::RepoSetDemandRequest {
+                    stream_id: stream_id.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            match client.set_demand(request).await {
+                Ok(_) => true,
+                Err(error) if error.code() == gitterm_core::remote::repo::Code::NotFound => false,
+                Err(error) => panic!("check agent subscriber: {error}"),
+            }
+        })
+    };
     match scenario {
-        "repo-hidden-git" => {
+        "repo-hidden-git" | "repo-adopt" | "repo-scope" => {
             let view = cx.read(|cx| {
                 let dock = shell.read(cx).active(cx);
                 dock.panes
@@ -794,6 +928,102 @@ fn repo_audit(
                 });
                 view.update(cx, |view, cx| view.show_worktrees_for_test(cx));
                 assert!(view.read(cx).has_worktree_feed());
+            });
+            let mut stream = None;
+            wait_for("agent Worktrees subscriber", || {
+                cx.run_until_parked();
+                stream = cx.read(|cx| view.read(cx).agent_stream_id.clone());
+                stream.is_some()
+            });
+            let stream = stream.unwrap();
+            assert!(subscribed(&stream));
+            if scenario == "repo-scope" {
+                let new_root = roots.checkout.join("new-grant");
+                fs::create_dir_all(&new_root).unwrap();
+                let store = cx.read(|cx| cx.global::<workspace_config::LiveWorkspaces>().0.clone());
+                let ack = store
+                    .try_edit_workspaces(move |file| {
+                        file.workspaces[0]
+                            .repos
+                            .push(new_root.to_string_lossy().into_owned());
+                        Ok(())
+                    })
+                    .wait_ordered()
+                    .unwrap();
+                cx.update(|cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.repo_document_saved(store.root(), ack, cx)
+                    })
+                });
+                wait_for(
+                    "worktrees subscriber reopened for the new catalog scope",
+                    || {
+                        cx.run_until_parked();
+                        cx.read(|cx| {
+                            view.read(cx)
+                                .agent_stream_id
+                                .as_deref()
+                                .is_some_and(|id| id != stream && subscribed(id))
+                        }) && !subscribed(&stream)
+                    },
+                );
+            }
+            if scenario == "repo-adopt" {
+                let path = temporary.join("linked");
+                wait_for("adoption worktree snapshot", || {
+                    cx.run_until_parked();
+                    cx.read(|cx| view.read(cx).available_worktree_for_test(&path))
+                });
+                cx.update(|cx| {
+                    view.update(cx, |view, cx| {
+                        view.begin_operation(&path, false, cx).unwrap()
+                    })
+                });
+                window
+                    .update(&mut cx, |_, window, cx| {
+                        shell.update(cx, |shell, cx| {
+                            shell.live_worktree_action(
+                                first,
+                                &pane::git_view::GitAction::RemoveWorktree {
+                                    path: path.clone(),
+                                    force: false,
+                                },
+                                window,
+                                cx,
+                            );
+                            view.update(cx, |view, cx| {
+                                assert!(
+                                    view.begin_operation(&path, false, cx).is_err(),
+                                    "duplicate remove cleared the operation"
+                                );
+                                view.finish_operation(&path, Ok(()), false, cx);
+                            });
+                            shell.live_worktree_action(
+                                first,
+                                &pane::git_view::GitAction::AdoptWorktree(path),
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                    .unwrap();
+                wait_for("adopted session attached to its saved task", || {
+                    cx.run_until_parked();
+                    cx.read(|cx| {
+                        let owner = owner.read(cx);
+                        let saved = owner.iced_workspace(first).unwrap();
+                        let tab = &saved.tabs[1];
+                        !owner.workspace_save_pending
+                            && tab.task_id.is_some()
+                            && tab.task_session_id.is_some()
+                            && shell.read(cx).task_panes(cx).iter().any(|pane| {
+                                Some(&pane.task_id) == tab.task_id.as_ref()
+                                    && pane.session.session_id == tab.task_session_id
+                            })
+                    })
+                });
+            }
+            cx.update(|cx| {
                 shell.update(cx, |shell, cx| {
                     shell.update_regions(
                         |regions| {
@@ -805,8 +1035,47 @@ fn repo_audit(
                 assert!(!view.read(cx).has_worktree_feed());
                 assert_eq!(owner.read(cx).repo_subscription(), Some((first, 1)));
             });
+            wait_for("agent Worktrees unsubscribe", || !subscribed(&stream));
+            let active = cx.read(|cx| owner.read(cx).repo_agent_stream().unwrap().to_owned());
+            assert!(subscribed(&active));
+        }
+        "repo-failed-tab" => {
+            let session = cx.read(|cx| owner.read(cx).iced_sessions(first)[1].id);
+            let select = |owner: &mut WorkspaceOwner, cx: &mut Context<WorkspaceOwner>| {
+                owner.dispatch(
+                    Intent::SelectSession {
+                        workspace: first,
+                        session,
+                        root: temporary.join("missing-checkout"),
+                    },
+                    Instant::now(),
+                    cx,
+                );
+            };
+            cx.update(|cx| owner.update(cx, select));
+            wait_for("failed checkout status", || {
+                cx.run_until_parked();
+                status(&mut cx).error.is_some()
+            });
+            cx.update(|cx| {
+                owner.update(cx, |owner, cx| {
+                    let row = owner
+                        .model
+                        .workspaces
+                        .iter_mut()
+                        .find(|row| row.id == first)
+                        .unwrap();
+                    row.status.git_status_error = None;
+                    row.status.git_status_loading = true;
+                    select(owner, cx);
+                })
+            });
+            let view = status(&mut cx);
+            assert!(view.error.is_some() && !view.loading);
         }
         "repo-inactive" => {
+            let old = cx.read(|cx| owner.read(cx).repo_agent_stream().unwrap().to_owned());
+            assert!(subscribed(&old));
             cx.update(|cx| {
                 let second = shell
                     .read(cx)
@@ -821,8 +1090,13 @@ fn repo_audit(
                 });
                 assert_eq!(owner.read(cx).repo_subscription(), Some((second, 1)));
             });
+            wait_for("inactive checkout unsubscribe", || !subscribed(&old));
+            wait_for("active checkout subscribe", || {
+                cx.run_until_parked();
+                cx.read(|cx| owner.read(cx).repo_agent_stream().is_some_and(&subscribed))
+            });
         }
-        "repo-hidden-work" => {
+        "repo-hidden-work" | "repo-edits" => {
             window
                 .update(&mut cx, |_, window, cx| {
                     shell.update(cx, |shell, cx| {
@@ -848,12 +1122,108 @@ fn repo_audit(
                         .is_some_and(|view| view.read(cx).has_branch_feed())
                 })
             });
+            use gitterm_core::work::summary::{BranchCandidate, Ownership, WorkSummary};
+            let view = cx.read(|cx| shell.read(cx).work_sidebars[&first].clone());
+            let mut summary = WorkSummary {
+                candidates: vec![BranchCandidate {
+                    repo: Some(roots.checkout.to_path_buf()),
+                    checkout: roots.checkout.to_path_buf(),
+                    branch: Some("fixture".into()),
+                    ownership: Ownership::Edited,
+                    owner: "Fixture chat".into(),
+                    edits: 1,
+                    last: None,
+                    task: None,
+                }],
+                key_repos: vec![roots.checkout.to_path_buf()],
+                ..Default::default()
+            };
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.accept_fixture_summary(summary.clone(), cx)
+                })
+            });
+            wait_for("first owned branch snapshot", || {
+                cx.run_until_parked();
+                cx.read(|cx| view.read(cx).fixture_branch_edits() == Some(1))
+            });
+            let cursor = runtime.block_on(async {
+                let mut client = scope.client().await.unwrap();
+                let request = scope
+                    .request(pb::RepoWatchBranchesRequest {
+                        workspace_uid: scope.workspace_uid.clone(),
+                        branches: vec![pb::RepoWatchBranch {
+                            checkout: roots.checkout.to_string_lossy().into_owned(),
+                            task_base: None,
+                        }],
+                        from: None,
+                    })
+                    .unwrap();
+                let mut stream = client.watch_branches(request).await.unwrap().into_inner();
+                stream.message().await.unwrap().unwrap().cursor.unwrap()
+            });
+            if scenario == "repo-edits" {
+                let count = || {
+                    fs::read_to_string(temporary.join("work-branch-launches"))
+                        .unwrap()
+                        .lines()
+                        .count()
+                };
+                let first = count();
+                assert!(
+                    first > 0,
+                    "the log must observe agent branch status launches"
+                );
+                for edit in 2..=21 {
+                    summary.candidates[0].edits = edit;
+                    summary.candidates[0].last = Some(format!("2026-01-01T00:00:{edit:02}Z"));
+                    cx.update(|cx| {
+                        view.update(cx, |view, cx| {
+                            view.accept_fixture_summary(summary.clone(), cx)
+                        })
+                    });
+                    cx.run_until_parked();
+                    assert_eq!(
+                        cx.read(|cx| view.read(cx).fixture_branch_edits()),
+                        Some(edit)
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                assert_eq!(count(), first, "chat edits restarted branch collection");
+            }
             cx.update(|cx| {
                 shell.update(cx, |shell, cx| {
-                    shell.update_regions(|regions| regions.sidebar_collapsed = true, cx);
+                    if scenario == "repo-hidden-work" {
+                        shell.show_agent_sidebar(first, true, cx);
+                    } else {
+                        shell.update_regions(|regions| regions.sidebar_collapsed = true, cx);
+                    }
                     shell.sync_work_watch(cx);
                     assert!(!shell.work_sidebars[&first].read(cx).has_branch_feed());
                 });
+            });
+            wait_for("agent branch feed dropped its final subscriber", || {
+                runtime.block_on(async {
+                    let mut client = scope.client().await.unwrap();
+                    let request = scope
+                        .request(pb::RepoWatchBranchesRequest {
+                            workspace_uid: scope.workspace_uid.clone(),
+                            branches: vec![pb::RepoWatchBranch {
+                                checkout: roots.checkout.to_string_lossy().into_owned(),
+                                task_base: None,
+                            }],
+                            from: Some(cursor.clone()),
+                        })
+                        .unwrap();
+                    let mut stream = client.watch_branches(request).await.unwrap().into_inner();
+                    tokio::time::timeout(Duration::from_millis(200), stream.message())
+                        .await
+                        .is_ok_and(|event| {
+                            event.is_ok_and(|event| {
+                                event.is_some_and(|event| event.snapshot && event.reset)
+                            })
+                        })
+                })
             });
         }
         "repo-recovery" => {

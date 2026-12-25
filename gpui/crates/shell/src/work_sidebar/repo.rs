@@ -25,6 +25,39 @@ pub(super) struct Interest {
     pub remote: bool,
 }
 
+impl Interest {
+    pub(super) fn same_demand(&self, other: &Self) -> bool {
+        self.remote == other.remote
+            && self.keys == other.keys
+            && self.repos == other.repos
+            && self.candidates.len() == other.candidates.len()
+            && self.candidates.iter().zip(&other.candidates).all(|(a, b)| {
+                a.repo == b.repo
+                    && a.checkout == b.checkout
+                    && a.branch == b.branch
+                    && a.ownership == b.ownership
+                    && a.task.as_ref().map(|task| &task.base)
+                        == b.task.as_ref().map(|task| &task.base)
+            })
+    }
+
+    pub(super) fn apply_activity(&self, rows: &mut [BranchStatus]) {
+        for row in rows {
+            let owned = &mut row.owned;
+            if let Ok(index) = self
+                .candidates
+                .binary_search_by(|c| c.checkout.cmp(&owned.checkout))
+            {
+                let candidate = &self.candidates[index];
+                owned.last.clone_from(&candidate.last);
+                owned.edits = candidate.edits;
+                owned.owner.clone_from(&candidate.owner);
+                owned.task.clone_from(&candidate.task);
+            }
+        }
+    }
+}
+
 pub(super) enum Update {
     Rows {
         snapshot: bool,

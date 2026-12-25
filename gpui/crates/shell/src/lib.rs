@@ -216,6 +216,12 @@ struct RosterPane {
     task_id: Option<String>,
     task_session_id: Option<String>,
 }
+type RailWorktreeWatch = (
+    (WorkspaceId, std::path::PathBuf, u64),
+    repo_client::Watch,
+    gpui::Task<()>,
+);
+
 pub struct Shell {
     chrome: chrome_cache::Chrome,
     task_directories: Rc<task_panel::DirectorySnapshot>,
@@ -230,11 +236,7 @@ pub struct Shell {
     run_url_poll: Option<gpui::Task<()>>,
     cwd_save: Option<gpui::Task<()>>,
     rail_worktrees: Option<(std::path::PathBuf, Vec<task_panel::RailWorktree>)>,
-    rail_worktrees_watch: Option<(
-        (WorkspaceId, std::path::PathBuf),
-        repo_client::Watch,
-        gpui::Task<()>,
-    )>,
+    rail_worktrees_watch: Option<RailWorktreeWatch>,
     rail_worktree_revision: Option<u64>,
     terminal_mirror: Option<gpui::Task<()>>,
     plans_open: bool,
@@ -640,6 +642,9 @@ impl Shell {
                 }
                 shell.sync_machine_menus(cx);
                 shell.refresh_saved_facts_if_catalog_changed(cx);
+                if event.repo_scope_changed {
+                    shell.sync_git_visibility(false, cx);
+                }
                 shell.sync_task_panes(cx);
                 cx.notify();
             },
@@ -769,6 +774,12 @@ impl Shell {
                         owner.error = Some(event.0.clone());
                         cx.notify();
                     });
+                },
+            ));
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, _: &task_host::AgentLinkReady, cx| {
+                    shell.refresh_repo_capability(cx);
                 },
             ));
             subscriptions.push(cx.observe(&host, |shell, _, cx| {
@@ -1441,6 +1452,7 @@ impl Shell {
         Ok(())
     }
     fn sync_git_visibility(&mut self, enter: bool, cx: &mut Context<Self>) {
+        self.sync_work_watch(cx);
         let visible = self
             .workspaces
             .iter()
@@ -1506,6 +1518,37 @@ impl Shell {
             }
         });
     }
+
+    fn refresh_repo_capability(&mut self, cx: &mut Context<Self>) {
+        use gitterm_core::remote::repo::CAPABILITY;
+        let Some(session) = cx
+            .try_global::<stage4_live::Stage4Live>()
+            .and_then(stage4_live::Stage4Live::agent_session)
+        else {
+            return;
+        };
+        let Some(runtime) = self.owner.read(cx).repo_executor() else {
+            return;
+        };
+        let previous = session.has_capability(CAPABILITY);
+        let handshake = runtime.spawn(async move { session.handshake().await });
+        cx.spawn(async move |shell, cx| {
+            if let Ok(Ok(handshake)) = handshake.await {
+                let capable = handshake
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == CAPABILITY);
+                _ = shell.update(cx, |shell, cx| {
+                    if shell.owner.update(cx, |owner, cx| {
+                        owner.set_repo_capability(capable, previous, cx)
+                    }) {
+                        shell.sync_git_visibility(false, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
     /// Every pane holding a task session, in workspace and session order.
     fn task_panes(&self, cx: &App) -> Vec<task_host::TaskPane> {
         let active = self.active_workspace(cx);
@@ -1532,8 +1575,6 @@ impl Shell {
                             is_active: active == Some(state.workspace.id)
                                 && state.active_session == Some(session.id),
                         },
-                        #[cfg(test)]
-                        folder: pane.task_folder(cx),
                     })
                 })
             })
@@ -6920,12 +6961,23 @@ pub fn standalone_repo_review(
             .await
             .map_err(repo::message)?
             .into_inner();
-        let snapshot = stream
-            .message()
-            .await
-            .map_err(repo::message)?
-            .ok_or("Repo stream ended")?;
-        gitterm_gpui_review::repo::review(scope, 0, checkout, snapshot.revision).await
+        loop {
+            let snapshot = stream
+                .message()
+                .await
+                .map_err(repo::message)?
+                .ok_or("Repo stream ended")?;
+            if let Some(review) = gitterm_gpui_review::repo::review(
+                scope.clone(),
+                0,
+                checkout.clone(),
+                snapshot.revision,
+            )
+            .await?
+            {
+                break Ok::<_, String>(review);
+            }
+        }
     })?;
     gitterm_gpui_review::run_repo(&status, &patches)
 }

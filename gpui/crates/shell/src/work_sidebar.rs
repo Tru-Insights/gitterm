@@ -394,6 +394,8 @@ pub struct WorkSidebar {
     active_login: Option<String>,
     repo_visible: bool,
     repo_watch: Option<(repo::Interest, repo::Watch, gpui::Task<()>)>,
+    repo_scope_generation: Option<u64>,
+    repo_snapshot_received: bool,
     repo_error: Option<String>,
     #[cfg(test)]
     refresh_running: bool,
@@ -511,6 +513,8 @@ impl WorkSidebar {
             active_login: None,
             repo_visible: false,
             repo_watch: None,
+            repo_scope_generation: None,
+            repo_snapshot_received: false,
             repo_error: None,
             #[cfg(test)]
             refresh_running: false,
@@ -620,9 +624,71 @@ impl WorkSidebar {
         self.repo_watch.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn accept_fixture_summary(
+        &mut self,
+        summary: summary::WorkSummary,
+        cx: &mut Context<Self>,
+    ) {
+        use gitterm_core::work::state::{Effect, Inputs, Intent, Source};
+        use std::time::{Instant, SystemTime};
+        let id = self.workspace.id;
+        let mut state = self.state.borrow_mut();
+        if state.inputs(id).is_none() {
+            state.reduce(Intent::SetInputs(Inputs {
+                workspace: id,
+                source: Source::Folder(self.workspace.dir.clone()),
+                tasks: vec![],
+                focus: Default::default(),
+                documents: None,
+            }));
+        }
+        let effects = state.reduce(Intent::IndexChanged {
+            visible: Some(id),
+            wall_time: SystemTime::now(),
+        });
+        let stamp = effects
+            .into_iter()
+            .find_map(|effect| {
+                if let Effect::BuildSummary { stamp, .. } = effect {
+                    Some(stamp)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        state.reduce(Intent::SummaryFinished {
+            stamp,
+            result: Box::new(Ok(summary)),
+            now: Instant::now(),
+            visible: false,
+        });
+        drop(state);
+        self.sync_repo_watch(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_branch_edits(&self) -> Option<u64> {
+        self.state
+            .borrow()
+            .pane(self.workspace.id)?
+            .branches
+            .first()
+            .map(|row| row.owned.edits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_branch_count(&self) -> usize {
+        self.state
+            .borrow()
+            .pane(self.workspace.id)
+            .map_or(0, |pane| pane.branches.len())
+    }
+
     fn sync_repo_watch(&mut self, cx: &mut Context<Self>) {
         if !self.repo_visible || crate::safe_mode::active(cx) {
             self.repo_watch = None;
+            self.repo_scope_generation = None;
             return;
         }
         let Some(source) = &self.source else { return };
@@ -630,13 +696,15 @@ impl WorkSidebar {
             return;
         };
         let owner = owner.read(cx);
+        let generation = owner.repo_scope_generation;
+        let scope_changed = self.repo_scope_generation.replace(generation) != Some(generation);
         let Some(workspace) = owner.resolve_workspace_token(self.workspace.id) else {
             return;
         };
         let Some(executor) = owner.repo_executor() else {
             return;
         };
-        let interest = {
+        let mut interest = {
             let states = self.state.borrow();
             let Some(pane) = states.pane(self.workspace.id) else {
                 return;
@@ -656,14 +724,31 @@ impl WorkSidebar {
                 remote: !self.workspace.local,
             }
         };
-        if self
-            .repo_watch
-            .as_ref()
-            .is_some_and(|(old, _, _)| *old == interest)
+        interest
+            .candidates
+            .sort_unstable_by(|a, b| a.checkout.cmp(&b.checkout));
+        interest.keys.sort_unstable();
+        interest.keys.dedup();
+        interest.repos.sort_unstable();
+        interest.repos.dedup();
+        if let Some((old, _, _)) = self.repo_watch.as_mut()
+            && !scope_changed
+            && old.same_demand(&interest)
         {
+            if self.state.borrow_mut().apply_repo_activity(
+                self.workspace.id,
+                old.candidates
+                    .iter()
+                    .zip(&interest.candidates)
+                    .filter_map(|(old, new)| (old != new).then_some(new)),
+            ) {
+                cx.notify();
+            }
+            *old = interest;
             return;
         }
         self.repo_watch = None;
+        self.repo_snapshot_received = false;
         let scope = match owner.repo_scope(workspace, cx) {
             Ok(scope) => scope,
             Err(error) => {
@@ -678,13 +763,19 @@ impl WorkSidebar {
                 if view
                     .update(cx, |view, cx| {
                         let changed = match update {
-                            repo::Update::Rows { snapshot, rows } => {
+                            repo::Update::Rows { snapshot, mut rows } => {
+                                let first = snapshot && !view.repo_snapshot_received;
+                                view.repo_snapshot_received |= snapshot;
+                                if let Some((interest, _, _)) = &view.repo_watch {
+                                    interest.apply_activity(&mut rows);
+                                }
                                 let recovered = view.repo_error.take().is_some();
                                 view.state.borrow_mut().apply_repo_rows(
                                     view.workspace.id,
                                     snapshot,
                                     rows,
                                 ) || recovered
+                                    || first
                             }
                             repo::Update::Unavailable(error) => {
                                 let error = format!("Branch data is stale · {error}");
@@ -800,6 +891,9 @@ impl WorkSidebar {
                 // repo discovery or documents (which have their own triggers).
                 #[cfg(test)]
                 Effect::Refresh { stamp, plan } => {
+                    if self.repo_watch.is_some() {
+                        continue;
+                    }
                     self.queue_refresh(
                         PendingRefresh {
                             stamp,
@@ -815,21 +909,15 @@ impl WorkSidebar {
                 Effect::RefreshIndex { .. } => {}
                 Effect::ScanDocuments { .. } if self.loading => {}
                 Effect::ScanDocuments { stamp, request } => {
-                    let branches = self
-                        .state
-                        .borrow()
-                        .pane(self.workspace.id)
-                        .map(|pane| pane.branches.clone())
-                        .unwrap_or_default();
-                    let read = cx.background_executor().spawn(async move {
-                        crate::data::scan_work_documents(&request, &branches)
-                    });
+                    let read = cx
+                        .background_executor()
+                        .spawn(async move { crate::data::scan_work_documents(&request) });
                     cx.spawn(async move |view, cx| {
                         let result = read.await;
                         _ = view.update(cx, |view, cx| {
                             view.state.borrow_mut().reduce(Intent::DocumentsFinished {
                                 stamp,
-                                result,
+                                result: Ok(result),
                                 now: std::time::Instant::now(),
                             });
                             cx.notify();
@@ -1980,7 +2068,12 @@ impl WorkSidebar {
             let empty_note = (live.is_empty() && gone.is_empty()).then(|| {
                 if group.edits.is_none() {
                     "no edits yet"
-                } else if self.loading || pane.is_some_and(|p| p.last_full_refresh.is_none()) {
+                } else if self.loading
+                    || self.repo_visible
+                        && !self.repo_snapshot_received
+                        && self.repo_error.is_none()
+                    || !self.repo_visible && pane.is_some_and(|p| p.last_full_refresh.is_none())
+                {
                     "reading…"
                 } else {
                     "no live checkout of this work"
@@ -3831,8 +3924,7 @@ impl crate::Shell {
     ) {
         let work = cx.background_executor().spawn(async move {
             let dir = crate::workspace_config::local_folder(&path).map_err(|e| e.to_string())?;
-            #[cfg(test)]
-            let dir = gitterm_core::workers::main_checkout(&dir);
+            let dir = gitterm_core::guidelines::repo_key(&dir);
             let detected_command = gitterm_core::workspace_config::detect_run_command(&dir);
             Ok::<_, String>(gitterm_core::workspace_config::RepoEdit::Add {
                 dir,
@@ -4075,6 +4167,7 @@ impl crate::Shell {
                     {
                         state.store.regions.sidebar_mode = crate::SidebarMode::Work;
                     }
+                    shell.sync_git_visibility(false, cx);
                     if let Some(sidebar) = shell.work_sidebars.get(&destination) {
                         sidebar.update(cx, |s, cx| s.dispatch(Action::Rename, window, cx));
                     }
@@ -4256,11 +4349,22 @@ impl crate::Shell {
     pub(crate) fn sync_work_watch(&mut self, cx: &mut Context<Self>) {
         let shown = self.active_workspace(cx).filter(|&id| {
             let regions = &self.workspace(id).store.regions;
-            regions.sidebar_mode == crate::SidebarMode::Work
+            self.work_sidebars.contains_key(&id)
+                && regions.sidebar_mode == crate::SidebarMode::Work
                 && !regions.sidebar_collapsed
                 && !crate::safe_mode::active(cx)
         });
         if self.visible_work_sidebar == shown {
+            if let Some(id) = shown
+                && let Some(sidebar) = self.work_sidebars.get(&id)
+            {
+                let generation = self.owner.read(cx).repo_scope_generation;
+                sidebar.update(cx, |view, cx| {
+                    if view.repo_scope_generation != Some(generation) {
+                        view.sync_repo_watch(cx);
+                    }
+                });
+            }
             return;
         }
         if let Some(id) = self.visible_work_sidebar

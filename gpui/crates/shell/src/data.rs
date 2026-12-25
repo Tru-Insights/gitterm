@@ -914,18 +914,8 @@ impl IcedWorkData {
         previous: Option<&Self>,
         publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
-        let mut document = crate::workspace_config::read_iced_document(config)?;
-        document.normalize_repos();
-        Self::read_document(
-            config,
-            &document,
-            tasks,
-            id,
-            saved,
-            focus,
-            previous,
-            &crate::workspace_config::ChatFactsSource::fixture(config),
-            publish,
+        Self::read_with_progress(
+            config, tasks, None, id, saved, focus, previous, true, publish,
         )
     }
 
@@ -1008,11 +998,11 @@ impl IcedWorkData {
         focus: gitterm_core::work::summary::Focus,
         previous: Option<&Self>,
         measure_branches: bool,
-        publish: impl FnMut(&Self),
+        mut publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         let mut document = crate::workspace_config::read_iced_document(config)?;
         document.normalize_repos();
-        Self::read_projected(
+        let mut data = Self::read_projected(
             config,
             &document,
             task_source,
@@ -1023,8 +1013,50 @@ impl IcedWorkData {
             previous,
             measure_branches,
             &crate::workspace_config::ChatFactsSource::fixture(config),
-            publish,
-        )
+            &mut publish,
+        )?;
+        if data.facts.local && measure_branches {
+            use gitterm_core::work::{
+                state::{RefreshMode, RefreshPlan},
+                summary::{BranchStatus, GitdirStamp},
+            };
+            use std::time::SystemTime;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let result =
+                runtime.block_on(gitterm_core::workspace_overview::refresh_with_discovery(
+                    RefreshPlan {
+                        mode: RefreshMode::Full,
+                        candidates: data.summary.candidates.clone(),
+                        issue_keys: data.summary.issue_keys.clone(),
+                        key_repos: data.summary.key_repos.clone(),
+                        previous: data.branches.clone(),
+                    },
+                    |owned| {
+                        data.branches = owned
+                            .iter()
+                            .cloned()
+                            .map(|mut owned| {
+                                owned.gone = !owned.checkout.is_dir();
+                                BranchStatus {
+                                    owned,
+                                    base: None,
+                                    status: None,
+                                    vs_base: None,
+                                    error: None,
+                                    stamp: GitdirStamp::default(),
+                                    checked_at: SystemTime::now(),
+                                }
+                            })
+                            .collect();
+                        data.publish_partial(previous, &mut publish);
+                    },
+                ));
+            data.branches = result.branches;
+            data.errors.extend(result.errors);
+        }
+        Ok(data)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1227,12 +1259,6 @@ impl IcedWorkData {
             .iter()
             .filter_map(|t| t.worktree.path.clone())
             .collect();
-        #[cfg(test)]
-        let mut git = WorkGit(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
-        );
         let branches = vec![];
         if local {
             for dir in &saved.repos {
@@ -1297,8 +1323,7 @@ impl IcedWorkData {
                 {
                     continue;
                 }
-                #[cfg(test)]
-                let dir = git.main_checkout(&dir);
+                let dir = gitterm_core::guidelines::repo_key(&dir);
                 if facts.home.starts_with(&dir)
                     || facts.removed.contains(&dir)
                     || facts.repos.iter().any(|repo| repo.dir == dir)
@@ -1319,12 +1344,8 @@ impl IcedWorkData {
             }
         }
         for repo in &facts.repos {
-            #[cfg(test)]
             let common =
-                gitterm_core::work::documents::GitDiscovery::git_common_dir(&mut git, &repo.dir)
-                    .ok();
-            #[cfg(not(test))]
-            let common = Some(repo.dir.join(".git"));
+                documents::GitDiscovery::git_common_dir(&mut CatalogDocuments, &repo.dir).ok();
             let running = store
                 .tasks()
                 .iter()
@@ -1352,11 +1373,7 @@ impl IcedWorkData {
             task_worktrees,
         };
         let documents = if local && measure_branches {
-            #[cfg(test)]
-            let result = documents::scan(&request, &mut git);
-            #[cfg(not(test))]
-            let result = documents::scan(&request, &mut CatalogDocuments::default());
-            result
+            scan_work_documents(&request)
         } else {
             previous
                 .filter(|data| local && data.facts.id == id && data.facts.dir == facts.dir)
@@ -1444,47 +1461,9 @@ impl IcedWorkData {
             started.elapsed()
         );
         data.publish_partial(previous, &mut publish);
-        #[cfg(test)]
-        if local && measure_branches {
-            let result = git
-                .0
-                .block_on(gitterm_core::workspace_overview::refresh_with_discovery(
-                    gitterm_core::work::state::RefreshPlan {
-                        mode: gitterm_core::work::state::RefreshMode::Full,
-                        candidates: data.summary.candidates.clone(),
-                        issue_keys: data.summary.issue_keys.clone(),
-                        key_repos: data.summary.key_repos.clone(),
-                        previous: previous
-                            .map(|data| data.branches.clone())
-                            .unwrap_or_default(),
-                    },
-                    |owned| {
-                        data.branches = owned
-                            .iter()
-                            .cloned()
-                            .map(|mut owned| {
-                                owned.gone = !owned.checkout.is_dir();
-                                BranchStatus {
-                                    owned,
-                                    base: None,
-                                    status: None,
-                                    vs_base: None,
-                                    error: None,
-                                    stamp: GitdirStamp::default(),
-                                    checked_at: SystemTime::now(),
-                                }
-                            })
-                            .collect();
-                        data.publish_partial(previous, &mut publish);
-                    },
-                ));
-            data.branches = result.branches;
-            data.errors.extend(result.errors);
-        }
         if !measure_branches {
             data.retain_repos(previous);
         }
-        #[cfg(not(test))]
         if let Some(previous) = previous {
             data.branches.clone_from(&previous.branches);
         }
@@ -1584,84 +1563,6 @@ pub(crate) fn iced_chat_links(
         }
     }
     gitterm_core::chat_facts::runtime::store_links(store.delegations(), store.tasks(), &uid_to_chat)
-}
-
-#[cfg(test)]
-struct WorkGit(tokio::runtime::Runtime);
-#[cfg(test)]
-impl gitterm_core::work::documents::GitDiscovery for WorkGit {
-    fn list_worktrees(
-        &mut self,
-        repo: &std::path::Path,
-    ) -> Result<Vec<gitterm_core::work::summary::WorktreeInfo>, String> {
-        let mut rows = vec![];
-        self.0.block_on(gitterm_core::git_facts::run_git_records(
-            repo,
-            &[
-                "--no-optional-locks",
-                "worktree",
-                "list",
-                "--porcelain",
-                "-z",
-            ],
-            gitterm_core::git_facts::GIT_TIMEOUT,
-            b'\0',
-            |record| {
-                let field = std::str::from_utf8(record)
-                    .map_err(|error| format!("read worktrees in {}: {error}", repo.display()))?;
-                if let Some(path) = field.strip_prefix("worktree ") {
-                    rows.push(gitterm_core::work::summary::WorktreeInfo {
-                        path: std::path::Path::new(path)
-                            .canonicalize()
-                            .unwrap_or_else(|_| path.into()),
-                        branch: None,
-                    });
-                } else if let Some(branch) = field.strip_prefix("branch refs/heads/")
-                    && let Some(row) = rows.last_mut()
-                {
-                    row.branch = Some(branch.into());
-                }
-                Ok(true)
-            },
-        ))?;
-        Ok(rows)
-    }
-    fn git_common_dir(&mut self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        let dot_git = root.join(".git");
-        if dot_git.is_dir() {
-            return dot_git
-                .canonicalize()
-                .map_err(|error| format!("Resolve {}: {error}", dot_git.display()));
-        }
-        let path = self.text(
-            root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        Ok(path.trim().into())
-    }
-}
-#[cfg(test)]
-impl WorkGit {
-    fn main_checkout(&self, dir: &std::path::Path) -> std::path::PathBuf {
-        gitterm_core::workers::main_checkout(dir)
-    }
-    fn text(&self, root: &std::path::Path, args: &[&str]) -> Result<String, String> {
-        let mut read_args = vec!["--no-optional-locks"];
-        read_args.extend_from_slice(args);
-        let result = self.0.block_on(gitterm_core::git_facts::git_text(
-            root,
-            &read_args,
-            gitterm_core::git_facts::GIT_TIMEOUT,
-        ));
-        if let Err(error) = &result {
-            eprintln!(
-                "[work-sidebar] git {} in {}: {error}",
-                args.join(" "),
-                root.display()
-            );
-        }
-        result
-    }
 }
 
 // All local readers use core's per-home process owner, on blocking workers.
@@ -2359,71 +2260,96 @@ mod tab_context_tests {
     }
 }
 
-#[cfg(not(test))]
-#[derive(Default)]
-struct CatalogDocuments {
-    worktrees: std::collections::HashMap<
-        std::path::PathBuf,
-        Vec<gitterm_core::work::summary::WorktreeInfo>,
-    >,
-}
+struct CatalogDocuments;
 
-#[cfg(not(test))]
 impl gitterm_core::work::documents::GitDiscovery for CatalogDocuments {
     fn list_worktrees(
         &mut self,
         repo: &std::path::Path,
     ) -> Result<Vec<gitterm_core::work::summary::WorktreeInfo>, String> {
-        Ok(self.worktrees.get(repo).cloned().unwrap_or_default())
+        use gitterm_core::work::summary::WorktreeInfo;
+        use std::fs;
+
+        let common = self.git_common_dir(repo)?;
+        let main = if common.file_name().is_some_and(|name| name == ".git") {
+            common.parent().unwrap_or(repo)
+        } else {
+            repo
+        };
+        let mut rows = vec![WorktreeInfo {
+            path: main.to_path_buf(),
+            branch: None,
+        }];
+        let registrations = match fs::read_dir(common.join("worktrees")) {
+            Ok(registrations) => registrations,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(rows),
+            Err(error) => {
+                return Err(format!(
+                    "Read worktree registrations in {}: {error}",
+                    common.display()
+                ));
+            }
+        };
+        for entry in registrations {
+            let entry = entry.map_err(|error| format!("Read worktree registration: {error}"))?;
+            let admin = entry.path();
+            let Ok(marker) = fs::read_to_string(admin.join("gitdir")) else {
+                continue;
+            };
+            let marker = admin.join(marker.trim_end());
+            let Ok(marker) = marker.canonicalize() else {
+                continue;
+            };
+            let Some(checkout) = marker
+                .parent()
+                .filter(|_| marker.file_name().is_some_and(|name| name == ".git"))
+            else {
+                continue;
+            };
+            let registered = gitterm_core::workspace_overview::gitdir_of(checkout)
+                .and_then(|dir| dir.canonicalize().ok());
+            if registered.is_none() || registered != admin.canonicalize().ok() {
+                continue;
+            }
+            let branch = fs::read_to_string(admin.join("HEAD"))
+                .ok()
+                .and_then(|head| {
+                    head.trim_end()
+                        .strip_prefix("ref: refs/heads/")
+                        .map(str::to_owned)
+                });
+            rows.push(WorktreeInfo {
+                path: checkout.to_path_buf(),
+                branch,
+            });
+        }
+        rows[1..].sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(rows)
     }
+
     fn git_common_dir(&mut self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        let root = self
-            .worktrees
-            .iter()
-            .find(|(_, rows)| rows.iter().any(|row| row.path == root))
-            .map_or(root, |(repo, _)| repo.as_path());
-        Ok(root.join(".git"))
+        let gitdir = gitterm_core::workspace_overview::gitdir_of(root)
+            .ok_or_else(|| format!("Resolve repository metadata in {}", root.display()))?;
+        let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+            Ok(common) => gitdir.join(common.trim_end()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => gitdir,
+            Err(error) => {
+                return Err(format!(
+                    "Read common directory in {}: {error}",
+                    gitdir.display()
+                ));
+            }
+        };
+        common
+            .canonicalize()
+            .map_err(|error| format!("Resolve {}: {error}", common.display()))
     }
 }
 
 pub(crate) fn scan_work_documents(
     request: &gitterm_core::work::documents::ScanRequest,
-    branches: &[gitterm_core::work::summary::BranchStatus],
-) -> Result<gitterm_core::work::documents::ScanResult, String> {
-    #[cfg(test)]
-    let mut source = {
-        let _ = branches;
-        WorkGit(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())?,
-        )
-    };
-    #[cfg(not(test))]
-    let mut source = {
-        let mut source = CatalogDocuments::default();
-        for branch in branches {
-            let owned = &branch.owned;
-            let rows = source.worktrees.entry(owned.repo.clone()).or_default();
-            if rows.is_empty() && !owned.is_main {
-                rows.push(gitterm_core::work::summary::WorktreeInfo {
-                    path: owned.repo.clone(),
-                    branch: None,
-                });
-            }
-            if owned.is_main && rows.first().is_some_and(|row| row.path == owned.checkout) {
-                rows[0].branch.clone_from(&owned.branch);
-            } else if !owned.gone {
-                rows.push(gitterm_core::work::summary::WorktreeInfo {
-                    path: owned.checkout.clone(),
-                    branch: owned.branch.clone(),
-                });
-            }
-        }
-        source
-    };
-    Ok(gitterm_core::work::documents::scan(request, &mut source))
+) -> gitterm_core::work::documents::ScanResult {
+    gitterm_core::work::documents::scan(request, &mut CatalogDocuments)
 }
 
 #[cfg(test)]

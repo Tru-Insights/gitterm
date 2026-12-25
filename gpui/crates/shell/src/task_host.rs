@@ -44,6 +44,8 @@ mod panel;
 
 pub(crate) struct TaskNotice(pub(crate) String);
 impl gpui::EventEmitter<TaskNotice> for TaskHostOwner {}
+pub(crate) struct AgentLinkReady;
+impl gpui::EventEmitter<AgentLinkReady> for TaskHostOwner {}
 #[cfg(test)]
 pub(crate) use delivery::delivery_chats as test_delivery_chats;
 pub(crate) use launch::{TerminalLaunched, prepare_saved_codex};
@@ -242,9 +244,6 @@ struct Servers {
 pub(crate) struct TaskPane {
     pub task_id: String,
     pub session: OpenSession,
-    /// Working folder supplied by the legacy task-host fixtures.
-    #[cfg(test)]
-    pub folder: Option<PathBuf>,
 }
 
 pub(crate) struct TaskHostOwner {
@@ -258,8 +257,6 @@ pub(crate) struct TaskHostOwner {
     /// The shell's panes holding task sessions, as last pushed.
     panes: Vec<TaskPane>,
     pub(crate) terminal_callers: Vec<gitterm_core::delegation_state::Caller>,
-    #[cfg(test)]
-    pub(crate) folder_labels: std::collections::HashMap<PathBuf, Option<String>>,
     roots: Arc<Preview>,
     workspace_catalog: Option<gitterm_core::desktop_store::DesktopStore>,
     /// Iced's config dir; never written.
@@ -673,8 +670,6 @@ impl TaskHostOwner {
                 _agent_lifecycle: None,
                 panes: Vec::new(),
                 terminal_callers: Vec::new(),
-                #[cfg(test)]
-                folder_labels: std::collections::HashMap::new(),
                 roots,
                 workspace_catalog,
                 iced_config,
@@ -759,25 +754,7 @@ impl TaskHostOwner {
     }
     /// The shell supplies the pane labels from its catalog projection.
     pub(crate) fn set_panes(&mut self, panes: Vec<TaskPane>, _cx: &mut Context<Self>) {
-        #[cfg(test)]
-        crate::task_host_tests::label_legacy_fixture_panes(self, &panes, _cx);
         self.panes = panes;
-    }
-    /// Labels for tests with no owning agent catalog.
-    #[cfg(test)]
-    pub(crate) fn labelled_panes(&self) -> Vec<TaskPane> {
-        self.panes
-            .iter()
-            .map(|pane| {
-                let mut pane = pane.clone();
-                if let Some(Some(label)) =
-                    pane.folder.as_ref().and_then(|f| self.folder_labels.get(f))
-                {
-                    pane.session.label = label.clone();
-                }
-                pane
-            })
-            .collect()
     }
     pub(crate) fn panes(&self) -> &[TaskPane] {
         &self.panes

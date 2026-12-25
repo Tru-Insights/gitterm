@@ -321,10 +321,11 @@ fn tru274_live_empty_inventory_keeps_iced_default_shell(cx: &mut TestAppContext)
     host.update(cx, |host, cx| host.quit(cx));
 }
 
-#[gpui::test]
-fn tru274_f1_open_unmounted_worktree_reuses_persisted_identity(cx: &mut TestAppContext) {
+#[test]
+fn tru274_f1_open_unmounted_worktree_reuses_persisted_identity() {
     if child("tru274_f1_open_unmounted_worktree_reuses_persisted_identity") { return; }
     tru274_isolate_processes();
+    let cx = &mut TestAppContext::single();
     cx.background_executor.allow_parking();
     let (fixture, git) = fixture();
     let mut iced = tru274_document(&fixture, &git.repo);
@@ -332,19 +333,29 @@ fn tru274_f1_open_unmounted_worktree_reuses_persisted_identity(cx: &mut TestAppC
     let (host, _) = golive19_start(&fixture, cx);
     let specs = golive19_capture(&host, cx);
     let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    let _repo = crate::repo_client::attach_fixture_scope(cx, &git.repo, &[&git.worktree]);
     let before = specs.borrow().len();
     let sub = git.repo.join("placeholder-subdir");
     std::fs::create_dir(&sub).unwrap();
     iced.workspaces[0].tabs[0].dir = sub.to_string_lossy().into_owned();
-    shell.update_in(cx, |s, window, cx| {
-        let workspace = s.active(cx).workspace.id;
+    let view = shell.update_in(cx, |s, _, cx| {
         let id = s.active(cx).active_session.unwrap();
         let pane = s.active(cx).panes[&crate::session_pane_id(id)].clone();
+        let view = s.active(cx).panes.values().find_map(|pane| pane.read(cx).git.clone()).unwrap();
         pane.update(cx, |pane, cx| {
             pane.terminal_cwd = Some(sub.clone());
             pane.terminal_saved_dir = None;
-            pane.git = Some(cx.new(|cx| crate::pane::git_view::GitView::new(workspace, s.data.clone(), cx)));
+            cx.notify();
         });
+        view.update(cx, |view, cx| {
+            view.set_visible(true, cx);
+            view.show_worktrees_for_test(cx);
+        });
+        view
+    });
+    wait_until(cx, |cx| view.read_with(cx, |view, _| view.available_worktree_for_test(&git.worktree)));
+    shell.update_in(cx, |s, window, cx| {
+        let workspace = s.active(cx).workspace.id;
         s.live_worktree_action(workspace, &crate::pane::git_view::GitAction::OpenWorktree(git.worktree.clone()), window, cx);
     });
     wait_until(cx, |cx| shell.read_with(cx, |s, cx| {

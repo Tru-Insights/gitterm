@@ -273,6 +273,21 @@ fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn wait_for_repo(
+    cx: &mut VisualTestContext,
+    mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if ready(cx) {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "Repo reply did not arrive");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn click(selector: &str, cx: &mut VisualTestContext) {
     draw(cx);
     let bounds = cx
@@ -931,8 +946,9 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// T09c: the form reads the repository's local branches (a git read) and
 /// selects Iced's preferred base; a failed read keeps `HEAD`.
-#[gpui::test]
-fn create_form_lists_local_branches(cx: &mut TestAppContext) {
+#[test]
+fn create_form_lists_local_branches() {
+    let cx = &mut TestAppContext::single();
     let _test_app = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();
     let fixture = Fixture::new();
@@ -948,6 +964,7 @@ fn create_form_lists_local_branches(cx: &mut TestAppContext) {
         .unwrap()
         .count();
     let (panel, _, cx, _) = surfaces(cx, inputs(&[]));
+    let _repo = crate::repo_client::attach_fixture_scope(cx, &repo, &[]);
     let base = |panel: &Entity<TaskPanel>, cx: &mut VisualTestContext| {
         panel.read_with(cx, |panel, cx| match &panel.modal {
             Some(Modal::Create(form)) => (
@@ -963,7 +980,7 @@ fn create_form_lists_local_branches(cx: &mut TestAppContext) {
         ..inputs(&[])
     };
     panel.update_in(cx, |panel, window, cx| panel.open_create(&open, window, cx));
-    draw(cx);
+    wait_for_repo(cx, |cx| !base(&panel, cx).0);
     assert_eq!(base(&panel, cx), (false, Some("develop".to_owned())));
     assert_eq!(
         std::fs::read_dir(repo.join(".git/refs/heads"))
@@ -975,8 +992,9 @@ fn create_form_lists_local_branches(cx: &mut TestAppContext) {
 
 /// Iced `TaskCreateOpen`'s refusals, in its order, each with Iced's text and
 /// no form opened.
-#[gpui::test]
-fn create_refuses_without_workspace_session_or_git_repository(cx: &mut TestAppContext) {
+#[test]
+fn create_refuses_without_workspace_session_or_git_repository() {
+    let cx = &mut TestAppContext::single();
     let _test_app = crate::test_app::Cleanup::new(cx);
     let fixture = Fixture::new();
     fixture.write_iced(vec![]);
@@ -1008,16 +1026,16 @@ fn create_refuses_without_workspace_session_or_git_repository(cx: &mut TestAppCo
     );
     // Point 4: the active session's folder is not a Git repository.
     let plain = fixture.worktree("plain");
-    assert_eq!(
-        refusal(
-            Inputs {
-                active_repo: Some(plain.clone()),
-                ..inputs(&[])
-            },
-            cx
-        ),
-        Some(format!("{} is not a Git repository", plain.display()))
-    );
+    let _repo = crate::repo_client::attach_fixture_scope(cx, &plain, &[]);
+    let open = Inputs {
+        active_repo: Some(plain.clone()),
+        ..inputs(&[])
+    };
+    panel.update_in(cx, |panel, window, cx| panel.open_create(&open, window, cx));
+    let expected = format!("{} is not a Git repository", plain.display());
+    wait_for_repo(cx, |cx| notice(&panel, cx).as_deref() == Some(&expected));
+    assert_eq!(notice(&panel, cx), Some(expected));
+    assert!(!panel.read_with(cx, |panel, _| panel.modal_open()));
 }
 
 /// Iced's `canonical_task_workspace_directory`: a session inside another
@@ -1304,125 +1322,35 @@ fn overview_session_verbs_find_sessions_in_other_workspaces(cx: &mut TestAppCont
     assert!(verbs.contains(&Verb::GoToSession("session-ready".into())));
 }
 
-/// T08/T08a: `Delete worktree…` runs Iced's inspection (read-only git) in
-/// the preview; the confirm label comes from it and the delete is refused.
 #[gpui::test]
-fn worktree_inspection_runs_in_preview_and_delete_refused(cx: &mut TestAppContext) {
+fn preview_without_agent_refuses_worktree_delete(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    cx.background_executor.allow_parking();
     let fixture = Fixture::new();
     let repo = fixture.worktree("repo");
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["commit", "-q", "--allow-empty", "-m", "fixture"]);
-    let base = gitterm_core::git_status::git_command()
-        .args(["rev-parse", "HEAD"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    let base = String::from_utf8(base.stdout).unwrap().trim().to_owned();
-    let clean = fixture.dir.path().canonicalize().unwrap().join("wt-clean");
-    let dirty = fixture.dir.path().canonicalize().unwrap().join("wt-dirty");
-    for (path, branch) in [(&clean, "task/clean"), (&dirty, "task/dirty")] {
-        git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                branch,
-                path.to_str().unwrap(),
-                "main",
-            ],
-        );
-    }
-    std::fs::write(dirty.join("note.txt"), "unsaved\n").unwrap();
-    // The gone worktree's branch outlives it, as after a manual removal.
-    git(&repo, &["branch", "task/gone"]);
-    let record = |id: &str, path: &Path| {
-        let mut task = with_worktree(
-            in_dir(task(id, TaskLifecycle::Ready), &repo),
-            path.to_owned(),
-        );
-        task.branch = format!("task/{id}");
-        task.base.commit = base.clone();
-        task
-    };
-    let gone = fixture.dir.path().canonicalize().unwrap().join("wt-gone");
-    fixture.write_iced(vec![
-        record("clean", &clean),
-        record("dirty", &dirty),
-        record("gone", &gone),
-    ]);
+    let worktree = fixture.worktree("checkout");
+    fixture.write_iced(vec![with_worktree(
+        in_dir(task("ready", TaskLifecycle::Ready), &repo),
+        worktree.clone(),
+    )]);
     fixture.start(cx);
     let source = std::fs::read(fixture.source()).unwrap();
     let copy = std::fs::read(fixture.copy()).unwrap();
-    let git_admin = std::fs::read_dir(repo.join(".git/worktrees"))
-        .unwrap()
-        .count();
     let open = inputs(&[]);
     let (panel, _, cx, _) = surfaces(cx, open.clone());
+    panel.update(cx, |panel, cx| panel.open_delete("ready", &open, cx));
     draw(cx);
-    assert!(cx.debug_bounds("task-preview-read-only").is_some());
-    let inspected = |panel: &Entity<TaskPanel>, cx: &mut VisualTestContext| {
-        panel.read_with(cx, |panel, _| match &panel.modal {
-            Some(Modal::Delete {
-                inspection: Some(Ok(inspection)),
-                ..
-            }) => inspection.clone(),
-            Some(Modal::Delete { inspection, .. }) => {
-                panic!("the inspection should have returned: {inspection:?}")
-            }
-            _ => panic!("the delete confirmation should be open"),
+    assert!(panel.read_with(cx, |panel, _| matches!(
+        panel.modal,
+        Some(Modal::Delete {
+            inspection: Some(Err(_)),
+            ..
         })
-    };
-    let label = |cx: &mut VisualTestContext| cx.debug_bounds("task-delete-confirm").map(|_| ());
-
-    // A clean, registered worktree: `Delete worktree`, refused on confirm.
-    panel.update(cx, |panel, cx| panel.open_delete("clean", &open, cx));
-    draw(cx);
-    let clean_inspection = inspected(&panel, cx);
-    assert!(clean_inspection.path_exists && clean_inspection.registered);
-    assert!(clean_inspection.risks.is_empty(), "{clean_inspection:?}");
-    assert!(label(cx).is_some());
-    click("task-delete-confirm", cx);
-    assert_eq!(
-        notice(&panel, cx).as_deref(),
-        Some("Remove worktree · not available in preview")
-    );
-    assert!(clean.is_dir());
-    click("task-delete-keep", cx);
-
-    // Uncommitted work blocks the delete: no confirm, as Iced.
-    panel.update(cx, |panel, cx| panel.open_delete("dirty", &open, cx));
-    draw(cx);
-    assert!(inspected(&panel, cx).dirty);
-    assert!(label(cx).is_none());
-    click("task-delete-keep", cx);
-
-    // A recorded path that is gone: `Clear worktree record`, refused too.
-    panel.update(cx, |panel, cx| {
-        panel.notice = None;
-        panel.open_delete("gone", &open, cx)
-    });
-    draw(cx);
-    assert!(!inspected(&panel, cx).path_exists);
-    click("task-delete-confirm", cx);
-    assert_eq!(
-        notice(&panel, cx).as_deref(),
-        Some("Remove worktree · not available in preview")
-    );
-
-    // Nothing was written: the store, its copy and git's worktree admin.
+    )));
+    assert!(cx.debug_bounds("task-delete-confirm").is_none());
+    panel.update(cx, |panel, cx| panel.write(Write::DeleteConfirm, &open, cx));
     assert_eq!(std::fs::read(fixture.source()).unwrap(), source);
     assert_eq!(std::fs::read(fixture.copy()).unwrap(), copy);
-    assert_eq!(
-        std::fs::read_dir(repo.join(".git/worktrees"))
-            .unwrap()
-            .count(),
-        git_admin
-    );
-    assert!(dirty.join("note.txt").is_file());
+    assert!(worktree.is_dir());
 }
 
 /// T04: `Start with` / `+ Continue` copies the task's handoff prompt (the

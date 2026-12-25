@@ -62,9 +62,14 @@ pub fn auto_repo_candidates_from_facts(
         .flat_map(|facts| &facts.checkouts)
         .map(|checkout| (checkout.dir.as_path(), checkout.repo.as_path()))
         .collect();
+    let mut seen = std::collections::HashSet::new();
     auto_repo_candidates_with(work, workers, task_worktrees, delegated, |path| {
         roots.get(path).copied().unwrap_or(path).to_path_buf()
     })
+    .into_iter()
+    .map(|path| gitterm_core::guidelines::repo_key(&path))
+    .filter(|path| seen.insert(path.clone()))
+    .collect()
 }
 
 fn auto_repo_candidates_with(

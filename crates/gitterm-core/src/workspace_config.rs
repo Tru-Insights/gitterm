@@ -932,6 +932,7 @@ impl<C> WorkspacesFile<C> {
         let index = target.index(self)?;
         let manual = self.workspaces[index].repos_added.clone();
         for dir in dirs {
+            let dir = crate::guidelines::repo_key(&dir);
             let key = RepoKey::local(&dir);
             let workspace = &self.workspaces[index];
             if workspace

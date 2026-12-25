@@ -589,6 +589,24 @@ impl ChatPane {
         self.tab_context
     }
 
+    pub(crate) fn attach_adopted_task(
+        &mut self,
+        tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller.target.task_id.clone_from(&tab.task_id);
+        self.controller
+            .target
+            .task_session_id
+            .clone_from(&tab.task_session_id);
+        self.controller.source.target = self.controller.target.clone();
+        if let Some(live) = &mut self.live_tab {
+            live.tab.task_id.clone_from(&tab.task_id);
+            live.tab.task_session_id.clone_from(&tab.task_session_id);
+        }
+        self.changed(cx);
+    }
+
     pub(crate) fn bind_tab_context(
         &mut self,
         workspace: crate::WorkspaceId,
@@ -1214,11 +1232,6 @@ impl ChatPane {
             return;
         }
         let cwd = self.saved.cwd.clone();
-        #[cfg(test)]
-        let read = cx
-            .background_executor()
-            .spawn(async move { gitterm_core::delegations::current_head(&cwd) });
-        #[cfg(not(test))]
         let read = {
             let Some((workspace, _)) = self.tab_context else {
                 return;
@@ -1258,9 +1271,6 @@ impl ChatPane {
         };
         let view = self.view.downgrade();
         self._head_load = Some(cx.spawn(async move |_, cx| {
-            #[cfg(test)]
-            let result = read.await;
-            #[cfg(not(test))]
             let result = read
                 .await
                 .map_err(|error| error.to_string())

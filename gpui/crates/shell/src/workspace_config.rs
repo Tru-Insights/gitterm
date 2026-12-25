@@ -1000,13 +1000,18 @@ impl IcedCatalog {
         workspace: WorkspaceId,
         session: SessionId,
     ) -> Option<&str> {
-        let tab = self
-            .get(workspace)?
-            .tabs
-            .get(self.tab_index(workspace, session)?)?;
-        Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir))
-            .file_name()?
-            .to_str()
+        let saved = self.get(workspace)?;
+        let tab = saved.tabs.get(self.tab_index(workspace, session)?)?;
+        let checkout = Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir));
+        let repo = saved
+            .repos
+            .iter()
+            .chain(std::iter::once(&saved.dir))
+            .map(Path::new)
+            .filter(|repo| checkout.starts_with(repo))
+            .max_by_key(|repo| repo.components().count())
+            .unwrap_or(checkout);
+        repo.file_name()?.to_str()
     }
     pub(crate) fn transfer_tab(
         &mut self,
@@ -4008,8 +4013,34 @@ mod w6b_tests {
         let root = tempfile::tempdir_in("/private/tmp").unwrap();
         let home = root.path().join("home");
         let repo = root.path().join("repo");
+        let linked = root.path().join("unowned-worktree");
         std::fs::create_dir(&home).unwrap();
         git2::Repository::init(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = gitterm_core::git_status::git_command()
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ]);
+        git(&[
+            "worktree",
+            "add",
+            "-qb",
+            "unowned",
+            linked.to_str().unwrap(),
+        ]);
         std::fs::write(root.path().join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","dir":home,"color":"blue","abbrev":"P","tabs":[],"chats":["placeholder-root"],"repos":[home]}]}).to_string()).unwrap();
         let desktop = gitterm_core::desktop_store::DesktopStore::open(root.path()).unwrap();
         let index = vec![ChatIndexEntry {
@@ -4029,7 +4060,7 @@ mod w6b_tests {
             facts: Some(ChatFacts {
                 repos_touched: vec![RepoTouch {
                     extra: Default::default(),
-                    dir: repo.clone(),
+                    dir: linked.clone(),
                     edits: 1,
                 }],
                 ..Default::default()
@@ -4045,6 +4076,26 @@ mod w6b_tests {
                 .contains(&repo.to_string_lossy().to_string())
         );
         assert!(saved.workspaces[0].repos_added.is_empty());
+        assert!(
+            !saved.workspaces[0]
+                .repos
+                .contains(&linked.to_string_lossy().to_string())
+        );
+
+        let plans = linked.join(".plans");
+        std::fs::create_dir(&plans).unwrap();
+        std::fs::write(plans.join("unowned.md"), "# Unowned worktree plan").unwrap();
+        let documents =
+            crate::data::scan_work_documents(&gitterm_core::work::documents::ScanRequest {
+                repos: vec![repo],
+                ..Default::default()
+            });
+        assert!(
+            documents
+                .documents
+                .iter()
+                .any(|doc| doc.title == "Unowned worktree plan")
+        );
     }
 }
 
@@ -4066,6 +4117,8 @@ mod runtime_identity_tests {
         assert_eq!(before.tab_checkout_name(workspace, tabs[0]), Some("work"));
         file.workspaces[0].name = "After".into();
         file.workspaces[0].tabs[0].dir = "/fixture/work/nested".into();
+        let nested = IcedCatalog::from_document_after(path, file.clone(), Some(&before), None);
+        assert_eq!(nested.tab_checkout_name(workspace, tabs[0]), Some("work"));
         file.workspaces[0].tabs[0].repo_dir = Some("/fixture/checkout".into());
         let next = IcedCatalog::from_document_after(path, file, Some(&before), None);
         assert_eq!(next.active, Some(workspace));

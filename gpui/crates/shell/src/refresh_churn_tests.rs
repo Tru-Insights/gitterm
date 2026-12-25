@@ -387,10 +387,10 @@ fn refresh_churn_child() {
                         });
                     }
                     Effect::ScanDocuments { stamp, request } => {
-                        let result = scan_work_documents(&request, &[]);
+                        let result = scan_work_documents(&request);
                         state.reduce(Intent::DocumentsFinished {
                             stamp,
-                            result,
+                            result: Ok(result),
                             now: begin + Duration::from_secs(second),
                         });
                     }

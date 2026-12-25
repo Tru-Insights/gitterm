@@ -208,6 +208,16 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
 
 ### 1.6 Assigned to other stages (checked by the Stage 7 guard)
 
+Four call sites remain in the desktop's Repo guard as explicit exceptions.
+The Repo cutover has not eliminated every desktop Git operation.
+
+| Call site | Work and frequency | Required agent data |
+|---|---|---|
+| `S/chat.rs:922`, `review_request::review_context` | Resolves the workflow or inferred base, short HEAD, dirty state and ahead count each time the review popover opens. | The branch feed uses the Work base policy and lacks the review popover's workflow-base decision. |
+| `S/remote_shell.rs:2696`, `launch::restored_terminal_paths` | Discovers a checkout through libgit2 when restoring each local terminal that lacks `repo_dir`. This launches no Git subprocess. | Restore needs the answer before a terminal exists, including when there is no ready checkout feed. |
+| `S/chat/background.rs:62`, `turn_snapshots::maintain_projected_cancellable` | Maintains turn-snapshot refs on startup and on chat or workspace cleanup. | The existing snapshot checkout request lists paths. It cannot prune projected refs on the agent. |
+| `S/work_sidebar.rs:2747`, `gh_identity::repository_slug_for` | Reads origin once per candidate while resolving a clicked PR review link. | The PR watcher identifies the PR, and Repo branch rows lack the candidate's origin slug. |
+
 - **1(b) closed.** GPUI mirrors the owning agent in Live and the isolated
   Preview agent in Preview. The old desktop create/prepare executor,
   worktree cleanup and publishing, delegation and headless run guards,
@@ -1146,8 +1156,8 @@ including when the sidebar is hidden. The Worktrees mode and Tasks rail request
 worktree fields only when shown. Work opens one branch stream for the selected
 overview after resolving its checkouts through Repo. Closing the view drops its
 RPC task. Reconnection preserves the last projection and restores the current
-snapshot. The source guard has no exceptions: the Stage 1(b) task-host paths
-were deleted in the same change (section 1.6).
+snapshot. Section 1.6 lists the remaining desktop Git calls covered by the
+guard.
 
 At 70 panes across eight checkouts, status collection has at most eight agent
 feeds. A changed status can update the active Git sidebar, the session strip
@@ -1175,6 +1185,51 @@ desktop session anchors. Work documents use catalog paths and the visible
 overview's streamed branch ownership for checkout grouping. A saved chat
 without an explicit checkout resumes in the most specific catalog repo that
 contains its saved folder, or in the saved folder if the catalog has no match.
+
+#### Slice 2 GPUI round 3 (12-25)
+
+The selected checkout supplies status for the active tab, with last status
+retained by the workspace reducer on tab switches. The earlier subscription
+to every saved checkout produced 32 launches/minute in the Git and hidden
+scenarios. Work branch subscriptions change with their checkout or catalog
+scope. Edit counts, activity times and owner labels update the corresponding
+rows locally. A 20-edit regression observes zero extra agent branch status
+launches. A catalog grant change closes and replaces affected view streams.
+The Worktrees test probes its actual agent subscription before and after hide.
+
+The review picker includes remote-only refs. Adoption records eligible
+catalog tabs as task sessions and persists their bindings through the
+desktop catalog writer. Work documents scan the listed repos and their
+registered worktrees on a blocking worker, including unowned checkouts.
+The local owner can read a repo named by a saved tab outside its workspace
+repo list. The shared bearer and phone policies still use their existing
+admission rules, and that tab grant excludes worktree mutations.
+
+The launch benchmark uses a headless shell and an isolated agent. Both
+processes run Git through the same counting wrapper. The fixture uses eight
+repos, 100 owned branches, and 20 saved tab folders. Each scenario settles for
+160 seconds, then counts launches for 60 seconds. The edit case changes the
+same checkout's chat-summary edit count once per second. The baseline uses
+the shell and agent at `a433c327` in a disposable archive, with the same
+fixture and the former Work refresh queue wired to the benchmark summary input.
+
+| Scenario | `a433c327` | Round 3 |
+|---|---:|---:|
+| Work shown, idle | 425 | 402 |
+| Work shown, one chat edit per second | 3,962 | 402 |
+| Git sidebar shown | 2 | 2 |
+| Sidebar hidden | 2 | 2 |
+
+Both benchmark invocations exited 0. To run the updated fixture:
+
+```sh
+fixture_tmp=$(mktemp -d /tmp/tru150-repo-launches.XXXXXX)
+export TMPDIR="$fixture_tmp" RUST_TEST_THREADS=4
+nice -n 10 scripts/cargo.sh build -j 3 --bin gitterm-v6-agent
+GITTERM_V6_FIXTURE_AGENT="$PWD/target/debug/gitterm-v6-agent" \
+  nice -n 10 scripts/cargo.sh test -j 3 --manifest-path gpui/Cargo.toml \
+  -p gitterm-gpui-shell --lib repo_launches_per_minute -- --ignored --nocapture
+```
 
 ## 6. Behaviour changes versus v6
 

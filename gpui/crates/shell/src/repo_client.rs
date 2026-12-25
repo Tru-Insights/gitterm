@@ -240,7 +240,10 @@ fn apply_files(files: &mut Vec<GitFileStatus>, changes: Vec<pb::RepoFileChange>)
 }
 
 #[cfg(test)]
-pub(crate) struct FixtureScope(pub(crate) Scope);
+pub(crate) struct FixtureScope(
+    pub(crate) Scope,
+    pub(crate) std::sync::Arc<tokio::runtime::Runtime>,
+);
 
 #[cfg(test)]
 impl gpui::Global for FixtureScope {}
@@ -272,10 +275,19 @@ pub(crate) fn attach_fixture_scope(
         .unwrap();
     let backend = crate::remote_client::fixture_backend(agent.config.clone());
     cx.update(|_, cx| {
-        cx.set_global(FixtureScope(Scope {
-            backend,
-            workspace_uid,
-        }))
+        cx.set_global(FixtureScope(
+            Scope {
+                backend,
+                workspace_uid,
+            },
+            std::sync::Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .worker_threads(1)
+                    .build()
+                    .unwrap(),
+            ),
+        ))
     });
     (sandbox, agent)
 }

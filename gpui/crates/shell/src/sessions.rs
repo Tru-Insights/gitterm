@@ -894,6 +894,7 @@ impl crate::Shell {
                     state.store.regions.sidebar_mode = crate::layout::SidebarMode::Find;
                     state.store.regions.sidebar_collapsed = false;
                 }
+                self.sync_git_visibility(false, cx);
                 cx.notify();
             }
             O::OpenAgentConfig { workspace } => {
@@ -935,6 +936,7 @@ impl crate::Shell {
         }
         if let Some(active) = self.active_workspace(cx) {
             self.workspace_mut(active).store.regions.sidebar_mode = crate::SidebarMode::Work;
+            self.sync_git_visibility(false, cx);
         }
     }
 }

@@ -13,6 +13,7 @@ pub use crate::git_facts::{BaseChoice, BaseSource, DiffSource};
 
 pub const CAPABILITY: &str = "repo_feed_v1";
 pub const CHECKOUT_MOVED: &str = "gitterm-repo-checkout-moved";
+pub const REVISION: &str = "gitterm-repo-revision";
 
 #[derive(Clone)]
 pub struct Scope {
