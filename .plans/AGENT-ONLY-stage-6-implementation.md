@@ -1114,7 +1114,9 @@ agent. Applying incremental catalog deltas still decodes only changed rows.
   `big_workspace_attention_pulse_budget`,
   `stage6_pr_delta_one_row_and_epoch_reset` and `stage6_facts_changed_scoped`
   cover desktop fan-out and wire publication. `f_hold_copies_only_changes`
-  checks the 601-file transfer and the 10 s end-to-end and 2 s hold ceilings.
+  checks the 601-file transfer and the 2 s hold ceiling;
+  `f_move_stays_under_the_ceiling` checks the 10 s end-to-end ceiling and runs
+  alone in the release gate, because parallel tests' disk writes slow it.
   `precopy_920_small_files` records the larger filesystem run.
 - [x] Release gate on this Mac. Agent build, root and GPUI format checks,
   full root, GPUI and mobile suites, and default, Excalidraw and mobile
