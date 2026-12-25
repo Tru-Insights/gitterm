@@ -139,8 +139,11 @@ impl WorkspaceStatus {
                     task_context: tab.task_id.is_some(),
                     panel_repo: None,
                     follow: Default::default(),
+                    #[cfg(test)]
                     observed_events: 0,
+                    #[cfg(test)]
                     follow_listing: false,
+                    #[cfg(test)]
                     follow_pending: Vec::new(),
                 },
             );

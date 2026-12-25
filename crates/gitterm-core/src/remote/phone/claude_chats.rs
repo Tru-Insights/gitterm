@@ -85,11 +85,21 @@ pub struct SeqEvent {
     pub(super) phone_json: Option<Arc<str>>,
     pub(super) settings: Option<Arc<ChatSettings>>,
     pub(super) plan_exit: bool,
+    pub checkout: Option<crate::chat::types::CheckoutContext>,
 }
 
 impl SeqEvent {
     fn bytes(&self) -> usize {
-        self.json.len() + self.phone_json.as_ref().map_or(0, |json| json.len())
+        self.json.len()
+            + self.phone_json.as_ref().map_or(0, |json| json.len())
+            + self.checkout.as_ref().map_or(0, |context| {
+                context
+                    .checkout
+                    .as_ref()
+                    .map_or(0, |path| path.as_os_str().len())
+                    + context.branch.as_ref().map_or(0, String::len)
+                    + context.label.as_ref().map_or(0, String::len)
+            })
     }
 }
 
@@ -542,6 +552,7 @@ enum TurnAdmission {
 struct ChatState {
     claude_session_id: Option<String>,
     head_seq: u64,
+    checkout: Option<crate::chat::types::CheckoutContext>,
     buffer: EventBuffer,
     standing: Standing,
     /// Reservations block duplicates until resolution; rejected writes release them.
@@ -798,6 +809,7 @@ impl Chat {
             state: Mutex::new(ChatState {
                 claude_session_id: session_id,
                 head_seq: 0,
+                checkout: None,
                 buffer: EventBuffer::new(DEFAULT_BUFFER_MAX_EVENTS, DEFAULT_BUFFER_MAX_BYTES),
                 standing: Standing::default(),
                 answers: HashMap::new(),
@@ -1387,6 +1399,14 @@ impl Chat {
 
     /// Number, buffer and fan out one event from the process.
     pub fn ingest(&self, event: &HarnessEvent) {
+        self.ingest_with_checkout(event, None);
+    }
+
+    fn ingest_with_checkout(
+        &self,
+        event: &HarnessEvent,
+        checkout: Option<crate::chat::types::CheckoutContext>,
+    ) {
         let json: Arc<str> = match serde_json::to_string(event) {
             Ok(json) => json.into(),
             Err(err) => {
@@ -1430,12 +1450,17 @@ impl Chat {
         } else {
             None
         };
+        let checkout = checkout.filter(|checkout| state.checkout.as_ref() != Some(checkout));
+        if let Some(checkout) = &checkout {
+            state.checkout = Some(checkout.clone());
+        }
         let seq_event = SeqEvent {
             seq: state.head_seq,
             json,
             exited: matches!(event, HarnessEvent::ProcessExited { .. }),
             phone_json: super::phone_http::filtered_event(event),
             settings,
+            checkout,
             plan_exit: !self.acp
                 && matches!(event, HarnessEvent::RuntimeRequest { kind: RuntimeRequestKind::Permission { tool_name, .. }, .. } if tool_name == "ExitPlanMode"),
         };
@@ -1637,6 +1662,7 @@ impl Chat {
             read_only_reason: read_only_reason.map(str::to_owned),
         };
         let settings = state.settings.clone();
+        let checkout = state.checkout.clone();
         drop(state);
         if start {
             self.request_launch();
@@ -1650,6 +1676,7 @@ impl Chat {
             position: head,
             history: None,
             settings,
+            checkout,
             #[cfg(feature = "acp-host")]
             journal_replay,
         })
@@ -1671,6 +1698,7 @@ pub struct ChatAttachment {
     /// UI hosts freeze history at the same boundary as the replay position.
     /// Agent attachments keep their existing on-disk history lookup.
     pub history: Option<Vec<serde_json::Value>>,
+    pub checkout: Option<crate::chat::types::CheckoutContext>,
     pub(super) settings: Option<Arc<ChatSettings>>,
     #[cfg(feature = "acp-host")]
     pub journal_replay: Option<JournalReplay>,
@@ -2099,6 +2127,7 @@ impl ClaudeChatRegistry {
             state: Mutex::new(ChatState {
                 claude_session_id,
                 head_seq: 0,
+                checkout: None,
                 buffer: EventBuffer::new(
                     self.limits.buffer_max_events,
                     self.limits.buffer_max_bytes,
@@ -2275,6 +2304,33 @@ impl ClaudeChatRegistry {
     }
 }
 
+fn followed_checkout(
+    cwd: &std::path::Path,
+    paths: &[std::path::PathBuf],
+    home: Option<&std::path::Path>,
+) -> Option<crate::chat::types::CheckoutContext> {
+    use crate::{chat::types::CheckoutContext, worktree_follow as follow};
+    let worktrees = follow::list_worktrees(cwd).ok()?;
+    let cwd = follow::resolve_for_match(cwd);
+    let paths: Vec<_> = paths
+        .iter()
+        .map(|path| follow::resolve_for_match(path))
+        .collect();
+    match follow::decide_all(&paths, &cwd, &worktrees) {
+        follow::FollowDecision::Follow(row) => Some(CheckoutContext {
+            label: Some(follow::short_worktree_label(&row.path, &worktrees, home)),
+            checkout: Some(row.path),
+            branch: row.branch,
+        }),
+        follow::FollowDecision::ReturnToRoot => Some(CheckoutContext {
+            checkout: None,
+            branch: None,
+            label: None,
+        }),
+        follow::FollowDecision::Ignore => None,
+    }
+}
+
 /// Feed one chat's process events into the chat until the process exits,
 /// then drop the chat from the registry.
 async fn pump(
@@ -2282,6 +2338,8 @@ async fn pump(
     chat: Arc<Chat>,
     mut events: mpsc::UnboundedReceiver<RuntimeEvent>,
 ) {
+    let mut tool_inputs = crate::chat::tool_input::ToolInputTracker::default();
+    let home = dirs::home_dir();
     let mut exited = false;
     let mut confirmed = None;
     let mut after_reset = false;
@@ -2356,7 +2414,26 @@ async fn pump(
                 eprintln!("[agent] {}: settings event failed: {error}", chat.chat_id);
             }
         } else {
-            chat.ingest(&event);
+            let paths = tool_inputs.observe(&event, home.as_deref());
+            let checkout = if matches!(event, HarnessEvent::ConversationReset { .. }) {
+                Some(crate::chat::types::CheckoutContext {
+                    checkout: None,
+                    branch: None,
+                    label: None,
+                })
+            } else if paths.is_empty() {
+                None
+            } else {
+                let cwd = chat.cwd.clone();
+                let home = home.clone();
+                tokio::task::spawn_blocking(move || {
+                    followed_checkout(&cwd, &paths, home.as_deref())
+                })
+                .await
+                .ok()
+                .flatten()
+            };
+            chat.ingest_with_checkout(&event, checkout);
         }
         if exited {
             break;
@@ -2456,6 +2533,40 @@ mod tests {
         assert_eq!(chat.info().unwrap().activity, ChatActivity::Idle);
     }
 
+    #[test]
+    fn followed_checkout_is_delivered_on_change_and_on_attach() {
+        use crate::chat::types::CheckoutContext;
+
+        let chat = Chat::external("fixture".into(), "/fixture/repo".into(), None);
+        let checkout = CheckoutContext {
+            checkout: Some("/fixture/worktree".into()),
+            branch: Some("fixture-branch".into()),
+            label: Some("worktree".into()),
+        };
+        let event = HarnessEvent::TurnStarted {
+            session_id: None,
+            model: None,
+        };
+        let mut live = chat.attach(None, true).unwrap();
+        chat.ingest_with_checkout(&event, Some(checkout.clone()));
+        assert_eq!(
+            live.live.try_recv().unwrap().checkout,
+            Some(checkout.clone())
+        );
+        chat.ingest_with_checkout(&event, Some(checkout.clone()));
+        assert_eq!(live.live.try_recv().unwrap().checkout, None);
+        assert_eq!(chat.attach(None, true).unwrap().checkout, Some(checkout));
+
+        let root = CheckoutContext {
+            checkout: None,
+            branch: None,
+            label: None,
+        };
+        chat.ingest_with_checkout(&event, Some(root.clone()));
+        assert_eq!(live.live.try_recv().unwrap().checkout, Some(root.clone()));
+        assert_eq!(chat.attach(None, true).unwrap().checkout, Some(root));
+    }
+
     fn event(seq: u64, json: &str) -> SeqEvent {
         SeqEvent {
             seq,
@@ -2464,6 +2575,7 @@ mod tests {
             phone_json: None,
             settings: None,
             plan_exit: false,
+            checkout: None,
         }
     }
 

@@ -1924,9 +1924,12 @@ pub(crate) struct SessionContext {
     pub task_root: Option<std::path::PathBuf>,
     pub task_context: bool,
     pub panel_repo: Option<std::path::PathBuf>,
-    pub follow: gitterm_core::worktree_follow::WorktreeFollow,
+    pub follow: gitterm_core::session::SessionWorktree,
+    #[cfg(test)]
     pub observed_events: usize,
+    #[cfg(test)]
     pub follow_listing: bool,
+    #[cfg(test)]
     pub follow_pending: Vec<Vec<std::path::PathBuf>>,
 }
 impl SessionContext {
@@ -1939,6 +1942,7 @@ impl SessionContext {
     }
 }
 
+#[cfg(test)]
 fn is_tool_input_delta(event: &gitterm_core::chat::types::HarnessEvent) -> bool {
     use gitterm_core::chat::types::HarnessEvent;
     match event {
@@ -1949,8 +1953,44 @@ fn is_tool_input_delta(event: &gitterm_core::chat::types::HarnessEvent) -> bool 
 }
 
 impl crate::WorkspaceOwner {
+    pub(crate) fn apply_session_checkout(
+        &mut self,
+        workspace: WorkspaceId,
+        session: SessionId,
+        context: gitterm_core::chat::types::CheckoutContext,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(tab) = self.model.session_contexts.get_mut(&session) else {
+            return;
+        };
+        if tab.task_context {
+            return;
+        }
+        let previous = tab.follow.active.clone();
+        let root_changed = tab.follow.apply_checkout_context(context);
+        let metadata_changed = tab.follow.active != previous;
+        let root = tab.panel_root();
+        if self.model.active() == Some(workspace)
+            && self.model.active_sessions.get(&workspace) == Some(&session)
+        {
+            if root_changed {
+                self.dispatch(
+                    crate::workspace_status::Intent::ContextChanged { workspace, root },
+                    std::time::Instant::now(),
+                    cx,
+                );
+            } else if metadata_changed {
+                cx.emit(crate::owner::RepoStatusChanged {
+                    workspace,
+                    branch_changed: true,
+                });
+            }
+        }
+    }
+
     /// Tool inputs use the same streamed-input tracker and worktree decision
     /// policy as Iced. Git discovery runs off the UI thread.
+    #[cfg(test)]
     pub fn observe_session_worktree_events(
         &mut self,
         workspace: WorkspaceId,

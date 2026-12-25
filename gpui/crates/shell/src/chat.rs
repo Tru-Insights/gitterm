@@ -519,6 +519,7 @@ pub(crate) struct ChatPane {
     host_delivery_closing: bool,
     /// Runtime UI tab ownership survives provider/chat identity resets.
     tab_context: Option<(crate::WorkspaceId, crate::data::SessionId)>,
+    checkout_context: Option<gitterm_core::chat::types::CheckoutContext>,
     pub(crate) notification_attention: crate::notifications::ChatAttention,
     deferred_live: Option<DeferredLive>,
     remote: Option<remote::Binding>,
@@ -598,10 +599,39 @@ impl ChatPane {
     ) {
         if self.tab_context != Some((workspace, session)) {
             self.tab_context = Some((workspace, session));
+            self.publish_checkout_context(cx);
             cx.notify();
         }
     }
 
+    fn publish_checkout_context(&self, cx: &mut Context<Self>) {
+        let Some((workspace, session)) = self.tab_context else {
+            return;
+        };
+        let Some(context) = self.checkout_context.clone() else {
+            return;
+        };
+        let chat = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let Some(chat) = chat.upgrade() else { return };
+            let chat = chat.read(cx);
+            if chat.tab_context != Some((workspace, session))
+                || chat.checkout_context.as_ref() != Some(&context)
+            {
+                return;
+            }
+            if let Some(owner) = cx
+                .try_global::<crate::work_sidebar::IcedWorkSource>()
+                .and_then(|source| source.owner.upgrade())
+            {
+                owner.update(cx, |owner, cx| {
+                    owner.apply_session_checkout(workspace, session, context, cx)
+                });
+            }
+        });
+    }
+
+    #[cfg(test)]
     pub(crate) fn conversation_events(&self) -> &[AgentEvent] {
         &self.controller.adapter.state().conversation
     }
@@ -712,6 +742,7 @@ impl ChatPane {
             controller,
             host_delivery_closing: false,
             tab_context: None,
+            checkout_context: None,
             deferred_live,
             remote: None,
             durable_open_saved: false,
@@ -1116,6 +1147,7 @@ impl ChatPane {
             controller,
             host_delivery_closing: false,
             tab_context: None,
+            checkout_context: None,
             deferred_live: None,
             remote: None,
             durable_open_saved: false,
@@ -1641,6 +1673,13 @@ impl ChatPane {
             .state()
             .accepts_stream(source, &self.controller.target)
         {
+            return;
+        }
+        if let RuntimeEvent::Harness(HarnessEvent::CheckoutContext(context)) = event {
+            if self.checkout_context.as_ref() != Some(&context) {
+                self.checkout_context = Some(context);
+                self.publish_checkout_context(cx);
+            }
             return;
         }
         if let RuntimeEvent::Harness(HarnessEvent::RemoteChatRegistered { chat_id }) = &event {

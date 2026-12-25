@@ -2673,6 +2673,19 @@ fn acp_history_stream(
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
+fn proto_session_checkout(
+    context: &gitterm_core::chat::types::CheckoutContext,
+) -> gitterm_core::remote::protocol::v6::RepoSessionCheckout {
+    gitterm_core::remote::protocol::v6::RepoSessionCheckout {
+        checkout: context
+            .checkout
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        branch: context.branch.clone(),
+        label: context.label.clone(),
+    }
+}
+
 /// A relayed event as this stream sends it.
 fn chat_event_message(event: &SeqEvent, redelivered: bool) -> ClaudeChatServerMessage {
     ClaudeChatServerMessage {
@@ -2680,6 +2693,7 @@ fn chat_event_message(event: &SeqEvent, redelivered: bool) -> ClaudeChatServerMe
         seq: event.seq,
         opened: None,
         redelivered,
+        followed_checkout: event.checkout.as_ref().map(proto_session_checkout),
     }
 }
 
@@ -2790,6 +2804,13 @@ async fn relay_claude_chat(
                 runtime_generation: opened.runtime_generation.clone(),
                 read_only_reason: opened.read_only_reason.clone(),
             }),
+            followed_checkout: Some(
+                attachment
+                    .checkout
+                    .as_ref()
+                    .map(proto_session_checkout)
+                    .unwrap_or_default(),
+            ),
             ..Default::default()
         };
         if tx.send(Ok(message)).await.is_err() {

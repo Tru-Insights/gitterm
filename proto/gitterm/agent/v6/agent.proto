@@ -500,6 +500,14 @@ message ClaudeChatServerMessage {
   // running turn's start, or an unanswered runtime request (so it can be
   // answered).
   bool redelivered = 4;
+  // Host-computed checkout metadata. An empty checkout means back at the tab root.
+  RepoSessionCheckout followed_checkout = 5;
+}
+
+message RepoSessionCheckout {
+  optional string checkout = 1;
+  optional string branch = 2;
+  optional string label = 3;
 }
 
 message ClaudeChatOpened {

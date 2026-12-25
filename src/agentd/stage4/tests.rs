@@ -51,6 +51,7 @@ fn stage4_proto_additive() {
             "StartSessionRequest" => Some((10, "local_browser")),
             "TaskHostEvent" => Some((10, "task_host_error_changed")),
             "ReplayDone" => Some((2, "link_generation")),
+            "ClaudeChatServerMessage" => Some((5, "followed_checkout")),
             "HostActionRequest" => Some((15, "inspect_task_worktree")),
             _ => None,
         };

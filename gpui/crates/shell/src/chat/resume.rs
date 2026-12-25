@@ -484,19 +484,21 @@ impl ChatPane {
         else {
             anyhow::bail!("Conversation resume not available in preview");
         };
+        let folder = Path::new(&tab.dir);
         let cwd = tab
             .repo_dir
-            .as_ref()
-            .map(PathBuf::from)
+            .as_deref()
+            .map(Path::new)
             .or_else(|| {
-                if remote.is_some() {
-                    return None;
-                }
-                git2::Repository::discover(&tab.dir)
-                    .ok()
-                    .and_then(|repo| repo.workdir().map(PathBuf::from))
+                workspace
+                    .repos
+                    .iter()
+                    .map(Path::new)
+                    .filter(|repo| folder.starts_with(repo))
+                    .max_by_key(|repo| repo.as_os_str().len())
             })
-            .unwrap_or_else(|| PathBuf::from(&tab.dir));
+            .unwrap_or(folder)
+            .to_path_buf();
         let mut pane = Self::new_with_defaults(shutdown, preview, cwd, false, window, cx);
         if !acp {
             pane.bind_remote(remote, cx);
@@ -790,7 +792,10 @@ impl ChatPane {
                 if let Some((workspace, session)) = self.tab_context {
                     owner.bind_mounted_caller(workspace, self.saved.uid.clone(), session);
                     if let Some(tab) = owner.model.session_contexts.get_mut(&session) {
-                        tab.observed_events = 0;
+                        #[cfg(test)]
+                        {
+                            tab.observed_events = 0;
+                        }
                         tab.follow.tracker = Default::default();
                     }
                 }

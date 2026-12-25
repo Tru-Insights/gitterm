@@ -154,11 +154,14 @@ fn saved(root: &Path) -> WorkspacesFile {
 #[gpui::test]
 fn finding_f1_launch_directory_matches_iced(cx: &mut gpui::TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let Some((root, preview, services, workspace)) = prepare(cx, "cwd") else {
+    let Some((root, preview, services, mut workspace)) = prepare(cx, "cwd") else {
         return;
     };
     let repo = git2::Repository::init(root.join("repo")).unwrap();
     let repo_dir = repo.workdir().unwrap().to_path_buf();
+    workspace
+        .repos
+        .push(repo_dir.to_string_lossy().into_owned());
     let browser = repo_dir.join("nested");
     let explicit = root.join("explicit");
     let plain = root.join("plain");
@@ -560,11 +563,14 @@ fn finding_saved_unsent_claude_is_editable_deferred_and_keeps_launch_settings(
     cx: &mut gpui::TestAppContext,
 ) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let Some((root, preview, _services, workspace)) = prepare(cx, "unsent-mount") else {
+    let Some((root, preview, _services, mut workspace)) = prepare(cx, "unsent-mount") else {
         return;
     };
     let repo = git2::Repository::init(root.join("repo")).unwrap();
     let repo_dir = repo.workdir().unwrap().to_path_buf();
+    workspace
+        .repos
+        .push(repo_dir.to_string_lossy().into_owned());
     let nested = repo_dir.join("nested");
     let explicit = root.join("explicit");
     let plain = root.join("plain");

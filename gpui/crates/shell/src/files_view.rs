@@ -42,6 +42,7 @@ pub(crate) struct FilesView {
     session: Option<SessionId>,
     terminal_dir: Option<PathBuf>,
     navigation: HashMap<Option<SessionId>, Navigation>,
+    #[cfg(test)]
     chat_observers: HashMap<EntityId, Subscription>,
 }
 #[cfg(test)]
@@ -130,6 +131,7 @@ impl FilesView {
             session: None,
             terminal_dir: None,
             navigation: HashMap::new(),
+            #[cfg(test)]
             chat_observers: HashMap::new(),
         };
         if let Some(owner) = this.owner.clone() {
@@ -325,6 +327,7 @@ impl FilesView {
             .map(|parent| parent.to_path_buf())
     }
     fn sync(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
         self.sync_worktree_chats(cx);
         self.actions.clear();
         if let Some(owner) = self.owner.clone() {
@@ -510,6 +513,7 @@ impl FilesView {
         }
         cx.notify();
     }
+    #[cfg(test)]
     fn sync_worktree_chats(&mut self, cx: &mut Context<Self>) {
         let Some(owner) = self.owner.clone() else {
             return;
@@ -529,6 +533,7 @@ impl FilesView {
         }
     }
 
+    #[cfg(test)]
     fn observe_worktree_chat(&self, chat: Entity<crate::chat::ChatPane>, cx: &mut Context<Self>) {
         let Some(owner) = self.owner.clone() else {
             return;
