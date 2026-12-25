@@ -498,6 +498,19 @@ impl LocalHost {
         *self.task_owner.write().unwrap() = Arc::downgrade(owner);
     }
 
+    fn observe_task_progress(&self, chat_id: &str, event: &HarnessEvent) {
+        let Some(owner) = self.task_owner.read().unwrap().upgrade() else {
+            return;
+        };
+        let records = self.records.lock().unwrap();
+        if let Some(record) = records
+            .get(chat_id)
+            .filter(|record| record.phone_start.is_none() && !record.tools_rejected)
+        {
+            owner.observe_chat_progress(&record.start.session_uid, event);
+        }
+    }
+
     pub(super) fn snapshot_facts_dir(
         self: &Arc<Self>,
         desktop: &Path,
@@ -1855,6 +1868,9 @@ impl LocalHost {
         }
         drop(records);
         if without_tools {
+            if let Some(owner) = self.task_owner.read().unwrap().upgrade() {
+                owner.discard_chat_progress(uid);
+            }
             self.update_pr_recipient(uid, None);
         }
         if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(&id)) {
@@ -1864,6 +1880,11 @@ impl LocalHost {
     }
 
     fn emit(&self, message: task_host_event::Message) {
+        if let task_host_event::Message::ChatClosed(chat) = &message {
+            if let Some(owner) = self.task_owner.read().unwrap().upgrade() {
+                owner.discard_chat_progress(&chat.session_uid);
+            }
+        }
         #[cfg(target_os = "macos")]
         if let (Some(attention), task_host_event::Message::ChatClosed(chat)) =
             (self.attention(), &message)
@@ -2285,6 +2306,7 @@ impl ChatEventWatcher for LocalHost {
     }
 
     fn observe(&self, chat_id: &str, event: &HarnessEvent) {
+        self.observe_task_progress(chat_id, event);
         #[cfg(target_os = "macos")]
         self.observe_attention(chat_id, event);
         if !matches!(
@@ -4760,6 +4782,123 @@ mod tests {
                 Some(task_host_event::Message::ChatRegistered(_))
             ))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn live_chat_events_update_task_progress_over_watch_tasks() {
+        use crate::agentd::{
+            protocol::v6::{SubsystemStatus, WatchTasksRequest},
+            sessions::SessionManager,
+            task_host::{progress::tests::fixture, AgentTaskHost},
+        };
+        use gitterm_core::{
+            chat::types::{ItemKind, RuntimeRequestKind},
+            tasks::TaskStore,
+        };
+        use tokio_stream::StreamExt;
+
+        let desktop = tempfile::tempdir().unwrap();
+        let lease = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let local = LocalHost::new(&chats, lease.path(), "fixture".into()).unwrap();
+        let task_id = "fixture-chat-task";
+        let chat_start = start(desktop.path());
+        let path = lease.path().join("tasks.json");
+        let mut store = TaskStore::load(&path).unwrap();
+        fixture(&mut store, task_id, &chat_start.session_uid);
+        drop(store);
+        let owner = AgentTaskHost::start(
+            desktop.path(),
+            lease.path(),
+            Arc::new(SessionManager::default()),
+            &local,
+        )
+        .unwrap();
+        chats.add_watcher(local.clone());
+        let _attachment = local.start(chat_start, None, true).unwrap();
+        let (_phone, phone) = tokio::sync::watch::channel(SubsystemStatus::default());
+        let options = WatchTasksRequest {
+            pr_deltas: true,
+            progress: true,
+        };
+        let mut watch = owner.watch(options, phone.clone(), None);
+        let initial = watch.next().await.unwrap().unwrap();
+        assert!(initial.task_progress.unwrap().rows.is_empty());
+        let bytes = std::fs::read(&path).unwrap();
+        let events = [
+            (
+                HarnessEvent::ThinkingDelta("Thinking text".into()),
+                "Thinking",
+            ),
+            (
+                HarnessEvent::ItemStarted {
+                    id: "tool-1".into(),
+                    kind: ItemKind::ToolCall {
+                        name: "Bash".into(),
+                        input: json!({}),
+                    },
+                },
+                "Running Bash",
+            ),
+            (
+                HarnessEvent::TextDelta("\n  Latest line  \n ignored".into()),
+                "Responding",
+            ),
+            (
+                HarnessEvent::RuntimeRequest {
+                    request_id: "request-1".into(),
+                    tool_use_id: "tool-1".into(),
+                    kind: RuntimeRequestKind::Question {
+                        questions: json!([]),
+                    },
+                },
+                "Waiting for approval",
+            ),
+        ];
+        for (input, phase) in events {
+            event(&state, input);
+            let row = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let batch = watch.next().await.unwrap().unwrap();
+                    if let Some(progress) = batch.task_progress {
+                        assert_eq!(batch.revision, 0);
+                        assert_eq!(batch.store_revision, 0);
+                        assert!(batch.store_path.is_empty() && batch.workers.is_empty());
+                        break progress.rows.into_iter().next().unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(row.task_id, task_id);
+            assert_eq!(row.phase.as_deref(), Some(phase));
+            assert!(row
+                .last_activity_at
+                .as_ref()
+                .unwrap()
+                .ends_with(":00+00:00"));
+            if matches!(phase, "Responding" | "Waiting for approval") {
+                assert_eq!(row.line.as_deref(), Some("Latest line"));
+            }
+        }
+        assert_eq!(bytes, std::fs::read(&path).unwrap());
+        let mut reconnected = owner.watch(options, phone, None);
+        let replay = reconnected
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .task_progress
+            .unwrap();
+        assert!(replay.replace);
+        assert_eq!(replay.rows.len(), 1);
+        assert_eq!(
+            replay.rows[0].phase.as_deref(),
+            Some("Waiting for approval")
+        );
+        owner.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -1163,6 +1163,114 @@ fn tru150_startup_failure_warning_survives_read_only_startup(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn task_progress_snapshot_does_not_refresh_rosters(cx: &mut TestAppContext) {
+    if child("task_progress_snapshot_does_not_refresh_rosters") {
+        return;
+    }
+    use crate::{
+        idle_redraw_tests::{SHELL_RENDERS, SIDEBAR_RENDERS},
+        roster_sync_tests::{FACTS_READS, PROJECTIONS, SYNCS, WORKERS_VISITED, live_scale_fixture},
+        task_panel::PROGRESS_RENDERS,
+    };
+    use gitterm_core::remote::client::{TaskProgressRow, TaskProgressUpdate};
+
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (owner, _) = start_mirror(&fixture, fake, cx);
+    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(owner.clone())));
+    peer.events.send(MirrorEvent::ReplayDone {
+        task_host_error: String::new(),
+        link_generation: String::new(),
+    }).unwrap();
+    mirror_until(&mut peer, cx, |command| matches!(command, MirrorCommand::Ready));
+    let (root, shell, _, cx) = live_scale_fixture(cx);
+    let path = root.path().join("tasks.json");
+    let task_id = "placeholder-task-0";
+    let mut document = shell.read_with(cx, |shell, _| {
+        let facts = shell.roster_facts.as_ref().unwrap();
+        TaskStoreDocument {
+            tasks: facts.tasks.clone(),
+            delegations: facts.workers.iter().rev().cloned().collect(),
+            ..Default::default()
+        }
+    });
+    document.tasks[0] = task(task_id, TaskLifecycle::Running);
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    peer.workers.send(Ok(MirrorSnapshot {
+        revision: 1,
+        store_path: path.to_string_lossy().into_owned(),
+        store_revision: 1,
+        ..Default::default()
+    })).unwrap();
+    mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| {
+        owner.test_worker_revision() == Some(1)
+    }));
+    cx.run_until_parked();
+
+    let counts = || [SYNCS.get(), WORKERS_VISITED.get(), PROJECTIONS.get(), FACTS_READS.get()];
+    let loads = owner.read_with(cx, |owner, _| owner.test_mirror_store_loads());
+    let send = |cx: &mut gpui::VisualTestContext, task_id: &str, phase: &str| {
+        peer.workers.send(Ok(MirrorSnapshot {
+            task_progress: Some(TaskProgressUpdate {
+                rows: vec![TaskProgressRow { task_id: task_id.into(), phase: Some(phase.into()), ..Default::default() }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })).unwrap();
+        mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| {
+            owner.live_task_progress(task_id).and_then(|row| row.phase.as_deref()) == Some(phase)
+        }));
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |owner, _| owner.test_mirror_store_loads()), loads);
+    };
+
+    let before = (counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get());
+    send(cx, task_id, "Thinking");
+    assert_eq!((counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get()), before,
+        "a hidden detail must leave the window idle");
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.ensure_task_panel(window, cx);
+        shell.selected_task = Some(task_id.into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(PROGRESS_RENDERS.get() > before.2, "the task detail must be mounted");
+    let before = (counts(), SIDEBAR_RENDERS.get(), PROGRESS_RENDERS.get());
+    send(cx, task_id, "Responding");
+    assert_eq!(counts(), before.0, "task progress must leave unrelated views idle");
+    assert_eq!(SIDEBAR_RENDERS.get(), before.1);
+    assert!(PROGRESS_RENDERS.get() > before.2);
+    let before = (counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get());
+    send(cx, "placeholder-task-1", "Thinking");
+    assert_eq!((counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get()), before,
+        "progress for a different task must leave the visible detail idle");
+
+    shell.update(cx, |shell, cx| {
+        shell.selected_task = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let before = (counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get());
+    send(cx, task_id, "Running Bash");
+    assert_eq!((counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get()), before);
+
+    peer.workers.send(Ok(MirrorSnapshot {
+        task_progress: Some(TaskProgressUpdate { replace: true, ..Default::default() }),
+        ..Default::default()
+    })).unwrap();
+    mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| {
+        owner.live_task_progress(task_id).is_none()
+            && owner.live_task_progress("placeholder-task-1").is_none()
+    }));
+    assert_eq!((counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get()), before);
+    owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
 fn roster_and_pr_snapshot_budgets_at_live_scale(cx: &mut TestAppContext) {
     if child("roster_and_pr_snapshot_budgets_at_live_scale") {
         return;

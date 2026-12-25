@@ -566,7 +566,12 @@ fn watch_agent_tasks(
                 runtime.block_on(async {
                     let mut stream = tokio::time::timeout(
                         std::time::Duration::from_secs(10),
-                        backend.watch_tasks_with_pr_deltas(true),
+                        backend.watch_tasks_with_options(
+                            gitterm_core::remote::client::WatchTasksRequest {
+                                pr_deltas: true,
+                                progress: true,
+                            },
+                        ),
                     )
                     .await
                     .map_err(|_| "Watch tasks timed out".to_string())?

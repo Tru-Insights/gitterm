@@ -9,6 +9,7 @@
 use crate::{task_host::GpuiTaskHost, theme::Palette};
 use gitterm_core::{
     preview::service::{ServiceContext, classify_task_action},
+    remote::client::TaskProgressRow,
     session::{self, Target},
     task_commands::{
         SessionLaunch, TaskCreate, TaskCreateOrigin, TaskLaunchOrigin, TaskMutation,
@@ -17,15 +18,16 @@ use gitterm_core::{
     },
     task_host::TaskHost,
     tasks::{
-        CleanupInspection, CleanupRisk, HarnessConversationBackend, HarnessKind, StoppingBoundary,
-        TaskCreatorKind, TaskLifecycle, TaskRecord, TaskStore, TaskWorktreeState,
-        VerificationState, WorkspaceLocationIdentity, task_handoff_prompt,
+        ChangedFilesSummary, CleanupInspection, CleanupRisk, HarnessConversationBackend,
+        HarnessKind, StoppingBoundary, TaskCreatorKind, TaskLifecycle, TaskProgress, TaskRecord,
+        TaskStore, TaskWorktreeState, VerificationState, WorkspaceLocationIdentity,
+        task_handoff_prompt,
     },
 };
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, div, prelude::FluentBuilder as _, px, rgb,
+    ParentElement as _, Render, RenderOnce, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _, IndexPath, Sizable as _,
@@ -552,10 +554,8 @@ fn friendly_timestamp(rfc3339: &str) -> String {
 /// Iced `TASK_PROGRESS_STALE_SECS`.
 const PROGRESS_STALE_SECS: i64 = 120;
 
-/// Iced `view_task_detail`'s detail rows. The preview captures no live
-/// progress and probes no PR, so stored values decide; `WAITING ON` names
-/// tasks with a working session, which the preview never hosts.
-pub(crate) fn detail_rows(task: &TaskRecord, inputs: &Inputs) -> Vec<(&'static str, String)> {
+/// The overview's durable detail rows above progress.
+fn detail_header_rows(task: &TaskRecord, inputs: &Inputs) -> Vec<(&'static str, String)> {
     let mut rows = vec![("STATE", state_line(task, inputs))];
     let delivery = &task.delivery;
     if let (Some(url), Some(number)) = (&delivery.pr_url, delivery.pr_number) {
@@ -620,31 +620,87 @@ pub(crate) fn detail_rows(task: &TaskRecord, inputs: &Inputs) -> Vec<(&'static s
             },
         ));
     }
+    rows
+}
+
+fn verification_row(task: &TaskRecord) -> (&'static str, String) {
+    let verification = match task.verification.state {
+        VerificationState::Unknown => "Unknown",
+        VerificationState::NotRun => "Not run",
+        VerificationState::Running => "Running",
+        VerificationState::Passed => "Passed",
+        VerificationState::Failed => "Failed",
+    };
+    (
+        "VERIFICATION",
+        match &task.verification.command {
+            Some(command) => format!("{verification} · {command}"),
+            None => verification.to_owned(),
+        },
+    )
+}
+
+#[cfg(test)]
+fn detail_rows(task: &TaskRecord, inputs: &Inputs) -> Vec<(&'static str, String)> {
+    let mut rows = detail_header_rows(task, inputs);
     if task.lifecycle.is_active() {
-        let progress = task.progress.as_ref();
-        let phase = progress
-            .and_then(|progress| progress.phase.clone())
-            .unwrap_or_else(|| {
-                match task.lifecycle {
-                    TaskLifecycle::Preparing => "Preparing",
-                    TaskLifecycle::Queued => "Queued",
-                    TaskLifecycle::Running => "Working",
-                    TaskLifecycle::WaitingForInput => "Waiting for input",
-                    _ => "Active",
-                }
-                .to_owned()
+        rows.extend(ProgressDetails::new(task).rows(None));
+        rows.push(verification_row(task));
+    }
+    rows
+}
+
+#[derive(IntoElement)]
+struct ProgressDetails {
+    task_id: String,
+    lifecycle: TaskLifecycle,
+    progress: TaskProgress,
+    updated_at: String,
+    started_at: Option<String>,
+    changes: ChangedFilesSummary,
+}
+
+impl ProgressDetails {
+    fn new(task: &TaskRecord) -> Self {
+        Self {
+            task_id: task.task_id.clone(),
+            lifecycle: task.lifecycle,
+            progress: task.progress.clone().unwrap_or_default(),
+            updated_at: task.updated_at.clone(),
+            started_at: task
+                .attempts
+                .iter()
+                .rev()
+                .find(|attempt| attempt.state.is_active())
+                .map(|attempt| attempt.started_at.clone()),
+            changes: task.changes.clone(),
+        }
+    }
+
+    fn rows(&self, live: Option<&TaskProgressRow>) -> Vec<(&'static str, String)> {
+        let phase = live
+            .and_then(|row| row.phase.as_deref())
+            .or(self.progress.phase.as_deref())
+            .unwrap_or(match self.lifecycle {
+                TaskLifecycle::Preparing => "Preparing",
+                TaskLifecycle::Queued => "Queued",
+                TaskLifecycle::Running => "Working",
+                TaskLifecycle::WaitingForInput => "Waiting for input",
+                _ => "Active",
             });
-        let latest = progress
-            .and_then(|progress| progress.last_update_line.clone())
-            .unwrap_or_else(|| friendly_timestamp(&task.updated_at));
+        let latest = live
+            .and_then(|row| row.line.clone())
+            .or_else(|| self.progress.last_update_line.clone())
+            .unwrap_or_else(|| friendly_timestamp(&self.updated_at));
         let now = chrono::Utc::now();
         let since = |raw: &str| {
             chrono::DateTime::parse_from_rfc3339(raw)
                 .ok()
                 .map(|stamp| now.signed_duration_since(stamp.with_timezone(&chrono::Utc)))
         };
-        let activity = match progress
-            .and_then(|progress| progress.last_activity_at.as_deref())
+        let activity = match live
+            .and_then(|row| row.last_activity_at.as_deref())
+            .or(self.progress.last_activity_at.as_deref())
             .and_then(since)
         {
             Some(elapsed) => {
@@ -659,47 +715,90 @@ pub(crate) fn detail_rows(task: &TaskRecord, inputs: &Inputs) -> Vec<(&'static s
             }
             None => "Not observed yet".to_owned(),
         };
-        rows.extend([
-            ("PHASE", phase),
+        let mut rows = vec![
+            ("PHASE", phase.to_owned()),
             ("LATEST UPDATE", latest),
             ("LAST ACTIVITY", activity),
-        ]);
-        if let Some(elapsed) = task
-            .attempts
-            .iter()
-            .rev()
-            .find(|attempt| attempt.state.is_active())
-            .and_then(|attempt| since(&attempt.started_at))
-        {
+        ];
+        if let Some(elapsed) = self.started_at.as_deref().and_then(since) {
             rows.push(("ELAPSED", format!("{}m", elapsed.num_minutes().max(0))));
         }
+        let counts = live
+            .and_then(|row| row.changed.zip(row.staged))
+            .or_else(|| {
+                self.changes
+                    .checked_at
+                    .as_ref()
+                    .map(|_| (self.changes.changed, self.changes.staged))
+            });
         rows.push((
             "CHANGED FILES",
-            if task.changes.checked_at.is_some() {
-                format!(
-                    "{} changed · {} staged",
-                    task.changes.changed, task.changes.staged
-                )
-            } else {
-                "Not checked yet".to_owned()
-            },
+            counts.map_or_else(
+                || "Not checked yet".to_owned(),
+                |(changed, staged)| format!("{changed} changed · {staged} staged"),
+            ),
         ));
-        let verification = match task.verification.state {
-            VerificationState::Unknown => "Unknown",
-            VerificationState::NotRun => "Not run",
-            VerificationState::Running => "Running",
-            VerificationState::Passed => "Passed",
-            VerificationState::Failed => "Failed",
-        };
-        rows.push((
-            "VERIFICATION",
-            match &task.verification.command {
-                Some(command) => format!("{verification} · {command}"),
-                None => verification.to_owned(),
-            },
-        ));
+        rows
     }
-    rows
+}
+
+impl RenderOnce for ProgressDetails {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = SharedString::from(self.task_id.clone());
+        // Keep the independently notified view alive only while these rows are mounted.
+        let state = window.use_keyed_state(key, cx, |_, cx| {
+            let host = cx
+                .try_global::<GpuiTaskHost>()
+                .map(|host| host.0.downgrade());
+            let task_id = self.task_id.clone();
+            cx.new(|cx: &mut Context<ProgressDetailsView>| {
+                let view = cx.entity_id();
+                if let Some(host) = host.as_ref().and_then(|host| host.upgrade()) {
+                    host.update(cx, |host, _| host.register_progress_view(&task_id, view));
+                }
+                let release = cx.on_release(move |_, cx| {
+                    if let Some(host) = host.as_ref().and_then(|host| host.upgrade()) {
+                        host.update(cx, |host, _| host.unregister_progress_view(&task_id, view));
+                    }
+                });
+                ProgressDetailsView {
+                    details: None,
+                    _release: release,
+                }
+            })
+        });
+        let view = state.read(cx).clone();
+        view.update(cx, |view, _| view.details = Some(self));
+        view
+    }
+}
+
+struct ProgressDetailsView {
+    details: Option<ProgressDetails>,
+    _release: Subscription,
+}
+
+impl Render for ProgressDetailsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        PROGRESS_RENDERS.set(PROGRESS_RENDERS.get() + 1);
+        let details = self.details.as_ref().expect("mounted progress details");
+        let live = cx
+            .try_global::<GpuiTaskHost>()
+            .and_then(|host| host.0.read(cx).live_task_progress(&details.task_id));
+        let palette = Palette::current(cx);
+        div().flex().flex_col().gap(px(9.)).children(
+            details
+                .rows(live)
+                .into_iter()
+                .map(|(label, value)| detail_value_row(label, value, &palette)),
+        )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROGRESS_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Iced shows `Delete worktree…` under TASK SETTINGS whenever a path is recorded.
@@ -2493,6 +2592,21 @@ fn release_folder(
     });
 }
 
+fn detail_value_row(label: &'static str, value: String, p: &Palette) -> gpui::Div {
+    div()
+        .flex()
+        .gap(px(12.))
+        .child(
+            div()
+                .w(px(130.))
+                .flex_none()
+                .text_size(px(11.))
+                .text_color(muted(p))
+                .child(label),
+        )
+        .child(div().text_color(rgb(p.subtext0)).child(value))
+}
+
 /// Iced `view_task_detail` for the selected task: its card with the state
 /// verbs, and TASK SETTINGS with `Delete worktree…`.
 pub(crate) fn overview_view(
@@ -2591,20 +2705,7 @@ pub(crate) fn overview_view(
                 .on_click(write(Write::Archive(id))),
         });
     }
-    let value_row = |label: &'static str, value: String| {
-        div()
-            .flex()
-            .gap(px(12.))
-            .child(
-                div()
-                    .w(px(130.))
-                    .flex_none()
-                    .text_size(px(11.))
-                    .text_color(muted(&p))
-                    .child(label),
-            )
-            .child(div().text_color(rgb(p.subtext0)).child(value))
-    };
+    let value_row = |label, value| detail_value_row(label, value, &p);
     let mut details = div()
         .id("task-details")
         .debug_selector(|| "task-details".into())
@@ -2650,8 +2751,14 @@ pub(crate) fn overview_view(
             );
         }
     }
-    for (label, value) in detail_rows(&task, &inputs) {
+    for (label, value) in detail_header_rows(&task, &inputs) {
         details = details.child(value_row(label, value));
+    }
+    if task.lifecycle.is_active() {
+        let (label, value) = verification_row(&task);
+        details = details
+            .child(ProgressDetails::new(&task))
+            .child(value_row(label, value));
     }
     let handoff = match &task.handoff {
         Some(handoff) => {

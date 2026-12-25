@@ -1583,6 +1583,7 @@ async fn spawned_terminal_titles_use_saved_session_and_worker_ids() {
                 session_id: worker_uid.into(),
                 exit_tx,
                 receipt_dir: None,
+                progress: None,
             }),
         )
         .unwrap();

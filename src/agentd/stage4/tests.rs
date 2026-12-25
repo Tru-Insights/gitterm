@@ -44,22 +44,20 @@ fn stage4_proto_additive() {
             .find(|candidate| candidate.name == message.name)
             .unwrap_or_else(|| panic!("message {} was removed", message.name()));
         let mut current = current.clone();
-        let added_field = match message.name() {
-            "HandshakeResponse" => Some((10, "subsystems")),
-            "WatchTasksRequest" => Some((1, "pr_deltas")),
-            "WatchTasksEvent" => Some((6, "subsystems")),
-            "StartSessionRequest" => Some((10, "local_browser")),
-            "TaskHostEvent" => Some((10, "task_host_error_changed")),
-            "ReplayDone" => Some((2, "link_generation")),
-            "ClaudeChatServerMessage" => Some((5, "followed_checkout")),
-            "HostActionRequest" => Some((15, "inspect_task_worktree")),
-            _ => None,
+        let added_fields: &[(i32, &str)] = match message.name() {
+            "HandshakeResponse" => &[(10, "subsystems")],
+            "WatchTasksRequest" => &[(1, "pr_deltas"), (2, "progress")],
+            "WatchTasksEvent" => &[(6, "subsystems"), (7, "task_progress")],
+            "StartSessionRequest" => &[(10, "local_browser")],
+            "TaskHostEvent" => &[(10, "task_host_error_changed")],
+            "ReplayDone" => &[(2, "link_generation")],
+            "ClaudeChatServerMessage" => &[(5, "followed_checkout")],
+            "HostActionRequest" => &[(15, "inspect_task_worktree")],
+            _ => &[],
         };
-        if let Some((number, name)) = added_field {
-            current
-                .field
-                .retain(|field| (field.number(), field.name()) != (number, name));
-        }
+        current
+            .field
+            .retain(|field| !added_fields.contains(&(field.number(), field.name())));
         assert_eq!(message, &current, "message {} changed", message.name());
     }
     for kind in &before.enum_type {

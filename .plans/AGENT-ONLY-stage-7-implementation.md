@@ -228,17 +228,17 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
   messages. `tru150_delivery_results_do_not_save_or_accumulate` sends 101
   results and checks for one failure log, zero receipt save errors, unchanged
   store bytes, and zero task-host notifications.
-- **Task overview observations.** The agent publishes chat busy and turn-end
-  state (`src/agentd/local_host.rs:2350-2386`), and the executor observes
-  rate limits and triggers delivery on turn end
-  (`src/agentd/task_executor.rs:387-401`). It does not persist chat phase,
-  the latest chat line, chat-event activity timestamps, or worktree counts
-  to the task overview. That overview still renders stored values or its
-  lifecycle, timestamp and unchecked defaults. This matches the production
-  mirror at `7d3a5981`: the progress flush there ran only in the writable
-  host (`task_host.rs:992-1004` at that revision), whose decisions were
-  test-only (`task_host_mirror.rs:14-23` at that revision). The desktop no
-  longer collects progress snapshots that had no consumer.
+- **Task overview observations.** The agent collects progress for active
+  local tasks from live chat events, the existing PTY title and output path,
+  and status from an already-running Repo feed. It sends changed rows in
+  at most one batch per five seconds, with no timer while idle. A new or
+  lagged WatchTasks subscriber gets a replacement. Ten representative
+  running tasks use 1,463 bytes of protobuf per batch, plus the 5-byte gRPC
+  message header. Progress is in memory and does not change the store revision
+  or wake its observers. The desktop keeps rows beside the task mirror and
+  invalidates only the affected mounted task detail. The live-scale budget
+  covers zero store loads, roster syncs, worker visits, projections and facts
+  reads, and zero draws while the detail is hidden.
 - **Stage 6 gap.** The old standalone GPUI PR scan and watcher cited by the
   inventory survive in test-only paths
   (`S/pr_live.rs:131-240,557-601,2561-2590`). Live still accepts full

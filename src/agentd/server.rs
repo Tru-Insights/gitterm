@@ -897,6 +897,8 @@ impl GitTermAgentService {
         match super::task_host::AgentTaskHost::start(root, agent_root, self.sessions.clone(), local)
         {
             Ok(owner) => {
+                #[cfg(target_os = "macos")]
+                owner.install_progress_feeds(self.repo_feeds());
                 local.set_task_host_error(String::new());
                 *self.task_status.write().unwrap() = TaskHostStatus {
                     owner: Some(owner),
@@ -1178,7 +1180,7 @@ impl GitTermAgent for GitTermAgentService {
             ));
         }
         Ok(Response::new(host.watch(
-            request.into_inner().pr_deltas,
+            request.into_inner(),
             self.phone_readiness(),
             self.ranking_readiness(),
         )))

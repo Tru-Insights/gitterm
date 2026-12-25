@@ -814,7 +814,10 @@ async fn stage6_subsystem_bind_error_scoped() {
         .unwrap_err();
     assert!(failure.message().contains("requires the agent task MCP"));
     let mut stream = service
-        .watch_tasks(request(WatchTasksRequest { pr_deltas: true }))
+        .watch_tasks(request(WatchTasksRequest {
+            pr_deltas: true,
+            ..Default::default()
+        }))
         .await
         .unwrap()
         .into_inner();

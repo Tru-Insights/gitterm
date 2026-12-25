@@ -1014,9 +1014,10 @@ impl ChatEventWatcher for AcpWatcher {
     }
 
     fn observe(&self, chat_id: &str, event: &HarnessEvent) {
-        #[cfg(target_os = "macos")]
-        if super::super::attention_service::AttentionHub::observes_chat(event) {
-            if let Some(host) = self.host.upgrade() {
+        if let Some(host) = self.host.upgrade() {
+            host.observe_task_progress(chat_id, event);
+            #[cfg(target_os = "macos")]
+            if super::super::attention_service::AttentionHub::observes_chat(event) {
                 host.observe_attention(chat_id, event);
             }
         }

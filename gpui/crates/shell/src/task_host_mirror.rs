@@ -2,7 +2,8 @@
 use super::*;
 use crate::local_agent::{Connection, Hello, LocalAgentLink};
 use gitterm_core::remote::client::{
-    HostAction, TaskControlRequest, TaskWorkerRow, WatchTasksEvent,
+    HostAction, TaskControlRequest, TaskProgressRow, TaskProgressUpdate, TaskWorkerRow,
+    WatchTasksEvent,
 };
 
 #[derive(Default)]
@@ -77,6 +78,8 @@ impl Decision {
                 link_generation: String::new(),
                 workers: vec![],
                 revision: None,
+                progress: Default::default(),
+                progress_views: Default::default(),
             })
         } else {
             None
@@ -89,7 +92,25 @@ pub(super) struct Mirror {
     pub link_generation: String,
     pub workers: Vec<TaskWorkerRow>,
     revision: Option<u64>,
+    progress: std::collections::HashMap<String, TaskProgressRow>,
+    progress_views: std::collections::HashMap<String, std::collections::HashSet<gpui::EntityId>>,
 }
+
+#[cfg(test)]
+thread_local! {
+    static MIRROR_STORE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Mirror {
+    fn notify_progress_view(&self, task_id: &str, cx: &mut App) {
+        if let Some(views) = self.progress_views.get(task_id) {
+            for &view in views {
+                cx.notify(view);
+            }
+        }
+    }
+}
+
 struct PendingSnapshot {
     workers: WatchTasksEvent,
     store: Option<TaskStore>,
@@ -368,12 +389,30 @@ impl TaskHostOwner {
                         activity = true;
                     } else if let Some(events) = watch.as_ref() {
                         match events.receiver.try_recv() {
-                            Ok(Ok(snapshot)) => {
+                            Ok(Ok(mut snapshot)) => {
+                                if snapshot.revision == 0
+                                    && let Some(update) = snapshot.task_progress.take()
+                                {
+                                    let result = owner.update(cx, |owner, cx| {
+                                        if generation == owner.agent.generation
+                                            && owner.agent.connected()
+                                        {
+                                            owner.progress_update(update, cx);
+                                        }
+                                    });
+                                    if result.is_err() {
+                                        return;
+                                    }
+                                    poll.activity();
+                                    continue 'connection;
+                                }
                                 let recovered = watch_error.take();
                                 let store = if !snapshot.store_path.is_empty()
                                     && store_revision != Some(snapshot.store_revision)
                                 {
                                     let path = PathBuf::from(&snapshot.store_path);
+                                    #[cfg(test)]
+                                    MIRROR_STORE_LOADS.set(MIRROR_STORE_LOADS.get() + 1);
                                     match cx
                                         .background_spawn(
                                             async move { TaskStore::load_read_only(path) },
@@ -404,6 +443,7 @@ impl TaskHostOwner {
                             Ok(Err(error)) => {
                                 let _ = owner.update(cx, |owner, cx| {
                                     owner.clear_worker_snapshot();
+                                    owner.clear_progress(cx);
                                     owner.raise(error, cx);
                                 });
                                 watch = None;
@@ -413,6 +453,7 @@ impl TaskHostOwner {
                                 watch = None;
                                 let _ = owner.update(cx, |owner, cx| {
                                     owner.clear_worker_snapshot();
+                                    owner.clear_progress(cx);
                                     cx.notify();
                                 });
                             }
@@ -522,6 +563,11 @@ impl TaskHostOwner {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_mirror_store_loads(&self) -> usize {
+        MIRROR_STORE_LOADS.get()
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_worker_revision(&self) -> Option<u64> {
         self.mirror.as_ref()?.revision
     }
@@ -543,7 +589,7 @@ impl TaskHostOwner {
 
     pub(super) fn worker_snapshot(
         &mut self,
-        snapshot: WatchTasksEvent,
+        mut snapshot: WatchTasksEvent,
         store_changed: bool,
         cx: &mut Context<Self>,
     ) {
@@ -575,17 +621,91 @@ impl TaskHostOwner {
             mcp_ready_changed = mirror.mcp_ready != ready;
             mirror.mcp_ready = ready;
         }
+        if let Some(update) = snapshot.task_progress.take() {
+            self.progress_update(update, cx);
+        }
         if workers_changed || store_changed || mcp_ready_changed {
             cx.notify();
         }
     }
-    pub(super) fn mirror_disconnected(&mut self, _cx: &mut Context<Self>) {
+    pub(crate) fn live_task_progress(&self, task_id: &str) -> Option<&TaskProgressRow> {
+        self.mirror.as_ref()?.progress.get(task_id)
+    }
+
+    pub(crate) fn register_progress_view(&mut self, task_id: &str, view: gpui::EntityId) {
+        if let Some(mirror) = &mut self.mirror {
+            mirror
+                .progress_views
+                .entry(task_id.to_owned())
+                .or_default()
+                .insert(view);
+        }
+    }
+
+    pub(crate) fn unregister_progress_view(&mut self, task_id: &str, view: gpui::EntityId) {
+        if let Some(mirror) = &mut self.mirror
+            && let Some(views) = mirror.progress_views.get_mut(task_id)
+        {
+            views.remove(&view);
+            if views.is_empty() {
+                mirror.progress_views.remove(task_id);
+            }
+        }
+    }
+
+    fn progress_update(&mut self, update: TaskProgressUpdate, cx: &mut Context<Self>) {
+        let Some(mirror) = &mut self.mirror else {
+            return;
+        };
+        if update.replace {
+            let previous = std::mem::take(&mut mirror.progress);
+            mirror.progress.extend(
+                update
+                    .rows
+                    .into_iter()
+                    .map(|row| (row.task_id.clone(), row)),
+            );
+            for (id, views) in &mirror.progress_views {
+                if previous.get(id) != mirror.progress.get(id) {
+                    for &view in views {
+                        gpui::App::notify(cx, view);
+                    }
+                }
+            }
+            return;
+        }
+        for id in update.removed_task_ids {
+            if mirror.progress.remove(&id).is_some() {
+                mirror.notify_progress_view(&id, cx);
+            }
+        }
+        for row in update.rows {
+            if mirror.progress.get(&row.task_id) != Some(&row) {
+                let id = row.task_id.clone();
+                mirror.progress.insert(id.clone(), row);
+                mirror.notify_progress_view(&id, cx);
+            }
+        }
+    }
+
+    fn clear_progress(&mut self, cx: &mut Context<Self>) {
+        self.progress_update(
+            TaskProgressUpdate {
+                replace: true,
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn mirror_disconnected(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
-        if let Some(live) = _cx.try_global::<crate::pr_live::LivePrs>() {
+        if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() {
             live.mirror_unavailable("Agent disconnected; PR state may be stale".into());
-            _cx.refresh_windows();
+            cx.refresh_windows();
         }
         self.clear_worker_snapshot();
+        self.clear_progress(cx);
         if let Some(mirror) = &mut self.mirror {
             mirror.mcp_ready = false;
             mirror.link_generation.clear();

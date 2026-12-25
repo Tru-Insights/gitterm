@@ -36,6 +36,7 @@ pub(in crate::agentd) struct Feeds {
     serial: AtomicU64,
     git: wire::Git,
     registry: Mutex<Registry>,
+    progress: std::sync::RwLock<std::sync::Weak<super::super::task_host::progress::Inbox>>,
     pub(super) branches: super::branches::BranchFeeds,
     #[cfg(test)]
     pub collects: AtomicU64,
@@ -213,6 +214,7 @@ impl Feeds {
             serial: AtomicU64::new(0),
             git: wire::Git::with_timeout(REPO_GIT_TIMEOUT),
             registry: Mutex::default(),
+            progress: std::sync::RwLock::default(),
             branches: super::branches::BranchFeeds::default(),
             #[cfg(test)]
             collects: AtomicU64::new(0),
@@ -383,6 +385,27 @@ impl Feeds {
             .snapshot
             .clone();
         snapshot
+    }
+
+    pub(in crate::agentd) fn progress_counts(&self, root: &Path) -> Option<[usize; 3]> {
+        let registry = self.registry.lock().unwrap();
+        let state = registry.feeds.get(root)?.state.lock().unwrap();
+        let status = &state.snapshot.as_ref()?.status;
+        if state.viewers.is_empty() || !status.is_git_repo {
+            return None;
+        }
+        Some([
+            status.staged.len(),
+            status.unstaged.len(),
+            status.untracked.len(),
+        ])
+    }
+
+    pub(in crate::agentd) fn install_progress(
+        &self,
+        progress: &Arc<super::super::task_host::progress::Inbox>,
+    ) {
+        *self.progress.write().unwrap() = Arc::downgrade(progress);
     }
 
     pub fn status_at(&self, root: &Path, revision: u64) -> Result<Arc<RepoStatus>, Status> {
@@ -821,7 +844,22 @@ impl CheckoutFeed {
                 delta: Arc::new(delta),
             });
         }
+        let counts = &state.snapshot.as_ref().expect("published snapshot").status;
+        let counts = (status_revision == revision
+            && counts.is_git_repo
+            && !state.viewers.is_empty())
+        .then(|| {
+            [
+                counts.staged.len(),
+                counts.unstaged.len(),
+                counts.untracked.len(),
+            ]
+        });
         self.published.send_replace(revision);
+        drop(state);
+        if let Some((counts, progress)) = counts.zip(registry.progress.read().unwrap().upgrade()) {
+            progress.repo_status(&self.root, counts);
+        }
     }
 }
 
@@ -843,6 +881,10 @@ mod tests {
     use gitterm_core::status::GitFileStatus;
 
     async fn fixture() -> (tempfile::TempDir, Arc<Feeds>, Subscription) {
+        fixture_with_focus(true).await
+    }
+
+    async fn fixture_with_focus(focused: bool) -> (tempfile::TempDir, Arc<Feeds>, Subscription) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         assert!(std::process::Command::new("git")
@@ -859,7 +901,7 @@ mod tests {
                 status: true,
                 worktrees: false,
             },
-            true,
+            focused,
             None,
         );
         tokio::time::timeout(
@@ -870,6 +912,61 @@ mod tests {
         .unwrap()
         .unwrap();
         (temp, feeds, sub)
+    }
+
+    #[tokio::test]
+    async fn task_progress_reads_existing_repo_status_without_git() {
+        use crate::agentd::task_host::progress::{tests, Inbox};
+        use gitterm_core::tasks::TaskStore;
+
+        let (_temp, feeds, sub) = fixture_with_focus(false).await;
+        let root = &sub.feed.root;
+        let tasks = tempfile::tempdir().unwrap();
+        let alias = tasks.path().join("checkout-alias");
+        std::os::unix::fs::symlink(root, &alias).unwrap();
+        let mut store = TaskStore::load(tasks.path().join("tasks.json")).unwrap();
+        let inbox = Arc::new(Inbox::default());
+        tests::register_repo_fixture(&inbox, &mut store, alias);
+        tests::install_repo_feed(&inbox, &feeds);
+        let mut status = (*feeds.current(root).unwrap().status).clone();
+        status.untracked.push(GitFileStatus {
+            path: "fixture.txt".into(),
+            status: "??".into(),
+            is_staged: false,
+        });
+        let before = feeds.collects.load(Ordering::Relaxed);
+        tokio::time::pause();
+        sub.feed.publish(
+            &feeds,
+            Some(status),
+            None,
+            RepoCheckoutDelta {
+                status: Some(Default::default()),
+                worktrees: None,
+            },
+        );
+        assert_eq!(feeds.progress_counts(root), Some([0, 0, 1]));
+        assert_eq!(feeds.progress_counts(&root.join("other")), None);
+        let row = tests::repo_progress_row(&inbox).await;
+        assert_eq!((row.changed, row.staged), (Some(1), Some(0)));
+        let mut status = (*feeds.current(root).unwrap().status).clone();
+        status.staged.push(GitFileStatus {
+            path: "staged-fixture.txt".into(),
+            status: "A".into(),
+            is_staged: true,
+        });
+        sub.feed.publish(
+            &feeds,
+            Some(status),
+            None,
+            RepoCheckoutDelta {
+                status: Some(Default::default()),
+                worktrees: None,
+            },
+        );
+        let row = tests::repo_progress_row(&inbox).await;
+        assert_eq!((row.changed, row.staged), (Some(1), Some(1)));
+        assert_eq!(feeds.collects.load(Ordering::Relaxed), before);
     }
 
     #[tokio::test]

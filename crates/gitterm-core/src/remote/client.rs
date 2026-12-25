@@ -152,7 +152,8 @@ pub use super::protocol::v6::{
     HostActionRequest, HostActionResponse, IndexOlderChatsAction, LaunchFromUiAction,
     PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction, ResumeTaskWorkerAction,
     SendDelegationAction, SetRoutingPinAction, StopTaskAction, TaskControlRequest,
-    TaskControlResponse, TaskWorkerRow, WatchTasksEvent, WatchTasksRequest,
+    TaskControlResponse, TaskProgressRow, TaskProgressUpdate, TaskWorkerRow, WatchTasksEvent,
+    WatchTasksRequest,
 };
 
 pub const CHAT_FACTS_CAPABILITY: &str = "chat_facts_v1";
@@ -886,14 +887,26 @@ impl RemoteAgentBackend {
     pub async fn watch_tasks(
         &self,
     ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
-        self.watch_tasks_with_pr_deltas(false).await
+        self.watch_tasks_with_options(WatchTasksRequest::default())
+            .await
     }
 
     pub async fn watch_tasks_with_pr_deltas(
         &self,
         pr_deltas: bool,
     ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
-        let mut request = Request::new(WatchTasksRequest { pr_deltas });
+        self.watch_tasks_with_options(WatchTasksRequest {
+            pr_deltas,
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn watch_tasks_with_options(
+        &self,
+        options: WatchTasksRequest,
+    ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
+        let mut request = Request::new(options);
         self.authorize(&mut request)?;
         let channel = self.channel().await?;
         GitTermAgentClient::new(channel)
