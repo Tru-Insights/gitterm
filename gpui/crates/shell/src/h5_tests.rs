@@ -113,8 +113,13 @@ fn run_url_poll_notify_discovers_terminal_output(cx: &mut TestAppContext) {
         assert!(shell.run_tabs[&id].detected_url.is_none());
         shell.run_tabs.get_mut(&id).unwrap().next_url_scan = Instant::now();
     });
-    // run_url_poll only calls notify; it does not mark any tracked inputs dirty.
-    shell.update(cx, |_, cx| cx.notify());
+    // run_url_poll redraws only for a found address; the scan marks no tracked
+    // inputs dirty, so its bare notify must still reach the panel.
+    shell.update(cx, |shell, cx| {
+        assert!(shell.scan_run_urls(cx), "address found");
+        assert!(!shell.scan_run_urls(cx), "nothing new");
+        cx.notify();
+    });
     cx.run_until_parked();
     let detected = shell.read_with(cx, |shell, cx| {
         (

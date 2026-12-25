@@ -628,6 +628,12 @@ impl WorkspaceOwner {
 
     fn clear_workspace_rename(&mut self, cx: &mut Context<Self>) {
         self.pending_rename = None;
+        self.finish_workspace_save(cx);
+    }
+
+    /// Every workspace save ends here: the notify lets Shell apply a pick the
+    /// user made while the save was running.
+    pub(crate) fn finish_workspace_save(&mut self, cx: &mut Context<Self>) {
         self.workspace_save_pending = false;
         cx.notify();
     }

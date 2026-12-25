@@ -3450,8 +3450,7 @@ impl crate::Shell {
                     if renamed {
                         owner.finish_workspace_rename(order.as_ref().ok().copied(), cx);
                     } else {
-                        owner.workspace_save_pending = false;
-                        cx.notify();
+                        owner.finish_workspace_save(cx);
                     }
                     order
                 });
@@ -3834,9 +3833,7 @@ impl crate::Shell {
         cx.spawn_in(window, async move |shell, cx| {
             let result = save.await;
             _ = shell.update_in(cx, |shell, window, cx| {
-                shell
-                    .owner
-                    .update(cx, |o, _| o.workspace_save_pending = false);
+                shell.owner.update(cx, |o, cx| o.finish_workspace_save(cx));
                 let (order, (file, target)) = match result {
                     Ok(saved) => saved,
                     Err(error) => {

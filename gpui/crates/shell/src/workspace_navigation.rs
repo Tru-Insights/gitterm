@@ -12,11 +12,9 @@ struct SlideViewport {
 #[derive(gpui::IntoElement)]
 pub(super) struct WorkspaceSlide {
     pub shell: WeakEntity<Shell>,
-    pub panels: HashMap<WorkspaceId, gpui::Stateful<gpui::Div>>,
 }
 impl RenderOnce for WorkspaceSlide {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let mut contents = self.panels;
         let viewport =
             window.use_keyed_state("workspace-slide-state", cx, |_, _| SlideViewport::default());
         let Some(shell) = self.shell.upgrade() else {
@@ -65,11 +63,9 @@ impl RenderOnce for WorkspaceSlide {
         if moving {
             for (pos, &index) in order.iter().enumerate() {
                 let id = input.workspaces[index].id;
-                let content = if pos.abs_diff(position) <= 1 {
-                    contents.remove(&id)
-                } else {
-                    None
-                };
+                let content = (pos.abs_diff(position) <= 1)
+                    .then(|| shell.update(cx, |shell, cx| shell.workspace_panel(id, cx)))
+                    .flatten();
                 panels = panels.child(
                     div()
                         .id(("workspace-slide-panel", id.token()))
@@ -85,13 +81,14 @@ impl RenderOnce for WorkspaceSlide {
                 );
             }
         } else if let Some(id) = input.active {
+            let content = shell.update(cx, |shell, cx| shell.workspace_panel(id, cx));
             panels = panels.child(
                 div()
                     .id(("workspace-slide-panel", id.token()))
                     .debug_selector(move || format!("workspace-slide-panel-{}", id.token()))
                     .size_full()
                     .overflow_hidden()
-                    .children(contents.remove(&id)),
+                    .children(content),
             );
         }
         let weak = self.shell;
