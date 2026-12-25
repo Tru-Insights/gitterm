@@ -1092,6 +1092,53 @@ slice 4 PR. In the shipped code, any such failure shows in the notes status
     denial for an unrelated or symlink-escaped path. Check that the laptop's
     recovered marks never reach the mini.
 
+**Slice 6 record (2026-12-24).**
+
+- `stage4_trace_client_writes` exited 0 on the slice with zero prohibited
+  GPUI writes across Live startup, ordinary use, an agent outage, a restart
+  and reconnect, and quit. It also checked a catalog-capable agent with
+  the Stage 4 RPCs unavailable. The three roots were isolated and the
+  only outbox publication was a mode-0600 `presentation-outbox.json` on
+  offline quit. The trace records writable opens and filesystem mutations
+  with stacks in the headless client process.
+- `stage4_trace_client_writes_negative_control` exited 101 as expected. The
+  test-only call to the deleted `settings::save_to` path was detected at
+  the temporary-file open and the rename onto `desktop/settings.json`.
+- All six tests in `stage4_state_guard` passed (exit 0), including the
+  source scan for legacy writers and the pre-D and outbox boundaries.
+- `idle_redraw_tests::big_workspace_attention_pulse_budget` exited 0. At
+  71 panes over ten idle seconds it recorded 20 attention pulses, two base
+  clock ticks and 22 raw spine renders. There were zero owner, shell or
+  pane notifications, zero Stage 4 writes, zero GPUI root saves and zero
+  Work updates.
+- Root and GPUI formatting and Clippy with `-D warnings` exited 0 on the
+  slice. Root Clippy with Excalidraw also exited 0.
+- The known find-watch flake,
+  `repeated_atomic_config_saves_never_restart_stream_or_dirty_unrelated_domains`,
+  passed alone (exit 0, one test run).
+
+Stage 4 checkoffs from the master plan's Done checklist at `dcf7b315`:
+
+- [x] `settings.json` — `import_d_split`, `agent_reads_active_settings`,
+  `stage4_trace_client_writes` and the restored settings writer control.
+- [x] Dock layout, pane sizes and saved terminal inventory —
+  `import_p_layouts`, `settled_selection_skips_catalog`,
+  `presentation_outbox_survives_quit_with_the_agent_down` and
+  `stage4_trace_client_writes`.
+- [x] Other desktop state, Stage 4 portion — `gpui_never_reads_token`,
+  `marks_toggle_off_ui_thread`, `marks_shared_across_devices`,
+  `content_change_invalidates` and `stage4_trace_client_writes`.
+- [x] Work background work, Stage 4 portion — `notes_headless`,
+  `park_commits`, `issue_dedupe_across_clients`, `idle_no_cli`,
+  `stage4_trace_client_writes` and the 71-pane idle budget.
+
+Coordinator live checks on isolated laptop and mini installs can use the
+slice 3 relay benchmark and reattach procedure, the slice 4 headless Work
+jobs and K refusal checks, and the slice 5 V migration and cross-device
+review checks above. On the desktop, also exercise settings and layout,
+restart the agent while GPUI is open, then quit during a separate outage
+and verify that the pending layout replays on the next launch.
+
 **Rollout and cutover.**
 
 - Slices ship in order, one install each. Each install is one-way once its

@@ -28,7 +28,7 @@ impl LaunchMarker {
             }
         }
     }
-    fn begin(path: PathBuf) -> Result<Self> {
+    pub(crate) fn begin(path: PathBuf) -> Result<Self> {
         let token = uuid::Uuid::new_v4().to_string();
         std::fs::write(&path, &token)
             .with_context(|| format!("record launch marker {}", path.display()))?;

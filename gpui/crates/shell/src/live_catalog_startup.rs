@@ -36,7 +36,7 @@ fn connect(source: &Path, activate: bool, last_saved: bool) -> Result<Prepared, 
         .build()
         .map_err(|error| failure(format!("Start the workspace connection: {error}")))?;
     runtime.block_on(async {
-        let backend = crate::local_agent::local_backend(agent).map_err(failure)?;
+        let backend = crate::local_agent::owner_backend(agent).map_err(failure)?;
         let handshake = tokio::time::timeout(
             Duration::from_secs(5),
             backend.handshake_from_local_desktop(),
