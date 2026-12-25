@@ -18,6 +18,7 @@ pub(super) struct Chat {
     pending: HashSet<String>,
     running: bool,
     reason: Option<AttentionReason>,
+    blocked_in_front: bool,
     since: u64,
     workspace: String,
     title: String,
@@ -25,6 +26,7 @@ pub(super) struct Chat {
 
 impl Chat {
     fn set_reason(&mut self, reason: Option<AttentionReason>, now: Time) {
+        self.blocked_in_front = false;
         if self.reason != reason {
             self.reason = reason;
             self.since = reason.map_or(0, |_| now.millis);
@@ -36,6 +38,7 @@ impl Chat {
             workspace: self.workspace.clone(),
             title: self.title.clone(),
             reason: self.reason,
+            notice_only: self.blocked_in_front.then_some(WORKER_BLOCKED),
             pending: self.pending.len() as u32,
             running: self.running,
             since: self.since,
@@ -89,10 +92,9 @@ pub(super) fn workspace_for_session<'a>(catalog: &'a Snapshot, session: &str) ->
 }
 
 fn parent_is_front(state: &State, session: &str) -> bool {
-    !state.viewers.is_empty()
-        && state.viewers.values().all(|viewer| {
-            viewer.connection.is_some() && viewer.front.session.as_deref() == Some(session)
-        })
+    state.viewers.values().any(|viewer| {
+        viewer.connection.is_some() && viewer.front.session.as_deref() == Some(session)
+    })
 }
 
 impl AttentionHub {
@@ -216,7 +218,7 @@ impl AttentionHub {
             ));
         }
         if let Some(chat) = state.chats.get_mut(session) {
-            if matches!(
+            let clear_reason = matches!(
                 chat.reason,
                 Some(
                     AttentionReason::CompletedUnread
@@ -224,8 +226,11 @@ impl AttentionHub {
                         | AttentionReason::DelegationFailed(_)
                         | AttentionReason::DelegationBlocked(_)
                 )
-            ) {
+            );
+            if clear_reason {
                 chat.set_reason(None, now);
+            }
+            if clear_reason || std::mem::take(&mut chat.blocked_in_front) {
                 let row = chat.project();
                 self.set_row(&mut state, target, Some(row), now);
                 self.observe(&mut state, now);
@@ -294,14 +299,18 @@ impl AttentionHub {
     ) {
         let mut state = self.state.lock().unwrap();
         let Ok(catalog) = self.catalog() else {
+            state.seeded_catalog = None;
             return;
         };
         let now = Time::now();
         state.expire(now);
-        if seed {
+        let reseed = seed || state.seeded_catalog.as_ref() != Some(&catalog.catalog_id);
+        if reseed {
             state.seeded_catalog = Some(catalog.catalog_id.clone());
         }
         let mut changed = false;
+        let tasks = (0..if reseed { store.tasks().len() } else { 0 })
+            .chain(tasks.into_iter().filter(|_| !reseed));
         for index in tasks {
             let task = &store.tasks()[index];
             let target = TargetId::Task(task.task_id.clone());
@@ -346,7 +355,11 @@ impl AttentionHub {
                 changed |= self.set_row(&mut state, id, row, now);
             }
         }
-        for index in delegations {
+        // Apply live transitions before baselining any remaining statuses.
+        let delegations = delegations.into_iter().map(|index| (index, seed)).chain(
+            (0..if reseed { store.delegations().len() } else { 0 }).map(|index| (index, true)),
+        );
+        for (index, baseline) in delegations {
             let row = &store.delegations()[index];
             let status = state
                 .delegation_status
@@ -357,7 +370,7 @@ impl AttentionHub {
             }
             status.clone_from(&row.status);
             let session = &row.parent.session_uid;
-            if seed || parent_is_front(&state, session) {
+            if baseline {
                 continue;
             }
             let reason = match row.status {
@@ -368,17 +381,42 @@ impl AttentionHub {
                 DelegationStatus::Failed { .. } => AttentionReason::DelegationFailed(row.kind),
                 _ => continue,
             };
-            if let Some(chat) = state.chats.get_mut(session) {
-                if admitted(&catalog, &chat.workspace) {
-                    chat.set_reason(Some(reason), now);
-                    let row = chat.project();
-                    changed |= self.set_row(
-                        &mut state,
-                        TargetId::Session(session.clone()),
-                        Some(row),
-                        now,
-                    );
+            let front = parent_is_front(&state, session);
+            let notify_only = reason.label() == WORKER_BLOCKED && front;
+            let chat = match state.chats.entry(session.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    if front && !notify_only {
+                        continue;
+                    }
+                    let Some(workspace) = workspace_for_session(&catalog, session) else {
+                        continue;
+                    };
+                    entry.insert(Chat {
+                        workspace: workspace.into(),
+                        title: row.parent.workspace.clone(),
+                        ..Default::default()
+                    })
                 }
+            };
+            if admitted(&catalog, &chat.workspace) {
+                if front {
+                    // A front viewer consumes the shared marker. Background
+                    // viewers still need their own worker-blocked edge.
+                    if chat.blocked_in_front == notify_only {
+                        continue;
+                    }
+                    chat.blocked_in_front = notify_only;
+                } else {
+                    chat.set_reason(Some(reason), now);
+                }
+                let row = chat.project();
+                changed |= self.set_row(
+                    &mut state,
+                    TargetId::Session(session.clone()),
+                    Some(row),
+                    now,
+                );
             }
         }
         if changed {

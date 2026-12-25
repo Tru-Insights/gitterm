@@ -877,6 +877,14 @@ impl CatalogWriter {
         self.published.borrow().clone()
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_snapshot_fixture(&self) -> (Self, watch::Sender<Result<Arc<Snapshot>>>) {
+        let (published, receiver) = watch::channel(self.snapshot());
+        let mut writer = self.clone();
+        writer.published = receiver;
+        (writer, published)
+    }
+
     #[cfg(test)]
     async fn set_open(
         &self,

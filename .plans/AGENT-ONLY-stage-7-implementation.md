@@ -363,7 +363,10 @@ and app restarts. For a relayed viewer it is a dedupe and focus key, not an
 authority: the shared bearer already carries the owner's trust
 (CATALOG-PRINCIPALS), so a forged ID gains nothing. A host keeps at most 16
 viewers; a viewer's state is kept for 10 minutes after its stream ends (the
-replay window), then dropped.
+replay window), then dropped. If a second `Watch` replaces an active stream
+for the same viewer, the old stream ends with `ABORTED` and the message
+`viewer replaced`. The old client must stop automatic reconnects on that
+status. The replacement keeps the viewer's notifier.
 
 **Service policy.** One `AttentionService` per agent. It builds observations
 exactly as N5 builds them: chat runtime requests and turn ends from the
@@ -378,6 +381,9 @@ silence the other, as in v6, where each Mac ran its own notifier. A viewer's
 front ends when its stream ends; a disconnected viewer keeps observing (front
 cleared) until its state expires, so a resume can replay what it missed. The
 phone push watcher keeps its own notifier with `front: false`, as today.
+Any connected viewer in front of a chat consumes its shared completion or
+delegation marker. A worker-blocked notice still uses each viewer's own
+front and mute.
 
 **PTY title tracker.** It hooks title events in the existing vte
 parser paths. Worker sessions use the reader `Processor`
@@ -388,15 +394,17 @@ that keeps `Event::Title` and `Event::ResetTitle`. Ordinary sessions add
 is emitted only when the title changes, classified by N13. The bar: no
 throughput change against Stage 4's `relay_bench` (§3.2).
 
-**Timing parity with v6.** Each viewer's notifier starts when its stream
-starts without a cursor, which is at client launch, so the **v6 launch grace
-of 5 s from app launch stays**. A resumed stream keeps its notifier, so a
-reconnect opens no new grace. Same 60 s repeat per `(target, label)`, same
-level-triggered edges, same labels (only `INPUT_REQUIRED` and
-`WORKER_BLOCKED` notify), same `requires_work` rule, same parked-return
+**Timing parity with v6.** A cold stream starts the viewer's notifier with
+the **v6 launch grace of 5 s from app launch**. A resumed stream keeps its
+notifier, even when a catalog scope change requires a fresh snapshot. Same
+60 s repeat per `(target, label)`, same level-triggered edges, same labels
+(only `INPUT_REQUIRED` and `WORKER_BLOCKED` notify), same `requires_work`
+rule, same parked-return
 bypass, and with `enabled` false the notifier drops edges, as v6. The agent
 evaluates on each observation change instead of a 200 ms poll, so a notice is
-raised at the edge, no later than v6's worst case of 200 ms. An agent restart
+raised at the edge, no later than v6's worst case of 200 ms. Enabling
+notifications evaluates the viewer's current observations immediately,
+including when enabling on a resumed `Watch`. An agent restart
 changes the epoch, so every viewer starts again without a cursor (behaviour
 change 7).
 
@@ -911,6 +919,23 @@ runs on a blocking worker. This slice needs no desktop notification sender or
 additional timer. Detached viewer expiry is checked on access and observation
 changes.
 
+**Agent review fixes.** A delegation result can establish its parent chat
+from an admitted catalog tab after an agent restart. If a commit arrives
+while the catalog is unavailable, the next Watch or commit with a good
+catalog reseeds task projections from the store. `SetFront` publishes focus
+before waiting for the executor. Session-only focus changes skip the task
+executor lock, and task acknowledgements recheck focus once they have it.
+Focused coverage exercises reducer transitions, viewer replacement and
+scope resets, the 16-viewer cap, overflowing streams, device revocation,
+the live PTY spawn paths, and a parked terminal's committed wake.
+
+All 27 Attention tests passed with temporary files under `/tmp`.
+The default and Excalidraw root suites, formatting, build, and both Clippy
+feature sets exited 0. Earlier full-suite attempts hit failures in legacy
+ACP adoption and Repo feed deadlines. The affected tests passed in
+isolation, and the starting commit reproduced the Repo feed reconnect
+deadline failure under its agent library suite.
+
 At 70 panes and a 10,000-event chat, output text does no attention reduction.
 A relevant chat event updates one session, and only changed wire state
 publishes a session delta. A changed notifier input evaluates the full set of
@@ -928,6 +953,18 @@ route. Throughput and frame latency are medians of the five runs.
 | Relay | 37.87 / 37.81 MiB/s | 99.86% | 1.483 / 1.512 ms | +0.029 ms |
 
 The mini gate and laptop-to-mini run remain part of cutover verification.
+
+**Review throughput reruns (12-25).** The revised branch measured 33.74 and
+33.71 MiB/s with title tracking on over the relay. The starting commit
+`bcb49892` measured 33.30 and 33.95 MiB/s in the same native test environment.
+All four runs passed the p95 latency limit and missed the 98% relay
+throughput ratio. The revised branch measured 95.94% and 96.08%, compared
+with 86.61% and 97.77% for the starting commit. The absolute relay throughput
+with tracking on stayed within the range measured on the starting commit.
+On a later run with lower host load, direct and relayed throughput reached
+43.34 and 39.33 MiB/s with tracking on. That run added 0.032 and 0.007 ms
+to p95 latency and exited 101 at 97.95% direct and 97.92% relay against the
+98% ratio.
 
 **Desktop cutover checks.** `laptop_notified_for_hidden_mini_workspace` including
 the older-host fallback, the presentation half of `mute_is_per_client`,

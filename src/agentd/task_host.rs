@@ -639,12 +639,7 @@ impl AgentTaskHost {
             prs.use_committed_tasks(store);
             #[cfg(target_os = "macos")]
             if let Some(attention) = &attention {
-                attention.task_commits(
-                    store,
-                    0..store.tasks().len(),
-                    0..store.delegations().len(),
-                    true,
-                );
+                attention.task_commits(store, [], [], true);
                 let attention = Arc::downgrade(attention);
                 store.add_commit_observer(move |store, tasks, delegations| {
                     if let Some(attention) = attention.upgrade() {
@@ -1336,14 +1331,14 @@ impl AgentTaskHost {
         let exec = self.executor.blocking_lock();
         if hub.needs_task_seed() {
             if let Some(store) = exec.host.store().as_ref() {
-                hub.task_commits(
-                    store,
-                    0..store.tasks().len(),
-                    0..store.delegations().len(),
-                    true,
-                );
+                hub.task_commits(store, [], [], true);
             }
         }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn hold_attention_executor(&self) -> impl Drop + '_ {
+        self.executor.lock().await
     }
 
     #[cfg(target_os = "macos")]
@@ -1355,9 +1350,12 @@ impl AgentTaskHost {
         request_id: String,
         front: super::attention_service::Front,
     ) -> Result<(), tonic::Status> {
+        let Some(ack) = hub.set_front(key, request_id, front)? else {
+            return Ok(());
+        };
         let mut exec = self.executor.blocking_lock();
         let mut changed = false;
-        hub.set_front(key, request_id, front, |task| {
+        hub.acknowledge_front(ack, |task| {
             if !self.owns_tasks() {
                 return Err(tonic::Status::unavailable("Attention task owner stopped"));
             }

@@ -21,7 +21,7 @@ use gitterm_core::{
     },
     tasks::DelegationKind,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -94,6 +94,7 @@ struct Projection {
     title: String,
     task: Option<String>,
     reason: Option<AttentionReason>,
+    notice_only: Option<&'static str>,
     pending: u32,
     running: bool,
     requires_work: bool,
@@ -101,10 +102,16 @@ struct Projection {
 }
 
 impl Projection {
+    fn has_attention(&self) -> bool {
+        self.reason.is_some() || self.notice_only.is_some()
+    }
+
     fn label(&self) -> Option<&'static str> {
-        self.reason
-            .map(AttentionReason::label)
-            .filter(|label| matches!(*label, INPUT_REQUIRED | WORKER_BLOCKED))
+        self.notice_only.or_else(|| {
+            self.reason
+                .map(AttentionReason::label)
+                .filter(|label| matches!(*label, INPUT_REQUIRED | WORKER_BLOCKED))
+        })
     }
 
     fn observation(&self) -> (&str, Option<&str>, Option<&str>, bool, bool, bool) {
@@ -114,7 +121,7 @@ impl Projection {
             self.label(),
             self.running,
             self.requires_work,
-            self.reason.is_some(),
+            self.has_attention(),
         )
     }
 
@@ -178,7 +185,12 @@ struct Retained {
 struct Connection {
     id: Uuid,
     tx: mpsc::Sender<pb::AttentionWatchEvent>,
-    ended: CancellationToken,
+    ended: oneshot::Sender<WatchEnd>,
+}
+
+enum WatchEnd {
+    Detached,
+    Replaced,
 }
 
 struct Viewer {
@@ -188,6 +200,7 @@ struct Viewer {
     notifier: NeedsYouNotifier<TargetId>,
     notify: bool,
     front: Front,
+    task_ack_pending: Option<Uuid>,
     notices: VecDeque<Retained>,
     connection: Option<Connection>,
     disconnected: Option<Instant>,
@@ -202,6 +215,7 @@ impl Viewer {
             notifier: NeedsYouNotifier::new(now.monotonic),
             notify,
             front: Front::default(),
+            task_ack_pending: None,
             notices: VecDeque::new(),
             connection: None,
             disconnected: None,
@@ -224,18 +238,27 @@ impl Viewer {
         }
     }
 
-    fn detach(&mut self, now: Time) {
+    fn detach(&mut self, now: Time, end: WatchEnd) {
         if let Some(connection) = self.connection.take() {
-            connection.ended.cancel();
+            let _ = connection.ended.send(end);
             self.disconnected = Some(now.monotonic);
             self.front = Front::default();
+            self.task_ack_pending = None;
         }
+    }
+
+    fn set_notify(&mut self, enabled: bool) -> bool {
+        let was_enabled = std::mem::replace(&mut self.notify, enabled);
+        if !enabled {
+            self.notices.clear();
+        }
+        enabled && !was_enabled
     }
 
     fn send(&mut self, event: pb::AttentionWatchEvent, now: Time) {
         if let Some(connection) = &self.connection {
             if connection.tx.try_send(event).is_err() {
-                self.detach(now);
+                self.detach(now, WatchEnd::Detached);
             }
         }
     }
@@ -361,7 +384,7 @@ impl State {
             .iter()
             .filter(|(id, row)| {
                 matches!(id, TargetId::Session(_))
-                    && row.reason.is_some()
+                    && row.has_attention()
                     && admitted(catalog, &row.workspace)
             })
             .filter_map(|(_, row)| row.task.as_deref())
@@ -386,7 +409,7 @@ impl State {
                     let task = tab["task_id"].as_str()?;
                     let session = tab["session_uid"].as_str()?;
                     let row = rows.get(&TargetId::Session(session.into()))?;
-                    (row.workspace == uid && row.reason.is_some()).then_some(task)
+                    (row.workspace == uid && row.has_attention()).then_some(task)
                 }));
             }
         }
@@ -441,7 +464,7 @@ struct Watch {
     lease: Lease,
     initial: Vec<pb::AttentionWatchEvent>,
     events: mpsc::Receiver<pb::AttentionWatchEvent>,
-    ended: CancellationToken,
+    ended: oneshot::Receiver<WatchEnd>,
 }
 
 struct Lease {
@@ -459,7 +482,7 @@ impl Drop for Lease {
                 .as_ref()
                 .is_some_and(|c| c.id == self.connection)
             {
-                viewer.detach(Time::now());
+                viewer.detach(Time::now(), WatchEnd::Detached);
             }
         }
     }
@@ -546,7 +569,7 @@ impl AttentionHub {
         for viewer in state.viewers.values_mut() {
             viewer.floor = viewer.seq + 1;
             viewer.notices.clear();
-            viewer.detach(now);
+            viewer.detach(now, WatchEnd::Detached);
         }
     }
 
@@ -580,27 +603,32 @@ impl AttentionHub {
         let viewer = viewers
             .entry(key.clone())
             .or_insert_with(|| Viewer::new(request.notify, now));
-        let resume = request.from.as_ref().is_some_and(|cursor| {
+        let matching_cursor = request.from.as_ref().filter(|cursor| {
             cursor.agent_epoch == self.epoch
                 && cursor.history == viewer.history
-                && (viewer.floor..=viewer.seq).contains(&cursor.seq)
+                && (1..=viewer.seq).contains(&cursor.seq)
         });
-        viewer.detach(now);
+        // A cursor below the replay floor can still identify this notifier.
+        let resume = matching_cursor.is_some_and(|cursor| cursor.seq >= viewer.floor);
+        let replacing = viewer.connection.is_some();
+        viewer.detach(now, WatchEnd::Replaced);
         if !resume {
-            *viewer = Viewer::new(request.notify, now);
-            viewer.observe(&self.epoch, now, &inputs, rows);
+            if matching_cursor.is_none() && !replacing {
+                *viewer = Viewer::new(request.notify, now);
+                viewer.observe(&self.epoch, now, &inputs, rows);
+            } else {
+                viewer.floor = viewer.seq + 1;
+                viewer.notices.clear();
+            }
         }
-        viewer.notify = request.notify;
-        if !viewer.notify {
-            viewer.notices.clear();
-        }
+        let enabled = viewer.set_notify(request.notify);
         let (tx, events) = mpsc::channel(QUEUE);
-        let ended = CancellationToken::new();
+        let (end, ended) = oneshot::channel();
         let connection = Uuid::new_v4();
         viewer.connection = Some(Connection {
             id: connection,
             tx,
-            ended: ended.clone(),
+            ended: end,
         });
         viewer.disconnected = None;
         let mut sessions: Vec<_> = inputs
@@ -633,6 +661,9 @@ impl AttentionHub {
                     .into_iter()
                     .map(|notice| viewer.frame(&self.epoch, Event::Notice(notice))),
             );
+        }
+        if enabled {
+            viewer.observe(&self.epoch, now, &inputs, rows);
         }
         Ok(Watch {
             lease: Lease {
@@ -811,12 +842,16 @@ impl Attention for AttentionService {
         } = self.hub.watch(key, request, Time::now())?;
         let initial = initial.into_iter();
         let stream = futures_util::stream::unfold(
-            (lease, initial, events, ended, signal),
-            |(lease, mut initial, mut events, ended, mut signal)| async move {
+            Some((lease, initial, events, ended, signal)),
+            |state| async move {
+                let (lease, mut initial, mut events, mut ended, mut signal) = state?;
                 let next = tokio::select! {
                     biased;
-                    _ = revoked(&mut signal) => None,
-                    _ = ended.cancelled() => None,
+                    _ = revoked(&mut signal) => return None,
+                    end = &mut ended => return match end {
+                        Ok(WatchEnd::Replaced) => Some((Err(Status::aborted("viewer replaced")), None)),
+                        _ => None,
+                    },
                     next = async {
                         match initial.next() {
                             Some(event) => Some(event),
@@ -824,7 +859,7 @@ impl Attention for AttentionService {
                         }
                     } => next,
                 };
-                next.map(|event| (Ok(event), (lease, initial, events, ended, signal)))
+                next.map(|event| (Ok(event), Some((lease, initial, events, ended, signal))))
             },
         );
         Ok(Response::new(Box::pin(stream)))
@@ -865,10 +900,8 @@ impl Attention for AttentionService {
             }
             if let Some(host) = host {
                 host.set_attention_front(&hub, key, request.request_id, front)?;
-            } else {
-                hub.set_front(key, request.request_id, front, |_| {
-                    Err(Status::unavailable("Attention task owner is unavailable"))
-                })?;
+            } else if hub.set_front(key, request.request_id, front)?.is_some() {
+                return Err(Status::unavailable("Attention task owner is unavailable"));
             }
             Ok(Response::new(pb::AttentionReceipt {}))
         })
@@ -887,10 +920,7 @@ impl Attention for AttentionService {
         };
         self.hub
             .mutate_viewer(key, Mutation::Notify, request.request_id, |viewer| {
-                viewer.notify = request.enabled;
-                if !viewer.notify {
-                    viewer.notices.clear();
-                }
+                viewer.set_notify(request.enabled)
             })
     }
 
@@ -926,6 +956,7 @@ impl Attention for AttentionService {
                 viewer
                     .notices
                     .retain(|entry| !ids.contains(&entry.notice.notice_id));
+                false
             })
     }
 }
@@ -944,13 +975,22 @@ impl AttentionHub {
         key: ViewerKey,
         mutation: Mutation,
         id: String,
-        apply: impl FnOnce(&mut Viewer),
+        apply: impl FnOnce(&mut Viewer) -> bool,
     ) -> Result<Response<pb::AttentionReceipt>, Status> {
         validate_id(&key.id)?;
         validate_id(&id)?;
         let mut state = self.state.lock().unwrap();
         if !state.received(&key.principal, mutation, &id) {
-            apply(active_viewer(&mut state, &key)?);
+            if apply(active_viewer(&mut state, &key)?) {
+                let State { rows, viewers, .. } = &mut *state;
+                if let Ok(catalog) = self.catalog() {
+                    let inputs = State::inputs(rows, &catalog);
+                    viewers
+                        .get_mut(&key)
+                        .unwrap()
+                        .observe(&self.epoch, Time::now(), &inputs, rows);
+                }
+            }
             state.record(key.principal, mutation, id);
         }
         Ok(Response::new(pb::AttentionReceipt {}))
@@ -961,80 +1001,102 @@ impl AttentionHub {
         key: ViewerKey,
         id: String,
         mut front: Front,
-        acknowledge: impl FnOnce(&str) -> Result<(), Status>,
-    ) -> Result<(), Status> {
-        let (connection, ack) = {
-            let mut state = self.state.lock().unwrap();
-            if state.received(&key.principal, Mutation::Front, &id) {
-                return Ok(());
-            }
-            let previous = active_viewer(&mut state, &key)?;
-            let connection = previous.connection.as_ref().unwrap().id;
-            let ack = front
+    ) -> Result<Option<FrontAcknowledgement>, Status> {
+        let mut state = self.state.lock().unwrap();
+        if state.received(&key.principal, Mutation::Front, &id) {
+            return Ok(None);
+        }
+        active_viewer(&mut state, &key)?;
+        let catalog = self.catalog()?;
+        if front.workspace.is_none() {
+            front.workspace = front
                 .task
                 .as_ref()
-                .filter(|task| previous.front.task.as_ref() != Some(*task));
-            let catalog = self.catalog()?;
-            if front.workspace.is_none() {
-                front.workspace = front
-                    .task
-                    .as_ref()
-                    .and_then(|task| state.task_workspaces.get(task).cloned())
-                    .or_else(|| {
-                        front.session.as_ref().and_then(|session| {
-                            state
-                                .rows
-                                .get(&TargetId::Session(session.clone()))
-                                .map(|row| row.workspace.clone())
-                                .or_else(|| {
-                                    sources::workspace_for_session(&catalog, session)
-                                        .map(str::to_owned)
-                                })
-                        })
-                    });
-            }
-            let workspace = front.workspace.as_deref();
-            let in_workspace = |target: &TargetId| {
-                state
-                    .rows
-                    .get(target)
-                    .is_some_and(|row| Some(row.workspace.as_str()) == workspace)
-            };
-            if workspace.is_some_and(|uid| !admitted(&catalog, uid))
-                || front.task.as_ref().is_some_and(|task| {
-                    workspace.is_none()
-                        || state.task_workspaces.get(task).map(String::as_str) != workspace
-                })
-                || front.session.as_ref().is_some_and(|session| {
-                    !in_workspace(&TargetId::Session(session.clone()))
-                        && !sources::catalog_session(&catalog, workspace, session)
-                })
-            {
-                return Err(Status::permission_denied(
-                    "Attention focus is outside the host catalog",
-                ));
-            }
-            let Some(ack) = ack.cloned() else {
-                active_viewer(&mut state, &key)?.front = front;
-                state.record(key.principal, Mutation::Front, id);
-                return Ok(());
-            };
-            (connection, ack)
+                .and_then(|task| state.task_workspaces.get(task).cloned())
+                .or_else(|| {
+                    front.session.as_ref().and_then(|session| {
+                        state
+                            .rows
+                            .get(&TargetId::Session(session.clone()))
+                            .map(|row| row.workspace.clone())
+                            .or_else(|| {
+                                sources::workspace_for_session(&catalog, session).map(str::to_owned)
+                            })
+                    })
+                });
+        }
+        let workspace = front.workspace.as_deref();
+        let in_workspace = |target: &TargetId| {
+            state
+                .rows
+                .get(target)
+                .is_some_and(|row| Some(row.workspace.as_str()) == workspace)
         };
-        acknowledge(&ack)?;
-        let mut state = self.state.lock().unwrap();
-        if let Some(viewer) = state.viewers.get_mut(&key) {
-            if viewer
-                .connection
-                .as_ref()
-                .is_some_and(|c| c.id == connection)
-            {
-                viewer.front = front;
-            }
+        if workspace.is_some_and(|uid| !admitted(&catalog, uid))
+            || front.task.as_ref().is_some_and(|task| {
+                workspace.is_none()
+                    || state.task_workspaces.get(task).map(String::as_str) != workspace
+            })
+            || front.session.as_ref().is_some_and(|session| {
+                !in_workspace(&TargetId::Session(session.clone()))
+                    && !sources::catalog_session(&catalog, workspace, session)
+            })
+        {
+            return Err(Status::permission_denied(
+                "Attention focus is outside the host catalog",
+            ));
+        }
+        let viewer = active_viewer(&mut state, &key)?;
+        if viewer.front.task != front.task {
+            viewer.task_ack_pending = front.task.as_ref().map(|_| Uuid::new_v4());
+        }
+        let task = front.task.clone();
+        viewer.front = front;
+        if let Some((task, pending)) = task.zip(viewer.task_ack_pending) {
+            return Ok(Some(FrontAcknowledgement {
+                key,
+                id,
+                task,
+                pending,
+            }));
         }
         state.record(key.principal, Mutation::Front, id);
+        Ok(None)
+    }
+
+    // The caller serializes store writes under the executor lock. Recheck
+    // focus after acquiring it, and release the hub lock before committing.
+    pub(super) fn acknowledge_front(
+        &self,
+        ack: FrontAcknowledgement,
+        acknowledge: impl FnOnce(&str) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        let current = |state: &State| {
+            state
+                .viewers
+                .get(&ack.key)
+                .and_then(|viewer| viewer.task_ack_pending)
+                == Some(ack.pending)
+        };
+        if current(&self.state.lock().unwrap()) {
+            acknowledge(&ack.task)?;
+        }
+        let mut state = self.state.lock().unwrap();
+        if current(&state) {
+            state.viewers.get_mut(&ack.key).unwrap().task_ack_pending = None;
+        }
+        if !state.received(&ack.key.principal, Mutation::Front, &ack.id) {
+            state.record(ack.key.principal, Mutation::Front, ack.id);
+        }
         Ok(())
     }
+}
+
+pub(super) struct FrontAcknowledgement {
+    key: ViewerKey,
+    id: String,
+    task: String,
+    pending: Uuid,
 }
 
 #[cfg(test)]
