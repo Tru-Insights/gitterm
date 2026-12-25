@@ -638,7 +638,6 @@ async fn ranking_key_stored_redacted() {
             root: test.root.to_string_lossy().into_owned(),
             current_dir: credentials.parent().unwrap().to_string_lossy().into_owned(),
             show_hidden: true,
-            ..Default::default()
         }))
         .await
         .unwrap()
