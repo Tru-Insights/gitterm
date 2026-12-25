@@ -37,10 +37,31 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     // Every rendered PR field. The transcript index and links feed these
     // projections, but their stamps and other discovery bookkeeping do not render.
-    #[cfg(test)]
     fn rendered_eq(&self, other: &Self) -> bool {
-        self.groups == other.groups
-            && self.watch == other.watch
+        self.groups.len() == other.groups.len()
+            && self.groups.iter().all(|(workspace, groups)| {
+                other.groups.get(workspace).is_some_and(|other| {
+                    groups.len() == other.len()
+                        && groups.iter().zip(other).all(|(group, other)| {
+                            group.root == other.root
+                                && group.title == other.title
+                                && group.prs.len() == other.prs.len()
+                                && group
+                                    .prs
+                                    .iter()
+                                    .zip(&other.prs)
+                                    .all(|(pr, other)| pr_rendered_eq(pr, other))
+                        })
+                })
+            })
+            && self.watch.prs.len() == other.watch.prs.len()
+            && self.watch.prs.iter().all(|(id, pr)| {
+                other
+                    .watch
+                    .prs
+                    .get(id)
+                    .is_some_and(|other| pr_rendered_eq(pr, other))
+            })
             && self.plans == other.plans
             && self.found == other.found
             && self.accounts == other.accounts
@@ -78,6 +99,33 @@ impl Snapshot {
         result
     }
 }
+fn pr_rendered_eq(pr: &prs::WatchedPr, other: &prs::WatchedPr) -> bool {
+    let prs::WatchedPr {
+        key,
+        snapshot,
+        etags,
+        reported,
+        news,
+        unseen_comments,
+        checked_at: _,
+        error,
+    } = pr;
+    *key == other.key
+        && *snapshot == other.snapshot
+        && *etags == other.etags
+        && *reported == other.reported
+        && *news == other.news
+        && *unseen_comments == other.unseen_comments
+        && *error == other.error
+}
+
+pub(crate) struct PreparedSnapshot {
+    pub json: String,
+    snapshot: Snapshot,
+    pub rendered_changed: bool,
+    pub timestamp_changed: bool,
+}
+
 // Only this worker owns discovery. Fast follow-ups reuse it; wakeups mark it
 // dirty independently so a request arriving during a read survives publication.
 #[cfg(test)]
@@ -2531,11 +2579,19 @@ impl LivePrs {
             snapshot.error = Some(error);
         }
     }
-    pub(crate) fn accept_snapshot(&self, json: &str) -> Result<(), String> {
+    pub(crate) fn prepare_snapshot(
+        &self,
+        json: String,
+        previous_json: Option<&str>,
+    ) -> Result<Option<PreparedSnapshot>, String> {
+        if previous_json == Some(json.as_str()) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        crate::roster_sync_tests::PR_PARSES.set(crate::roster_sync_tests::PR_PARSES.get() + 1);
         let agent: gitterm_core::work::pr_watch::Snapshot =
-            serde_json::from_str(json).map_err(|e| format!("Read agent PR snapshot: {e}"))?;
-        let mut snapshot = crate::lock(&self.snapshot, "Publish agent PR snapshot")?;
-        *snapshot = Snapshot {
+            serde_json::from_str(&json).map_err(|e| format!("Read agent PR snapshot: {e}"))?;
+        let snapshot = Snapshot {
             watch: agent.watch,
             plans: agent.plans,
             accounts: agent.accounts,
@@ -2547,7 +2603,22 @@ impl LivePrs {
             error: agent.error,
             ..Default::default()
         };
-        Ok(())
+        let previous = crate::lock(&self.snapshot, "Compare agent PR snapshot")?;
+        let rendered_changed = !snapshot.rendered_eq(&previous);
+        let timestamp_changed = !rendered_changed
+            && (snapshot.groups != previous.groups || snapshot.watch != previous.watch);
+        Ok(Some(PreparedSnapshot {
+            json,
+            snapshot,
+            rendered_changed,
+            timestamp_changed,
+        }))
+    }
+
+    pub(crate) fn accept_snapshot(&self, prepared: PreparedSnapshot) -> Result<String, String> {
+        let mut snapshot = crate::lock(&self.snapshot, "Publish agent PR snapshot")?;
+        *snapshot = prepared.snapshot;
+        Ok(prepared.json)
     }
     pub(crate) fn facts_job(
         &self,

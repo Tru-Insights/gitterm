@@ -40,6 +40,27 @@ pub struct DesktopSource {
     pub identity: Option<(u64, u64)>,
 }
 
+impl DesktopSource {
+    /// The root the catalog recorded, under its identity since this start.
+    pub fn saved(activation: &crate::agentd::workspace_catalog::Activation) -> Self {
+        Self {
+            root: activation.source.clone(),
+            identity: state_handoff::resume_identity(
+                &activation.source,
+                activation.source_identity,
+            ),
+        }
+    }
+
+    /// Whether `receipt` was written for this root, allowing for a restart
+    /// that renumbered its device.
+    fn is_recorded_in(&self, receipt: &HandoffReceipt) -> bool {
+        self.root == receipt.source
+            && self.identity
+                == state_handoff::resume_identity(&receipt.source, receipt.source_identity)
+    }
+}
+
 /// A GPUI root offered to handoff P. It counts as supplied when it is the
 /// default root, even with no P source file in it (coordinator decision,
 /// 2026-12-14: a fresh install seeds from the settings' presentation keys
@@ -249,7 +270,7 @@ impl Stage4Host {
     }
 
     fn check_n_source(&self, source: &DesktopSource, receipt: &HandoffReceipt) -> Result<()> {
-        if source.root != receipt.source || source.identity != receipt.source_identity {
+        if !source.is_recorded_in(receipt) {
             return Err(HandoffError::Invalid(
                 "handoff N belongs to a different desktop source".into(),
             ));
@@ -358,7 +379,7 @@ impl Stage4Host {
     }
 
     fn check_k_source(source: &DesktopSource, receipt: &HandoffReceipt) -> Result<()> {
-        if source.root != receipt.source || source.identity != receipt.source_identity {
+        if !source.is_recorded_in(receipt) {
             return Err(HandoffError::Invalid(
                 "handoff K belongs to a different desktop source".into(),
             ));
@@ -486,9 +507,7 @@ impl Stage4Host {
         let snapshot = catalog
             .snapshot()
             .map_err(|_| HandoffError::Invalid("the workspace catalog is not active".into()))?;
-        if snapshot.activation.source != source.root
-            || snapshot.activation.source_identity != source.identity
-        {
+        if DesktopSource::saved(&snapshot.activation) != *source {
             return Err(HandoffError::Invalid(
                 "the desktop source changed during activation; retry".into(),
             ));
@@ -527,7 +546,7 @@ impl Stage4Host {
     }
 
     fn check_v_source(source: &DesktopSource, receipt: &HandoffReceipt) -> Result<()> {
-        if source.root != receipt.source || source.identity != receipt.source_identity {
+        if !source.is_recorded_in(receipt) {
             return Err(HandoffError::Invalid(
                 "handoff V belongs to a different desktop source".into(),
             ));
@@ -688,7 +707,15 @@ impl Stage4Host {
     /// catalog's recorded identity first).
     fn hold_fence(&self, source: &DesktopSource) -> Result<()> {
         let mut fence = self.fence.lock().expect("stage 4 fence poisoned");
-        if fence.is_some() {
+        if let Some(held) = fence.as_ref() {
+            // `source` was read from the disk again; it must still be the
+            // directory this process fenced.
+            if held.identity() != source.identity {
+                return Err(HandoffError::Invalid(format!(
+                    "{} is no longer the desktop root the agent holds",
+                    source.root.display()
+                )));
+            }
             return Ok(());
         }
         state_handoff::verify_source_identity(&source.root, source.identity, "the settings move")?;
@@ -1112,10 +1139,7 @@ pub fn resume_source(
     snapshot: std::result::Result<Arc<crate::agentd::workspace_catalog::Snapshot>, String>,
 ) -> std::result::Result<Option<DesktopSource>, String> {
     match snapshot {
-        Ok(snapshot) => Ok(Some(DesktopSource {
-            root: snapshot.activation.source.clone(),
-            identity: snapshot.activation.source_identity,
-        })),
+        Ok(snapshot) => Ok(Some(DesktopSource::saved(&snapshot.activation))),
         Err(error) => match floor.active() {
             Ok(active) if active.is_empty() => Ok(None),
             _ => Err(format!(

@@ -1,3 +1,4 @@
+use gitterm_core::settings::SelectionColor;
 use gpui::{App, Window, px, rgb};
 use gpui_component::{Theme, ThemeMode};
 
@@ -114,6 +115,34 @@ pub fn chat_width(cx: &App) -> gitterm_core::settings::ChatWidth {
 pub fn set_chat_width(width: gitterm_core::settings::ChatWidth, cx: &mut App) {
     cx.set_global(ChatColumnWidth(width));
 }
+struct SelectionHighlight(SelectionColor);
+impl gpui::Global for SelectionHighlight {}
+
+pub fn selection_color(cx: &App) -> SelectionColor {
+    cx.try_global::<SelectionHighlight>()
+        .map_or_else(Default::default, |color| color.0)
+}
+
+pub fn set_selection_color(color: SelectionColor, cx: &mut App) {
+    cx.set_global(SelectionHighlight(color));
+    let highlight = selection_rgb(color, Theme::global(cx).mode.is_dark());
+    Theme::update(cx, |t| t.selection = rgb(highlight).into());
+}
+
+/// Solid, so the highlight looks the same on every background. Each shade
+/// keeps the theme's text readable on top of it.
+pub(crate) fn selection_rgb(color: SelectionColor, dark: bool) -> u32 {
+    let (on_dark, on_light) = match color {
+        SelectionColor::Blue => (0x1d4ed8, 0xa9c7ff),
+        SelectionColor::Purple => (0x6b3fc4, 0xd6c2fa),
+        SelectionColor::Teal => (0x0b6660, 0x94ddd3),
+        SelectionColor::Amber => (0x7a4f00, 0xefc566),
+        SelectionColor::Pink => (0x9d2463, 0xf7c1dc),
+        SelectionColor::Subtle => (0x435270, 0xc3d0ee),
+    };
+    if dark { on_dark } else { on_light }
+}
+
 /// Chat typography is independent of the UI and terminal font sizes.
 struct ChatFontSize(f32);
 impl gpui::Global for ChatFontSize {}
@@ -139,6 +168,7 @@ pub fn apply_settings<C, U, R>(
     cx.set_global(crate::terminal_setup::Scrollback(settings.scrollback_lines));
     cx.set_global(ChatFontSize(settings.chat_font_size));
     set_chat_width(settings.chat_width, cx);
+    cx.set_global(SelectionHighlight(settings.selection_color));
     // Iced selects Light only for the exact persisted value "light".
     apply(settings.theme != "light", window, cx);
     let (terminal, ui) = settings.font_size.map_or(
@@ -188,6 +218,7 @@ pub fn apply(dark: bool, window: Option<&mut Window>, cx: &mut App) {
         cx,
     );
     let p = Palette::for_mode(dark);
+    let highlight = selection_rgb(selection_color(cx), dark);
     Theme::update(cx, |t| {
         t.font_family = LABEL_FONT.into();
         t.font_size = ui_size;
@@ -236,7 +267,9 @@ pub fn apply(dark: bool, window: Option<&mut Window>, cx: &mut App) {
         t.colors.list = rgb(p.base).into();
         t.list_hover = rgb(p.overlay).into();
         t.list_active = rgb(p.overlay).into();
-        t.selection = rgb(p.surface).into();
+        t.table_head_foreground = rgb(p.text).into();
+        t.table_hover = rgb(p.overlay).into();
+        t.selection = rgb(highlight).into();
         t.sidebar_accent_foreground = rgb(p.text).into();
         t.sidebar_primary = rgb(p.blue).into();
         t.sidebar_primary_foreground = rgb(p.base).into();
@@ -393,6 +426,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_highlight_shows_and_keeps_text_readable() {
+        fn luminance(color: u32) -> f64 {
+            let channel = |shift: u32| {
+                let value = f64::from((color >> shift) & 0xff) / 255.;
+                if value <= 0.03928 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        fn contrast(a: u32, b: u32) -> f64 {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        for dark in [true, false] {
+            let p = Palette::for_mode(dark);
+            for color in SelectionColor::ALL {
+                let highlight = selection_rgb(color, dark);
+                let text = contrast(highlight, p.text);
+                assert!(text >= 4.5, "{color} dark={dark}: text {text:.2}");
+                let page = contrast(highlight, p.base);
+                assert!(page >= 1.3, "{color} dark={dark}: page {page:.2}");
+            }
+        }
+    }
+
     #[gpui::test]
     fn global_theme_matches_iced_and_applies_settings(cx: &mut TestAppContext) {
         let _test_app = crate::test_app::Cleanup::new(cx);
@@ -434,9 +496,15 @@ mod tests {
                     (t.success, p.green),
                     (t.warning, p.yellow),
                     (t.danger, p.red),
+                    (t.table_head_foreground, p.text),
+                    (t.table_hover, p.overlay),
                 ] {
                     assert_eq!(actual, Hsla::from(rgb(expected)));
                 }
+                assert_eq!(
+                    t.selection,
+                    Hsla::from(rgb(selection_rgb(SelectionColor::Blue, dark)))
+                );
                 assert_eq!(t.tokens.button_primary.color, t.primary);
                 assert_eq!(t.typography_tokens().sans, "Menlo");
                 assert_eq!(t.typography_tokens().md.size, px(17.));

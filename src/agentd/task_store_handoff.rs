@@ -100,8 +100,23 @@ impl TaskLeases {
         let receipt: Option<Receipt> = read_json(&receipt_path)?;
         let installed_fence: Option<SourceFence> = read_json(&fence_path)?;
         let source_identity = source.identity();
+        // The two roots record each other. After a restart changed the device
+        // number, both records must still agree; one alone proves too little.
+        let same_source =
+            |receipt: &Receipt| state_lock::same_saved_directory(receipt.source, source_identity);
+        let same_destination = |installed: &SourceFence| {
+            installed.version == VERSION
+                && state_lock::same_saved_directory(installed.destination, fence.destination)
+        };
+        let paired = match (&receipt, &installed_fence) {
+            (Some(receipt), Some(installed)) => same_source(receipt) && same_destination(installed),
+            // Before the fence exists, the import digest checked below is the
+            // second proof that this is the root the receipt was written for.
+            (Some(receipt), None) => !receipt.active && same_source(receipt),
+            _ => false,
+        };
         if let Some(receipt) = &receipt {
-            if receipt.version != VERSION || receipt.source != source_identity {
+            if receipt.version != VERSION || (receipt.source != source_identity && !paired) {
                 return Err(format!("Task handoff receipt {} requires a compatible agent and the original desktop root", receipt_path.display()).into());
             }
             if receipt
@@ -114,7 +129,7 @@ impl TaskLeases {
         }
         if installed_fence
             .as_ref()
-            .is_some_and(|installed| installed != &fence)
+            .is_some_and(|installed| installed != &fence && !paired)
             || (installed_fence.is_some() && receipt.is_none())
         {
             return Err(format!(
@@ -957,6 +972,125 @@ mod tests {
             .contains("Missing task store"));
         assert!(!destination.exists());
     }
+
+    /// What a restart does to a saved record: same inode, other device number.
+    #[cfg(target_os = "macos")]
+    fn other_device((device, inode): (u64, u64)) -> (u64, u64) {
+        (device + 2, inode)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn active_handoff_opens_after_a_restart_changed_the_device_number() {
+        let desktop = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        fs::write(
+            desktop.path().join("tasks.json"),
+            br#"{"schema_version":1,"tasks":[]}"#,
+        )
+        .unwrap();
+        open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+        let tasks = agent.path().join("tasks.json");
+        let current = br#"{"schema_version":1,"tasks":[],"opaque":"agent's own"}"#;
+        fs::write(&tasks, current).unwrap();
+        let (receipt_path, fence_path) = (
+            agent.path().join(RECEIPT),
+            desktop.path().join(TASK_CUTOVER_FILE),
+        );
+        let receipt: Receipt = read_json(&receipt_path).unwrap().unwrap();
+        let fence: SourceFence = read_json(&fence_path).unwrap().unwrap();
+        let save = |source, destination| {
+            let mut receipt: Receipt = read_json(&receipt_path).unwrap().unwrap();
+            receipt.source = source;
+            write_json(&receipt_path, &receipt).unwrap();
+            write_json(
+                &fence_path,
+                &SourceFence {
+                    version: VERSION,
+                    destination,
+                },
+            )
+            .unwrap();
+            open_store(desktop.path(), agent.path(), |_| {
+                panic!("an active handoff must not import again")
+            })
+        };
+        let (source, destination) = (receipt.source, fence.destination);
+        let replaced = |(device, inode): (u64, u64)| (device + 2, inode + 1);
+        for (saved_source, saved_destination) in [
+            (other_device(source), destination),
+            (source, other_device(destination)),
+            (other_device(source), other_device(destination)),
+        ] {
+            save(saved_source, saved_destination).unwrap();
+        }
+        // One record that still fits does not vouch for the other.
+        for (saved_source, saved_destination) in [
+            (replaced(source), other_device(destination)),
+            (other_device(source), replaced(destination)),
+            (source, replaced(destination)),
+            (replaced(source), destination),
+        ] {
+            assert!(save(saved_source, saved_destination).is_err());
+        }
+        assert_eq!(fs::read(&tasks).unwrap(), current);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pending_handoff_finishes_after_a_restart_changed_the_device_number() {
+        for fenced in [false, true] {
+            let desktop = tempfile::tempdir().unwrap();
+            let agent = tempfile::tempdir().unwrap();
+            let identity = |root: &Path| acquire(root, TASK_LOCK_FILE, true).unwrap().identity();
+            let bytes = br#"{"schema_version":1,"tasks":[],"opaque":1}"#;
+            fs::write(desktop.path().join("tasks.json"), bytes).unwrap();
+            let fence_path = desktop.path().join(TASK_CUTOVER_FILE);
+            let fence = |destination| {
+                write_json(
+                    &fence_path,
+                    &SourceFence {
+                        version: VERSION,
+                        destination,
+                    },
+                )
+                .unwrap()
+            };
+            write_json(
+                &agent.path().join(RECEIPT),
+                &Receipt {
+                    version: VERSION,
+                    source: other_device(identity(desktop.path())),
+                    archive: Some(ARCHIVE.into()),
+                    import_digest: digest(bytes),
+                    active: false,
+                },
+            )
+            .unwrap();
+            if fenced {
+                fence(other_device(identity(agent.path())));
+                // A fence that changes while the tasks are checked is still
+                // another owner at work, even if only the device differs.
+                let live = identity(agent.path());
+                assert!(open_store(desktop.path(), agent.path(), |_| {
+                    fence(live);
+                    Ok(())
+                })
+                .unwrap_err()
+                .to_string()
+                .contains("changed during handoff validation"));
+                fence(other_device(live));
+            }
+            open_store(desktop.path(), agent.path(), |_| Ok(())).unwrap();
+            assert_eq!(fs::read(agent.path().join("tasks.json")).unwrap(), bytes);
+            assert_eq!(fs::read(desktop.path().join(ARCHIVE)).unwrap(), bytes);
+            open_store(desktop.path(), agent.path(), |_| {
+                panic!("a finished handoff must not import again")
+            })
+            .unwrap();
+        }
+    }
+
     #[test]
     fn migration_backups_follow_source_contents() {
         let desktop = tempfile::tempdir().unwrap();

@@ -7,7 +7,7 @@ use gitterm_core::remote::{
     client::{HostAction, TaskControlRequest, TaskWorkerRow, WatchTasksEvent},
     task_host_link::{Command, PaneChat, PaneChats, PaneDeliveryResult},
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 #[derive(Default)]
 pub(super) struct Startup {
@@ -107,6 +107,8 @@ impl Decision {
                 link_generation: String::new(),
                 workers: vec![],
                 revision: None,
+                pr_json: None,
+                last_pr_refresh: None,
                 panes: None,
                 metadata: HashMap::new(),
             })
@@ -122,9 +124,18 @@ pub(super) struct Mirror {
     pub link_generation: String,
     pub workers: Vec<TaskWorkerRow>,
     revision: Option<u64>,
+    pr_json: Option<Arc<String>>,
+    last_pr_refresh: Option<Instant>,
     panes: Option<PaneChats>,
     metadata: HashMap<String, (String, bool)>,
 }
+struct PendingSnapshot {
+    workers: WatchTasksEvent,
+    store: Option<TaskStore>,
+    pr: Result<Option<crate::pr_live::PreparedSnapshot>, String>,
+    recovered_notice: Option<String>,
+}
+
 pub(super) fn hello() -> Hello {
     Hello {
         task_mcp_url: String::new(),
@@ -341,6 +352,7 @@ impl TaskHostOwner {
                 let mut watch_retry = std::time::Instant::now();
                 let mut poll = IngressPoll::default();
                 let mut store_revision = None;
+                let mut pending_snapshot = None;
                 let ready_deadline = std::time::Instant::now() + Duration::from_secs(15);
                 let cause = 'connection: loop {
                     let mut activity = false;
@@ -382,11 +394,41 @@ impl TaskHostOwner {
                     if !ready && std::time::Instant::now() > ready_deadline {
                         break "not ready within 15 seconds".into();
                     }
-                    if let Some(events) = watch.as_ref() {
+                    if let Some(PendingSnapshot {
+                        workers,
+                        store,
+                        pr,
+                        recovered_notice,
+                    }) = pending_snapshot.take()
+                    {
+                        // Drain the link's events before publishing a snapshot
+                        // that was prepared while the foreground loop awaited.
+                        if owner
+                            .update(cx, |owner, cx| {
+                                if generation == owner.agent.generation && owner.agent.connected() {
+                                    if recovered_notice
+                                        .as_ref()
+                                        .is_some_and(|error| owner.notice.as_ref() == Some(error))
+                                    {
+                                        owner.notice = None;
+                                        cx.notify();
+                                    }
+                                    let store_changed = store.is_some();
+                                    if let Some(store) = store {
+                                        owner.host.replace_store(Some(store));
+                                    }
+                                    owner.worker_snapshot(workers, store_changed, pr, cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        activity = true;
+                    } else if let Some(events) = watch.as_ref() {
                         match events.receiver.try_recv() {
-                            Ok(Ok(snapshot)) => {
+                            Ok(Ok(mut snapshot)) => {
                                 let recovered = watch_error.take();
-                                activity = true;
                                 let store = if !snapshot.store_path.is_empty()
                                     && store_revision != Some(snapshot.store_revision)
                                 {
@@ -411,18 +453,39 @@ impl TaskHostOwner {
                                 } else {
                                     None
                                 };
-                                let _ = owner.update(cx, |owner, cx| {
-                                    if recovered
-                                        .as_ref()
-                                        .is_some_and(|error| owner.notice.as_ref() == Some(error))
-                                    {
-                                        owner.notice = None;
+                                let pr = if let Some(json) = snapshot.pr_watch_json.take() {
+                                    let Ok((live, previous)) = owner.update(cx, |owner, cx| {
+                                        (
+                                            cx.try_global::<crate::pr_live::LivePrs>().cloned(),
+                                            owner
+                                                .mirror
+                                                .as_ref()
+                                                .and_then(|mirror| mirror.pr_json.clone()),
+                                        )
+                                    }) else {
+                                        return;
+                                    };
+                                    if let Some(live) = live {
+                                        cx.background_spawn(async move {
+                                            live.prepare_snapshot(
+                                                json,
+                                                previous.as_deref().map(String::as_str),
+                                            )
+                                        })
+                                        .await
+                                    } else {
+                                        Ok(None)
                                     }
-                                    if let Some(store) = store {
-                                        owner.host.replace_store(Some(store));
-                                    }
-                                    owner.worker_snapshot(snapshot, cx);
+                                } else {
+                                    Ok(None)
+                                };
+                                pending_snapshot = Some(PendingSnapshot {
+                                    workers: snapshot,
+                                    store,
+                                    pr,
+                                    recovered_notice: recovered,
                                 });
+                                continue 'connection;
                             }
                             Ok(Err(error)) => {
                                 let _ = owner.update(cx, |owner, cx| {
@@ -735,13 +798,39 @@ impl TaskHostOwner {
         Ok(launched)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_worker_revision(&self) -> Option<u64> {
+        self.mirror.as_ref()?.revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_clear_worker_snapshot(&mut self) {
+        self.clear_worker_snapshot();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_expire_pr_refresh(&mut self) {
+        self.mirror.as_mut().unwrap().last_pr_refresh =
+            Some(Instant::now() - Duration::from_secs(60));
+    }
+
     pub(super) fn clear_worker_snapshot(&mut self) {
         if let Some(mirror) = &mut self.mirror {
             mirror.workers.clear();
             mirror.revision = None;
         }
     }
-    pub(super) fn worker_snapshot(&mut self, snapshot: WatchTasksEvent, cx: &mut Context<Self>) {
+    pub(crate) fn mirror_worker_rows(&self) -> Option<&[TaskWorkerRow]> {
+        self.mirror.as_ref().map(|mirror| mirror.workers.as_slice())
+    }
+
+    pub(super) fn worker_snapshot(
+        &mut self,
+        snapshot: WatchTasksEvent,
+        store_changed: bool,
+        pr: Result<Option<crate::pr_live::PreparedSnapshot>, String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mirror) = &mut self.mirror else {
             return;
         };
@@ -749,19 +838,49 @@ impl TaskHostOwner {
             .revision
             .is_some_and(|revision| snapshot.revision <= revision)
         {
+            if store_changed {
+                cx.notify();
+            }
             return;
         }
+        let workers_changed = mirror.revision.is_none() || mirror.workers != snapshot.workers;
         mirror.revision = Some(snapshot.revision);
-        mirror.workers = snapshot.workers;
-        if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>()
-            && let Some(json) = snapshot.pr_watch_json
-        {
-            if let Err(error) = live.accept_snapshot(&json) {
-                self.raise(error, cx);
-            }
-            cx.refresh_windows();
+        if workers_changed {
+            mirror.workers = snapshot.workers;
         }
-        cx.notify();
+        let mut pr_changed = false;
+        match pr {
+            Ok(Some(prepared)) => {
+                if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() {
+                    let rendered_changed = prepared.rendered_changed;
+                    let now = Instant::now();
+                    let refresh = rendered_changed
+                        || (prepared.timestamp_changed
+                            && mirror.last_pr_refresh.is_none_or(|last| {
+                                now.duration_since(last) >= Duration::from_secs(60)
+                            }));
+                    match live.accept_snapshot(prepared) {
+                        Ok(json) => {
+                            mirror.pr_json = Some(Arc::new(json));
+                            pr_changed = rendered_changed;
+                            if refresh {
+                                mirror.last_pr_refresh = Some(now);
+                                #[cfg(test)]
+                                crate::roster_sync_tests::PR_REFRESHES
+                                    .set(crate::roster_sync_tests::PR_REFRESHES.get() + 1);
+                                cx.refresh_windows();
+                            }
+                        }
+                        Err(error) => self.raise(error, cx),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.raise(error, cx),
+        }
+        if workers_changed || store_changed || pr_changed {
+            cx.notify();
+        }
     }
     pub(super) fn mirror_disconnected(&mut self, cx: &mut Context<Self>) {
         if let Some(live) = cx
@@ -775,6 +894,8 @@ impl TaskHostOwner {
         if let Some(mirror) = &mut self.mirror {
             mirror.mcp = None;
             mirror.browser = None;
+            mirror.pr_json = None;
+            mirror.last_pr_refresh = None;
             mirror.link_generation.clear();
             mirror.panes = None;
         }

@@ -589,3 +589,22 @@ async fn old_writers_fenced_k() {
     assert_eq!(fs::read(IssueTitlesFile::path_in(&f.agent)).unwrap(), cache);
     f.host.work().unwrap().shutdown().await;
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn k_resumes_after_a_restart_changed_the_device_number() {
+    let f = Fixture::new();
+    let mut receipt = f.host.activate_k(&f.source, Duration::ZERO).unwrap();
+    f.host.work().unwrap().shutdown().await;
+    let path = receipt::receipt_path(&f.agent, HANDOFF_WORK);
+    let (device, inode) = f.source.identity.unwrap();
+    for (saved, resumes) in [
+        ((device + 2, inode), true),
+        ((device + 2, inode + 1), false),
+    ] {
+        receipt.source_identity = Some(saved);
+        fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let resumed = f.host.activate_k(&f.source, Duration::ZERO);
+        assert_eq!(resumed.is_ok(), resumes, "{resumed:?}");
+    }
+}
