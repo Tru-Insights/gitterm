@@ -103,6 +103,8 @@ fn import(host: &Stage4Host, source: &DesktopSource, local: &LocalHost) -> Resul
     let provenance = local
         .import_pane_receipts(pending)
         .map_err(HandoffError::Io)?;
+    #[cfg(test)]
+    super::test_write::published(&host.root().join("deliveries.json"))?;
     saved.extra.insert(
         "unknown_pane_receipts".into(),
         serde_json::to_value(provenance)
@@ -140,4 +142,68 @@ pub(in crate::agentd) fn is_active(root: &Path) -> Result<bool> {
             })
         },
     )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stage6_q_restarts_after_each_publication() {
+    use crate::agentd::{claude_chats::ClaudeChatRegistry, stage4::floor::Stage4Floor};
+    use serde_json::{json, Value};
+    use std::fs;
+
+    let chats = ClaudeChatRegistry::with_parts(
+        Default::default(),
+        Arc::new(|_| panic!("pane import must not open a chat")),
+        Arc::new(std::time::SystemTime::now),
+    );
+    // Floor, staged ledger, staged receipt, delivery update, active receipt.
+    for number in 1..=5 {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let agent = root.join("agent");
+        let desktop = root.join("desktop");
+        fs::create_dir(&desktop).unwrap();
+        fs::create_dir(&agent).unwrap();
+        let source = DesktopSource {
+            identity: state_handoff::source_identity(&desktop).unwrap(),
+            root: desktop,
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        fs::write(
+            source.root.join(LEDGER),
+            json!({ &id: {"id": id, "status": "delivered", "detail": "fixture ack"} }).to_string(),
+        )
+        .unwrap();
+        let deliveries = agent.join("deliveries.json");
+        fs::write(
+            &deliveries,
+            json!([{"id": id, "session_uid": "fixture", "prompt": "fixture result",
+                "status": "held", "detail": "awaiting pane receipt"}])
+            .to_string(),
+        )
+        .unwrap();
+        let open = || {
+            (
+                Stage4Host::open(&agent, Arc::new(Stage4Floor::load(&agent))).unwrap(),
+                LocalHost::new(&chats, &agent, "fixture".into()).unwrap(),
+            )
+        };
+        let (host, local) = open();
+        assert!(
+            matches!(super::test_write::after(number, || import(&host, &source, &local)),
+                Err(HandoffError::Uncertain(message)) if message.starts_with("fixture stopped after publishing")),
+            "publication {number}",
+        );
+        drop((host, local));
+        assert_eq!(is_active(&agent).unwrap(), number == 5);
+        let (host, local) = open();
+        let active = import(&host, &source, &local).unwrap();
+        assert_eq!(active.state, ReceiptState::Active);
+        assert!(host.floor().is_active(HANDOFF));
+        let saved: Vec<Value> = serde_json::from_slice(&fs::read(&deliveries).unwrap()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["id"], id);
+        assert_eq!(saved[0]["status"], "delivered");
+        assert_eq!(saved[0]["detail"], "fixture ack");
+    }
 }

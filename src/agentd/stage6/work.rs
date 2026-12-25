@@ -147,7 +147,10 @@ pub(in crate::agentd) fn rename(from: &Path, to: &Path) -> Result<()> {
         )
     })?;
     sync_dir(from.parent().expect("Stage 6 source parent"))?;
-    sync_dir(to.parent().expect("Stage 6 destination parent"))
+    sync_dir(to.parent().expect("Stage 6 destination parent"))?;
+    #[cfg(test)]
+    super::test_write::published(to)?;
+    Ok(())
 }
 
 pub(in crate::agentd) fn write_stage(
@@ -177,6 +180,8 @@ fn write_staged_file(path: &Path, bytes: &[u8], modified: SystemTime) -> Result<
         let _ = fs::remove_file(&scratch);
         return Err(state_handoff::context(path, "copy Stage 6 file", error));
     }
+    #[cfg(test)]
+    super::test_write::published(path)?;
     Ok(())
 }
 

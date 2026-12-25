@@ -90,6 +90,7 @@ fn compare_snapshot(next: &Snapshot, previous: &Snapshot) -> Publication {
         && next.accounts == previous.accounts
         && next.logins == previous.logins
         && next.error == previous.error
+        && next.offline == previous.offline
     {
         Publication::CheckTime
     } else {

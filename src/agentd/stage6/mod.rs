@@ -12,6 +12,38 @@ pub(super) mod browser;
 pub(super) mod pane;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) mod test_write {
+    use std::{cell::Cell, path::Path};
+
+    use super::state_handoff::{HandoffError, Result};
+
+    thread_local! {
+        static REMAINING: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn after<T>(number: usize, writes: impl FnOnce() -> Result<T>) -> Result<T> {
+        REMAINING.set(number);
+        let result = writes();
+        REMAINING.set(0);
+        result
+    }
+
+    pub(in crate::agentd) fn published(path: &Path) -> Result<()> {
+        let remaining = REMAINING.get();
+        if remaining == 0 {
+            return Ok(());
+        }
+        REMAINING.set(remaining - 1);
+        if remaining == 1 {
+            return Err(HandoffError::Uncertain(format!(
+                "fixture stopped after publishing {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
 pub(super) mod work;
 
 pub(super) fn startup_roots(desktop: &Path, agent: &Path) -> Result<(PathBuf, PathBuf), String> {

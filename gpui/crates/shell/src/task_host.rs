@@ -92,6 +92,7 @@ pub(crate) type TerminalSpecHook =
 mod agent;
 #[path = "task_host_mirror.rs"]
 mod mirror;
+pub(crate) use mirror::{RECONNECT_AGENT, actions_offline};
 #[path = "task_host_preview.rs"]
 mod preview_child;
 

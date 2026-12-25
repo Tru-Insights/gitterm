@@ -826,6 +826,30 @@ impl Shell {
         subscriptions.push(cx.observe_global_in::<local_agent::Access>(
             window,
             |shell, window, cx| {
+                let offline = task_host::actions_offline(cx);
+                if shell.usage_open {
+                    shell
+                        .usage_page
+                        .update(cx, |page, cx| page.set_pin_offline(offline, cx));
+                } else if let Some(id) = shell.active_workspace(cx) {
+                    let regions = &shell.workspace(id).store.regions;
+                    if !regions.sidebar_collapsed {
+                        match regions.sidebar_mode {
+                            SidebarMode::Find => {
+                                if let Some(views) = shell.find_views.get(&shell.find_owner(cx)) {
+                                    views.sidebar.update(cx, |_, cx| cx.notify());
+                                }
+                            }
+                            SidebarMode::Work => {
+                                if let Some(view) = shell.work_sidebars.get(&id) {
+                                    view.update(cx, |_, cx| cx.notify());
+                                }
+                            }
+                            SidebarMode::Tasks => shell.chrome.redraw_task_rail(cx),
+                            _ => {}
+                        }
+                    }
+                }
                 if shell.live_chat_enabled(cx)
                     && cx
                         .try_global::<local_agent::Access>()
@@ -5961,6 +5985,7 @@ impl Shell {
     fn sync_usage(&self, cx: &mut Context<Self>) {
         self.usage_page.update(cx, |page, cx| {
             let mut input = self.usage_input.clone();
+            input.pin_offline = task_host::actions_offline(cx);
             input.now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -5995,6 +6020,9 @@ impl Shell {
             content.sync_covers(window, cx);
         });
         if self.usage_open {
+            let offline = task_host::actions_offline(cx);
+            self.usage_page
+                .update(cx, |page, cx| page.set_pin_offline(offline, cx));
             self.refresh_usage_limits(cx);
             self.request_usage_scan(cx);
             self.focus.focus(window, cx);
@@ -6053,6 +6081,7 @@ impl Shell {
             Ok(link) => link,
             Err(error) => {
                 self.usage_input.pin_error = Some(format!("Could not save routing pin: {error}"));
+                self.sync_usage(cx);
                 return;
             }
         };
@@ -6833,57 +6862,66 @@ pub fn run(
             open(None, cx);
             return;
         };
-        // Stage 4: a build that does not name every active handoff mounts
-        // nothing Live, even with the agent down.
-        if let Some(refusal) = live_catalog_startup::live_agent_root()
-            .and_then(|root| live_catalog_startup::floor_refusal(&root))
-        {
-            if live_requested {
-                startup_failure::show(cx, &refusal);
-            } else {
-                open(None, cx);
-            }
-            return;
-        }
-        let result = live_catalog_startup::connect_window(
-            cx,
-            {
-                let source = source.clone();
-                move || match live_catalog_startup::open(&source) {
-                    Ok(prepared) => {
-                        LiveStartup::prepare(&source, prepared, &stage4_live::KeychainVault)
-                            .map(|prepared| prepared.map_err(StartupWait::Settings))
-                    }
-                    Err(waiting) => Ok(Err(StartupWait::Catalog(waiting))),
-                }
-            },
-            move |prepared, cx| match prepared {
-                Ok(Ok(ready)) => open(Some(ready), cx),
-                Ok(Err(_)) if !live_requested => open(None, cx),
-                Ok(Err(StartupWait::Catalog(waiting))) => {
-                    if let Err(error) = live_catalog_startup::show_window(source, waiting, cx) {
-                        startup_failure::show(cx, &format!("{error:#}"));
-                    }
-                }
-                Ok(Err(StartupWait::Settings(stage4_live::ConnectError::UpdateApp(message)))) => {
-                    startup_failure::show(cx, &message)
-                }
-                Ok(Err(StartupWait::Settings(error))) => {
-                    if let Err(error) = stage4_live::show_window(source, error, cx) {
-                        startup_failure::show(cx, &format!("{error:#}"));
-                    }
-                }
-                Err(error) => startup_failure::show(cx, &format!("{error:#}")),
-            },
-        );
-        if let Err(error) = result {
-            startup_failure::show(cx, &format!("Connect to workspace catalog: {error:#}"));
-        }
+        start_from_catalog(source, live_requested, open, cx);
     });
     if let Some(shutdown) = lifetime.take() {
         shutdown.finish()?;
     }
     Ok(())
+}
+
+fn start_from_catalog(
+    source: std::path::PathBuf,
+    live_requested: bool,
+    open: impl FnOnce(Option<LiveStartup>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    // Stage 4: a build that does not name every active handoff mounts
+    // nothing Live, even with the agent down.
+    if let Some(refusal) = live_catalog_startup::live_agent_root()
+        .and_then(|root| live_catalog_startup::floor_refusal(&root))
+    {
+        if live_requested {
+            startup_failure::show(cx, &refusal);
+        } else {
+            open(None, cx);
+        }
+        return;
+    }
+    let result = live_catalog_startup::connect_window(
+        cx,
+        {
+            let source = source.clone();
+            move || match live_catalog_startup::open(&source) {
+                Ok(prepared) => {
+                    LiveStartup::prepare(&source, prepared, &stage4_live::KeychainVault)
+                        .map(|prepared| prepared.map_err(StartupWait::Settings))
+                }
+                Err(waiting) => Ok(Err(StartupWait::Catalog(waiting))),
+            }
+        },
+        move |prepared, cx| match prepared {
+            Ok(Ok(ready)) => open(Some(ready), cx),
+            Ok(Err(_)) if !live_requested => open(None, cx),
+            Ok(Err(StartupWait::Catalog(waiting))) => {
+                if let Err(error) = live_catalog_startup::show_window(source, waiting, cx) {
+                    startup_failure::show(cx, &format!("{error:#}"));
+                }
+            }
+            Ok(Err(StartupWait::Settings(stage4_live::ConnectError::UpdateApp(message)))) => {
+                startup_failure::show(cx, &message)
+            }
+            Ok(Err(StartupWait::Settings(error))) => {
+                if let Err(error) = stage4_live::show_window(source, error, cx) {
+                    startup_failure::show(cx, &format!("{error:#}"));
+                }
+            }
+            Err(error) => startup_failure::show(cx, &format!("{error:#}")),
+        },
+    );
+    if let Err(error) = result {
+        startup_failure::show(cx, &format!("Connect to workspace catalog: {error:#}"));
+    }
 }
 
 fn open_shell(
