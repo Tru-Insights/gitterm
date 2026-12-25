@@ -94,10 +94,20 @@ pub enum SettingChange {
     Mode(String),
 }
 
+/// Host-computed checkout for a session, with the host's display label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutContext {
+    pub checkout: Option<std::path::PathBuf>,
+    pub branch: Option<String>,
+    pub label: Option<String>,
+}
+
 /// One normalized event from a harness session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum HarnessEvent {
+    /// Desktop transport metadata, consumed before updating the chat history.
+    CheckoutContext(CheckoutContext),
     /// The harness answered the handshake and accepts input. `session_id`
     /// is known here only when resuming; a fresh session learns its id on
     /// the first `TurnStarted`.

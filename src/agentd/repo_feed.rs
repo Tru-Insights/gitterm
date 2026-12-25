@@ -342,7 +342,12 @@ impl Repo for RepoService {
             let mut initial = true;
             loop {
                 if *subscription.updates.borrow_and_update() == u64::MAX {
-                    return Err(Status::unavailable("Repo checkout collection stopped"));
+                    let mut status = Status::unavailable("Repo checkout disappeared or moved");
+                    status.metadata_mut().insert(
+                        gitterm_core::remote::repo::CHECKOUT_MOVED,
+                        "true".parse().unwrap(),
+                    );
+                    return Err(status);
                 }
                 if let Some(next) = subscription.next(cursor.as_ref(), initial) {
                     let fields = subscription.output_fields();
@@ -452,9 +457,18 @@ impl Repo for RepoService {
         let scope = self
             .admit(request.workspace_uid, request.checkout, &access.principal)
             .await?;
-        let branches =
-            job(move || wire::branches(scope.repo()?).map_err(Status::failed_precondition)).await?;
-        Ok(Response::new(pb::RepoListBranchesResponse { branches }))
+        let response = job(move || {
+            let root = scope.repo()?;
+            let branches = wire::branches(root).map_err(Status::failed_precondition)?;
+            let head = branches
+                .iter()
+                .find(|row| row.current)
+                .map(|row| row.head.clone())
+                .or_else(|| gitterm_core::delegations::current_head(root).ok());
+            Ok(pb::RepoListBranchesResponse { branches, head })
+        })
+        .await?;
+        Ok(Response::new(response))
     }
 
     type WatchBranchesStream = Stream<pb::RepoBranchesEvent>;

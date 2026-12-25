@@ -475,6 +475,7 @@ pub(super) async fn action(
         Action::ArchiveTask(action) => super::task_panel::archive(exec, action.task_id)?,
         Action::CancelTaskQueue(action) => super::task_panel::cancel_queue(exec, action.task_id)?,
         Action::CleanupTaskWorktree(_)
+        | Action::InspectTaskWorktree(_)
         | Action::PublishTask(_)
         | Action::ReleaseWorkerFolder(_) => {
             return Err("Worktree actions require the background runner".into())

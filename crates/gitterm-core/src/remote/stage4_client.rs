@@ -448,6 +448,24 @@ impl Stage4Session {
         super::client::RemoteAgentBackend::enrolled(config, self.clone(), false)
     }
 
+    pub fn repo_scope(
+        &self,
+        workspace_uid: String,
+        remote_id: Option<String>,
+    ) -> super::repo::Scope {
+        let relay = remote_id.is_some();
+        let config = super::client::RemoteAgentClientConfig {
+            remote_id: remote_id.unwrap_or_default(),
+            name: String::new(),
+            endpoint: String::new(),
+            token_ref: String::new(),
+        };
+        super::repo::Scope {
+            backend: super::client::RemoteAgentBackend::enrolled(config, self.clone(), relay),
+            workspace_uid,
+        }
+    }
+
     pub async fn connections(&self) -> Result<pb::ConnectionsSnapshot, Stage4Error> {
         Ok(
             pb::connections_client::ConnectionsClient::new(self.channel.clone())

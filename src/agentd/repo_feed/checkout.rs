@@ -41,6 +41,8 @@ pub(in crate::agentd) struct Feeds {
     pub collects: AtomicU64,
     #[cfg(test)]
     pub before_worktree_git: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub after_status_git: Mutex<Option<watch::Sender<Instant>>>,
 }
 
 #[derive(Default)]
@@ -216,6 +218,8 @@ impl Feeds {
             collects: AtomicU64::new(0),
             #[cfg(test)]
             before_worktree_git: Mutex::new(None),
+            #[cfg(test)]
+            after_status_git: Mutex::new(None),
         }
     }
 
@@ -556,7 +560,10 @@ fn status_schedule(
 }
 
 async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
-    let mut reducer = GitStatusState::new(String::new(), true, Instant::now().into_std());
+    let now = Instant::now().into_std();
+    let mut reducer = GitStatusState::new(String::new(), true, now);
+    // Opening a checkout collects immediately even when the sidebar is closed.
+    reducer.reduce(StatusEvent::Wake, now);
     let mut worktrees_collected = None;
     let mut sweeps = JoinSet::new();
     loop {
@@ -599,6 +606,8 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
             let git = registry.git.clone();
             #[cfg(test)]
             registry.collects.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            let after_status_git = registry.after_status_git.lock().unwrap().clone();
             let was_non_repo = previous
                 .as_ref()
                 .is_some_and(|prev| !prev.status.is_git_repo);
@@ -611,6 +620,10 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
                     Ok(status) => status,
                     Err(error) => return Err((false, error)),
                 };
+                #[cfg(test)]
+                if let Some(finished) = after_status_git {
+                    finished.send_replace(Instant::now());
+                }
                 reducer.reduce(
                     StatusEvent::Completed(GitStatusSnapshot {
                         tab_id: 0,

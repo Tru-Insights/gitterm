@@ -3973,6 +3973,7 @@ mod tests {
                 phone_json: None,
                 settings: None,
                 plan_exit: false,
+                checkout: None,
             },
             true,
         );

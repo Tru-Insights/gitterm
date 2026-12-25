@@ -995,6 +995,19 @@ impl IcedCatalog {
             .get(&session)
             .copied()
     }
+    pub(crate) fn tab_checkout_name(
+        &self,
+        workspace: WorkspaceId,
+        session: SessionId,
+    ) -> Option<&str> {
+        let tab = self
+            .get(workspace)?
+            .tabs
+            .get(self.tab_index(workspace, session)?)?;
+        Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir))
+            .file_name()?
+            .to_str()
+    }
     pub(crate) fn transfer_tab(
         &mut self,
         workspace: WorkspaceId,
@@ -3844,7 +3857,6 @@ mod folder_parity_tests {
 }
 
 pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], cx: &mut gpui::App) {
-    crate::task_host::chat_index_loaded(index, cx);
     let Some(desktop) = cx.try_global::<LiveWorkspaces>().cloned() else {
         return;
     };
@@ -3940,11 +3952,11 @@ pub(crate) fn sync_index_repos(
             .filter_map(|task| task.repository.common_dir.parent().map(Path::to_path_buf))
             .collect::<Vec<_>>();
         let delegated = repos::delegation_targets(&work, tasks.delegations(), tasks.tasks());
-        let dirs = repos::fold_worktrees(
-            repos::auto_repo_candidates(&work, &workers, &task_worktrees, &delegated)
+        let dirs =
+            repos::auto_repo_candidates_from_facts(&work, &workers, &task_worktrees, &delegated)
                 .into_iter()
-                .filter(|dir| dir.is_dir()),
-        );
+                .filter(|dir| dir.is_dir())
+                .collect::<Vec<_>>();
         let canonical = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         let listed = workspace
             .repos
@@ -4051,12 +4063,15 @@ mod runtime_identity_tests {
         let before = IcedCatalog::from_document(path, file.clone());
         let workspace = before.active.unwrap();
         let tabs = before.tab_ids(workspace).to_vec();
+        assert_eq!(before.tab_checkout_name(workspace, tabs[0]), Some("work"));
         file.workspaces[0].name = "After".into();
         file.workspaces[0].tabs[0].dir = "/fixture/work/nested".into();
+        file.workspaces[0].tabs[0].repo_dir = Some("/fixture/checkout".into());
         let next = IcedCatalog::from_document_after(path, file, Some(&before), None);
         assert_eq!(next.active, Some(workspace));
         assert_eq!(next.tab_ids(workspace), tabs);
         assert_eq!(next.get(workspace).unwrap().name, "After");
+        assert_eq!(next.tab_checkout_name(workspace, tabs[0]), Some("checkout"));
     }
 
     #[test]

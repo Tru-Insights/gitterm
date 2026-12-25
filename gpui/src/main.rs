@@ -145,7 +145,7 @@ fn run() -> Result<(), String> {
         }
         launch::Launch::Terminal => macos::run(gitterm_gpui_shell::standalone_terminal(mode)?),
         launch::Launch::Review(args) => gitterm_gpui_review::run_fixture(args),
-        launch::Launch::ReviewRepo(path) => gitterm_gpui_review::run_repo(path),
+        launch::Launch::ReviewRepo(path) => gitterm_gpui_shell::standalone_repo_review(mode, path)?,
         launch::Launch::Shell { folders, sample } => {
             gitterm_gpui_shell::run(mode, folders, sample, detect_catalog)
                 .map_err(|error| format!("{error:#}"))?;

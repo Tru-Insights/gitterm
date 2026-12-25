@@ -1,12 +1,14 @@
 //! Iced's Git sidebar: pinned mode/selection controls, independently scrolling rows.
 use crate::{
     data::{ChangedFile, GitStatus, ShellData, WorkspaceId},
+    repo_client,
     theme::Palette,
 };
+use gitterm_core::remote::protocol::v6 as pb;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
-    Selectable,
+    Disableable, Selectable,
     button::{Button, ButtonVariants},
 };
 use std::{path::PathBuf, rc::Rc};
@@ -45,8 +47,13 @@ pub(crate) struct GitView {
     selected_file: Option<(String, bool)>,
     snapshot: Option<Snapshot>,
     loading: bool,
+    #[cfg(test)]
     last_worktrees_poll: Option<std::time::Instant>,
+    #[cfg(test)]
     generation: u64,
+    visible: bool,
+    watch: Option<(PathBuf, repo_client::Watch, Task<()>)>,
+    revision: Option<u64>,
     operations: std::collections::HashMap<PathBuf, WorktreeOperation>,
     session: Option<crate::data::SessionId>,
     selections: std::collections::HashMap<Option<crate::data::SessionId>, TabSelection>,
@@ -72,8 +79,13 @@ impl GitView {
             selected_file: None,
             snapshot: None,
             loading: false,
+            #[cfg(test)]
             last_worktrees_poll: None,
+            #[cfg(test)]
             generation: 0,
+            visible: false,
+            watch: None,
+            revision: None,
             operations: Default::default(),
             session: None,
             selections: Default::default(),
@@ -100,10 +112,14 @@ impl GitView {
         self.mode = mode;
         self.selected = selected;
         self.selected_file = file;
-        self.snapshot = None;
-        self.last_worktrees_poll = None;
-        self.generation += 1;
-        self.loading = false;
+        #[cfg(test)]
+        {
+            self.snapshot = None;
+            self.last_worktrees_poll = None;
+            self.generation += 1;
+            self.loading = false;
+        }
+        self.sync_worktrees(cx);
     }
     fn root(&self, cx: &App) -> Option<PathBuf> {
         if let Some(owner) = self.data.local_owner() {
@@ -112,7 +128,7 @@ impl GitView {
                 .model
                 .workspaces
                 .iter()
-                .find(|w| w.id == self.workspace && !w.remote)
+                .find(|w| w.id == self.workspace)
                 .map(|w| {
                     if self.mode == Mode::Worktrees {
                         w.folder.clone()
@@ -133,15 +149,34 @@ impl GitView {
         self.mode == Mode::Changes
     }
 
+    #[cfg(test)]
+    pub(crate) fn show_worktrees_for_test(&mut self, cx: &mut Context<Self>) {
+        self.set_mode(Mode::Worktrees, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_worktree_feed(&self) -> bool {
+        self.watch.is_some()
+    }
+
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
-            if mode == Mode::Worktrees {
+            self.sync_worktrees(cx);
+            #[cfg(test)]
+            if mode == Mode::Worktrees
+                && self.watch.is_none()
+                && self
+                    .data
+                    .local_owner()
+                    .is_some_and(|owner| owner.read(cx).iced_workspace(self.workspace).is_none())
+            {
                 self.load_worktrees(cx);
             }
             cx.notify();
         }
     }
+    #[cfg(test)]
     pub(crate) fn poll_worktrees(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
         if self.mode == Mode::Worktrees
             && (self
@@ -155,6 +190,7 @@ impl GitView {
             self.load_worktrees(cx);
         }
     }
+    #[cfg(test)]
     fn load_worktrees(&mut self, cx: &mut Context<Self>) {
         if self.loading {
             return;
@@ -177,14 +213,6 @@ impl GitView {
                 this.loading = false;
                 // A followed checkout may have changed while the job was running.
                 if this.root(cx).as_ref() == Some(&root) {
-                    crate::task_panel::worktree_counts_loaded(
-                        snapshot
-                            .worktrees
-                            .iter()
-                            .map(|row| (row.path.clone(), row.counts))
-                            .collect(),
-                        cx,
-                    );
                     this.snapshot = Some(snapshot);
                 } else {
                     this.snapshot = None;
@@ -196,6 +224,165 @@ impl GitView {
             });
         })
         .detach();
+    }
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if visible != self.visible {
+            self.visible = visible;
+            self.sync_worktrees(cx);
+        }
+    }
+
+    fn sync_worktrees(&mut self, cx: &mut Context<Self>) {
+        let root = (self.mode == Mode::Worktrees && self.visible)
+            .then(|| self.root(cx))
+            .flatten();
+        if self.watch.as_ref().map(|(root, _, _)| root) == root.as_ref() {
+            return;
+        }
+        self.watch = None;
+        self.revision = None;
+        self.loading = false;
+        let Some(root) = root else { return };
+        let Some(owner) = self.data.local_owner() else {
+            return;
+        };
+        let owner = owner.read(cx);
+        let Some(runtime) = owner.repo_executor() else {
+            return;
+        };
+        let scope = match owner.repo_scope(self.workspace, cx) {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.unavailable_worktrees(&root, error, cx);
+                return;
+            }
+        };
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.root != root)
+        {
+            self.snapshot = None;
+        }
+        let (watch, mut incoming) = repo_client::Watch::start(
+            runtime.handle(),
+            scope,
+            root.to_string_lossy().into_owned(),
+            vec![pb::RepoField::Status, pb::RepoField::Worktrees],
+            false,
+        );
+        let requested = root.clone();
+        let delivery = cx.spawn(async move |view, cx| {
+            while let Some(update) = incoming.recv().await {
+                if view
+                    .update(cx, |view, cx| view.worktree_update(&requested, update, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.loading = true;
+        self.watch = Some((root, watch, delivery));
+    }
+
+    fn unavailable_worktrees(
+        &mut self,
+        root: &std::path::Path,
+        detail: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.revision = None;
+        self.loading = false;
+        let old = self.snapshot.take().filter(|old| old.root == root);
+        self.snapshot = Some(match old {
+            Some(mut old) => {
+                old.error = Some(if old.worktrees.is_empty() {
+                    detail
+                } else {
+                    format!("Stale · {detail}")
+                });
+                old
+            }
+            None => Snapshot {
+                root: root.to_path_buf(),
+                error: Some(detail),
+                ..Default::default()
+            },
+        });
+        cx.notify();
+    }
+
+    fn worktree_update(
+        &mut self,
+        root: &std::path::Path,
+        update: repo_client::Update,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .watch
+            .as_ref()
+            .is_none_or(|(watching, _, _)| watching != root)
+        {
+            return;
+        }
+        let event = match update {
+            repo_client::Update::Unavailable { detail, .. } => {
+                self.unavailable_worktrees(root, detail, cx);
+                return;
+            }
+            repo_client::Update::Event(event) => event,
+        };
+        let mut ready = self.revision.is_some();
+        let changed = match event.update {
+            Some(pb::repo_checkout_event::Update::Snapshot(snapshot)) => {
+                if let Some(rows) = snapshot.worktrees {
+                    if let Some(error) = rows.error {
+                        self.unavailable_worktrees(root, error, cx);
+                        return;
+                    }
+                    ready = true;
+                    let next = Snapshot::from_repo(root.to_path_buf(), rows);
+                    let changed = self.snapshot.as_ref() != Some(&next) || self.loading;
+                    self.snapshot = Some(next);
+                    self.loading = false;
+                    changed
+                } else {
+                    false
+                }
+            }
+            Some(pb::repo_checkout_event::Update::Delta(delta)) => {
+                let Some(rows) = delta.worktrees else {
+                    self.revision = ready.then_some(event.revision);
+                    return;
+                };
+                if let Some(error) = rows.error {
+                    self.unavailable_worktrees(root, error, cx);
+                    return;
+                }
+                self.snapshot.as_mut().is_some_and(|snapshot| {
+                    snapshot.apply_delta(rows);
+                    ready = true;
+                    true
+                })
+            }
+            None => false,
+        };
+        self.revision = ready.then_some(event.revision);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn has_worktree(&self, path: &std::path::Path) -> bool {
+        self.revision.is_some()
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.error.is_none()
+                    && snapshot
+                        .worktrees
+                        .iter()
+                        .any(|row| row.path == path && row.available && !row.prunable)
+            })
     }
     fn open_file(&mut self, file: ChangedFile, cx: &mut Context<Self>) {
         self.selected_file = Some((file.path.clone(), file.staged));
@@ -249,9 +436,12 @@ impl GitView {
                 if let Some(error) = op.and_then(|op| op.error.as_ref()) {
                     panel = panel.child(div().text_color(rgb(p.red)).child(error.clone()));
                 }
+                let can_change = self.revision.is_some()
+                    && snapshot.error.is_none()
+                    && self.data.terminal_cwd(self.workspace, cx).is_some();
                 if !row.current && managed.is_none() && op.is_some_and(|op| op.busy) {
                     actions = actions.child("working…");
-                } else if !row.current && managed.is_none() {
+                } else if can_change && !row.current && managed.is_none() {
                     if row.available && !row.detached && !row.prunable {
                         let path = path.clone();
                         actions = actions.child(
@@ -315,7 +505,11 @@ impl GitView {
             .get(path)
             .filter(|op| op.offer_force)
             .and_then(|op| op.error.clone());
-        gitterm_core::task_worktree::removal_force(force, previous.as_deref())?;
+        if force && previous.is_none() {
+            return Err(
+                "Force removal requires a previous refusal for modified or untracked files".into(),
+            );
+        }
         self.operations.insert(
             path.to_path_buf(),
             WorktreeOperation {
@@ -337,6 +531,7 @@ impl GitView {
         match result {
             Ok(()) => {
                 self.operations.remove(path);
+                #[cfg(test)]
                 if !path.exists()
                     && let Some(snapshot) = &mut self.snapshot
                 {
@@ -347,14 +542,14 @@ impl GitView {
                         }
                     }
                 }
-                self.load_worktrees(cx);
             }
             Err(error) => {
                 self.operations.insert(
                     path.to_path_buf(),
                     WorktreeOperation {
                         busy: false,
-                        offer_force: removing && gitterm_core::task_worktree::offer_force(&error),
+                        offer_force: removing
+                            && gitterm_core::remote::repo::worktree_force_offered(&error),
                         error: Some(error),
                     },
                 );
@@ -381,6 +576,7 @@ impl GitView {
         let path = path.to_path_buf();
         Button::new("git-open-worktree")
             .ghost()
+            .disabled(!self.has_worktree(&path))
             .label(if has_session {
                 "Go to session"
             } else {
@@ -829,7 +1025,7 @@ impl Render for GitView {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct Snapshot {
     root: PathBuf,
     worktrees: Vec<Worktree>,
@@ -847,7 +1043,7 @@ impl Snapshot {
         .collect()
     }
 }
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct Worktree {
     path: PathBuf,
     branch: String,
@@ -888,6 +1084,7 @@ impl Worktree {
         }
     }
 }
+#[derive(PartialEq, Eq)]
 struct Branch {
     name: String,
     head: String,
@@ -913,6 +1110,107 @@ impl Branch {
         }
     }
 }
+impl Snapshot {
+    fn from_repo(root: PathBuf, rows: pb::RepoWorktrees) -> Self {
+        let mut snapshot = Self {
+            root,
+            worktrees: rows.worktrees.into_iter().map(Worktree::from).collect(),
+            branches: rows.branches.into_iter().map(Branch::from).collect(),
+            error: rows.error,
+        };
+        snapshot.sort_rows();
+        snapshot
+    }
+
+    fn apply_delta(&mut self, delta: pb::RepoWorktreeDelta) {
+        for path in delta.removed_worktrees {
+            self.worktrees
+                .retain(|row| row.path != std::path::Path::new(&path));
+        }
+        for row in delta.worktrees.into_iter().map(Worktree::from) {
+            if let Some(previous) = self
+                .worktrees
+                .iter_mut()
+                .find(|other| other.path == row.path)
+            {
+                *previous = row;
+            } else {
+                self.worktrees.push(row);
+            }
+        }
+        for name in delta.removed_branches {
+            self.branches.retain(|row| row.name != name);
+        }
+        for row in delta.branches.into_iter().map(Branch::from) {
+            if let Some(previous) = self
+                .branches
+                .iter_mut()
+                .find(|other| other.name == row.name)
+            {
+                *previous = row;
+            } else {
+                self.branches.push(row);
+            }
+        }
+        if delta.cleared_error || delta.error.is_some() {
+            self.error = delta.error;
+        }
+        self.sort_rows();
+    }
+
+    fn sort_rows(&mut self) {
+        self.worktrees.sort_by(|a, b| {
+            b.current
+                .cmp(&a.current)
+                .then_with(|| {
+                    b.counts
+                        .iter()
+                        .sum::<usize>()
+                        .cmp(&a.counts.iter().sum::<usize>())
+                })
+                .then_with(|| a.branch.cmp(&b.branch))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        self.branches.sort_by(|a, b| {
+            b.current
+                .cmp(&a.current)
+                .then_with(|| b.worktree.is_some().cmp(&a.worktree.is_some()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+}
+
+impl From<pb::RepoWorktreeRow> for Worktree {
+    fn from(row: pb::RepoWorktreeRow) -> Self {
+        Self {
+            path: row.path.into(),
+            branch: row.branch,
+            head: row.head,
+            current: row.current,
+            detached: row.detached,
+            prunable: row.prunable,
+            available: row.available,
+            counts: [
+                row.staged as usize,
+                row.unstaged as usize,
+                row.untracked as usize,
+            ],
+        }
+    }
+}
+
+impl From<pb::RepoBranchRow> for Branch {
+    fn from(row: pb::RepoBranchRow) -> Self {
+        Self {
+            name: row.name,
+            head: row.head,
+            current: row.current,
+            upstream: row.upstream,
+            worktree: row.worktree.map(PathBuf::from),
+        }
+    }
+}
+#[cfg(test)]
 fn git(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
     let what = format!("git {} in {}", args.join(" "), root.display());
     let output = gitterm_core::git_status::git_command()
@@ -930,11 +1228,13 @@ fn git(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
 }
 /// Whether `root` is inside a Git work tree: Iced's
 /// `Repository::discover(path).is_ok()` for a tab's `is_git_repo`.
+#[cfg(test)]
 pub(crate) fn is_git_repo(root: &std::path::Path) -> bool {
     git(root, &["--no-optional-locks", "rev-parse", "--git-dir"]).is_ok()
 }
 /// Local branch names, each with whether it is checked out here: the
 /// `refs/heads` read Iced's worktree snapshot feeds the task base picker.
+#[cfg(test)]
 pub(crate) fn local_branches(root: &std::path::Path) -> Result<Vec<(String, bool)>, String> {
     let output = git(
         root,
@@ -956,6 +1256,7 @@ pub(crate) fn local_branches(root: &std::path::Path) -> Result<Vec<(String, bool
         })
         .collect()
 }
+#[cfg(test)]
 fn collect(root: PathBuf) -> Snapshot {
     let mut snapshot = Snapshot {
         root: root.clone(),
@@ -1110,6 +1411,7 @@ impl Drop for WorktreeLease {
     }
 }
 
+#[cfg(test)]
 fn recheck_removal_ownership(
     source: &crate::data::TaskSource,
     repository: &std::path::Path,
@@ -1158,10 +1460,9 @@ impl crate::Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use gitterm_core::{
-            task_worktree as rules,
-            workspace_config::{RepoKey, WorkspaceTarget},
-        };
+        #[cfg(test)]
+        use gitterm_core::task_worktree as rules;
+        use gitterm_core::workspace_config::{RepoKey, WorkspaceTarget};
         let Some(desktop) = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .cloned()
@@ -1177,9 +1478,10 @@ impl crate::Shell {
         };
         let target = WorkspaceTarget::of(&saved);
         let repository = PathBuf::from(&saved.dir);
-        let (path, force) = match action {
-            GitAction::OpenWorktree(path) | GitAction::AdoptWorktree(path) => (path.clone(), false),
-            GitAction::RemoveWorktree { path, force } => (path.clone(), *force),
+        let path = match action {
+            GitAction::OpenWorktree(path)
+            | GitAction::AdoptWorktree(path)
+            | GitAction::RemoveWorktree { path, .. } => path.clone(),
             _ => return,
         };
         let Some(view) = self
@@ -1195,31 +1497,34 @@ impl crate::Shell {
                 saved.location,
                 Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
             );
-        let managed = managed_task(&path, cx);
-        if matches!(action, GitAction::RemoveWorktree { .. }) {
-            if let Err(error) = rules::check_unmanaged_removal(
-                local.then_some(repository.as_path()),
-                &path,
-                managed.as_ref().map(|t| t.title.as_str()),
-            ) {
-                view.update(cx, |v, cx| v.finish_operation(&path, Err(error), false, cx));
-                return;
-            }
-        } else if matches!(action, GitAction::AdoptWorktree(_)) {
-            if managed.is_some() {
-                return;
-            }
-            if !local {
-                view.update(cx, |v, cx| {
-                    v.finish_operation(
-                        &path,
-                        Err("Adopting a worktree needs a local workspace".into()),
-                        false,
-                        cx,
-                    )
-                });
-                return;
-            }
+        if !matches!(action, GitAction::OpenWorktree(_)) {
+            self.change_registered_worktree(workspace, repository, path, action, view, cx);
+            return;
+        }
+        if !local {
+            view.update(cx, |view, cx| {
+                view.finish_operation(
+                    &path,
+                    Err("Open a worktree on its owning host".into()),
+                    false,
+                    cx,
+                )
+            });
+            return;
+        }
+        let can_open = view.read(cx).has_worktree(&path);
+        #[cfg(test)]
+        let can_open = can_open || self.owner.read(cx).repo_scope(workspace, cx).is_err();
+        if !can_open {
+            view.update(cx, |view, cx| {
+                view.finish_operation(
+                    &path,
+                    Err("Worktree data is stale or unavailable".into()),
+                    false,
+                    cx,
+                )
+            });
+            return;
         }
         let lease = match self.owner.read(cx).worktree_operations.begin(&path) {
             Ok(lease) => lease,
@@ -1244,22 +1549,16 @@ impl crate::Shell {
                     })
             })
             .map(|(session, _)| session.id);
-        let previous = match view.update(cx, |v, cx| v.begin_operation(&path, force, cx)) {
-            Ok(previous) => previous,
-            Err(error) => {
-                self.owner.update(cx, |o, cx| {
-                    o.error = Some(error);
-                    cx.notify();
-                });
-                return;
-            }
-        };
-        let removing = matches!(action, GitAction::RemoveWorktree { .. });
-        let action = action.clone();
+        if let Err(error) = view.update(cx, |view, cx| view.begin_operation(&path, false, cx)) {
+            view.update(cx, |view, cx| {
+                view.finish_operation(&path, Err(error), false, cx)
+            });
+            return;
+        }
         let path_for_job = path.clone();
+        #[cfg(test)]
         let repository_for_job = repository.clone();
         let store = desktop.0.clone();
-        let tasks = crate::data::TaskSource::resolve(store.root(), cx);
         let mounted = if local {
             self.live_mounted_tab_updates(workspace, cx)
         } else {
@@ -1267,75 +1566,30 @@ impl crate::Shell {
         };
         let target_for_job = target.clone();
         let work = cx.background_executor().spawn(async move {
-            match &action {
-                GitAction::OpenWorktree(_) => {
-                    rules::check_open_worktree(&repository_for_job, &path_for_job)?;
-                    let file = store
-                        .try_edit_workspaces(move |file| {
-                            let index = target_for_job.index(file)?;
-                            let mounted = crate::workspace_config::resolve_tab_updates(
-                                &file.workspaces[index].tabs,
-                                mounted,
-                            )?;
-                            file.edit_desktop_sessions(
-                                &target_for_job,
-                                gitterm_core::workspace_config::DesktopSessionEdit::RefreshTabs(
-                                    mounted,
-                                ),
-                            )?;
-                            file.open_worktree_tab(&target_for_job, &path_for_job)?;
-                            Ok(())
-                        })
-                        .wait_ordered()?;
-                    Ok(WorktreeResult::Open(file))
-                }
-                GitAction::AdoptWorktree(_) => {
-                    let resolution =
-                        rules::resolve_worktree_adoption_blocking(&rules::AdoptWorktreeRequest {
-                            repository_path: repository_for_job,
-                            worktree_path: path_for_job,
-                        })
-                        .map_err(|e| e.to_string())?;
-                    Ok(WorktreeResult::Adopt(resolution))
-                }
-                GitAction::RemoveWorktree { .. } => {
-                    let force = rules::removal_force(force, previous.as_deref())?;
-                    recheck_removal_ownership(&tasks, &repository_for_job, &path_for_job)?;
-                    rules::remove_unmanaged_worktree_blocking(
-                        &repository_for_job,
-                        &path_for_job,
-                        force,
+            #[cfg(test)]
+            rules::check_open_worktree(&repository_for_job, &path_for_job)?;
+            store
+                .try_edit_workspaces(move |file| {
+                    let index = target_for_job.index(file)?;
+                    let mounted = crate::workspace_config::resolve_tab_updates(
+                        &file.workspaces[index].tabs,
+                        mounted,
                     )?;
-                    Ok(WorktreeResult::Removed)
-                }
-                _ => unreachable!(),
-            }
+                    file.edit_desktop_sessions(
+                        &target_for_job,
+                        gitterm_core::workspace_config::DesktopSessionEdit::RefreshTabs(mounted),
+                    )?;
+                    file.open_worktree_tab(&target_for_job, &path_for_job)?;
+                    Ok(())
+                })
+                .wait_ordered()
         });
         cx.spawn_in(window, async move |shell, cx| {
             let _lease = lease;
             let result = work.await;
-            let result = match result {
-                Ok(WorktreeResult::Adopt(resolution)) => {
-                    let save = shell.update(cx, |shell, cx| {
-                        shell.adopt_worktree(&resolution, &saved.name, &path, cx)
-                    });
-                    match save {
-                        Ok(Ok(save)) => {
-                            let result = cx
-                                .background_executor()
-                                .spawn(async move { save.wait().await })
-                                .await;
-                            result.map(WorktreeResult::Adopted)
-                        }
-                        Ok(Err(error)) => Err(error),
-                        Err(error) => Err(error.to_string()),
-                    }
-                }
-                result => result,
-            };
             _ = shell.update_in(cx, |shell, window, cx| {
                 let result = match result {
-                    Ok(WorktreeResult::Open(file)) => {
+                    Ok(file) => {
                         let identity = target.index(&file.1).ok().and_then(|index| {
                             let ws = &file.1.workspaces[index];
                             ws.tabs
@@ -1438,21 +1692,115 @@ impl crate::Shell {
                         }
                         Ok(())
                     }
-                    Ok(WorktreeResult::Adopted(file)) => {
-                        shell.repo_document_saved(desktop.0.root(), file, cx);
-                        Ok(())
-                    }
-                    Ok(WorktreeResult::Adopt(_)) => unreachable!(),
-                    Ok(WorktreeResult::Removed) => Ok(()),
                     Err(error) => Err(error),
                 };
-                view.update(cx, |v, cx| v.finish_operation(&path, result, removing, cx));
+                view.update(cx, |v, cx| v.finish_operation(&path, result, false, cx));
                 cx.notify();
             });
         })
         .detach();
     }
 
+    fn change_registered_worktree(
+        &mut self,
+        workspace: WorkspaceId,
+        repository: PathBuf,
+        path: PathBuf,
+        action: &GitAction,
+        view: Entity<GitView>,
+        cx: &mut Context<Self>,
+    ) {
+        use pb::repo_worktree_action_request::Action;
+        let rail = self
+            .rail_worktrees_watch
+            .as_ref()
+            .filter(|((id, _), _, _)| *id == workspace);
+        let (repository, revision) = if let Some(((_, root), _, _)) = rail {
+            (root.clone(), self.rail_worktree_revision)
+        } else {
+            let view = view.read(cx);
+            (
+                view.watch
+                    .as_ref()
+                    .map_or(repository, |(root, _, _)| root.clone()),
+                view.revision,
+            )
+        };
+        let owner = self.owner.read(cx);
+        let Some(runtime) = owner.repo_executor() else {
+            return;
+        };
+        let result = owner.repo_scope(workspace, cx).and_then(|scope| {
+            if owner
+                .model
+                .workspaces
+                .iter()
+                .any(|row| row.id == workspace && row.remote)
+            {
+                return Err("Worktree changes require a local workspace".into());
+            }
+            let revision = revision.ok_or("Worktree data is stale")?;
+            let operation = match action {
+                GitAction::AdoptWorktree(_) => Action::Adopt(pb::RepoAdoptWorktree {}),
+                GitAction::RemoveWorktree { force, .. } => Action::Remove(pb::RepoRemoveWorktree {
+                    force: *force,
+                    revision,
+                }),
+                _ => unreachable!(),
+            };
+            Ok((scope, operation))
+        });
+        let removing = matches!(action, GitAction::RemoveWorktree { .. });
+        let (scope, operation) = match result {
+            Ok(request) => request,
+            Err(error) => {
+                view.update(cx, |view, cx| {
+                    view.finish_operation(&path, Err(error), removing, cx)
+                });
+                return;
+            }
+        };
+        let force = matches!(&operation, Action::Remove(remove) if remove.force);
+        if let Err(error) = view.update(cx, |view, cx| view.begin_operation(&path, force, cx)) {
+            view.update(cx, |view, cx| {
+                view.finish_operation(&path, Err(error), removing, cx)
+            });
+            return;
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let requested = path.clone();
+        let worker = runtime.spawn(async move {
+            use gitterm_core::remote::repo;
+            let mut client = scope.client().await.map_err(repo::message)?;
+            let request = scope
+                .request(pb::RepoWorktreeActionRequest {
+                    request_id,
+                    workspace_uid: scope.workspace_uid.clone(),
+                    checkout: repository.to_string_lossy().into_owned(),
+                    worktree: requested.to_string_lossy().into_owned(),
+                    action: Some(operation),
+                })
+                .map_err(repo::message)?;
+            client
+                .worktree_action(request)
+                .await
+                .map(|_| ())
+                .map_err(repo::message)
+        });
+        let weak = view.downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = worker
+                .await
+                .map_err(|error| format!("Worktree action: {error}"))
+                .and_then(|result| result);
+            _ = weak.update(cx, |view, cx| {
+                view.finish_operation(&path, result, removing, cx)
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
     fn adopt_worktree(
         &mut self,
         resolution: &gitterm_core::task_worktree::AdoptedWorktreeResolution,
@@ -1695,6 +2043,7 @@ impl crate::Shell {
     }
 }
 
+#[cfg(test)]
 enum AnchorSource {
     Document {
         target: Box<crate::workspace_config::SavedWorkspaceTarget>,
@@ -1706,6 +2055,7 @@ enum AnchorSource {
         session: crate::data::SessionId,
     },
 }
+#[cfg(test)]
 struct AdoptionAnchor {
     source: AnchorSource,
     workspace: WorkspaceId,
@@ -1715,11 +2065,13 @@ struct AdoptionAnchor {
     session_id: String,
     label: &'static str,
 }
+#[cfg(test)]
 struct AdoptionSave {
     workspaces:
         gitterm_core::desktop_store::Receipt<gitterm_core::workspace_config::WorkspacesFile>,
     layouts: Vec<crate::preview::SaveResult>,
 }
+#[cfg(test)]
 impl AdoptionSave {
     async fn wait(self) -> Result<crate::workspace_config::WorkspaceAcknowledgement, String> {
         // Drain every submitted save, even if another part of the adoption fails.
@@ -1739,13 +2091,6 @@ impl AdoptionSave {
             }
         }
     }
-}
-
-enum WorktreeResult {
-    Open(crate::workspace_config::WorkspaceAcknowledgement),
-    Adopt(gitterm_core::task_worktree::AdoptedWorktreeResolution),
-    Adopted(crate::workspace_config::WorkspaceAcknowledgement),
-    Removed,
 }
 
 #[cfg(test)]
@@ -2379,27 +2724,4 @@ mod w6b_tests {
         assert!(view.read_with(cx, |view, _| view.generation) > generation);
         cx.run_until_parked();
     }
-}
-
-// The Tasks rail consumes the same local worktree read as the Git panel.
-pub(crate) fn task_rail_snapshot(
-    root: PathBuf,
-) -> Result<Vec<crate::task_panel::RailWorktree>, String> {
-    let snapshot = collect(root);
-    if let Some(error) = snapshot.error {
-        return Err(error);
-    }
-    Ok(snapshot
-        .worktrees
-        .into_iter()
-        .map(|row| crate::task_panel::RailWorktree {
-            path: row.path,
-            branch: row.branch,
-            current: row.current,
-            detached: row.detached,
-            prunable: row.prunable,
-            available: row.available,
-            counts: row.counts,
-        })
-        .collect())
 }

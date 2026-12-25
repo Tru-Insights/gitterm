@@ -7,6 +7,7 @@ use tonic::transport::Channel;
 struct Fixture {
     _temp: tempfile::TempDir,
     checkout: PathBuf,
+    address: std::net::SocketAddr,
     service: GitTermAgentService,
     server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     client: RepoClient<Channel>,
@@ -76,6 +77,7 @@ impl Fixture {
         Self {
             _temp: temp,
             checkout,
+            address,
             service,
             server,
             client,
@@ -899,6 +901,222 @@ async fn repo_feed_resumed_stream_has_a_fresh_demand_id() {
     assert!(ready.update.is_none());
     assert_ne!(ready.stream_id, snapshot.stream_id);
     test.wake(ready.stream_id).await;
+}
+
+#[tokio::test]
+async fn repo_feed_relay_reads_upstream_and_refuses_worktree_actions() {
+    use crate::agentd::{local_owner_server, stage4::rpc_tests};
+    use gitterm_core::remote::{local_owner, metadata::CONNECTION};
+    use gitterm_core::stage4;
+
+    let upstream = Fixture::new().await;
+    std::fs::write(upstream.checkout.join("upstream.txt"), "fixture").unwrap();
+    let desktop = rpc_tests::fixture_with(b"{}", true).await;
+    desktop.services.activate(None, true).await.unwrap();
+    let connection = desktop
+        .services
+        .host
+        .connections()
+        .unwrap()
+        .upsert(
+            "fixture",
+            pb::ConnectionUpsertRequest {
+                request_id: "fixture-repo-relay".into(),
+                row: Some(pb::ConnectionRow {
+                    name: "Repo upstream".into(),
+                    endpoint: format!("http://{}", upstream.address),
+                    ..Default::default()
+                }),
+                credential: Some(pb::connection_upsert_request::Credential::Token(
+                    "fixture-shared".into(),
+                )),
+            },
+        )
+        .unwrap()
+        .row
+        .unwrap()
+        .id;
+    let service = tests::workspace_test_service(
+        GitTermAgentService::new("fixture relay".into()),
+        &desktop._dir.path().join("desktop"),
+    )
+    .await;
+    let catalog = service.workspace_catalog_rpc();
+    let service = service.with_stage4_fixture(desktop.services.clone(), catalog);
+    let bound = local_owner_server::bind(desktop.services.host.root())
+        .await
+        .unwrap();
+    let address = bound.local_addr().unwrap();
+    let server = tokio::spawn(local_owner_server::serve(
+        service,
+        desktop.services.identity.clone().unwrap(),
+        Arc::new("fixture-owner".into()),
+        bound,
+    ));
+    let channel = local_owner::channel(address, "fixture-owner".into(), None)
+        .await
+        .unwrap();
+    let mut client = RepoClient::new(channel);
+    fn request<T>(message: T, proof: &str, connection: &str) -> Request<T> {
+        let mut request = rpc_tests::request(message, false, Some(proof));
+        let metadata = request.metadata_mut();
+        metadata.insert("gitterm-stage7", "v1".parse().unwrap());
+        metadata.insert(CONNECTION, connection.parse().unwrap());
+        metadata.insert(
+            stage4::STORES_HEADER,
+            stage4::stores_header_value(stage4::CLIENT_STORES)
+                .parse()
+                .unwrap(),
+        );
+        request
+    }
+    let proof = &desktop.proofs[0];
+    let mut stream = client
+        .watch_checkout(request(
+            pb::RepoWatchCheckoutRequest {
+                workspace_uid: "repo-fixture".into(),
+                checkout: upstream.checkout.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            proof,
+            &connection,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let snapshot = event(&mut stream).await;
+    let Some(pb::repo_checkout_event::Update::Snapshot(checkout)) = snapshot.update else {
+        panic!("expected upstream checkout snapshot");
+    };
+    assert_eq!(checkout.status.unwrap().untracked[0].path, "upstream.txt");
+    client
+        .set_demand(request(
+            pb::RepoSetDemandRequest {
+                stream_id: snapshot.stream_id,
+                focused: Some(true),
+                ..Default::default()
+            },
+            proof,
+            &connection,
+        ))
+        .await
+        .unwrap();
+    let error = client
+        .worktree_action(request(
+            pb::RepoWorktreeActionRequest::default(),
+            proof,
+            &connection,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert_eq!(error.message(), "service cannot be relayed");
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "isolated Repo latency benchmark"]
+async fn repo_bench() {
+    use gitterm_core::{
+        git_diff::collect_file_diff,
+        git_status::{collect_repo_status_with, StatusReadOptions},
+    };
+    use tokio::time::Instant;
+
+    let mut fixture = Fixture::new().await;
+    let files = fixture.checkout.join("files");
+    std::fs::create_dir(&files).unwrap();
+    for index in 0..3000 {
+        std::fs::write(files.join(format!("{index}.txt")), "fixture\n").unwrap();
+    }
+    let changed_path = fixture.checkout.join("changed.txt");
+    let base = "fixture line\n".repeat(1500);
+    let changed = "replacement line\n".repeat(1500);
+    std::fs::write(&changed_path, &base).unwrap();
+    git(&fixture.checkout, &["add", "."]);
+    fixture.worktrees(&[]);
+
+    let feeds = fixture.service.repo_feeds().clone();
+    let (record, collected) = tokio::sync::watch::channel(Instant::now());
+    *feeds.after_status_git.lock().unwrap() = Some(record);
+    let mut direct_status = Vec::new();
+    let mut feed_status = Vec::new();
+    let mut direct_diff = Vec::new();
+    let mut feed_diff = Vec::new();
+    let mut delta = Vec::new();
+
+    for iteration in 0..55 {
+        let started = Instant::now();
+        assert!(collect_repo_status_with(
+            &fixture.checkout,
+            StatusReadOptions { fsmonitor: false },
+        )
+        .unstaged
+        .is_empty());
+        let local_status = started.elapsed();
+        let started = Instant::now();
+        let mut stream = fixture.watch().await;
+        let snapshot = event(&mut stream).await;
+        let remote_status = started.elapsed();
+        assert!(matches!(
+            snapshot.update,
+            Some(pb::repo_checkout_event::Update::Snapshot(_))
+        ));
+
+        std::fs::write(&changed_path, &changed).unwrap();
+        fixture.wake(snapshot.stream_id).await;
+        let event = event(&mut stream).await;
+        let post_collect = collected.borrow().elapsed();
+        assert!(matches!(
+            event.update,
+            Some(pb::repo_checkout_event::Update::Delta(_))
+        ));
+        let started = Instant::now();
+        let lines = collect_file_diff(&fixture.checkout, "changed.txt", false, 3000);
+        let local_diff = started.elapsed();
+        let started = Instant::now();
+        let response = fixture
+            .client
+            .get_diff(shared(pb::RepoGetDiffRequest {
+                workspace_uid: "repo-fixture".into(),
+                checkout: fixture.checkout.to_string_lossy().into_owned(),
+                revision: event.revision,
+                file: "changed.txt".into(),
+                staged: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let remote_diff = started.elapsed();
+        assert!(!lines.is_empty());
+        assert!(!response.lines.is_empty());
+
+        drop(stream);
+        until(|| feeds.current_revision(&fixture.checkout) == 0).await;
+        std::fs::write(&changed_path, &base).unwrap();
+        if iteration >= 5 {
+            direct_status.push(local_status);
+            feed_status.push(remote_status);
+            direct_diff.push(local_diff);
+            feed_diff.push(remote_diff);
+            delta.push(post_collect);
+        }
+    }
+
+    fn percentiles(mut samples: Vec<Duration>) -> (f64, f64) {
+        samples.sort_unstable();
+        let millis = |index: usize| samples[index].as_secs_f64() * 1000.0;
+        (millis(24), millis(47))
+    }
+    let direct_status = percentiles(direct_status);
+    let feed_status = percentiles(feed_status);
+    let direct_diff = percentiles(direct_diff);
+    let feed_diff = percentiles(feed_diff);
+    let delta = percentiles(delta);
+    eprintln!("Repo fixture p50/p95 ms: clean status direct {direct_status:.3?}, feed {feed_status:.3?}; diff direct {direct_diff:.3?}, RPC {feed_diff:.3?}; delta after collect {delta:.3?}");
+    assert!(feed_status.1 <= direct_status.1 + 10.0);
+    assert!(feed_diff.1 <= direct_diff.1 + 10.0);
+    assert!(delta.1 <= 5.0);
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@ use gitterm_core::{
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-pub(crate) use gitterm_core::remote::task_host_link::{Command, Deliver, Event, Hello};
+pub(crate) use gitterm_core::remote::task_host_link::{Command, Event, Hello};
 
 pub(crate) const CHAT_ID: &str = "agent_chat_session_id";
 pub(crate) const HOST_WORKSPACE_UID: &str = "agent_workspace_uid";

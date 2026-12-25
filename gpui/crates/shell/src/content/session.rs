@@ -169,8 +169,11 @@ impl Shell {
                         task_context: false,
                         panel_repo: None,
                         follow: Default::default(),
+                        #[cfg(test)]
                         observed_events: 0,
+                        #[cfg(test)]
                         follow_listing: false,
+                        #[cfg(test)]
                         follow_pending: Vec::new(),
                     }
                 });
@@ -539,7 +542,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gitterm_gpui_review::ReviewHost {
         let owner = self.owner.read(cx);
-        let iced = owner.iced_catalog().map(|catalog| catalog.source.clone());
         let active_chat = self
             .workspaces
             .iter()
@@ -562,15 +564,10 @@ impl Shell {
         } else {
             gitterm_gpui_review::ReviewMarks::Memory
         };
+        let repo = owner.repo_scope(workspace, cx).ok();
         let events = self.owner.clone();
         gitterm_gpui_review::ReviewHost {
-            snapshot_roots: iced.as_ref().and_then(|dir| {
-                gitterm_core::turn_snapshots::SnapshotRoots::new(
-                    dir.join("turn-snapshots"),
-                    std::env::temp_dir(),
-                )
-                .ok()
-            }),
+            repo,
             marks,
             active_chat,
             open_file: Some(std::rc::Rc::new(move |path, cx| {

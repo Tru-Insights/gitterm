@@ -47,7 +47,20 @@ fn busy_queue_case(name: &str, variant: &str, cx: &mut TestAppContext) {
         }]),
         json!([]),
     );
-    let (host, sender) = golive19_start(&fixture, cx);
+    let mirror = (variant == "worker").then(|| Arc::new(MirrorFake::default()));
+    let mut peer = mirror.as_ref().map(|fake| mirror_peer(fake, &fixture));
+    let (host, sender) = match &mirror {
+        Some(fake) => start_mirror(&fixture, fake.clone(), cx),
+        None => golive19_start(&fixture, cx),
+    };
+    if let Some(peer) = &mut peer {
+        peer.events.send(MirrorEvent::ReplayDone {
+            task_host_error: String::new(),
+            link_generation: "fixture-link".into(),
+        }).unwrap();
+        assert_eq!(mirror_command(peer, cx), MirrorCommand::Ready);
+    }
+
     let (shell, cx) = golive10_shell(&fixture, &host, cx);
     cx.update(|window, cx| {
         window.replace_root(cx, |window, cx| {
@@ -141,51 +154,39 @@ fn busy_queue_case(name: &str, variant: &str, cx: &mut TestAppContext) {
             }
             "worker" => {
                 let caller = chat.read_with(cx, |pane, _| pane.target().session_uid);
-                let _agent = register_fixture_claude(&host, &fixture, &caller, &git.repo, cx);
-                let servers = host.read_with(cx, |host, _| host.claude_mcp_servers(&caller));
-                let task = dispatch_as(
+                let selected = shell.read_with(cx, |shell, cx| shell.active(cx).active_session);
+                let forwarded = fixture_control(
                     cx,
                     &sender,
-                    TaskControlOperation::Create(req(json!({
-                        "title":"Placeholder worker", "objective":"Placeholder objective",
-                        "repository_path":git.repo, "issue_key":"TRU-274"
-                    }))),
-                    Some(&caller),
-                )
-                .unwrap();
-                let env = |key: &str| {
-                    servers[0]
-                        .env
-                        .iter()
-                        .find(|(name, _)| name == key)
-                        .unwrap()
-                        .1
-                        .clone()
-                };
-                let endpoint = env(gitterm_core::task_mcp::TASK_MCP_URL_ENV);
-                let token = env(gitterm_core::task_mcp::TASK_MCP_TOKEN_ENV);
-                let selected = shell.read_with(cx, |shell, cx| shell.active(cx).active_session);
-                // Actual MCP ingress and tab adoption; only the terminal executable is inert.
-                golive19_capture(&host, cx);
-                let (send, receive) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let client = McpClient::connect(&endpoint, &token);
-                    send.send(
-                        client.call("task_launch_session", json!({"task_id":task["task_id"]})),
-                    )
-                    .unwrap();
-                });
-                let result = pump_until(cx, &receive);
-                assert_ne!(result["isError"], true, "{result}");
-                wait_until(cx, |cx| {
-                    shell.read_with(cx, |shell, cx| {
-                        shell.active(cx).sessions.len() == 2
-                            && !shell.owner.read(cx).workspace_save_pending
-                    })
-                });
-                shell.read_with(cx, |shell, cx| {
-                    assert_eq!(shell.active(cx).active_session, selected)
-                });
+                    TaskControlOperation::LaunchSession(LaunchTaskSessionRequest {
+                        task_id: "placeholder-task".into(),
+                        preset_name: None,
+                        user_model_choice: false,
+                    }),
+                    &caller,
+                ).unwrap();
+                assert_eq!(forwarded, json!({"agent_result": true}));
+                let fake = mirror.as_ref().unwrap();
+                let controls = fake.controls.lock().unwrap();
+                assert_eq!(controls[0].caller.as_deref(), Some(caller.as_str()));
+                drop(controls);
+                let workspace = shell.read_with(cx, |shell, cx| shell.active(cx).workspace.name.clone());
+                peer.as_ref().unwrap().workers.send(Ok(MirrorSnapshot {
+                    revision: 1,
+                    workers: vec![MirrorWorker {
+                        task_id: "placeholder-task".into(),
+                        task_session_id: "placeholder-worker".into(),
+                        workspace,
+                        live: true,
+                        needs_input: false,
+                        agent_session_id: "placeholder-pty".into(),
+                    }],
+                    ..Default::default()
+                })).unwrap();
+                mirror_wait(cx, |cx| host.read_with(cx, |host, _| {
+                    host.mirror_worker("placeholder-worker").is_some()
+                }));
+                shell.read_with(cx, |shell, cx| assert_eq!(shell.active(cx).active_session, selected));
             }
             "refocus" => {
                 queue_click(cx, "chat-transcript");

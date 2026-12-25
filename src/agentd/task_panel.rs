@@ -138,6 +138,49 @@ fn inspect_cleanup(exec: &AgentExecutor, task_id: &str) -> Result<TaskMutationAc
     Ok(action)
 }
 
+pub(super) fn inspect_worktree(
+    exec: &AgentExecutor,
+    task_id: &str,
+    expected: &str,
+) -> Result<
+    impl std::future::Future<Output = Result<serde_json::Value, String>> + Send + use<>,
+    String,
+> {
+    let action = inspect_cleanup(exec, task_id)?;
+    authorize(exec, &action, None)?;
+    let TaskMutationAction::InspectCleanup {
+        repository,
+        path,
+        branch,
+        base_commit,
+        process_running,
+        pull_request_url,
+        ..
+    } = action
+    else {
+        return Err("Cleanup did not resolve a task worktree".into());
+    };
+    if path != Path::new(expected) {
+        return Err("The task worktree changed; inspect it again".into());
+    }
+    Ok(async move {
+        let inspection = task_worktree::inspect_task_cleanup(
+            repository,
+            path,
+            branch,
+            base_commit,
+            CleanupContext {
+                process_running,
+                pull_request_url,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        serde_json::to_value(inspection)
+            .map_err(|error| format!("Encode task worktree inspection: {error}"))
+    })
+}
+
 pub(super) enum CleanupStep {
     Inspected(CleanupInspection),
     Removed,

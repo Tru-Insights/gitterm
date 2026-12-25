@@ -178,6 +178,9 @@ impl Desktop {
             Ok(Some(Ok(ClaudeChatFrame::Event { json, .. }))) => serde_json::from_str(&json)
                 .map(Some)
                 .map_err(|e| e.to_string()),
+            Ok(Some(Ok(ClaudeChatFrame::Checkout { context, .. }))) => {
+                Ok(Some(HarnessEvent::CheckoutContext(context)))
+            }
             Ok(Some(Ok(ClaudeChatFrame::Opened(opened)))) => {
                 Err(format!("unexpected second opened: {opened:?}"))
             }

@@ -235,6 +235,7 @@ async fn read(
                     phone_json: None,
                     settings: None,
                     plan_exit: false,
+                    checkout: None,
                 }))
                 .await
                 .is_err()
@@ -268,6 +269,7 @@ mod tests {
                         phone_json: None,
                         settings: None,
                         plan_exit: false,
+                        checkout: None,
                     },
                     permit,
                 ))

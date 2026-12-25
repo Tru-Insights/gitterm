@@ -149,7 +149,6 @@ fn work_sidebar_find_sidebar_live_index_older_chats_refreshes_agent_facts(cx: &m
                 config,
                 lock,
                 services.clone(),
-                true,
                 agent.clone(),
                 cx,
             )

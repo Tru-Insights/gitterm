@@ -98,6 +98,14 @@ impl Shell {
             // Match Iced open_review_from_chat: find the owning checkout rather
             // than consulting the workspace home's status snapshot.
             let source = source.clone();
+            let scope = self.review_host(workspace_id, cx).repo;
+            let executor = self.owner.read(cx).repo_executor();
+            let (Some(scope), Some(executor)) = (scope, executor) else {
+                source.update(cx, |pane, cx| {
+                    pane.show_notice("Repository review needs an available agent".into(), cx)
+                });
+                return;
+            };
             let sidebar = self.work_sidebars.get(&workspace_id).cloned();
             let work = cx.background_executor().spawn(async move {
                 gitterm_core::review::edit::checkout_containing(&path)
@@ -113,19 +121,13 @@ impl Shell {
                                 .as_ref()
                                 .and_then(|sidebar| sidebar.read(cx).review_target(&checkout))
                         })?;
-                        cx.background_executor()
-                            .spawn(async move {
-                                tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                    .map_err(|error| {
-                                        format!("create chat review executor: {error}")
-                                    })?
-                                    .block_on(gitterm_core::review::edit::resolve_edit_review(
-                                        checkout, path, known,
-                                    ))
-                            })
+                        executor
+                            .spawn(gitterm_gpui_review::repo::edit(
+                                scope, checkout, path, known,
+                            ))
                             .await
+                            .map_err(|error| format!("Resolve chat review: {error}"))
+                            .and_then(|result| result)
                     }
                     Err(error) => Err(error),
                 };

@@ -139,8 +139,11 @@ impl WorkspaceStatus {
                     task_context: tab.task_id.is_some(),
                     panel_repo: None,
                     follow: Default::default(),
+                    #[cfg(test)]
                     observed_events: 0,
+                    #[cfg(test)]
                     follow_listing: false,
+                    #[cfg(test)]
                     follow_pending: Vec::new(),
                 },
             );
@@ -214,6 +217,7 @@ impl WorkspaceStatus {
     }
     // The owner has matched the job's context generation. A current cd may
     // legitimately rediscover a toplevel visited by an earlier tab/context.
+    #[cfg(test)]
     pub(crate) fn accept_current_status_root(
         &mut self,
         workspace: WorkspaceId,

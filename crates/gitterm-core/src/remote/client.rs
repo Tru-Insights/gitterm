@@ -85,6 +85,10 @@ pub struct ClaudeChatOpened {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeChatFrame {
     Opened(ClaudeChatOpened),
+    Checkout {
+        context: crate::chat::types::CheckoutContext,
+        seq: Option<u64>,
+    },
     /// A harness event as JSON. `seq` 0 is a notice for this stream only;
     /// `redelivered` repeats an event the stream's position covers.
     Event {
@@ -1503,25 +1507,50 @@ impl RemoteAgentBackend {
             }
             Err(err) => return Err(rpc_failed(operation, err)),
         };
-        Ok(Box::pin(stream.map(move |item| {
-            item.map(|message| match message.opened {
-                Some(opened) => ClaudeChatFrame::Opened(ClaudeChatOpened {
-                    chat_id: opened.chat_id,
-                    attached: opened.attached,
-                    claude_session_id: opened.claude_session_id,
-                    head_seq: opened.head_seq,
-                    gap: opened.gap,
-                    runtime_generation: opened.runtime_generation,
-                    read_only_reason: opened.read_only_reason,
-                }),
-                None => ClaudeChatFrame::Event {
-                    json: message.event_json,
-                    seq: message.seq,
-                    redelivered: message.redelivered,
-                },
-            })
-            .map_err(|err| RemoteAgentClientError::new(format!("{operation} stream: {err:?}")))
-        })))
+        Ok(Box::pin(futures_util::StreamExt::flat_map(
+            stream,
+            move |item| {
+                let (frame, checkout) = match item {
+                    Ok(message) => {
+                        let seq = message.opened.is_none().then_some(message.seq);
+                        let checkout = message.followed_checkout.map(|checkout| {
+                            Ok(ClaudeChatFrame::Checkout {
+                                context: crate::chat::types::CheckoutContext {
+                                    checkout: checkout.checkout.map(Into::into),
+                                    branch: checkout.branch,
+                                    label: checkout.label,
+                                },
+                                seq,
+                            })
+                        });
+                        let frame = match message.opened {
+                            Some(opened) => ClaudeChatFrame::Opened(ClaudeChatOpened {
+                                chat_id: opened.chat_id,
+                                attached: opened.attached,
+                                claude_session_id: opened.claude_session_id,
+                                head_seq: opened.head_seq,
+                                gap: opened.gap,
+                                runtime_generation: opened.runtime_generation,
+                                read_only_reason: opened.read_only_reason,
+                            }),
+                            None => ClaudeChatFrame::Event {
+                                json: message.event_json,
+                                seq: message.seq,
+                                redelivered: message.redelivered,
+                            },
+                        };
+                        (Ok(frame), checkout)
+                    }
+                    Err(error) => (
+                        Err(RemoteAgentClientError::new(format!(
+                            "{operation} stream: {error:?}"
+                        ))),
+                        None,
+                    ),
+                };
+                tokio_stream::iter(std::iter::once(frame).chain(checkout))
+            },
+        )))
     }
 
     /// The Claude chats the agent is running ("claude_chat_persistent").

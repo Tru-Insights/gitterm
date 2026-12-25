@@ -20,6 +20,8 @@ pub mod preview_chat;
 #[cfg(feature = "runtime")]
 pub mod protocol;
 #[cfg(feature = "runtime")]
+pub mod repo;
+#[cfg(feature = "runtime")]
 pub mod source;
 #[cfg(feature = "runtime")]
 pub mod ssh_sessions;

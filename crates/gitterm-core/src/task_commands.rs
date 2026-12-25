@@ -37,3 +37,9 @@ pub mod runtime;
 pub mod mcp_protocol;
 mod mutation;
 pub use mutation::*;
+
+// Read-only task presentation helpers; the agent owns inspection and writes.
+#[cfg(feature = "runtime")]
+pub use crate::task_worktree::{
+    pr_base_branch, suggested_task_branch, suggested_task_worktree_path, DeliveryDiscovery,
+};

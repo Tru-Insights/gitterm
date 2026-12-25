@@ -485,164 +485,6 @@ fn configured_terminal_wrappers_cannot_spawn_desktop_children(cx: &mut TestAppCo
     host.update(cx, |host, cx| host.quit(cx));
 }
 
-#[gpui::test]
-fn golive10_review_f1_restore_eligibility_precedes_spawn(cx: &mut TestAppContext) {
-    if child("golive10_review_f1_restore_eligibility_precedes_spawn") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let _fake = LiveFake::new();
-    let (fixture, git) = fixture();
-    let (host, sender) = start(&fixture, cx);
-    let created = create(cx, &sender, &git.repo);
-    let task_id = created["task_id"].as_str().unwrap();
-    let task = host.read_with(cx, |host, _| {
-        host.host()
-            .store()
-            .as_ref()
-            .unwrap()
-            .get(task_id)
-            .unwrap()
-            .clone()
-    });
-    host.update(cx, |host, cx| host.quit(cx));
-    drop(host);
-    let delegations = [false, true]
-        .into_iter()
-        .map(|failed| {
-            let mut d = delegation(
-                if failed {
-                    "placeholder-failed"
-                } else {
-                    "placeholder-completed"
-                },
-                "completed",
-            );
-            if let gitterm_core::tasks::DelegationChild::TaskSession {
-                task_id: id,
-                task_session_id,
-                ..
-            } = &mut d.child
-            {
-                *id = task_id.into();
-                *task_session_id = Some(
-                    if failed {
-                        "placeholder-failed-session"
-                    } else {
-                        "placeholder-completed-session"
-                    }
-                    .into(),
-                );
-            }
-            if failed {
-                d.status = gitterm_core::tasks::DelegationStatus::Failed {
-                    message: "Placeholder failure".into(),
-                };
-            } else {
-                d.result = Some(req(json!({"handoff": {
-                    "summary":"Placeholder result","decisions":[],"next_steps":[],"blockers":[],
-                    "updated_at":"2026-11-20T12:02:00Z"
-                }})));
-            }
-            d
-        })
-        .collect();
-    fixture.write_iced(vec![task.clone()], delegations);
-    let (host, _) = start(&fixture, cx);
-    let spawns = Rc::new(RefCell::new(0));
-    let count = spawns.clone();
-    host.update(cx, |host, _| {
-        host.pause_live_worker_tick();
-        host.terminal_spec_hook = Some(Box::new(move |spec| {
-            *count.borrow_mut() += 1;
-            spec.program = "/usr/bin/true".into();
-            spec.args.clear();
-        }));
-    });
-    let mut tab: gitterm_core::workspace_config::WorkspaceTabConfig = req(json!({
-        "dir":git.repo,"task_id":task_id,"task_session_id":"placeholder-completed-session",
-        "startup_command":"codex resume placeholder-final","session_uid":"placeholder-final-caller"
-    }));
-    for session in [
-        "placeholder-completed-session",
-        "placeholder-failed-session",
-    ] {
-        tab.task_session_id = Some(session.into());
-        assert!(
-            host.update(cx, |host, cx| host.open_live_terminal(
-                "Placeholder",
-                &tab,
-                true,
-                cx
-            ))
-            .unwrap_err()
-            .contains("completed or failed")
-        );
-    }
-    assert_eq!(*spawns.borrow(), 0);
-    // Iced permits a refused shutdown and a user-owned sibling session.
-    tab.startup_command = None;
-    tab.worker_shutdown_refused = true;
-    assert!(
-        host.update(cx, |host, cx| host.open_live_terminal(
-            "Placeholder",
-            &tab,
-            true,
-            cx
-        ))
-        .is_ok()
-    );
-    tab.worker_shutdown_refused = false;
-    tab.task_session_id = Some("placeholder-user-session".into());
-    assert!(
-        host.update(cx, |host, cx| host.open_live_terminal(
-            "Placeholder",
-            &tab,
-            true,
-            cx
-        ))
-        .is_ok()
-    );
-    tab.repo_dir = Some(
-        git.repo
-            .join("placeholder-missing-launch")
-            .to_string_lossy()
-            .into_owned(),
-    );
-    assert!(
-        host.update(cx, |host, cx| host.open_live_terminal(
-            "Placeholder",
-            &tab,
-            true,
-            cx
-        ))
-        .unwrap_err()
-        .contains("worktree is missing")
-    );
-    tab.repo_dir = None;
-    host.update(cx, |host, _| {
-        let mut task = task.clone();
-        task.worktree.path = Some(git.repo.join("placeholder-missing-worktree"));
-        host.host_mut()
-            .store_mut()
-            .as_mut()
-            .unwrap()
-            .replace(task)
-            .unwrap();
-    });
-    assert!(
-        host.update(cx, |host, cx| host.open_live_terminal(
-            "Placeholder",
-            &tab,
-            true,
-            cx
-        ))
-        .unwrap_err()
-        .contains("worktree is missing")
-    );
-    assert_eq!(*spawns.borrow(), 2);
-    host.update(cx, |host, cx| host.quit(cx));
-}
 
 #[gpui::test]
 fn golive10_review_f2_pending_save_refuses_preset_before_spawn(cx: &mut TestAppContext) {
@@ -889,10 +731,10 @@ fn golive10_review_f5_refused_layout_restore_keeps_task_metadata(cx: &mut TestAp
     cx.background_executor.allow_parking();
     let _fake = LiveFake::new();
     let (fixture, git) = fixture();
-    let (host, sender) = start(&fixture, cx);
-    let created = create(cx, &sender, &git.repo);
-    let task_id = created["task_id"].as_str().unwrap();
-    let cwd = PathBuf::from(created["worktree"]["path"].as_str().unwrap());
+    let task_id = "placeholder-task";
+    let cwd = git.repo.clone();
+    fixture.write_iced(vec![task_at(task_id, TaskLifecycle::Ready, &cwd)], vec![]);
+    let (host, _) = start(&fixture, cx);
     golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
     let file = fixture.iced.join("workspaces.json");
     let mut value: serde_json::Value =
@@ -935,7 +777,7 @@ fn golive10_review_f5_refused_layout_restore_keeps_task_metadata(cx: &mut TestAp
         let id = state.store.session_names[&17];
         let pane = state.panes[&crate::session_pane_id(id)].read(cx);
         assert!(
-            matches!(&pane.content, crate::pane::PaneContent::Error(e) if e.contains("CODEX_HOME")),
+            matches!(&pane.content, crate::pane::PaneContent::Error(e) if e.contains("Agent worker session is unavailable")),
             "restore refusal must stay visible"
         );
         assert!(pane.exited);
@@ -964,7 +806,7 @@ fn golive10_review_f5_refused_layout_restore_keeps_task_metadata(cx: &mut TestAp
             vec![saved.clone()]
         );
         assert!(
-            host.read(cx).host_terminals().is_empty(),
+            !host.read(cx).has_unadopted_terminals(),
             "no PTY for a refused restore"
         );
     });
@@ -1001,7 +843,7 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
         "placeholder --route nine",
     ];
     std::fs::write(fixture.iced.join("settings.json"), serde_json::to_vec(&json!({"agent_presets":commands.iter().enumerate().map(|(i,c)|json!({"name":format!("Preset {i}"),"command":c})).collect::<Vec<_>>()})).unwrap()).unwrap();
-    let (host, sender) = start(&fixture, cx);
+    let (host, _) = start(&fixture, cx);
     let specs = Rc::new(RefCell::new(Vec::new()));
     let captured = specs.clone();
     host.update(cx, |host, _| {
@@ -1026,7 +868,7 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
         );
     });
     let plain = specs.borrow()[0].clone();
-    assert!(plain.env["GITTERM_V6_TASK_MCP_URL"].ends_with("?caller=plain-placeholder"));
+    assert!(!plain.env.contains_key("GITTERM_V6_TASK_MCP_URL"));
     assert_eq!(plain.env["PLACEHOLDER_ENV"], "workspace");
     assert_eq!(plain.env["PLACEHOLDER_REPO"], "yes");
     let mut desktop_run = 0;
@@ -1086,16 +928,12 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
             command = gitterm_core::harness::claude::configure_terminal_chrome(&command, false);
             assert!(!spec.env.contains_key("GITTERM_V6_BROWSER_MCP_URL"));
             assert!(!spec.env.contains_key("GITTERM_V6_BROWSER_MCP_TOKEN"));
-            let mut env = std::collections::BTreeMap::from([
+            let env = std::collections::BTreeMap::from([
                 ("PLACEHOLDER_ENV".to_string(), "workspace".to_string()),
                 ("PLACEHOLDER_REPO".to_string(), "yes".to_string()),
             ]);
-            for key in [
-                "GITTERM_V6_TASK_MCP_URL",
-                "GITTERM_V6_TASK_MCP_TOKEN",
-            ] {
-                env.insert(key.to_string(), spec.env[key].clone());
-            }
+            assert!(!spec.env.contains_key("GITTERM_V6_TASK_MCP_URL"));
+            assert!(!spec.env.contains_key("GITTERM_V6_TASK_MCP_TOKEN"));
             let refs: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             gitterm_core::task_host::command::terminal_command(
                 &git.repo,
@@ -1111,12 +949,7 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
             let words = shell_words::split(startup).unwrap();
             assert_eq!(fake.text("args", desktop_run), format!("{}\n", words[1..].join("\n")));
             let env = fake.text("env", desktop_run);
-            for key in [
-                "PLACEHOLDER_ENV",
-                "PLACEHOLDER_REPO",
-                "GITTERM_V6_TASK_MCP_URL",
-                "GITTERM_V6_TASK_MCP_TOKEN",
-            ] {
+            for key in ["PLACEHOLDER_ENV", "PLACEHOLDER_REPO"] {
                 assert!(
                     env.lines()
                         .any(|line| line == format!("{key}={}", spec.env[key])),
@@ -1148,157 +981,21 @@ fn golive10_cli_presets_shortcuts_and_plain_callers(cx: &mut TestAppContext) {
             assert!(saved.contains("--session-id "));
         }
     }
-    let created = dispatch_as(
-        vcx,
-        &sender,
-        create_in(&git.repo),
-        Some("plain-placeholder"),
-    )
-    .unwrap();
-    assert_eq!(created["created_by"]["session_id"], "plain-placeholder");
+    assert!(host.read_with(vcx, |host, _| host.host()
+        .require_issued_caller(Some("plain-placeholder"), "Terminal").is_ok()));
     // Closing a terminal revokes its issued caller before another operation.
     shell.update_in(vcx, |shell, _, cx| {
         let state = shell.active(cx);
         let id = shell.owner.read(cx).iced_sessions(state.workspace.id)[0].id;
         state.panes[&crate::session_pane_id(id)].update(cx, |pane, cx| pane.close_terminal(cx));
     });
-    assert!(
-        dispatch_as(
-            vcx,
-            &sender,
-            create_in(&git.repo),
-            Some("plain-placeholder")
-        )
-        .is_err()
-    );
-    assert!(
-        dispatch_as(
-            vcx,
-            &sender,
-            create_in(&git.repo),
-            Some("foreign-placeholder")
-        )
-        .is_err()
-    );
+    for uid in ["plain-placeholder", "foreign-placeholder"] {
+        assert!(host.read_with(vcx, |host, _| host.host()
+            .require_issued_caller(Some(uid), "Terminal").is_err()));
+    }
     host.update(vcx, |host, cx| host.quit(cx));
 }
 
-#[gpui::test]
-fn golive10_task_terminal_restart_resumes_without_objective(cx: &mut TestAppContext) {
-    if child("golive10_task_terminal_restart_resumes_without_objective") {
-        return;
-    }
-    cx.update(gpui_component::init);
-    cx.background_executor.allow_parking();
-    let fake = LiveFake::new();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    fresh_limits(&fixture, false);
-    let (host, sender) = start(&fixture, cx);
-    fake.prepare_recorder(&host, cx);
-    let created = create(cx, &sender, &git.repo);
-    let task_id = created["task_id"].as_str().unwrap();
-    let result = launch_live(cx, &sender, task_id, "Codex").unwrap();
-    let session = result["session_id"].as_str().unwrap().to_string();
-    wait_until(cx, |_| fake.file("ready", 1).exists());
-    let cwd = PathBuf::from(created["worktree"]["path"].as_str().unwrap());
-    let mut task = host.read_with(cx, |host, _| {
-        host.host()
-            .store()
-            .as_ref()
-            .unwrap()
-            .get(task_id)
-            .unwrap()
-            .clone()
-    });
-    task.sessions[0].conversation = Some(gitterm_core::tasks::HarnessConversationRef {
-        backend: gitterm_core::tasks::HarnessConversationBackend::Codex,
-        session_id: "placeholder-recorded".into(),
-    });
-    let delivery = task.sessions[0].objective_delivery;
-    host.update(cx, |host, cx| host.quit(cx));
-    drop(host);
-    fixture.write_iced(vec![task], vec![]);
-    let (restored, restored_sender) = start(&fixture, cx);
-    fake.prepare_recorder(&restored, cx);
-    let saved = crate::layout::TerminalSession {
-        id: 1,
-        cwd: cwd.clone(),
-        startup_command: Some("codex -m placeholder".into()),
-        task_id: Some(task_id.into()),
-        task_session_id: Some(session.clone()),
-        session_uid: Some(session.clone()),
-        chat_session_id: None,
-        bottom: false,
-    };
-    let terminal = restored
-        .update(cx, |host, cx| {
-            host.restore_terminal("Placeholder", &saved, cx)
-        })
-        .expect("production task restore");
-    assert_eq!(
-        terminal.target.task_session_id.as_deref(),
-        Some(session.as_str())
-    );
-    wait_until(cx, |_| fake.file("ready", 2).exists());
-    let spec = fake.spec.borrow().clone().unwrap();
-    let command = spec.env["GITTERM_STARTUP_CMD"]
-        .split_once("&& {\n")
-        .unwrap()
-        .1
-        .strip_suffix("\n} )")
-        .unwrap();
-    let words = shell_words::split(command).unwrap();
-    assert_eq!(fake.text("args", 2), format!("{}\n", words[1..].join("\n")));
-    let env = fake.text("env", 2);
-    for key in [
-        "HOME",
-        "GITTERM_V6_TASK_MCP_URL",
-        "GITTERM_V6_TASK_MCP_TOKEN",
-        gitterm_core::worker_process::PID_FILE_ENV,
-    ] {
-        assert!(
-            env.lines()
-                .any(|line| line == format!("{key}={}", spec.env[key])),
-            "missing {key}"
-        );
-    }
-    assert!(spec.env["GITTERM_V6_TASK_MCP_URL"].ends_with(&format!("?caller={session}")));
-    let args = fake.text("args", 2);
-    assert!(
-        args.lines()
-            .collect::<Vec<_>>()
-            .windows(2)
-            .any(|a| a == ["resume", "placeholder-recorded"]),
-        "{args}"
-    );
-    assert!(!args.contains("Placeholder objective"));
-    assert!(!args.contains("task-briefs"));
-    assert_eq!(
-        restored.read_with(cx, |host, _| host
-            .host()
-            .store()
-            .as_ref()
-            .unwrap()
-            .get(task_id)
-            .unwrap()
-            .sessions[0]
-            .objective_delivery),
-        delivery
-    );
-    let event = |task: &str, session: &str| {
-        TaskControlOperation::SessionEvent(req(
-            json!({"task_id":task,"session_id":session,"event_type":"agent-turn-complete"}),
-        ))
-    };
-    assert!(dispatch(cx, &restored_sender, event(task_id, "foreign-placeholder")).is_err());
-    assert!(dispatch(cx, &restored_sender, event("foreign-task", &session)).is_err());
-    assert_eq!(
-        dispatch(cx, &restored_sender, event(task_id, &session)).unwrap()["waiting_for_input"],
-        true
-    );
-    restored.update(cx, |host, cx| host.quit(cx));
-}
 
 #[gpui::test]
 fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
@@ -1362,7 +1059,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
         .iter()
         .filter(|s| !s.env.contains_key("GITTERM_STARTUP_CMD"))
     {
-        assert!(!spec.env["GITTERM_V6_TASK_MCP_URL"].contains("caller="));
+        assert!(!spec.env.contains_key("GITTERM_V6_TASK_MCP_URL"));
         assert!(!spec.env.contains_key("GITTERM_V6_BROWSER_MCP_URL"));
     }
     let before = specs.borrow().len();

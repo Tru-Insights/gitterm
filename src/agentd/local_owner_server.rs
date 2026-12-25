@@ -275,7 +275,12 @@ pub async fn serve(
         use super::stage4::rpc::{DevicePresentationRpc, HostSettingsRpc, Stage4ActivationRpc};
         use super::stage4::{connections_rpc::ConnectionsRpc, relay::Relayed, work_rpc::WorkRpc};
         router
-            .add_optional_service(repo.map(|repo| RepoServer::with_interceptor(repo, owner_only)))
+            .add_optional_service(repo.map(|repo| {
+                Relayed::new(
+                    RepoServer::with_interceptor(repo, owner_only),
+                    stage4.clone(),
+                )
+            }))
             .add_optional_service(find.map(|find| {
                 Relayed::new(
                     FindServer::with_interceptor(find, owner_only),

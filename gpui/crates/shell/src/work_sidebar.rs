@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::pr_confirm;
+mod repo;
 #[cfg(test)]
 #[path = "task_host_index_fixture.rs"]
 pub(crate) mod task_host_index_fixture;
@@ -32,6 +33,7 @@ use gpui_component::{
 
 /// A failed executor build still completes the reducer's refresh job. Keep
 /// the previous rows so the next poll can retry without clearing the sidebar.
+#[cfg(test)]
 fn refresh_branches(
     plan: gitterm_core::work::state::RefreshPlan,
     runtime: std::io::Result<std::sync::Arc<tokio::runtime::Runtime>>,
@@ -55,11 +57,13 @@ fn refresh_branches(
 
 // One driver and one executing round across the window's retained sidebars.
 // Waiting plans stay in each sidebar's slot, so a newer request replaces them.
+#[cfg(test)]
 #[derive(Clone)]
 struct WorkRefreshExecutor {
     runtime: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>>,
     permit: std::sync::Arc<tokio::sync::Semaphore>,
 }
+#[cfg(test)]
 impl Default for WorkRefreshExecutor {
     fn default() -> Self {
         Self {
@@ -68,7 +72,9 @@ impl Default for WorkRefreshExecutor {
         }
     }
 }
+#[cfg(test)]
 impl gpui::Global for WorkRefreshExecutor {}
+#[cfg(test)]
 impl WorkRefreshExecutor {
     fn runtime(&self) -> std::io::Result<std::sync::Arc<tokio::runtime::Runtime>> {
         let mut runtime = crate::lock(&self.runtime, "Acquire Work refresh runtime")
@@ -84,6 +90,7 @@ impl WorkRefreshExecutor {
         Ok(runtime.as_ref().expect("Work runtime initialized").clone())
     }
 }
+#[cfg(test)]
 struct PendingRefresh {
     stamp: gitterm_core::work::state::Stamp,
     plan: gitterm_core::work::state::RefreshPlan,
@@ -385,7 +392,12 @@ pub struct WorkSidebar {
     /// gh's active login, as Iced reads it with each PR poll (`gh api user`,
     /// core `prs::login_of`). A failed read keeps the last good value.
     active_login: Option<String>,
+    repo_visible: bool,
+    repo_watch: Option<(repo::Interest, repo::Watch, gpui::Task<()>)>,
+    repo_error: Option<String>,
+    #[cfg(test)]
     refresh_running: bool,
+    #[cfg(test)]
     refresh_pending: std::sync::Arc<std::sync::Mutex<Option<PendingRefresh>>>,
     #[cfg(test)]
     refresh_probe: Option<std::sync::Arc<tests::RefreshProbe>>,
@@ -497,7 +509,12 @@ impl WorkSidebar {
             live_guard: None,
             confirm_focus: None,
             active_login: None,
+            repo_visible: false,
+            repo_watch: None,
+            repo_error: None,
+            #[cfg(test)]
             refresh_running: false,
+            #[cfg(test)]
             refresh_pending: Default::default(),
             #[cfg(test)]
             refresh_probe: None,
@@ -568,6 +585,8 @@ impl WorkSidebar {
     }
 
     fn set_work_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.repo_visible = visible;
+        self.sync_repo_watch(cx);
         if !visible {
             self.work_watch = None;
             self.work_updates = None;
@@ -594,6 +613,99 @@ impl WorkSidebar {
                 }
             }));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_branch_feed(&self) -> bool {
+        self.repo_watch.is_some()
+    }
+
+    fn sync_repo_watch(&mut self, cx: &mut Context<Self>) {
+        if !self.repo_visible || crate::safe_mode::active(cx) {
+            self.repo_watch = None;
+            return;
+        }
+        let Some(source) = &self.source else { return };
+        let Some(owner) = source.owner.upgrade() else {
+            return;
+        };
+        let owner = owner.read(cx);
+        let Some(workspace) = owner.resolve_workspace_token(self.workspace.id) else {
+            return;
+        };
+        let Some(executor) = owner.repo_executor() else {
+            return;
+        };
+        let interest = {
+            let states = self.state.borrow();
+            let Some(pane) = states.pane(self.workspace.id) else {
+                return;
+            };
+            repo::Interest {
+                candidates: pane.summary.candidates.clone(),
+                keys: pane.summary.issue_keys.clone(),
+                repos: if self.workspace.local {
+                    pane.summary.key_repos.clone()
+                } else {
+                    self.workspace
+                        .repos
+                        .iter()
+                        .map(|repo| repo.dir.clone())
+                        .collect()
+                },
+                remote: !self.workspace.local,
+            }
+        };
+        if self
+            .repo_watch
+            .as_ref()
+            .is_some_and(|(old, _, _)| *old == interest)
+        {
+            return;
+        }
+        self.repo_watch = None;
+        let scope = match owner.repo_scope(workspace, cx) {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.repo_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let (watch, mut updates) = repo::Watch::start(executor.handle(), scope, interest.clone());
+        let task = cx.spawn(async move |view, cx| {
+            while let Some(update) = updates.recv().await {
+                if view
+                    .update(cx, |view, cx| {
+                        let changed = match update {
+                            repo::Update::Rows { snapshot, rows } => {
+                                let recovered = view.repo_error.take().is_some();
+                                view.state.borrow_mut().apply_repo_rows(
+                                    view.workspace.id,
+                                    snapshot,
+                                    rows,
+                                ) || recovered
+                            }
+                            repo::Update::Unavailable(error) => {
+                                let error = format!("Branch data is stale · {error}");
+                                if view.repo_error.as_ref() == Some(&error) {
+                                    return;
+                                }
+                                view.repo_error = Some(error);
+                                true
+                            }
+                        };
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.repo_watch = Some((interest, watch, task));
     }
 
     fn apply_work(&mut self, update: crate::work_client::Update) -> bool {
@@ -659,8 +771,12 @@ impl WorkSidebar {
         if crate::safe_mode::active(cx) || self.loading {
             return;
         }
+        #[cfg(not(test))]
+        if !visible {
+            return;
+        }
         if !self.workspace.local {
-            if visible {
+            if visible && self.state.borrow().pane(self.workspace.id).is_none() {
                 self.load_refresh(false, cx);
             }
             return;
@@ -682,6 +798,7 @@ impl WorkSidebar {
             match effect {
                 // Like Iced, periodic rounds refresh branches, not the index,
                 // repo discovery or documents (which have their own triggers).
+                #[cfg(test)]
                 Effect::Refresh { stamp, plan } => {
                     self.queue_refresh(
                         PendingRefresh {
@@ -692,13 +809,21 @@ impl WorkSidebar {
                         cx,
                     );
                 }
+                #[cfg(not(test))]
+                Effect::Refresh { .. } => {}
                 Effect::BuildSummary { .. } => self.load(true, cx),
                 Effect::RefreshIndex { .. } => {}
                 Effect::ScanDocuments { .. } if self.loading => {}
                 Effect::ScanDocuments { stamp, request } => {
-                    let read = cx
-                        .background_executor()
-                        .spawn(async move { crate::data::scan_work_documents(&request) });
+                    let branches = self
+                        .state
+                        .borrow()
+                        .pane(self.workspace.id)
+                        .map(|pane| pane.branches.clone())
+                        .unwrap_or_default();
+                    let read = cx.background_executor().spawn(async move {
+                        crate::data::scan_work_documents(&request, &branches)
+                    });
                     cx.spawn(async move |view, cx| {
                         let result = read.await;
                         _ = view.update(cx, |view, cx| {
@@ -716,6 +841,7 @@ impl WorkSidebar {
         }
     }
 
+    #[cfg(test)]
     fn queue_refresh(&mut self, request: PendingRefresh, cx: &mut Context<Self>) {
         let queued =
             if let Ok(mut pending) = crate::lock(&self.refresh_pending, "Queue Work refresh") {
@@ -729,6 +855,7 @@ impl WorkSidebar {
         }
     }
 
+    #[cfg(test)]
     fn start_refresh(&mut self, cx: &mut Context<Self>) {
         if self.refresh_running {
             return;
@@ -887,6 +1014,7 @@ impl WorkSidebar {
         let owner = source.owner.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let cache = self.read_cache.clone();
+        #[cfg(test)]
         let remote = if !self.workspace.local {
             source
                 .owner
@@ -903,14 +1031,12 @@ impl WorkSidebar {
         };
         let job = cx.background_executor().spawn(async move {
             if !crate::work_focus::local(&saved) {
-                let result = remote
-                    .and_then(|remote| {
-                        remote
-                            .flatten()
-                            .ok_or("Remote Work source unavailable".into())
-                    })
-                    .map_err(anyhow::Error::msg)
-                    .and_then(|remote| crate::data::IcedWorkData::read_remote(id, &saved, &remote));
+                #[cfg(test)]
+                let result = remote.map_err(anyhow::Error::msg).and_then(|remote| {
+                    crate::data::IcedWorkData::read_remote(id, &saved, remote.flatten().as_ref())
+                });
+                #[cfg(not(test))]
+                let result = crate::data::IcedWorkData::read_remote(id, &saved);
                 _ = sender.send((result, Default::default(), Default::default(), focus));
                 return;
             }
@@ -1027,16 +1153,29 @@ impl WorkSidebar {
                     match result {
                         Ok(data) => {
                             crate::workspace_config::chat_index_loaded(&data.indexed_chats, cx);
+                            #[cfg(not(test))]
+                            let mut data = data;
+                            #[cfg(not(test))]
+                            if let Some(pane) = this.state.borrow().pane(this.workspace.id) {
+                                data.branches.clone_from(&pane.branches);
+                            }
                             this.previous_data = Some(data.clone());
                             this.pr_plans = plans;
                             this.pr_accounts = accounts;
                             data.apply(&mut this.state.borrow_mut());
+                            #[cfg(not(test))]
+                            this.state.borrow_mut().apply_repo_rows(
+                                this.workspace.id,
+                                true,
+                                data.branches.clone(),
+                            );
                             this.workspace = data.facts;
                             this.tasks = data.tasks;
                             this.running_task_ids = data.running_task_ids;
                             this.repo_recency = data.repo_recency;
                             this.pull_requests = data.pull_requests;
                             this.send_work_interest();
+                            this.sync_repo_watch(cx);
                             this.collapsed_issue_groups = data.collapsed_issue_groups;
                             this.error = None;
                             this.preview_service_notice = this.workspace.local && facts_unavailable;
@@ -1333,7 +1472,7 @@ impl WorkSidebar {
             }
         }
         self.issue_rows(&summary.issue_keys, &mut rows);
-        for error in &pane.errors {
+        for error in pane.errors.iter().chain(self.repo_error.iter()) {
             rows.push(Row::text(summary::shorten(error, 200)));
         }
         self.mirror_worker_rows(&mut rows);
@@ -3692,6 +3831,7 @@ impl crate::Shell {
     ) {
         let work = cx.background_executor().spawn(async move {
             let dir = crate::workspace_config::local_folder(&path).map_err(|e| e.to_string())?;
+            #[cfg(test)]
             let dir = gitterm_core::workers::main_checkout(&dir);
             let detected_command = gitterm_core::workspace_config::detect_run_command(&dir);
             Ok::<_, String>(gitterm_core::workspace_config::RepoEdit::Add {

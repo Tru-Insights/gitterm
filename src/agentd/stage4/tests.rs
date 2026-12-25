@@ -44,16 +44,18 @@ fn stage4_proto_additive() {
             .find(|candidate| candidate.name == message.name)
             .unwrap_or_else(|| panic!("message {} was removed", message.name()));
         let mut current = current.clone();
-        let stage6_field = match message.name() {
+        let added_field = match message.name() {
             "HandshakeResponse" => Some((10, "subsystems")),
             "WatchTasksRequest" => Some((1, "pr_deltas")),
             "WatchTasksEvent" => Some((6, "subsystems")),
             "StartSessionRequest" => Some((10, "local_browser")),
             "TaskHostEvent" => Some((10, "task_host_error_changed")),
             "ReplayDone" => Some((2, "link_generation")),
+            "ClaudeChatServerMessage" => Some((5, "followed_checkout")),
+            "HostActionRequest" => Some((15, "inspect_task_worktree")),
             _ => None,
         };
-        if let Some((number, name)) = stage6_field {
+        if let Some((number, name)) = added_field {
             current
                 .field
                 .retain(|field| (field.number(), field.name()) != (number, name));

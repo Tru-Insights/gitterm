@@ -170,13 +170,13 @@ fn inputs(open: &[&str]) -> Inputs {
         selected: None,
         general_sessions: 1,
         compact: false,
+        rail_worktrees_stale: false,
         open_sessions: open.iter().map(|id| target(id)).collect(),
         titles: Default::default(),
         presets: vec![],
         open_chats: vec![],
         conversations: vec![],
         worktrees: vec![],
-        delivery_probes: Default::default(),
     }
 }
 

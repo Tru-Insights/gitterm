@@ -25,7 +25,7 @@ pub type FileKey = (Group, String);
 pub type Patches = BTreeMap<FileKey, Arc<str>>;
 
 /// Match the Iced review's initial per-file text limits; explicit expansion is unrestricted.
-pub use gitterm_core::git_diff::{LARGE_BYTES, LARGE_LINES};
+pub use gitterm_core::remote::repo::{LARGE_BYTES, LARGE_LINES};
 
 #[derive(Debug)]
 pub struct ReviewFile {
