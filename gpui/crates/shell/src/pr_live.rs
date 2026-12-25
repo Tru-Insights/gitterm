@@ -1234,7 +1234,7 @@ impl crate::Shell {
                 .owner
                 .read(cx)
                 .iced_workspace(workspace.workspace.id)
-                .is_some_and(|w| !crate::work_background::local(w))
+                .is_some_and(|w| !crate::work_focus::local(w))
             {
                 continue;
             }
@@ -2057,7 +2057,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn tru274_rereview_f1_worker_pr_keeps_coordinator_transcript_stale() {
-        crate::work_background::tests::fixture_process(
+        crate::work_process_tests::fixture_process(
             "pr_live::tests::tru274_rereview_f1_worker_pr_keeps_coordinator_transcript_stale",
             |root| {
                 std::fs::write(

@@ -44,6 +44,7 @@ pub struct Stage4Services {
     pub default_gpui_root: Option<PathBuf>,
     /// One activation at a time.
     activating: Arc<tokio::sync::Mutex<()>>,
+    stopping: tokio_util::sync::CancellationToken,
 }
 
 #[allow(clippy::result_large_err)] // Tonic handlers return Status by value.
@@ -145,6 +146,7 @@ impl Stage4Services {
             relay: super::relay::Relay::default(),
             default_gpui_root,
             activating: Arc::new(tokio::sync::Mutex::new(())),
+            stopping: tokio_util::sync::CancellationToken::new(),
         }))
     }
 
@@ -161,6 +163,9 @@ impl Stage4Services {
         if self.host.connections().is_some() {
             capabilities.push(names::CONNECTIONS_CAPABILITY.to_owned());
             capabilities.push(names::CONNECTION_RELAY_CAPABILITY.to_owned());
+        }
+        if self.host.work().is_some() {
+            capabilities.push(names::WORK_CAPABILITY.to_owned());
         }
         capabilities
     }
@@ -207,6 +212,31 @@ impl Stage4Services {
             Ok(Err(error)) => eprintln!("[stage4] resume settings: {error}"),
             Err(error) => eprintln!("[stage4] resume settings task: {error}"),
         }
+    }
+
+    pub async fn shutdown_work(&self) {
+        self.stopping.cancel();
+        let _running = self.activating.lock().await;
+        if let Some(work) = self.host.work() {
+            work.shutdown().await;
+        }
+    }
+
+    async fn activate_work(&self) -> Result<pb::Stage4HandoffReceipt, Status> {
+        let running = self.activating.clone().lock_owned().await;
+        if self.stopping.is_cancelled() {
+            return Err(Status::unavailable("agent is stopping"));
+        }
+        let (source, _) = self.source()?;
+        let host = self.host.clone();
+        let receipt = tokio::task::spawn_blocking(move || {
+            let _running = running;
+            host.activate_k(&source, Duration::from_secs(30))
+        })
+        .await
+        .map_err(|error| Status::internal(format!("Work move task: {error}")))?
+        .map_err(handoff_status)?;
+        Ok(handoff_message(&receipt, receipt.notes.join("; ")))
     }
 
     /// D, then P with `gpui` (plan §2.4 "Triggers").
@@ -690,6 +720,7 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
         let receipts = match handoff.as_str() {
             "d" | "p" => self.0.activate(None, false).await?,
             "n" => self.0.activate(None, true).await?,
+            names::HANDOFF_WORK => return self.0.activate_work().await.map(Response::new),
             _ => {
                 return Err(Status::unimplemented(format!(
                     "handoff {handoff:?} is not in this build"

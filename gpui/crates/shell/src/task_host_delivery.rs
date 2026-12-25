@@ -508,7 +508,7 @@ pub(crate) fn forward_turn_ends(
                     .read(cx)
                     .iced_workspace(workspace)
             })
-            .is_some_and(crate::work_background::local)
+            .is_some_and(crate::work_focus::local)
             && !view.read(cx).is_remote()
             && !view.read(cx).is_agent_local();
         if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|host| host.0.clone()) {

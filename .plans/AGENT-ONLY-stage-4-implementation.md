@@ -951,6 +951,72 @@ settings), not by shelling through a login shell. The spike result goes in the
 slice 4 PR. In the shipped code, any such failure shows in the notes status
 (`notes_env_failure_status`) and never stops the scheduler.
 
+**Slice 4 record (2026-12-17).**
+
+- Parent after merging `origin/v6` (`f601ddd5`) into the slice 3 head
+  (`30c660ef`): `965a3a79d39feb4c0d7f0824c77d4810eec956c4`.
+- Entry gate passed on the owner's laptop, as reported by the coordinator.
+  The installed launchd agent spawned both commands (launchd → agent →
+  child). The real `~/Work` push to the `work-notes` SSH remote exited 0
+  with “Everything up-to-date”. `linear --workspace truinsights issue view
+  TRU-150` returned the issue. The mini has no Linear CLI, so the laptop
+  ran the lookup. The coordinator report did not include the exact child
+  `PATH`, `HOME`, `SSH_AUTH_SOCK` or raw stderr. The worker used temporary
+  roots, a bare Git remote and stub CLI for verification.
+- GPUI and the headless CLI activate K after the existing D/P/N activation
+  call. Headless P can still remain pending until an eligible GPUI root
+  is supplied. The K receipt stays staged during the old-client wait.
+  The agent reads the historical issue file only after the drain while
+  new older handshakes are excluded.
+- Park requests follow a durable local-owner catalog park, including the
+  grouped desktop owner edit. The client's in-memory claim for new Work
+  is an optional value on that edit and is kept out of the saved workspace.
+- Work is local-owner plus enrolled-device only. Interest belongs to a live
+  stream and is discarded on disconnect, with the round, fetch backoff and
+  file writer shared by that host. The issue file uses the dedicated Stage 4
+  writer queue. The GPUI opens a stream only for the shown sidebar. Existing
+  Git and Linear jobs run on agent workers, with no Work jobs scheduled by
+  chat or terminal events at 70 panes and 10,000 chat events.
+- The 13 feature probes and five Stage 4 guard tests exited 0 on the slice.
+  They used a bare notes remote and an executable stub for Linear. A temporary
+  checkout made from the merged parent ran the feature probes with the
+  corresponding slice behavior reverted. That run exited 101 with 0 passed
+  and 13 failed.
+
+  | Reverted behavior | Failed regressions |
+  |---|---|
+  | No agent notes writer with GPUI absent | `notes_headless`, `park_commits`, `notes_conflict_kept`, `notes_env_failure_status`, `shutdown_drains_an_in_flight_notes_push` |
+  | No agent-driven issue rounds | `issue_dedupe_across_clients`, `issue_fanout_scoped`, `issue_failure_backoff` |
+  | Relaxed interest cap | `set_interest_bounded` |
+  | Issue file copy bypassed | `import_k_round_trip` |
+  | Five-second issue wake loop restored | `idle_no_cli` |
+  | K floor and drain bypassed | `old_writers_fenced_k`, `k_waits_for_old_sessions` |
+
+  Restoring the parent's `work_background.rs` also made
+  `gpui_has_no_pre_cutover_writers` fail (guard run exit 101).
+
+- The root workspace build and both format checks exited 0. Root workspace
+  Clippy with `-D warnings` exited 0 with and without Excalidraw. The full
+  Excalidraw run stopped at ACP fixture readiness timeouts (exit 101).
+  The ten ACP tests passed on their Excalidraw rerun (exit 0, four test
+  threads). An additional root all-targets run reported an existing
+  `await_holding_lock` lint in `crates/gitterm-mobile/tests/phone.rs:309` and
+  exited 101.
+- The GPUI workspace suite exited 0, with 1,391 shell tests passed and one
+  ignored. The 71-pane idle test passed with zero Stage 4 writes or Work
+  updates. GPUI Clippy with `-D warnings` and its dependency guard exited 0.
+- Coordinator live checks remain:
+  - On the laptop and mini, verify headless quiet-period commit and push,
+    park-triggered commit, and the 15-minute sync. Check the Work status
+    during a Git credential failure and after the normal retry succeeds.
+  - On the laptop, display Work and verify a saved and an uncached Linear
+    title, then close Work and confirm that title lookups stop. On the mini,
+    verify the missing-CLI status when an uncached issue is shown.
+  - With an older `d,p,n` app connected, confirm the K wait and refusal.
+    Quit the older app, retry, and confirm that it shows “Update app” with
+    the agent both up and down. Reopen Work with the K build after an agent
+    restart and verify its notes status and issue titles reconnect.
+
 **Rollout and cutover.**
 
 - Slices ship in order, one install each. Each install is one-way once its

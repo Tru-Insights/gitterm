@@ -137,7 +137,10 @@ mod typing_redraw_tests;
 pub mod usage;
 #[cfg(test)]
 mod w6b_tests;
-mod work_background;
+mod work_client;
+mod work_focus;
+#[cfg(test)]
+mod work_process_tests;
 pub mod work_sidebar;
 pub mod workspace_bar;
 pub mod workspace_config;
@@ -302,6 +305,7 @@ pub struct Shell {
     bar_menu: Option<workspace_bar::Menu>,
     browser: browser::State,
     work_sidebars: HashMap<WorkspaceId, Entity<work_sidebar::WorkSidebar>>,
+    visible_work_sidebar: Option<WorkspaceId>,
     work_subscriptions: HashMap<WorkspaceId, Subscription>,
     agent_sidebars: HashMap<WorkspaceId, Entity<agent_sidebar::AgentSidebar>>,
     agent_subscriptions: HashMap<WorkspaceId, Subscription>,
@@ -938,6 +942,7 @@ impl Shell {
             bar_menu: None,
             browser: browser::State::new(cx),
             work_sidebars: HashMap::new(),
+            visible_work_sidebar: None,
             work_subscriptions: HashMap::new(),
             agent_sidebars: HashMap::new(),
             agent_subscriptions: HashMap::new(),
@@ -962,7 +967,6 @@ impl Shell {
                         shell.poll_chats_overview(window, cx);
                         shell.poll_task_rail_worktrees(cx);
                         shell.auto_tell_pr_news(cx);
-                        shell.poll_shown_issue_titles(cx);
                         shell.sync_git_visibility(false, cx);
                         if let Some(id) = shell.active_workspace(cx) {
                             let state = shell.workspace(id);
@@ -7017,7 +7021,6 @@ fn open_shell(
         let chat_services = live_services.as_deref().cloned();
         let pr_services = live_services.clone();
         let started = if let Some(services) = live_services {
-            work_background::LiveWork::install(services.state_root(), &settings, cx);
             task_host::TaskHostOwner::start_live(config, host_lock, services, cx)
         } else {
             task_host::TaskHostOwner::start_locked(config, host_lock, cx)
@@ -9130,6 +9133,7 @@ impl Shell {
             content.sync_covers(window, cx);
         });
         self.ensure_work_sidebars(window, cx);
+        self.sync_work_watch(cx);
         self.sync_mirror_workers(cx);
         self.sync_review_selection(cx);
         self.ensure_rosters(window, cx);
