@@ -362,6 +362,28 @@ fn subagent_roster_updates_background_state_reveals_and_dismisses_locally(cx: &m
     click("chat-roster-toggle".into(), cx);
     assert!(bounds("roster-sub:agent".into(), cx).is_some());
     assert!(bounds("roster-dismiss-sub:agent".into(), cx).is_none());
+    chat.update(cx, |view, cx| {
+        view.set_roster(
+            vec![roster::RosterEntry {
+                id: "worker".into(),
+                name: "Worker".into(),
+                model: String::new(),
+                checkout: String::new(),
+                activity: String::new(),
+                state: roster::WorkerState::Done,
+                started_at_ms: None,
+                ended_at_ms: None,
+                duration_ms: None,
+                tokens: None,
+                sequence: 0,
+            }],
+            cx,
+        );
+        view.set_roster(vec![], cx);
+    });
+    draw(cx);
+    assert!(chat.read_with(cx, |view, _| view.roster_open));
+    assert!(bounds("roster-sub:agent".into(), cx).is_some());
     click("roster-sub:agent".into(), cx);
     chat.read_with(cx, |view, cx| {
         assert!(view.row_views[0].as_ref().unwrap().read(cx).sub_open);

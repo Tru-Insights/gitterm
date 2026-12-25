@@ -95,6 +95,25 @@ pub fn visible_counts(
     counts
 }
 
+/// Visible Done rows that can be hidden without hiding a non-Done child.
+pub fn hideable_finished<'a>(
+    input: &'a [RosterEntry],
+    hidden: &'a std::collections::HashSet<String>,
+) -> impl Iterator<Item = &'a str> {
+    let protected_parents: std::collections::HashSet<_> = input
+        .iter()
+        .filter(|row| row.state != WorkerState::Done)
+        .filter_map(|row| exec_parent(&row.id))
+        .collect();
+    input.iter().filter_map(move |row| {
+        (row.state == WorkerState::Done
+            && !hidden.contains(&row.id)
+            && exec_parent(&row.id).is_none_or(|parent| !hidden.contains(parent))
+            && !protected_parents.contains(row.id.as_str()))
+        .then_some(row.id.as_str())
+    })
+}
+
 /// Preserve host-only order; merge chat-owned rows like Iced: live, then newest.
 pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
     let mut ordered: Vec<_> = input.iter().collect();
@@ -290,6 +309,40 @@ mod tests {
         );
         assert_eq!(visible_counts(&[], &hidden).total(), 0);
     }
+    #[test]
+    fn hide_finished_keeps_a_done_parent_with_a_non_done_child() {
+        let entry = |id: &str, state| RosterEntry {
+            id: id.into(),
+            name: String::new(),
+            model: String::new(),
+            checkout: String::new(),
+            activity: String::new(),
+            state,
+            started_at_ms: None,
+            ended_at_ms: None,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
+        };
+        let mut input = [
+            entry("done", WorkerState::Done),
+            entry("cx:parent", WorkerState::Done),
+            entry("cx:parent:child", WorkerState::Blocked),
+            entry("cx:hidden", WorkerState::Done),
+            entry("cx:hidden:child", WorkerState::Done),
+        ];
+        let hidden = ["cx:hidden".to_owned()].into_iter().collect();
+        assert_eq!(
+            hideable_finished(&input, &hidden).collect::<Vec<_>>(),
+            ["done"]
+        );
+        input[2].state = WorkerState::Done;
+        assert_eq!(
+            hideable_finished(&input, &hidden).collect::<Vec<_>>(),
+            ["done", "cx:parent", "cx:parent:child"]
+        );
+    }
+
     #[test]
     fn subagents_merge_with_delegations_by_live_then_start_or_appearance() {
         let entry = |id: &str, state, start, sequence| RosterEntry {

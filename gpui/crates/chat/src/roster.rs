@@ -33,6 +33,12 @@ pub(crate) fn render_summary(
         }
     }
     let label = parts.join(" · ");
+    let action = if open {
+        "Hide agent list"
+    } else {
+        "Show agent list"
+    };
+    let accessibility_label = format!("{action}, {}", parts.join(", "));
     Some(
         Button::new("chat-roster-toggle")
             .debug_selector(|| "chat-roster-toggle".into())
@@ -46,16 +52,13 @@ pub(crate) fn render_summary(
                             .id("chat-roster-summary-dot")
                             .debug_selector(|| "chat-roster-summary-dot".into())
                             .size(px(6.))
+                            .flex_none()
                             .rounded_full()
                             .bg(rgb(color)),
                     )
                     .child(label),
             )
-            .accessibility_label(if open {
-                "Hide agent list"
-            } else {
-                "Show agent list"
-            })
+            .accessibility_label(accessibility_label)
             .text_size(px(appearance.size(11.5)))
             .px(px(7.))
             .py(px(2.))
@@ -73,9 +76,8 @@ pub(crate) fn render_summary(
 pub(crate) fn render(
     input: &[RosterEntry],
     hidden: &std::collections::HashSet<String>,
-    now_ms: u64,
     appearance: crate::ChatAppearance,
-    max_height: gpui::Pixels,
+    scroll: &gpui::ScrollHandle,
     clocks: &mut std::collections::HashMap<String, gpui::Entity<Clock>>,
     cx: &mut gpui::Context<crate::ChatView>,
 ) -> impl gpui::IntoElement {
@@ -85,7 +87,7 @@ pub(crate) fn render(
     };
     use gpui_component::button::Button;
     let palette = appearance.palette();
-    let rows: Vec<_> = rows(input, now_ms)
+    let rows: Vec<_> = rows(input, crate::composer::now_ms())
         .into_iter()
         .filter(|row| {
             !hidden.contains(&row.id)
@@ -105,22 +107,15 @@ pub(crate) fn render(
             clocks.insert(row.id.clone(), cx.new(|cx| Clock::new(row.clone(), cx)));
         }
     }
-    let parents_with_live_children: std::collections::HashSet<_> = input
-        .iter()
-        .filter(|child| child.state != WorkerState::Done)
-        .filter_map(|child| exec_parent(&child.id))
-        .collect();
-    let hide_finished = input.iter().any(|row| {
-        row.state == WorkerState::Done
-            && !hidden.contains(&row.id)
-            && exec_parent(&row.id).is_none_or(|parent| !hidden.contains(parent))
-            && !parents_with_live_children.contains(row.id.as_str())
-    });
+    let hide_finished = hideable_finished(input, hidden).next().is_some();
     div()
         .id("chat-roster")
         .debug_selector(|| "chat-roster".into())
-        .max_h(max_height)
+        .min_h_0()
+        .max_h_full()
         .overflow_y_scroll()
+        .track_scroll(scroll)
+        .occlude()
         .flex()
         .flex_col()
         .gap(px(2.))
@@ -136,8 +131,6 @@ pub(crate) fn render(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .border_t_1()
-                .border_color(rgb(palette.border))
                 .pt(px(4.))
                 .px(px(6.))
                 .pb(px(6.))

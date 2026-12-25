@@ -763,3 +763,53 @@ fn tru274_input_border_follows_iced_focus(cx: &mut TestAppContext) {
         assert!(button.top() >= input.top() && button.bottom() <= input.bottom());
     }
 }
+
+#[gpui::test]
+fn unbroken_draft_wraps_clear_of_bottom_aligned_buttons_at_chat_font_limits(
+    cx: &mut TestAppContext,
+) {
+    let (chat, cx) = setup(vec![], cx);
+    cx.simulate_resize(size(px(650.), px(800.)));
+    for font_size in [11., 22.] {
+        chat.update_in(cx, |view, window, cx| {
+            view.set_appearance(
+                ChatAppearance {
+                    font_size,
+                    ..Default::default()
+                },
+                cx,
+            );
+            view.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        draw(cx);
+        let empty = cx.debug_bounds("composer-input").unwrap();
+        chat.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).display_map().wrap_row_count(), 1);
+        });
+        assert!(empty.size.height < px(65.), "font {font_size}: {empty:?}");
+        chat.update_in(cx, |view, window, cx| {
+            view.composer
+                .update(cx, |input, cx| input.set_value("W".repeat(160), window, cx));
+        });
+        draw(cx);
+        let frame = cx.debug_bounds("composer-input").unwrap();
+        let send = cx.debug_bounds("composer-send").unwrap();
+        let stop = cx.debug_bounds("composer-stop").unwrap();
+        let text = chat.read_with(cx, |view, cx| {
+            let input = view.composer.read(cx);
+            assert!(input.display_map().wrap_row_count() > 1);
+            input.text_bounds().unwrap()
+        });
+        assert!(frame.size.height > empty.size.height);
+        assert!(
+            text.right() <= send.left(),
+            "font {font_size}: text={text:?}, Send={send:?}"
+        );
+        assert!(send.right() < stop.left());
+        for button in [send, stop] {
+            assert!(frame.bottom() - button.bottom() <= px(5.));
+            assert!(frame.bottom() > button.bottom());
+        }
+    }
+}
