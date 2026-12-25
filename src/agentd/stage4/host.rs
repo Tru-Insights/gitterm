@@ -51,6 +51,14 @@ impl DesktopSource {
             ),
         }
     }
+
+    /// Whether `receipt` was written for this root, allowing for a restart
+    /// that renumbered its device.
+    fn is_recorded_in(&self, receipt: &HandoffReceipt) -> bool {
+        self.root == receipt.source
+            && self.identity
+                == state_handoff::resume_identity(&receipt.source, receipt.source_identity)
+    }
 }
 
 /// A GPUI root offered to handoff P. It counts as supplied when it is the
@@ -262,10 +270,7 @@ impl Stage4Host {
     }
 
     fn check_n_source(&self, source: &DesktopSource, receipt: &HandoffReceipt) -> Result<()> {
-        if source.root != receipt.source
-            || source.identity
-                != state_handoff::resume_identity(&receipt.source, receipt.source_identity)
-        {
+        if !source.is_recorded_in(receipt) {
             return Err(HandoffError::Invalid(
                 "handoff N belongs to a different desktop source".into(),
             ));
@@ -374,7 +379,7 @@ impl Stage4Host {
     }
 
     fn check_k_source(source: &DesktopSource, receipt: &HandoffReceipt) -> Result<()> {
-        if source.root != receipt.source || source.identity != receipt.source_identity {
+        if !source.is_recorded_in(receipt) {
             return Err(HandoffError::Invalid(
                 "handoff K belongs to a different desktop source".into(),
             ));
@@ -502,9 +507,7 @@ impl Stage4Host {
         let snapshot = catalog
             .snapshot()
             .map_err(|_| HandoffError::Invalid("the workspace catalog is not active".into()))?;
-        if snapshot.activation.source != source.root
-            || snapshot.activation.source_identity != source.identity
-        {
+        if DesktopSource::saved(&snapshot.activation) != *source {
             return Err(HandoffError::Invalid(
                 "the desktop source changed during activation; retry".into(),
             ));
@@ -543,7 +546,7 @@ impl Stage4Host {
     }
 
     fn check_v_source(source: &DesktopSource, receipt: &HandoffReceipt) -> Result<()> {
-        if source.root != receipt.source || source.identity != receipt.source_identity {
+        if !source.is_recorded_in(receipt) {
             return Err(HandoffError::Invalid(
                 "handoff V belongs to a different desktop source".into(),
             ));

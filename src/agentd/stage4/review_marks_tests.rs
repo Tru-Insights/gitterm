@@ -433,3 +433,24 @@ async fn v_waits_for_old_sessions_and_disconnected_writers() {
         .iter()
         .any(|mark| mark.file == "during-drain" && mark.content_id == "last"));
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn v_resumes_after_a_restart_changed_the_device_number() {
+    let (f, source) = fixture().await;
+    let mut receipt = activate(&f, &source);
+    let path = receipt::receipt_path(f.services.host.root(), HANDOFF_REVIEW_MARKS);
+    let (device, inode) = source.identity.unwrap();
+    for (saved, resumes) in [
+        ((device + 2, inode), true),
+        ((device + 2, inode + 1), false),
+    ] {
+        receipt.source_identity = Some(saved);
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let resumed =
+            f.services
+                .host
+                .activate_v(&source, &f.services.catalog, Duration::ZERO, |_| Ok(false));
+        assert_eq!(resumed.is_ok(), resumes, "{resumed:?}");
+    }
+}
