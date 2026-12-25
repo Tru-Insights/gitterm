@@ -139,12 +139,6 @@ impl WorkspaceStatus {
                     task_context: tab.task_id.is_some(),
                     panel_repo: None,
                     follow: Default::default(),
-                    #[cfg(test)]
-                    observed_events: 0,
-                    #[cfg(test)]
-                    follow_listing: false,
-                    #[cfg(test)]
-                    follow_pending: Vec::new(),
                 },
             );
         }
@@ -178,13 +172,19 @@ impl WorkspaceStatus {
         self.workspaces.iter().map(|w| w.folder.clone()).collect()
     }
     pub fn repository(&self, id: WorkspaceId) -> &str {
-        &self
+        let workspace = self
             .workspaces
             .iter()
             .find(|w| w.id == id)
-            .expect("owned workspace")
-            .status
-            .repo_name
+            .expect("owned workspace");
+        if workspace.checked {
+            return &workspace.status.repo_name;
+        }
+        workspace
+            .root
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or(&workspace.status.repo_name)
     }
     pub fn status_view(&self, id: WorkspaceId) -> GitStatus {
         let workspace = self

@@ -277,60 +277,17 @@ fn read_worktrees(
     stop: &CancellationToken,
     allowed: impl Fn(&Path) -> bool,
 ) -> Result<Option<RepoWorktrees>, String> {
-    if stop.is_cancelled() {
+    let Some(rows) = read_worktree_topology(git, root, stop)? else {
         return Ok(None);
-    }
-    if root.canonicalize().ok().as_deref() != Some(root) {
-        return Err(format!("Repo checkout moved: {}", root.display()));
-    }
-    let output = git.text(
-        root,
-        &[
-            "--no-optional-locks",
-            "worktree",
-            "list",
-            "--porcelain",
-            "-z",
-        ],
-    )?;
+    };
     let mut snapshot = RepoWorktrees::default();
-    for records in output.split("\0\0") {
+    for RegisteredWorktree { mut row, canonical } in rows {
         if stop.is_cancelled() {
             return Ok(None);
         }
-        let mut records = records.split('\0');
-        let Some(path) = records
-            .next()
-            .and_then(|record| record.strip_prefix("worktree "))
-        else {
-            continue;
-        };
-        let path = PathBuf::from(path);
-        let canonical = path.canonicalize().ok();
-        let is_current = canonical.as_deref() == Some(root);
-        let mut row = RepoWorktreeRow {
-            path: canonical
-                .as_deref()
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned(),
-            current: is_current,
-            ..Default::default()
-        };
-        for record in records {
-            if let Some(head) = record.strip_prefix("HEAD ") {
-                row.head = head.into();
-            } else if let Some(branch) = record.strip_prefix("branch ") {
-                row.branch = branch.strip_prefix("refs/heads/").unwrap_or(branch).into();
-            } else if record == "detached" {
-                row.detached = true;
-            } else if record.starts_with("prunable") {
-                row.prunable = true;
-            }
-        }
         if let Some(path) = canonical.filter(|path| allowed(path) && path.is_dir()) {
             let collected;
-            let status = if is_current {
+            let status = if row.current {
                 current
             } else {
                 collected = git.checkout_status(&path);
@@ -388,6 +345,81 @@ fn read_worktrees(
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(Some(snapshot))
+}
+
+pub(super) fn worktree_topology(root: &Path) -> Result<RepoWorktrees, String> {
+    let rows = read_worktree_topology(&Git::default(), root, &CancellationToken::new())?
+        .ok_or("Repo worktree read cancelled")?;
+    Ok(RepoWorktrees {
+        worktrees: rows.into_iter().map(|worktree| worktree.row).collect(),
+        ..Default::default()
+    })
+}
+
+struct RegisteredWorktree {
+    row: RepoWorktreeRow,
+    canonical: Option<PathBuf>,
+}
+
+fn read_worktree_topology(
+    git: &Git,
+    root: &Path,
+    stop: &CancellationToken,
+) -> Result<Option<Vec<RegisteredWorktree>>, String> {
+    if stop.is_cancelled() {
+        return Ok(None);
+    }
+    if root.canonicalize().ok().as_deref() != Some(root) {
+        return Err(format!("Repo checkout moved: {}", root.display()));
+    }
+    let output = git.text(
+        root,
+        &[
+            "--no-optional-locks",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ],
+    )?;
+    let mut rows = Vec::new();
+    for records in output.split("\0\0") {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
+        let mut records = records.split('\0');
+        let Some(path) = records
+            .next()
+            .and_then(|record| record.strip_prefix("worktree "))
+        else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        let canonical = path.canonicalize().ok();
+        let is_current = canonical.as_deref() == Some(root);
+        let mut row = RepoWorktreeRow {
+            path: canonical
+                .as_deref()
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned(),
+            current: is_current,
+            ..Default::default()
+        };
+        for record in records {
+            if let Some(head) = record.strip_prefix("HEAD ") {
+                row.head = head.into();
+            } else if let Some(branch) = record.strip_prefix("branch ") {
+                row.branch = branch.strip_prefix("refs/heads/").unwrap_or(branch).into();
+            } else if record == "detached" {
+                row.detached = true;
+            } else if record.starts_with("prunable") {
+                row.prunable = true;
+            }
+        }
+        rows.push(RegisteredWorktree { row, canonical });
+    }
+    Ok(Some(rows))
 }
 
 fn changes<'a, T>(

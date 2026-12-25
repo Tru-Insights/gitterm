@@ -13,6 +13,8 @@ use std::{
 use crate::pr_confirm;
 mod repo;
 #[cfg(test)]
+pub(crate) use repo::fixture_snapshot as fixture_branch_snapshot;
+#[cfg(test)]
 #[path = "task_host_index_fixture.rs"]
 pub(crate) mod task_host_index_fixture;
 use gitterm_core::work::pr_actions::{self, ActionKind, PrActionConfirm, RowGate};
@@ -31,27 +33,30 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 
-/// A failed executor build still completes the reducer's refresh job. Keep
-/// the previous rows so the next poll can retry without clearing the sidebar.
+// The historical reducer and descriptor-budget fixtures supply their own rows.
+// The live sidebar gets measured rows through its Repo subscription.
 #[cfg(test)]
-fn refresh_branches(
+fn fixture_refresh_completion(
     plan: gitterm_core::work::state::RefreshPlan,
     runtime: std::io::Result<std::sync::Arc<tokio::runtime::Runtime>>,
 ) -> gitterm_core::work::state::RefreshOutcome {
-    match runtime {
-        Ok(runtime) => runtime.block_on(gitterm_core::workspace_overview::refresh(plan)),
-        Err(error) => {
-            let error = format!("Work refresh runtime: {error}");
-            eprintln!("[work] {error}");
-            gitterm_core::work::state::RefreshOutcome {
-                mode: plan.mode,
-                branches: plan.previous,
-                errors: vec![error],
-                git_runs: 0,
-                skipped_unchanged: 0,
-                took: std::time::Duration::ZERO,
+    let mut branches = plan.previous;
+    let errors = match runtime {
+        Ok(_) => {
+            for branch in &mut branches {
+                branch.owned.gone = !branch.owned.checkout.is_dir();
             }
+            Vec::new()
         }
+        Err(error) => vec![format!("Work refresh runtime: {error}")],
+    };
+    gitterm_core::work::state::RefreshOutcome {
+        mode: plan.mode,
+        branches,
+        errors,
+        git_runs: 0,
+        skipped_unchanged: 0,
+        took: std::time::Duration::ZERO,
     }
 }
 
@@ -969,7 +974,7 @@ impl WorkSidebar {
             if let Some(probe) = &probe {
                 probe.wait().await;
             }
-            let result = refresh_branches(request.plan, runtime);
+            let result = fixture_refresh_completion(request.plan, runtime);
             Some((request.stamp, request.visible, result))
         });
         cx.spawn(async move |view, cx| {

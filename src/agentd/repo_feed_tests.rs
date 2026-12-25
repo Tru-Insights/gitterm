@@ -759,6 +759,7 @@ async fn repo_feed_principals_and_checkout_scope() {
     let escape = fixture.checkout.join("escape");
     std::os::unix::fs::symlink(&outsider, &escape).unwrap();
     let list = |workspace: &str, checkout: &Path| pb::RepoListBranchesRequest {
+        worktree_topology: false,
         workspace_uid: workspace.into(),
         checkout: checkout.to_string_lossy().into_owned(),
     };
@@ -1288,6 +1289,7 @@ async fn repo_feed_lists_untracked_remote_branches_for_review() {
     let reply = fixture
         .client
         .list_branches(shared(pb::RepoListBranchesRequest {
+            worktree_topology: false,
             workspace_uid: "repo-fixture".into(),
             checkout: fixture.checkout.to_string_lossy().into_owned(),
         }))

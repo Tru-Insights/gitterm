@@ -776,12 +776,6 @@ impl Shell {
                     });
                 },
             ));
-            subscriptions.push(cx.subscribe(
-                &host,
-                |shell, _, _: &task_host::AgentLinkReady, cx| {
-                    shell.refresh_repo_capability(cx);
-                },
-            ));
             subscriptions.push(cx.observe(&host, |shell, _, cx| {
                 shell
                     .owner
@@ -7324,6 +7318,12 @@ fn open_shell(
                             .update(cx, |owner, cx| owner.watch_workspace_recovery(notices, cx));
                     }
                     if let Some((root, updates)) = local_catalog_watch {
+                        shell._subscriptions.push(cx.subscribe(
+                            &shell.owner,
+                            |shell, _, _: &owner::LocalCatalogReconnected, cx| {
+                                shell.refresh_repo_capability(cx);
+                            },
+                        ));
                         shell
                             .owner
                             .update(cx, |owner, cx| owner.watch_local_catalog(root, updates, cx));
@@ -8846,6 +8846,7 @@ mod tests {
         });
         draw(cx); // Empty state is renderable and has no implicit workspace.
         assert!(cx.read(|cx| shell.read(cx).active_workspace(cx)).is_none());
+        let (_sandbox, _agent) = crate::repo_client::attach_fixture_scope(cx, repo.path(), &[]);
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
                 shell
@@ -8856,9 +8857,6 @@ mod tests {
                     )
                     .unwrap();
                 shell.select_workspace(0, window, cx);
-                shell.owner.update(cx, |owner, cx| {
-                    owner.dispatch(Intent::Maintenance { focused: true }, Instant::now(), cx)
-                });
             })
         });
         let (owner, dock, pane, git_id) = cx.read(|cx| {

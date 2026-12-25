@@ -360,7 +360,6 @@ impl TaskHostOwner {
                     return;
                 }
                 self.agent.ready = true;
-                cx.emit(super::AgentLinkReady);
                 for uid in self.agent.registrations.keys() {
                     self.host.issue_caller(uid);
                 }

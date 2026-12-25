@@ -1686,12 +1686,15 @@ message RepoAggregateReviewResponse {
 message RepoListBranchesRequest {
   string workspace_uid = 1;
   string checkout = 2;
+  // Request registered checkout paths and their branches without status counts.
+  bool worktree_topology = 3;
 }
 message RepoListBranchesResponse {
   repeated RepoBranchRow branches = 1;
   optional string head = 2;
   repeated string remote_refs = 3;
   optional bool is_git_repo = 4;
+  RepoWorktrees worktree_topology = 5;
 }
 message RepoWatchBranch {
   string checkout = 1;

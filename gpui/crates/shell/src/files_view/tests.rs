@@ -714,9 +714,6 @@ fn tab_context_gap3_files_directory_and_selection_return_with_the_tab(cx: &mut T
                     task_context: false,
                     panel_repo: None,
                     follow: Default::default(),
-                    observed_events: 0,
-                    follow_listing: false,
-                    follow_pending: Vec::new(),
                 },
             );
         }
@@ -923,28 +920,21 @@ fn tab_context_gap5_chat_events_and_strip_toggle_wire_files_and_git(cx: &mut Tes
         (shell.owner.clone(), sessions, chats)
     });
     let workspace = crate::data::WorkspaceId::fixture(1);
+    let (_sandbox, _agent) =
+        crate::repo_client::attach_fixture_scope(cx, &repo, &[&linked[0], &linked[1]]);
+    owner.update(cx, |owner, cx| owner.refresh_repo_scope(cx));
+    let checkout_event = |index: usize| {
+        RuntimeEvent::Harness(HarnessEvent::CheckoutContext(
+            gitterm_core::chat::types::CheckoutContext {
+                checkout: Some(linked[index].clone()),
+                branch: Some(["one", "two"][index].into()),
+                label: Some(["one", "two"][index].into()),
+            },
+        ))
+    };
     let emit = |index: usize, cx: &mut VisualTestContext| {
         chats[index].update(cx, |chat, cx| {
-            for event in [
-                HarnessEvent::ItemStarted {
-                    id: "read".into(),
-                    kind: gitterm_core::chat::types::ItemKind::ToolCall {
-                        name: "Read".into(),
-                        input: serde_json::json!({"file_path": linked[index].join("fixture.txt")}),
-                    },
-                },
-                HarnessEvent::ItemCompleted {
-                    id: "read".into(),
-                    output: String::new(),
-                    is_error: false,
-                },
-            ] {
-                chat.receive_runtime_event(
-                    &chat.runtime_source(),
-                    RuntimeEvent::Harness(event),
-                    cx,
-                );
-            }
+            chat.receive_runtime_event(&chat.runtime_source(), checkout_event(index), cx);
         });
     };
     let owner_handle = owner.clone();
@@ -1032,17 +1022,7 @@ fn tab_context_gap5_chat_events_and_strip_toggle_wire_files_and_git(cx: &mut Tes
         (id, chat.clone())
     });
     new_chat.update(cx, |chat, cx| {
-        chat.receive_runtime_event(
-            &chat.runtime_source(),
-            RuntimeEvent::Harness(HarnessEvent::ItemStarted {
-                id: "unsaved-read".into(),
-                kind: gitterm_core::chat::types::ItemKind::ToolCall {
-                    name: "Read".into(),
-                    input: serde_json::json!({"file_path": linked[0].join("new.txt")}),
-                },
-            }),
-            cx,
-        );
+        chat.receive_runtime_event(&chat.runtime_source(), checkout_event(0), cx);
     });
     wait_context(&linked[0], "one", cx);
     owner.read_with(cx, |owner, _| {
@@ -1125,9 +1105,6 @@ fn tru274_row41_cd_subfolder_survives_repo_toplevel_discovery(cx: &mut TestAppCo
                 task_context: false,
                 panel_repo: None,
                 follow: Default::default(),
-                observed_events: 0,
-                follow_listing: false,
-                follow_pending: vec![],
             },
         );
         o.dispatch(

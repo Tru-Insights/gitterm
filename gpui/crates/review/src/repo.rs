@@ -174,6 +174,7 @@ pub async fn target(
         .list_branches(
             scope
                 .request(pb::RepoListBranchesRequest {
+                    worktree_topology: false,
                     workspace_uid: scope.workspace_uid.clone(),
                     checkout: checkout.clone(),
                 })

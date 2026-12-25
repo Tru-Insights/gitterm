@@ -687,6 +687,8 @@ fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppC
         let crate::pane::PaneContent::Terminal(terminal) = &pane.content else { panic!("terminal mounted") };
         (s.owner.clone(), session, terminal.clone())
     });
+    let (_sandbox, _agent) = crate::repo_client::attach_fixture_scope(cx, &git.repo, &[&other]);
+    owner.update(cx, |owner, cx| owner.refresh_repo_scope(cx));
     tru274_terminal_title(&terminal, &format!("{} (shell)", cwd.display()), cx);
     wait_until(cx, |cx| owner.read_with(cx, |o, _| o.model.session_contexts[&session].cwd == cwd && o.model.workspaces[0].checked));
     owner.read_with(cx, |o, _| {

@@ -938,6 +938,49 @@ fn repo_audit(
             let stream = stream.unwrap();
             assert!(subscribed(&stream));
             if scenario == "repo-scope" {
+                let earlier = runtime.block_on(async {
+                    let mut client = scope.client().await.unwrap();
+                    let request = scope
+                        .request(pb::RepoWatchCheckoutRequest {
+                            workspace_uid: scope.workspace_uid.clone(),
+                            checkout: roots.checkout.to_string_lossy().into_owned(),
+                            fields: vec![pb::RepoField::Status as i32],
+                            focused: true,
+                            from: None,
+                        })
+                        .unwrap();
+                    client
+                        .watch_checkout(request)
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .message()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .revision
+                });
+                fs::write(roots.checkout.join("review-race.txt"), "new status").unwrap();
+                wait_for(
+                    "checkout updates before a review of the previous revision",
+                    || {
+                        cx.run_until_parked();
+                        status(&mut cx)
+                            .files
+                            .iter()
+                            .any(|file| file.path == "review-race.txt")
+                    },
+                );
+                let review = runtime.block_on(gitterm_gpui_review::repo::review(
+                    scope.clone(),
+                    first.token() as usize,
+                    roots.checkout.clone(),
+                    earlier,
+                ));
+                assert!(
+                    review.unwrap().is_none(),
+                    "a status race should wait for the new revision"
+                );
                 let new_root = roots.checkout.join("new-grant");
                 fs::create_dir_all(&new_root).unwrap();
                 let store = cx.read(|cx| cx.global::<workspace_config::LiveWorkspaces>().0.clone());
@@ -982,6 +1025,41 @@ fn repo_audit(
                 window
                     .update(&mut cx, |_, window, cx| {
                         shell.update(cx, |shell, cx| {
+                            let session = SessionId::allocate();
+                            let pane_id = session_pane_id(session);
+                            let data = shell.data.clone();
+                            let pane = cx.new(|cx| {
+                                Pane::new(
+                                    pane_id.clone(),
+                                    "Old terminal".into(),
+                                    pane::PaneKind::StoppedTerminal(path.clone(), true),
+                                    first,
+                                    data,
+                                    window,
+                                    cx,
+                                )
+                                .with_runtime_session(session)
+                            });
+                            let state = shell.workspace_mut_for_context(first);
+                            state.store.bind_session(125, session);
+                            state.store.terminals.get_or_insert_default().push(
+                                layout::TerminalSession {
+                                    id: 125,
+                                    cwd: path.clone(),
+                                    startup_command: None,
+                                    task_id: None,
+                                    task_session_id: None,
+                                    session_uid: Some("fixture-legacy-terminal".into()),
+                                    chat_session_id: None,
+                                    bottom: false,
+                                },
+                            );
+                            state.sessions.push(Session {
+                                id: session,
+                                title: "Old terminal".into(),
+                                kind: data::SessionKind::Terminal,
+                            });
+                            state.panes.insert(pane_id, pane);
                             shell.live_worktree_action(
                                 first,
                                 &pane::git_view::GitAction::RemoveWorktree {
@@ -1012,16 +1090,54 @@ fn repo_audit(
                     cx.read(|cx| {
                         let owner = owner.read(cx);
                         let saved = owner.iced_workspace(first).unwrap();
-                        let tab = &saved.tabs[1];
+                        let panes = shell.read(cx).task_panes(cx);
                         !owner.workspace_save_pending
-                            && tab.task_id.is_some()
-                            && tab.task_session_id.is_some()
-                            && shell.read(cx).task_panes(cx).iter().any(|pane| {
-                                Some(&pane.task_id) == tab.task_id.as_ref()
-                                    && pane.session.session_id == tab.task_session_id
-                            })
+                            && ["fixture-adopted", "fixture-legacy-terminal"]
+                                .into_iter()
+                                .all(|uid| {
+                                    saved.tabs.iter().any(|tab| {
+                                        tab.session_uid.as_deref() == Some(uid)
+                                            && tab.task_id.is_some()
+                                            && tab.task_session_id.is_some()
+                                            && panes.iter().any(|pane| {
+                                                Some(&pane.task_id) == tab.task_id.as_ref()
+                                                    && pane.session.session_id
+                                                        == tab.task_session_id
+                                            })
+                                    })
+                                })
                     })
                 });
+                window
+                    .update(&mut cx, |_, window, cx| {
+                        shell.update(cx, |shell, cx| {
+                            let session = {
+                                let owner = owner.read(cx);
+                                let saved = owner.iced_workspace(first).unwrap();
+                                owner
+                                    .iced_sessions(first)
+                                    .into_iter()
+                                    .zip(&saved.tabs)
+                                    .find(|(_, tab)| {
+                                        tab.session_uid.as_deref() == Some("fixture-adopted")
+                                    })
+                                    .unwrap()
+                                    .0
+                                    .id
+                            };
+                            view.update(cx, |view, cx| view.set_visible(false, cx));
+                            let path = temporary.join("linked");
+                            assert!(!view.read(cx).available_worktree_for_test(&path));
+                            shell.live_worktree_action(
+                                first,
+                                &pane::git_view::GitAction::OpenWorktree(path),
+                                window,
+                                cx,
+                            );
+                            assert_eq!(shell.active(cx).active_session, Some(session));
+                        });
+                    })
+                    .unwrap();
             }
             cx.update(|cx| {
                 shell.update(cx, |shell, cx| {
@@ -1036,8 +1152,10 @@ fn repo_audit(
                 assert_eq!(owner.read(cx).repo_subscription(), Some((first, 1)));
             });
             wait_for("agent Worktrees unsubscribe", || !subscribed(&stream));
-            let active = cx.read(|cx| owner.read(cx).repo_agent_stream().unwrap().to_owned());
-            assert!(subscribed(&active));
+            wait_for("active checkout still has a status subscriber", || {
+                cx.run_until_parked();
+                cx.read(|cx| owner.read(cx).repo_agent_stream().is_some_and(&subscribed))
+            });
         }
         "repo-failed-tab" => {
             let session = cx.read(|cx| owner.read(cx).iced_sessions(first)[1].id);
@@ -1233,6 +1351,21 @@ fn repo_audit(
                 let view = status(&mut cx);
                 view.error.is_some_and(|error| error.contains("Stale"))
                     && view.files.iter().any(|file| file.path == "before.txt")
+                    && cx.read(|cx| {
+                        owner
+                            .read(cx)
+                            .notice()
+                            .is_some_and(|notice| notice.contains("workspaces are stale"))
+                    })
+            });
+            cx.update(|cx| {
+                owner.update(cx, |owner, cx| {
+                    assert!(owner.set_repo_capability(false, true, cx));
+                    assert_eq!(
+                        owner.repo_scope(first, cx).err().as_deref(),
+                        Some("Update agent")
+                    );
+                })
             });
             fs::write(roots.checkout.join("after.txt"), b"after").unwrap();
             let fixture = chat::agent_fixture::AgentFixture::restart_for_stage4_audit(

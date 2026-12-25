@@ -110,6 +110,9 @@ impl EventEmitter<WorkspaceRecoveryNotice> for WorkspaceOwner {}
 pub(crate) struct LocalCatalogVisibilityChanged(pub Vec<crate::WorkspaceId>);
 impl EventEmitter<LocalCatalogVisibilityChanged> for WorkspaceOwner {}
 
+pub(crate) struct LocalCatalogReconnected;
+impl EventEmitter<LocalCatalogReconnected> for WorkspaceOwner {}
+
 pub(crate) enum BottomTabTarget {
     CatalogId(String),
     LegacyPath(PathBuf, usize),
@@ -227,6 +230,7 @@ impl WorkspaceOwner {
                             if stale {
                                 owner.workspace_recovery_notice = None;
                                 cx.emit(WorkspaceRecoveryNotice);
+                                cx.emit(LocalCatalogReconnected);
                                 stale = false;
                             }
                         }
@@ -1466,7 +1470,11 @@ impl WorkspaceOwner {
         );
         let sync_repo = refresh_files || matches!(&intent, Intent::Opened);
         #[cfg(test)]
-        let _commands = self.model.dispatch(intent, now);
+        let _commands = if sync_repo || self.repo_workspace.is_none() {
+            self.model.dispatch(intent, now)
+        } else {
+            Vec::new()
+        };
         #[cfg(not(test))]
         if sync_repo {
             self.model.dispatch(intent, now);
@@ -1568,16 +1576,6 @@ impl WorkspaceOwner {
                         target,
                     ) {
                         self.error = Some(error.to_string());
-                    } else {
-                        if let Some(job) = self.jobs.execute_with(
-                            executor.handle(),
-                            owner,
-                            command,
-                            gitterm_core::git_status::StatusReadOptions { fsmonitor: false },
-                        ) {
-                            let context = *self.status_contexts.entry(workspace).or_default();
-                            self.status_requests.insert(job, (workspace, context));
-                        }
                     }
                 }
             }
@@ -2073,6 +2071,7 @@ impl WorkspaceOwner {
             || branch_changed
             || local.status.repo_name != state.repo_name
             || local.status.is_git_repo != state.is_git_repo
+            || local.status.git_status_loading != state.git_status_loading
             || local.status.git_status_error != state.git_status_error
             || local.status.staged != state.staged
             || local.status.unstaged != state.unstaged
@@ -2200,11 +2199,11 @@ impl WorkspaceOwner {
                     .await
                 }
                 #[cfg(test)]
-                (Err(_), _) => {
+                (Err(error), _) => {
                     let owner = workspace.token() as usize;
                     tokio::task::spawn_blocking(move || match fixture_source? {
                         Some(source) => source.review(owner),
-                        None => crate::files_view::review_tests::fixture_review(owner, root),
+                        None => Err(error),
                     })
                     .await
                     .map_err(|error| error.to_string())
@@ -2597,9 +2596,6 @@ mod parity_tests {
                 task_context: false,
                 panel_repo: None,
                 follow,
-                observed_events: 0,
-                follow_listing: false,
-                follow_pending: vec![],
             },
         );
         let owner = cx.new(|cx| WorkspaceOwner::new(model, None, cx));

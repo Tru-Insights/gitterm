@@ -216,7 +216,7 @@ The Repo cutover has not eliminated every desktop Git operation.
 | `S/chat.rs:922`, `review_request::review_context` | Resolves the workflow or inferred base, short HEAD, dirty state and ahead count each time the review popover opens. | The branch feed uses the Work base policy and lacks the review popover's workflow-base decision. |
 | `S/remote_shell.rs:2696`, `launch::restored_terminal_paths` | Discovers a checkout through libgit2 when restoring each local terminal that lacks `repo_dir`. This launches no Git subprocess. | Restore needs the answer before a terminal exists, including when there is no ready checkout feed. |
 | `S/chat/background.rs:62`, `turn_snapshots::maintain_projected_cancellable` | Maintains turn-snapshot refs on startup and on chat or workspace cleanup. | The existing snapshot checkout request lists paths. It cannot prune projected refs on the agent. |
-| `S/work_sidebar.rs:2747`, `gh_identity::repository_slug_for` | Reads origin once per candidate while resolving a clicked PR review link. | The PR watcher identifies the PR, and Repo branch rows lack the candidate's origin slug. |
+| `S/work_sidebar.rs:2754`, `gh_identity::repository_slug_for` | Reads origin once per candidate while resolving a clicked PR review link. | The PR watcher identifies the PR, and Repo branch rows lack the candidate's origin slug. |
 
 - **1(b) closed.** GPUI mirrors the owning agent in Live and the isolated
   Preview agent in Preview. The old desktop create/prepare executor,
@@ -1197,13 +1197,23 @@ rows locally. A 20-edit regression observes zero extra agent branch status
 launches. A catalog grant change closes and replaces affected view streams.
 The Worktrees test probes its actual agent subscription before and after hide.
 
-The review picker includes remote-only refs. Adoption records eligible
+The review picker includes remote-only refs. The review pane defers stale
+revisions until the next status snapshot. The catalog connection triggers
+a fresh capability handshake after reconnecting. Adoption records eligible
 catalog tabs as task sessions and persists their bindings through the
-desktop catalog writer. Work documents scan the listed repos and their
+desktop catalog writer. An open center terminal from an older layout enters
+the catalog before adoption, retaining its caller and tab selection. Work
+documents scan the listed repos and their
 registered worktrees on a blocking worker, including unowned checkouts.
 The local owner can read a repo named by a saved tab outside its workspace
 repo list. The shared bearer and phone policies still use their existing
 admission rules, and that tab grant excludes worktree mutations.
+
+Work uses the branch-list request's lightweight topology response to find
+registered checkouts. The 20-repo fixture starts in 61 Git launches against
+the existing 101-launch limit. A desktop hidden for three simulated minutes
+launches zero Git processes. The previous Repo discovery fetched per-checkout
+status during topology discovery and used 121 launches on startup.
 
 The launch benchmark uses a headless shell and an isolated agent. Both
 processes run Git through the same counting wrapper. The fixture uses eight
@@ -1215,8 +1225,8 @@ fixture and the former Work refresh queue wired to the benchmark summary input.
 
 | Scenario | `a433c327` | Round 3 |
 |---|---:|---:|
-| Work shown, idle | 425 | 402 |
-| Work shown, one chat edit per second | 3,962 | 402 |
+| Work shown, idle | 425 | 400 |
+| Work shown, one chat edit per second | 3,962 | 391 |
 | Git sidebar shown | 2 | 2 |
 | Sidebar hidden | 2 | 2 |
 
@@ -1230,6 +1240,16 @@ GITTERM_V6_FIXTURE_AGENT="$PWD/target/debug/gitterm-v6-agent" \
   nice -n 10 scripts/cargo.sh test -j 3 --manifest-path gpui/Cargo.toml \
   -p gitterm-gpui-shell --lib repo_launches_per_minute -- --ignored --nocapture
 ```
+
+The round 3 `repo_bench` rerun also exited 0. In milliseconds, clean
+status measured 48.151/65.443 p50/p95 direct and 49.171/63.595 through
+the feed. Diff measured 3.419/3.630 direct and 6.647/7.046 through the
+agent. The post-collection status delta measured 0.307/0.337.
+
+Standalone `--review-repo` still requires a Live catalog checkout. Review
+of an unlisted checkout in the standalone viewer needs a scoped agent
+admission path. Adoption promotes older center terminal tabs. Legacy bottom
+console entries remain a separate inventory and do not gain a task binding.
 
 ## 6. Behaviour changes versus v6
 

@@ -13,6 +13,10 @@ use gpui_component::{
 };
 use std::{path::PathBuf, rc::Rc};
 
+#[cfg(test)]
+#[path = "git_view_tests.rs"]
+mod tests;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
@@ -1559,26 +1563,71 @@ impl crate::Shell {
         }
         let request_id = uuid::Uuid::new_v4().to_string();
         let requested = path.clone();
-        let worker = runtime.spawn(async move {
-            use gitterm_core::remote::repo;
-            let mut client = scope.client().await.map_err(repo::message)?;
-            let request = scope
-                .request(pb::RepoWorktreeActionRequest {
-                    request_id,
-                    workspace_uid: scope.workspace_uid.clone(),
-                    checkout: repository.to_string_lossy().into_owned(),
-                    worktree: requested.to_string_lossy().into_owned(),
-                    action: Some(operation),
-                })
-                .map_err(repo::message)?;
-            client
-                .worktree_action(request)
-                .await
-                .map(|receipt| receipt.into_inner())
-                .map_err(repo::message)
-        });
+        let legacy = if removing {
+            Vec::new()
+        } else {
+            self.legacy_adoption_tabs(cx)
+        };
+        let promotion = if legacy.is_empty() {
+            None
+        } else {
+            let candidates = legacy
+                .iter()
+                .map(|row| (row.workspace_target.clone(), row.tab.clone()))
+                .collect();
+            let path = path.clone();
+            self.owner
+                .update(cx, |owner, _| owner.workspace_save_pending = true);
+            let receipt = desktop
+                .try_edit_workspaces(move |file| promote_adoption_tabs(file, &path, candidates));
+            Some(
+                cx.background_executor()
+                    .spawn(async move { receipt.wait_ordered() }),
+            )
+        };
         let weak = view.downgrade();
         cx.spawn(async move |shell, cx| {
+            if let Some(promotion) = promotion {
+                let result = promotion.await;
+                let _ = shell.update(cx, |shell, cx| {
+                    if let Ok(ack) = &result {
+                        shell.bind_promoted_tabs(&ack.1, legacy, cx);
+                        shell.repo_document_saved(desktop.root(), ack.clone(), cx);
+                    }
+                    shell
+                        .owner
+                        .update(cx, |owner, cx| owner.finish_workspace_save(cx));
+                });
+                if let Err(error) = result {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.finish_operation(
+                            &path,
+                            Err(format!("Save open worktree tabs: {error}")),
+                            false,
+                            cx,
+                        )
+                    });
+                    return;
+                }
+            }
+            let worker = runtime.spawn(async move {
+                use gitterm_core::remote::repo;
+                let mut client = scope.client().await.map_err(repo::message)?;
+                let request = scope
+                    .request(pb::RepoWorktreeActionRequest {
+                        request_id,
+                        workspace_uid: scope.workspace_uid.clone(),
+                        checkout: repository.to_string_lossy().into_owned(),
+                        worktree: requested.to_string_lossy().into_owned(),
+                        action: Some(operation),
+                    })
+                    .map_err(repo::message)?;
+                client
+                    .worktree_action(request)
+                    .await
+                    .map(|receipt| receipt.into_inner())
+                    .map_err(repo::message)
+            });
             let result = worker
                 .await
                 .map_err(|error| format!("Worktree action: {error}"))
@@ -1629,6 +1678,126 @@ impl crate::Shell {
             });
         })
         .detach();
+    }
+
+    fn legacy_adoption_tabs(&self, cx: &App) -> Vec<LegacyAdoptionTab> {
+        use gitterm_core::workspace_config::WorkspaceTabConfig;
+        let owner = self.owner.read(cx);
+        let mut tabs = Vec::new();
+        for state in &self.workspaces {
+            let workspace = state.workspace.id;
+            let Some(saved) = owner.iced_workspace(workspace) else {
+                continue;
+            };
+            if saved.is_legacy_remote()
+                || crate::workspace_config::workspace_remote_id(saved).is_some()
+            {
+                continue;
+            }
+            for terminal in state.store.terminals.as_ref().into_iter().flatten() {
+                if terminal.bottom || terminal.task_id.is_some() {
+                    continue;
+                }
+                let Some(&session) = state.store.session_names.get(&terminal.id) else {
+                    continue;
+                };
+                let Some(pane) = state.panes.get(&crate::session_pane_id(session)) else {
+                    continue;
+                };
+                let pane = pane.read(cx);
+                if owner.iced_tab(workspace, session).is_some() || pane.imported_tab.is_some() {
+                    continue;
+                }
+                let mut target = pane
+                    .session
+                    .clone()
+                    .unwrap_or_else(crate::sessions::fresh_target);
+                if pane.session.is_none()
+                    && let Some(uid) = &terminal.session_uid
+                {
+                    target.session_uid.clone_from(uid);
+                }
+                if target.task_id.is_some() {
+                    continue;
+                }
+                let cwd = pane.task_folder(cx).unwrap_or_else(|| terminal.cwd.clone());
+                let tab = WorkspaceTabConfig::from_terminal(
+                    pane.terminal_saved_dir.as_deref().unwrap_or(&cwd),
+                    &cwd,
+                    pane.startup_command
+                        .as_deref()
+                        .or(terminal.startup_command.as_deref()),
+                    &target,
+                    pane.chat_session_id
+                        .clone()
+                        .or_else(|| terminal.chat_session_id.clone()),
+                    false,
+                );
+                tabs.push(LegacyAdoptionTab {
+                    workspace,
+                    workspace_target: crate::workspace_config::SavedWorkspaceTarget::of(saved),
+                    session,
+                    layout_id: terminal.id,
+                    target,
+                    tab,
+                });
+            }
+        }
+        tabs
+    }
+
+    fn bind_promoted_tabs(
+        &mut self,
+        file: &gitterm_core::workspace_config::WorkspacesFile,
+        legacy: Vec<LegacyAdoptionTab>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = std::collections::HashSet::new();
+        for row in legacy {
+            let Some(tab) = row.workspace_target.index(file).ok().and_then(|index| {
+                file.workspaces[index]
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.session_uid == row.tab.session_uid)
+            }) else {
+                continue;
+            };
+            let Some(state) = self
+                .workspaces
+                .iter_mut()
+                .find(|state| state.workspace.id == row.workspace)
+            else {
+                continue;
+            };
+            let Some(pane) = state.panes.get(&crate::session_pane_id(row.session)) else {
+                continue;
+            };
+            if pane.read(cx).session.as_ref().is_some_and(|target| {
+                target.session_uid != row.target.session_uid || target.task_id.is_some()
+            }) {
+                continue;
+            }
+            self.owner.update(cx, |owner, _| {
+                owner.bind_mounted_caller(
+                    row.workspace,
+                    row.target.session_uid.clone(),
+                    row.session,
+                );
+            });
+            pane.update(cx, |pane, _| {
+                pane.session = Some(row.target);
+                pane.imported_tab = Some(tab.clone());
+            });
+            if let Some(terminals) = &mut state.store.terminals {
+                terminals.retain(|terminal| terminal.id != row.layout_id);
+                changed.insert(row.workspace);
+            }
+        }
+        for state in &mut self.workspaces {
+            if changed.contains(&state.workspace.id) {
+                crate::save_layout(state, cx);
+            }
+        }
     }
 
     fn bind_adopted_panes(
@@ -1682,6 +1851,48 @@ impl crate::Shell {
         }
         self.sync_task_panes(cx);
     }
+}
+
+struct LegacyAdoptionTab {
+    workspace: WorkspaceId,
+    workspace_target: crate::workspace_config::SavedWorkspaceTarget,
+    session: crate::SessionId,
+    layout_id: u64,
+    target: gitterm_core::session::Target,
+    tab: gitterm_core::workspace_config::WorkspaceTabConfig,
+}
+
+fn promote_adoption_tabs(
+    file: &mut gitterm_core::workspace_config::WorkspacesFile,
+    worktree: &std::path::Path,
+    tabs: Vec<(
+        crate::workspace_config::SavedWorkspaceTarget,
+        gitterm_core::workspace_config::WorkspaceTabConfig,
+    )>,
+) -> Result<(), String> {
+    let worktree = worktree
+        .canonicalize()
+        .map_err(|error| format!("Resolve adopted worktree: {error}"))?;
+    for (target, tab) in tabs {
+        let inside = tab.repo_dir.as_deref().is_some_and(|cwd| {
+            std::path::Path::new(cwd)
+                .canonicalize()
+                .is_ok_and(|cwd| cwd.starts_with(&worktree))
+        });
+        if !inside {
+            continue;
+        }
+        let index = target.index(file)?;
+        let workspace = &mut file.workspaces[index];
+        if !workspace
+            .tabs
+            .iter()
+            .any(|saved| saved.session_uid == tab.session_uid)
+        {
+            workspace.tabs.push(tab);
+        }
+    }
+    Ok(())
 }
 
 fn attach_adopted_tabs(

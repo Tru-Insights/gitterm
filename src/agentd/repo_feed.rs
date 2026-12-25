@@ -499,7 +499,24 @@ impl Repo for RepoService {
         let scope = self
             .admit(request.workspace_uid, request.checkout, &access.principal)
             .await?;
+        let shared = access.principal == Principal::Shared;
         let response = job(move || {
+            if request.worktree_topology {
+                let mut rows = if scope.is_repo {
+                    wire::worktree_topology(scope.repo()?).map_err(Status::failed_precondition)?
+                } else {
+                    pb::RepoWorktrees::default()
+                };
+                if shared {
+                    let grants: Vec<_> = scope.grants.iter().cloned().collect();
+                    wire::project_worktrees(&mut rows, &grants);
+                }
+                return Ok(pb::RepoListBranchesResponse {
+                    is_git_repo: Some(scope.is_repo),
+                    worktree_topology: Some(rows),
+                    ..Default::default()
+                });
+            }
             if !scope.is_repo {
                 return Ok(pb::RepoListBranchesResponse {
                     is_git_repo: Some(false),
@@ -519,6 +536,7 @@ impl Repo for RepoService {
                 head,
                 remote_refs,
                 is_git_repo: Some(true),
+                worktree_topology: None,
             })
         })
         .await?;

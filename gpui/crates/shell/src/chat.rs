@@ -1253,6 +1253,7 @@ impl ChatPane {
                 use gitterm_core::remote::{protocol::v6::RepoListBranchesRequest, repo};
                 let request = scope
                     .request(RepoListBranchesRequest {
+                        worktree_topology: false,
                         workspace_uid: scope.workspace_uid.clone(),
                         checkout: cwd.to_string_lossy().into_owned(),
                     })

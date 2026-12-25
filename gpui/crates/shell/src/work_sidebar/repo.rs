@@ -196,10 +196,23 @@ async fn load_worktrees(
 ) -> Result<Vec<WorktreeInfo>, Box<Status>> {
     use pb::repo_checkout_event::Update::Snapshot;
     let mut client = scope.client().await?;
+    let checkout = root.to_string_lossy().into_owned();
+    let response = client
+        .list_branches(scope.request(pb::RepoListBranchesRequest {
+            workspace_uid: scope.workspace_uid.clone(),
+            checkout: checkout.clone(),
+            worktree_topology: true,
+        })?)
+        .await?
+        .into_inner();
+    if let Some(topology) = response.worktree_topology {
+        return Ok(worktree_rows(topology));
+    }
+    // An older Repo agent returns its usual branch list for the new request.
     let mut stream = client
         .watch_checkout(scope.request(pb::RepoWatchCheckoutRequest {
             workspace_uid: scope.workspace_uid.clone(),
-            checkout: root.to_string_lossy().into_owned(),
+            checkout,
             fields: vec![
                 pb::RepoField::Status as i32,
                 pb::RepoField::Worktrees as i32,
@@ -218,18 +231,22 @@ async fn load_worktrees(
                 if let Some(error) = worktrees.error {
                     return Err(Status::failed_precondition(error).into());
                 }
-                return Ok(worktrees
-                    .worktrees
-                    .into_iter()
-                    .map(|row| WorktreeInfo {
-                        path: row.path.into(),
-                        branch: (!row.detached && !row.branch.is_empty()).then_some(row.branch),
-                    })
-                    .collect());
+                return Ok(worktree_rows(worktrees));
             }
         }
     }
     Err(Status::unavailable("Repo checkout stream ended").into())
+}
+
+fn worktree_rows(topology: pb::RepoWorktrees) -> Vec<WorktreeInfo> {
+    topology
+        .worktrees
+        .into_iter()
+        .map(|row| WorktreeInfo {
+            path: row.path.into(),
+            branch: (!row.detached && !row.branch.is_empty()).then_some(row.branch),
+        })
+        .collect()
 }
 
 async fn serve(
@@ -238,6 +255,14 @@ async fn serve(
     updates: &tokio::sync::mpsc::Sender<Update>,
 ) -> Result<(), Box<Status>> {
     let owned = discover(scope, interest).await?;
+    serve_owned(scope, owned, updates).await
+}
+
+async fn serve_owned(
+    scope: &Scope,
+    owned: Vec<OwnedBranch>,
+    updates: &tokio::sync::mpsc::Sender<Update>,
+) -> Result<(), Box<Status>> {
     if owned.is_empty() {
         let _ = updates
             .send(Update::Rows {
@@ -298,6 +323,87 @@ async fn serve(
         }
     }
     Err(Status::unavailable("Repo branch stream ended").into())
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_snapshot(
+    saved: &gitterm_core::workspace_config::WorkspaceConfig,
+    summary: &gitterm_core::work::summary::WorkSummary,
+    repositories: impl IntoIterator<Item = PathBuf>,
+    mut ownership: impl FnMut(&[OwnedBranch]),
+) -> anyhow::Result<Vec<BranchStatus>> {
+    use std::fs;
+    let temporary = tempfile::tempdir_in("/private/tmp")?;
+    let (source, home) = (
+        temporary.path().join("desktop"),
+        temporary.path().join("home"),
+    );
+    fs::create_dir_all(&source)?;
+    fs::create_dir_all(&home)?;
+    if let Some(record) = std::env::var_os("GITTERM_TEST_RECORD_ROOT").map(PathBuf::from) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = temporary.path().join("bin");
+        fs::create_dir(&bin)?;
+        let command = bin.join("git");
+        fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\nGITTERM_TEST_RECORD_ROOT={} exec {} \"$@\"\n",
+                gitterm_core::workers::shell_word(&record.to_string_lossy()),
+                gitterm_core::workers::shell_word(&record.join("bin/git").to_string_lossy()),
+            ),
+        )?;
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut workspace = saved.clone();
+    workspace.active = true;
+    let uid = workspace
+        .workspace_uid
+        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+        .clone();
+    workspace.repos.extend(
+        repositories
+            .into_iter()
+            .chain(summary.candidates.iter().map(|row| row.checkout.clone()))
+            .map(|dir| dir.to_string_lossy().into_owned()),
+    );
+    fs::write(
+        source.join("workspaces.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "workspaces": [workspace], "active_workspace": 0,
+        }))?,
+    )?;
+    let agent = crate::chat::agent_fixture::AgentFixture::start(&home, &source, temporary.path());
+    let scope = Scope {
+        backend: crate::remote_client::fixture_backend(agent.config.clone()),
+        workspace_uid: uid,
+    };
+    let interest = Interest {
+        candidates: summary.candidates.clone(),
+        keys: summary.issue_keys.clone(),
+        repos: summary.key_repos.clone(),
+        remote: false,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let owned = discover(&scope, &interest)
+            .await
+            .map_err(|error| anyhow::Error::msg(repo::message(*error)))?;
+        ownership(&owned);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tokio::select! {
+            result = serve_owned(&scope, owned, &tx) => {
+                let error = result.unwrap_err();
+                Err(anyhow::Error::msg(repo::message(*error)))
+            },
+            update = rx.recv() => match update {
+                Some(Update::Rows { snapshot: true, rows }) => Ok(rows),
+                _ => Err(anyhow::anyhow!("Fixture agent did not send the Work branch snapshot")),
+            },
+        }
+    })
 }
 
 fn branch_status(mut owned: OwnedBranch, row: pb::RepoWorkBranch) -> BranchStatus {

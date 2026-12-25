@@ -44,8 +44,6 @@ mod panel;
 
 pub(crate) struct TaskNotice(pub(crate) String);
 impl gpui::EventEmitter<TaskNotice> for TaskHostOwner {}
-pub(crate) struct AgentLinkReady;
-impl gpui::EventEmitter<AgentLinkReady> for TaskHostOwner {}
 #[cfg(test)]
 pub(crate) use delivery::delivery_chats as test_delivery_chats;
 pub(crate) use launch::{TerminalLaunched, prepare_saved_codex};
