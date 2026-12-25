@@ -184,6 +184,12 @@ actions!(
     [NewTerminal, NewClaudeChat, ToggleBottomPanel]
 );
 
+#[derive(Clone, Copy)]
+struct PendingPick {
+    workspace: WorkspaceId,
+    session: Option<SessionId>,
+}
+
 struct WorkspaceDock {
     runtime_uid: u64,
     parked: Option<park::Parked>,
@@ -308,6 +314,8 @@ pub struct Shell {
     saved_facts_dirty: bool,
     bar_menu: Option<workspace_bar::Menu>,
     browser: browser::State,
+    /// The last workspace or tab the user picked while a workspace save ran.
+    pending_pick: Option<PendingPick>,
     work_sidebars: HashMap<WorkspaceId, Entity<work_sidebar::WorkSidebar>>,
     visible_work_sidebar: Option<WorkspaceId>,
     work_subscriptions: HashMap<WorkspaceId, Subscription>,
@@ -812,6 +820,9 @@ impl Shell {
         }
         subscriptions
             .push(cx.observe(&owner, |shell, _, cx| shell.sync_settings_sheet_pending(cx)));
+        subscriptions.push(cx.observe_in(&owner, window, |shell, _, window, cx| {
+            shell.apply_pending_pick(window, cx)
+        }));
         // Panes, their sessions and the active one change with the shell.
         subscriptions.push(cx.observe_self(|shell, cx| shell.sync_task_panes(cx)));
         subscriptions.push(cx.observe_self(|shell, cx| {
@@ -937,6 +948,7 @@ impl Shell {
             saved_facts_dirty: false,
             bar_menu: None,
             browser: browser::State::new(cx),
+            pending_pick: None,
             work_sidebars: HashMap::new(),
             visible_work_sidebar: None,
             work_subscriptions: HashMap::new(),
@@ -1597,6 +1609,7 @@ impl Shell {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
+        self.pending_pick = None;
         if !self.settle_active_park(id, window, cx) {
             return;
         }
@@ -1674,6 +1687,7 @@ impl Shell {
         if self.owner.read(cx).workspace_save_pending {
             return None;
         }
+        self.pending_pick = None;
         let active = self.active_workspace(cx);
         let state = self
             .workspaces
@@ -2111,7 +2125,7 @@ impl Shell {
             let _ = shell.update(cx, |shell, cx| {
                 shell.owner.update(cx, |owner, cx| {
                     if !selection {
-                        owner.workspace_save_pending = false;
+                        owner.finish_workspace_save(cx);
                     }
                     match result {
                         // Selection already lives in the runtime model. Applying
@@ -4106,8 +4120,10 @@ impl Shell {
         typing_redraw_tests::BARS.set(typing_redraw_tests::BARS.get() + 1);
         let weak = cx.weak_entity();
         let menu_owner = weak.clone();
+        let input = self.chrome.bar_input(self, cx);
+        self.browser.drew(&input.browser);
         workspace_bar::render(
-            &self.chrome.bar_input(self, cx),
+            &input,
             workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
             Rc::new(move |outcome, window, cx| {
                 _ = weak.update(cx, |shell, cx| {
@@ -4405,47 +4421,49 @@ impl Shell {
             .min_h_0()
             .child(workspace_navigation::WorkspaceSlide {
                 shell: cx.weak_entity(),
-                panels: self
-                    .workspaces
-                    .iter()
-                    .map(|state| {
-                        let id = state.workspace.id;
-                        let main = if self.usage_open && Some(id) == self.active_workspace(cx) {
-                            div()
-                                .id("usage-host")
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .child(self.usage_page.clone())
-                        } else if self.plans_open && Some(id) == self.active_workspace(cx) {
-                            self.plans_viewer(cx)
-                        } else {
-                            self.find_content(state, cx)
-                        };
-                        (
-                            id,
-                            div()
-                                .id("workspace-panel")
-                                .size_full()
-                                .flex()
-                                .child(self.sidebar(state, cx))
-                                .child(self.sidebar_divider(state, cx))
-                                .child(
-                                    div()
-                                        .id("workspace-main")
-                                        .debug_selector(move || {
-                                            format!("workspace-main-{}", id.token())
-                                        })
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h_full()
-                                        .flex()
-                                        .child(main),
-                                ),
-                        )
-                    })
-                    .collect(),
             })
+    }
+    /// One workspace's sidebar and content. The slide builds only those it
+    /// shows, while drawing, so this must not notify.
+    fn workspace_panel(
+        &self,
+        id: WorkspaceId,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        #[cfg(test)]
+        idle_redraw_tests::PANEL_BUILDS.set(idle_redraw_tests::PANEL_BUILDS.get() + 1);
+        let state = self.workspaces.iter().find(|w| w.workspace.id == id)?;
+        let active = Some(id) == self.active_workspace(cx);
+        let main = if self.usage_open && active {
+            div()
+                .id("usage-host")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.usage_page.clone())
+        } else if self.plans_open && active {
+            self.plans_viewer(cx)
+        } else {
+            self.find_content(state, cx)
+        };
+        Some(
+            div()
+                .id("workspace-panel")
+                .size_full()
+                .flex()
+                .child(self.sidebar(state, cx))
+                .child(self.sidebar_divider(state, cx))
+                .child(
+                    div()
+                        .id("workspace-main")
+                        .debug_selector(move || format!("workspace-main-{}", id.token()))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .child(main),
+                ),
+        )
     }
     fn session_content(
         &self,
@@ -4464,15 +4482,10 @@ impl Shell {
         }
         self.slide_workspace_content(state, active, cx)
     }
-    fn refresh_bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_global_geometry(f32::from(window.viewport_size().height), cx);
-        self.refresh_view_appearance(cx);
-        self.run_tabs.retain(|id, _| {
-            self.workspaces
-                .iter()
-                .any(|state| state.panes.contains_key(id))
-        });
+    /// Looks for a run tab's web address in its output. True when one appeared.
+    fn scan_run_urls(&mut self, cx: &App) -> bool {
         let now = Instant::now();
+        let mut found = false;
         for state in &self.workspaces {
             for (id, pane) in &state.panes {
                 if let Some(run) = self.run_tabs.get_mut(id)
@@ -4487,10 +4500,22 @@ impl Shell {
                             .get_all_text()
                             .as_deref()
                             .and_then(bottom_panel::output_url);
+                        found |= run.detected_url.is_some();
                     }
                 }
             }
         }
+        found
+    }
+    fn refresh_bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_global_geometry(f32::from(window.viewport_size().height), cx);
+        self.refresh_view_appearance(cx);
+        self.run_tabs.retain(|id, _| {
+            self.workspaces
+                .iter()
+                .any(|state| state.panes.contains_key(id))
+        });
+        self.scan_run_urls(cx);
         let Some(state) = self
             .workspaces
             .iter()
@@ -4915,11 +4940,7 @@ impl Shell {
                         .await;
                     if shell
                         .update(cx, |shell, cx| {
-                            if shell
-                                .run_tabs
-                                .values()
-                                .any(|run| run.detected_url.is_none())
-                            {
+                            if shell.scan_run_urls(cx) {
                                 cx.notify();
                             }
                         })
@@ -5663,7 +5684,9 @@ impl Shell {
                 this.select_workspace(a.index, w, cx)
             }))
             .on_action(Self::background(cx, |this, a: &TabSelect, w, cx| {
-                this.select_session(a.index, w, cx)
+                if let Some(id) = this.strip_input(cx).sessions.get(a.index).map(|s| s.id) {
+                    this.pick_session_id(id, w, cx);
+                }
             }))
             .on_action(Self::background(cx, |this, _: &WorkspaceClose, w, cx| {
                 this.open_park_sheet(w, cx)
@@ -5980,7 +6003,64 @@ impl Shell {
         if self.usage_open {
             self.toggle_usage(window, cx);
         }
+        if self.keep_pick(id, None, cx) {
+            return;
+        }
         self.select_workspace_id(id, window, cx);
+    }
+    pub(crate) fn pick_session_id(
+        &mut self,
+        id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(workspace) = self.active_workspace(cx)
+            && self.keep_pick(workspace, Some(id), cx)
+        {
+            return;
+        }
+        self.select_session_id(id, window, cx);
+    }
+    /// Selection waits for a workspace save. True when one is running and the
+    /// pick was kept for `apply_pending_pick`; the last pick wins.
+    pub(crate) fn keep_pick(
+        &mut self,
+        workspace: WorkspaceId,
+        session: Option<SessionId>,
+        cx: &App,
+    ) -> bool {
+        let pending = self.owner.read(cx).workspace_save_pending;
+        if pending {
+            self.pending_pick = Some(PendingPick { workspace, session });
+        }
+        pending
+    }
+    /// A pick closes sheets and moves focus, so it lapses if one opened since.
+    fn apply_pending_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.owner.read(cx).workspace_save_pending {
+            return;
+        }
+        let Some(pick) = self.pending_pick.take() else {
+            return;
+        };
+        if self.shell_modal(window, cx).is_some() || self.open_sheet().is_some() {
+            return;
+        }
+        if !self
+            .workspaces
+            .iter()
+            .any(|w| w.workspace.id == pick.workspace)
+        {
+            return;
+        }
+        if self.active_workspace(cx) != Some(pick.workspace) || pick.session.is_none() {
+            self.select_workspace_id(pick.workspace, window, cx);
+        }
+        if let Some(session) = pick.session
+            && self.active_workspace(cx) == Some(pick.workspace)
+        {
+            self.select_session_id(session, window, cx);
+        }
     }
     fn toggle_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.usage_open {

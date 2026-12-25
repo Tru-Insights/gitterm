@@ -961,10 +961,9 @@ impl crate::Shell {
         cx.spawn_in(window, async move |shell, cx| {
             let result = result.await;
             _ = shell.update_in(cx, |shell, window, cx| {
-                shell.owner.update(cx, |owner, cx| {
-                    owner.workspace_save_pending = false;
-                    cx.notify();
-                });
+                shell
+                    .owner
+                    .update(cx, |owner, cx| owner.finish_workspace_save(cx));
                 match result {
                     Ok(file) => {
                         shell.repo_document_saved(&root, file, cx);

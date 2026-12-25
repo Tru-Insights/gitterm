@@ -222,7 +222,8 @@ pub(crate) fn task_rows_with_dates<'a>(
     use objc2_foundation::{NSISO8601DateFormatOptions as O, NSISO8601DateFormatter, NSString};
     // Foundation is already a shell dependency; keep the formatter local to
     // this projection instead of introducing another date dependency or cache.
-    let formatter = NSISO8601DateFormatter::new();
+    // Creating one is slow, and most workspaces have no date to read.
+    let formatter = std::cell::LazyCell::new(NSISO8601DateFormatter::new);
     tasks
         .filter(|task| task.lifecycle != TaskLifecycle::Archived)
         .filter_map(|task| {

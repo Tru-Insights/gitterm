@@ -825,7 +825,7 @@ impl Shell {
             _ = shell.update_in(cx, |shell, window, cx| {
                 shell
                     .owner
-                    .update(cx, |owner, _| owner.workspace_save_pending = false);
+                    .update(cx, |owner, cx| owner.finish_workspace_save(cx));
                 let result = result.map_err(anyhow::Error::msg).and_then(|saved| {
                     let id = shell
                         .owner
@@ -1587,7 +1587,7 @@ impl Shell {
             let saved = saved.await;
             let _ = shell.update(cx, |shell, cx| {
                 shell.owner.update(cx, |owner, cx| {
-                    owner.workspace_save_pending = false;
+                    owner.finish_workspace_save(cx);
                     match saved {
                         Ok(saved) => {
                             owner.publish_workspace_for(saved, false, Some(workspace), cx);
@@ -2328,7 +2328,7 @@ impl Shell {
             _ = shell.update_in(cx, |shell, window, cx| {
                 shell
                     .owner
-                    .update(cx, |owner, _| owner.workspace_save_pending = false);
+                    .update(cx, |owner, cx| owner.finish_workspace_save(cx));
                 let result = opened.map_err(anyhow::Error::msg).and_then(|saved| {
                     let workspace = shell
                         .owner

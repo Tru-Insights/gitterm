@@ -10,6 +10,7 @@ thread_local! {
     pub(super) static SPINE_CLOCK_TICKS: Cell<usize> = const { Cell::new(0) };
     pub(super) static PANE_RENDERS: RefCell<HashMap<gpui::EntityId, usize>> = RefCell::new(HashMap::new());
     pub(super) static SHELL_RENDERS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static PANEL_BUILDS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SIDEBAR_RENDERS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -422,10 +423,17 @@ fn cached_work_sidebar_is_told_when_running_chats_change(cx: &mut TestAppContext
     assert_eq!(notifies.get(), 1, "no change, no sidebar redraw");
 }
 
-/// Standing performance gate: production attention wiring with 71 retained chats.
-#[gpui::test]
-fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
-    let _cleanup = crate::test_app::Cleanup::new(cx);
+type BigChats = Vec<(Entity<Pane>, Entity<chat::ChatPane>)>;
+
+/// Seven workspaces holding 71 retained chats, the first with a long history.
+fn big_fixture(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    Entity<Shell>,
+    BigChats,
+    &mut gpui::VisualTestContext,
+) {
     let (root, shell, cx) = h2_tests::fixture_with(cx, false, |file| {
         file["workspaces"] = serde_json::json!(
             (0..7)
@@ -490,6 +498,14 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         chats
     });
     assert_eq!(chats.len(), 71);
+    (root, shell, chats, cx)
+}
+
+/// Standing performance gate: production attention wiring with 71 retained chats.
+#[gpui::test]
+fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, chats, cx) = big_fixture(cx);
     let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
     let pulse_events = Rc::new(Cell::new(0));
     let mut observers = Vec::new();
@@ -765,4 +781,189 @@ fn bare_shell_notification_preserves_base_preparation_and_sync(cx: &mut TestAppC
         ),
         (1, 1, 1)
     );
+}
+
+/// Timings for the audit's whole-window costs. Run in release with --ignored.
+#[gpui::test]
+#[ignore]
+fn whole_window_costs(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, chats, cx) = big_fixture(cx);
+    workspace_navigation::settle_slide(cx, 0);
+    cx.run_until_parked();
+    fn time(name: &str, n: u32, mut f: impl FnMut()) {
+        f();
+        let start = std::time::Instant::now();
+        (0..n).for_each(|_| f());
+        eprintln!("COST {name}: {:?}", start.elapsed() / n);
+    }
+    time("shell notify + draw", 200, || {
+        shell.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    });
+    time("owner notify + draw", 100, || {
+        shell.update(cx, |shell, cx| shell.owner.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    });
+    time("one hidden pane notify + draw", 100, || {
+        chats[70].0.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    });
+    time("draw, nothing changed", 200, || {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    });
+    time("active workspace panel", 500, || {
+        shell.update(cx, |shell, cx| {
+            drop(shell.workspace_panel(shell.active(cx).workspace.id, cx))
+        });
+    });
+    time("attention snapshot", 500, || {
+        shell.update(cx, |shell, cx| drop(shell.attention_snapshot(cx)));
+    });
+    time("date formatter new", 500, || {
+        drop(objc2_foundation::NSISO8601DateFormatter::new());
+    });
+}
+
+/// Only the panels on screen are built: one at rest, never all seven.
+#[gpui::test]
+fn slide_builds_only_the_panels_it_shows(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, _chats, cx) = big_fixture(cx);
+    workspace_navigation::settle_slide(cx, 0);
+    let redraw = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        PANEL_BUILDS.set(0);
+        SHELL_RENDERS.set(0);
+        shell.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(SHELL_RENDERS.get() > 0);
+        (PANEL_BUILDS.get(), SHELL_RENDERS.get())
+    };
+    let (built, frames) = redraw(cx);
+    assert_eq!(built, frames, "one panel a frame at rest");
+    let clock = workspace_navigation::SlideClock::new();
+    shell.update_in(cx, |shell, window, cx| {
+        shell.select_workspace(1, window, cx)
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    clock.advance(Duration::from_millis(30), cx);
+    let (built, frames) = redraw(cx);
+    assert!(
+        (2 * frames..=3 * frames).contains(&built),
+        "mid-slide: {built} panels in {frames} frames"
+    );
+    drop(clock);
+}
+
+#[gpui::test]
+fn picks_made_during_a_workspace_save_apply_when_it_ends(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, _chats, cx) = big_fixture(cx);
+    workspace_navigation::settle_slide(cx, 0);
+    let (first, second, third, tab) = shell.read_with(cx, |shell, _| {
+        let id = |at: usize| shell.workspaces[at].workspace.id;
+        (id(0), id(1), id(2), shell.workspaces[2].sessions[3].id)
+    });
+    let active = |cx: &mut gpui::VisualTestContext| {
+        shell.read_with(cx, |shell, cx| {
+            let id = shell.active_workspace(cx).unwrap();
+            (id, shell.workspace(id).active_session)
+        })
+    };
+    let start = |cx: &mut gpui::VisualTestContext| {
+        shell.update(cx, |shell, cx| {
+            shell
+                .owner
+                .update(cx, |owner, _| owner.workspace_save_pending = true)
+        });
+    };
+    let finish = |cx: &mut gpui::VisualTestContext| {
+        shell.update(cx, |shell, cx| {
+            shell
+                .owner
+                .update(cx, |owner, cx| owner.finish_workspace_save(cx))
+        });
+        cx.run_until_parked();
+    };
+    // The last pick wins, and nothing moves before the save ends.
+    start(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.pick_workspace_id(third, window, cx);
+        shell.pick_workspace_id(second, window, cx);
+        shell.owner.update(cx, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    assert_eq!(active(cx).0, first);
+    finish(cx);
+    assert_eq!(active(cx).0, second);
+    // A rail jump keeps its tab too.
+    start(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.spine_outcome(
+            crate::spine::Outcome::Jump {
+                workspace: third,
+                target: crate::spine::Target::Tab(tab.token()),
+            },
+            window,
+            cx,
+        )
+    });
+    finish(cx);
+    assert_eq!(active(cx), (third, Some(tab)));
+    // So does a click on the tab strip.
+    let other = shell.read_with(cx, |shell, _| shell.workspaces[2].sessions[5].id);
+    start(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.strip_outcome(
+            crate::session_strip::Outcome::SelectSession(other),
+            window,
+            cx,
+        )
+    });
+    assert_eq!(active(cx), (third, Some(tab)));
+    finish(cx);
+    assert_eq!(active(cx), (third, Some(other)));
+    // Code that selects during a save is still ignored, not delayed.
+    start(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.select_workspace_id(first, window, cx)
+    });
+    finish(cx);
+    assert_eq!(active(cx).0, third);
+    // A later selection replaces a kept pick.
+    start(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.pick_workspace_id(first, window, cx);
+        shell
+            .owner
+            .update(cx, |owner, cx| owner.finish_workspace_save(cx));
+        shell.select_workspace_id(second, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(active(cx).0, second);
+    // A kept pick lapses when a sheet opened meanwhile, or its workspace closed.
+    start(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.pick_workspace_id(first, window, cx);
+        shell.usage_open = true;
+        shell
+            .owner
+            .update(cx, |owner, cx| owner.finish_workspace_save(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(active(cx).0, second);
+    shell.update(cx, |shell, _| {
+        assert!(shell.pending_pick.is_none());
+        shell.usage_open = false;
+    });
+    start(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.pick_workspace_id(WorkspaceId::fixture(9_999), window, cx);
+    });
+    finish(cx);
+    assert_eq!(active(cx).0, second);
 }
