@@ -321,6 +321,21 @@ fn stage6_second_run_noop() {
 
 #[test]
 fn f_hold_copies_only_changes() {
+    move_601_facts();
+}
+
+// Every file is synced, so the parallel suite's own disk writes count here.
+#[test]
+#[ignore = "end-to-end ceiling: run alone in the release gate"]
+fn f_move_stays_under_the_ceiling() {
+    let all = move_601_facts();
+    eprintln!("601-file move: {all:?}");
+    assert!(all < Duration::from_secs(10), "{all:?}");
+}
+
+/// Moves 601 facts, editing one while they are held, and returns the time from
+/// the start of the pre-copy to the end of the move.
+fn move_601_facts() -> Duration {
     let fixture = Fixture::new();
     let facts = fixture.source("chat-meta");
     fs::create_dir(&facts).unwrap();
@@ -350,17 +365,14 @@ fn f_hold_copies_only_changes() {
         "{:?}",
         held.elapsed()
     );
-    assert!(
-        all.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        all.elapsed()
-    );
+    let all = all.elapsed();
     for (index, inode) in before.into_iter().enumerate() {
         let path = fixture
             .destination("chat-meta")
             .join(format!("claude-{index}.json"));
         assert_eq!(fs::metadata(&path).unwrap().ino() == inode, index != 42);
     }
+    all
 }
 
 #[test]
