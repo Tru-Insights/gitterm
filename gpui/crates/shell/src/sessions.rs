@@ -1009,8 +1009,9 @@ impl crate::Shell {
         match outcome {
             O::SelectWorkspace(id) => self.pick_workspace_id(id, window, cx),
             O::NewWork => self.open_new_work_sheet(window, cx),
+            O::OpenWork => self.open_recent_work_sheet(window, cx),
             O::OpenMachineWorkspace(id) => {
-                self.open_new_work_sheet(window, cx);
+                self.open_recent_work_sheet(window, cx);
                 if let Some(sheet) = &self.new_work_sheet {
                     sheet.update(cx, |sheet, cx| sheet.scroll_to_remote(id, cx));
                 }
@@ -1109,12 +1110,19 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        self.open_workspace_sheet(crate::workspace_sheet::Mode::New, window, cx);
+    }
+
+    fn open_workspace_sheet(
+        &mut self,
+        mode: crate::workspace_sheet::Mode,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
-        use gitterm_core::work::catalog::{
-            NewWorkSheet, OpenWork, existing_work, new_work_recent_repos,
-        };
+        use gitterm_core::work::catalog::{NewWorkSheet, OpenWork, existing_work};
         use gpui::AppContext as _;
         self.session_picker = None;
         self.picker_subscription = None;
@@ -1196,20 +1204,18 @@ impl crate::Shell {
             })
             .collect();
         let candidates = self.recent_repo_candidates(cx);
-        let draft = NewWorkSheet {
-            recent: new_work_recent_repos(candidates, |p| p.join(".git").is_dir()),
-            ..Default::default()
-        };
         let previous_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let sheet = cx.new(|cx| {
             let mut sheet = crate::workspace_sheet::WorkspaceSheet::new(
-                draft,
+                mode,
+                NewWorkSheet::default(),
                 existing,
                 dirs::home_dir(),
                 window,
                 cx,
             );
             sheet.set_workspace_targets(targets.into_iter());
+            sheet.load_create_options(candidates, cx);
             sheet
         });
         self.new_work_subscription = Some(cx.subscribe_in(
@@ -2217,7 +2223,7 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.open_new_work_sheet(window, cx);
+        self.open_workspace_sheet(crate::workspace_sheet::Mode::Open, window, cx);
     }
 }
 

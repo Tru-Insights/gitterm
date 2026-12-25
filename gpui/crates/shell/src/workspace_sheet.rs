@@ -1,4 +1,4 @@
-//! Open a workspace: a searchable catalog with creation below it.
+//! New and Open share a workspace draft and catalog.
 //!
 //! The host seeds `NewWorkSheet::recent` with core `new_work_recent_repos` and
 //! supplies core `existing_work` in catalog order. Retain this entity while a
@@ -8,14 +8,21 @@
 //! dispatch the core Switch/Resume/Reopen identity. Remove the sheet on success
 //! or Cancel, and use `show_error` to retain the draft after a host failure.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    ffi::{CString, OsString},
+    io,
+    os::unix::ffi::OsStrExt as _,
+    path::{Path, PathBuf},
+};
 
 use gitterm_core::{
     checkout_name::repo_name,
     work::catalog::{
-        ExistingWork, ExistingWorkAction, ExistingWorkStatus, NewWorkSheet, WorkStart,
-        existing_work_matches, existing_work_named,
+        ExistingWork, ExistingWorkAction, ExistingWorkStatus, NewWorkSheet, WorkNameMatch,
+        WorkStart, existing_work_matches, new_work_recent_repos, validate_work_name,
     },
+    workspace_config::work_folder_candidates,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -23,11 +30,10 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgb, rgba,
 };
 use gpui_component::{
-    Disableable as _, IndexPath, Sizable as _,
+    Disableable as _, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     select::{Select, SelectEvent, SelectItem, SelectState},
-    tooltip::Tooltip,
 };
 
 use crate::theme::{self, Palette};
@@ -41,7 +47,7 @@ pub enum FolderPickerPurpose {
     AddRepo(u64),
     /// "Open a repo…".
     OpenFolder,
-    /// This sheet's Add repo…: the folder comes back to the sheet.
+    /// This sheet's Other folder…: the folder comes back to the sheet.
     NewWork,
 }
 
@@ -113,7 +119,83 @@ impl SelectItem for DecisionsChoice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    New,
+    Open,
+}
+
+impl Mode {
+    fn title(self) -> &'static str {
+        match self {
+            Self::New => "New workspace",
+            Self::Open => "Open a workspace",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::New => "",
+            Self::Open => "Search workspaces",
+        }
+    }
+}
+
+struct WorkFolders {
+    base: PathBuf,
+    occupied: HashSet<OsString>,
+}
+
+impl WorkFolders {
+    fn read(base: PathBuf) -> io::Result<Self> {
+        let entries = match std::fs::read_dir(&base) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    base,
+                    occupied: HashSet::new(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let path = CString::new(base.as_os_str().as_bytes())?;
+        // SAFETY: the path is nul-terminated and lives through this call.
+        let case_sensitive = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        if case_sensitive < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let occupied = entries
+            .map(|entry| {
+                let name = entry?.file_name();
+                Ok(if case_sensitive == 0 {
+                    name.to_ascii_lowercase()
+                } else {
+                    name
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self { base, occupied })
+    }
+
+    fn next_path(&self, name: &str) -> Option<PathBuf> {
+        let name = validate_work_name(name).ok()?;
+        work_folder_candidates(&self.base, &name).find(|dir| {
+            dir.file_name()
+                .is_some_and(|name| !self.occupied.contains(name))
+        })
+    }
+}
+
+type RowAction = (&'static str, WorkspaceSheetOutcome);
+
+struct DuplicateRow<'a> {
+    name: &'a str,
+    status: &'a str,
+    action: Option<RowAction>,
+}
+
 pub struct WorkspaceSheet {
+    pub(crate) mode: Mode,
     sheet: NewWorkSheet,
     existing: Vec<ExistingWork>,
     targets:
@@ -124,6 +206,8 @@ pub struct WorkspaceSheet {
     home: Option<PathBuf>,
     name: Entity<InputState>,
     decisions: Entity<SelectState<Vec<DecisionsChoice>>>,
+    decisions_expanded: bool,
+    work_folders: Option<WorkFolders>,
     picking_folder: bool,
     creating: bool,
     show_done: bool,
@@ -133,7 +217,8 @@ pub struct WorkspaceSheet {
 impl EventEmitter<WorkspaceSheetOutcome> for WorkspaceSheet {}
 
 impl WorkspaceSheet {
-    pub fn new(
+    pub(crate) fn new(
+        mode: Mode,
         sheet: NewWorkSheet,
         existing: Vec<ExistingWork>,
         home: Option<PathBuf>,
@@ -141,8 +226,7 @@ impl WorkspaceSheet {
         cx: &mut Context<Self>,
     ) -> Self {
         let name = cx.new(|cx| {
-            let mut input =
-                InputState::new(window, cx).placeholder("Search workspaces or name new work");
+            let mut input = InputState::new(window, cx).placeholder(mode.placeholder());
             input.set_value(sheet.name.clone(), window, cx);
             input.focus(window, cx);
             input
@@ -171,7 +255,7 @@ impl WorkspaceSheet {
                         cx.notify();
                     }
                 }
-                InputEvent::PressEnter { .. } => this.submit(cx),
+                InputEvent::PressEnter { .. } => this.enter(cx),
                 _ => {}
             }),
             cx.subscribe(&decisions, |this, _, event, cx| {
@@ -182,6 +266,7 @@ impl WorkspaceSheet {
             }),
         ];
         Self {
+            mode,
             sheet,
             existing,
             targets: None,
@@ -191,11 +276,57 @@ impl WorkspaceSheet {
             home,
             name,
             decisions,
+            decisions_expanded: false,
+            work_folders: None,
             picking_folder: false,
             creating: false,
             show_done: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn load_create_options(&self, candidates: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let base = self.home.as_ref().map(|home| home.join("Work"));
+        let job = cx.background_spawn(async move {
+            let folders = base.and_then(|base| match WorkFolders::read(base.clone()) {
+                Ok(folders) => Some(folders),
+                Err(error) => {
+                    eprintln!("Read workspace folders under {}: {error}", base.display());
+                    None
+                }
+            });
+            let recent = new_work_recent_repos(candidates, |p| p.join(".git").is_dir());
+            (folders, recent)
+        });
+        cx.spawn(async move |sheet, cx| {
+            let (folders, recent) = job.await;
+            _ = sheet.update(cx, |sheet, cx| {
+                let visible_change = !recent.is_empty()
+                    || (folders.is_some() && validate_work_name(&sheet.sheet.name).is_ok());
+                sheet.work_folders = folders;
+                sheet.sheet.recent = recent;
+                if sheet.mode == Mode::New && visible_change {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn switch_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.mode = match self.mode {
+            Mode::New => Mode::Open,
+            Mode::Open => Mode::New,
+        };
+        self.sheet.error = None;
+        self.name.update(cx, |input, cx| {
+            input.set_placeholder(self.mode.placeholder(), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn existing(&self) -> &[ExistingWork] {
@@ -323,12 +454,28 @@ impl WorkspaceSheet {
 
     fn remove_repo(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.sheet.remove_repo(dir);
+        if self.sheet.repos.is_empty() {
+            self.decisions_expanded = false;
+        }
         self.sync_decisions(window, cx);
         cx.notify();
     }
 
+    fn enter(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::New || self.busy() {
+            return;
+        }
+        self.sheet.name = self.name.read(cx).value().to_string();
+        let duplicates = self.duplicate_work();
+        if duplicates.is_empty() {
+            self.submit(cx);
+        } else if let Some((_, outcome)) = duplicates.into_iter().find_map(|row| row.action) {
+            cx.emit(outcome);
+        }
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.busy() {
+        if self.mode != Mode::New || self.busy() {
             return;
         }
         self.sheet.name = self.name.read(cx).value().to_string();
@@ -385,14 +532,55 @@ impl WorkspaceSheet {
         WorkspaceSheetOutcome::OpenExisting { id }
     }
 
-    fn create_label(&self) -> &'static str {
+    fn duplicate_work(&self) -> Vec<DuplicateRow<'_>> {
+        if self.sheet.name.trim().is_empty() {
+            return vec![];
+        }
+        let query = WorkNameMatch::new(&self.sheet.name);
+        let mut rows = self
+            .existing
+            .iter()
+            .filter(|item| query.matches(&item.name))
+            .map(|item| DuplicateRow {
+                name: &item.name,
+                status: item.status.label(),
+                action: item.action.as_ref().map(|id| {
+                    (
+                        existing_label(id, "Switch to it"),
+                        self.existing_outcome(&item.machine, id.clone()),
+                    )
+                }),
+            })
+            .collect::<Vec<_>>();
+        // Saved remote rows are already in existing; host-only rows have no saved identity.
+        for group in &self.remote_groups {
+            for row in &group.rows {
+                if let RemoteRowAction::OpenHost(key) = &row.action
+                    && query.matches(&row.name)
+                {
+                    rows.push(DuplicateRow {
+                        name: &row.name,
+                        status: &row.status,
+                        action: Some(("Open", host_outcome(group, key))),
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    fn create_label(&self, duplicate: bool) -> &'static str {
         if self.creating {
             "Creating…"
-        } else if existing_work_named(&self.existing, &self.sheet.name) {
+        } else if duplicate {
             "Create another"
         } else {
             "Create workspace"
         }
+    }
+
+    fn folder_preview(&self) -> Option<PathBuf> {
+        self.work_folders.as_ref()?.next_path(&self.sheet.name)
     }
 
     fn matching_work(&self) -> Vec<&ExistingWork> {
@@ -410,77 +598,19 @@ impl Focusable for WorkspaceSheet {
     }
 }
 
-impl Render for WorkspaceSheet {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::current(cx);
-        let font = theme::font_sizes(cx).ui;
-        let small = font - 1.;
-        let muted = if p.base == 0x1e1e2e {
-            0x9399b2
-        } else {
-            0x7c7f93
-        };
-        let button_border = if p.base == 0x1e1e2e {
-            0x6c7086
-        } else {
-            0x9ca0b0
-        };
-        let border = if p.base == 0x1e1e2e {
-            0x45475a
-        } else {
-            0xccd0da
-        };
-        let secondary = |text: &str| {
-            div()
-                .text_size(px(small))
-                .text_color(rgb(p.muted))
-                .child(text.to_owned())
-        };
-        let hint = |text: &str| {
-            div()
-                .text_size(px(small))
-                .text_color(rgb(muted))
-                .child(text.to_owned())
-        };
-        let mut card = div()
-            .debug_selector(|| "workspace-sheet-card".into())
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .w(px(568.))
-            // GPUI includes the border in layout; Iced draws it inside.
-            .p(px(19.))
-            .px(px(23.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(border))
-            .bg(rgb(p.mantle))
-            .text_size(px(small))
-            .line_height(gpui::relative(1.3))
-            .text_color(rgb(p.text))
-            .child(
-                div()
-                    .debug_selector(|| "workspace-sheet-title".into())
-                    .text_size(px(font))
-                    .child("Open a workspace"),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "workspace-sheet-name".into())
-                    .child(
-                        Input::new(&self.name)
-                            .aria_label("Search workspaces or name new work")
-                            .small()
-                            .text_size(px(small))
-                            .line_height(gpui::relative(1.3))
-                            .h(px(28.))
-                            .px(px(7.))
-                            .py(px(5.))
-                            .bg(rgb(p.base))
-                            .disabled(self.busy()),
-                    ),
-            );
-
+impl WorkspaceSheet {
+    fn open_list(
+        &mut self,
+        style: SheetStyle,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let SheetStyle {
+            p,
+            small,
+            muted,
+            button_border,
+        } = style;
+        let hint = |text: &str| sheet_hint(text.to_owned(), small, muted);
         let matches = self.matching_work();
         let mut rows = div()
             .id("workspace-sheet-list")
@@ -540,16 +670,12 @@ impl Render for WorkspaceSheet {
                         .child(item.status.label()),
                 );
             if let Some(id) = &item.action {
-                let label = match id {
-                    ExistingWorkAction::Switch(_) => "Switch",
-                    ExistingWorkAction::Resume(_) => "Resume",
-                    ExistingWorkAction::Reopen(_) => "Reopen",
-                };
+                let label = existing_label(id, "Switch");
                 let outcome = self.existing_outcome(&item.machine, id.clone());
                 row = row.child(
                     sheet_button(("existing-work", index), label, small)
                         .debug_selector(|| format!("workspace-sheet-existing-{index}"))
-                        .h(px(20.))
+                        .h(px(control_height(20., small)))
                         .px(px(10.))
                         .outline()
                         .border_color(rgb(button_border))
@@ -579,20 +705,10 @@ impl Render for WorkspaceSheet {
             for (index, row) in self.matching_remote_rows(group).into_iter().enumerate() {
                 let (label, outcome) = match &row.action {
                     RemoteRowAction::Existing(id) => (
-                        match id {
-                            ExistingWorkAction::Switch(_) => "Switch",
-                            ExistingWorkAction::Resume(_) => "Resume",
-                            ExistingWorkAction::Reopen(_) => "Reopen",
-                        },
+                        existing_label(id, "Switch"),
                         self.existing_outcome(&format!("agent:{}", group.id), id.clone()),
                     ),
-                    RemoteRowAction::OpenHost(name) => (
-                        "Open",
-                        WorkspaceSheetOutcome::OpenHost {
-                            remote_id: group.id.clone(),
-                            name: name.clone(),
-                        },
-                    ),
+                    RemoteRowAction::OpenHost(name) => ("Open", host_outcome(group, name)),
                 };
                 rows = rows.child(
                     div()
@@ -620,7 +736,7 @@ impl Render for WorkspaceSheet {
                             .debug_selector(move || {
                                 format!("workspace-sheet-remote-{group_index}-row-{index}")
                             })
-                            .h(px(20.))
+                            .h(px(control_height(20., small)))
                             .px(px(10.))
                             .outline()
                             .border_color(rgb(button_border))
@@ -655,141 +771,327 @@ impl Render for WorkspaceSheet {
                 child_index += 1;
             }
         }
-        card = card.child(rows);
-        if existing_work_named(&self.existing, &self.sheet.name) {
-            card = card.child(hint(
-                "Work with this name exists — open it above, or create another.",
-            ));
-        }
+        rows
+    }
 
-        card = card.child(secondary("New workspace"));
-        let mut repos = div()
+    fn new_form(
+        &self,
+        duplicates: Vec<DuplicateRow<'_>>,
+        style: SheetStyle,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let SheetStyle {
+            p,
+            small,
+            muted,
+            button_border,
+        } = style;
+        let mut form = div()
+            .id("workspace-sheet-new-form")
+            .debug_selector(|| "workspace-sheet-new-form".into())
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .child(secondary("Repos (optional)"));
-        if !self.sheet.repos.is_empty() {
-            let mut chips = div().flex().flex_wrap().gap(px(6.));
-            for (index, dir) in self.sheet.repos.iter().enumerate() {
-                let path = dir.clone();
-                let tooltip = shown(dir, self.home.as_deref());
-                chips = chips.child(
+            .gap(px(10.))
+            .min_h_0()
+            .overflow_y_scroll();
+        if let Some(path) = self.folder_preview() {
+            form = form.child(
+                sheet_hint(
+                    format!("Folder: {}", shown(&path, self.home.as_deref())),
+                    small,
+                    muted,
+                )
+                .debug_selector(|| "workspace-sheet-folder".into())
+                .truncate(),
+            );
+        }
+        for (index, row) in duplicates.into_iter().enumerate() {
+            let mut details = div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .min_w_0()
+                .child(
                     div()
-                        .id(("workspace-sheet-repo-chip", index))
-                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                        .truncate()
+                        .child(format!("You already have “{}”", row.name)),
+                )
+                .child(sheet_hint(row.status.to_owned(), small - 1., muted).truncate());
+            if let Some((label, outcome)) = row.action {
+                details = details.pr(px(8.));
+                form = form.child(
+                    div()
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
-                        .gap(px(4.))
-                        .pl(px(10.))
-                        .pr(px(2.))
-                        .py(px(2.))
+                        .p(px(6.))
+                        .rounded(px(6.))
                         .bg(rgb(p.base))
-                        .border_1()
-                        .border_color(rgb(border))
-                        .rounded(px(12.))
-                        .child(repo_name(dir))
+                        .child(details)
                         .child(
-                            sheet_button(("remove-repo", index), "×", small)
-                                .debug_selector(|| format!("workspace-sheet-remove-{index}"))
-                                .ghost()
-                                .h(px(16.))
-                                .px(px(4.))
+                            sheet_button(("duplicate-work", index), label, small)
+                                .debug_selector(move || {
+                                    format!("workspace-sheet-duplicate-{index}")
+                                })
+                                .accessibility_label(format!(
+                                    "{label} · {} · {}",
+                                    row.name, row.status
+                                ))
+                                .primary()
                                 .disabled(self.busy())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.remove_repo(&path, window, cx)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remote_outcome(outcome.clone(), cx);
                                 })),
                         ),
                 );
+            } else {
+                form = form.child(details.flex_none());
             }
-            repos = repos.child(chips);
         }
-        repos = repos.child(
-            div().child(
-                sheet_button("add-repo", "Add repo…", small)
-                    .debug_selector(|| "workspace-sheet-add-repo".into())
-                    .h(px(24.))
-                    .px(px(10.))
+        let recent = self.sheet.recent_shortcuts();
+        let choices = recent
+            .iter()
+            .chain(self.sheet.repos.iter().filter(|dir| !recent.contains(dir)));
+        let mut repos = div().flex().flex_wrap().gap(px(6.));
+        for (index, dir) in choices.enumerate() {
+            let picked = self.sheet.repos.contains(dir);
+            let name = repo_name(dir);
+            let label = if picked {
+                format!("✓ {name}")
+            } else {
+                name.clone()
+            };
+            let dir = dir.clone();
+            repos = repos.child(
+                sheet_button(("repo-choice", index), label, small)
+                    .debug_selector(move || format!("workspace-sheet-recent-{index}"))
+                    .accessibility_label(name)
                     .outline()
                     .border_color(rgb(button_border))
+                    .rounded(px(12.))
+                    .h(px(control_height(24., small)))
+                    .selected(picked)
+                    .toggled(picked)
+                    .tooltip(dir.display().to_string())
                     .disabled(self.busy())
-                    .on_click(cx.listener(|this, _, _, cx| this.browse(cx))),
-            ),
-        );
-        let shortcuts = self.sheet.recent_shortcuts();
-        if !shortcuts.is_empty() {
-            let mut recent = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.))
-                .child(hint("Recent:"));
-            for (index, dir) in shortcuts.into_iter().enumerate() {
-                let dir = dir.clone();
-                recent = recent.child(
-                    sheet_button(("recent-repo", index), repo_name(&dir), small)
-                        .debug_selector(|| format!("workspace-sheet-recent-{index}"))
-                        .ghost()
-                        .h(px(20.))
-                        .px(px(6.))
-                        .text_size(px(small))
-                        .tooltip(shown(&dir, self.home.as_deref()))
-                        .disabled(self.busy())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.add_repo(dir.clone(), window, cx)
-                        })),
-                );
-            }
-            repos = repos.child(recent);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.sheet.repos.contains(&dir) {
+                            this.remove_repo(&dir, window, cx);
+                        } else {
+                            this.add_repo(dir.clone(), window, cx);
+                        }
+                    })),
+            );
         }
-        card = card.child(repos);
+        form = form.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(6.))
+                .child(sheet_hint(
+                    "Repos (optional). Click to add.",
+                    small,
+                    p.muted,
+                ))
+                .child(
+                    repos.child(
+                        sheet_button("add-repo", "Other folder…", small)
+                            .debug_selector(|| "workspace-sheet-add-repo".into())
+                            .h(px(control_height(24., small)))
+                            .outline()
+                            .border_color(rgb(button_border))
+                            .disabled(self.busy())
+                            .on_click(cx.listener(|this, _, _, cx| this.browse(cx))),
+                    ),
+                ),
+        );
         if !self.sheet.repos.is_empty() {
-            card = card.child(
+            let summary = self.sheet.decisions_repo.as_deref().map_or_else(
+                || "Team decisions: None".to_owned(),
+                |dir| format!("Team decisions go to {}", repo_name(dir)),
+            );
+            form = form.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(secondary("Team decisions go to:"))
+                    .flex_shrink_0()
+                    .gap(px(4.))
                     .child(
-                        div()
-                            .debug_selector(|| "workspace-sheet-decisions".into())
-                            .flex_1()
+                        sheet_hint(summary, small, p.muted)
+                            .flex_shrink_1()
                             .min_w_0()
-                            .child(
-                                Select::new(&self.decisions)
-                                    .accessibility_label("Team decisions go to:")
-                                    .small()
-                                    .text_size(px(small))
-                                    .w_full()
-                                    .disabled(self.busy()),
-                            ),
+                            .truncate(),
+                    )
+                    .child(
+                        sheet_button("change-decisions", "Change", small)
+                            .debug_selector(|| "workspace-sheet-change-decisions".into())
+                            .accessibility_label("Change team decisions")
+                            .link()
+                            .disabled(self.busy())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.decisions_expanded = !this.decisions_expanded;
+                                cx.notify();
+                            })),
                     ),
             );
+            if self.decisions_expanded {
+                form = form.child(
+                    div()
+                        .debug_selector(|| "workspace-sheet-decisions".into())
+                        .flex_shrink_0()
+                        .child(
+                            Select::new(&self.decisions)
+                                .accessibility_label("Team decisions go to:")
+                                .small()
+                                .text_size(px(small))
+                                .h(px(control_height(28., small)))
+                                .w_full()
+                                .disabled(self.busy()),
+                        ),
+                );
+            }
         }
-        if let Some(error) = &self.sheet.error {
-            card = card.child(div().text_color(rgb(p.red)).child(error.clone()));
+        form
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SheetStyle {
+    p: Palette,
+    small: f32,
+    muted: u32,
+    button_border: u32,
+}
+
+impl Render for WorkspaceSheet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::current(cx);
+        let font = theme::font_sizes(cx).ui;
+        let small = font - 1.;
+        let dark = p.base == 0x1e1e2e;
+        let style = SheetStyle {
+            p,
+            small,
+            muted: if dark { 0x9399b2 } else { 0x7c7f93 },
+            button_border: if dark { 0x6c7086 } else { 0x9ca0b0 },
+        };
+        let border = if dark { 0x45475a } else { 0xccd0da };
+        let mut card = div()
+            .debug_selector(|| "workspace-sheet-card".into())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .w(px(568.))
+            .max_w_full()
+            .max_h_full()
+            // GPUI includes the border in layout; Iced draws it inside.
+            .p(px(19.))
+            .px(px(23.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(p.mantle))
+            .text_size(px(small))
+            .line_height(gpui::relative(1.3))
+            .text_color(rgb(p.text))
+            .child(
+                div()
+                    .debug_selector(|| "workspace-sheet-title".into())
+                    .flex_shrink_0()
+                    .text_size(px(font))
+                    .child(self.mode.title()),
+            );
+        let is_new = self.mode == Mode::New;
+        if is_new {
+            card = card.child(sheet_hint("Name", small, p.muted));
         }
         card = card.child(
             div()
-                .flex()
-                .justify_end()
-                .items_center()
-                .gap(px(8.))
+                .debug_selector(|| "workspace-sheet-name".into())
+                .flex_shrink_0()
                 .child(
-                    sheet_button("cancel-workspace", "Cancel", small)
-                        .debug_selector(|| "workspace-sheet-cancel".into())
-                        .outline()
-                        .border_color(rgb(button_border))
-                        .disabled(self.busy())
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                )
-                .child(
-                    sheet_button("create-workspace", self.create_label(), small)
-                        .debug_selector(|| "workspace-sheet-create".into())
-                        .primary()
-                        .disabled(self.sheet.name.trim().is_empty() || self.busy())
-                        .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                    Input::new(&self.name)
+                        .aria_label(if is_new {
+                            "Name"
+                        } else {
+                            self.mode.placeholder()
+                        })
+                        .small()
+                        .text_size(px(small))
+                        .line_height(gpui::relative(1.3))
+                        .h(px(control_height(28., small)))
+                        .px(px(7.))
+                        .bg(rgb(p.base))
+                        .disabled(self.busy()),
                 ),
         );
+        let cancel = sheet_button("cancel-workspace", "Cancel", small)
+            .debug_selector(|| "workspace-sheet-cancel".into())
+            .outline()
+            .border_color(rgb(style.button_border))
+            .disabled(self.busy())
+            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)));
+        let switch = sheet_button(
+            "switch-workspace-mode",
+            if is_new {
+                "Open a workspace…"
+            } else {
+                "New workspace…"
+            },
+            small,
+        )
+        .debug_selector(|| "workspace-sheet-switch-mode".into())
+        .disabled(self.busy())
+        .on_click(cx.listener(|this, _, window, cx| this.switch_mode(window, cx)));
+        let actions = div().flex().flex_wrap().flex_shrink_0().gap(px(8.));
+        let error = self.sheet.error.as_ref().map(|error| {
+            div()
+                .flex_shrink_0()
+                .text_color(rgb(p.red))
+                .child(error.clone())
+        });
+        if is_new {
+            let duplicates = self.duplicate_work();
+            let duplicate = !duplicates.is_empty();
+            let create = sheet_button("create-workspace", self.create_label(duplicate), small)
+                .debug_selector(|| "workspace-sheet-create".into())
+                .disabled(self.sheet.name.trim().is_empty() || self.busy())
+                .on_click(cx.listener(|this, _, _, cx| this.submit(cx)));
+            let create = if duplicate && !self.creating {
+                create.outline().border_color(rgb(style.button_border))
+            } else {
+                create.primary()
+            };
+            card = card
+                .child(self.new_form(duplicates, style, cx))
+                .children(error)
+                .child(actions.justify_end().child(cancel).child(create))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.))
+                        .border_t_1()
+                        .border_color(rgb(border))
+                        .pt(px(4.))
+                        .child(sheet_hint(
+                            "Looking for one you already have?",
+                            small,
+                            p.muted,
+                        ))
+                        .child(switch.link()),
+                );
+        } else {
+            card = card.child(self.open_list(style, cx)).children(error).child(
+                actions
+                    .justify_between()
+                    .child(switch.outline().border_color(rgb(style.button_border)))
+                    .child(cancel),
+            );
+        }
 
         div()
             .id("workspace-sheet")
@@ -797,6 +1099,7 @@ impl Render for WorkspaceSheet {
             .track_focus(&self.focus_handle(cx))
             .absolute()
             .inset_0()
+            .p(px(8.))
             .flex()
             .items_center()
             .justify_center()
@@ -815,6 +1118,33 @@ impl Render for WorkspaceSheet {
     }
 }
 
+fn host_outcome(group: &RemoteGroup, key: &str) -> WorkspaceSheetOutcome {
+    WorkspaceSheetOutcome::OpenHost {
+        remote_id: group.id.clone(),
+        name: key.to_owned(),
+    }
+}
+
+fn existing_label(action: &ExistingWorkAction, switch_label: &'static str) -> &'static str {
+    match action {
+        ExistingWorkAction::Switch(_) => switch_label,
+        ExistingWorkAction::Resume(_) => "Resume",
+        ExistingWorkAction::Reopen(_) => "Reopen",
+    }
+}
+
+fn sheet_hint(text: impl Into<SharedString>, small: f32, color: u32) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .text_size(px(small))
+        .text_color(rgb(color))
+        .child(text.into())
+}
+
+fn control_height(minimum: f32, font: f32) -> f32 {
+    minimum.max((font * 1.3 + 6.).ceil())
+}
+
 fn sheet_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
@@ -824,9 +1154,10 @@ fn sheet_button(
     // Native button labels have their own rem-based size; Iced uses ui_font_small.
     Button::new(id)
         .accessibility_label(label.clone())
-        .child(div().text_size(px(small)).child(label))
+        .child(div().min_w_0().truncate().text_size(px(small)).child(label))
         .small()
-        .h(px(28.))
+        .max_w_full()
+        .h(px(control_height(28., small)))
         .px(px(12.))
         .rounded(px(6.))
 }

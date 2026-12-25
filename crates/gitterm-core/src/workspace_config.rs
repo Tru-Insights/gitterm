@@ -1101,16 +1101,25 @@ pub fn document_roots(workspace: &Path) -> (PathBuf, PathBuf) {
     (workspace.join(".plans"), workspace.join("docs"))
 }
 
-/// Creates Iced's numbered ~/Work/<slug> folder. Nothing is created on cancel.
-pub fn create_work_folder(base: &Path, name: &str) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(base)?;
+/// Candidate paths in the order used when creating a named workspace.
+pub fn work_folder_candidates<'a>(
+    base: &'a Path,
+    name: &str,
+) -> impl Iterator<Item = PathBuf> + 'a {
     let slug = crate::work::summary::work_folder_slug(name);
-    for n in 1u32.. {
-        let dir = if n == 1 {
+    (1u32..).map(move |n| {
+        if n == 1 {
             base.join(&slug)
         } else {
             base.join(format!("{slug}-{n}"))
-        };
+        }
+    })
+}
+
+/// Creates Iced's numbered ~/Work/<slug> folder. Nothing is created on cancel.
+pub fn create_work_folder(base: &Path, name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    for dir in work_folder_candidates(base, name) {
         match std::fs::create_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,

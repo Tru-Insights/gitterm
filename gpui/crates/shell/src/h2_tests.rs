@@ -654,6 +654,7 @@ fn bottom_plus_opens_sheet_create_keeps_draft_and_existing_work_selects(cx: &mut
     });
     click(cx, "workspace-sheet-cancel");
     click(cx, "pstrip-new-work");
+    click(cx, "workspace-sheet-switch-mode");
     click(cx, "workspace-sheet-existing-1");
     cx.read(|cx| {
         let s = shell.read(cx);
@@ -664,22 +665,30 @@ fn bottom_plus_opens_sheet_create_keeps_draft_and_existing_work_selects(cx: &mut
 }
 
 #[gpui::test]
-fn a12b_open_workspace_menu_entry_opens_the_bar_plus_sheet(cx: &mut TestAppContext) {
+fn a12b_workspace_menu_entries_open_the_labeled_modes(cx: &mut TestAppContext) {
+    use crate::workspace_sheet::Mode;
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx) = fixture(cx);
-    click(cx, "pstrip-all-workspaces");
-    click(cx, "pstrip-repo-action-0-0");
-    cx.read(|cx| {
-        let s = shell.read(cx);
-        assert!(s.new_work_sheet.is_some());
-        assert_eq!(s.owner.read(cx).error, None, "no preview notice");
-    });
-    assert!(cx.debug_bounds("workspace-sheet-card").is_some());
-    click(cx, "workspace-sheet-cancel");
-    cx.read(|cx| assert!(shell.read(cx).new_work_sheet.is_none()));
-    // The bar `+` opens the same sheet.
-    click(cx, "pstrip-new-work");
-    assert!(cx.debug_bounds("workspace-sheet-card").is_some());
+    for (selector, expected) in [
+        ("pstrip-repo-action-0-0", Mode::New),
+        ("pstrip-repo-action-0-1", Mode::Open),
+        ("pstrip-new-work", Mode::New),
+    ] {
+        if selector != "pstrip-new-work" {
+            click(cx, "pstrip-all-workspaces");
+        }
+        click(cx, selector);
+        cx.update(|window, cx| {
+            let s = shell.read(cx);
+            let sheet = s.new_work_sheet.as_ref().unwrap().read(cx);
+            assert_eq!(sheet.mode, expected);
+            assert!(gpui::Focusable::focus_handle(sheet, cx).is_focused(window));
+            assert_eq!(s.owner.read(cx).error, None, "no preview notice");
+        });
+        assert!(cx.debug_bounds("workspace-sheet-card").is_some());
+        click(cx, "workspace-sheet-cancel");
+        cx.read(|cx| assert!(shell.read(cx).new_work_sheet.is_none()));
+    }
 }
 
 #[gpui::test]
@@ -692,7 +701,7 @@ fn sheet_folder_picker_returns_selection_and_cancel_without_creating_work(cx: &m
     click(cx, "pstrip-new-work");
     cx.simulate_input("Draft work");
     draw(cx);
-    // Add repo… opens the in-app picker (D24); its macOS dialog is the OS picker.
+    // Other folder… opens the in-app picker (D24); its macOS dialog is the OS picker.
     click(cx, "workspace-sheet-add-repo");
     assert!(cx.debug_bounds("folder-picker").is_some());
     click(cx, "folder-picker-native");

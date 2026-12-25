@@ -4154,7 +4154,7 @@ mod tests {
             })
         });
         shell.update_in(cx, |s, window, cx| {
-            s.open_new_work_sheet(window, cx);
+            s.open_recent_work_sheet(window, cx);
         });
         settle(cx, |cx| {
             shell.read_with(cx, |s, _| !s.remote.mirrors.pending.contains("mini"))
