@@ -132,6 +132,11 @@ impl CardView {
             cx.notify();
         }
     }
+    #[cfg(test)]
+    pub fn submission(&self) -> String {
+        let receipt = self.receipt.as_ref().map(|receipt| &receipt.state);
+        format!("{:?} {receipt:?}", self.submitted)
+    }
     fn enabled(&self) -> bool {
         !self.read_only
             && self.callback.is_some()

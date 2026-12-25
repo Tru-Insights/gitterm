@@ -2332,17 +2332,19 @@ impl Render for ChatPane {
                 )
             });
         }
-        let mut replayed = false;
-        for update in std::mem::take(&mut self.pending) {
-            replayed |= matches!(
+        let updates = std::mem::take(&mut self.pending);
+        let replayed = updates.iter().any(|update| {
+            matches!(
                 update.presentation,
                 Some(gitterm_gpui_chat::adapter::Presentation::Replay)
-            );
+            )
+        });
+        if !updates.is_empty() {
             self.view.update(cx, |view, cx| {
-                view.present(
+                view.present_all(
                     &self.controller.source,
                     self.controller.adapter.state(),
-                    update,
+                    updates,
                     window,
                     cx,
                 )
