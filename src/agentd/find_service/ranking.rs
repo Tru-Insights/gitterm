@@ -361,7 +361,7 @@ fn scores(value: &Value, count: usize) -> Result<(Vec<f64>, bool), Failure> {
         .map(|i| {
             probabilities
                 .get(&format!("c{i}"))
-                .and_then(&probability)
+                .and_then(probability)
                 .unwrap_or(0.0)
         })
         .collect();

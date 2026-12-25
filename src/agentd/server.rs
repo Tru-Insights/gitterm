@@ -311,6 +311,7 @@ impl GitTermAgentService {
     }
 
     /// The Stage 4 client floor, once the agent loaded it.
+    #[cfg(target_os = "macos")]
     pub(crate) fn stage4_floor(&self) -> Option<Arc<super::stage4::floor::Stage4Floor>> {
         self.stage4_floor.clone()
     }
@@ -1648,7 +1649,7 @@ impl GitTermAgent for GitTermAgentService {
             if super::stage4::connection_credentials::is_private_service_path(&admitted.0) {
                 return Err(Status::permission_denied("service credential is private"));
             }
-            Ok(admitted)
+            Ok::<_, Status>(admitted)
         })
         .await
         .map_err(|error| Status::internal(format!("admit remote file read: {error}")))??;
