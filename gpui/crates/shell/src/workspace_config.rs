@@ -3953,11 +3953,11 @@ pub(crate) fn sync_index_repos(
             .filter_map(|task| task.repository.common_dir.parent().map(Path::to_path_buf))
             .collect::<Vec<_>>();
         let delegated = repos::delegation_targets(&work, tasks.delegations(), tasks.tasks());
-        let dirs = repos::fold_worktrees(
-            repos::auto_repo_candidates(&work, &workers, &task_worktrees, &delegated)
+        let dirs =
+            repos::auto_repo_candidates_from_facts(&work, &workers, &task_worktrees, &delegated)
                 .into_iter()
-                .filter(|dir| dir.is_dir()),
-        );
+                .filter(|dir| dir.is_dir())
+                .collect::<Vec<_>>();
         let canonical = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         let listed = workspace
             .repos

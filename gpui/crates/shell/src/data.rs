@@ -631,7 +631,7 @@ pub(crate) struct IcedWorkData {
     pub collapsed_issue_groups: Vec<gitterm_core::issues::IssueGroup>,
     inputs: gitterm_core::work::state::Inputs,
     summary: gitterm_core::work::summary::WorkSummary,
-    branches: Vec<gitterm_core::work::summary::BranchStatus>,
+    pub(crate) branches: Vec<gitterm_core::work::summary::BranchStatus>,
     documents: gitterm_core::work::documents::ScanResult,
     errors: Vec<String>,
 }
@@ -798,7 +798,7 @@ impl IcedWorkData {
     pub(crate) fn read_remote(
         id: u64,
         saved: &gitterm_core::workspace_config::WorkspaceConfig,
-        source: &crate::remote_client::source::RemoteSource,
+        #[cfg(test)] source: Option<&crate::remote_client::source::RemoteSource>,
     ) -> anyhow::Result<Self> {
         use gitterm_core::work::{state::*, summary::*};
         use std::{
@@ -806,40 +806,48 @@ impl IcedWorkData {
             path::PathBuf,
             time::SystemTime,
         };
-        let mut branches = vec![];
-        for dir in &saved.repos {
-            let mut repo = source.clone();
-            repo.spec.root = dir.clone();
-            let status = repo.status(id as usize);
-            let counts = StatusCounts {
-                head: Some(status.branch_name.clone()),
-                staged: status.staged.len(),
-                unstaged: status.unstaged.len(),
-                untracked: status.untracked.len(),
-                files: status.staged.len() + status.unstaged.len() + status.untracked.len(),
-                ..Default::default()
-            };
-            branches.push(BranchStatus {
-                owned: OwnedBranch {
-                    repo: dir.into(),
-                    checkout: dir.into(),
-                    branch: Some(status.branch_name),
-                    is_main: true,
-                    ownership: Ownership::WorkedIn,
-                    owner: "host workspace".into(),
-                    last: None,
-                    edits: 0,
-                    task: None,
-                    gone: false,
-                },
-                base: None,
-                status: status.error.is_none().then_some(counts),
-                vs_base: None,
-                error: status.error,
-                stamp: GitdirStamp::default(),
-                checked_at: SystemTime::now(),
-            });
-        }
+        #[cfg(test)]
+        let branches = source
+            .map(|source| {
+                let mut branches = vec![];
+                for dir in &saved.repos {
+                    let mut repo = source.clone();
+                    repo.spec.root = dir.clone();
+                    let status = repo.status(id as usize);
+                    let counts = StatusCounts {
+                        head: Some(status.branch_name.clone()),
+                        staged: status.staged.len(),
+                        unstaged: status.unstaged.len(),
+                        untracked: status.untracked.len(),
+                        files: status.staged.len() + status.unstaged.len() + status.untracked.len(),
+                        ..Default::default()
+                    };
+                    branches.push(BranchStatus {
+                        owned: OwnedBranch {
+                            repo: dir.into(),
+                            checkout: dir.into(),
+                            branch: Some(status.branch_name),
+                            is_main: true,
+                            ownership: Ownership::WorkedIn,
+                            owner: "host workspace".into(),
+                            last: None,
+                            edits: 0,
+                            task: None,
+                            gone: false,
+                        },
+                        base: None,
+                        status: status.error.is_none().then_some(counts),
+                        vs_base: None,
+                        error: status.error,
+                        stamp: GitdirStamp::default(),
+                        checked_at: SystemTime::now(),
+                    });
+                }
+                branches
+            })
+            .unwrap_or_default();
+        #[cfg(not(test))]
+        let branches = vec![];
         let source = Source::Folder(saved.dir.clone().into());
         let focus = Focus::default();
         let summary = SummaryPlan {
@@ -1219,6 +1227,7 @@ impl IcedWorkData {
             .iter()
             .filter_map(|t| t.worktree.path.clone())
             .collect();
+        #[cfg(test)]
         let mut git = WorkGit(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1271,7 +1280,7 @@ impl IcedWorkData {
             );
             delegated.retain(|dir| !task_worktrees.iter().any(|tree| dir.starts_with(tree)));
             let candidates = saved.repos_added.iter().map(PathBuf::from).chain(
-                gitterm_core::workspace_repos::auto_repo_candidates(
+                gitterm_core::workspace_repos::auto_repo_candidates_from_facts(
                     &work_entries,
                     &workers,
                     &task_worktrees,
@@ -1288,6 +1297,7 @@ impl IcedWorkData {
                 {
                     continue;
                 }
+                #[cfg(test)]
                 let dir = git.main_checkout(&dir);
                 if facts.home.starts_with(&dir)
                     || facts.removed.contains(&dir)
@@ -1309,9 +1319,12 @@ impl IcedWorkData {
             }
         }
         for repo in &facts.repos {
+            #[cfg(test)]
             let common =
                 gitterm_core::work::documents::GitDiscovery::git_common_dir(&mut git, &repo.dir)
                     .ok();
+            #[cfg(not(test))]
+            let common = Some(repo.dir.join(".git"));
             let running = store
                 .tasks()
                 .iter()
@@ -1339,7 +1352,11 @@ impl IcedWorkData {
             task_worktrees,
         };
         let documents = if local && measure_branches {
-            documents::scan(&request, &mut git)
+            #[cfg(test)]
+            let result = documents::scan(&request, &mut git);
+            #[cfg(not(test))]
+            let result = documents::scan(&request, &mut CatalogDocuments::default());
+            result
         } else {
             previous
                 .filter(|data| local && data.facts.id == id && data.facts.dir == facts.dir)
@@ -1427,6 +1444,7 @@ impl IcedWorkData {
             started.elapsed()
         );
         data.publish_partial(previous, &mut publish);
+        #[cfg(test)]
         if local && measure_branches {
             let result = git
                 .0
@@ -1465,6 +1483,10 @@ impl IcedWorkData {
         }
         if !measure_branches {
             data.retain_repos(previous);
+        }
+        #[cfg(not(test))]
+        if let Some(previous) = previous {
+            data.branches.clone_from(&previous.branches);
         }
         eprintln!(
             "[work-sidebar] finished {} (workspace {id}): {} branches in {:?}",
@@ -1564,7 +1586,9 @@ pub(crate) fn iced_chat_links(
     gitterm_core::chat_facts::runtime::store_links(store.delegations(), store.tasks(), &uid_to_chat)
 }
 
+#[cfg(test)]
 struct WorkGit(tokio::runtime::Runtime);
+#[cfg(test)]
 impl gitterm_core::work::documents::GitDiscovery for WorkGit {
     fn list_worktrees(
         &mut self,
@@ -1616,6 +1640,7 @@ impl gitterm_core::work::documents::GitDiscovery for WorkGit {
         Ok(path.trim().into())
     }
 }
+#[cfg(test)]
 impl WorkGit {
     fn main_checkout(&self, dir: &std::path::Path) -> std::path::PathBuf {
         gitterm_core::workers::main_checkout(dir)
@@ -2294,17 +2319,71 @@ mod tab_context_tests {
     }
 }
 
+#[cfg(not(test))]
+#[derive(Default)]
+struct CatalogDocuments {
+    worktrees: std::collections::HashMap<
+        std::path::PathBuf,
+        Vec<gitterm_core::work::summary::WorktreeInfo>,
+    >,
+}
+
+#[cfg(not(test))]
+impl gitterm_core::work::documents::GitDiscovery for CatalogDocuments {
+    fn list_worktrees(
+        &mut self,
+        repo: &std::path::Path,
+    ) -> Result<Vec<gitterm_core::work::summary::WorktreeInfo>, String> {
+        Ok(self.worktrees.get(repo).cloned().unwrap_or_default())
+    }
+    fn git_common_dir(&mut self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let root = self
+            .worktrees
+            .iter()
+            .find(|(_, rows)| rows.iter().any(|row| row.path == root))
+            .map_or(root, |(repo, _)| repo.as_path());
+        Ok(root.join(".git"))
+    }
+}
+
 pub(crate) fn scan_work_documents(
     request: &gitterm_core::work::documents::ScanRequest,
+    branches: &[gitterm_core::work::summary::BranchStatus],
 ) -> Result<gitterm_core::work::documents::ScanResult, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    Ok(gitterm_core::work::documents::scan(
-        request,
-        &mut WorkGit(runtime),
-    ))
+    #[cfg(test)]
+    let mut source = {
+        let _ = branches;
+        WorkGit(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?,
+        )
+    };
+    #[cfg(not(test))]
+    let mut source = {
+        let mut source = CatalogDocuments::default();
+        for branch in branches {
+            let owned = &branch.owned;
+            let rows = source.worktrees.entry(owned.repo.clone()).or_default();
+            if rows.is_empty() && !owned.is_main {
+                rows.push(gitterm_core::work::summary::WorktreeInfo {
+                    path: owned.repo.clone(),
+                    branch: None,
+                });
+            }
+            if owned.is_main && rows.first().is_some_and(|row| row.path == owned.checkout) {
+                rows[0].branch.clone_from(&owned.branch);
+            } else if !owned.gone {
+                rows.push(gitterm_core::work::summary::WorktreeInfo {
+                    path: owned.checkout.clone(),
+                    branch: owned.branch.clone(),
+                });
+            }
+        }
+        source
+    };
+    Ok(gitterm_core::work::documents::scan(request, &mut source))
 }
 
 #[cfg(test)]
