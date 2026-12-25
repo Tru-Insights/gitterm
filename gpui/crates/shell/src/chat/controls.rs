@@ -36,7 +36,8 @@ fn claude_launch_settings(
 
 /// Resolve the owning workspace by pane identity, including an offered checkout
 /// outside its root. Fixtures without a persisted binding keep the old inference.
-pub(crate) fn delegation_workspace<'a>(
+#[cfg(test)]
+fn delegation_workspace<'a>(
     uid: &str,
     cwd: &std::path::Path,
     workspaces: &'a [gitterm_core::workspace_config::WorkspaceConfig],

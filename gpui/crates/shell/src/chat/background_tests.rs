@@ -254,7 +254,7 @@ fn shell_with_chats(
             cx,
         )
         .unwrap();
-        host.update(cx, |host, _| host.pause_live_worker_tick());
+
         cx.set_global(crate::task_host::GpuiTaskHost(host.clone()));
         policy::install_live((*services).clone(), cx).unwrap();
         host

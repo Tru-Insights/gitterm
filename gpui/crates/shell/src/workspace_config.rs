@@ -3857,7 +3857,6 @@ mod folder_parity_tests {
 }
 
 pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], cx: &mut gpui::App) {
-    crate::task_host::chat_index_loaded(index, cx);
     let Some(desktop) = cx.try_global::<LiveWorkspaces>().cloned() else {
         return;
     };

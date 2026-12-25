@@ -704,39 +704,6 @@ fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppC
     host.update(cx, |host, _| host.shutdown());
 }
 
-#[gpui::test]
-fn tru274_ev5_worker_change_title_records_progress_line(cx: &mut TestAppContext) {
-    if child("tru274_ev5_worker_change_title_records_progress_line") { return; }
-    tru274_isolate_processes();
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    fresh_limits(&fixture, false);
-    let (host, sender) = start(&fixture, cx);
-    host.update(cx, |host, _| {
-        host.pause_live_worker_tick();
-        host.terminal_spec_hook = Some(Box::new(|spec| {
-            spec.program = "/bin/sh".into();
-            spec.args = vec!["-c".into(), "exec /bin/cat".into()];
-        }));
-    });
-    let created = create(cx, &sender, &git.repo);
-    let task_id = created["task_id"].as_str().unwrap();
-    let launched = launch_live(cx, &sender, task_id, "Codex").unwrap();
-    let session = launched["session_id"].as_str().unwrap();
-    let terminal = host.update(cx, |host, _| host.take_terminal(session)).unwrap();
-    let (_, cx) = cx.add_window_view(|window, cx| gpui_component::Root::new(terminal.clone(), window, cx));
-    let title = format!("◑ {}", "é".repeat(130));
-    tru274_terminal_title(&terminal, &title, cx);
-    // Iced persists title progress on its five-second Tick.
-    host.update(cx, |host, cx| host.test_flush_progress(cx));
-    let line = host.read_with(cx, |h, _| h.host().store().as_ref().unwrap().get(task_id).unwrap().progress.as_ref().and_then(|p| p.last_update_line.clone()));
-    assert_eq!(line.as_deref(), Some(format!("{}…", "é".repeat(120)).as_str()));
-    tru274_terminal_title(&terminal, "/tmp/placeholder-shell", cx);
-    let after = host.read_with(cx, |h, _| h.host().store().as_ref().unwrap().get(task_id).unwrap().progress.as_ref().and_then(|p| p.last_update_line.clone()));
-    assert_eq!(after, line, "a shell cwd is not worker progress");
-    host.update(cx, |h, _| h.shutdown());
-}
 
 #[gpui::test]
 fn tru274_review_f3_open_folder_targets_second_identical_workspace(cx: &mut TestAppContext) {
@@ -893,11 +860,8 @@ fn tru274_final_worker_close_keeps_active_chat_after_live_save(cx: &mut TestAppC
                 .any(|s| s.id == chat_id)
         );
     });
-    // Emitted by close_live_final_workers after the finished worker stops.
-    host.update(cx, |_, cx| {
-        cx.emit(crate::task_host::FinalWorkerClose {
-            target: target.clone(),
-        })
+    shell.update_in(cx, |shell, window, cx| {
+        shell.close_final_worker(&target, window, cx);
     });
     tru274_wait(&shell, cx);
     wait_until(cx, |cx| {

@@ -513,17 +513,6 @@ impl crate::Shell {
         let preserve_selection = final_worker
             && (other_active.is_some() || active_workspace != Some(state.workspace.id));
         let selection = self.selected_task.clone();
-        // Iced's `close_task_tab`: a launched task session's close folds into
-        // its task, then dropping the PTY hangs up its child and reaps it.
-        if let (Some(session), Some(host)) = (
-            requested.task_session_id.as_deref(),
-            cx.try_global::<crate::task_host::GpuiTaskHost>()
-                .map(|host| host.0.clone()),
-        ) && !worker_attach
-            && !moved
-        {
-            host.update(cx, |host, cx| host.session_closed(session, cx));
-        }
         let pane = &state.panes[&pane_id];
         pane.update(cx, |pane, cx| {
             if moved {
@@ -650,6 +639,7 @@ impl crate::Shell {
     /// Iced's `FinalWorkerStopped` around `close_task_tab`: another tab
     /// that was active stays active, and the task selection stays when one
     /// did or the workspace is not the active one.
+    #[cfg(test)]
     pub(crate) fn close_final_worker(
         &mut self,
         target: &Target,

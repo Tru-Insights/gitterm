@@ -14,10 +14,10 @@ use gitterm_core::{
     },
     chat::types::HarnessEvent,
     park::WakeReason,
-    task_mcp::HandoffStatus,
-    tasks::DelegationKind,
     tasks::{TaskAttentionReason, TaskLifecycle},
 };
+#[cfg(test)]
+use gitterm_core::{task_mcp::HandoffStatus, tasks::DelegationKind};
 use gpui::{App, Context, Subscription, WeakEntity};
 use std::{
     collections::{HashMap, HashSet},
@@ -162,7 +162,6 @@ pub(crate) struct Notifications {
     notifier: NeedsYouNotifier<Target>,
     pub(crate) enabled: bool,
     panes: Vec<PaneSnapshot>,
-    pub(crate) active_task: Option<String>,
     pub(crate) parked_scripts: Vec<String>,
     pulse_bright: bool,
     pulse_task: Option<gpui::Task<()>>,
@@ -174,7 +173,6 @@ impl Notifications {
             notifier: NeedsYouNotifier::new(now),
             enabled: true,
             panes: vec![],
-            active_task: None,
             parked_scripts: Vec::new(),
             pulse_bright: false,
             pulse_task: None,
@@ -506,7 +504,6 @@ impl Shell {
             return;
         }
         let active = self.owner.read(cx).model.active();
-        let active_task = self.active_task_context(cx);
         let mut panes = Vec::new();
         for state in &self.workspaces {
             let repo_title = self.data.repository(state.workspace.id, cx);
@@ -590,7 +587,6 @@ impl Shell {
                 .map(|w| w.runtime_uid);
             let state = owner.notifications.as_mut().unwrap();
             state.panes = panes;
-            state.active_task = active_task;
             if let Some(uid) = active_uid {
                 state.woke.remove(&uid);
             }
@@ -652,18 +648,6 @@ impl WorkspaceOwner {
     }
 
     fn notification_scripts(&mut self, now: Instant, cx: &mut Context<Self>) -> Vec<String> {
-        // Iced acknowledges the task context on every Tick, even with the
-        // notification setting off or the sidebar showing Git/Files.
-        if let Some(task) = self
-            .notifications
-            .as_ref()
-            .and_then(|s| s.active_task.clone())
-            && let Some(host) = cx
-                .try_global::<crate::task_host::GpuiTaskHost>()
-                .map(|h| h.0.clone())
-        {
-            host.update(cx, |host, cx| host.acknowledge_task_attention(&task, cx));
-        }
         let Some(state) = self.notifications.as_mut() else {
             return vec![];
         };
@@ -685,10 +669,7 @@ impl WorkspaceOwner {
             let pane = pane.read(cx);
             let target = Target::Tab(entry.id);
             let task = pane.task_session(cx);
-            let terminal = pane.notification_terminal_title().or_else(|| {
-                let session = task.as_ref()?.task_session_id.as_deref()?;
-                host?.notification_terminal_title(session)
-            });
+            let terminal = pane.notification_terminal_title();
             if entry.front {
                 front_task = task.as_ref().and_then(|t| t.task_id.clone());
             }
@@ -706,13 +687,7 @@ impl WorkspaceOwner {
                     let input = pane.needs_input(cx)
                         || pane.terminal_attention_reason()
                             == Some(AttentionReason::HumanInputRequired);
-                    let working = terminal.is_some_and(terminal_title_shows_working)
-                        || task
-                            .as_ref()
-                            .and_then(|t| t.task_session_id.as_deref())
-                            .is_some_and(|id| {
-                                host.is_some_and(|h| h.notification_session_working(id))
-                            });
+                    let working = terminal.is_some_and(terminal_title_shows_working);
                     (input.then_some(INPUT), working, true, input)
                 }
                 _ => continue,
@@ -772,8 +747,7 @@ impl WorkspaceOwner {
     }
 }
 
-/// A report is an event, not a scan of durable blocked records: restored
-/// results do not become new parent attention after the grace period.
+#[cfg(test)]
 pub(crate) fn worker_reported(parent: &str, status: HandoffStatus, cx: &mut App) {
     parent_attention(
         parent,
@@ -786,14 +760,7 @@ pub(crate) fn worker_reported(parent: &str, status: HandoffStatus, cx: &mut App)
     );
 }
 
-pub(crate) fn worker_time_limit_reached(parent: &str, cx: &mut App) {
-    parent_attention(
-        parent,
-        AttentionReason::DelegationFailed(DelegationKind::Implement),
-        cx,
-    );
-}
-
+#[cfg(test)]
 pub(crate) fn run_finished(parent: &str, kind: DelegationKind, completed: bool, cx: &mut App) {
     parent_attention(
         parent,
@@ -806,6 +773,7 @@ pub(crate) fn run_finished(parent: &str, kind: DelegationKind, completed: bool, 
     );
 }
 
+#[cfg(test)]
 fn parent_attention(parent: &str, reason: AttentionReason, cx: &mut App) {
     let Some(owner) = cx
         .try_global::<crate::work_sidebar::IcedWorkSource>()

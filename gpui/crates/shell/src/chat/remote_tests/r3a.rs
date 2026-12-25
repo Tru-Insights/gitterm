@@ -106,7 +106,7 @@ fn fixture_before_lease(
             cx,
         )
         .unwrap();
-        host.update(cx, |host, _| host.pause_live_worker_tick());
+
         cx.set_global(task_host::GpuiTaskHost(host.clone()));
         policy::install_live((*services).clone(), cx).unwrap();
         if linked {

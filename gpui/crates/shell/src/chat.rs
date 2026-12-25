@@ -9,7 +9,6 @@ mod background;
 pub(crate) use acp::{host_attention as acp_host_attention, live_acp_catalog};
 mod checkout;
 mod controls;
-pub(crate) use controls::delegation_workspace;
 mod external;
 #[cfg(test)]
 mod fence;
@@ -1355,13 +1354,6 @@ impl ChatPane {
         self.saved.session_id = Some(id);
     }
 
-    /// Preview panes start without a task; host tests bind one to a task
-    /// session, as a launched task session pane will be.
-    #[cfg(test)]
-    pub(crate) fn bind_task_session(&mut self, task_id: &str, task_session_id: &str) {
-        self.controller.target.task_id = Some(task_id.into());
-        self.controller.target.task_session_id = Some(task_session_id.into());
-    }
     pub fn close(&mut self, cx: &mut Context<Self>) -> bool {
         self.host_delivery_closing = true;
         let agent_owns_recorder =
@@ -2564,7 +2556,7 @@ fn live_mcp_servers(
         host.claude_mcp_tools(caller)
     };
     anyhow::ensure!(
-        (host.tasks_read_only() && !host.is_shut_down()) || (cfg!(test) && servers.len() == 1),
+        !host.is_shut_down(),
         "Live Claude task/browser host has shut down"
     );
     Ok(servers)

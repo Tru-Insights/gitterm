@@ -1,7 +1,9 @@
 //! Agent registrations are link-scoped authority; delivery reservations outlive a link.
 use super::*;
-use crate::local_agent::{Command, Connection, Deliver, Event, LocalAgentLink};
-use gitterm_core::task_host::{DeliveryChat, DeliveryCompletion, DeliveryReceipt, Submission};
+#[cfg(test)]
+use crate::local_agent::LocalAgentLink;
+use crate::local_agent::{Command, Connection, Deliver, Event};
+use gitterm_core::task_host::{DeliveryCompletion, DeliveryReceipt, Submission};
 use gitterm_core::tasks::{AgentDelivery, AgentDeliveryRecipient};
 use std::collections::HashMap;
 
@@ -26,30 +28,6 @@ pub(super) struct AgentHost {
     pending_opens: HashMap<String, Submission>,
 }
 impl AgentHost {
-    pub(super) fn recover(host: &TaskHost) -> Result<Self> {
-        let mut state = Self::default();
-        for delivery in host.pending_agent_deliveries() {
-            let uid = delivery.recipient.session_uid.clone();
-            let mut recipient = delivery.recipient;
-            if let Some(old) = state.identities.get(&uid) {
-                anyhow::ensure!(
-                    old.agent_chat_id == recipient.agent_chat_id
-                        && old.workspace == recipient.workspace
-                        && old.cwd == recipient.cwd
-                        && !matches!((&old.claude_session_id, &recipient.claude_session_id), (Some(old), Some(new)) if old != new),
-                    "Conflicting stored agent delivery recipients"
-                );
-                recipient.claude_session_id = recipient
-                    .claude_session_id
-                    .or_else(|| old.claude_session_id.clone());
-            }
-            let next = usize::MAX - state.targets.len();
-            state.targets.entry(uid.clone()).or_insert(next);
-            state.identities.insert(uid, recipient);
-        }
-        Ok(state)
-    }
-
     pub(super) fn connected(&self) -> bool {
         self.commands
             .as_ref()
@@ -82,6 +60,7 @@ impl TaskHostOwner {
         self.agent.registrations.get(uid).is_some_and(|r| r.busy)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_agent_link(
         &self,
         link: Arc<dyn LocalAgentLink>,
@@ -367,7 +346,6 @@ impl TaskHostOwner {
                 }) && self.agent.linked()
                 {
                     self.host.issue_caller(&session_uid);
-                    self.resend_agent_deliveries(cx);
                     if let Some(pending) = self.agent.pending_opens.remove(&session_uid) {
                         self.submit_to_agent(&pending, cx);
                     }
@@ -425,7 +403,6 @@ impl TaskHostOwner {
                 if self.mirror.is_some() {
                     self.notice = self.agent_task_failure.clone();
                 }
-                self.resend_agent_deliveries(cx);
             }
             Event::Closed { session_uid } => {
                 self.agent.registrations.remove(&session_uid);
@@ -522,7 +499,8 @@ impl TaskHostOwner {
 
     /// Add registration authority without changing the existing operator,
     /// Preview or app-owned descriptor paths when there is no agent link.
-    pub(super) fn agent_provenance_required(&self, uid: &str, cx: &App) -> bool {
+    #[cfg(test)]
+    fn agent_provenance_required(&self, uid: &str, cx: &App) -> bool {
         self.agent.targets.contains_key(uid)
             || delivery::is_agent_pane(uid, cx)
             || (self.agent.commands.is_some()
@@ -532,7 +510,8 @@ impl TaskHostOwner {
                     .is_err())
     }
 
-    pub(super) fn caller_admission(
+    #[cfg(test)]
+    fn caller_admission(
         &self,
         uid: &str,
         expected: Option<u64>,
@@ -542,7 +521,7 @@ impl TaskHostOwner {
             return Err("GitTerm task host is shutting down".into());
         }
         let app_caller = open_chats(cx).iter().any(|chat| chat.session_uid == uid)
-            || self.live_terminal_caller(uid, cx).is_some();
+            || self.live_terminal_caller(uid).is_some();
         if self.agent_provenance_required(uid, cx)
             && !app_caller
             && self.agent_caller(uid, cx).is_none()
@@ -608,28 +587,9 @@ impl TaskHostOwner {
         })
     }
 
-    pub(super) fn delivery_chats(&self, cx: &App) -> Vec<DeliveryChat> {
-        let mut chats = delivery::delivery_chats(cx);
-        chats.retain(|chat| !self.agent.targets.contains_key(&chat.session_uid));
-        // Keep fenced UID sentinels so core cannot fall back to another
-        // pane with the same Claude conversation while a link is down.
-        for (uid, tab_id) in &self.agent.targets {
-            let r = self.agent.registrations.get(uid);
-            let authorized = self.agent_caller(uid, cx).is_some();
-            chats.push(DeliveryChat {
-                tab_id: *tab_id,
-                session_uid: uid.clone(),
-                chat_session_id: r.and_then(|r| r.chat.conversation.clone()),
-                remote: !authorized,
-                streaming: !authorized || r.is_some_and(|r| r.busy),
-            });
-        }
-        chats
-    }
-
     fn app_caller_conflicts(&self, uid: &str, cx: &App) -> bool {
         open_chats(cx).iter().any(|chat| chat.session_uid == uid)
-            || self.live_terminal_caller(uid, cx).is_some()
+            || self.live_terminal_caller(uid).is_some()
     }
 
     pub(super) fn agent_delivery_target(&self, uid: &str) -> Option<usize> {
@@ -741,17 +701,6 @@ impl TaskHostOwner {
                 _ => {
                     self.agent.receipts.remove(&id);
                 }
-            }
-        }
-    }
-
-    fn resend_agent_deliveries(&self, cx: &App) {
-        if self.task_read_only || !self.agent.linked() {
-            return;
-        }
-        for delivery in self.host.pending_agent_deliveries() {
-            if !self.agent.receipts.contains_key(&delivery.id) {
-                self.send_agent_delivery(&delivery, cx);
             }
         }
     }

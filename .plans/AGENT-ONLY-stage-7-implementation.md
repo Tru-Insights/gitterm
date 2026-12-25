@@ -208,16 +208,20 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
 
 ### 1.6 Assigned to other stages (checked by the Stage 7 guard)
 
-- **1(b) gap.** Live starts in mirror mode (`S/task_host.rs:542-554`),
-  the old ownership flag is gone, and the `Legacy`/`Host` modes are
-  test-only (`S/task_host_mirror.rs:19-33`). Desktop source still
-  contains local task create and prepare (`S/task_host.rs:1806-1966`,
-  `S/task_host_panel.rs:162-216`), remove and publish paths
-  (`S/task_host_panel.rs:269-446`), delegation guards
-  (`S/task_host_delegate.rs:916-1077`, `S/task_host_runs.rs:839-880`),
-  and the delivery probe (`S/task_host_panel.rs:27-86`). These remain
-  a source-guard gap even where the Live mirror bypasses the local code.
-  The phone host is already removed (F13).
+- **1(b) closed.** GPUI mirrors the owning agent in Live and the isolated
+  Preview agent in Preview. The old desktop create/prepare executor,
+  worktree cleanup and publishing, delegation and headless run guards,
+  task PTY launcher, watchdogs and delivery probe were removed. Task MCP
+  forwards through `task_control`. The panel still uses the existing
+  `LaunchFromUi`, `ResumeTaskWorker`, `StopTask`, `CloseWorker`,
+  `ArchiveTask`, `CancelTaskQueue`, `CleanupTaskWorktree`, `PublishTask`
+  and `ReleaseWorkerFolder` actions. Worker attachment uses the agent’s PTY.
+  `tests/gpui_task_host_boundary.rs` checks the desktop task-host sources
+  and rejects a planted Git call. The phone host was already removed (F13).
+  Ordinary terminal setup still rechecks its authorized folders through
+  `ServiceContext::recheck_git_work_trees`. This admission check is live and
+  has no separate agent command. Live chat and worktree observations remain
+  in `task_host_progress.rs`. The deleted flush was specific to the old task store.
 - **Stage 6 gap.** The old standalone GPUI PR scan and watcher cited by the
   inventory survive in test-only paths
   (`S/pr_live.rs:131-240,557-601,2561-2590`). Live still accepts full
@@ -232,6 +236,188 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
   credential store and relay are also outstanding.
 - **Stage 8 inventory.** Folder picker and Files tree directory reads
   remain in GPUI (`S/folder_picker.rs:281,634`, `S/files.rs:203`).
+
+<details>
+<summary>Coverage of retired desktop task-host tests</summary>
+
+**`live_focus_tests.rs`**
+
+- `tru274_chat_launches_preserve_composer_and_ui_launch_selects_worker`.
+  Mirror `tru274_busy_queue_worker_mcp` covers composer focus during forwarded launch and worker snapshots. The old host automatically selected its new local PTY, a path removed with that host.
+
+**`local_session_persistence_tests.rs`**
+
+- `tru274_ev5_worker_change_title_records_progress_line`.
+  The desktop worker-title callback and its progress-store write were removed. Agent worker observations reach GPUI via snapshots.
+
+**`task_host_background_tests.rs`**
+
+- `tru274_row58_restores_queued_launches_oldest_first_and_fails_missing_presets`.
+  Agent `queue_obeys_slots_preserves_fifo_and_rechecks_plan_limits` and `executor_launch_completion_distinguishes_queued_and_failed`.
+- `tru274_row69_startup_records_conversation_and_reports_after_30_seconds`, `tru274_codex_named_wrapper_startup_records_conversation_and_reports_after_30_seconds`.
+  Agent `confirmed_startup_saves_conversation_and_objective_delivery`, `startup_timeout_reports_once_without_input` and `codex_startup_probe_requires_the_launched_cwd_marker_and_current_session`.
+- `tru274_row70_stable_prompt_reports_at_60_seconds_once`.
+  Agent `stable_prompt_blocks_at_sixty_seconds_without_sending_input`.
+- `tru274_w2_row72_run_results_light_background_parent`.
+  Agent `busy_chat_holds_and_turn_end_flushes_new_and_held_results` and `real_link_replay_delivery_reconnect_and_app_restart`.
+- `tru274_w2_row74_tick_acknowledges_only_task_in_view`, `tru274_sync_index_and_poll_writes_match_core_bytes_and_reload`.
+  The desktop no longer saves attention acknowledgements or flushes its task store. Mirror snapshot and attention timing remain covered by the existing budget tests.
+- `tru274_w2_row76_index_load_links_task_conversations`.
+  Mirror `work_index_keeps_the_agent_conversation_links` verifies the sidebar load keeps the agent’s saved links.
+- `tru274_w2_ev45_preset_action_launches_task_child_with_environment_and_notice`, `tru274_f1_task_only_overview_acknowledges_and_launches_preset`.
+  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` and `tru150_s7_worker_rows_attach_detach_and_reopen` cover the corresponding commands and agent snapshots.
+
+**`task_host_delegate_tests.rs`**
+
+- `delegate_task_prepares_and_starts_worker_in_fixture`, `delegate_into_unowned_worktree_adopts_it`.
+  Agent `executor_worker_preparation_returns_launch_after_saved_delegation` and `executor_adopts_existing_checkout_and_refuses_busy_reuse`.
+- `fixture_add_dir_outside_refused`, `delegate_path_swapped_after_prep_refused`.
+  Agent executor delegates the trust check to the shared preview service. Its tests include `path_swapped_after_prep_refused`, `core_worktree_outside_the_fixture_refused` and `worktree_config_outside_the_fixture_refused`.
+- `imported_delegation_never_started`, `preview_delegate_task_answers_notice`.
+  Mirror `tru150_s6_lock_busy_unreachable_and_rejected_hello_stay_read_only` covers the desktop refusal. `preview_runs_isolated_agent` covers the Preview agent.
+- `delegate_into_task_checkout_reuses_the_task`, `blocked_worker_checkout_can_be_delegated_again`, `delegate_repo_folds_as_iced_main_checkout`.
+  Agent `executor_reuses_existing_checkout_without_changing_identity` and `executor_adopts_existing_checkout_and_refuses_busy_reuse`.
+
+**`task_host_delivery_tests.rs`**
+
+- `checkout_head_is_reread_when_a_card_appears_or_changes_state`.
+  The desktop card checkout probe was removed. Agent `executor_merge_plan_get_overlays_agent_live_prs_and_discovered_prs` covers agent discovery.
+
+**`task_host_launch_close_tests.rs`**
+
+- `closing_an_adopted_task_pane_stops_its_task`, `closing_a_task_pane_lands_on_its_sibling`, `closing_a_task_s_last_pane_lands_on_its_overview`, `closing_a_task_s_last_pane_with_no_general_pane_lands_on_the_first`.
+  Mirror `tru150_s7_worker_rows_attach_detach_and_reopen` covers the attached worker and local tab detachment. Mirror `tru274_final_worker_close_keeps_active_chat_after_live_save` retains the close selection coverage.
+- `a_blocked_worker_pane_needs_the_user_until_typed_into`, `a_blocked_worker_pane_counts_in_the_workspace_bar`, `a_blocked_worker_pane_title_shows_the_needs_you_glyph`, `typing_into_a_blocked_worker_makes_it_working`.
+  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` reads worker attention from snapshots. Agent `stable_prompt_blocks_at_sixty_seconds_without_sending_input` covers the blocked transition. The old desktop PTY input and title callbacks were removed.
+
+**`task_host_launch_tests.rs`**
+
+- `launch_publishes_only_after_save`, `launch_save_then_attach_failure_leaves_no_child`, `adopted_terminal_exit_updates_its_task`.
+  Agent `launch_publishes_identical_session_and_identity_facts_and_exits_once` and `publication_failure_stops_unpublished_child_with_its_recorded_identity`.
+- `launch_origin_mcp_vs_ui_preserved`.
+  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` and `tru150_s7_worker_rows_attach_detach_and_reopen` cover the corresponding commands and agent snapshots.
+- `save_failure_on_queued_launch_gives_no_success_reply`, `queued_launch_promoted_when_a_slot_frees`.
+  Agent `queue_obeys_slots_preserves_fifo_and_rechecks_plan_limits` and `executor_launch_completion_distinguishes_queued_and_failed`.
+- `fixture_worker_checked_trust_equals_effective_config`, `fixture_add_dir_outside_refused`, `launch_refused_when_git_names_a_work_tree_outside`, `fixture_claude_trust_written_to_pinned_config`.
+  Agent executor delegates the trust check to the shared preview service. Its tests include `path_swapped_after_prep_refused`, `core_worktree_outside_the_fixture_refused` and `worktree_config_outside_the_fixture_refused`.
+- `launched_terminal_env_has_only_the_fixture_env`, `fixture_restore_runs_the_saved_command_in_the_saved_folder`, `restore_falls_back_to_the_worktree_then_a_plain_shell`, `preview_restore_starts_a_plain_shell_and_keeps_the_saved_fields`, `fixture_restore_rewrites_claude_against_the_fixture_transcripts`, `restore_refuses_a_saved_add_dir_outside_the_fixture`, `restore_runs_a_saved_add_dir_inside_the_fixture`, `restore_of_an_unmessaged_claude_launch_starts_fresh`, `restore_runs_only_a_command_in_gpuis_saved_form`, `restore_runs_gpuis_own_saved_forms`, `restore_refuses_a_saved_session_id_gpui_never_makes`, `restore_checks_the_saved_form_before_the_rewrite`, `safe_mode_paused_terminal_keeps_saved_metadata_on_layout_save`.
+  The desktop fixture PTY launcher and its saved-command admission rules were removed. No desktop counterpart is needed. Agent-owned resume is covered by `ordinary_guarded_resume_uses_the_conversation_command`.
+- `brief_written_under_preview_root`, `launch_adds_documents_note_and_workspace_chrome`, `preassigned_claude_session_id_follows_iced`.
+  Agent `agent_and_plain_launch_documents_match_the_shell_host_sequence` and `provider_launches_embed_briefs_and_preassign_only_claude_conversations`.
+- `imported_records_never_launched`, `preview_still_answers_notice_for_launch_and_delegate`.
+  Mirror `tru150_s6_lock_busy_unreachable_and_rejected_hello_stay_read_only` covers the desktop refusal. `preview_runs_isolated_agent` covers the Preview agent.
+- `unadopted_terminal_killed_at_shutdown`, `f1_task_host_cleanup_stops_descendant_after_leader_exits`.
+  Agent `terminate_uses_original_identity_and_refuses_replacement` and `guard_drains_a_separate_group_after_pty_master_closes`.
+- `shell_adopts_launched_terminal_into_a_pane`, `adopted_terminal_saves_its_startup_command_on_its_layout_pane`.
+  Mirror `tru150_s7_worker_rows_attach_detach_and_reopen` covers the attached worker and local tab detachment.
+- `host_session_silent_attention_clear_stops_and_restarts_pulse`.
+  Mirror `roster_and_pr_snapshot_budgets_at_live_scale` and `stage6_task_rail_keeps_last_agent_rows_and_marks_them_stale`.
+- `open_sessions_lists_panes_holding_the_task`, `is_active_follows_the_active_pane`.
+  Agent `executor_task_reads_preserve_fresh_open_session_labels_and_active_flags` and mirror `tru150_s7_worker_rows_attach_detach_and_reopen`.
+- `launched_terminal_handoff_routes_to_its_task_session`.
+  Agent `executor_worker_report_requires_hosted_session_and_matches_shell_tasks_json` and `executor_handoff_and_turn_end_tasks_json_matches_shell_store_path`.
+- `fixture_codex_run_gets_guidelines`.
+  Agent `executor_headless_effect_runs_fake_codex_and_saves_result` and `executor_review_consult_admission_progress_and_completion`. Agent `agent_and_plain_launch_documents_match_the_shell_host_sequence` and `provider_launches_embed_briefs_and_preassign_only_claude_conversations`.
+
+**`task_host_launch_turn_tests.rs`**
+
+- `turn_ended_counts_launched_terminals`, `turn_ended_keeps_a_workers_final_terminal`.
+  Agent `executor_worker_report_requires_hosted_session_and_matches_shell_tasks_json` and `executor_handoff_and_turn_end_tasks_json_matches_shell_store_path`.
+
+**`task_host_live_terminal_tests.rs`**
+
+- `golive10_review_f1_restore_eligibility_precedes_spawn`, `golive10_task_terminal_restart_resumes_without_objective`.
+  Mirror `tru150_s7_worker_rows_attach_detach_and_reopen` covers the attached worker and local tab detachment. Agent `ordinary_guarded_resume_uses_the_conversation_command`.
+
+**`task_host_live_worker_tests.rs`**
+
+- `live_recorder`.
+  This was a subprocess entry point for the removed desktop recorder fixture.
+- `live_workers_launch_record_identity_and_restart_without_adoption`, `live_save_failure_stops_unpublished_fake`, `live_attach_failure_stops_unpublished_fake`, `tru274_w6a_bg78_quit_saves_last_worker_identity`.
+  Agent `launch_publishes_identical_session_and_identity_facts_and_exits_once` and `publication_failure_stops_unpublished_child_with_its_recorded_identity`. Agent `restart_reconciles_dead_workers_and_retains_recorded_reports`.
+- `live_review_consult_match_iced_runner_argv_env_cwd`.
+  Agent `executor_headless_effect_runs_fake_codex_and_saves_result` and `executor_review_consult_admission_progress_and_completion`.
+- `live_delegate_final_stop_grace_and_reused_identity_refusal`, `tru274_w6a_bg116_quit_logs_surviving_children`.
+  Agent `terminate_uses_original_identity_and_refuses_replacement` and `guard_drains_a_separate_group_after_pty_master_closes`.
+- `tru274_row60_worker_deadline_logs_attention_pr_lookup_and_stop`.
+  Agent `time_limit_fails_and_closes_worker_with_recorded_identity`.
+- `live_worker_terminal_can_request_consult_and_delegate`.
+  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` and `tru150_s7_worker_rows_attach_detach_and_reopen` cover the corresponding commands and agent snapshots. Agent `executor_headless_effect_runs_fake_codex_and_saves_result` and `executor_review_consult_admission_progress_and_completion`.
+- `live_worker_notify_releases_slot_but_imported_notify_stays_closed`, `live_notify_idle_input_reclaims_worker_capacity`.
+  Agent `executor_worker_report_requires_hosted_session_and_matches_shell_tasks_json` and `executor_handoff_and_turn_end_tasks_json_matches_shell_store_path`. Agent `queue_obeys_slots_preserves_fifo_and_rechecks_plan_limits` and `executor_launch_completion_distinguishes_queued_and_failed`.
+- `live_explicit_relaunch_attaches_saved_worker_constraints`, `tru274_w6a_it1_input_resumes_interrupted_terminal`.
+  Agent `ordinary_guarded_resume_uses_the_conversation_command` and mirror `tru150_s7_worker_rows_attach_detach_and_reopen`.
+- `tru274_w6a_bg130_quit_removes_only_own_instance`.
+  The desktop worker-instance reaper no longer owns worker directories. The ordinary terminal and log lifetime still has `shell_lifetime_holds_host_lock_beyond_quit_and_reaper`.
+- `tru274_w6a_ev53_selected_missing_worktree_records_missing`, `tru274_w6a_ev53_discovery_saves_bytes_and_draft_behind_copy`.
+  The desktop delivery probe was removed. The mirror renders delivery fields from task snapshots, and agent cleanup uses the tested worktree inspection in `cleanup_inspection_refuses_dirty_unpushed_active_or_published_work`.
+- `tru274_w6a_ev267_worktree_snapshot_saves_task_change_counts`, `tru274_w6a_bg62_pty_output_saves_activity_on_tick`, `tru274_w6a_bg62_chat_notes_match_iced_phase_and_line`, `tru274_review_f5_changes_wait_for_progress_flush`, `tru274_review_f6_grid_edits_do_not_stamp_task_activity`.
+  The desktop progress flush and local task writes were removed. The agent owns persisted activity and the mirror displays snapshot updates.
+- `tru274_w6a_bg56_startup_prunes_and_saves_phantom_claude_refs`.
+  The desktop no longer reconciles or prunes tasks at startup. Agent `restart_reconciles_dead_workers_and_retains_recorded_reports` covers startup reconciliation.
+- `tru274_w6a_bg65_task_update_refreshes_roster_before_periodic_poll`.
+  Mirror `roster_and_pr_snapshot_budgets_at_live_scale` and `stage6_task_rail_keeps_last_agent_rows_and_marks_them_stale`.
+- `safe_mode_preserves_restored_worker_queue_for_normal_restart`.
+  Agent `queue_obeys_slots_preserves_fifo_and_rechecks_plan_limits` and `executor_launch_completion_distinguishes_queued_and_failed`.
+
+**`task_host_mirror_tests.rs`**
+
+- `tru150_s6_switch_off_does_not_handshake_and_rejected_hello_can_host_with_lock`.
+  The removed switch and local host fallback have no corresponding production route.
+- `tru150_startup_failure_warning_survives_app_fallback`.
+  Mirror `tru150_startup_failure_warning_survives_read_only_startup`.
+
+**`task_host_tests.rs`**
+
+- `reseed_refused_while_work_in_flight`, `shutdown_with_buffered_progress_persists_nothing`, `slow_preflight_blocks_shutdown`.
+  The deleted desktop reseed guard, buffered writes and shutdown wait no longer have local work to protect.
+- `every_write_tool_answers_preview_notice`, `plain_preview_still_refuses_all_writes`.
+  Mirror `tru150_s6_lock_busy_unreachable_and_rejected_hello_stay_read_only` covers the desktop refusal. `preview_runs_isolated_agent` covers the Preview agent.
+- `reads_work_in_preview`, `preset_reads_leave_the_ui_thread`.
+  Agent `executor_task_reads_preserve_fresh_open_session_labels_and_active_flags` and mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed`.
+- `html_render_requires_open_gpui_chat`.
+  The removed desktop HTML executor had its own pane gate. The mirror forwards tool requests and the agent serves HTML tools.
+- `preview_does_not_read_historical_merge_plans`, `preview_fixture_leaves_merge_plan_writes_to_the_agent`.
+  Agent `executor_merge_plan_validates_and_uses_callers_conversation` and `executor_merge_plan_get_overlays_agent_live_prs_and_discovered_prs`.
+- `fixture_create_prepares_worktree_in_fixture_repo`, `core_reads_live_file_and_custom_worktree_root`, `batch_uses_shared_create_with_ordered_partial_results`.
+  Agent `executor_create_and_read_match_prepared_store` and `rpc_create_read_persists_and_watch_revisions_advance`.
+- `handoff_done_only_from_hosted_session`.
+  Agent `executor_worker_report_requires_hosted_session_and_matches_shell_tasks_json` and `executor_handoff_and_turn_end_tasks_json_matches_shell_store_path`.
+- `non_fixture_target_denied`, `path_swapped_after_prep_refused`, `fixture_checkout_with_outside_repo_refused`, `run_path_swapped_after_check_refused`, `checkout_swapped_during_preflight_refused`, `work_tree_moved_out_by_preflight_config_refused`, `clean_filter_can_redirect_git_dir`.
+  Agent executor delegates the trust check to the shared preview service. Its tests include `path_swapped_after_prep_refused`, `core_worktree_outside_the_fixture_refused` and `worktree_config_outside_the_fixture_refused`.
+- `delegate_runs_fake_codex_with_scoped_env`.
+  Agent `executor_headless_effect_runs_fake_codex_and_saves_result` and `executor_review_consult_admission_progress_and_completion`.
+- `queued_start_rechecks_policy_trust_and_batch_capacity`, `shutdown_during_pending_check_persists_nothing`, `shutdown_during_queued_start_check_persists_nothing`, `closed_chat_refuses_create`, `exited_chat_refuses_handoff`, `closing_one_chat_preserves_other_caller`, `chat_reset_and_workspace_stop_revoke_callers`, `forged_and_previous_host_callers_refused`, `live_writes_keep_caller_and_runner_guards`.
+  Agent `executor_revoked_or_reincarnated_caller_writes_nothing_after_async_check` and `executor_queued_run_rechecks_revocation_before_start`.
+- `mixed_allowed_and_denied_headless_queue`, `imported_requested_run_inert_in_fixture_mode`.
+  Core `mixed_allowed_and_denied_headless_queue` and agent `executor_queued_run_rechecks_revocation_before_start`.
+- `fsmonitor_hook_never_runs_in_run_preflight`.
+  Core `inspection_with_fsmonitor_hook_writes_nothing` checks the no-fsmonitor inspection contract. The retired desktop preflight no longer executes Git.
+- `shutdown_kills_codex_descendants`.
+  Agent `terminate_uses_original_identity_and_refuses_replacement` and `guard_drains_a_separate_group_after_pty_master_closes`.
+- `create_handoff_restart`.
+  Agent `executor_create_and_read_match_prepared_store` and `rpc_create_read_persists_and_watch_revisions_advance`. Agent `executor_worker_report_requires_hosted_session_and_matches_shell_tasks_json` and `executor_handoff_and_turn_end_tasks_json_matches_shell_store_path`.
+- `failed_save_preserves_file_and_memory`.
+  Agent `launch_publishes_identical_session_and_identity_facts_and_exits_once` and `publication_failure_stops_unpublished_child_with_its_recorded_identity`.
+
+**`task_panel_live_tests.rs`**
+
+- `task_panel_live_stop_waits_and_preserves_new_session`, `task_panel_live_stop_all_sessions_and_cancel_queue`, `task_panel_live_publish_allows_stop_and_cancel`.
+  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` and `tru150_s7_worker_rows_attach_detach_and_reopen` cover the corresponding commands and agent snapshots. Agent `queue_obeys_slots_preserves_fifo_and_rechecks_plan_limits` and `executor_launch_completion_distinguishes_queued_and_failed`.
+- `task_panel_live_launch_keeps_duplicate_preset_index`.
+  Agent `queue_promotion_preserves_the_recorded_preset_index_with_duplicate_names`. Mirror launch sends the selected preset name through the existing contract.
+- `task_panel_live_form_uses_form_authority_and_prepares_worktree`.
+  Mirror `task_panel_form_creates_through_the_agent` checks form authority and payload. Agent `executor_create_and_read_match_prepared_store` and `rpc_create_read_persists_and_watch_revisions_advance`.
+- `task_panel_live_start_continue_and_resume_use_host_terminal`.
+  Mirror `tru150_s7_worker_rows_attach_detach_and_reopen` covers the attached worker and local tab detachment. Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` and `tru150_s7_worker_rows_attach_detach_and_reopen` cover the corresponding commands and agent snapshots.
+- `task_panel_live_archives_every_workspace_match`.
+  Mirror `task_panel_bulk_archive_sends_each_matching_task_to_the_agent`.
+- `task_panel_live_delete_inspection_guards_remove_and_clear`.
+  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` and `tru150_s7_worker_rows_attach_detach_and_reopen` cover the corresponding commands and agent snapshots. Core `cleanup_inspection_refuses_dirty_unpushed_active_or_published_work` covers local inspection behind the agent command.
+- `task_panel_live_review_lands_in_task_session_with_git_changes`.
+  Mirror `review_task_changes_uses_the_agent_launch_when_a_task_has_no_open_tab` covers the Review command and sidebar selection.
+
+</details>
 
 ## 2. Query and subscription contracts
 
