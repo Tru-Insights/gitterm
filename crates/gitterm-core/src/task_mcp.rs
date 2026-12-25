@@ -172,14 +172,15 @@ pub struct DelegateTaskRequest {
     pub objective: String,
     /// Configured GitTerm agent preset that runs the worker, matched
     /// case-insensitively (see task_list's available_presets). Defaults to
-    /// the Codex preset, else Claude Code.
+    /// the Codex preset, else Claude Code. Gemini models need Antigravity.
     pub preset_name: Option<String>,
     /// Picks the model from GitTerm's model policy: scoped (routine coding,
     /// the default), judgment (harder coding) or specialist (review,
     /// investigation).
     pub role: Option<crate::workers::WorkerRole>,
-    /// Model for the worker's CLI (`claude --model`, `codex -m`), overriding
-    /// the policy, e.g. sonnet, opus, fable or gpt-6-luna.
+    /// Model for the worker's CLI (`claude --model`, `codex -m`,
+    /// `agy --model`), overriding the policy, e.g. sonnet, opus, fable,
+    /// gpt-6-luna or gemini-4-neon-high.
     pub model: Option<String>,
     /// True only when the user explicitly chose this model. Overrides plan
     /// holds with a cost note; routine agent model selection is not an override.
@@ -1155,7 +1156,7 @@ impl TaskMcpTools {
     }
 
     #[tool(
-        description = "Hand an implementation task to a worker agent in the background. By default GitTerm creates a task with its own git worktree and branch from your GitTerm tab's repository; repo (an absolute path to another of your workspace's repos) makes the worktree from that repo instead, and checkout (an absolute path to an existing checkout or worktree of one of your workspace's repos) runs the worker in that checkout with no new worktree. GitTerm launches the worker (a configured preset: Codex by default, or Claude Code) in a background tab with the objective as its brief. Returns {delegation_id, task_id, task_session_id, worktree_path, branch} once the worktree exists; do not wait or poll after that. The worker records progress and reports done or blocked with task_update_handoff; results arrive in the requesting chat by themselves after its current turn ends (unless automatic delivery is disabled), and stay as a card; delegation_get reads the full report. role (scoped, judgment, specialist) picks the model from GitTerm's policy; model overrides it. Optional add_dirs (extra writable folders in your workspace), effort (low, medium, high, xhigh) and time_limit_minutes (GitTerm closes the worker's tab then and reports it as stopped at the time limit).",
+        description = "Hand an implementation task to a worker agent in the background. By default GitTerm creates a task with its own git worktree and branch from your GitTerm tab's repository; repo (an absolute path to another of your workspace's repos) makes the worktree from that repo instead, and checkout (an absolute path to an existing checkout or worktree of one of your workspace's repos) runs the worker in that checkout with no new worktree. GitTerm launches the worker (a configured preset: Codex by default, Claude Code, or Antigravity for Gemini models such as gemini-4-neon-high) in a background tab with the objective as its brief. Returns {delegation_id, task_id, task_session_id, worktree_path, branch} once the worktree exists; do not wait or poll after that. The worker records progress and reports done or blocked with task_update_handoff; results arrive in the requesting chat by themselves after its current turn ends (unless automatic delivery is disabled), and stay as a card; delegation_get reads the full report. role (scoped, judgment, specialist) picks the model from GitTerm's policy; model overrides it. Optional add_dirs (extra writable folders in your workspace), effort (low, medium, high, xhigh) and time_limit_minutes (GitTerm closes the worker's tab then and reports it as stopped at the time limit).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
