@@ -56,7 +56,8 @@ pub(crate) fn render_summary(
                             .rounded_full()
                             .bg(rgb(color)),
                     )
-                    .child(label),
+                    .child(label)
+                    .child(if open { "▾" } else { "▴" }),
             )
             .accessibility_label(accessibility_label)
             .text_size(px(appearance.size(11.5)))

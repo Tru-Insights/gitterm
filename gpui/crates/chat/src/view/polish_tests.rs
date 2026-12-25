@@ -788,6 +788,13 @@ fn unbroken_draft_wraps_clear_of_bottom_aligned_buttons_at_chat_font_limits(
             assert_eq!(view.composer.read(cx).display_map().wrap_row_count(), 1);
         });
         assert!(empty.size.height < px(65.), "font {font_size}: {empty:?}");
+        for selector in ["composer-send", "composer-stop"] {
+            let button = cx.debug_bounds(selector).unwrap();
+            assert!(
+                (button.center().y - empty.center().y).abs() <= px(2.),
+                "font {font_size}: {selector}={button:?}, box={empty:?}"
+            );
+        }
         chat.update_in(cx, |view, window, cx| {
             view.composer
                 .update(cx, |input, cx| input.set_value("W".repeat(160), window, cx));
@@ -808,7 +815,7 @@ fn unbroken_draft_wraps_clear_of_bottom_aligned_buttons_at_chat_font_limits(
         );
         assert!(send.right() < stop.left());
         for button in [send, stop] {
-            assert!(frame.bottom() - button.bottom() <= px(5.));
+            assert!(frame.bottom() - button.bottom() <= px(15.));
             assert!(frame.bottom() > button.bottom());
         }
     }

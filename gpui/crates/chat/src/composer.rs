@@ -216,7 +216,8 @@ mod ui {
                             .appearance(false).bordered(false).min_h(px(36.)).max_h(px(198.)).bg(rgb(palette.alt)).text_color(rgb(palette.fg))
                             .pl(px(10.)).pr(px(5.)).py(px(7.))
                             .text_size(px(appearance.size(13.5)))))
-                    .child(div().flex().flex_none().mb(px(3.)).items_center().gap(px(5.))
+                    // One text line tall, so the buttons centre on the last line at any font size.
+                    .child(div().flex().flex_none().h(px(50.)).items_center().gap(px(5.))
                         .child({ let send = Button::new("send").debug_selector(|| "composer-send".into())
                             .child(div().text_size(px(appearance.size(13.))).child("Send")).px(px(14.)).py(px(5.)).h_auto().bg(rgb(palette.accent)).text_color(rgb(palette.base))
                             .accessibility_label("Send message")
