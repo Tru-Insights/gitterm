@@ -344,6 +344,7 @@ impl Repo for RepoService {
                     return Err(Status::unavailable("Repo checkout collection stopped"));
                 }
                 if let Some(next) = subscription.next(cursor.as_ref(), initial) {
+                    let fields = subscription.output_fields();
                     let epoch = epoch.clone();
                     let id = subscription.id.clone();
                     let uid = uid.clone();

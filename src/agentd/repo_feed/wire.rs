@@ -1,13 +1,17 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    io,
     path::{Path, PathBuf},
+    process::{Command, Output},
+    time::Duration,
 };
 
 use gitterm_core::{
-    git_facts::{BaseChoice, BaseSource},
-    git_status::{collect_repo_status_with, git_command, StatusReadOptions},
+    git_facts::{BaseChoice, BaseSource, GIT_TIMEOUT},
+    git_status::{collect_checkout_status, git_command, StatusReadOptions},
     status::{GitFileStatus, RepoStatus},
 };
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
 use super::pb;
@@ -134,25 +138,74 @@ fn file_changes(
     }
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let what = || format!("git {} in {}", args.join(" "), root.display());
-    let output = git_command()
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|error| format!("{}: {error}", what()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{}: {}",
-            what(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+#[derive(Clone)]
+pub(super) struct Git {
+    pub timeout: Duration,
+    #[cfg(test)]
+    pub path: Option<PathBuf>,
+}
+
+impl Default for Git {
+    fn default() -> Self {
+        Self {
+            timeout: GIT_TIMEOUT,
+            #[cfg(test)]
+            path: None,
+        }
     }
-    String::from_utf8(output.stdout).map_err(|error| format!("{}: {error}", what()))
+}
+
+impl Git {
+    fn output(&self, command: Command) -> io::Result<Output> {
+        let mut command = tokio::process::Command::from(command);
+        #[cfg(test)]
+        if let Some(path) = &self.path {
+            command.env("PATH", path);
+        }
+        // Callers are blocking Repo jobs. Tokio drains both output pipes and
+        // kills the child when the deadline drops the output future.
+        command.kill_on_drop(true);
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(self.timeout, command.output())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Git deadline exceeded"))?
+        })
+    }
+
+    pub fn checkout_status(&self, root: &Path) -> Result<RepoStatus, String> {
+        collect_checkout_status(root, StatusReadOptions { fsmonitor: false }, |cmd| {
+            self.output(cmd)
+        })
+        .map_err(|error| format!("git status in {}: {error}", root.display()))
+    }
+
+    fn text(&self, root: &Path, args: &[&str]) -> Result<String, String> {
+        let what = || format!("git {} in {}", args.join(" "), root.display());
+        let mut command = git_command();
+        command
+            .args(["--git-dir=.git", "--work-tree=."])
+            .args(args)
+            .current_dir(root);
+        let output = self
+            .output(command)
+            .map_err(|error| format!("{}: {error}", what()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{}: {}",
+                what(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        String::from_utf8(output.stdout).map_err(|error| format!("{}: {error}", what()))
+    }
 }
 
 pub(super) fn branches(root: &Path) -> Result<Vec<RepoBranchRow>, String> {
-    let text = git(
+    read_branches(&Git::default(), root)
+}
+
+fn read_branches(git: &Git, root: &Path) -> Result<Vec<RepoBranchRow>, String> {
+    let text = git.text(
         root,
         &[
             "--no-optional-locks",
@@ -182,25 +235,35 @@ pub(super) fn branches(root: &Path) -> Result<Vec<RepoBranchRow>, String> {
 }
 
 pub(super) fn collect_worktrees(
+    git: &Git,
     root: &Path,
-    current: Option<&RepoStatus>,
+    current: &RepoStatus,
+    stop: &CancellationToken,
     allowed: impl Fn(&Path) -> bool,
-) -> RepoWorktrees {
-    match read_worktrees(root, current, allowed) {
+) -> Option<RepoWorktrees> {
+    match read_worktrees(git, root, current, stop, allowed) {
         Ok(rows) => rows,
-        Err(error) => RepoWorktrees {
+        Err(error) => Some(RepoWorktrees {
             error: Some(error),
             ..Default::default()
-        },
+        }),
     }
 }
 
 fn read_worktrees(
+    git: &Git,
     root: &Path,
-    current: Option<&RepoStatus>,
+    current: &RepoStatus,
+    stop: &CancellationToken,
     allowed: impl Fn(&Path) -> bool,
-) -> Result<RepoWorktrees, String> {
-    let output = git(
+) -> Result<Option<RepoWorktrees>, String> {
+    if stop.is_cancelled() {
+        return Ok(None);
+    }
+    if root.canonicalize().ok().as_deref() != Some(root) {
+        return Err(format!("Repo checkout moved: {}", root.display()));
+    }
+    let output = git.text(
         root,
         &[
             "--no-optional-locks",
@@ -212,6 +275,9 @@ fn read_worktrees(
     )?;
     let mut snapshot = RepoWorktrees::default();
     for records in output.split("\0\0") {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
         let mut records = records.split('\0');
         let Some(path) = records
             .next()
@@ -244,11 +310,15 @@ fn read_worktrees(
         }
         if let Some(path) = canonical.filter(|path| allowed(path) && path.is_dir()) {
             let collected;
-            let status = if let Some(current) = current.filter(|_| is_current) {
+            let status = if is_current {
                 current
             } else {
-                collected = collect_repo_status_with(&path, StatusReadOptions { fsmonitor: false });
-                &collected
+                collected = git.checkout_status(&path);
+                let Ok(collected) = &collected else {
+                    snapshot.worktrees.push(row);
+                    continue;
+                };
+                collected
             };
             row.available = status.is_git_repo;
             row.staged = status.staged.len() as u64;
@@ -265,7 +335,10 @@ fn read_worktrees(
             .then_with(|| a.branch.cmp(&b.branch))
             .then_with(|| a.path.cmp(&b.path))
     });
-    snapshot.branches = branches(root)?;
+    if stop.is_cancelled() {
+        return Ok(None);
+    }
+    snapshot.branches = read_branches(git, root)?;
     let attached: HashMap<_, _> = snapshot
         .worktrees
         .iter()
@@ -283,7 +356,7 @@ fn read_worktrees(
             .then_with(|| b.worktree.is_some().cmp(&a.worktree.is_some()))
             .then_with(|| a.name.cmp(&b.name))
     });
-    Ok(snapshot)
+    Ok(Some(snapshot))
 }
 
 fn changes<'a, T>(

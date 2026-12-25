@@ -103,7 +103,23 @@ pub(super) async fn review(
             break;
         }
         let (patches, lines, bytes) = job(move || {
-            checkout::validate_file(&root, &file)?;
+            if let Err(error) = checkout::validate_file(&root, &file) {
+                if error.code() != tonic::Code::PermissionDenied {
+                    return Err(error);
+                }
+                // A status entry may name a symlink leaving the checkout.
+                // Keep its row without opening any part of the target.
+                return Ok((
+                    vec![pb::RepoReviewPatch {
+                        group: group as i32,
+                        path: file,
+                        truncated: true,
+                        ..Default::default()
+                    }],
+                    0,
+                    0,
+                ));
+            }
             let patches = git_diff::collect_review_patches(
                 &DiffRequest {
                     root,

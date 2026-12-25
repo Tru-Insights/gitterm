@@ -1,5 +1,6 @@
 use super::super::protocol::v6::{self as pb, repo_client::RepoClient};
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 use tokio::time::{sleep, timeout, Duration};
 use tonic::transport::Channel;
 
@@ -19,23 +20,39 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::setup(false, None).await
+    }
+
+    async fn setup(nested: bool, stub: Option<(&str, Duration)>) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let checkout = temp.path().join("repo");
-        std::fs::create_dir(&checkout).unwrap();
-        let checkout = checkout.canonicalize().unwrap();
-        assert!(std::process::Command::new("git")
-            .current_dir(&checkout)
-            .args(["init", "-qb", "main"])
-            .status()
-            .unwrap()
-            .success());
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-qb", "main"]);
+        let checkout = if nested {
+            let nested = repo.join("plain");
+            std::fs::create_dir(&nested).unwrap();
+            nested
+        } else {
+            repo
+        }
+        .canonicalize()
+        .unwrap();
         let document = serde_json::json!({"active_workspace":0, "workspaces":[{
             "name":"Fixture", "abbrev":"F", "color":"Blue", "dir":checkout, "workspace_uid":"repo-fixture", "tabs":[]
         }]});
         std::fs::write(temp.path().join("workspaces.json"), document.to_string()).unwrap();
-        let service =
-            tests::workspace_test_service(GitTermAgentService::new("fixture".into()), temp.path())
-                .await;
+        let mut service = GitTermAgentService::new("fixture".into());
+        if let Some((script, deadline)) = stub {
+            let bin = temp.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let executable = bin.join("git");
+            std::fs::write(&executable, script).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            service.repo_feeds = Arc::new(super::super::repo_feed::checkout::Feeds::with_test_git(
+                bin, deadline,
+            ));
+        }
+        let service = tests::workspace_test_service(service, temp.path()).await;
         let address = std::net::TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
             .local_addr()
@@ -66,10 +83,17 @@ impl Fixture {
     }
 
     async fn watch(&mut self) -> tonic::Streaming<pb::RepoCheckoutEvent> {
+        self.watch_fields(&[pb::RepoField::Status]).await
+    }
+
+    async fn watch_fields(
+        &mut self,
+        fields: &[pb::RepoField],
+    ) -> tonic::Streaming<pb::RepoCheckoutEvent> {
         let request = pb::RepoWatchCheckoutRequest {
             workspace_uid: "repo-fixture".into(),
             checkout: self.checkout.to_str().unwrap().into(),
-            fields: vec![pb::RepoField::Status as i32],
+            fields: fields.iter().map(|field| *field as i32).collect(),
             focused: true,
             from: None,
         };
@@ -78,6 +102,28 @@ impl Fixture {
             .await
             .unwrap()
             .into_inner()
+    }
+
+    fn worktrees(&self, paths: &[&str]) {
+        git(
+            &self.checkout,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+        );
+        for (index, path) in paths.iter().enumerate() {
+            git(
+                &self.checkout,
+                &["worktree", "add", "-qb", &format!("fixture-{index}"), path],
+            );
+        }
     }
 
     async fn wake(&mut self, stream_id: String) {
@@ -89,6 +135,36 @@ impl Fixture {
             }))
             .await
             .unwrap();
+    }
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let output = gitterm_core::git_status::git_command()
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn until(mut condition: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(3), async {
+        while !condition() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn snapshot(event: pb::RepoCheckoutEvent) -> pb::RepoCheckoutSnapshot {
+    match event.update {
+        Some(pb::repo_checkout_event::Update::Snapshot(snapshot)) => snapshot,
+        _ => panic!("expected a checkout snapshot"),
     }
 }
 
@@ -146,6 +222,155 @@ async fn repo_feed_shared_by_two_clients() {
 }
 
 #[tokio::test]
+async fn repo_feed_nested_plain_folder_runs_zero_git_and_detects_init() {
+    let mut fixture = Fixture::setup(
+        true,
+        Some((
+            r#"#!/bin/sh
+echo "$*" >> "${0%/*}/calls"
+exec /usr/bin/git "$@"
+"#,
+            Duration::from_secs(3),
+        )),
+    )
+    .await;
+    let mut feed = fixture
+        .watch_fields(&[pb::RepoField::Status, pb::RepoField::Worktrees])
+        .await;
+    let first = snapshot(event(&mut feed).await);
+    let status = first.status.unwrap();
+    assert!(!status.is_git_repo);
+    assert_eq!(status.root, fixture.checkout.to_string_lossy());
+    assert_eq!(status.repo_name, "plain");
+    assert_eq!(status.branch_name, "main");
+    assert!(first.worktrees.unwrap().worktrees.is_empty());
+    let calls = fixture._temp.path().join("bin/calls");
+    assert!(
+        !calls.exists(),
+        "a plain folder must spawn zero Git processes"
+    );
+
+    tokio::time::pause();
+    git(&fixture.checkout, &["init", "-qb", "discovered"]);
+    tokio::time::advance(Duration::from_secs(19)).await;
+    assert!(!calls.exists(), "the non-repo poll must wait 20 seconds");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let Some(pb::repo_checkout_event::Update::Delta(delta)) = event(&mut feed).await.update else {
+        panic!("expected Git initialization to update the existing feed");
+    };
+    assert_eq!(delta.status.unwrap().is_git_repo, Some(true));
+    assert!(calls.exists());
+}
+
+#[tokio::test]
+async fn repo_feed_slow_worktree_sweep_publishes_status_and_stops_without_demand() {
+    let mut fixture = Fixture::setup(
+        false,
+        Some((
+            r#"#!/bin/sh
+case "$PWD" in
+  */trees/*)
+    echo "$PWD" >> "${0%/*}/calls"
+    while [ ! -f "${0%/*}/release" ]; do /bin/sleep 0.02; done
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+            Duration::from_secs(8),
+        )),
+    )
+    .await;
+    fixture.worktrees(&["trees/one", "trees/two"]);
+    assert!(fixture.checkout.join("trees/one/.git").is_file());
+    let bin = fixture._temp.path().join("bin");
+    let calls = bin.join("calls");
+    let release = bin.join("release");
+    let mut both = fixture
+        .watch_fields(&[pb::RepoField::Status, pb::RepoField::Worktrees])
+        .await;
+    let first = event(&mut both).await;
+    let stream_id = first.stream_id.clone();
+    let first = snapshot(first);
+    assert!(first.status.unwrap().is_git_repo);
+    assert!(first.worktrees.is_none());
+    until(|| calls.exists()).await;
+
+    std::fs::write(fixture.checkout.join("changed.txt"), "change").unwrap();
+    fixture.wake(stream_id).await;
+    let Some(pb::repo_checkout_event::Update::Delta(delta)) = event(&mut both).await.update else {
+        panic!("expected a status delta while worktrees were blocked");
+    };
+    assert!(delta
+        .status
+        .unwrap()
+        .files
+        .iter()
+        .any(|row| row.path == "changed.txt"));
+    assert!(delta.worktrees.is_none());
+    std::fs::write(&release, "").unwrap();
+    let rows = snapshot(event(&mut both).await).worktrees.unwrap();
+    assert_eq!(rows.worktrees.len(), 3);
+    assert!(rows.worktrees.iter().all(|row| row.available));
+
+    let mut status_only = fixture.watch().await;
+    let _ = event(&mut status_only).await;
+    std::fs::remove_file(&calls).unwrap();
+    std::fs::remove_file(&release).unwrap();
+    let feeds = fixture.service.repo_feeds();
+    feeds.refresh_worktrees(&fixture.checkout);
+    until(|| calls.exists()).await;
+    drop(both);
+    until(|| feeds.worktree_demand_ended(&fixture.checkout)).await;
+    std::fs::write(&release, "").unwrap();
+    until(|| !feeds.has_sweep(&fixture.checkout)).await;
+    assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 1);
+}
+
+#[tokio::test]
+async fn repo_feed_kills_hung_git_and_allows_reconnect() {
+    let mut fixture = Fixture::setup(
+        false,
+        Some((
+            r#"#!/bin/sh
+if [ ! -f "${0%/*}/recover" ]; then
+    echo $$ > "${0%/*}/pid"
+    exec /bin/sleep 30
+fi
+exec /usr/bin/git "$@"
+"#,
+            Duration::from_millis(400),
+        )),
+    )
+    .await;
+    let mut feed = fixture.watch().await;
+    let error = timeout(Duration::from_secs(3), feed.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    let bin = fixture._temp.path().join("bin");
+    let pid = std::fs::read_to_string(bin.join("pid")).unwrap();
+    until(|| {
+        !std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    })
+    .await;
+    std::fs::write(bin.join("recover"), "").unwrap();
+    let mut retry = fixture.watch().await;
+    assert!(
+        snapshot(event(&mut retry).await)
+            .status
+            .unwrap()
+            .is_git_repo
+    );
+}
+
+#[tokio::test]
 async fn repo_feed_no_change_no_delta() {
     let mut test = Fixture::new().await;
     let mut feed = test.watch().await;
@@ -177,6 +402,43 @@ async fn repo_diff_stale_revision_aborted() {
         .unwrap_err();
     assert_eq!(result.code(), tonic::Code::Aborted);
     assert!(result.message().contains(&latest.revision.to_string()));
+}
+
+#[tokio::test]
+async fn repo_feed_review_marks_escaping_symlink_and_continues() {
+    let mut fixture = Fixture::new().await;
+    let outside = fixture._temp.path().join("outside.txt");
+    std::fs::write(&outside, "outside content").unwrap();
+    std::os::unix::fs::symlink(&outside, fixture.checkout.join("a-escape")).unwrap();
+    std::fs::write(fixture.checkout.join("z-safe.txt"), "inside content\n").unwrap();
+    let mut checkout = fixture.watch().await;
+    let revision = event(&mut checkout).await.revision;
+    let mut review = fixture
+        .client
+        .review(shared(pb::RepoReviewRequest {
+            workspace_uid: "repo-fixture".into(),
+            checkout: fixture.checkout.to_string_lossy().into(),
+            revision,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let patches = timeout(Duration::from_secs(3), async {
+        let mut patches = Vec::new();
+        while let Some(event) = review.message().await.unwrap() {
+            if let Some(pb::repo_review_event::Update::Patch(patch)) = event.update {
+                patches.push(patch);
+            }
+        }
+        patches
+    })
+    .await
+    .unwrap();
+    assert_eq!(patches.len(), 2);
+    assert_eq!(patches[0].path, "a-escape");
+    assert!(patches[0].truncated && patches[0].patch.is_empty());
+    assert_eq!(patches[1].path, "z-safe.txt");
+    assert!(patches[1].patch.contains("inside content"));
 }
 
 #[tokio::test]

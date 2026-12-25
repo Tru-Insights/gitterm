@@ -2,7 +2,11 @@
 
 use crate::status::{GitFileStatus, RepoStatus};
 use git2::{Repository, Status, StatusOptions};
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
 
 /// Build a `git` Command with repo-discovery env scrubbed. When this
 /// process is spawned from a git hook, git exports GIT_DIR / GIT_WORK_TREE /
@@ -59,7 +63,21 @@ impl Default for StatusReadOptions {
 /// The git2 fallback never runs an fsmonitor hook: libgit2 does not implement
 /// `core.fsmonitor`, so the option needs no handling there.
 pub fn collect_repo_status_with(repo_path: &Path, options: StatusReadOptions) -> RepoStatus {
-    let mut status = RepoStatus {
+    collect_status(repo_path, options, true, |mut cmd| cmd.output())
+        .unwrap_or_else(|_| non_repo_status(repo_path))
+}
+
+/// Read an exact checkout with caller-controlled process execution.
+pub fn collect_checkout_status(
+    root: &Path,
+    options: StatusReadOptions,
+    output: impl FnMut(Command) -> io::Result<Output>,
+) -> io::Result<RepoStatus> {
+    collect_status(root, options, false, output)
+}
+
+fn non_repo_status(repo_path: &Path) -> RepoStatus {
+    RepoStatus {
         root: repo_path.to_path_buf(),
         repo_name: dir_name(repo_path),
         branch_name: "main".to_string(),
@@ -67,42 +85,57 @@ pub fn collect_repo_status_with(repo_path: &Path, options: StatusReadOptions) ->
         staged: Vec::new(),
         unstaged: Vec::new(),
         untracked: Vec::new(),
-    };
+    }
+}
+
+fn collect_status(
+    repo_path: &Path,
+    options: StatusReadOptions,
+    discover_root: bool,
+    mut run: impl FnMut(Command) -> io::Result<Output>,
+) -> io::Result<RepoStatus> {
+    let mut status = non_repo_status(repo_path);
+    let mut cmd = git_command();
+    if !discover_root {
+        match std::fs::symlink_metadata(repo_path.join(".git")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(status),
+            Err(error) => return Err(error),
+        }
+        // Pin the checkout even if its .git marker disappears during collection.
+        cmd.args(["--git-dir=.git", "--work-tree=."]);
+    }
 
     // Diff paths and the git2 fallback use the repo root, even when a
     // chat's cwd is a subfolder.
-    let mut cmd = git_command();
     cmd.args(["--no-optional-locks", "-c", "status.relativePaths=false"]);
     if !options.fsmonitor {
         cmd.args(["-c", "core.fsmonitor=false"]);
     }
-    let cli_result = cmd
-        .args(["status", "--porcelain=v2", "--branch"])
-        .current_dir(repo_path)
-        .output();
+    cmd.args(["status", "--porcelain=v2", "--branch"])
+        .current_dir(repo_path);
 
-    let output = match cli_result {
+    let output = match run(cmd) {
         Ok(o) if o.status.success() => o,
-        Ok(_) => return status, // git ran, not a git repo
+        Ok(_) => return Ok(status), // git ran, not a git repo
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return collect_repo_status_git2(status, repo_path);
+            return Ok(collect_repo_status_git2(status, repo_path, discover_root));
         }
-        Err(_) => return status,
+        Err(error) => return Err(error),
     };
 
     status.is_git_repo = true;
     parse_porcelain_v2(&String::from_utf8_lossy(&output.stdout), &mut status);
 
     // Self-heal repo path: if .git isn't here, discover the real toplevel.
-    if !repo_path.join(".git").exists() {
+    if discover_root && !repo_path.join(".git").exists() {
         // NOTE: --no-optional-locks is a git-level flag and must precede the
         // subcommand; after `rev-parse` it gets echoed into stdout and
         // corrupts the discovered root.
-        if let Ok(toplevel_output) = git_command()
-            .args(["--no-optional-locks", "rev-parse", "--show-toplevel"])
-            .current_dir(repo_path)
-            .output()
-        {
+        let mut cmd = git_command();
+        cmd.args(["--no-optional-locks", "rev-parse", "--show-toplevel"])
+            .current_dir(repo_path);
+        if let Ok(toplevel_output) = run(cmd) {
             if toplevel_output.status.success() {
                 let root = String::from_utf8_lossy(&toplevel_output.stdout)
                     .trim()
@@ -116,7 +149,7 @@ pub fn collect_repo_status_with(repo_path: &Path, options: StatusReadOptions) ->
         }
     }
 
-    status
+    Ok(status)
 }
 
 fn parse_porcelain_v2(stdout: &str, status: &mut RepoStatus) {
@@ -215,8 +248,18 @@ pub fn status_char(status: Status, staged: bool) -> String {
     }
 }
 
-fn collect_repo_status_git2(mut status: RepoStatus, repo_path: &Path) -> RepoStatus {
-    let Ok(repo) = Repository::open(repo_path).or_else(|_| Repository::discover(repo_path)) else {
+fn collect_repo_status_git2(
+    mut status: RepoStatus,
+    repo_path: &Path,
+    discover_root: bool,
+) -> RepoStatus {
+    let Ok(repo) = Repository::open(repo_path).or_else(|error| {
+        if discover_root {
+            Repository::discover(repo_path)
+        } else {
+            Err(error)
+        }
+    }) else {
         return status;
     };
 

@@ -8,14 +8,15 @@ use std::{
     time::Duration,
 };
 
-use gitterm_core::{
-    git_status::{collect_repo_status_with, StatusReadOptions},
-    status::{GitStatusSnapshot, GitStatusState, RepoStatus, StatusCommand, StatusEvent},
+use gitterm_core::status::{
+    GitStatusSnapshot, GitStatusState, RepoStatus, StatusCommand, StatusEvent,
 };
 use tokio::{
     sync::{watch, Notify},
+    task::JoinSet,
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
 use super::{pb, require_scoped_path, wire};
@@ -31,6 +32,7 @@ pub(super) const HISTORY_LIMIT: usize = 256;
 pub(in crate::agentd) struct Feeds {
     pub epoch: String,
     serial: AtomicU64,
+    git: wire::Git,
     registry: Mutex<Registry>,
     pub(super) branches: super::branches::BranchFeeds,
     #[cfg(test)]
@@ -57,6 +59,7 @@ struct FeedState {
     focused: usize,
     worktrees: usize,
     force_worktrees: bool,
+    sweep: Option<CancellationToken>,
     snapshot: Option<Arc<Snapshot>>,
     history: VecDeque<Change>,
 }
@@ -95,12 +98,12 @@ struct Viewer {
     pending: Demand,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 enum WorktreeAccess {
     All,
     #[default]
     NoDemand,
-    Granted(std::collections::BTreeSet<PathBuf>),
+    Granted(Arc<std::collections::BTreeSet<PathBuf>>),
 }
 
 impl WorktreeAccess {
@@ -131,7 +134,7 @@ impl WorktreeAccess {
         if paths.is_empty() {
             Self::NoDemand
         } else {
-            Self::Granted(paths)
+            Self::Granted(Arc::new(paths))
         }
     }
 }
@@ -188,6 +191,7 @@ pub(super) struct Subscription {
     pub updates: watch::Receiver<u64>,
     fields: Fields,
     required_worktrees: WorktreeAccess,
+    worktrees_deferred: bool,
 }
 
 pub(super) enum Published {
@@ -201,11 +205,43 @@ impl Feeds {
         Self {
             epoch: uuid::Uuid::new_v4().to_string(),
             serial: AtomicU64::new(0),
+            git: wire::Git::default(),
             registry: Mutex::default(),
             branches: super::branches::BranchFeeds::default(),
             #[cfg(test)]
             collects: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::agentd) fn with_test_git(path: PathBuf, timeout: Duration) -> Self {
+        Self {
+            git: wire::Git {
+                path: Some(path),
+                timeout,
+            },
+            ..Self::new()
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::agentd) fn has_sweep(&self, root: &Path) -> bool {
+        self.registry
+            .lock()
+            .unwrap()
+            .feeds
+            .get(root)
+            .is_some_and(|feed| feed.state.lock().unwrap().sweep.is_some())
+    }
+
+    #[cfg(test)]
+    pub(in crate::agentd) fn worktree_demand_ended(&self, root: &Path) -> bool {
+        self.registry
+            .lock()
+            .unwrap()
+            .feeds
+            .get(root)
+            .is_some_and(|feed| feed.state.lock().unwrap().worktrees == 0)
     }
 
     pub fn next_revision(&self) -> u64 {
@@ -223,7 +259,7 @@ impl Feeds {
         let id = uuid::Uuid::new_v4().to_string();
         let required_worktrees = if fields.worktrees {
             grants.as_ref().map_or(WorktreeAccess::All, |grants| {
-                WorktreeAccess::Granted(grants.iter().cloned().collect())
+                WorktreeAccess::Granted(Arc::new(grants.iter().cloned().collect()))
             })
         } else {
             WorktreeAccess::NoDemand
@@ -277,6 +313,7 @@ impl Feeds {
             updates,
             fields,
             required_worktrees,
+            worktrees_deferred: false,
         }
     }
 
@@ -372,17 +409,37 @@ impl Drop for Subscription {
         if let Some(viewer) = state.viewers.remove(&self.id) {
             state.focused -= usize::from(viewer.focused);
             state.worktrees -= usize::from(viewer.fields.worktrees);
+            if let Some(sweep) = state.sweep.as_ref().filter(|_| state.worktrees == 0) {
+                sweep.cancel();
+            }
         }
         self.feed.wake.notify_one();
     }
 }
 
 impl Subscription {
-    pub fn next(&self, cursor: Option<&RepoCursor>, initial: bool) -> Option<Published> {
+    pub fn output_fields(&self) -> Fields {
+        Fields {
+            status: self.fields.status,
+            worktrees: self.fields.worktrees && !self.worktrees_deferred,
+        }
+    }
+
+    pub fn next(&mut self, cursor: Option<&RepoCursor>, initial: bool) -> Option<Published> {
         let state = self.feed.state.lock().unwrap();
         let snapshot = state.snapshot.as_ref()?;
-        if self.fields.worktrees && !snapshot.worktree_access.covers(&self.required_worktrees) {
+        let was_deferred = self.worktrees_deferred;
+        self.worktrees_deferred =
+            self.fields.worktrees && !snapshot.worktree_access.covers(&self.required_worktrees);
+        if self.worktrees_deferred && !self.fields.status {
             return None;
+        }
+        // A partial stream needs a full worktree baseline when its sweep completes.
+        if was_deferred && !self.worktrees_deferred {
+            return Some(Published::Snapshot {
+                current: snapshot.clone(),
+                reset: cursor.is_some(),
+            });
         }
         let Some(cursor) = cursor else {
             return Some(Published::Snapshot {
@@ -494,14 +551,14 @@ fn status_schedule(
 
 async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
     let mut reducer = GitStatusState::new(String::new(), true, Instant::now().into_std());
-    let mut status_ready = false;
     let mut worktrees_collected = None;
+    let mut sweeps = JoinSet::new();
     loop {
         if registry.retire_if_idle(&feed) {
             break;
         }
         let now = Instant::now();
-        let (focused, worktrees, force_worktrees, pending_at, previous) = {
+        let (focused, pending_at, previous) = {
             let mut state = feed.state.lock().unwrap();
             let mut focused = state.focused;
             let mut pending_at = None;
@@ -528,142 +585,116 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
                 viewer.last_demand = Some(now);
             }
             state.focused = focused;
-            (
-                focused > 0,
-                state.worktrees > 0,
-                state.force_worktrees,
-                pending_at,
-                state.snapshot.clone(),
-            )
+            (focused > 0, pending_at, state.snapshot.clone())
         };
-        if !worktrees {
-            worktrees_collected = None;
-        }
-        let worktrees_at =
-            worktrees.then(|| worktrees_collected.map_or(now, |last| last + WORKTREE_INTERVAL));
-        let read_worktrees = worktrees_at.is_some_and(|at| at <= now || force_worktrees);
         let status_due = status_schedule(&mut reducer, focused, &feed.root, now);
-        let read_status =
-            !status_ready || matches!(status_due, Some(StatusCommand::CollectStatus { .. }));
-        if read_status || read_worktrees {
-            if read_worktrees {
-                feed.state.lock().unwrap().force_worktrees = false;
-            }
+        if previous.is_none() || matches!(status_due, Some(StatusCommand::CollectStatus { .. })) {
             let root = feed.root.clone();
+            let git = registry.git.clone();
             #[cfg(test)]
-            if read_status {
-                registry.collects.fetch_add(1, Ordering::Relaxed);
-            }
-            let worktree_access = if read_worktrees {
-                WorktreeAccess::for_viewers(feed.state.lock().unwrap().viewers.values())
-            } else {
-                WorktreeAccess::NoDemand
-            };
-            let work = tokio::task::spawn_blocking(move || {
+            registry.collects.fetch_add(1, Ordering::Relaxed);
+            let was_non_repo = previous
+                .as_ref()
+                .is_some_and(|prev| !prev.status.is_git_repo);
+            let result = tokio::task::spawn_blocking(move || {
                 if root.canonicalize().ok().as_deref() != Some(root.as_path()) {
-                    return None;
+                    return Err(format!("Repo checkout moved: {}", root.display()));
                 }
-                let status = read_status.then(|| {
-                    collect_repo_status_with(&root, StatusReadOptions { fsmonitor: false })
-                });
-                if status.as_ref().is_some_and(|status| status.root != root) {
-                    return None;
-                }
-                let trees = read_worktrees.then(|| {
-                    wire::collect_worktrees(&root, status.as_ref(), |path| {
-                        worktree_access.allows(path)
-                    })
-                });
-                let delta = previous.as_ref().map(|previous| RepoCheckoutDelta {
-                    status: status
-                        .as_ref()
-                        .and_then(|next| wire::status_delta(&previous.status, next)),
-                    worktrees: trees
-                        .as_ref()
-                        .and_then(|next| wire::worktree_delta(previous.worktrees.as_deref(), next)),
-                });
-                if let Some(status) = &status {
-                    reducer.reduce(
-                        StatusEvent::Completed(GitStatusSnapshot {
-                            tab_id: 0,
-                            repo_path: status.root.clone(),
-                            repo_name: status.repo_name.clone(),
-                            branch_name: status.branch_name.clone(),
-                            is_git_repo: status.is_git_repo,
-                            staged: status.staged.clone(),
-                            unstaged: status.unstaged.clone(),
-                            untracked: status.untracked.clone(),
-                            error: None,
-                        }),
-                        Instant::now().into_std(),
-                    );
-                }
-                Some((previous, status, trees, delta, reducer, worktree_access))
+                let status = git.checkout_status(&root)?;
+                reducer.reduce(
+                    StatusEvent::Completed(GitStatusSnapshot {
+                        tab_id: 0,
+                        repo_path: status.root.clone(),
+                        repo_name: status.repo_name.clone(),
+                        branch_name: status.branch_name.clone(),
+                        is_git_repo: status.is_git_repo,
+                        staged: status.staged.clone(),
+                        unstaged: status.unstaged.clone(),
+                        untracked: status.untracked.clone(),
+                        error: None,
+                    }),
+                    Instant::now().into_std(),
+                );
+                let non_repo = (!status.is_git_repo).then(pb::RepoWorktrees::default);
+                let delta = previous
+                    .as_ref()
+                    .map_or_else(RepoCheckoutDelta::default, |prev| RepoCheckoutDelta {
+                        status: wire::status_delta(&prev.status, &status),
+                        worktrees: non_repo
+                            .as_ref()
+                            .and_then(|rows| wire::worktree_delta(prev.worktrees.as_deref(), rows)),
+                    });
+                Ok((reducer, status, non_repo, delta))
             })
-            .await;
-            let Ok(Some((previous, status, trees, delta, updated, worktree_access))) = work else {
-                let mut state = registry.registry.lock().unwrap();
-                state.feeds.remove(&feed.root);
-                for viewer in feed.state.lock().unwrap().viewers.keys() {
-                    state.streams.remove(viewer);
+            .await
+            .map_err(|error| format!("Repo status worker: {error}"))
+            .flatten();
+            let (updated, status, non_repo, delta) = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("[agent] {error}");
+                    let mut state = registry.registry.lock().unwrap();
+                    state.feeds.remove(&feed.root);
+                    let feed_state = feed.state.lock().unwrap();
+                    if let Some(sweep) = &feed_state.sweep {
+                        sweep.cancel();
+                    }
+                    for viewer in feed_state.viewers.keys() {
+                        state.streams.remove(viewer);
+                    }
+                    feed.published.send_replace(u64::MAX);
+                    break;
                 }
-                feed.published.send_replace(u64::MAX);
-                break;
             };
             reducer = updated;
-            status_ready |= status.is_some();
-            if trees.is_some() {
-                worktrees_collected = Some(Instant::now());
-            }
-            if previous.is_none()
-                || delta
-                    .as_ref()
-                    .is_some_and(|delta| delta.status.is_some() || delta.worktrees.is_some())
-            {
-                let revision = registry.next_revision();
-                let status_revision = match (&previous, &delta) {
-                    (Some(previous), Some(delta)) if delta.status.is_none() => {
-                        previous.status_revision
-                    }
-                    _ => revision,
-                };
-                let mut state = feed.state.lock().unwrap();
-                let prior = previous.as_ref().map_or(0, |snapshot| snapshot.revision);
-                state.snapshot = Some(Arc::new(Snapshot {
-                    revision,
-                    status_revision,
-                    status: status
-                        .map(Arc::new)
-                        .or_else(|| previous.as_ref().map(|item| item.status.clone()))
-                        .expect("initial status"),
-                    worktrees: trees
-                        .map(Arc::new)
-                        .or_else(|| previous.as_ref().and_then(|item| item.worktrees.clone())),
-                    worktree_access: if read_worktrees {
-                        worktree_access
-                    } else {
-                        previous.map_or(WorktreeAccess::NoDemand, |item| {
-                            item.worktree_access.clone()
-                        })
-                    },
-                }));
-                if let Some(delta) = delta {
-                    state.push_change(Change {
-                        prior,
-                        revision,
-                        delta: Arc::new(delta),
-                    });
+            if non_repo.is_some() {
+                let state = feed.state.lock().unwrap();
+                if let Some(sweep) = &state.sweep {
+                    sweep.cancel();
                 }
-                feed.published.send_replace(revision);
-            } else if read_worktrees {
-                let mut state = feed.state.lock().unwrap();
-                let snapshot = state.snapshot.as_mut().expect("first collection publishes");
-                let revision = snapshot.revision;
-                Arc::make_mut(snapshot).worktree_access = worktree_access;
-                feed.published.send_replace(revision);
+                worktrees_collected = None;
+            } else if was_non_repo {
+                worktrees_collected = None;
             }
+            let worktrees = non_repo.map(|rows| (rows, WorktreeAccess::All));
+            feed.publish(&registry, Some(status), worktrees, delta);
             continue;
         }
+
+        let worktrees_at = {
+            let mut state = feed.state.lock().unwrap();
+            let previous = previous.expect("status has been collected");
+            if state.worktrees == 0 {
+                worktrees_collected = None;
+            }
+            if state.worktrees == 0 || !previous.status.is_git_repo || !sweeps.is_empty() {
+                None
+            } else {
+                let due = worktrees_collected.map_or(now, |last| last + WORKTREE_INTERVAL);
+                if state.force_worktrees || due <= now {
+                    let access = WorktreeAccess::for_viewers(state.viewers.values());
+                    let stop = CancellationToken::new();
+                    state.sweep = Some(stop.clone());
+                    state.force_worktrees = false;
+                    let root = feed.root.clone();
+                    let git = registry.git.clone();
+                    sweeps.spawn_blocking(move || {
+                        let rows = wire::collect_worktrees(
+                            &git,
+                            &root,
+                            &previous.status,
+                            &stop,
+                            |path| access.allows(path),
+                        )?;
+                        let delta = wire::worktree_delta(previous.worktrees.as_deref(), &rows);
+                        Some((rows, access, delta))
+                    });
+                    None
+                } else {
+                    Some(due)
+                }
+            }
+        };
         let status_at = match status_due {
             Some(StatusCommand::SchedulePoll { after }) => Some(now + after),
             _ => None,
@@ -678,7 +709,81 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
                 if let Some(at) = deadline { tokio::time::sleep_until(at).await; }
                 else { std::future::pending::<()>().await; }
             } => {},
+            Some(result) = sweeps.join_next(), if !sweeps.is_empty() => {
+                let stop = feed.state.lock().unwrap().sweep.take().expect("active sweep");
+                if stop.is_cancelled() {
+                    worktrees_collected = None;
+                    continue;
+                }
+                worktrees_collected = Some(Instant::now());
+                match result {
+                    Ok(Some((rows, access, delta))) => feed.publish(
+                        &registry,
+                        None,
+                        Some((rows, access)),
+                        RepoCheckoutDelta { status: None, worktrees: delta },
+                    ),
+                    Ok(None) => {},
+                    Err(error) => eprintln!("[agent] Repo worktree worker: {error}"),
+                }
+            }
         }
+    }
+}
+
+impl CheckoutFeed {
+    fn publish(
+        &self,
+        registry: &Feeds,
+        status: Option<RepoStatus>,
+        worktrees: Option<(pb::RepoWorktrees, WorktreeAccess)>,
+        delta: RepoCheckoutDelta,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        let previous = state.snapshot.as_deref();
+        let changed = previous.is_none() || delta.status.is_some() || delta.worktrees.is_some();
+        let access = worktrees.as_ref().map(|(_, access)| access);
+        if !changed {
+            if let Some((access, previous)) = access
+                .zip(state.snapshot.as_mut())
+                .filter(|(access, previous)| *access != &previous.worktree_access)
+            {
+                Arc::make_mut(previous).worktree_access = access.clone();
+                self.published.send_replace(previous.revision);
+            }
+            return;
+        }
+
+        let revision = registry.next_revision();
+        let status_revision = previous
+            .filter(|_| delta.status.is_none())
+            .map_or(revision, |previous| previous.status_revision);
+        let (worktrees, worktree_access) = worktrees
+            .map(|(rows, access)| (Some(Arc::new(rows)), access))
+            .or_else(|| {
+                previous
+                    .map(|previous| (previous.worktrees.clone(), previous.worktree_access.clone()))
+            })
+            .unwrap_or_default();
+        let status = status
+            .map(Arc::new)
+            .unwrap_or_else(|| previous.expect("initial status").status.clone());
+        let prior = previous.map(|previous| previous.revision);
+        state.snapshot = Some(Arc::new(Snapshot {
+            revision,
+            status_revision,
+            status,
+            worktrees,
+            worktree_access,
+        }));
+        if let Some(prior) = prior {
+            state.push_change(Change {
+                prior,
+                revision,
+                delta: Arc::new(delta),
+            });
+        }
+        self.published.send_replace(revision);
     }
 }
 
@@ -748,7 +853,7 @@ mod tests {
 
     #[tokio::test]
     async fn repo_feed_slow_subscriber_reset() {
-        let (_temp, feeds, sub) = fixture().await;
+        let (_temp, feeds, mut sub) = fixture().await;
         let old = *sub.updates.borrow();
         let cursor = |seq| RepoCursor {
             agent_epoch: feeds.epoch.clone(),
