@@ -237,6 +237,7 @@ pub struct LocalHost {
     closed_path: PathBuf,
     closed: Mutex<HashMap<String, u64>>,
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
+    task_owner: std::sync::RwLock<Weak<super::task_host::AgentTaskHost>>,
     #[cfg(target_os = "macos")]
     pane_receipts: tokio::sync::Notify,
     pr_recipients: tokio::sync::watch::Sender<u64>,
@@ -416,6 +417,7 @@ impl LocalHost {
             #[cfg(test)]
             acp_test_probe: None,
             workspace_root,
+            task_owner: Default::default(),
             delivery_path,
             closed_path,
             closed: Mutex::new(closed),
@@ -486,6 +488,23 @@ impl LocalHost {
 
     pub(super) fn owns_tasks(&self) -> bool {
         self.app.tasks.lock().expect("task MCP poisoned").is_some()
+    }
+
+    pub(super) fn install_task_owner(&self, owner: &Arc<super::task_host::AgentTaskHost>) {
+        *self.task_owner.write().unwrap() = Arc::downgrade(owner);
+    }
+
+    pub(super) fn snapshot_facts_dir(
+        self: &Arc<Self>,
+        desktop: &Path,
+    ) -> gitterm_core::turn_snapshots::FactsDirectory {
+        let host = Arc::downgrade(self);
+        let historical = gitterm_core::chat_facts::facts_dir(desktop);
+        gitterm_core::turn_snapshots::FactsDirectory::Current(Arc::new(move || {
+            host.upgrade()
+                .and_then(|host| host.task_owner.read().unwrap().upgrade())
+                .map_or_else(|| historical.clone(), |owner| owner.chat_facts_dir())
+        }))
     }
 
     fn record_tab_close(&self, uid: &str) -> Result<bool, String> {

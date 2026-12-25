@@ -128,6 +128,7 @@ both `note_live_prs` copies. `facts_dir` is `C/chat_facts.rs:619`.
 | F5 | `S/find_sidebar.rs:3565-3586` (`catch_up_workspace_index`), `S/data.rs:1693,1108` (`read_live_chat_index`, reached through `TaskSource::resolve` `:131`) | GPUI | Gated by `local_fact_writes` or the mirror | Deleted (slice 7) |
 | F6 | `S/workspace_config.rs:1218-1228` (`read_iced_chat_index` → `attach_facts`), called from `S/sessions.rs:1683`, `S/data.rs:1110`, `S/chat/background.rs:354` | GPUI read | Reads desktop facts to decorate the chat index | **Slice 2:** `ListChatFacts` by chat ID (§3). Stage 7 replaces the whole index |
 | F7 | `src/main.rs:16376,16471,16534,24230` | Iced | `flush_live`, `backfill_claude`, catch-up and worker PRs. Only catch-up checks `is_read_only()` | Historical. Fenced |
+| F8 | `src/worker_prs.rs` (`scan_one`) | core, run by the agent | `worker-pr-scans/` records which delegation scans already ran | Agent root (R/F/L activation) |
 
 Cadence today: the agent catch-up runs inside each PR refresh. Worker PR scan
 runs every 5 s, gated by stamps. Backfill is the explicit button, in batches of
@@ -230,7 +231,7 @@ own `staged` receipt.
 | Handoff | Sources (desktop root) | Destination (agent root) | Source afterwards |
 |---|---|---|---|
 | **R: PR state** | `pr-watch.json`, `pr-actions.json`, `pr-deliveries.json`, `merge-plans/`, `github-accounts.json` | the same names | Moved to `stage6-archive/<receipt>/` after activation |
-| **F: chat facts** | `chat-meta/`; `chat-meta.bak-issue-keys-*` | `chat-meta/`; backups to `stage6-recovery/` | Kept in place, historical |
+| **F: chat facts** | `chat-meta/`; `worker-pr-scans/`; `chat-meta.bak-issue-keys-*` | `chat-meta/`; `worker-pr-scans/`; backups to `stage6-recovery/` | Kept in place, historical |
 | **L: plan limits** | `plan-limits.json` | `plan-limits.json` | Kept in place, historical |
 | **B: browser** | `browser-profile/`, `recordings/`, `browser.json` | the same names | Profile and recordings renamed into the agent root (O2). `browser.json` copied, source kept |
 | **Q: pane receipts** | `pane-deliveries.json` | Merged into `deliveries.json` as final receipts | Kept in place, historical. Slice 6, after 1(d) |
@@ -986,7 +987,7 @@ GPUI graph contains any of these symbols:
 
 It also fails on any GPUI use of these file names: `pr-watch.json`,
 `pr-actions.json`, `pr-deliveries.json`, `plan-limits.json`,
-`github-accounts.json`, `chat-meta`, `merge-plans`, `pane-deliveries.json`,
+`github-accounts.json`, `chat-meta`, `worker-pr-scans`, `merge-plans`, `pane-deliveries.json`,
 `browser-profile`, `recordings`, `browser.json`, `delegations` or
 `mcp-tokens.json`. Preview is covered, because slice 4 moved its task
 services out. A negative control (a planted call) shows the guard fails.
@@ -1016,6 +1017,35 @@ Tests:
   - the §4 scale runs, including the PR polling comparison with v6, with the
     desktop focused, unfocused and closed.
 - Run build, test, lint and format with real exit codes.
+
+### Stage 6 code review record (2026-12-25)
+
+The review of `3dff7e16` found five regressions. A negative-control build
+with the fixes disabled exited 101 with the six failures listed below.
+
+| Finding | Fix | Regression test and failure without the fix |
+|---|---|---|
+| The PR owner's last index release stopped the per-home index for the life of the agent. | Keep an index registration through the Work handoff and release it at task-owner shutdown. Verify a failed activation's receipt independently of the writer queue and relaunch the old PR owner when no move committed. | `stage6_pr_watch_and_chat_list_survive_move_and_writer_refusal` exercises a full writer queue and successful retry with an isolated home. Without the hold, polling reports `Local index owner stopped`. The test also requires a fresh PR runtime and a successful ListChats refresh after each result. |
+| Handoff B used live device equality for saved directory identities. | Use the macOS saved-directory rule at both the source and a partially installed destination. Check the current volume against the live agent-root device. | `import_b_resumes_with_renumbered_devices_and_refuses_replacement` fails on the already moved profile under strict device equality. It also requires the move to refuse a replacement inode and resume with the original recordings directory. |
+| Cancelling a local request could cancel the runtime half of the Work or browser handoff. | Run each activation in an agent-owned task. The transfer lock stays with that task until the runtime switch and cleanup finish. Retries and shutdown wait for it. | `stage6_work_survives_caller_drop_during_pr_stop` loses the transfer lock on disconnect without the fix. `stage6_browser_survives_caller_drop_during_activation` leaves the live recordings path under the desktop root when the caller leaves as the floor rises. |
+| Claude and ACP snapshot recorders opened with the historical facts path. | Resolve facts from the live Work owner on each read. Keep the registered Claude checkout grants in force. | `stage6_live_snapshot_recorder_reads_checkout_facts_after_move` captures a first turn before the switch and adds a second checkout after it. The frozen-path control produces zero turns for the second checkout. |
+| F omitted the worker PR scan markers. | Move `worker-pr-scans/` in F and add it to the retired client path guard. | `import_f_keeps_worker_pr_scan_markers` misses the markers without the F inventory entry. The guard's planted path also requires a violation for `worker-pr-scans`. |
+
+The `precopy_920_small_files` fixture timed only `Pending::precopy` on this
+Mac, under a temporary directory with 900 small JSON facts and 20 empty scan
+markers. It took **7.370 s** with a file and directory `sync_all` per file,
+and **3.791 s** after batching the directory flushes. Each file still syncs
+before rename. Changed directories sync once, children first, and the
+staging root syncs before the receipt is saved. This keeps the receipt
+behind the same durability boundary and meets the 5 s budget.
+
+The merged Stage 4 runtime audit exposed a second startup after P had
+removed `active_workspace` from the catalog response. The shared client
+decoder now supplies the legacy index only in its typed projection.
+`wire_catalog_accepts_retired_workspace_selection` covers the missing
+field, preserves an explicit legacy selection, and rejects an invalid
+one. The audit exercises reconnect and offline quit against the rebuilt
+agent. Applying incremental catalog deltas still decodes only changed rows.
 
 ## 6. Behaviour changes versus v6
 

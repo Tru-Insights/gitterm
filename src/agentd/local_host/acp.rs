@@ -516,9 +516,15 @@ impl LocalHost {
                         roots,
                         config.cwd.clone(),
                         config.resume.clone(),
-                        Some(gitterm_core::chat_facts::facts_dir(&desktop)),
+                        None,
                         dirs::home_dir(),
                     )
+                    .with_facts_directory(Some(
+                        probe_host
+                            .upgrade()
+                            .ok_or_else(|| PrepareError::Setup("agent shutting down".into()))?
+                            .snapshot_facts_dir(&desktop),
+                    ))
                     .with_close_token(closed);
                     // Launch can be deferred while GitTerm tools are being admitted.
                     let lease = if adopted_legacy {

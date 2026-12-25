@@ -1080,13 +1080,37 @@ impl CapturedSnapshot {
     }
 }
 
+#[derive(Clone)]
+pub enum FactsDirectory {
+    Fixed(PathBuf),
+    Current(std::sync::Arc<dyn Fn() -> PathBuf + Send + Sync>),
+}
+
+impl std::fmt::Debug for FactsDirectory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fixed(path) => formatter.debug_tuple("Fixed").field(path).finish(),
+            Self::Current(_) => formatter.write_str("Current"),
+        }
+    }
+}
+
+impl FactsDirectory {
+    pub fn path(&self) -> PathBuf {
+        match self {
+            Self::Fixed(path) => path.clone(),
+            Self::Current(resolve) => resolve(),
+        }
+    }
+}
+
 /// Owned by the harness loop: capture while execution is paused by a callback
 /// (Claude) or before dispatching the next prompt (ACP).
 pub struct Recorder {
     root: SnapshotRoots,
     home: Option<PathBuf>,
     cwd: PathBuf,
-    facts_dir: Option<PathBuf>,
+    facts_dir: Option<FactsDirectory>,
     checkout_grants: Option<BTreeSet<PathBuf>>,
     chat: Option<String>,
     number: Option<u64>,
@@ -1108,7 +1132,7 @@ impl Recorder {
         Self {
             cwd,
             chat,
-            facts_dir,
+            facts_dir: facts_dir.map(FactsDirectory::Fixed),
             checkout_grants: None,
             root,
             home,
@@ -1123,6 +1147,10 @@ impl Recorder {
     }
     pub fn with_close_token(mut self, token: tokio_util::sync::CancellationToken) -> Self {
         self.closed = token;
+        self
+    }
+    pub fn with_facts_directory(mut self, directory: Option<FactsDirectory>) -> Self {
+        self.facts_dir = directory;
         self
     }
     pub fn with_checkout_grants(mut self, grants: Option<BTreeSet<PathBuf>>) -> Self {
@@ -1219,7 +1247,7 @@ impl Recorder {
         }
         if let Some(facts_dir) = &self.facts_dir {
             let chats = self.chat.as_ref().map(|chat| vec![chat.clone()]);
-            if let Err(e) = maintain(&self.root, facts_dir.clone(), dirs, chats).await {
+            if let Err(e) = maintain(&self.root, facts_dir.path(), dirs, chats).await {
                 eprintln!("[turns] {e}");
             }
         }
@@ -1231,8 +1259,11 @@ impl Recorder {
             dirs.insert(root);
         }
         if let (Some(facts_dir), Some(chat)) = (&self.facts_dir, &self.chat) {
-            let path =
-                crate::chat_facts::facts_path(facts_dir, crate::chats::ChatBackend::Claude, chat)?;
+            let path = crate::chat_facts::facts_path(
+                &facts_dir.path(),
+                crate::chats::ChatBackend::Claude,
+                chat,
+            )?;
             match tokio::fs::read(&path).await {
                 Ok(bytes) => {
                     let facts: crate::chat_facts::ChatFacts = serde_json::from_slice(&bytes)

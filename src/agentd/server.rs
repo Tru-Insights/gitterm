@@ -642,7 +642,7 @@ impl GitTermAgentService {
     fn registered_snapshots(
         workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
         cwd: &str,
-        root: &Path,
+        facts_dir: gitterm_core::turn_snapshots::FactsDirectory,
     ) -> gitterm_core::harness::claude::ClaudeSnapshots {
         let mut grants = Self::checkout_grants(workspace);
         let path = PathBuf::from(cwd);
@@ -665,7 +665,7 @@ impl GitTermAgentService {
             }
         }
         gitterm_core::harness::claude::ClaudeSnapshots {
-            facts_dir: gitterm_core::chat_facts::facts_dir(root),
+            facts_dir,
             checkout_grants: Some(checkout_grants),
         }
     }
@@ -682,8 +682,14 @@ impl GitTermAgentService {
         tokio::task::spawn_blocking(move || {
             let (workspace, cwd) = service.authorize_durable_checkout(&start, local)?;
             let root = service.workspace_config_root()?;
-            let snapshots = (local && service.preview_session.is_none())
-                .then(|| Self::registered_snapshots(&workspace, &cwd, root));
+            let host = &service
+                .local
+                .as_ref()
+                .ok_or_else(|| Status::failed_precondition("local host unavailable"))?
+                .0;
+            let snapshots = (local && service.preview_session.is_none()).then(|| {
+                Self::registered_snapshots(&workspace, &cwd, host.snapshot_facts_dir(root))
+            });
             start.workspace = workspace.name;
             start.cwd = cwd;
             start.chrome = workspace.claude_in_chrome;
@@ -694,19 +700,14 @@ impl GitTermAgentService {
                 gitterm_core::guidelines::InstructionFile::Unknown,
             )
             .map(|guidelines| guidelines.text);
-            service
-                .local
-                .as_ref()
-                .ok_or_else(|| Status::failed_precondition("local host unavailable"))?
-                .0
-                .open_durable(
-                    start,
-                    after,
-                    snapshots,
-                    service.preview_session.is_none(),
-                    root,
-                    local,
-                )
+            host.open_durable(
+                start,
+                after,
+                snapshots,
+                service.preview_session.is_none(),
+                root,
+                local,
+            )
         })
         .await
         .map_err(|error| Status::internal(format!("open registered Claude chat: {error}")))?
@@ -2144,7 +2145,13 @@ impl GitTermAgent for GitTermAgentService {
                                     ));
                                 }
                                 root.filter(|_| local && service.preview_session.is_none())
-                                    .map(|root| Self::registered_snapshots(&workspace, &cwd, root))
+                                    .map(|root| {
+                                        Self::registered_snapshots(
+                                            &workspace,
+                                            &cwd,
+                                            host.snapshot_facts_dir(root),
+                                        )
+                                    })
                             } else {
                                 None
                             };
@@ -2865,7 +2872,7 @@ fn proto_claude_chat(info: ChatInfo) -> ClaudeChatInfo {
 
 // Keep tonic's required error type at the RPC boundary.
 #[allow(clippy::result_large_err)]
-async fn list_chats_under(home: PathBuf) -> Result<Response<ListChatsResponse>, Status> {
+pub(super) async fn list_chats_under(home: PathBuf) -> Result<Response<ListChatsResponse>, Status> {
     let entries = tokio::task::spawn_blocking(move || {
         gitterm_core::find::shared_local_index(&home)
             .refresh()

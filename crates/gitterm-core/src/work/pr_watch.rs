@@ -345,6 +345,27 @@ pub struct PullRequestGroup {
     pub title: String,
     pub prs: Vec<prs::WatchedPr>,
 }
+#[cfg(all(feature = "agent-host", target_os = "macos"))]
+pub struct BackgroundIndexHold(Option<Arc<crate::find::SharedLocalIndex>>);
+
+#[cfg(all(feature = "agent-host", target_os = "macos"))]
+impl BackgroundIndexHold {
+    pub fn release(mut self) -> Result<(), String> {
+        self.0.take().unwrap().release_background()
+    }
+}
+
+#[cfg(all(feature = "agent-host", target_os = "macos"))]
+impl Drop for BackgroundIndexHold {
+    fn drop(&mut self) {
+        if let Some(owner) = self.0.take() {
+            if let Err(error) = owner.release_background() {
+                eprintln!("[local index] release transfer hold: {error}");
+            }
+        }
+    }
+}
+
 impl LivePrs {
     #[cfg(any(feature = "agent-host", test))]
     pub fn new(
@@ -451,7 +472,7 @@ impl LivePrs {
             self.client.clone(),
         );
         next.catalog_source = self.catalog_source.clone();
-        // The retired poller has joined and released background admission.
+        // The retired poller has joined and released its own registration.
         // Keep the committed-task observer and its event sources across the
         // root switch so the executor does not reindex every task in the hold.
         next.task_inputs = self.task_inputs.clone();
@@ -460,6 +481,20 @@ impl LivePrs {
         next.wake = self.wake.clone();
         next.worker_wake = self.worker_wake.clone();
         next
+    }
+
+    /// Keep the chat index alive while replacing the PR poller. This counts
+    /// as a consumer without adding another set of watch inputs.
+    #[cfg(all(feature = "agent-host", target_os = "macos"))]
+    pub fn hold_background_index(&self) -> Result<Option<BackgroundIndexHold>, String> {
+        self.home
+            .as_ref()
+            .map(|home| {
+                let owner = crate::find::shared_local_index(home);
+                owner.retain_background()?;
+                Ok(BackgroundIndexHold(Some(owner)))
+            })
+            .transpose()
     }
 
     fn committed_tasks(&self) -> Option<(u64, Arc<crate::tasks::TaskStore>)> {

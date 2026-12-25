@@ -30,11 +30,20 @@ impl AgentTaskHost {
     }
 
     pub(crate) async fn activate_work(
+        self: &Arc<Self>,
+        host: Arc<Stage4Host>,
+        source: DesktopSource,
+    ) -> Result<HandoffReceipt, HandoffError> {
+        let owner = self.clone();
+        self.run_transfer(async move { owner.move_work(host, source).await })
+            .await
+    }
+
+    async fn move_work(
         &self,
         host: Arc<Stage4Host>,
         source: DesktopSource,
     ) -> Result<HandoffReceipt, HandoffError> {
-        let _transfer = self.transfer.lock().await;
         let agent = host.root().to_owned();
         if self.prs().root == agent {
             let host = host.clone();
@@ -66,6 +75,12 @@ impl AgentTaskHost {
             .map_err(writer_error)??;
         let _pr_commands = self.pr_commands.write().await;
         let previous = self.prs();
+        {
+            let mut hold = self.pr_index_hold.lock().unwrap();
+            if hold.is_none() {
+                *hold = previous.hold_background_index().map_err(HandoffError::Io)?;
+            }
+        }
         if let Err(error) = self.stop_prs().await {
             let mut exec = self.executor.lock().await;
             self.install_pr_root(&mut exec, &previous, previous.root.clone());
@@ -98,12 +113,16 @@ impl AgentTaskHost {
             Err(error) => {
                 let check = agent.clone();
                 let source = source.clone();
-                match host
-                    .jobs()
-                    .run(move || work::active(&check, "rfl", &source))
-                    .await
-                    .map_err(writer_error)?
-                {
+                // The writer may have refused the activation (its queue is
+                // bounded). Check the receipt independently of that queue.
+                let checked =
+                    tokio::task::spawn_blocking(move || work::active(&check, "rfl", &source))
+                        .await
+                        .map_err(|error| {
+                            HandoffError::Io(format!("Read Stage 6 commit receipt: {error}"))
+                        })
+                        .and_then(|result| result);
+                match checked {
                     Ok(Some(active)) => active,
                     Ok(None) => {
                         self.install_pr_root(&mut exec, &previous, previous.root.clone());
@@ -154,12 +173,40 @@ impl AgentTaskHost {
     }
 
     pub(crate) async fn activate_browser(
+        self: &Arc<Self>,
+        host: Arc<Stage4Host>,
+        source: DesktopSource,
+    ) -> Result<HandoffReceipt, HandoffError> {
+        let owner = self.clone();
+        self.run_transfer(async move { owner.move_browser(host, source).await })
+            .await
+    }
+
+    async fn run_transfer(
+        &self,
+        operation: impl std::future::Future<Output = Result<HandoffReceipt, HandoffError>>
+            + Send
+            + 'static,
+    ) -> Result<HandoffReceipt, HandoffError> {
+        let transfer = self.transfer.clone().lock_owned().await;
+        if self.stopped.is_cancelled() {
+            return Err(work::bad("The task owner is stopping"));
+        }
+        // Shutdown and retries wait for this task even if the RPC goes away.
+        tokio::spawn(async move {
+            let _transfer = transfer;
+            operation.await
+        })
+        .await
+        .map_err(|error| HandoffError::Io(format!("Join Stage 6 transfer: {error}")))?
+    }
+
+    async fn move_browser(
         &self,
         host: Arc<Stage4Host>,
         source: DesktopSource,
     ) -> Result<HandoffReceipt, HandoffError> {
         use gitterm_core::loopback::{ListenerBind, ListenerReservation};
-        let _transfer = self.transfer.lock().await;
         let agent = host.root().to_owned();
         let checking = host.clone();
         let checked_source = source.clone();
@@ -169,7 +216,8 @@ impl AgentTaskHost {
             .await
             .map_err(writer_error)??;
         if let Some(receipt) = active.as_ref() {
-            if self.browser.read().unwrap().is_some() {
+            if *self.browser_root.read().unwrap() == agent && self.browser.read().unwrap().is_some()
+            {
                 return Ok(receipt.clone());
             }
         }
@@ -253,3 +301,6 @@ impl AgentTaskHost {
 fn writer_error(error: crate::agentd::stage4::writer::WriterError) -> HandoffError {
     HandoffError::Io(format!("Stage 6 state writer: {error}"))
 }
+
+#[cfg(test)]
+mod tests;

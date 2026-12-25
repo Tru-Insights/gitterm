@@ -332,13 +332,23 @@ pub struct AgentTaskHost {
     #[cfg(target_os = "macos")]
     browser_restart: BrowserRestart,
     #[cfg(target_os = "macos")]
-    transfer: tokio::sync::Mutex<()>,
+    transfer: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(target_os = "macos")]
+    pr_index_hold: Mutex<Option<gitterm_core::work::pr_watch::BackgroundIndexHold>>,
     stopped: tokio_util::sync::CancellationToken,
 }
 
 struct PrRuntime {
     cancel: tokio_util::sync::CancellationToken,
     job: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+fn pr_home() -> Option<PathBuf> {
+    if cfg!(test) {
+        None
+    } else {
+        dirs::home_dir()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -361,10 +371,26 @@ impl AgentTaskHost {
         #[cfg(target_os = "macos")]
         {
             let (work, browser) = super::stage6::startup_roots(root, agent_root)?;
-            Self::start_with_roots(root, agent_root, &work, &browser, sessions, local, None)
+            Self::start_with_roots(
+                root,
+                agent_root,
+                (&work, &browser),
+                sessions,
+                local,
+                None,
+                pr_home(),
+            )
         }
         #[cfg(not(target_os = "macos"))]
-        Self::start_with_roots(root, agent_root, root, root, sessions, local, None)
+        Self::start_with_roots(
+            root,
+            agent_root,
+            (root, root),
+            sessions,
+            local,
+            None,
+            pr_home(),
+        )
     }
 
     #[cfg(unix)]
@@ -378,22 +404,22 @@ impl AgentTaskHost {
         Self::start_with_roots(
             desktop_root,
             agent_root,
-            agent_root,
-            agent_root,
+            (agent_root, agent_root),
             sessions,
             local,
             Some(services),
+            None,
         )
     }
 
     fn start_with_roots(
         root: &Path,
         agent_root: &Path,
-        work_root: &Path,
-        browser_root: &Path,
+        (work_root, browser_root): (&Path, &Path),
         sessions: Arc<SessionManager>,
         local: &Arc<LocalHost>,
         preview_services: Option<ServiceContext>,
+        pr_home: Option<PathBuf>,
     ) -> Result<Arc<Self>, TaskHostStartError> {
         let preview = preview_services.is_some();
         #[cfg(target_os = "macos")]
@@ -561,10 +587,6 @@ impl AgentTaskHost {
         #[cfg(test)]
         let pr_client: gitterm_core::work::pr_watch::ClientFactory =
             Arc::new(|| Err("PR client not supplied by test".into()));
-        #[cfg(not(test))]
-        let pr_home = dirs::home_dir();
-        #[cfg(test)]
-        let pr_home = None;
         #[cfg(target_os = "macos")]
         let local_services = services.clone();
         let prs = gitterm_core::work::pr_watch::LivePrs::new(
@@ -675,7 +697,9 @@ impl AgentTaskHost {
                 ready: browser_ready,
             },
             #[cfg(target_os = "macos")]
-            transfer: tokio::sync::Mutex::new(()),
+            transfer: Arc::default(),
+            #[cfg(target_os = "macos")]
+            pr_index_hold: Mutex::new(None),
             stopped: tokio_util::sync::CancellationToken::new(),
         });
         owner.publish(&owner.executor.try_lock().expect("new executor"));
@@ -852,6 +876,7 @@ impl AgentTaskHost {
         if !preview {
             owner.launch_prs(prs, root.to_path_buf());
         }
+        local.install_task_owner(&owner);
         owner.runtime.lock().unwrap().extend([driver, mcp]);
         if let Some(notice) = recovery_notice {
             local.set_task_recovery_notice(notice);
@@ -1235,6 +1260,19 @@ impl AgentTaskHost {
         }
         if let Err(error) = self.stop_prs().await {
             runtime_errors.push(error);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let hold = self.pr_index_hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                if let Err(error) = tokio::task::spawn_blocking(move || hold.release())
+                    .await
+                    .map_err(|error| format!("Join chat index shutdown: {error}"))
+                    .and_then(|result| result)
+                {
+                    runtime_errors.push(error);
+                }
+            }
         }
         let browser = self.browser.write().unwrap().take();
         if let Some(browser) = browser {
@@ -1690,10 +1728,10 @@ mod tests {
         let owner = AgentTaskHost::start_with_roots(
             desktop.path(),
             lease.path(),
-            work.path(),
-            browser.path(),
+            (work.path(), browser.path()),
             Arc::new(SessionManager::default()),
             &local,
+            None,
             None,
         )
         .unwrap();
