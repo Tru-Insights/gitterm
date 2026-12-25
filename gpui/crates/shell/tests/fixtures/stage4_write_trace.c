@@ -6,10 +6,12 @@
 #include <execinfo.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -20,8 +22,10 @@
     }
 
 static const char *const root_vars[] = {
-    "GITTERM_V6_CONFIG_DIR", "GITTERM_V6_AGENT_CONFIG_DIR", "GITTERM_GPUI_CONFIG_DIR"
+    "GITTERM_V6_CONFIG_DIR", "GITTERM_V6_AGENT_CONFIG_DIR", "GITTERM_GPUI_CONFIG_DIR", "HOME"
 };
+
+static int cold_live(void);
 
 __attribute__((constructor))
 static void ready(void) {
@@ -41,6 +45,8 @@ static void trace(const char *operation, int dir, const char *path) {
         path = absolute;
     }
     for (size_t root_index = 0; root_index < sizeof(root_vars) / sizeof(root_vars[0]); root_index++) {
+        if (strcmp(root_vars[root_index], "HOME") == 0 && !cold_live())
+            continue;
         const char *root = getenv(root_vars[root_index]);
         if (!root)
             continue;
@@ -165,3 +171,64 @@ static int audit_symlink(const char *target, const char *dst) {
     return symlink(target, dst);
 }
 INTERPOSE(audit_symlink, symlink);
+
+// Trap these attempts in the cold Live child before any socket allocation
+// or process launch can escape the fixture.
+static int cold_live(void) {
+    const char *scenario = getenv("GITTERM_STAGE4_AUDIT_CHILD");
+    return scenario && strncmp(scenario, "cold-live", sizeof("cold-live") - 1) == 0;
+}
+
+static void effect(const char *kind, const char *detail) {
+    char record[PATH_MAX + 64];
+    int length = snprintf(record, sizeof(record), "stage4-effect\t%s\t%s\n", kind, detail);
+    if (length < 0 || (size_t)length >= sizeof(record)
+        || write(STDERR_FILENO, record, (size_t)length) != length)
+        _exit(125);
+}
+
+static int audit_bind(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (cold_live() && (addr->sa_family == AF_INET || addr->sa_family == AF_INET6)) {
+        effect("bind", "Internet socket");
+        errno = EPERM;
+        return -1;
+    }
+    return bind(fd, addr, len);
+}
+INTERPOSE(audit_bind, bind);
+
+static int audit_listen(int fd, int backlog) {
+    if (cold_live()) {
+        effect("listen", "socket");
+        errno = EPERM;
+        return -1;
+    }
+    return listen(fd, backlog);
+}
+INTERPOSE(audit_listen, listen);
+
+#define SPAWN(replace, original)                                               \
+    static int replace(pid_t *pid, const char *path,                            \
+                       const posix_spawn_file_actions_t *actions,              \
+                       const posix_spawnattr_t *attrs,                         \
+                       char *const argv[], char *const env[]) {                \
+        if (cold_live()) {                                                     \
+            effect("spawn", path);                                             \
+            return EPERM;                                                      \
+        }                                                                      \
+        return original(pid, path, actions, attrs, argv, env);                  \
+    }                                                                          \
+    INTERPOSE(replace, original)
+
+SPAWN(audit_spawn, posix_spawn);
+SPAWN(audit_spawnp, posix_spawnp);
+
+static int audit_execve(const char *path, char *const argv[], char *const env[]) {
+    if (cold_live()) {
+        effect("spawn", path);
+        errno = EPERM;
+        return -1;
+    }
+    return execve(path, argv, env);
+}
+INTERPOSE(audit_execve, execve);

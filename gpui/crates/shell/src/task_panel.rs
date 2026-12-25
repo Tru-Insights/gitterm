@@ -2027,6 +2027,7 @@ pub(crate) fn rail_view(
     let filter = state.filter;
     let store = host(cx).and_then(|host| host.store().as_ref());
     let model = store.map(|store| state.rail_projection(store, &inputs));
+    let offline = crate::task_host::actions_offline(cx);
     let mut content = div()
         .id("task-rail")
         .debug_selector(|| "task-rail".into())
@@ -2037,7 +2038,18 @@ pub(crate) fn rail_view(
         .py(px(10.))
         .size_full()
         .overflow_y_scroll()
-        .text_size(px(12.));
+        .text_size(px(12.))
+        .when(offline && store.is_some(), |rail| {
+            rail.child(
+                div()
+                    .debug_selector(|| "task-state-stale".into())
+                    .text_color(rgb(p.muted))
+                    .child(format!(
+                        "Task state is stale. {}",
+                        crate::task_host::RECONNECT_AGENT
+                    )),
+            )
+        });
 
     let new_task = {
         let (panel, inputs) = (panel.clone(), inputs.clone());

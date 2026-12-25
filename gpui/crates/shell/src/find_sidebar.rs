@@ -971,7 +971,8 @@ impl FindSidebar {
         let p = Palette::current(cx);
         let selector = id.clone();
         if id == "find-backfill" || id.starts_with("find-widen-") {
-            let disabled = id == "find-backfill" && self.facts.indexing_older;
+            let disabled = id == "find-backfill"
+                && (self.facts.indexing_older || crate::task_host::actions_offline(cx));
             return row_button(id, cx)
                 .debug_selector({
                     let selector = selector.clone();
@@ -989,6 +990,7 @@ impl FindSidebar {
                         })
                         .child(control.label.clone()),
                 )
+                .when(disabled, |row| row.opacity(0.6))
                 .when(!disabled, |row| {
                     row.on_click(cx.listener(move |_, _, _, cx| {
                         cx.stop_propagation();
@@ -1444,13 +1446,18 @@ impl Render for FindSidebar {
                     cx,
                 ),
             );
-            if let Some(note) = &self.facts.indexing_note {
+            let note = if crate::task_host::actions_offline(cx) {
+                Some(crate::task_host::RECONNECT_AGENT)
+            } else {
+                self.facts.indexing_note.as_deref()
+            };
+            if let Some(note) = note {
                 list = list.child(
                     div()
                         .debug_selector(|| "find-backfill-note".into())
                         .text_size(px(secondary))
                         .text_color(rgb(p.muted))
-                        .child(note.clone()),
+                        .child(note.to_owned()),
                 );
             }
         }

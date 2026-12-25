@@ -63,6 +63,36 @@ const DIRECTORIES: &[&str] = &[
     "review-marks",
 ];
 
+const AGENT_FILES: &[&str] = &[
+    "tasks.json",
+    ".task-host.lock",
+    "pr-watch.json",
+    "pr-actions.json",
+    "pr-deliveries.json",
+    "github-accounts.json",
+    "plan-limits.json",
+    "deliveries.json",
+    "pane-deliveries.json",
+    "phones.json",
+    "phone-host.json",
+    "browser.json",
+    "mcp-tokens.json",
+];
+const AGENT_DIRECTORIES: &[&str] = &[
+    "task-briefs",
+    "worktrees",
+    "delegations",
+    "chat-meta",
+    "worker-pr-scans",
+    "merge-plans",
+    "browser-profile",
+    "recordings",
+    "task-recordings",
+    "stage6-staging",
+    "stage6-archive",
+    "stage6-recovery",
+];
+
 struct Roots {
     home: PathBuf,
     desktop: PathBuf,
@@ -101,7 +131,7 @@ impl Roots {
     }
 
     fn scoped_path<'a>(&self, path: &'a Path) -> Option<(&Path, &'a Path)> {
-        [&self.desktop, &self.agent, &self.gpui]
+        [&self.desktop, &self.agent, &self.gpui, &self.home]
             .into_iter()
             .find_map(|root| {
                 path.strip_prefix(root)
@@ -149,7 +179,7 @@ struct Trace {
     outbox_publications: usize,
 }
 
-fn inspect(roots: &Roots, stderr: &str) -> Trace {
+fn inspect(roots: &Roots, stderr: &str, cold: bool) -> Trace {
     let mut phase = "before startup";
     let mut trace = Trace {
         violations: Vec::new(),
@@ -164,6 +194,9 @@ fn inspect(roots: &Roots, stderr: &str) -> Trace {
         if let Some(next) = line.strip_prefix("stage4-phase\t") {
             phase = next;
         }
+        if cold && let Some(effect) = line.strip_prefix("stage4-effect\t") {
+            trace.violations.push(format!("{phase}: {effect}"));
+        }
         let Some(event) = line.strip_prefix("stage4-fs\t") else {
             continue;
         };
@@ -175,7 +208,13 @@ fn inspect(roots: &Roots, stderr: &str) -> Trace {
         let (root, relative) = roots
             .scoped_path(path)
             .expect("event under an isolated root");
-        if !stage4_path(relative) {
+        let agent_owned = cold
+            && relative.iter().any(|part| {
+                let name = part.to_str().expect("UTF-8 path in audit fixture");
+                AGENT_FILES.iter().any(|file| matches_file(name, file))
+                    || AGENT_DIRECTORIES.contains(&name)
+            });
+        if !agent_owned && !stage4_path(relative) {
             continue;
         }
         let outbox = root == roots.gpui
@@ -200,8 +239,10 @@ fn inspect(roots: &Roots, stderr: &str) -> Trace {
 }
 
 fn run_audit(scenario: &str) -> Trace {
-    let temporary = tempfile::tempdir_in("/private/tmp").unwrap();
-    let root = temporary.path();
+    let cold = scenario.starts_with("cold-live");
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let root = root.as_path();
     let roots = Roots::new(root);
     for dir in [&roots.home, &roots.desktop, &roots.gpui, &roots.checkout] {
         fs::create_dir(dir).unwrap();
@@ -219,10 +260,21 @@ fn run_audit(scenario: &str) -> Trace {
         .unwrap(),
     )
     .unwrap();
-    let agent_binary = std::env::var_os("GITTERM_V6_FIXTURE_AGENT")
-        .map(PathBuf::from)
-        .expect("GITTERM_V6_FIXTURE_AGENT must point to this checkout's built agent");
-    assert!(agent_binary.is_absolute() && agent_binary.is_file());
+    let agent_binary = (!cold).then(|| {
+        let binary = std::env::var_os("GITTERM_V6_FIXTURE_AGENT")
+            .map(PathBuf::from)
+            .expect("GITTERM_V6_FIXTURE_AGENT must point to this checkout's built agent");
+        assert!(binary.is_absolute() && binary.is_file());
+        binary
+    });
+    if cold {
+        fs::create_dir_all(&roots.agent).unwrap();
+        fs::write(
+            roots.agent.join("config.json"),
+            br#"{"bind_addr":"127.0.0.1:1"}"#,
+        )
+        .unwrap();
+    }
     // Keep the Stage 4 services off while the fixture still serves its
     // catalog and device identity, as on a pre-Stage-4 agent.
     let _disable_stage4 = (scenario == "outdated").then(|| {
@@ -231,30 +283,35 @@ fn run_audit(scenario: &str) -> Trace {
     });
     let dylib = root.join("write-trace.dylib");
     build_library(root, &dylib, "stage4_write_trace.c", &[]);
-    build_library(
-        root,
-        &root.join(chat::agent_fixture::STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
-        "stage4_agent_isolation.c",
-        &[
-            "-Wno-deprecated-declarations",
-            "-framework",
-            "CoreFoundation",
-            "-framework",
-            "Security",
-        ],
-    );
+    if !cold {
+        build_library(
+            root,
+            &root.join(chat::agent_fixture::STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+            "stage4_agent_isolation.c",
+            &[
+                "-Wno-deprecated-declarations",
+                "-framework",
+                "CoreFoundation",
+                "-framework",
+                "Security",
+            ],
+        );
+    }
 
     // Both the phase markers and syscall events use one stream. A file keeps
     // the traced process from blocking when a mutation produces many frames.
     let output = root.join("trace.log");
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.env_clear();
+    if let Some(binary) = agent_binary {
+        command.env("GITTERM_V6_FIXTURE_AGENT", binary);
+    }
+    let mut child = command
         .args(["--exact", CHILD, "--ignored", "--nocapture"])
         .current_dir(root)
-        .env_clear()
         .envs(roots.environment())
         .env("TMPDIR", root)
         .env("PATH", "/usr/bin:/bin")
-        .env("GITTERM_V6_FIXTURE_AGENT", agent_binary)
         .env("DYLD_INSERT_LIBRARIES", dylib)
         .env(CHILD_MODE, scenario)
         .stderr(Stdio::from(fs::File::create(&output).unwrap()))
@@ -277,7 +334,7 @@ fn run_audit(scenario: &str) -> Trace {
         std::thread::sleep(Duration::from_millis(20));
     };
     let stderr = fs::read_to_string(output).unwrap();
-    let trace = inspect(&roots, &stderr);
+    let trace = inspect(&roots, &stderr, cold);
     assert!(
         status.success() && stderr.contains("stage4-phase\tfinished\n"),
         "audit child {status}:\n{stderr}\nviolations:\n{}",
@@ -310,7 +367,7 @@ fn build_library(root: &Path, dylib: &Path, source: &str, flags: &[&str]) {
 fn assert_clean(trace: &Trace) {
     assert!(
         trace.violations.is_empty(),
-        "Stage 4 client writes:\n{}",
+        "Forbidden GPUI effects:\n{}",
         trace.violations.join("\n")
     );
 }
@@ -341,6 +398,46 @@ fn stage4_trace_client_writes() {
 fn stage4_trace_client_writes_negative_control() {
     assert_clean(&run_audit("restore-settings-writer"));
 }
+
+#[test]
+fn stage6_cold_live_has_no_agent_effects() {
+    assert_clean(&run_audit("cold-live"));
+    let negative = run_audit("cold-live-restore-effects");
+    for expected in [
+        "bind\tInternet socket",
+        "listen\tsocket",
+        "spawn\t/bin/true",
+    ] {
+        assert!(
+            negative
+                .violations
+                .iter()
+                .any(|line| line.contains(expected)),
+            "missing {expected:?} in {:?}",
+            negative.violations,
+        );
+    }
+    for path in COLD_LIVE_PLANTED {
+        let destination = format!("/desktop/{path}\n");
+        assert!(
+            negative.violations.iter().any(|line| {
+                line.starts_with("cold Live startup: rename-to ") && line.contains(&destination)
+            }),
+            "missed the restored writer for {path}: {:?}",
+            negative.violations
+        );
+    }
+}
+
+const COLD_LIVE_PLANTED: &[&str] = &[
+    "tasks.json",
+    "pr-watch.json",
+    "chat-meta/claude-fixture.json",
+    "plan-limits.json",
+    "deliveries.json",
+    "recordings/fixture.mp4",
+    "phones.json",
+];
 
 fn phase(label: &str) {
     eprintln!("stage4-phase\t{label}");
@@ -412,9 +509,18 @@ fn stage4_trace_child() {
     let scenario = std::env::var(CHILD_MODE).expect("launch with the Stage 4 write tracer");
     assert!(matches!(
         scenario.as_str(),
-        "audit" | "outdated" | "restore-settings-writer"
+        "audit"
+            | "outdated"
+            | "restore-settings-writer"
+            | "cold-live"
+            | "cold-live-restore-effects"
     ));
     let roots = Roots::from_child();
+    if scenario.starts_with("cold-live") {
+        cold_live(&roots, scenario.ends_with("restore-effects"));
+        phase("finished");
+        return;
+    }
     let temporary = std::env::current_dir().unwrap();
     let fixture =
         AgentFixture::start_for_stage4_audit(&roots.home, &roots.desktop, &temporary, &roots.gpui);
@@ -589,6 +695,64 @@ fn stage4_trace_child() {
     assert_eq!(mode & 0o777, 0o600);
 
     phase("finished");
+}
+
+fn cold_live(roots: &Roots, negative: bool) {
+    phase("cold Live startup");
+    let (mode, _) = live::launch_mode(&mut vec!["--live".into()]).unwrap();
+    assert_eq!(mode, launch::LaunchMode::Live);
+    let source = live::selected_root().unwrap();
+    assert_eq!(source, roots.desktop);
+    assert!(live_catalog_startup::floor_refusal(&roots.agent).is_none());
+    let cx = TestAppContext::single();
+    cx.background_executor.allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        start_from_catalog(
+            source,
+            true,
+            |_, _| panic!("cold Live unexpectedly mounted a shell"),
+            cx,
+        );
+    });
+    wait_for("cold Live waiting window", || {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let windows = cx.windows();
+            windows.len() == 1
+                && windows[0]
+                    .downcast::<live_catalog_startup::MovingWorkspaces>()
+                    .is_some()
+        })
+    });
+    if negative {
+        for path in COLD_LIVE_PLANTED {
+            let destination = roots.desktop.join(path);
+            let scratch = destination.with_extension("fixture.tmp");
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            fs::write(&scratch, b"{}").unwrap();
+            fs::rename(scratch, destination).unwrap();
+        }
+        let error = std::net::TcpListener::bind("127.0.0.1:0").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert!(socket >= 0);
+        assert_eq!(unsafe { libc::listen(socket, 1) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(unsafe { libc::close(socket) }, 0);
+        assert_eq!(
+            Command::new("/bin/true")
+                .status()
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+    }
+    phase("cold Live quit");
+    quit(cx);
 }
 
 fn presentation_width(

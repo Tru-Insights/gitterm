@@ -13,7 +13,8 @@ use gitterm_core::{
 };
 use gpui::{
     Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, px, relative, rgb,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, relative,
+    rgb,
 };
 use gpui_component::{ActiveTheme, tooltip::Tooltip};
 
@@ -54,6 +55,7 @@ pub struct UsageInput {
     pub scanning: bool,
     pub error: Option<String>,
     pub pin_saving: bool,
+    pub pin_offline: bool,
     pub pin_error: Option<String>,
     pub limits_unavailable: bool,
     pub plan_limits: PlanLimitsFile,
@@ -71,6 +73,7 @@ impl Default for UsageInput {
             scanning: false,
             error: None,
             pin_saving: false,
+            pin_offline: false,
             pin_error: None,
             limits_unavailable: false,
             plan_limits: PlanLimitsFile::default(),
@@ -110,10 +113,19 @@ impl UsagePage {
     }
 
     fn pin_status(&self) -> Option<&str> {
-        if self.input.pin_saving {
+        if self.input.pin_offline {
+            Some(crate::task_host::RECONNECT_AGENT)
+        } else if self.input.pin_saving {
             Some("Saving routing pin…")
         } else {
             self.input.pin_error.as_deref()
+        }
+    }
+
+    pub(crate) fn set_pin_offline(&mut self, offline: bool, cx: &mut Context<Self>) {
+        if self.input.pin_offline != offline {
+            self.input.pin_offline = offline;
+            cx.notify();
         }
     }
 
@@ -154,22 +166,26 @@ impl UsagePage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = crate::theme::Palette::current(cx);
+        let disabled = matches!(intent, UsageIntent::PinChanged(_))
+            && (self.input.pin_offline || self.input.pin_saving);
         div()
-            .id(id)
+            .id(id.clone())
+            .debug_selector(move || id.clone())
             .px(px(10.))
             .py(px(4.))
             .rounded(px(4.))
             .bg(rgb(if active { p.surface } else { p.base }))
             .text_color(rgb(if active { p.text } else { p.subtext0 }))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.input.pin_saving && matches!(intent, UsageIntent::PinChanged(_)) {
-                    return;
-                }
-                this.select(&intent);
-                cx.emit(intent.clone());
-                cx.notify();
-            }))
+            .when(disabled, |control| control.opacity(0.6))
+            .when(!disabled, |control| {
+                control
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select(&intent);
+                        cx.emit(intent.clone());
+                        cx.notify();
+                    }))
+            })
             .child(label)
     }
 

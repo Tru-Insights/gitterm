@@ -1330,8 +1330,10 @@ fn tru274_w6a_bg101_bottom_browser_caller_is_labelled_and_removed(cx: &mut TestA
         let caller = format!("terminal-{}", pane.session.as_ref().unwrap().tab_id);
         let expected = format!("{} terminal", git.repo.file_name().unwrap().to_string_lossy());
         assert_eq!(s.browser_labels(cx).get(&caller), Some(&expected));
-        s.workspaces[0].panes.remove(&bottom);
+        let removed = s.workspaces[0].panes.remove(&bottom).unwrap();
         assert!(!s.browser_labels(cx).contains_key(&caller));
+        // The next render still has the session and dock entry.
+        s.workspaces[0].panes.insert(bottom, removed);
     });
     host.update(vcx, |host, cx| host.quit(cx));
 }

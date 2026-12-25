@@ -1692,14 +1692,27 @@ mod stage6_incremental {
             "Task progress 99"
         );
 
-        // Independently force discovery and worker admission. An accidental
-        // fallback to the file fails even if it would otherwise hit a read cache.
+        // Force discovery and admission with an owner-size disk image, then
+        // with unreadable bytes to catch fallback even through a read cache.
+        let mut disk = TaskStoreDocument {
+            tasks: (0..824)
+                .map(|n| sample_task(&format!("fixture-{n}")))
+                .collect(),
+            ..Default::default()
+        };
+        disk.extra
+            .insert("fixture_padding".into(), "x".repeat(23_400_000).into());
+        serde_json::to_writer(std::fs::File::create(&path).unwrap(), &disk).unwrap();
+        let verify = || {
+            live.catalog_changed();
+            live.poll_worker_jobs().unwrap();
+            live.refresh_background().unwrap();
+            assert!(!live.read_cache.counts().contains_key(&path));
+            assert_eq!(live.input_gates.lock().unwrap().worker_reads, 0);
+        };
+        verify();
         std::fs::write(&path, "invalid task file").unwrap();
-        live.catalog_changed();
-        live.poll_worker_jobs().unwrap();
-        live.refresh_background().unwrap();
-        assert!(!live.read_cache.counts().contains_key(&path));
-        assert_eq!(live.input_gates.lock().unwrap().worker_reads, 0);
+        verify();
         live.finish().unwrap();
     }
 
@@ -1735,4 +1748,110 @@ mod stage6_incremental {
         assert_eq!(watch.prs.len(), 20);
         assert!(watch.prs.values().all(|pr| pr.snapshot.core.is_some()));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage6_pr_backlog_matches_v6_process_budget() {
+    use super::super::pr_live::{poll_reads, Gh};
+    use std::{os::unix::fs::PermissionsExt as _, process::Command};
+
+    const LOG: &str = "GITTERM_STAGE6_GH_LOG";
+    if let Some(log) = std::env::var_os(LOG) {
+        assert_eq!(prs::OPEN_INTERVAL, Duration::from_secs(120));
+        assert_eq!(prs::PARKED_INTERVAL, Duration::from_secs(600));
+        assert_eq!(prs::PENDING_INTERVAL, Duration::from_secs(30));
+        assert_eq!(prs::POLL_DEADLINE, Duration::from_secs(90));
+        let accounts = (1..=3)
+            .map(|n| (format!("example-{n}"), format!("fixture-{n}")))
+            .collect();
+        let wanted: Vec<_> = (1..=150)
+            .map(|n| {
+                (
+                    PrKey::new(&format!("example-{}/repo", 1 + n % 3), n),
+                    prs::OPEN_INTERVAL,
+                )
+            })
+            .collect();
+        let mut watch = prs::WatchFile::default();
+        let mut gh = Gh::new().unwrap();
+        for round in 1..=7 {
+            let before = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            let start = Instant::now();
+            let (logins, changed) =
+                poll_reads(&mut watch, wanted.clone(), &accounts, &mut gh).unwrap();
+            assert!(changed);
+            assert_eq!(logins.len(), 3);
+            let log = std::fs::read_to_string(&log).unwrap();
+            let calls: Vec<_> = log.lines().skip(before).collect();
+            let reads = calls.iter().filter(|line| line.starts_with("api ")).count();
+            assert_eq!(reads, 25 * 8);
+            assert_eq!(calls.len(), reads + 3 + usize::from(round == 1));
+            let checked = watch
+                .prs
+                .values()
+                .filter(|pr| {
+                    assert!(pr.error.is_none(), "{:?}", pr.error);
+                    pr.checked_at.is_some()
+                })
+                .count();
+            assert_eq!(checked, 150.min(25 * round));
+            if round == 6 {
+                // Make the drained backlog due again without sleeping through
+                // the open-workspace interval. The next round exercises 304s.
+                for pr in watch.prs.values_mut() {
+                    pr.checked_at = Some("2000-01-01T00:00:00Z".into());
+                }
+            }
+            if round == 7 {
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|line| line.contains("If-None-Match: fixture"))
+                        .count(),
+                    reads
+                );
+            }
+            let deferred = if round == 7 { 125 } else { 150 - checked };
+            eprintln!(
+                "Stage 6 backlog round {round}: {} gh processes, {deferred} deferred, {:.3}s",
+                calls.len(),
+                start.elapsed().as_secs_f64()
+            );
+        }
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let gh = root.path().join("gh");
+    std::fs::write(&gh, include_str!("../../../../tests/fixtures/stage6-gh.sh")).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            concat!(
+                module_path!(),
+                "::stage6_pr_backlog_matches_v6_process_budget"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", root.path())
+        .env(LOG, root.path().join("gh.log"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("Stage 6 backlog round 7"),
+        "{stdout}\n{stderr}"
+    );
+    eprintln!("{stderr}");
 }

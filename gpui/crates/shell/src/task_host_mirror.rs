@@ -159,7 +159,18 @@ pub(super) fn startup_failure(cause: &str) -> Option<String> {
 }
 
 fn disconnect_notice(cause: &str) -> String {
-    format!("Agent disconnected ({cause}); tasks are read-only until it reconnects")
+    format!(
+        "Agent disconnected ({cause}). Task state is stale. Start or reconnect the GitTerm agent."
+    )
+}
+
+pub(crate) const RECONNECT_AGENT: &str = "Start or reconnect the GitTerm agent.";
+
+pub(crate) fn actions_offline(cx: &App) -> bool {
+    cx.try_global::<GpuiTaskHost>().is_some_and(|host| {
+        let host = host.0.read(cx);
+        host.is_live() && (host.mirror.is_none() || host.is_shut_down() || !host.agent.linked())
+    })
 }
 
 impl TaskHostOwner {
@@ -186,7 +197,11 @@ impl TaskHostOwner {
     }
     pub(crate) fn mirror_link(&self) -> Result<Arc<dyn LocalAgentLink>, String> {
         if self.is_shut_down() || !self.agent.linked() {
-            return Err("Agent task connection is unavailable".into());
+            return Err(if self.is_live() {
+                RECONNECT_AGENT.into()
+            } else {
+                "Agent task connection is unavailable".into()
+            });
         }
         self.mirror
             .as_ref()

@@ -102,6 +102,9 @@ impl Chrome {
     }
     pub(super) fn invalidate_task_rail(&self, cx: &mut App) {
         self.task_input.borrow_mut().take();
+        self.redraw_task_rail(cx);
+    }
+    pub(super) fn redraw_task_rail(&self, cx: &mut App) {
         if self.task_rail_visible.get() {
             self.task_rail.update(cx, |_, cx| cx.notify());
         }
