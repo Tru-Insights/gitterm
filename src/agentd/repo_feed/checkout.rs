@@ -27,6 +27,8 @@ use pb::{
 
 const DEMAND_INTERVAL: Duration = Duration::from_millis(100);
 const WORKTREE_INTERVAL: Duration = Duration::from_secs(15);
+// This catches hung Git processes, not slow but legitimate checkout runs.
+const REPO_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const HISTORY_LIMIT: usize = 256;
 
 pub(in crate::agentd) struct Feeds {
@@ -207,7 +209,7 @@ impl Feeds {
         Self {
             epoch: uuid::Uuid::new_v4().to_string(),
             serial: AtomicU64::new(0),
-            git: wire::Git::default(),
+            git: wire::Git::with_timeout(REPO_GIT_TIMEOUT),
             registry: Mutex::default(),
             branches: super::branches::BranchFeeds::default(),
             #[cfg(test)]
@@ -592,7 +594,7 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
             (focused > 0, pending_at, state.snapshot.clone())
         };
         let status_due = status_schedule(&mut reducer, focused, &feed.root, now);
-        if previous.is_none() || matches!(status_due, Some(StatusCommand::CollectStatus { .. })) {
+        if matches!(status_due, Some(StatusCommand::CollectStatus { .. })) {
             let root = feed.root.clone();
             let git = registry.git.clone();
             #[cfg(test)]
@@ -600,11 +602,15 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
             let was_non_repo = previous
                 .as_ref()
                 .is_some_and(|prev| !prev.status.is_git_repo);
+            let retry_reducer = reducer.clone();
             let result = tokio::task::spawn_blocking(move || {
                 if root.canonicalize().ok().as_deref() != Some(root.as_path()) {
-                    return Err(format!("Repo checkout moved: {}", root.display()));
+                    return Err((true, format!("Repo checkout moved: {}", root.display())));
                 }
-                let status = git.checkout_status(&root)?;
+                let status = match git.checkout_status(&root) {
+                    Ok(status) => status,
+                    Err(error) => return Err((false, error)),
+                };
                 reducer.reduce(
                     StatusEvent::Completed(GitStatusSnapshot {
                         tab_id: 0,
@@ -631,23 +637,31 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
                 Ok((reducer, status, non_repo, delta))
             })
             .await
-            .map_err(|error| format!("Repo status worker: {error}"))
-            .flatten();
+            .map_err(|error| (false, format!("Repo status worker: {error}")))
+            .and_then(|result| result);
             let (updated, status, non_repo, delta) = match result {
                 Ok(result) => result,
-                Err(error) => {
-                    eprintln!("[agent] {error}");
-                    let mut state = registry.registry.lock().unwrap();
-                    state.feeds.remove(&feed.root);
-                    let feed_state = feed.state.lock().unwrap();
-                    if let Some(sweep) = &feed_state.sweep {
-                        sweep.cancel();
+                Err((moved, error)) => {
+                    eprintln!("[agent] Repo status for {}: {error}", feed.root.display());
+                    if moved {
+                        let mut state = registry.registry.lock().unwrap();
+                        state.feeds.remove(&feed.root);
+                        let feed_state = feed.state.lock().unwrap();
+                        if let Some(sweep) = &feed_state.sweep {
+                            sweep.cancel();
+                        }
+                        for viewer in feed_state.viewers.keys() {
+                            state.streams.remove(viewer);
+                        }
+                        feed.published.send_replace(u64::MAX);
+                        break;
                     }
-                    for viewer in feed_state.viewers.keys() {
-                        state.streams.remove(viewer);
-                    }
-                    feed.published.send_replace(u64::MAX);
-                    break;
+                    reducer = retry_reducer;
+                    reducer.reduce(
+                        StatusEvent::DiscardCompletion { clear_hash: false },
+                        Instant::now().into_std(),
+                    );
+                    continue;
                 }
             };
             reducer = updated;
@@ -665,9 +679,8 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
             continue;
         }
 
-        let worktrees_at = {
+        let worktrees_at = if let Some(previous) = previous.as_ref() {
             let mut state = feed.state.lock().unwrap();
-            let previous = previous.expect("status has been collected");
             if state.worktrees == 0 {
                 worktrees_collected = None;
             }
@@ -682,22 +695,29 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
                     state.force_worktrees = false;
                     let root = feed.root.clone();
                     let git = registry.git.clone();
+                    let previous = previous.clone();
                     sweeps.spawn_blocking(move || {
-                        let rows = wire::collect_worktrees(
+                        let Some(rows) = wire::collect_worktrees(
                             &git,
                             &root,
                             &previous.status,
+                            previous.worktrees.as_deref(),
                             &stop,
                             |path| access.allows(path),
-                        )?;
+                        )?
+                        else {
+                            return Ok::<_, String>(None);
+                        };
                         let delta = wire::worktree_delta(previous.worktrees.as_deref(), &rows);
-                        Some((rows, access, delta))
+                        Ok(Some((rows, access, delta)))
                     });
                     None
                 } else {
                     Some(due)
                 }
             }
+        } else {
+            None
         };
         let status_at = match status_due {
             Some(StatusCommand::SchedulePoll { after }) => Some(now + after),
@@ -721,14 +741,15 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
                 }
                 worktrees_collected = Some(Instant::now());
                 match result {
-                    Ok(Some((rows, access, delta))) => feed.publish(
+                    Ok(Ok(Some((rows, access, delta)))) => feed.publish(
                         &registry,
                         None,
                         Some((rows, access)),
                         RepoCheckoutDelta { status: None, worktrees: delta },
                     ),
-                    Ok(None) => {},
-                    Err(error) => eprintln!("[agent] Repo worktree worker: {error}"),
+                    Ok(Ok(None)) => {},
+                    Ok(Err(error)) => eprintln!("[agent] Repo worktree sweep for {}: {error}", feed.root.display()),
+                    Err(error) => eprintln!("[agent] Repo worktree worker for {}: {error}", feed.root.display()),
                 }
             }
         }

@@ -187,6 +187,16 @@ async fn event(feed: &mut tonic::Streaming<pb::RepoCheckoutEvent>) -> pb::RepoCh
         .unwrap()
 }
 
+async fn recovery_event(
+    feed: &mut tonic::Streaming<pb::RepoCheckoutEvent>,
+) -> pb::RepoCheckoutEvent {
+    timeout(Duration::from_secs(30), feed.message())
+        .await
+        .expect("the next normal status poll should recover")
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn repo_feed_shared_by_two_clients() {
     let mut test = Fixture::new().await;
@@ -237,7 +247,8 @@ exec /usr/bin/git "$@"
     let mut feed = fixture
         .watch_fields(&[pb::RepoField::Status, pb::RepoField::Worktrees])
         .await;
-    let first = snapshot(event(&mut feed).await);
+    let first_event = event(&mut feed).await;
+    let first = snapshot(first_event);
     let status = first.status.unwrap();
     assert!(!status.is_git_repo);
     assert_eq!(status.root, fixture.checkout.to_string_lossy());
@@ -333,7 +344,7 @@ async fn repo_feed_kills_hung_git_and_allows_reconnect() {
         false,
         Some((
             r#"#!/bin/sh
-if [ ! -f "${0%/*}/recover" ]; then
+if [ -f "${0%/*}/hang" ]; then
     echo $$ > "${0%/*}/pid"
     exec /bin/sleep 30
 fi
@@ -343,13 +354,57 @@ exec /usr/bin/git "$@"
         )),
     )
     .await;
-    let mut feed = fixture.watch().await;
-    let error = timeout(Duration::from_secs(3), feed.message())
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::Unavailable);
     let bin = fixture._temp.path().join("bin");
+    std::fs::write(bin.join("hang"), "").unwrap();
+    let mut feed = fixture.watch().await;
+    until(|| bin.join("pid").exists()).await;
+    let pid = std::fs::read_to_string(bin.join("pid")).unwrap();
+    until(|| {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&output.stdout);
+        !output.status.success() || state.trim().is_empty() || state.trim().starts_with('Z')
+    })
+    .await;
+    std::fs::remove_file(bin.join("hang")).unwrap();
+    assert!(
+        snapshot(recovery_event(&mut feed).await)
+            .status
+            .unwrap()
+            .is_git_repo
+    );
+}
+
+#[tokio::test]
+async fn repo_feed_status_failure_keeps_snapshot_and_recovers() {
+    let mut fixture = Fixture::setup(
+        false,
+        Some((
+            r#"#!/bin/sh
+if [ -f "${0%/*}/hang" ]; then
+    echo $$ > "${0%/*}/pid"
+    exec /bin/sleep 30
+fi
+exec /usr/bin/git "$@"
+"#,
+            Duration::from_millis(400),
+        )),
+    )
+    .await;
+    let bin = fixture._temp.path().join("bin");
+    let mut feed = fixture.watch().await;
+    let initial_event = event(&mut feed).await;
+    let stream_id = initial_event.stream_id.clone();
+    let initial = snapshot(initial_event);
+    std::fs::write(fixture.checkout.join("recovered.txt"), "change").unwrap();
+    std::fs::write(bin.join("hang"), "").unwrap();
+    fixture.wake(stream_id).await;
+    until(|| bin.join("pid").exists()).await;
+    let mut observer = fixture.watch().await;
+    let held = snapshot(event(&mut observer).await);
+    assert_eq!(held.status, initial.status);
     let pid = std::fs::read_to_string(bin.join("pid")).unwrap();
     until(|| {
         !std::process::Command::new("/bin/kill")
@@ -360,14 +415,94 @@ exec /usr/bin/git "$@"
             .success()
     })
     .await;
-    std::fs::write(bin.join("recover"), "").unwrap();
-    let mut retry = fixture.watch().await;
-    assert!(
-        snapshot(event(&mut retry).await)
-            .status
+    std::fs::remove_file(bin.join("hang")).unwrap();
+    let update = recovery_event(&mut feed).await;
+    assert!(matches!(
+        update.update,
+        Some(pb::repo_checkout_event::Update::Delta(_))
+    ));
+}
+
+#[tokio::test]
+async fn repo_feed_deleted_checkout_ends_stream() {
+    let mut fixture = Fixture::new().await;
+    let mut feed = fixture.watch().await;
+    let snapshot = event(&mut feed).await;
+    std::fs::remove_dir_all(&fixture.checkout).unwrap();
+    fixture.wake(snapshot.stream_id).await;
+    let error = timeout(Duration::from_secs(3), feed.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test]
+async fn repo_feed_sweep_timeout_keeps_previous_row_values() {
+    let mut fixture = Fixture::setup(
+        false,
+        Some((
+            r#"#!/bin/sh
+case "$PWD" in
+  */trees/one)
+    if [ -f "${0%/*}/hang" ]; then
+        echo $$ > "${0%/*}/pid"
+        exec /bin/sleep 30
+    fi
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+            Duration::from_millis(400),
+        )),
+    )
+    .await;
+    fixture.worktrees(&["trees/one"]);
+    std::fs::write(fixture.checkout.join("trees/one/dirty.txt"), "change").unwrap();
+    let mut feed = fixture
+        .watch_fields(&[pb::RepoField::Status, pb::RepoField::Worktrees])
+        .await;
+    let first = snapshot(event(&mut feed).await);
+    let rows = snapshot(event(&mut feed).await).worktrees.unwrap();
+    let prior = rows
+        .worktrees
+        .iter()
+        .find(|row| row.path.ends_with("trees/one"))
+        .unwrap();
+    assert!(prior.available);
+    assert_eq!(prior.untracked, 1);
+
+    let bin = fixture._temp.path().join("bin");
+    std::fs::write(bin.join("hang"), "").unwrap();
+    fixture
+        .service
+        .repo_feeds()
+        .refresh_worktrees(&fixture.checkout);
+    until(|| bin.join("pid").exists()).await;
+    let pid = std::fs::read_to_string(bin.join("pid")).unwrap();
+    until(|| {
+        !std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .output()
             .unwrap()
-            .is_git_repo
-    );
+            .status
+            .success()
+    })
+    .await;
+    let mut observer = fixture
+        .watch_fields(&[pb::RepoField::Status, pb::RepoField::Worktrees])
+        .await;
+    let after = snapshot(event(&mut observer).await).worktrees.unwrap();
+    let retained = after
+        .worktrees
+        .iter()
+        .find(|row| row.path.ends_with("trees/one"))
+        .unwrap();
+    assert_eq!(retained.available, prior.available);
+    assert_eq!(retained.staged, prior.staged);
+    assert_eq!(retained.unstaged, prior.unstaged);
+    assert_eq!(retained.untracked, prior.untracked);
+    assert!(first.status.is_some());
 }
 
 #[tokio::test]

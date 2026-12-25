@@ -781,10 +781,16 @@ The notifier and title classifiers stay in core.
   unresolvable escaping link, followed by the ordinary file's patch.
   Previously a containment or path resolution error ended the stream.
 - `repo_feed_kills_hung_git_and_allows_reconnect` runs a stub Git that hangs
-  in status. It checks that the feed terminates within its deadline, the
-  Git process exits, and reconnecting after Git recovers works. The
-  original CLI path waited indefinitely for output. The checkout feed uses
-  the existing 10-second Git deadline for each command.
+  in status. It checks that the injected test deadline kills the child and
+  the same stream receives a snapshot after Git recovers. A status failure
+  after a good snapshot retains that snapshot and recovers on the next poll;
+  a deleted checkout still ends its streams. Checkout status and worktree
+  sweeps use a separate 120-second deadline to catch hung Git processes,
+  while the Work rows keep their existing `GIT_TIMEOUT`.
+- `repo_feed_sweep_timeout_keeps_previous_row_values` starts with a populated
+  linked-worktree row, times out a later row status read, and checks that the
+  last available/count values remain published. Rows without a previous value
+  stay unavailable.
 - Across 70 panes and eight checkouts with steady demand, the feed
   schedules at most one status read and one sweep per checkout at a time.
   Sweeps reuse the collected status for the current checkout and stop
@@ -792,8 +798,9 @@ The notifier and title classifiers stay in core.
   still has its deadline. Status and delta construction stay on blocking
   workers. Status-only subscribers receive no sweep updates, and chat
   history size adds no collection work.
-- A focused run with the five fixes temporarily disabled exited 101.
-  Each of the five new tests failed, and the 12 existing tests passed.
+- Focused regression coverage checks hung-status recovery, post-snapshot
+  recovery, sweep-row retention, and deleted-checkout teardown on the same
+  feeds that exercise those behaviors.
 
 ## 6. Behaviour changes versus v6
 

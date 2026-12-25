@@ -156,6 +156,14 @@ impl Default for Git {
 }
 
 impl Git {
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            #[cfg(test)]
+            path: None,
+        }
+    }
+
     fn output(&self, command: Command) -> io::Result<Output> {
         let mut command = tokio::process::Command::from(command);
         #[cfg(test)]
@@ -238,22 +246,18 @@ pub(super) fn collect_worktrees(
     git: &Git,
     root: &Path,
     current: &RepoStatus,
+    previous: Option<&RepoWorktrees>,
     stop: &CancellationToken,
     allowed: impl Fn(&Path) -> bool,
-) -> Option<RepoWorktrees> {
-    match read_worktrees(git, root, current, stop, allowed) {
-        Ok(rows) => rows,
-        Err(error) => Some(RepoWorktrees {
-            error: Some(error),
-            ..Default::default()
-        }),
-    }
+) -> Result<Option<RepoWorktrees>, String> {
+    read_worktrees(git, root, current, previous, stop, allowed)
 }
 
 fn read_worktrees(
     git: &Git,
     root: &Path,
     current: &RepoStatus,
+    previous: Option<&RepoWorktrees>,
     stop: &CancellationToken,
     allowed: impl Fn(&Path) -> bool,
 ) -> Result<Option<RepoWorktrees>, String> {
@@ -315,6 +319,17 @@ fn read_worktrees(
             } else {
                 collected = git.checkout_status(&path);
                 let Ok(collected) = &collected else {
+                    if let Some(previous) = previous.and_then(|previous| {
+                        previous
+                            .worktrees
+                            .iter()
+                            .find(|previous| previous.path == row.path)
+                    }) {
+                        row.available = previous.available;
+                        row.staged = previous.staged;
+                        row.unstaged = previous.unstaged;
+                        row.untracked = previous.untracked;
+                    }
                     snapshot.worktrees.push(row);
                     continue;
                 };
