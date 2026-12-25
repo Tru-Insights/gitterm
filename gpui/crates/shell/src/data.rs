@@ -30,6 +30,7 @@ impl RosterFacts {
         self.worker_tab_with_tasks(task_id, session, &self.tasks)
     }
 
+    #[cfg(test)]
     pub(crate) fn worker_tab_with_tasks(
         &self,
         task_id: &str,
