@@ -313,6 +313,8 @@ fn mcp_status(snapshots: &watch::Sender<WatchTasksEvent>, status: SubsystemStatu
 }
 
 pub struct AgentTaskHost {
+    #[cfg(target_os = "macos")]
+    attention: Option<Arc<super::attention_service::AttentionHub>>,
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
     prs: RwLock<Arc<gitterm_core::work::pr_watch::LivePrs>>,
     pr_runtime: Mutex<Option<PrRuntime>>,
@@ -631,8 +633,25 @@ impl AgentTaskHost {
         };
         #[cfg(not(target_os = "macos"))]
         let prs = watch_legacy_workspaces(prs, root);
+        #[cfg(target_os = "macos")]
+        let attention = local.attention().filter(|_| !preview).cloned();
         if let Some(store) = executor.host.store_mut().as_mut() {
             prs.use_committed_tasks(store);
+            #[cfg(target_os = "macos")]
+            if let Some(attention) = &attention {
+                attention.task_commits(store, [], [], true);
+                let attention = Arc::downgrade(attention);
+                store.add_commit_observer(move |store, tasks, delegations| {
+                    if let Some(attention) = attention.upgrade() {
+                        attention.task_commits(
+                            store,
+                            tasks.iter().copied(),
+                            delegations.iter().copied(),
+                            false,
+                        );
+                    }
+                });
+            }
         }
         let prs = Arc::new(prs);
         executor.effects.prs = Some(prs.clone());
@@ -698,6 +717,8 @@ impl AgentTaskHost {
             local.install_tasks(Some(task_descriptor.clone()));
         }
         let owner = Arc::new(Self {
+            #[cfg(target_os = "macos")]
+            attention,
             executor: executor.clone(),
             prs: RwLock::new(prs.clone()),
             pr_runtime: Mutex::new(None),
@@ -1305,6 +1326,57 @@ impl AgentTaskHost {
         result.await.map_err(|_| "task host stopped")?
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn seed_attention(&self, hub: &super::attention_service::AttentionHub) {
+        let exec = self.executor.blocking_lock();
+        if hub.needs_task_seed() {
+            if let Some(store) = exec.host.store().as_ref() {
+                hub.task_commits(store, [], [], true);
+            }
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn hold_attention_executor(&self) -> impl Drop + '_ {
+        self.executor.lock().await
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::result_large_err)] // Preserve the RPC status at the blocking boundary.
+    pub(super) fn set_attention_front(
+        &self,
+        hub: &super::attention_service::AttentionHub,
+        key: super::attention_service::ViewerKey,
+        request_id: String,
+        front: super::attention_service::Front,
+    ) -> Result<(), tonic::Status> {
+        let Some(ack) = hub.set_front(key, request_id, front)? else {
+            return Ok(());
+        };
+        let mut exec = self.executor.blocking_lock();
+        let mut changed = false;
+        hub.acknowledge_front(ack, |task| {
+            if !self.owns_tasks() {
+                return Err(tonic::Status::unavailable("Attention task owner stopped"));
+            }
+            let store =
+                exec.host.store_mut().as_mut().ok_or_else(|| {
+                    tonic::Status::unavailable("Attention task store unavailable")
+                })?;
+            changed = store
+                .acknowledge_attention(task, &chrono::Utc::now().to_rfc3339())
+                .map_err(|error| {
+                    eprintln!("[attention] acknowledge task {task}: {error}");
+                    tonic::Status::internal("could not acknowledge task attention")
+                })?;
+            Ok(())
+        })?;
+        if changed {
+            self.publish(&exec);
+        }
+        Ok(())
+    }
+
     fn publish(&self, exec: &AgentExecutor) {
         let workers: Vec<_> = exec
             .host
@@ -1332,14 +1404,33 @@ impl AgentTaskHost {
             .collect();
         let revision = exec.host.store().as_ref().map_or(0, TaskStore::revision);
         self.snapshots.send_if_modified(|snapshot| {
-            if snapshot.workers == workers && snapshot.store_revision == revision {
-                false
-            } else {
-                snapshot.revision += 1;
-                snapshot.workers = workers;
-                snapshot.store_revision = revision;
-                true
+            let previous = &snapshot.workers;
+            let prefix = previous
+                .iter()
+                .zip(&workers)
+                .take_while(|(old, new)| old == new)
+                .count();
+            let workers_changed = prefix != previous.len() || prefix != workers.len();
+            if !workers_changed && snapshot.store_revision == revision {
+                return false;
             }
+            #[cfg(target_os = "macos")]
+            if let Some(attention) = self.attention.as_ref().filter(|_| workers_changed) {
+                let suffix = previous[prefix..]
+                    .iter()
+                    .rev()
+                    .zip(workers[prefix..].iter().rev())
+                    .take_while(|(old, new)| old == new)
+                    .count();
+                attention.update_worker_rows(
+                    &previous[prefix..previous.len() - suffix],
+                    &workers[prefix..workers.len() - suffix],
+                );
+            }
+            snapshot.revision += 1;
+            snapshot.workers = workers;
+            snapshot.store_revision = revision;
+            true
         });
     }
 

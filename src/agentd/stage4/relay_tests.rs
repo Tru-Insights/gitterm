@@ -144,6 +144,7 @@ struct Upstream {
     persistent_pty: Mutex<Option<PersistentPty>>,
     quiet: Duration,
     active: std::sync::atomic::AtomicUsize,
+    title_bench: Mutex<Option<TitleBench>>,
 }
 
 impl Upstream {
@@ -156,6 +157,7 @@ impl Upstream {
             start: Instant::now(),
             persistent_pty: Default::default(),
             active: Default::default(),
+            title_bench: Default::default(),
         });
         let fixture = state.clone();
         let task = tokio::spawn(async move {
@@ -262,7 +264,7 @@ impl Upstream {
                         }
                     });
                     let output = if attach.session_id == "hot" {
-                        pty_output(self.start)
+                        pty_output(self.start, self.title_bench.lock().unwrap().clone())
                     } else {
                         let start = self.start;
                         let output = periodic(self.quiet, move |index| {
@@ -348,7 +350,9 @@ fn terminal_data(buffer: Vec<u8>) -> pb::TerminalOutput {
     }
 }
 
-fn pty_output(start: Instant) -> Payload {
+type TitleBench = (Arc<crate::agentd::attention_service::AttentionHub>, bool);
+
+fn pty_output(start: Instant, titles: Option<TitleBench>) -> Payload {
     let (send, receive) = mpsc::channel(8);
     std::thread::spawn(move || {
         let pair = portable_pty::native_pty_system()
@@ -359,12 +363,27 @@ fn pty_output(start: Instant) -> Payload {
         let mut child = pair.slave.spawn_command(command).unwrap();
         let mut reader = pair.master.try_clone_reader().unwrap();
         drop(pair.slave);
-        for _ in 0..BENCH_BYTES / CHUNK {
+        let mut parser = titles.map(|(hub, enabled)| {
+            crate::agentd::sessions::attention_bench_parser(enabled.then_some(hub))
+        });
+        for frame in 0..BENCH_BYTES / CHUNK {
             let mut buffer = vec![0; CHUNK + 8];
             if reader.read_exact(&mut buffer[8..]).is_err() {
                 break;
             }
             buffer[..8].copy_from_slice(&(start.elapsed().as_nanos() as u64).to_le_bytes());
+            if let Some(parser) = &mut parser {
+                // A title edge every 4 MiB, carried in the same frame as output.
+                if frame % 64 == 0 {
+                    let osc = if frame % 128 == 0 {
+                        "\x1b]0;◐ Fixture\x07"
+                    } else {
+                        "\x1b]2;✳ Fixture\x07"
+                    };
+                    buffer[8..8 + osc.len()].copy_from_slice(osc.as_bytes());
+                }
+                parser(&buffer[8..]);
+            }
             if send.blocking_send(wire(&terminal_data(buffer))).is_err() {
                 break;
             }
@@ -1009,4 +1028,72 @@ async fn gpui_never_reads_token() {
         "Fixture upstream"
     );
     assert!(backend.config().token_ref.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measured 70-stream terminal title gate, run in isolation"]
+async fn title_tracker_bench() {
+    use crate::agentd::attention_service::bench_hub;
+
+    let upstream = Upstream::start(Duration::from_millis(100)).await;
+    let local = Local::new(upstream.0 .0).await;
+    let serving = local.serve().await;
+    let direct = direct(&local);
+    let relayed = relayed(&local).await;
+    let (_fixture, hub) = bench_hub().await;
+    let mut samples = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+    for round in 0..6 {
+        for (route, backend) in [&direct, &relayed].into_iter().enumerate() {
+            for enabled in [round % 2 == 1, round % 2 == 0] {
+                *upstream.0 .1.title_bench.lock().unwrap() = Some((hub.clone(), enabled));
+                let channel = if route == 0 {
+                    gitterm_core::remote::client::connect_channel(&local.remote.endpoint)
+                        .await
+                        .unwrap()
+                } else {
+                    local_owner::channel(serving.0, LOCAL_TOKEN.into(), None)
+                        .await
+                        .unwrap()
+                };
+                let connect = tokio_stream::pending::<pb::ClaudeChatClientMessage>();
+                let request = if route == 0 {
+                    let mut request = Request::new(connect);
+                    direct.authorize(&mut request).unwrap();
+                    request
+                } else {
+                    selected(connect, Some(&local.fixture.proofs[0]))
+                };
+                let chat = pb::git_term_agent_client::GitTermAgentClient::new(channel)
+                    .claude_chat(request)
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let sample = bench(backend, chat, upstream.0 .1.start).await;
+                if round != 0 {
+                    samples[route][usize::from(enabled)].push(sample);
+                }
+            }
+        }
+    }
+    let mut passed = true;
+    for (route, [off, on]) in ["direct", "relay"].into_iter().zip(samples) {
+        let median = |samples: &[Bench], field: fn(&Bench) -> f64| {
+            let mut values: Vec<_> = samples.iter().map(field).collect();
+            values.sort_by(f64::total_cmp);
+            values[values.len() / 2]
+        };
+        let off_rate = median(&off, |sample| sample.mb_per_second);
+        let on_rate = median(&on, |sample| sample.mb_per_second);
+        let off_p95 = median(&off, |sample| sample.terminal_p95);
+        let on_p95 = median(&on, |sample| sample.terminal_p95);
+        eprintln!(
+            "title_tracker_bench {route} (5 pairs, median): {:.2}/{:.2} MiB/s off/on ({:.2}%), p95 {:.3}/{:.3} ms (added {:+.3} ms)",
+            off_rate, on_rate, on_rate / off_rate * 100.0, off_p95, on_p95, on_p95 - off_p95,
+        );
+        passed &= on_rate >= 0.98 * off_rate && on_p95 - off_p95 <= 0.5;
+    }
+    assert!(
+        passed,
+        "title tracker missed the local throughput or latency bar"
+    );
 }

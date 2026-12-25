@@ -24,6 +24,8 @@ pub mod mcp_proxy;
 pub mod worker_guard;
 pub mod worker_terminals;
 
+#[cfg(target_os = "macos")]
+mod attention_service;
 mod browser_host;
 #[cfg(target_os = "macos")]
 mod find_service;

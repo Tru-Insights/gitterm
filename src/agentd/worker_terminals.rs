@@ -8,7 +8,6 @@ use std::{
 };
 
 use alacritty_terminal::{
-    event::VoidListener,
     grid::Dimensions,
     index::{Column, Point},
     term::{test::TermSize, Term},
@@ -28,7 +27,7 @@ use gitterm_core::{
 };
 use tokio::sync::mpsc;
 
-use super::sessions::SessionManager;
+use super::sessions::{SessionManager, TerminalTitleListener};
 
 /// Construct with the same manager the agent's attach service uses. No workers
 /// or runtime tasks start until `spawn`; S5 owns this adapter's lifetime.
@@ -584,7 +583,7 @@ pub(crate) struct WorkerLaunch {
 }
 
 pub(crate) struct WorkerSession {
-    pub screen: Arc<Mutex<Term<VoidListener>>>,
+    pub screen: Arc<Mutex<Term<TerminalTitleListener>>>,
     child: Mutex<ChildState>,
 }
 
@@ -611,7 +610,12 @@ impl WorkerSession {
             .is_none()
     }
 
-    pub fn new(mut child: std::process::Child, cols: u16, rows: u16) -> Self {
+    pub fn new(
+        mut child: std::process::Child,
+        cols: u16,
+        rows: u16,
+        titles: TerminalTitleListener,
+    ) -> Self {
         let pid = child.id();
         let guard = child.stdin.take().map(|pipe| GuardControl {
             pipe: Some(pipe),
@@ -629,7 +633,7 @@ impl WorkerSession {
             screen: Arc::new(Mutex::new(Term::new(
                 Default::default(),
                 &TermSize::new(cols as usize, rows as usize),
-                VoidListener,
+                titles,
             ))),
             child: Mutex::new(state),
         }

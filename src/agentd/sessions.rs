@@ -70,9 +70,70 @@ struct OutputHistory {
     exited_modes: Vec<u8>,
 }
 
+/// Worker Term emits title changes from its existing parser. The ordinary
+/// mode-only parser calls the same tracker directly.
+#[derive(Default)]
+pub(crate) struct TerminalTitleListener {
+    #[cfg(target_os = "macos")]
+    source: Option<Arc<TerminalTitleSource>>,
+    #[cfg(target_os = "macos")]
+    last: std::cell::RefCell<Option<String>>,
+}
+
+#[cfg(target_os = "macos")]
+struct TerminalTitleSource {
+    hub: Arc<super::attention_service::AttentionHub>,
+    session: String,
+    workspace: Option<String>,
+    fallback: String,
+}
+
+#[cfg(target_os = "macos")]
+impl TerminalTitleListener {
+    fn new(source: Option<Arc<TerminalTitleSource>>) -> Self {
+        Self {
+            source,
+            last: Default::default(),
+        }
+    }
+
+    fn set_title(&self, title: Option<String>) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let mut last = self.last.borrow_mut();
+        if *last == title {
+            return;
+        }
+        last.clone_from(&title);
+        source.hub.terminal_title(
+            &source.session,
+            source.workspace.as_deref(),
+            &source.fallback,
+            title,
+        );
+    }
+}
+
+impl alacritty_terminal::event::EventListener for TerminalTitleListener {
+    fn send_event(&self, event: alacritty_terminal::event::Event) {
+        #[cfg(target_os = "macos")]
+        match event {
+            alacritty_terminal::event::Event::Title(title) => self.set_title(Some(title)),
+            alacritty_terminal::event::Event::ResetTitle => self.set_title(None),
+            _ => {}
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = event;
+    }
+}
+
 /// The replay ring carries the screen text. Keep only the emulator's mode
 /// transitions on the agent so bulk text never needs a second grid update.
-struct TerminalModes(Term<VoidListener>);
+struct TerminalModes(
+    Term<VoidListener>,
+    #[cfg(target_os = "macos")] TerminalTitleListener,
+);
 
 impl Handler for TerminalModes {
     fn set_mode(&mut self, mode: Mode) {
@@ -111,8 +172,15 @@ impl Handler for TerminalModes {
         self.0.set_keyboard_mode(mode, behavior);
     }
 
+    #[cfg(target_os = "macos")]
+    fn set_title(&mut self, title: Option<String>) {
+        self.1.set_title(title);
+    }
+
     fn reset_state(&mut self) {
         self.0.reset_state();
+        #[cfg(target_os = "macos")]
+        self.1.set_title(None);
     }
 }
 
@@ -143,8 +211,74 @@ impl OutputHistory {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn attention_bench_parser(
+    hub: Option<Arc<super::attention_service::AttentionHub>>,
+) -> impl FnMut(&[u8]) + Send {
+    let source = hub.map(|hub| {
+        Arc::new(TerminalTitleSource {
+            hub,
+            session: "fixture-terminal".into(),
+            workspace: Some("fixture-workspace".into()),
+            fallback: "Fixture".into(),
+        })
+    });
+    let output = OutputBuffer::with_title(TerminalTitleListener::new(source));
+    move |chunk| output.push(chunk)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn test_attention_parsers(
+    hub: Arc<super::attention_service::AttentionHub>,
+    mut check: impl FnMut(&str),
+) {
+    const WORKSPACE: &str = "fixture-workspace";
+    const ORDINARY: &str = "fixture-terminal";
+    const WORKER: &str = "fixture-worker";
+    let frames = [
+        "\x1b]0;◐ Fixture\x07",
+        "\x1b]0;◐ Fixture\x07",
+        "\x1b]2;✳ Fixture\x1b\\",
+        "\x1bc",
+    ];
+    let mut ordinary = attention_bench_parser(Some(hub.clone()));
+    for frame in frames {
+        ordinary(frame.as_bytes());
+    }
+    check(ORDINARY);
+
+    hub.test_bind_worker(WORKER, WORKSPACE);
+    let source = Arc::new(TerminalTitleSource {
+        hub,
+        session: WORKER.into(),
+        workspace: None,
+        fallback: "Fixture".into(),
+    });
+    let mut worker = Term::new(
+        Config::default(),
+        &TermSize::new(80, 25),
+        TerminalTitleListener::new(Some(source)),
+    );
+    let mut parser: Processor = Processor::new();
+    // Alacritty emits ResetTitle when the saved default title is restored.
+    parser.advance(&mut worker, b"\x1b[22;0t");
+    for frame in &frames[..3] {
+        parser.advance(&mut worker, frame.as_bytes());
+    }
+    parser.advance(&mut worker, b"\x1b[23;0t");
+    check(WORKER);
+}
+
 impl OutputBuffer {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_title(
+            #[cfg(target_os = "macos")]
+            TerminalTitleListener::default(),
+        )
+    }
+
+    fn with_title(#[cfg(target_os = "macos")] title: TerminalTitleListener) -> Self {
         let config = Config {
             scrolling_history: 0,
             kitty_keyboard: true,
@@ -152,7 +286,11 @@ impl OutputBuffer {
         };
         let emulator = (
             Processor::new(),
-            TerminalModes(Term::new(config, &TermSize::new(2, 2), VoidListener)),
+            TerminalModes(
+                Term::new(config, &TermSize::new(2, 2), VoidListener),
+                #[cfg(target_os = "macos")]
+                title,
+            ),
         );
         Self {
             stream_id: uuid::Uuid::new_v4(),
@@ -503,6 +641,8 @@ pub(crate) struct SessionHandle {
     info: SessionInfo,
     managed_launch: Option<AgentSessionLaunch>,
     worker: Option<Arc<WorkerSession>>,
+    #[cfg(target_os = "macos")]
+    title_source: Option<Arc<TerminalTitleSource>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
@@ -520,6 +660,8 @@ pub(crate) struct SessionHandle {
 
 #[derive(Default)]
 pub struct SessionManager {
+    #[cfg(target_os = "macos")]
+    attention: std::sync::OnceLock<Arc<super::attention_service::AttentionHub>>,
     sessions: Arc<Mutex<HashMap<String, Arc<SessionHandle>>>>,
     pending_terminals: Mutex<HashSet<String>>,
     shutting_down: AtomicBool,
@@ -537,6 +679,14 @@ pub struct AttachHandles {
 }
 
 impl SessionManager {
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_attention(&self, attention: Arc<super::attention_service::AttentionHub>) {
+        assert!(
+            self.attention.set(attention).is_ok(),
+            "Attention already installed"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn install_workspace_catalog(
         &self,
@@ -786,11 +936,47 @@ impl SessionManager {
             .master
             .take_writer()
             .map_err(|err| format!("could not open pty writer: {err}"))?;
+        #[cfg(target_os = "macos")]
+        let title_source = self.attention.get().and_then(|hub| {
+            if let Some(launch) = &worker_launch {
+                Some(Arc::new(TerminalTitleSource {
+                    hub: hub.clone(),
+                    session: launch.session_id.clone(),
+                    workspace: None,
+                    fallback: String::new(),
+                }))
+            } else if _catalog_workspace {
+                Some(Arc::new(TerminalTitleSource {
+                    hub: hub.clone(),
+                    session: managed_launch
+                        .as_ref()
+                        .and_then(|_| id.strip_prefix("term-"))
+                        .unwrap_or(&id)
+                        .into(),
+                    workspace: Some(workspace_id.clone()),
+                    fallback: cwd_canonical
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Terminal")
+                        .into(),
+                }))
+            } else {
+                None
+            }
+        });
         let (worker, ordinary_child, killer) = if let Some(launch) = &worker_launch {
             let child = spawn_worker_child(&*pty.master, &argv, &env, &cwd_canonical, launch)?;
             let killer = portable_pty::ChildKiller::clone_killer(&child);
             (
-                Some(Arc::new(WorkerSession::new(child, cols, rows))),
+                Some(Arc::new(WorkerSession::new(
+                    child,
+                    cols,
+                    rows,
+                    #[cfg(target_os = "macos")]
+                    TerminalTitleListener::new(title_source.clone()),
+                    #[cfg(not(target_os = "macos"))]
+                    TerminalTitleListener::default(),
+                ))),
                 None,
                 killer,
             )
@@ -827,7 +1013,10 @@ impl SessionManager {
             created_unix_secs,
         };
 
-        let output = Arc::new(OutputBuffer::new());
+        let output = Arc::new(OutputBuffer::with_title(
+            #[cfg(target_os = "macos")]
+            TerminalTitleListener::new(title_source.clone().filter(|_| worker.is_none())),
+        ));
         #[cfg(unix)]
         let group = ordinary_child
             .as_ref()
@@ -843,6 +1032,8 @@ impl SessionManager {
             info: info.clone(),
             managed_launch,
             worker: worker.clone(),
+            #[cfg(target_os = "macos")]
+            title_source,
             writer: Mutex::new(Some(writer)),
             master: Mutex::new(Some(pty.master)),
             killer: Mutex::new(Some(killer)),
@@ -1230,6 +1421,12 @@ impl SessionHandle {
         }
         self.output.finish(code);
         #[cfg(target_os = "macos")]
+        if let Some(source) = &self.title_source {
+            source
+                .hub
+                .terminal_closed(&source.session, self.worker.is_some());
+        }
+        #[cfg(target_os = "macos")]
         if let Some((catalog, runtime)) = self.workspace_catalog.as_ref().zip(self.runtime.as_ref())
         {
             let _entered = runtime.enter();
@@ -1244,6 +1441,7 @@ impl SessionHandle {
                 } else {
                     gitterm_core::park::WakeReason::Failed
                 },
+                self.title_source.as_ref().map(|source| source.hub.clone()),
             );
         }
     }

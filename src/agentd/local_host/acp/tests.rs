@@ -50,6 +50,55 @@ async fn acp_refuses_the_legacy_workspace_when_the_catalog_is_inactive() {
     assert!(local.records.lock().unwrap().is_empty());
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn acp_attention_uses_its_catalog_workspace_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("desktop");
+    let agent = root.path().join("agent");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&agent).unwrap();
+    let workspace = workspace(&source);
+    fs::write(
+        source.join("workspaces.json"),
+        json!({"active_workspace": 0, "workspaces": [workspace]}).to_string(),
+    )
+    .unwrap();
+    let chats = ClaudeChatRegistry::new(Default::default());
+    let local = LocalHost::new(&chats, &agent, "fixture".into()).unwrap();
+    local.install_catalog_fixture(&source, &agent);
+    let attention = Arc::new(crate::agentd::attention_service::AttentionHub::default());
+    attention.install_catalog(local.workspace_catalog().unwrap().clone());
+    local.install_attention(attention.clone());
+    let record = record_from_start(
+        "fixture-acp".into(),
+        &workspace,
+        source.to_string_lossy().into_owned(),
+        start(&source),
+        AcpAgent::OpenCode,
+    );
+    local
+        .records
+        .lock()
+        .unwrap()
+        .insert(record.chat_id.clone(), record);
+    let watcher = AcpWatcher {
+        host: Arc::downgrade(&local),
+        uid: SESSION.into(),
+        activity: AtomicU8::new(ChatActivity::Idle as u8),
+    };
+    watcher.observe(
+        "fixture-acp",
+        &HarnessEvent::TurnStarted {
+            session_id: None,
+            model: None,
+        },
+    );
+    let row = attention.test_session(SESSION).expect("ACP attention row");
+    assert_eq!(row.workspace_uid, WORKSPACE);
+    assert!(row.running);
+}
+
 #[test]
 fn startup_clears_pre_identity_reap_flags_in_the_registry() {
     let root = tempfile::tempdir().unwrap();

@@ -98,6 +98,8 @@ pub struct GitTermAgentService {
     catalog: Option<CatalogService>,
     #[cfg(target_os = "macos")]
     repo_feeds: Arc<super::repo_feed::checkout::Feeds>,
+    #[cfg(target_os = "macos")]
+    attention: Arc<super::attention_service::AttentionHub>,
     /// Stage 4 client floor (TRU-150): the handoffs a local desktop must
     /// name on its handshake.
     #[cfg(target_os = "macos")]
@@ -132,6 +134,42 @@ struct TaskHostStatus {
 }
 
 impl GitTermAgentService {
+    #[cfg(target_os = "macos")]
+    pub(super) fn attention_service(
+        &self,
+        shared: bool,
+    ) -> Option<super::attention_service::AttentionService> {
+        (self.preview_session.is_none()
+            && self.local.is_some()
+            && self.attention.served()
+            && (shared || self.stage4.is_some()))
+        .then(|| {
+            super::attention_service::AttentionService::new(
+                self.clone(),
+                self.attention.clone(),
+                shared,
+            )
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn install_attention(&self, writer: super::workspace_catalog::CatalogWriter) {
+        self.attention.install_catalog(writer);
+        if let Some((local, _)) = &self.local {
+            local.install_attention(self.attention.clone());
+        }
+        self.sessions.install_attention(self.attention.clone());
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_attention_fixture(
+        self,
+        writer: super::workspace_catalog::CatalogWriter,
+    ) -> Self {
+        self.install_attention(writer);
+        self
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn find_service(&self, shared: bool) -> Option<super::find_service::FindService> {
         (self.local.is_some() && self.preview_session.is_none())
@@ -216,6 +254,8 @@ impl GitTermAgentService {
             catalog: None,
             #[cfg(target_os = "macos")]
             repo_feeds: Arc::new(super::repo_feed::checkout::Feeds::new()),
+            #[cfg(target_os = "macos")]
+            attention: Arc::default(),
             #[cfg(target_os = "macos")]
             stage4_floor: None,
             #[cfg(target_os = "macos")]
@@ -1449,6 +1489,10 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         if self.local.is_some() && self.preview_session.is_none() && owns_tasks {
             capabilities.push(super::find_service::CAPABILITY.into());
+        }
+        #[cfg(target_os = "macos")]
+        if self.attention_service(!local_owner).is_some() {
+            capabilities.push(super::attention_service::CAPABILITY.into());
         }
         if owns_tasks {
             capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
@@ -3640,6 +3684,7 @@ pub async fn serve_at(
     if let Some((catalog, (local, _))) = service.catalog.as_ref().zip(service.local.as_ref()) {
         local.install_workspace_catalog(catalog.writer());
         service.sessions.install_workspace_catalog(catalog.writer());
+        service.install_attention(catalog.writer());
     }
     let task_root = config.store_dir.clone();
     service = tokio::task::spawn_blocking(move || service.with_task_host(&task_root))
@@ -3873,6 +3918,8 @@ pub(super) async fn serve_address(
     });
     #[cfg(target_os = "macos")]
     let marks = service.stage4();
+    #[cfg(target_os = "macos")]
+    let attention_token = expected.clone();
     let bearer = move |request: Request<()>| {
         if request
             .metadata()
@@ -3898,6 +3945,29 @@ pub(super) async fn serve_address(
         let interceptor = bearer.clone();
         super::protocol::v6::find_server::FindServer::with_interceptor(find, interceptor)
     });
+    #[cfg(target_os = "macos")]
+    let attention = service.attention_service(true).map(|attention| {
+        super::protocol::v6::attention_server::AttentionServer::with_interceptor(
+            attention,
+            move |request: Request<()>| {
+                if request
+                    .metadata()
+                    .contains_key(gitterm_core::remote::metadata::CONNECTION)
+                {
+                    return Err(Status::permission_denied(
+                        "connection relay requires the local owner listener",
+                    ));
+                }
+                if is_authorized_metadata(request.metadata(), &attention_token) {
+                    Ok(request)
+                } else {
+                    Err(Status::unauthenticated(
+                        "missing or invalid desktop bearer token",
+                    ))
+                }
+            },
+        )
+    });
     let authenticated_service = GitTermAgentServer::with_interceptor(service, bearer.clone());
     let mut server = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
@@ -3907,7 +3977,8 @@ pub(super) async fn serve_address(
     let router = router
         .add_optional_service(catalog)
         .add_optional_service(repo)
-        .add_optional_service(find);
+        .add_optional_service(find)
+        .add_optional_service(attention);
     #[cfg(target_os = "macos")]
     let router = router.add_optional_service(marks.map(|services| {
         super::protocol::v6::review_marks_server::ReviewMarksServer::with_interceptor(
@@ -4989,6 +5060,8 @@ mod tests {
             catalog: None,
             #[cfg(target_os = "macos")]
             repo_feeds: Arc::new(crate::agentd::repo_feed::checkout::Feeds::new()),
+            #[cfg(target_os = "macos")]
+            attention: Arc::default(),
             #[cfg(target_os = "macos")]
             stage4_floor: None,
             #[cfg(target_os = "macos")]
