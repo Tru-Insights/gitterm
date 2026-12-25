@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use super::work_jobs::WorkJobs;
+use super::work_notes_jobs::NotesConfig;
+use gitterm_core::issues::{self, IssueTitlesFile};
+use gitterm_core::stage4::HANDOFF_WORK;
 use gitterm_core::state_lock::StateLock;
 
 use super::connections::ConnectionsStore;
@@ -66,6 +70,7 @@ pub struct Stage4Host {
     host_settings: RwLock<Option<(Arc<HostSettingsStore>, PathBuf)>>,
     connections: RwLock<Option<Arc<ConnectionsStore>>>,
     jobs: StoreWriter,
+    work: RwLock<Option<Arc<WorkJobs>>>,
 }
 
 /// Refused while another desktop holds the desktop root.
@@ -124,6 +129,7 @@ impl Stage4Host {
             fence: Mutex::new(None),
             host_settings: RwLock::new(None),
             connections: RwLock::new(None),
+            work: RwLock::new(None),
             jobs: StoreWriter::spawn("host-settings")
                 .map_err(|error| HandoffError::Io(format!("start settings writer: {error}")))?,
         }))
@@ -279,6 +285,156 @@ impl Stage4Host {
         Ok(receipt)
     }
 
+    #[cfg(test)]
+    pub(super) fn install_test_work(&self, work: Arc<WorkJobs>) {
+        *self.work.write().expect("stage 4 host poisoned") = Some(work);
+    }
+
+    pub fn work(&self) -> Option<Arc<WorkJobs>> {
+        self.work.read().expect("stage 4 host poisoned").clone()
+    }
+
+    pub fn activate_k(&self, source: &DesktopSource, wait: Duration) -> Result<HandoffReceipt> {
+        if self.floor.is_active(HANDOFF_WORK) {
+            return self.resume_k(source);
+        }
+        if !self
+            .floor
+            .is_active(gitterm_core::stage4::HANDOFF_CONNECTIONS)
+        {
+            return Err(HandoffError::Invalid("move connections before Work".into()));
+        }
+        self.hold_fence(source)?;
+        let drain = self.floor.drain(HANDOFF_WORK);
+        if let Some(receipt) = receipt::load(&self.writer, HANDOFF_WORK)? {
+            Self::check_k_source(source, &receipt)?;
+        }
+        let (id, dir) = self.new_staging(HANDOFF_WORK, None)?;
+        let mut receipt = HandoffReceipt {
+            handoff: HANDOFF_WORK.into(),
+            id,
+            source: source.root.clone(),
+            source_identity: source.identity,
+            files: Vec::new(),
+            state: ReceiptState::Staged,
+            catalog_receipt: None,
+            notes: Vec::new(),
+            extra: Default::default(),
+        };
+        receipt::save(&self.writer, &receipt)?;
+        let until = Instant::now() + wait;
+        while drain.has_old_sessions() {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(HandoffError::Invalid(super::floor::QUIT_OLDER_WORK.into()));
+            }
+            std::thread::sleep(Duration::from_millis(250).min(remaining));
+        }
+
+        let source_path = IssueTitlesFile::path_in(&source.root);
+        let (bytes, record) = match state_handoff::read_source_file(&source_path)? {
+            Some((bytes, fingerprint)) => {
+                serde_json::from_slice::<IssueTitlesFile>(&bytes)
+                    .map_err(|error| state_handoff::decode_error(&source_path, &error))?;
+                self.copy_sources(&[(source_path.clone(), bytes.clone(), fingerprint.clone())])?;
+                (
+                    bytes,
+                    Some(receipt::SourceRecord {
+                        path: source_path,
+                        size: fingerprint.size,
+                        modified: fingerprint.modified,
+                        sha256: Some(fingerprint.sha256),
+                    }),
+                )
+            }
+            None => (b"{}".to_vec(), None),
+        };
+        state_handoff::verify_source_identity(&source.root, source.identity, "the Work move")?;
+        let staging = StateLock::acquire_named_in_existing_root(&dir, STORE_LOCK)
+            .map_err(|error| HandoffError::Io(error.to_string()))?;
+        state_handoff::persist_bytes(&staging, &IssueTitlesFile::path_in(&dir), &bytes)?;
+        receipt.files.extend(record);
+        receipt::save(&self.writer, &receipt)?;
+        self.floor.raise(&self.writer, HANDOFF_WORK)?;
+        self.finish_k(receipt)
+    }
+
+    fn check_k_source(source: &DesktopSource, receipt: &HandoffReceipt) -> Result<()> {
+        if source.root != receipt.source || source.identity != receipt.source_identity {
+            return Err(HandoffError::Invalid(
+                "handoff K belongs to a different desktop source".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn resume_k(&self, source: &DesktopSource) -> Result<HandoffReceipt> {
+        let receipt = receipt::load(&self.writer, HANDOFF_WORK)?
+            .ok_or_else(|| HandoffError::Invalid("the Work receipt is missing".into()))?;
+        Self::check_k_source(source, &receipt)?;
+        self.hold_fence(source)?;
+        self.finish_k(receipt)
+    }
+
+    fn finish_k(&self, mut receipt: HandoffReceipt) -> Result<HandoffReceipt> {
+        if self.work().is_some() {
+            return Ok(receipt);
+        }
+        let path = IssueTitlesFile::path_in(self.root());
+        if receipt.state == ReceiptState::Staged {
+            let staged = self
+                .root()
+                .join(STAGING_DIR)
+                .join(format!("{HANDOFF_WORK}-{}", receipt.id))
+                .join(issues::CACHE_FILE_NAME);
+            let (bytes, _) = state_handoff::read_source_file(&staged)?.ok_or_else(|| {
+                HandoffError::Invalid(format!(
+                    "the staged Work cache {} is missing",
+                    staged.display()
+                ))
+            })?;
+            state_handoff::persist_bytes(&self.writer, &path, &bytes)?;
+            receipt.state = ReceiptState::Active;
+            receipt::save(&self.writer, &receipt)?;
+            let dir = staged.parent().expect("Work staging directory");
+            if let Err(error) = std::fs::remove_dir_all(dir) {
+                eprintln!(
+                    "[stage4] remove completed Work staging {}: {error}",
+                    dir.display()
+                );
+            }
+        } else if receipt.state != ReceiptState::Active {
+            return Err(HandoffError::Invalid(
+                "handoff K has no pending state".into(),
+            ));
+        }
+        let titles = state_handoff::read_optional::<IssueTitlesFile>(&path)?.ok_or_else(|| {
+            HandoffError::Invalid(format!(
+                "the active Work cache {} is missing",
+                path.display()
+            ))
+        })?;
+        let settings = self
+            .host_settings()
+            .ok_or_else(|| HandoffError::Invalid("host settings are not active".into()))?;
+        let work = WorkJobs::start(
+            path,
+            titles,
+            settings,
+            NotesConfig::production(self.root()),
+            || {
+                if cfg!(test) {
+                    None
+                } else {
+                    issues::find_linear(std::env::var_os("PATH").as_deref())
+                }
+            },
+        )
+        .map_err(|error| HandoffError::Io(format!("start Work issue writer: {error}")))?;
+        *self.work.write().expect("stage 4 host poisoned") = Some(work);
+        Ok(receipt)
+    }
+
     /// After a restart: serve every active handoff again. The desktop root
     /// is fenced first; while another desktop holds it, nothing is served.
     pub fn resume(&self, source: &DesktopSource) -> Result<()> {
@@ -317,6 +473,15 @@ impl Stage4Host {
         }
         if self.floor.is_active(import_n::HANDOFF) {
             self.resume_n(source)?;
+        }
+        if self.floor.is_active(HANDOFF_WORK) && self.work().is_none() {
+            let receipt = self.resume_k(source)?;
+            for path in diverged(&receipt) {
+                eprintln!(
+                    "[stage4] {} changed after the move; the agent keeps its own issue titles",
+                    path.display()
+                );
+            }
         }
         Ok(())
     }
@@ -853,4 +1018,12 @@ fn diverged(receipt: &HandoffReceipt) -> Vec<PathBuf> {
         })
         .map(|file| file.path.clone())
         .collect()
+}
+
+impl Drop for Stage4Host {
+    fn drop(&mut self) {
+        if let Some(work) = self.work() {
+            work.stopping.cancel();
+        }
+    }
 }

@@ -226,7 +226,7 @@ async fn local_principal_split() {
     .is_none());
 }
 
-fn handshake(
+pub(super) fn handshake(
     local_owner: bool,
     stores: Option<&str>,
 ) -> Request<crate::agentd::protocol::v6::HandshakeRequest> {

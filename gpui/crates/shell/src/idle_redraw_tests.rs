@@ -590,6 +590,7 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
             .expect("fixture writer")
     });
     let submitted = writer.submitted();
+    let work_updates = crate::work_sidebar::WORK_UPDATES.get();
     reset();
     for _ in 0..500 {
         cx.executor().advance_clock(Duration::from_millis(20));
@@ -597,6 +598,11 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     }
     let pulse = snapshot();
     assert_eq!(stage4.writes(), 0, "Stage 4 writes while idle");
+    assert_eq!(
+        crate::work_sidebar::WORK_UPDATES.get(),
+        work_updates,
+        "Work deltas while idle"
+    );
     assert_eq!(writer.submitted(), submitted, "GPUI root saves while idle");
     let pulse_clock_ticks = SPINE_CLOCK_TICKS.get();
     let pulse_event_count = pulse_events.get();

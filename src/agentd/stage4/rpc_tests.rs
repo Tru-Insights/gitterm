@@ -34,6 +34,14 @@ async fn fixture() -> Fixture {
 /// `settings` as the desktop `settings.json`; with `default_gpui`, an empty
 /// `gpui` directory beside the agent root is the agent's default GPUI root.
 pub(super) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture {
+    fixture_with_tasks(settings, default_gpui, None).await
+}
+
+async fn fixture_with_tasks(
+    settings: &[u8],
+    default_gpui: bool,
+    tasks: Option<super::rpc::TaskOwner>,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let agent = base.join("agent");
@@ -99,7 +107,7 @@ pub(super) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture
         Some(identity),
         catalog,
         default_gpui_root,
-        None,
+        tasks,
     )
     .unwrap();
     Fixture {
@@ -502,4 +510,65 @@ async fn an_empty_default_gpui_root_activates_p() {
     .await
     .unwrap();
     assert_eq!(get().await.1["theme"], "dark");
+}
+
+#[tokio::test]
+async fn combined_desktop_activation_drains_k_before_stage6() {
+    use crate::agentd::protocol::v6::stage4_activation_server::Stage4Activation;
+    use gitterm_core::stage4;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    let attempted = Arc::new(AtomicBool::new(false));
+    let transfer_attempted = attempted.clone();
+    let fixture = fixture_with_tasks(
+        b"{}",
+        true,
+        Some(Arc::new(move || {
+            transfer_attempted.store(true, Ordering::Release);
+            None
+        })),
+    )
+    .await;
+    let host = &fixture.services.host;
+    let gpui = host.root().parent().unwrap().join("gpui");
+    let older = Arc::default();
+    let mut headers = tonic::metadata::MetadataMap::new();
+    headers.insert(stage4::STORES_HEADER, "d,p,n".parse().unwrap());
+    host.floor().admit(&headers, Some(&older)).unwrap();
+    let mut request = request(
+        pb::ActivateDesktopStateRequest {
+            gpui_root: gpui.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        true,
+        Some(&fixture.proofs[0]),
+    );
+    request.metadata_mut().insert(
+        stage4::STORES_HEADER,
+        stage4::stores_header_value(stage4::CLIENT_STORES)
+            .parse()
+            .unwrap(),
+    );
+    let rpc = super::rpc::Stage4ActivationRpc(fixture.services.clone());
+    let activating = tokio::spawn(async move { rpc.activate_desktop_state(request).await });
+    let receipt_path = super::receipt::receipt_path(host.root(), stage4::HANDOFF_WORK);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !receipt_path.is_file() {
+            assert!(!activating.is_finished(), "activation skipped the K drain");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("K did not stage its receipt");
+    assert!(!host.floor().is_active(stage4::HANDOFF_WORK));
+    assert!(!attempted.load(Ordering::Acquire));
+    drop(older);
+    let result = activating.await.unwrap().unwrap_err();
+    assert_eq!(result.code(), Code::Unavailable);
+    assert!(attempted.load(Ordering::Acquire));
+    assert!(host.floor().is_active(stage4::HANDOFF_WORK));
+    fixture.services.shutdown_work().await;
 }

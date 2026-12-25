@@ -1300,6 +1300,8 @@ message WorkNotesStatus {
   bool enabled = 1;
   string text = 2;
   string error = 3;
+  string root = 4;
+  string issue_error = 5;
 }
 
 message WorkWatchRequest {
@@ -1313,6 +1315,7 @@ message WorkSnapshot {
 }
 
 message WorkEvent {
+  uint64 cursor = 5;
   oneof event {
     WorkSnapshot snapshot = 1;
     WorkNotesStatus notes = 2;

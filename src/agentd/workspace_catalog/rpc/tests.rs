@@ -777,6 +777,7 @@ async fn phone_watch_keeps_catalog_order_when_a_legacy_row_becomes_visible() {
     });
     let edit = |row| {
         Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+            work_park_claim: None,
             workspaces: vec![ChangedRow {
                 workspace_uid: "row-1".into(),
                 row,

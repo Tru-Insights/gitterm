@@ -1,4 +1,4 @@
-//! TRU-150 Stage 4 guard (handoffs D, P and N): the GPUI app has no write path
+//! TRU-150 Stage 4 guard (handoffs D, P, N and K): the GPUI app has no write path
 //! of its own for the settings, presentation and launch files the agent
 //! now holds. A source scan of the production code of every GPUI crate and
 //! the GPUI binary, so a writer that comes back fails here before it ships.
@@ -9,6 +9,15 @@ use std::path::{Path, PathBuf};
 /// Writers the cutover deleted, and the store calls that would reach the
 /// desktop settings writer again (method and UFCS forms).
 const FORBIDDEN: &[(&str, &str)] = &[
+    ("work_background", "the desktop Work scheduler"),
+    ("NotesWriter", "the desktop notes writer"),
+    ("work_notes::run", "the desktop notes git runner"),
+    ("issues::fetch_round", "the desktop Linear reader"),
+    ("issues::save", "the desktop issue writer"),
+    ("IssueTitlesFile::save", "the desktop issue writer"),
+    ("IssueTitlesFile::load", "the desktop issue reader"),
+    ("IssueTitlesFile::path_in", "the desktop issue file"),
+    ("issue-titles.json", "the agent issue file"),
     ("remote-agents.json", "historical connections"),
     ("remotes.json", "historical SSH sessions"),
     ("tokens/", "historical connection credentials"),
@@ -417,7 +426,7 @@ fn live_desktop_store_always_has_the_device_shard() {
     assert_eq!(calls, 1, "one Live desktop store construction");
 }
 
-/// The client supports D, P, N and the Stage 6 handoffs.
+/// The client supports D, P, N, K and the Stage 6 handoffs.
 #[test]
 fn client_names_stage4_and_stage6_handoffs() {
     use gitterm_core::stage4;
@@ -427,6 +436,7 @@ fn client_names_stage4_and_stage6_handoffs() {
             stage4::HANDOFF_DESKTOP_SETTINGS,
             stage4::HANDOFF_PRESENTATION,
             stage4::HANDOFF_CONNECTIONS,
+            stage4::HANDOFF_WORK,
             "r",
             "f",
             "l",

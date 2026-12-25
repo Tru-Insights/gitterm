@@ -116,7 +116,18 @@ pub async fn run(
         .activate_desktop_state(request)
         .await
         .map_err(|status| status.message().to_owned())?;
-    Ok(response.into_inner().receipts)
+    let mut receipts = response.into_inner().receipts;
+    let handoff = gitterm_core::stage4::HANDOFF_WORK;
+    if !receipts.iter().any(|receipt| receipt.handoff == handoff) {
+        let work = client
+            .activate_store(pb::ActivateStoreRequest {
+                handoff: handoff.into(),
+            })
+            .await
+            .map_err(|status| status.message().to_owned())?;
+        receipts.push(work.into_inner());
+    }
+    Ok(receipts)
 }
 
 #[cfg(test)]

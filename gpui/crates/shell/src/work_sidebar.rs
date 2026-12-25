@@ -369,7 +369,11 @@ pub struct WorkSidebar {
     /// The checkout whose review is shown, as Iced's `open_review_checkout`.
     review_checkout: Option<PathBuf>,
     agent_line: Option<String>,
-    notes_note: Option<String>,
+    work_status: gitterm_core::remote::protocol::v6::WorkNotesStatus,
+    work_unavailable: bool,
+    work_claims: bool,
+    work_watch: Option<crate::work_client::Watch>,
+    work_updates: Option<gpui::Task<()>>,
     confirm: Option<PrActionConfirm>,
     live_guard: Option<Result<gitterm_core::work::pr_live::Guard, String>>,
     /// The open panel's focus, for Escape.
@@ -381,6 +385,11 @@ pub struct WorkSidebar {
     refresh_pending: std::sync::Arc<std::sync::Mutex<Option<PendingRefresh>>>,
     #[cfg(test)]
     refresh_probe: Option<std::sync::Arc<tests::RefreshProbe>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORK_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl WorkSidebar {
@@ -468,7 +477,11 @@ impl WorkSidebar {
             error: None,
             review_checkout: None,
             agent_line: None,
-            notes_note: None,
+            work_status: Default::default(),
+            work_unavailable: false,
+            work_claims: false,
+            work_watch: None,
+            work_updates: None,
             confirm: None,
             live_guard: None,
             confirm_focus: None,
@@ -522,6 +535,112 @@ impl WorkSidebar {
     /// times. Available after the background Work load; shortcut wiring is host-owned.
     pub fn repo_recency(&self) -> &[(PathBuf, std::time::SystemTime)] {
         &self.repo_recency
+    }
+
+    fn work_keys(&self) -> Vec<String> {
+        self.state
+            .borrow()
+            .pane(self.workspace.id)
+            .map(|pane| {
+                let mut keys: Vec<_> = pane.summary.issue_keys.iter().take(512).cloned().collect();
+                keys.sort_unstable();
+                keys.dedup();
+                keys
+            })
+            .unwrap_or_default()
+    }
+
+    fn send_work_interest(&self) {
+        if let Some(watch) = &self.work_watch {
+            watch.set_interest(self.work_keys());
+        }
+    }
+
+    fn set_work_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.work_watch = None;
+            self.work_updates = None;
+            self.work_status = Default::default();
+            self.work_unavailable = false;
+            self.issues.issues.clear();
+        } else if let Some((watch, mut updates)) = cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .and_then(|live| live.watch_work(self.work_keys()))
+        {
+            self.work_watch = Some(watch);
+            self.work_updates = Some(cx.spawn(async move |view, cx| {
+                while let Some(update) = updates.recv().await {
+                    if view
+                        .update(cx, |view, cx| {
+                            if view.apply_work(update) {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn apply_work(&mut self, update: crate::work_client::Update) -> bool {
+        #[cfg(test)]
+        WORK_UPDATES.set(WORK_UPDATES.get() + 1);
+        use crate::work_client::Update;
+        let prior = self.notes_line().map(str::to_owned);
+        let issues_changed = match update {
+            Update::Snapshot(notes, issues) => {
+                self.work_status = notes;
+                self.work_unavailable = false;
+                let changed = self.issues.issues != issues;
+                self.issues.issues = issues;
+                changed
+            }
+            Update::Notes(notes) => {
+                self.work_status = notes;
+                false
+            }
+            Update::Issue(key, issue) => {
+                let changed = self.issues.issues.get(&key) != Some(&issue);
+                self.issues.issues.insert(key, issue);
+                changed
+            }
+            Update::Applied(keys) => {
+                self.issues
+                    .issues
+                    .retain(|key, _| keys.binary_search(key).is_ok());
+                false
+            }
+            Update::Unavailable => {
+                self.work_unavailable = true;
+                false
+            }
+        };
+        issues_changed || prior.as_deref() != self.notes_line()
+    }
+
+    fn notes_line(&self) -> Option<&str> {
+        if self.work_unavailable {
+            return Some("Work is unavailable. Start or update this Mac’s agent.");
+        }
+        let notes = &self.work_status;
+        let root = std::path::Path::new(&notes.root);
+        if self.workspace.local
+            && !notes.root.is_empty()
+            && self.workspace.dir != root
+            && self.workspace.dir.starts_with(root)
+            && gitterm_core::work::catalog::is_work(&self.workspace.owned_chats, self.work_claims)
+        {
+            if !notes.text.is_empty() {
+                return Some(&notes.text);
+            }
+            if !notes.error.is_empty() {
+                return Some(&notes.error);
+            }
+        }
+        (!notes.issue_error.is_empty()).then_some(notes.issue_error.as_str())
     }
 
     pub(crate) fn poll(&mut self, visible: bool, now: std::time::Instant, cx: &mut Context<Self>) {
@@ -660,7 +779,7 @@ impl WorkSidebar {
         if self.source.is_none() {
             self.source = cx.try_global::<IcedWorkSource>().cloned();
         }
-        let claims = self
+        self.work_claims = self
             .source
             .as_ref()
             .and_then(|source| source.owner.upgrade())
@@ -671,18 +790,6 @@ impl WorkSidebar {
                         .resolve_workspace_token(self.workspace.id)
                         .is_some_and(|id| catalog.claims.contains(&id))
                 })
-            });
-        self.notes_note = cx
-            .try_global::<crate::work_background::LiveWork>()
-            .and_then(|work| {
-                work.notes_note(
-                    &self.workspace.dir,
-                    self.workspace.local
-                        && gitterm_core::work::catalog::is_work(
-                            &self.workspace.owned_chats,
-                            claims,
-                        ),
-                )
             });
         let Some(source) = self.source.clone() else {
             return;
@@ -784,7 +891,7 @@ impl WorkSidebar {
             Ok(None)
         };
         let job = cx.background_executor().spawn(async move {
-            if !crate::work_background::local(&saved) {
+            if !crate::work_focus::local(&saved) {
                 let result = remote
                     .and_then(|remote| {
                         remote
@@ -799,11 +906,10 @@ impl WorkSidebar {
             cache.scope(|| {
                 let focus = if load_focus && saved.chats.is_empty() {
                     match &stage4 {
-                        Some(live) => crate::work_background::shard_focus(
-                            live,
-                            saved.workspace_uid.as_deref(),
-                        ),
-                        None => crate::work_background::load_focus(
+                        Some(live) => {
+                            crate::work_focus::shard_focus(live, saved.workspace_uid.as_deref())
+                        }
+                        None => crate::work_focus::load_focus(
                             &source.config,
                             std::path::Path::new(&saved.dir),
                         ),
@@ -919,7 +1025,7 @@ impl WorkSidebar {
                             this.running_task_ids = data.running_task_ids;
                             this.repo_recency = data.repo_recency;
                             this.pull_requests = data.pull_requests;
-                            this.issues = data.issues;
+                            this.send_work_interest();
                             this.collapsed_issue_groups = data.collapsed_issue_groups;
                             this.error = None;
                             this.preview_service_notice = this.workspace.local && facts_unavailable;
@@ -996,7 +1102,7 @@ impl WorkSidebar {
                         .and_then(|source| source.saved(self.workspace.id, cx))
                         .and_then(|saved| saved.workspace_uid.clone())
                 {
-                    crate::work_background::stage_focus(&live, &uid, focus);
+                    crate::work_focus::stage_focus(&live, &uid, focus);
                 }
                 // The shell's focus outcome also invalidates its reducer.
                 // Complete a new read after that notification has returned.
@@ -1064,7 +1170,7 @@ impl WorkSidebar {
             row.small = true;
             rows.push(row);
         }
-        if let Some(note) = &self.notes_note {
+        if let Some(note) = self.notes_line() {
             let mut row = Row::text(note);
             row.small = true;
             row.quiet = true;
@@ -3966,6 +4072,29 @@ impl crate::Shell {
 }
 
 impl crate::Shell {
+    pub(crate) fn sync_work_watch(&mut self, cx: &mut Context<Self>) {
+        let shown = self.active_workspace(cx).filter(|&id| {
+            let regions = &self.workspace(id).store.regions;
+            regions.sidebar_mode == crate::SidebarMode::Work
+                && !regions.sidebar_collapsed
+                && !crate::safe_mode::active(cx)
+        });
+        if self.visible_work_sidebar == shown {
+            return;
+        }
+        if let Some(id) = self.visible_work_sidebar
+            && let Some(sidebar) = self.work_sidebars.get(&id)
+        {
+            sidebar.update(cx, |view, cx| view.set_work_visible(false, cx));
+        }
+        self.visible_work_sidebar = shown;
+        if let Some(id) = shown
+            && let Some(sidebar) = self.work_sidebars.get(&id)
+        {
+            sidebar.update(cx, |view, cx| view.set_work_visible(true, cx));
+        }
+    }
+
     pub(crate) fn poll_work_overview(&self, cx: &mut Context<Self>) {
         self.sync_mirror_workers(cx);
         let Some(workspace) = self.active_workspace(cx) else {

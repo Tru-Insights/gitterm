@@ -1310,7 +1310,7 @@ fn source_safety_is_not_postponed_by_recent_config_validation() {
 }
 
 #[test]
-fn stage6_closed_workspace_catch_up_runs_in_agent_discovery() {
+fn stage6_parked_and_cli_catch_up_runs_in_agent_discovery() {
     use crate::chats::ChatBackend;
     let (root, mut live) = fixture();
     let home = root.path().join("home");
@@ -1321,19 +1321,20 @@ fn stage6_closed_workspace_catch_up_runs_in_agent_discovery() {
         serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"create","name":"Bash","input":{"command":"gh pr create --fill"}}]}}),
         serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"create","content":"https://github.com/owner/repo/pull/82"}]}}),
     ];
-    std::fs::write(
-        project.join("closed.jsonl"),
-        lines
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .unwrap();
+    let transcript = lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for id in ["closed", "cli", "unowned"] {
+        std::fs::write(project.join(format!("{id}.jsonl")), &transcript).unwrap();
+    }
     crate::atomic_file::write_atomically(
         &root.path().join("workspaces.json"),
         serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Closed","dir":root.path(),
-            "active":false,"abbrev":"C","color":"blue","tabs":[],"chats":["closed"]}]})
+            "active":false,"abbrev":"C","color":"blue","tabs":[],"chats":["closed"]},
+            {"name":"Open","dir":root.path(),"active":true,"abbrev":"O","color":"blue",
+            "tabs":[],"chats":["cli"]}]})
         .to_string()
         .as_bytes(),
     )
@@ -1341,14 +1342,155 @@ fn stage6_closed_workspace_catch_up_runs_in_agent_discovery() {
     live.home = Some(home);
     live.register_background().unwrap();
     live.refresh_background().unwrap();
-    let path = chat_facts::facts_path(
-        &chat_facts::facts_dir(root.path()),
-        ChatBackend::Claude,
-        "closed",
+    let dir = chat_facts::facts_dir(root.path());
+    for id in ["closed", "cli"] {
+        let path = chat_facts::facts_path(&dir, ChatBackend::Claude, id).unwrap();
+        let facts = chat_facts::load_facts(&path).unwrap().unwrap();
+        assert_eq!(facts.prs[0].number, 82);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+    }
+    assert!(
+        !chat_facts::facts_path(&dir, ChatBackend::Claude, "unowned")
+            .unwrap()
+            .exists()
+    );
+    live.finish().unwrap();
+}
+
+#[test]
+fn tru274_rereview_f1_worker_pr_keeps_coordinator_transcript_stale() {
+    use crate::tasks::*;
+    let (dir, live) = fixture();
+    let home = dir.path().join("home");
+    let transcript = home.join(".claude/projects/example/worker-chat.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, concat!(
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"create\",\"input\":{\"command\":\"gh pr create\"}}]}}\n",
+        "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"create\",\"content\":\"https://github.com/example/docs/pull/20\"}]}}\n"
+    )).unwrap();
+    let facts = chat_facts::facts_path(
+        &chat_facts::facts_dir(dir.path()),
+        crate::chats::ChatBackend::Claude,
+        "parent-chat",
     )
     .unwrap();
-    let facts = chat_facts::load_facts(&path).unwrap().unwrap();
-    assert_eq!(facts.prs[0].number, 82);
+    let coordinator = transcript.with_file_name("parent-chat.jsonl");
+    let checkout = dir.path().join("example-checkout");
+    let plan = checkout.join("notes/plan.md");
+    std::fs::create_dir_all(&checkout).unwrap();
+    assert!(crate::git_status::git_command()
+        .args(["init", "--quiet"])
+        .current_dir(&checkout)
+        .status()
+        .unwrap()
+        .success());
+    let lines = [
+        serde_json::json!({"type":"user","message":{"content":"Implement TEST-42"}}),
+        serde_json::json!({"type":"assistant","timestamp":"2026-11-29T09:00:00Z",
+            "message":{"content":[{"type":"tool_use","id":"write-plan","name":"Write",
+                "input":{"file_path":plan}}]}}),
+    ];
+    std::fs::write(
+        &coordinator,
+        lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    // Ensure the fixture transcript predates the PR-only facts write.
+    std::fs::File::options()
+        .write(true)
+        .open(&coordinator)
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        )
+        .unwrap();
+    let at = "2026-11-29T10:00:00Z";
+    let mut worker = Delegation::new_requested(
+        NewDelegation {
+            kind: DelegationKind::Implement,
+            parent: DelegationParent {
+                session_uid: "example-tab".into(),
+                chat_session_id: Some("parent-chat".into()),
+                workspace: "Example".into(),
+                cwd: dir.path().into(),
+            },
+            child: DelegationChild::TaskSession {
+                task_id: "example-task".into(),
+                task_session_id: None,
+                conversation: Some(HarnessConversationRef {
+                    backend: HarnessConversationBackend::Claude,
+                    session_id: "worker-chat".into(),
+                }),
+                preset_name: None,
+                model: None,
+                role: None,
+            },
+            brief: "Example worker".into(),
+            target: None,
+            previous: None,
+            options: Default::default(),
+        },
+        at,
+    );
+    worker.status = DelegationStatus::Completed;
+    worker.result = Some(DelegationResult {
+        handoff: Some(TaskHandoff {
+            summary: "Example result".into(),
+            decisions: vec![],
+            next_steps: vec![],
+            blockers: vec![],
+            updated_by_session_id: None,
+            updated_at: at.into(),
+        }),
+        ..Default::default()
+    });
+    let document = TaskStoreDocument {
+        delegations: vec![worker.clone()],
+        ..Default::default()
+    };
+    let tasks = dir.path().join("tasks.json");
+    std::fs::write(&tasks, serde_json::to_vec(&document).unwrap()).unwrap();
+    let store = TaskStore::load(tasks).unwrap();
+    live.scan_workers(&store, &[], &home, at.parse().unwrap());
+    let recorded = chat_facts::load_facts(&facts).unwrap().unwrap();
+    assert_eq!(recorded.prs[0].key().id(), "example/docs#20");
+    assert!(dir
+        .path()
+        .join("worker-pr-scans")
+        .join(&worker.delegation_id)
+        .is_file());
+    std::fs::write(transcript, b"invalid transcript").unwrap();
+    live.scan_workers(&store, &[], &home, at.parse().unwrap());
+    assert_eq!(chat_facts::load_facts(&facts).unwrap().unwrap(), recorded);
+    chat_facts::runtime::flush_live(
+        facts.parent().unwrap(),
+        crate::chats::ChatBackend::Claude,
+        "parent-chat",
+        chat_facts::runtime::RawFacts::default(),
+        vec![],
+        Some(&coordinator),
+        chat_facts::runtime::FactPaths {
+            home: Some(&home),
+            repos: &[],
+        },
+    )
+    .unwrap();
+    let caught = chat_facts::load_facts(&facts).unwrap().unwrap();
+    assert_eq!(caught.issue_keys, ["TEST-42"]);
+    assert_eq!(caught.documents, [plan]);
+    assert_eq!(caught.checkouts.len(), 1);
+    assert_eq!(caught.checkouts[0].dir, checkout.canonicalize().unwrap());
+    assert_eq!(caught.checkouts[0].edits, 1);
+    assert!(caught.backfilled && caught.documents_backfilled);
+    assert_eq!(caught.prs, recorded.prs);
+    assert_eq!(caught.live_created_prs, recorded.live_created_prs);
     live.finish().unwrap();
 }
 

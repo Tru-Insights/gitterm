@@ -161,7 +161,7 @@ impl SavedFacts {
             .open()
             .chain(catalog.closed_rows().filter(|(_, row)| row.is_parked()));
         let homes: Vec<_> = homes
-            .filter(|(_, saved)| crate::work_background::local(saved))
+            .filter(|(_, saved)| crate::work_focus::local(saved))
             .map(|(workspace, saved)| {
                 let id = saved.active.then_some(workspace);
                 let mut home_roots = saved.chats.clone();

@@ -2343,6 +2343,22 @@ impl crate::Shell {
                 ..
             })
         );
+        let work_park_claim = target
+            .filter(|_| {
+                matches!(
+                    &action,
+                    crate::workspace_config::LiveWorkspaceAction::Park { .. }
+                )
+            })
+            .and_then(|target| {
+                let owner = self.owner.read(cx);
+                owner
+                    .iced_catalog()?
+                    .claims
+                    .contains(&target)
+                    .then_some(())?;
+                owner.iced_workspace(target)?.workspace_uid.clone()
+            });
         let save = cx.background_executor().spawn(async move {
             crate::workspace_config::save_live_workspace_for(
                 &store,
@@ -2350,6 +2366,7 @@ impl crate::Shell {
                 selected,
                 binding,
                 keep_running,
+                work_park_claim,
             )
         });
         cx.spawn_in(window, async move |shell, cx| {

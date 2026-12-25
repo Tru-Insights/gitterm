@@ -330,7 +330,7 @@ pub(crate) fn connect(
     );
     let gpui = gpui_root.to_path_buf();
     let session = runtime.block_on(async {
-        let session = tokio::time::timeout(
+        let mut session = tokio::time::timeout(
             CONNECT_TIMEOUT,
             client::open(
                 &agent,
@@ -352,28 +352,34 @@ pub(crate) fn connect(
         // it; another root needs the owner's confirmation), so the app
         // offers it whenever P is not active. Nothing of this app writes
         // while it runs (nothing is mounted).
-        let needs_work_transfer = session.has_capability(stage4::STAGE6_TRANSFER_CAPABILITY)
+        let needs_stage6_transfer = session.has_capability(stage4::STAGE6_TRANSFER_CAPABILITY)
             && (!session.has_capability(stage4::WORK_DATA_MOVED_CAPABILITY)
                 || !session.has_capability(stage4::BROWSER_DATA_MOVED_CAPABILITY)
                 || !session.has_capability(stage4::PANE_RECEIPTS_MOVED_CAPABILITY));
-        if needs_work_transfer
+        let desktop_move = needs_stage6_transfer
             || !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
             || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)
-            || !session.has_capability(stage4::CONNECTIONS_CAPABILITY)
-        {
+            || !session.has_capability(stage4::CONNECTIONS_CAPABILITY);
+        let work_moved = if desktop_move {
             session
                 .activate_desktop_state(&gpui)
                 .await
-                .map_err(connect_error)?;
-            return session
+                .map_err(connect_error)?
+                .iter()
+                .any(|receipt| receipt.handoff == stage4::HANDOFF_WORK)
+        } else {
+            false
+        };
+        let work_move = !session.has_capability(stage4::WORK_CAPABILITY);
+        if work_move && !work_moved {
+            session.activate_work().await.map_err(connect_error)?;
+        }
+        if desktop_move || work_move {
+            session.capabilities = session
                 .handshake()
                 .await
-                .map_err(connect_error)
-                .map(|hello| {
-                    let mut session = session;
-                    session.capabilities = hello.capabilities;
-                    session
-                });
+                .map_err(connect_error)?
+                .capabilities;
         }
         Ok(session)
     })?;
@@ -873,6 +879,21 @@ impl Stage4Live {
 
     pub(crate) fn has_connection_service(&self) -> bool {
         matches!(&self.0.transport, Transport::Agent(_))
+    }
+
+    pub(crate) fn watch_work(
+        &self,
+        keys: Vec<String>,
+    ) -> Option<(
+        crate::work_client::Watch,
+        tokio::sync::mpsc::Receiver<crate::work_client::Update>,
+    )> {
+        let session = self.agent_session()?;
+        Some(crate::work_client::Watch::start(
+            self.0.runtime.handle(),
+            session,
+            keys,
+        ))
     }
 
     pub(crate) fn agent_session(&self) -> Option<Stage4Session> {
@@ -1477,15 +1498,12 @@ mod tests {
         );
         let live = live(agent.clone(), desktop.path(), gpui.path(), json!({}));
         assert_eq!(
-            crate::work_background::shard_focus(&live, Some("ws-1")),
+            crate::work_focus::shard_focus(&live, Some("ws-1")),
             Focus::AllRecent
         );
-        assert_eq!(
-            crate::work_background::shard_focus(&live, None),
-            Focus::Latest
-        );
-        crate::work_background::stage_focus(&live, "ws-2", &Focus::Coordinator("chat".into()));
-        crate::work_background::stage_focus(&live, "ws-1", &Focus::Latest);
+        assert_eq!(crate::work_focus::shard_focus(&live, None), Focus::Latest);
+        crate::work_focus::stage_focus(&live, "ws-2", &Focus::Coordinator("chat".into()));
+        crate::work_focus::stage_focus(&live, "ws-1", &Focus::Latest);
         assert_eq!(
             live.shard(GLOBAL_SHARD).unwrap()["overview_focus"],
             json!({"ws-2": {"coordinator": "chat"}})
