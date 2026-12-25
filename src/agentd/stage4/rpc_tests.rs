@@ -34,6 +34,19 @@ async fn fixture() -> Fixture {
 /// `settings` as the desktop `settings.json`; with `default_gpui`, an empty
 /// `gpui` directory beside the agent root is the agent's default GPUI root.
 pub(super) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture {
+    fixture_with_document(
+        settings,
+        default_gpui,
+        |_| json!({"workspaces": [], "active_workspace": 0}),
+    )
+    .await
+}
+
+pub(super) async fn fixture_with_document(
+    settings: &[u8],
+    default_gpui: bool,
+    document: impl FnOnce(&std::path::Path) -> serde_json::Value,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let agent = base.join("agent");
@@ -83,10 +96,7 @@ pub(super) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture
                 source_file: None,
                 replaces: None,
             },
-            json!({"workspaces": [], "active_workspace": 0})
-                .as_object()
-                .unwrap()
-                .clone(),
+            document(&base).as_object().unwrap().clone(),
         )
         .unwrap();
     }
@@ -108,7 +118,7 @@ pub(super) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture
     }
 }
 
-fn request<T>(message: T, owner: bool, proof: Option<&str>) -> Request<T> {
+pub(super) fn request<T>(message: T, owner: bool, proof: Option<&str>) -> Request<T> {
     let mut request = Request::new(message);
     if owner {
         request.extensions_mut().insert(LocalOwnerConnection {

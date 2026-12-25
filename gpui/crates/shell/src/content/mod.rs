@@ -15,6 +15,52 @@ pub(crate) mod window;
 
 use std::path::{Path, PathBuf};
 
+/// How a text file's page looks beyond light or dark.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextLook {
+    pub font: f32,
+    /// The highlight behind selected text, as `0xrrggbb`.
+    pub selection: u32,
+}
+
+impl TextLook {
+    pub(crate) fn current(cx: &gpui::App) -> Self {
+        let dark = gpui_component::Theme::global(cx).mode.is_dark();
+        Self {
+            font: crate::theme::font_sizes(cx).ui,
+            selection: crate::theme::selection_rgb(crate::theme::selection_color(cx), dark),
+        }
+    }
+
+    fn standard(dark: bool) -> Self {
+        Self {
+            font: crate::theme::UI_FONT_SIZE,
+            selection: crate::theme::selection_rgb(Default::default(), dark),
+        }
+    }
+
+    /// WebKit lightens a fully opaque selection color; one step less is exact.
+    fn selection_css(self) -> String {
+        format!("#{:06x}fe", self.selection)
+    }
+
+    /// Markdown pages come styled from core; HTML files keep their own colors.
+    fn page(self, path: &Path, html: String) -> String {
+        let markdown = path.extension().is_some_and(|extension| {
+            ["md", "markdown"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        });
+        if !markdown {
+            return html;
+        }
+        format!(
+            "{html}<style>::selection{{background:{}}}</style>",
+            self.selection_css()
+        )
+    }
+}
+
 /// Captured origin; a completion must never consult a replacement active pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origin {
@@ -36,20 +82,20 @@ impl Document {
     /// Run on a worker. Keep core size limits, Markdown assets and optional
     /// Excalidraw validation; a failed/unsupported read is an explicit error.
     pub fn local_file(root: &Path, relative: &Path, dark: bool) -> Result<Self, String> {
-        Self::local_file_with_font(root, relative, dark, crate::theme::UI_FONT_SIZE)
+        Self::local_file_with_look(root, relative, dark, TextLook::standard(dark))
     }
 
-    pub(super) fn local_file_with_font(
+    pub(super) fn local_file_with_look(
         root: &Path,
         relative: &Path,
         dark: bool,
-        font: f32,
+        look: TextLook,
     ) -> Result<Self, String> {
         let load = gitterm_core::content::collect_contained_file_load(0, root, relative, dark)
             .map_err(|e| format!("Cannot preview {}: {e}", root.join(relative).display()))?;
         if let Some(html) = load.webview_content {
             return Ok(Self {
-                html,
+                html: look.page(relative, html),
                 text: load.file_content,
                 signature: load.file_signature,
                 page_url: None,
@@ -103,14 +149,14 @@ impl Document {
                 path.display()
             ));
         }
-        Self::text_load(&path, load, dark, font)
+        Self::text_load(&path, load, dark, look)
     }
 
     pub(crate) fn remote_file(
         source: &crate::remote_client::source::RemoteSource,
         path: &Path,
         dark: bool,
-        font: f32,
+        look: TextLook,
     ) -> Result<Self, String> {
         let content = source
             .client
@@ -119,22 +165,23 @@ impl Document {
             gitterm_core::content::shape_source_file_load(0, path.to_path_buf(), content, dark);
         if let Some(html) = load.webview_content {
             return Ok(Self {
-                html,
+                html: look.page(path, html),
                 text: load.file_content,
                 signature: None,
                 page_url: None,
             });
         }
-        Self::text_load(path, load, dark, font)
+        Self::text_load(path, load, dark, look)
     }
 
     fn text_load(
         path: &Path,
         load: gitterm_core::content::FileLoadSnapshot,
         dark: bool,
-        font: f32,
+        look: TextLook,
     ) -> Result<Self, String> {
         let escape = gitterm_core::file_page::html_escape;
+        let (font, selection) = (look.font, look.selection_css());
         let (background, foreground, muted) = if dark {
             ("#1e1e2e", "#cdd6f4", "#9399b2")
         } else {
@@ -163,10 +210,7 @@ impl Document {
         }
         body.push_str("<div class=\"source\">");
         for (i, line) in load.file_content.lines().take(limit).enumerate() {
-            body.push_str(&format!(
-                "<div class=\"line\"><span class=\"line-number\">{:4}</span> ",
-                i + 1
-            ));
+            body.push_str(&format!("<div class=\"line\" data-line=\"{:4}\">", i + 1));
             if let Some(line) = highlighted.as_ref().and_then(|lines| lines.get(i)) {
                 for segment in &line.segments {
                     let [r, g, b] = segment.color;
@@ -192,7 +236,7 @@ impl Document {
         body.push_str("</div>");
         Ok(Self {
             html: format!(
-                "<!doctype html><html><meta charset=\"utf-8\"><style>body{{margin:0;background:{background};color:{foreground};font:{font}px/1.3 monospace}}.source{{padding:8px}}.line{{white-space:pre;padding:1px 4px;min-width:max-content}}.line-number{{color:{muted};user-select:none}}p{{padding:6px 10px;margin:0}}span{{font-family:monospace}}</style><body>{body}</body></html>"
+                "<!doctype html><html><meta charset=\"utf-8\"><style>body{{margin:0;background:{background};color:{foreground};font:{font}px/1.3 monospace}}.source{{padding:8px}}.line{{white-space:pre;padding:1px 4px;min-width:max-content}}.line::before{{content:attr(data-line);color:{muted};margin-right:1ch}}::selection{{background:{selection}}}p{{padding:6px 10px;margin:0}}span{{font-family:monospace}}</style><body>{body}</body></html>"
             ),
             text: load.file_content,
             signature: load.file_signature,

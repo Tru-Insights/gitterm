@@ -18,7 +18,7 @@
 //! availability, so the installer must register their handlers to keep them enabled.
 
 use crate::workspace_bar::{Machine, Outcome};
-use gitterm_core::settings::ChatWidth;
+use gitterm_core::settings::{ChatWidth, SelectionColor};
 use gpui::{Action, App, Global, KeyBinding, Menu, MenuItem, SystemMenuType, actions};
 
 actions!(
@@ -134,6 +134,12 @@ pub struct SetChatWidth {
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = gitterm_iced, no_json)]
+pub struct SetSelectionColor {
+    pub color: SelectionColor,
+}
+
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = gitterm_iced, no_json)]
 pub struct MachineCommand {
     pub outcome: Outcome,
 }
@@ -235,6 +241,13 @@ fn menus_with_machines(machines: &MachinesMenu) -> Vec<Menu> {
                 Menu::new("Chat width").items(
                     ChatWidth::ALL
                         .map(|width| MenuItem::action(width.to_string(), SetChatWidth { width })),
+                ),
+            ),
+            MenuItem::submenu(
+                Menu::new("Highlight Color").items(
+                    SelectionColor::ALL.map(|color| {
+                        MenuItem::action(color.to_string(), SetSelectionColor { color })
+                    }),
                 ),
             ),
             MenuItem::separator(),
@@ -684,6 +697,7 @@ pub const NATIVE_MENU_ACTIONS: &[&str] = &[
     "IncreaseChatFont",
     "DecreaseChatFont",
     "SetChatWidth",
+    "SetSelectionColor",
     "ToggleTheme",
     "ToggleTerminalLogMirroring",
     "OpenPlansViewer",
@@ -800,6 +814,14 @@ mod tests {
             "  Medium",
             "  Wide",
             "  Full",
+            // Added in GPUI; Iced had one fixed highlight.
+            "HighlightColor",
+            "  Blue",
+            "  Purple",
+            "  Teal",
+            "  Amber",
+            "  Pink",
+            "  Subtle",
             "---",
             "ToggleLight/DarkTheme",
             "ToggleTerminalLogMirroring",
@@ -1276,9 +1298,9 @@ mod tests {
         for (variable, item) in [
             ("increase_chat_font", &view.items[2]),
             ("decrease_chat_font", &view.items[3]),
-            ("toggle_theme", &view.items[6]),
-            ("toggle_terminal_log_mirroring", &view.items[7]),
-            ("open_plans_viewer", &view.items[9]),
+            ("toggle_theme", &view.items[7]),
+            ("toggle_terminal_log_mirroring", &view.items[8]),
+            ("open_plans_viewer", &view.items[10]),
         ] {
             let MenuItem::Action { action, .. } = item else {
                 panic!("Expected action")
@@ -1320,6 +1342,15 @@ mod tests {
                 panic!("Expected width action")
             };
             assert!(action.partial_eq(&SetChatWidth { width }));
+        }
+        let MenuItem::Submenu(colors) = &view.items[5] else {
+            panic!("Expected highlight submenu")
+        };
+        for (item, color) in colors.items.iter().zip(SelectionColor::ALL) {
+            let MenuItem::Action { action, .. } = item else {
+                panic!("Expected highlight action")
+            };
+            assert!(action.partial_eq(&SetSelectionColor { color }));
         }
         for (key, selection) in [
             ("j", FileSelection::Next),

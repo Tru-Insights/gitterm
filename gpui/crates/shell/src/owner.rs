@@ -30,6 +30,9 @@ pub struct WorkspaceOwner {
     pub model: WorkspaceStatus,
     pub error: Option<String>,
     workspace_recovery_notice: Option<String>,
+    /// Each host's standing problem, by remote id. Kept apart from `error`,
+    /// which every catalog publication replaces.
+    host_notices: std::collections::BTreeMap<String, HostNotice>,
     pub(crate) workspace_save_pending: bool,
     pub(crate) chat_shutdown: Arc<crate::chat::RuntimeShutdown>,
     _chat_quit: Subscription,
@@ -63,6 +66,11 @@ pub struct WorkspaceOwner {
     _tasks: Vec<Task<()>>,
     _quit: Option<Subscription>,
 }
+struct HostNotice {
+    message: String,
+    dismissed: bool,
+}
+
 pub(crate) struct WorkspaceRecoveryNotice;
 impl EventEmitter<WorkspaceRecoveryNotice> for WorkspaceOwner {}
 
@@ -79,11 +87,51 @@ impl WorkspaceOwner {
         self.workspace_recovery_notice
             .as_deref()
             .or(self.error.as_deref())
+            .or_else(|| self.shown_host_notice().map(|notice| &*notice.message))
+    }
+
+    fn shown_host_notice(&self) -> Option<&HostNotice> {
+        self.host_notices.values().find(|notice| !notice.dismissed)
+    }
+
+    /// Replaces a host's notice and returns whether it changed. A dismissed
+    /// notice stays dismissed while polls keep reporting the same message.
+    pub(crate) fn set_host_notice(&mut self, host: &str, message: Option<String>) -> bool {
+        if self.host_notices.get(host).map(|notice| &notice.message) == message.as_ref() {
+            return false;
+        }
+        match message {
+            Some(message) => {
+                let notice = HostNotice {
+                    message,
+                    dismissed: false,
+                };
+                self.host_notices.insert(host.to_owned(), notice);
+            }
+            None => {
+                self.host_notices.remove(host);
+            }
+        }
+        true
+    }
+
+    /// Forgets hosts that are no longer configured.
+    pub(crate) fn retain_host_notices(&mut self, configured: impl Fn(&str) -> bool) -> bool {
+        let before = self.host_notices.len();
+        self.host_notices.retain(|host, _| configured(host));
+        self.host_notices.len() != before
     }
 
     pub(crate) fn dismiss_notice(&mut self) {
-        if self.workspace_recovery_notice.take().is_none() {
-            self.error = None;
+        if self.workspace_recovery_notice.take().is_some() || self.error.take().is_some() {
+            return;
+        }
+        if let Some(notice) = self
+            .host_notices
+            .values_mut()
+            .find(|notice| !notice.dismissed)
+        {
+            notice.dismissed = true;
         }
     }
 
@@ -360,6 +408,7 @@ impl WorkspaceOwner {
             file_sender,
             error: startup_error,
             workspace_recovery_notice: None,
+            host_notices: Default::default(),
             workspace_save_pending: false,
             chats: Default::default(),
             mounted_callers: Default::default(),
@@ -1140,10 +1189,6 @@ impl WorkspaceOwner {
                 cx.notify();
             }
         }
-    }
-    /// The guarded preview writer, when this owner has one.
-    pub(crate) fn preview_writer(&self) -> Option<Arc<crate::preview::Writer>> {
-        self.store.as_ref()?.guard.clone()
     }
     pub(crate) fn preview(&self) -> Option<Arc<gitterm_core::preview::Preview>> {
         self.store
@@ -2204,6 +2249,46 @@ mod executor_failure_tests {
             .unwrap();
         cx.run_until_parked();
         owner.read_with(cx, |owner, _| assert!(owner.notice().is_none()));
+    }
+
+    #[gpui::test]
+    fn host_notice_survives_catalog_publications_and_stays_dismissed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        let root = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(root.path());
+        let owner = cx.new(|cx| WorkspaceOwner::new(Default::default(), Some(store), cx));
+        owner.update(cx, |owner, cx| {
+            let missing = || Some("Garden needs a workspace on Mini".to_owned());
+            assert!(owner.set_host_notice("mini", missing()));
+            for _ in 0..2 {
+                owner.apply_desktop_document_with_receipt(
+                    root.path(),
+                    Default::default(),
+                    None,
+                    cx,
+                );
+                assert_eq!(owner.notice(), missing().as_deref());
+                assert!(!owner.set_host_notice("mini", missing()));
+            }
+            // An action's own error shows first and is dismissed first.
+            owner.error = Some("Action failed".into());
+            assert_eq!(owner.notice(), Some("Action failed"));
+            owner.dismiss_notice();
+            assert_eq!(owner.notice(), missing().as_deref());
+            owner.dismiss_notice();
+            assert!(!owner.set_host_notice("mini", missing()));
+            assert_eq!(owner.notice(), None);
+            // A different problem is news; a solved one or a removed host is not.
+            assert!(owner.set_host_notice("mini", Some("Offline".into())));
+            assert_eq!(owner.notice(), Some("Offline"));
+            assert!(owner.set_host_notice("mini", None));
+            assert_eq!(owner.notice(), None);
+            assert!(owner.set_host_notice("mini", missing()));
+            assert!(owner.retain_host_notices(|_| false));
+            assert_eq!(owner.notice(), None);
+        });
     }
 
     #[gpui::test]

@@ -36,6 +36,10 @@ impl AggregateModel {
         self.state.reduce(intent)
     }
 
+    pub(crate) fn marks_saved(&mut self) {
+        self.state.marks_saved();
+    }
+
     /// Native pages do not expose IPC, but the shared reducer still owns their identity.
     pub fn page() -> PageIdentity {
         static NEXT: AtomicU64 = AtomicU64::new(1);

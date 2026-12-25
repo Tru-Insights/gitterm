@@ -71,7 +71,7 @@ pub(in crate::agentd) fn workspace(
     Ok(row)
 }
 
-pub(super) fn resolve_checkout(
+pub(in crate::agentd) fn resolve_checkout(
     snapshot: &Snapshot,
     host_id: &str,
     cwd: &str,

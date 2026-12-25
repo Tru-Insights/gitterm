@@ -1235,6 +1235,8 @@ message ReviewMark {
 
 message ReviewMarksRequest {
   string checkout = 1;
+  // Required with a shared bearer. Local devices may omit it.
+  string catalog_id = 2;
 }
 
 message ReviewMarksSnapshot {
@@ -1256,10 +1258,13 @@ message ReviewMarksPatchRequest {
   string request_id = 1;
   string checkout = 2;
   repeated ReviewMarkChange changes = 3;
+  string catalog_id = 4;
 }
 
 message ReviewMarksReceipt {
   string request_id = 1;
+  // The checkout and revision at the time of the commit. Get or Watch
+  // supplies the current file marks.
   ReviewMarksSnapshot snapshot = 2;
 }
 

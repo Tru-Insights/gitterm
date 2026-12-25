@@ -203,12 +203,12 @@ impl GitTermAgentService {
     pub(crate) fn with_stage4_fixture(
         mut self,
         services: Arc<super::stage4::rpc::Stage4Services>,
-        catalog: CatalogService,
+        catalog: Option<CatalogService>,
     ) -> Self {
         self.stage4_floor = Some(services.host.floor().clone());
         self.desktop = services.identity.clone();
         self.stage4 = Some(services);
-        self.catalog = Some(catalog);
+        self.catalog = catalog;
         self
     }
 
@@ -1250,6 +1250,12 @@ impl GitTermAgent for GitTermAgentService {
             if let Some(stage4) = &self.stage4 {
                 capabilities.extend(stage4.capabilities());
             }
+        } else if self
+            .stage4
+            .as_ref()
+            .is_some_and(|stage4| stage4.review_marks_active())
+        {
+            capabilities.push(gitterm_core::stage4::REVIEW_MARKS_CAPABILITY.into());
         }
         Ok(Response::new(HandshakeResponse {
             installation_id,
@@ -3540,27 +3546,29 @@ pub(super) async fn serve_address(
             },
         )
     });
-    let authenticated_service =
-        GitTermAgentServer::with_interceptor(service, move |request: Request<()>| {
-            if request
-                .metadata()
-                .contains_key(gitterm_core::remote::metadata::CONNECTION)
-            {
-                return Err(Status::permission_denied(
-                    "connection relay requires the local owner listener",
-                ));
-            }
-            if is_authorized_metadata(request.metadata(), &expected)
-                || (request
-                    .remote_addr()
-                    .is_some_and(|address| address.ip().is_loopback())
-                    && is_authorized_metadata(request.metadata(), &own))
-            {
-                Ok(request)
-            } else {
-                Err(Status::unauthenticated("missing or invalid bearer token"))
-            }
-        });
+    #[cfg(target_os = "macos")]
+    let marks = service.stage4();
+    let bearer = move |request: Request<()>| {
+        if request
+            .metadata()
+            .contains_key(gitterm_core::remote::metadata::CONNECTION)
+        {
+            return Err(Status::permission_denied(
+                "connection relay requires the local owner listener",
+            ));
+        }
+        if is_authorized_metadata(request.metadata(), &expected)
+            || (request
+                .remote_addr()
+                .is_some_and(|address| address.ip().is_loopback())
+                && is_authorized_metadata(request.metadata(), &own))
+        {
+            Ok(request)
+        } else {
+            Err(Status::unauthenticated("missing or invalid bearer token"))
+        }
+    };
+    let authenticated_service = GitTermAgentServer::with_interceptor(service, bearer.clone());
     let mut server = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT));
@@ -3569,6 +3577,16 @@ pub(super) async fn serve_address(
     let router = router
         .add_optional_service(catalog)
         .add_optional_service(repo);
+    #[cfg(target_os = "macos")]
+    let router = router.add_optional_service(marks.map(|services| {
+        super::protocol::v6::review_marks_server::ReviewMarksServer::with_interceptor(
+            super::stage4::review_marks_rpc::ReviewMarksRpc {
+                services,
+                shared: true,
+            },
+            bearer,
+        )
+    }));
     router.serve(address).await
 }
 
