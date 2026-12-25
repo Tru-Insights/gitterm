@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const STAGE4_FIXTURE_KEYCHAIN_LIBRARY: &str = "agent-keychain.dylib";
+
 pub(crate) struct AgentFixture {
     child: Child,
     pub(crate) config: RemoteAgentConfig,
@@ -60,6 +62,24 @@ impl AgentFixture {
     }
 
     pub(crate) fn start(home: &Path, desktop: &Path, temporary: &Path) -> Self {
+        Self::start_with_presentation(home, desktop, temporary, None)
+    }
+
+    pub(crate) fn start_for_stage4_audit(
+        home: &Path,
+        desktop: &Path,
+        temporary: &Path,
+        presentation: &Path,
+    ) -> Self {
+        Self::start_with_presentation(home, desktop, temporary, Some(presentation))
+    }
+
+    fn start_with_presentation(
+        home: &Path,
+        desktop: &Path,
+        temporary: &Path,
+        presentation: Option<&Path>,
+    ) -> Self {
         assert!(home.is_absolute() && home.starts_with(temporary));
         assert!(desktop.is_absolute() && desktop.starts_with(temporary));
         let service = home.join(".config/gitterm-v6-agent");
@@ -67,7 +87,12 @@ impl AgentFixture {
         let token_file = service.join("token");
         fs::write(&token_file, uuid::Uuid::new_v4().to_string()).unwrap();
         fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
-        let loopback = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let loopback = || loop {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            if !(8797..=8799).contains(&socket.local_addr().unwrap().port()) {
+                break socket;
+            }
+        };
         let socket = loopback();
         let task_mcp = loopback();
         let browser_mcp = loopback();
@@ -83,16 +108,67 @@ impl AgentFixture {
         )
         .unwrap();
         drop((socket, task_mcp, browser_mcp));
+        let fixture = Self::spawn(home, desktop, temporary, presentation, service);
+        let source = desktop.canonicalize().unwrap();
+        let backend = fixture.catalog_owner();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    backend.activate_catalog(source.to_str().unwrap().into(), false, false, None),
+                )
+                .await
+                .expect("fixture catalog activation timed out")
+                .expect("activate disposable catalog as local owner");
+            });
+        fixture
+    }
+
+    pub(crate) fn restart_for_stage4_audit(
+        home: &Path,
+        desktop: &Path,
+        temporary: &Path,
+        presentation: &Path,
+    ) -> Self {
+        Self::spawn(
+            home,
+            desktop,
+            temporary,
+            Some(presentation),
+            home.join(".config/gitterm-v6-agent"),
+        )
+    }
+
+    fn spawn(
+        home: &Path,
+        desktop: &Path,
+        temporary: &Path,
+        presentation: Option<&Path>,
+        service: PathBuf,
+    ) -> Self {
+        assert!(home.is_absolute() && home.starts_with(temporary));
+        assert!(desktop.is_absolute() && desktop.starts_with(temporary));
+        if let Some(presentation) = presentation {
+            assert!(presentation.is_absolute() && presentation.starts_with(temporary));
+        }
         // The wrapper receives EOF even if the GPUI test process aborts.
         // It only signals the service it launched for this fixture.
-        let child = Command::new("/bin/sh")
+        let mut command = Command::new("/bin/sh");
+        command
             .arg("-c")
             .arg(
                 r#"
 agent=$1
 pid_file=$2
 shift 2
-"$agent" "$@" </dev/null &
+if [ -n "${GITTERM_STAGE4_FIXTURE_KEYCHAIN_LIBRARY:-}" ]; then
+    DYLD_INSERT_LIBRARIES="$GITTERM_STAGE4_FIXTURE_KEYCHAIN_LIBRARY" "$agent" "$@" </dev/null &
+else
+    "$agent" "$@" </dev/null &
+fi
 child=$!
 printf '%s\n' "$child" > "$pid_file"
 while IFS= read -r line; do :; done
@@ -118,9 +194,20 @@ wait "$child"
                     home.display(),
                     temporary.display()
                 ),
-            )
-            .spawn()
-            .unwrap();
+            );
+        if let Some(presentation) = presentation {
+            command
+                .env("GITTERM_GPUI_CONFIG_DIR", presentation)
+                .env(
+                    "GITTERM_STAGE4_FIXTURE_KEYCHAIN_LIBRARY",
+                    temporary.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+                )
+                .env(
+                    "GITTERM_STAGE4_FIXTURE_KEYCHAIN",
+                    temporary.join("agent.keychain-db"),
+                );
+        }
+        let child = command.spawn().unwrap();
         let config = crate::local_agent::agent_under(home).unwrap();
         let mut fixture = Self {
             child,
@@ -128,9 +215,9 @@ wait "$child"
             state_dir: service,
         };
         let deadline = Instant::now() + Duration::from_secs(15);
-        let handshake = loop {
+        loop {
             match AgentClient::default().handshake(&fixture.config) {
-                Ok(handshake) => break handshake,
+                Ok(_) => break,
                 Err(error) => {
                     assert!(
                         fixture.child.try_wait().unwrap().is_none(),
@@ -143,27 +230,7 @@ wait "$child"
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-        };
-        let source = desktop.canonicalize().unwrap();
-        let backend = crate::local_agent::workspace_catalog_owner(
-            fixture.config.clone(),
-            &fixture.state_dir,
-            &handshake,
-        )
-        .unwrap();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(15),
-                    backend.activate_catalog(source.to_str().unwrap().into(), false, false, None),
-                )
-                .await
-                .expect("fixture catalog activation timed out")
-                .expect("activate disposable catalog as local owner");
-            });
+        }
         fixture
     }
 }
