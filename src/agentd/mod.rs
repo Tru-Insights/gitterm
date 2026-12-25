@@ -29,6 +29,8 @@ mod keep_awake;
 mod mcp_credentials;
 mod pr_stream;
 mod pr_watch;
+#[cfg(target_os = "macos")]
+mod repo_feed;
 pub mod task_host;
 
 mod task_executor;

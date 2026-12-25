@@ -303,6 +303,7 @@ pub(super) async fn dispatch(
     envelope: TaskControlEnvelope,
     inputs: &LaunchInputs,
     runs: &mut Runs,
+    #[cfg(target_os = "macos")] worktree_actions: &super::repo_feed::actions::WorktreeActions,
 ) {
     if !inputs.workers_available()
         && matches!(
@@ -354,6 +355,25 @@ pub(super) async fn dispatch(
             }
         }
     };
+    #[cfg(target_os = "macos")]
+    {
+        use gitterm_core::task_mcp::TaskControlOperation;
+        let source = match &envelope.operation {
+            TaskControlOperation::Create(request) => Some(request.repository_path.as_path()),
+            TaskControlOperation::DelegateTask(request) => request
+                .checkout
+                .as_deref()
+                .or(request.repo.as_deref())
+                .or(cwd.as_deref()),
+            _ => None,
+        };
+        if source.is_some_and(|source| worktree_actions.blocks_creation(source)) {
+            envelope.reply.send(Err(
+                "A worktree action is already pending on this path".into()
+            ));
+            return;
+        }
+    }
     if let Some(effect) = exec
         .host
         .dispatch_with_caller(envelope, task.as_deref(), cwd.as_deref())

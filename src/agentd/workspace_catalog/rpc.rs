@@ -825,7 +825,7 @@ fn encoding_error(error: serde_json::Error) -> CatalogError {
     CatalogError::Io(format!("encode workspace catalog response: {error}"))
 }
 
-fn status(error: CatalogError) -> Status {
+pub(in crate::agentd) fn status(error: CatalogError) -> Status {
     match error {
         CatalogError::Inactive => {
             Status::with_details(

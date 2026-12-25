@@ -45,12 +45,25 @@ fn is_local(row: &WorkspaceConfig<String>) -> bool {
         )
 }
 
-pub(super) fn admit(
+pub(in crate::agentd) fn admit(
     snapshot: &Snapshot,
     host_id: &str,
     workspace_uid: &str,
     cwd: &str,
 ) -> Result<(WorkspaceConfig<String>, String)> {
+    let row = workspace(snapshot, host_id, workspace_uid)?;
+    let cwd = canonical_checkout(cwd)?;
+    if match_depth(&row, Path::new(&cwd)).is_none() {
+        return Err(CatalogError::Target);
+    }
+    Ok((row, cwd))
+}
+
+pub(in crate::agentd) fn workspace(
+    snapshot: &Snapshot,
+    host_id: &str,
+    workspace_uid: &str,
+) -> Result<WorkspaceConfig<String>> {
     if host_id != snapshot.catalog_id || workspace_uid.is_empty() {
         return Err(CatalogError::Target);
     }
@@ -62,11 +75,7 @@ pub(super) fn admit(
     if !is_local(&row) {
         return Err(CatalogError::Target);
     }
-    let cwd = canonical_checkout(cwd)?;
-    if match_depth(&row, Path::new(&cwd)).is_none() {
-        return Err(CatalogError::Target);
-    }
-    Ok((row, cwd))
+    Ok(row)
 }
 
 pub(in crate::agentd) fn resolve_checkout(
@@ -113,7 +122,7 @@ fn match_depth(row: &WorkspaceConfig<String>, cwd: &Path) -> Option<usize> {
         .max()
 }
 
-fn canonical_checkout(path: &str) -> Result<String> {
+pub(in crate::agentd) fn canonical_checkout(path: &str) -> Result<String> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return Err(CatalogError::Target);
