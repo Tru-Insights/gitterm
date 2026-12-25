@@ -285,6 +285,14 @@ impl StateLock {
         self.identity
     }
 }
+/// Whether a directory identity read back from a saved record is `current`.
+/// macOS can number the same volume differently after a restart, so there only
+/// the inode has to agree. Callers add their own evidence (the path, or a
+/// matching record on the other side). Compare live readings with `==`.
+pub fn same_saved_directory(saved: (u64, u64), current: (u64, u64)) -> bool {
+    saved == current || (cfg!(target_os = "macos") && saved.1 == current.1)
+}
+
 impl Drop for StateLock {
     fn drop(&mut self) {
         // A forked child may still hold the inherited descriptor until exec.
