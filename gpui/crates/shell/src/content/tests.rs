@@ -656,8 +656,17 @@ fn source_viewer_has_iced_line_numbers_shared_highlighting_limits_and_monospace(
     for dark in [true, false] {
         let doc = Document::local_file(dir.path(), Path::new("source.rs"), dark).unwrap();
         assert_eq!(doc.text, text);
-        assert_eq!(doc.html().matches("class=\"line-number\"").count(), 4);
-        assert!(doc.html().contains("class=\"line-number\">   1</span>"));
+        assert_eq!(doc.html().matches("data-line=\"").count(), 4);
+        assert!(doc.html().contains("data-line=\"   1\">"));
+        let highlight = crate::theme::selection_rgb(Default::default(), dark);
+        let highlight = format!("::selection{{background:#{highlight:06x}fe}}");
+        assert!(doc.html().contains(&highlight));
+        std::fs::write(dir.path().join("notes.md"), "# Notes").unwrap();
+        std::fs::write(dir.path().join("own.html"), "<p>Own colors</p>").unwrap();
+        for (name, styled) in [("notes.md", true), ("own.html", false)] {
+            let doc = Document::local_file(dir.path(), Path::new(name), dark).unwrap();
+            assert_eq!(doc.html().contains(&highlight), styled, "{name}");
+        }
         assert!(doc.html().contains("font:13px/1.3 monospace"));
         assert!(doc.html().contains("font-family:monospace"));
         let (lines, notice) = gitterm_core::content::syntax::build_syntax_highlight_lines(
@@ -676,7 +685,7 @@ fn source_viewer_has_iced_line_numbers_shared_highlighting_limits_and_monospace(
     }
     std::fs::write(dir.path().join("many.txt"), "line\n".repeat(1201)).unwrap();
     let doc = Document::local_file(dir.path(), Path::new("many.txt"), true).unwrap();
-    assert_eq!(doc.html().matches("class=\"line-number\"").count(), 1200);
+    assert_eq!(doc.html().matches("data-line=\"").count(), 1200);
     assert!(
         doc.html()
             .contains("Rendering first 1200 of 1201 lines (1 hidden) for performance.")

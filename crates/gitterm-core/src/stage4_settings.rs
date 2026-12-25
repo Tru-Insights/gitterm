@@ -15,13 +15,14 @@ use crate::settings::DesktopSettings;
 
 /// Device presentation keys of `settings.json` (device identity design,
 /// "Inventory of the three mixed sources").
-pub const PRESENTATION_KEYS: [&str; 10] = [
+pub const PRESENTATION_KEYS: [&str; 11] = [
     "terminal_font_size",
     "ui_font_size",
     "chat_font_size",
     "font_size",
     "theme",
     "chat_width",
+    "selection_color",
     "sidebar_width",
     "show_hidden",
     "console_height",

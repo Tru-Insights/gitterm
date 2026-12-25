@@ -302,6 +302,8 @@ pub struct Shell {
     repo_snapshot: chrome_cache::RepoSnapshot,
     repo_snapshot_key: Option<String>,
     saved_facts_generation: u64,
+    saved_facts_running: bool,
+    saved_facts_dirty: bool,
     bar_menu: Option<workspace_bar::Menu>,
     browser: browser::State,
     work_sidebars: HashMap<WorkspaceId, Entity<work_sidebar::WorkSidebar>>,
@@ -939,6 +941,8 @@ impl Shell {
             repo_snapshot: Default::default(),
             repo_snapshot_key: None,
             saved_facts_generation: 0,
+            saved_facts_running: false,
+            saved_facts_dirty: false,
             bar_menu: None,
             browser: browser::State::new(cx),
             work_sidebars: HashMap::new(),
@@ -3602,6 +3606,8 @@ impl Shell {
             .iced_catalog()
             .map(Self::saved_facts_catalog_key);
         if key != self.saved_facts_catalog_key {
+            // A read already running only takes this key when it reruns.
+            self.saved_facts_catalog_key = key;
             if cx.try_global::<work_sidebar::IcedWorkSource>().is_some() {
                 self.work_catalog_saved(cx);
             }
@@ -3691,10 +3697,17 @@ impl Shell {
             }
             return;
         };
+        if self.saved_facts_running {
+            self.saved_facts_dirty = true;
+            return;
+        }
+        self.saved_facts_running = true;
+        #[cfg(test)]
+        roster_sync_tests::FACTS_READS.set(roster_sync_tests::FACTS_READS.get() + 1);
         let source = catalog.source.clone();
         let snapshot = catalog.clone();
         let key = Self::saved_facts_catalog_key(catalog);
-        self.saved_facts_catalog_key = Some(key);
+        self.saved_facts_catalog_key = Some(key.clone());
         self.saved_facts_generation = self.saved_facts_generation.wrapping_add(1);
         let generation = self.saved_facts_generation;
         let roots = {
@@ -3769,52 +3782,68 @@ impl Shell {
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
-                if shell.saved_facts_generation != generation {
-                    return;
-                }
-                let Some(catalog) = shell.owner.read(cx).iced_catalog() else {
-                    return;
-                };
-                if Self::saved_facts_catalog_key(catalog)
-                    != shell.saved_facts_catalog_key.as_deref().unwrap_or_default()
-                {
-                    return;
-                }
-                let source = catalog.source.clone();
-                if result.0.is_ok() {
-                    shell.connect_remotes(cx);
-                }
-                if !result.4 && !result.5 {
-                    return;
-                }
-                if result.5 {
-                    shell.roster_facts_error = result.3;
-                    match result.1 {
-                        Ok(facts) => {
-                            shell.find_key.replace(None);
-                            shell.roster_facts = Some(std::sync::Arc::new(facts));
-                            shell.sync_rosters(cx);
-                        }
-                        Err(error) => eprintln!("read Iced roster {}: {error:#}", source.display()),
+                // Finish the flight even when the result is stale or failed.
+                (|| {
+                    if shell.saved_facts_generation != generation {
+                        return;
                     }
-                }
-                if result.4 {
-                    shell.saved_facts_error = result.2;
-                    match result.0 {
-                        Ok(facts) => {
-                            let machines_changed = facts.repo_machines
-                                != shell.saved_facts.shared_snapshot().repo_machines;
-                            shell.saved_facts.replace(facts);
-                            if machines_changed {
-                                shell.sync_machine_menus(cx);
+                    let Some(catalog) = shell.owner.read(cx).iced_catalog() else {
+                        return;
+                    };
+                    if Self::saved_facts_catalog_key(catalog) != key {
+                        return;
+                    }
+                    let source = catalog.source.clone();
+                    if result.0.is_ok() {
+                        shell.connect_remotes(cx);
+                    }
+                    if !result.4 && !result.5 {
+                        return;
+                    }
+                    if result.5 {
+                        shell.roster_facts_error = result.3;
+                        match result.1 {
+                            Ok(facts) => {
+                                shell.find_key.replace(None);
+                                shell.roster_facts = Some(std::sync::Arc::new(facts));
+                                #[cfg(test)]
+                                if shell.saved_facts_dirty {
+                                    roster_sync_tests::FACTS_APPLIED_WHILE_DIRTY.set(
+                                        roster_sync_tests::FACTS_APPLIED_WHILE_DIRTY.get() + 1,
+                                    );
+                                }
+                                shell.sync_rosters(cx);
+                            }
+                            Err(error) => {
+                                eprintln!("read Iced roster {}: {error:#}", source.display())
                             }
                         }
-                        Err(error) => {
-                            eprintln!("read workspace bar facts {}: {error:#}", source.display())
+                    }
+                    if result.4 {
+                        shell.saved_facts_error = result.2;
+                        match result.0 {
+                            Ok(facts) => {
+                                let machines_changed = facts.repo_machines
+                                    != shell.saved_facts.shared_snapshot().repo_machines;
+                                shell.saved_facts.replace(facts);
+                                if machines_changed {
+                                    shell.sync_machine_menus(cx);
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "read workspace bar facts {}: {error:#}",
+                                    source.display()
+                                )
+                            }
                         }
                     }
+                    cx.notify();
+                })();
+                shell.saved_facts_running = false;
+                if std::mem::take(&mut shell.saved_facts_dirty) {
+                    shell.refresh_saved_facts(cx);
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -5551,6 +5580,12 @@ impl Shell {
             .on_action(Self::background(cx, |_, _: &Fullscreen, w, _| {
                 w.toggle_fullscreen()
             }))
+            .on_action(Self::background(
+                cx,
+                |this, a: &SetSelectionColor, window, cx| {
+                    this.set_selection_color(a.color, window, cx)
+                },
+            ))
             .on_action(Self::background(cx, |this, a: &SetChatWidth, _, cx| {
                 this.set_chat_width(a.width, cx)
             }))
@@ -6553,8 +6588,8 @@ impl Render for Shell {
                                 .children(
                                     self.owner
                                         .read(cx)
-                                        .error
-                                        .clone()
+                                        .notice()
+                                        .map(str::to_owned)
                                         .map(|error| div().text_color(rgb(p.red)).child(error)),
                                 ),
                         )
@@ -6566,6 +6601,10 @@ impl Render for Shell {
                 .into_any_element();
         }
         let state = self.active(cx);
+        // AppKit draws embedded pages over GPUI, so a floating notice would be
+        // hidden behind one that reaches the bottom of the window.
+        let native_below = !self.bottom.read(cx).input.visible()
+            && (self.plans_open || self.content.read(cx).shows_viewer(state.workspace.id));
         let mut content = div()
             .flex_1()
             .min_w_0()
@@ -6628,7 +6667,7 @@ impl Render for Shell {
                     .child(self.workspace_slide(cx))
                     .child(self.bottom.clone())
                     .children(self.owner.read(cx).notice().map(|error| {
-                        div()
+                        let notice = div()
                             .id("preview-notice")
                             .debug_selector(|| "preview-notice".into())
                             .px_2()
@@ -6647,7 +6686,29 @@ impl Render for Shell {
                                         this.owner.update(cx, |owner, _| owner.dismiss_notice());
                                         cx.notify();
                                     })),
+                            );
+                        if native_below {
+                            return notice.into_any_element();
+                        }
+                        // Float over the page, so a notice never moves it.
+                        div()
+                            .relative()
+                            .h_0()
+                            .w_full()
+                            .child(
+                                notice
+                                    .occlude()
+                                    .absolute()
+                                    .bottom(px(8.))
+                                    .right(px(8.))
+                                    .max_w(gpui::relative(0.7))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .bg(rgb(p.mantle))
+                                    .shadow_md(),
                             )
+                            .into_any_element()
                     }))
                     .child(self.chrome.workspace_bar()),
             )
@@ -7529,6 +7590,7 @@ impl Shell {
             .collect()
     }
 
+    #[cfg(test)]
     fn worker_tab(
         &self,
         worker: &gitterm_core::tasks::Delegation,
@@ -7600,6 +7662,7 @@ impl Shell {
             .map_or(facts.tasks.as_slice(), |store| store.tasks())
     }
 
+    #[cfg(test)]
     fn roster_inputs_for_view(
         &self,
         view: &Entity<chat::ChatPane>,
@@ -7691,31 +7754,206 @@ impl Shell {
         projection
     }
 
+    fn changed_roster_inputs(
+        &self,
+        cx: &App,
+    ) -> Vec<(Entity<chat::ChatPane>, Option<chat::RosterInputs>)> {
+        use gitterm_core::{
+            delegations::WorkerTab,
+            tasks::{DelegationChild, TaskLifecycle},
+        };
+        use std::collections::HashSet;
+
+        let owner = self.owner.read(cx);
+        let mut views = Vec::new();
+        let mut view_indexes = HashMap::new();
+        let mut first_owner = HashMap::new();
+        let mut agent_owners: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut seen = HashSet::new();
+        for workspace in &self.workspaces {
+            let id = workspace.workspace.id;
+            let local = owner.iced_workspace(id).is_some_and(|saved| {
+                !saved.is_legacy_remote()
+                    && !matches!(
+                        saved.location,
+                        Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+                    )
+            });
+            let tabs: HashMap<_, _> = workspace
+                .sessions
+                .iter()
+                .filter_map(|session| {
+                    Some((session_pane_id(session.id), owner.iced_tab(id, session.id)?))
+                })
+                .collect();
+            for (key, pane) in &workspace.panes {
+                let pane::PaneContent::PreviewChat(view) = &pane.read(cx).content else {
+                    continue;
+                };
+                let index = *view_indexes.entry(view.entity_id()).or_insert_with(|| {
+                    let index = views.len();
+                    views.push(view.clone());
+                    index
+                });
+                if !local || !seen.insert(view.entity_id()) {
+                    continue;
+                }
+                let (runtime_uid, saved_uid, conversation) = view.read(cx).roster_identity();
+                let tab_uid = tabs.get(key).and_then(|tab| tab.session_uid.as_deref());
+                for identity in [tab_uid, Some(saved_uid), conversation]
+                    .into_iter()
+                    .flatten()
+                {
+                    first_owner.entry(identity).or_insert(index);
+                }
+                agent_owners.entry(runtime_uid).or_default().push(index);
+                if let Some(uid) = tab_uid.filter(|uid| *uid != runtime_uid) {
+                    agent_owners.entry(uid).or_default().push(index);
+                }
+            }
+        }
+
+        let Some(facts) = &self.roster_facts else {
+            return views
+                .into_iter()
+                .map(|view| {
+                    let inputs = chat::RosterInputs::default();
+                    let changed = self.roster_inputs_seen.get(&view.entity_id()) != Some(&inputs);
+                    (view, changed.then_some(inputs))
+                })
+                .collect();
+        };
+
+        let mut agent_tabs = HashSet::new();
+        let mut saved_worker_tabs = HashSet::new();
+        for tab in &facts.tabs {
+            if tab.tab_kind.as_deref() == Some("agent")
+                && let Some(uid) = tab.session_uid.as_deref()
+            {
+                agent_tabs.insert(uid);
+            }
+            if let Some(task) = tab.task_id.as_deref() {
+                saved_worker_tabs.insert((task, None));
+                saved_worker_tabs.insert((task, tab.task_session_id.as_deref()));
+            }
+        }
+        let tasks = self.roster_tasks(facts, cx);
+        let mut task_rows: HashMap<&str, Vec<_>> = HashMap::new();
+        let mut waiting = HashSet::new();
+        for (index, task) in tasks.iter().enumerate() {
+            task_rows
+                .entry(&task.task_id)
+                .or_default()
+                .push((index, task));
+            if task.lifecycle == TaskLifecycle::WaitingForInput {
+                waiting.insert(task.task_id.as_str());
+            }
+        }
+        let host = cx
+            .try_global::<task_host::GpuiTaskHost>()
+            .map(|host| host.0.read(cx));
+        let mirror = host.and_then(|host| host.mirror_worker_rows());
+        let mut mirror_tabs = HashMap::new();
+        for row in mirror.into_iter().flatten() {
+            let state = if row.needs_input {
+                WorkerTab::AwaitingInput
+            } else if row.live {
+                WorkerTab::Working
+            } else {
+                WorkerTab::Idle
+            };
+            mirror_tabs
+                .entry((row.task_id.as_str(), None))
+                .or_insert(state);
+            mirror_tabs
+                .entry((row.task_id.as_str(), Some(row.task_session_id.as_str())))
+                .or_insert(state);
+        }
+
+        let mut assigned = vec![Vec::new(); views.len()];
+        for worker in &facts.workers {
+            #[cfg(test)]
+            roster_sync_tests::WORKERS_VISITED.set(roster_sync_tests::WORKERS_VISITED.get() + 1);
+            let uid = worker.parent.session_uid.as_str();
+            let owners = if agent_tabs.contains(uid) {
+                // A saved parent can own results in multiple local panes, or
+                // be unmounted. In either case it preempts the fallback.
+                agent_owners.get(uid).map_or(&[][..], Vec::as_slice)
+            } else {
+                first_owner
+                    .get(uid)
+                    .or_else(|| first_owner.get(worker.parent.chat_session_id.as_deref()?))
+                    .map_or(&[][..], std::slice::from_ref)
+            };
+            for &index in owners {
+                assigned[index].push(worker);
+            }
+        }
+        views
+            .into_iter()
+            .zip(assigned)
+            .map(|(view, workers)| {
+                let mut task_ids = HashSet::new();
+                let mut tabs = HashMap::new();
+                for worker in &workers {
+                    let tab = if let DelegationChild::TaskSession {
+                        task_id,
+                        task_session_id,
+                        ..
+                    } = &worker.child
+                    {
+                        let key = (task_id.as_str(), task_session_id.as_deref());
+                        task_ids.insert(key.0);
+                        if mirror.is_some() {
+                            mirror_tabs.get(&key).copied().unwrap_or(WorkerTab::Closed)
+                        } else if let Some(tab) =
+                            host.and_then(|host| host.worker_tab(key.0, key.1, cx))
+                        {
+                            tab
+                        } else if !saved_worker_tabs.contains(&key) {
+                            WorkerTab::Closed
+                        } else if waiting.contains(key.0) {
+                            WorkerTab::AwaitingInput
+                        } else {
+                            WorkerTab::Idle
+                        }
+                    } else {
+                        WorkerTab::Closed
+                    };
+                    tabs.insert(worker.delegation_id.as_str(), tab);
+                }
+                let mut tasks: Vec<_> = task_ids
+                    .into_iter()
+                    .filter_map(|id| task_rows.get(id))
+                    .flatten()
+                    .copied()
+                    .collect();
+                tasks.sort_unstable_by_key(|(index, _)| *index);
+                let inputs = chat::RosterInputs::changed(
+                    self.roster_inputs_seen.get(&view.entity_id()),
+                    &workers,
+                    &tasks,
+                    tabs,
+                );
+                (view, inputs)
+            })
+            .collect()
+    }
+
     fn sync_rosters(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         roster_sync_tests::SYNCS.set(roster_sync_tests::SYNCS.get() + 1);
-        let chats: Vec<_> = self
-            .workspaces
-            .iter()
-            .flat_map(|w| {
-                w.panes
-                    .values()
-                    .filter_map(|pane| match &pane.read(cx).content {
-                        pane::PaneContent::PreviewChat(view) => Some(view.clone()),
-                        _ => None,
-                    })
-            })
-            .collect();
-        self.roster_inputs_seen
-            .retain(|id, _| chats.iter().any(|v| v.entity_id() == *id));
+        let changes = self.changed_roster_inputs(cx);
+        let mounted: std::collections::HashSet<_> =
+            changes.iter().map(|(view, _)| view.entity_id()).collect();
+        self.roster_inputs_seen.retain(|id, _| mounted.contains(id));
         self.roster_projections_seen
-            .retain(|id, _| chats.iter().any(|v| v.entity_id() == *id));
-        for view in chats {
-            let id = view.entity_id();
-            let inputs = self.roster_inputs_for_view(&view, cx);
-            if self.roster_inputs_seen.get(&id) == Some(&inputs) {
+            .retain(|id, _| mounted.contains(id));
+        for (view, inputs) in changes {
+            let Some(inputs) = inputs else {
                 continue;
-            }
+            };
+            let id = view.entity_id();
             let rows = self.roster_for_view(&inputs);
             self.roster_inputs_seen.insert(id, inputs);
             if self.roster_projections_seen.get(&id) != Some(&rows) {
@@ -7785,7 +8023,6 @@ impl Shell {
         for (id, sidebar) in &self.work_sidebars {
             if !self.roster_observers.contains_key(id) {
                 let observer = cx.observe(sidebar, |shell, _, cx| {
-                    shell.sync_rosters(cx);
                     if let Some(switcher) = &shell.task_switcher {
                         let inputs = shell.switcher_inputs(cx);
                         switcher.update(cx, |s, cx| s.set_inputs(inputs, cx));
@@ -7902,6 +8139,7 @@ impl Shell {
 }
 
 // Prefer the original tab, then a resumed chat, as Iced's parent_tab_id does.
+#[cfg(test)]
 fn roster_chat_owner<Id: Copy>(
     worker: &gitterm_core::tasks::Delegation,
     chats: impl Iterator<Item = Id> + Clone,
