@@ -1745,6 +1745,12 @@ impl WorkspaceOwner {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn repo_subscription(&self) -> Option<(crate::WorkspaceId, usize)> {
+        self.repo_workspace
+            .map(|workspace| (workspace, self.repo_watches.len()))
+    }
+
     fn sync_repo_status(&mut self, cx: &mut Context<Self>) {
         let active = self.model.active();
         if self.repo_workspace != active {

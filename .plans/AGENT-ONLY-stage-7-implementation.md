@@ -926,8 +926,45 @@ the agent, and ends on client receipt.
 
 The fixture command exited 0. The designated mini checkout and its isolated
 launchd fixture are required for the §3.2 gate, including the laptop-to-mini
-comparison. GPUI status, worktrees, diff, review and branch streams and the
-client acceptance tests remain open.
+comparison. That initial run preceded the GPUI client changes below.
+
+#### Slice 2 GPUI round 2 (12-25)
+
+The GPUI checkout subscription set follows the active workspace and deduplicates
+saved checkout paths. The changes sidebar uses the active status subscription,
+including when the sidebar is hidden. The Worktrees mode and Tasks rail request
+worktree fields only when shown. Work opens one branch stream for the selected
+overview after resolving its checkouts through Repo. Closing the view drops its
+RPC task. Reconnection preserves the last projection and restores the current
+snapshot. The four Stage 1(b) task-host exceptions are listed in the source
+guard for removal when that branch lands.
+
+At 70 panes across eight checkouts, status collection has at most eight agent
+feeds. A changed status can update the active Git sidebar, the session strip
+when its branch changes, and a visible Review pane. Branch deltas update the
+Work sidebar's changed rows by checkout. Review uses the checkout path and
+the last file-status revision to decide when to reload. Work opens up to four
+concurrent worktree discovery reads when its interest changes. The client does not read
+chat history to follow a checkout. On the agent, only completed tool calls
+with candidate paths trigger worktree resolution, on a blocking worker. The
+unchanged 71-pane budget passed in the first GPUI round-two verification.
+
+The same laptop benchmark command exited 0 again. The p50/p95 values in
+milliseconds were **20.868 / 24.986** direct and **22.560 / 26.045** through
+Repo for first clean status, **4.389 / 5.233** direct and **8.561 / 9.679**
+through Repo for diff, and **0.381 / 0.506** for delivery after collection.
+Section 3.2's designated mini and laptop-to-mini runs remain coordinator work.
+
+##### Round 2 deviations
+
+The standalone review command uses the Live agent and requires a catalog
+checkout. The branch review picker offers local references and advertised
+upstreams. A successful adoption creates the agent-owned task record; the
+current receipt does not provide an agent operation for reassigning existing
+desktop session anchors. Work documents use catalog paths and the visible
+overview's streamed branch ownership for checkout grouping. A saved chat
+without an explicit checkout resumes in the most specific catalog repo that
+contains its saved folder, or in the saved folder if the catalog has no match.
 
 ## 6. Behaviour changes versus v6
 

@@ -248,13 +248,34 @@ fn run_audit(scenario: &str) -> Trace {
         fs::create_dir(dir).unwrap();
     }
     fs::write(roots.desktop.join("settings.json"), b"{}\n").unwrap();
+    let mut rows = vec![serde_json::json!({
+        "name": "Audit checkout", "dir": roots.checkout, "tabs": [],
+        "abbrev": "A", "color": "blue",
+    })];
+    if scenario.starts_with("repo-") {
+        let output = Command::new("/usr/bin/git")
+            .args(["init", "-q", "-b", "fixture"])
+            .current_dir(&roots.checkout)
+            .env("TMPDIR", root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::write(roots.checkout.join("before.txt"), b"before").unwrap();
+        let second = root.join("inactive");
+        fs::create_dir(&second).unwrap();
+        rows.push(serde_json::json!({
+            "name": "Inactive checkout", "dir": second, "tabs": [],
+            "abbrev": "B", "color": "blue",
+        }));
+    }
     fs::write(
         roots.desktop.join("workspaces.json"),
         serde_json::to_vec(&serde_json::json!({
-            "workspaces": [{
-                "name": "Audit checkout", "dir": roots.checkout, "tabs": [],
-                "abbrev": "A", "color": "blue",
-            }],
+            "workspaces": rows,
             "active_workspace": 0,
         }))
         .unwrap(),
@@ -370,6 +391,26 @@ fn assert_clean(trace: &Trace) {
         "Forbidden GPUI effects:\n{}",
         trace.violations.join("\n")
     );
+}
+
+#[test]
+fn git_sidebar_hidden_holds_no_stream() {
+    assert_clean(&run_audit("repo-hidden-git"));
+}
+
+#[test]
+fn inactive_workspace_no_repo_stream() {
+    assert_clean(&run_audit("repo-inactive"));
+}
+
+#[test]
+fn work_overview_hidden_no_branch_stream() {
+    assert_clean(&run_audit("repo-hidden-work"));
+}
+
+#[test]
+fn repo_agent_down_keeps_stale_data_and_recovers() {
+    assert_clean(&run_audit("repo-recovery"));
 }
 
 #[test]
@@ -507,14 +548,16 @@ fn await_work(
 fn stage4_trace_child() {
     use chat::agent_fixture::AgentFixture;
     let scenario = std::env::var(CHILD_MODE).expect("launch with the Stage 4 write tracer");
-    assert!(matches!(
-        scenario.as_str(),
-        "audit"
-            | "outdated"
-            | "restore-settings-writer"
-            | "cold-live"
-            | "cold-live-restore-effects"
-    ));
+    assert!(
+        matches!(
+            scenario.as_str(),
+            "audit"
+                | "outdated"
+                | "restore-settings-writer"
+                | "cold-live"
+                | "cold-live-restore-effects"
+        ) || scenario.starts_with("repo-")
+    );
     let roots = Roots::from_child();
     if scenario.starts_with("cold-live") {
         cold_live(&roots, scenario.ends_with("restore-effects"));
@@ -525,6 +568,11 @@ fn stage4_trace_child() {
     let fixture =
         AgentFixture::start_for_stage4_audit(&roots.home, &roots.desktop, &temporary, &roots.gpui);
     let vault = MemoryVault::default();
+    if scenario.starts_with("repo-") {
+        repo_audit(&roots, &temporary, fixture, &vault, &scenario);
+        phase("finished");
+        return;
+    }
 
     if scenario == "outdated" {
         phase("agent outdated");
@@ -695,6 +743,153 @@ fn stage4_trace_child() {
     assert_eq!(mode & 0o777, 0o600);
 
     phase("finished");
+}
+
+fn repo_audit(
+    roots: &Roots,
+    temporary: &Path,
+    fixture: chat::agent_fixture::AgentFixture,
+    vault: &MemoryVault,
+    scenario: &str,
+) {
+    phase("startup");
+    let startup = prepare(roots, vault);
+    let live = startup.stage4.clone();
+    let (mut cx, window) = mount(roots, startup);
+    phase("ordinary use");
+    let (shell, owner, first) = window
+        .update(&mut cx, |root, _, cx| {
+            let shell = root.view().clone().downcast::<Shell>().ok().unwrap();
+            let owner = shell.read(cx).owner.clone();
+            let first = owner.read(cx).model.active().unwrap();
+            (shell, owner, first)
+        })
+        .unwrap();
+    let status = |cx: &mut TestAppContext| cx.read(|cx| owner.read(cx).model.status_view(first));
+    wait_for("first Repo snapshot", || {
+        cx.run_until_parked();
+        status(&mut cx)
+            .files
+            .iter()
+            .any(|file| file.path == "before.txt")
+    });
+    match scenario {
+        "repo-hidden-git" => {
+            let view = cx.read(|cx| {
+                let dock = shell.read(cx).active(cx);
+                dock.panes
+                    .values()
+                    .find_map(|pane| pane.read(cx).git.clone())
+                    .unwrap()
+            });
+            cx.update(|cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.update_regions(
+                        |regions| {
+                            regions.sidebar_mode = SidebarMode::Git;
+                            regions.sidebar_collapsed = false;
+                        },
+                        cx,
+                    )
+                });
+                view.update(cx, |view, cx| view.show_worktrees_for_test(cx));
+                assert!(view.read(cx).has_worktree_feed());
+                shell.update(cx, |shell, cx| {
+                    shell.update_regions(
+                        |regions| {
+                            regions.sidebar_collapsed = true;
+                        },
+                        cx,
+                    )
+                });
+                assert!(!view.read(cx).has_worktree_feed());
+                assert_eq!(owner.read(cx).repo_subscription(), Some((first, 1)));
+            });
+        }
+        "repo-inactive" => {
+            cx.update(|cx| {
+                let second = shell
+                    .read(cx)
+                    .workspaces
+                    .iter()
+                    .map(|row| row.workspace.id)
+                    .find(|id| *id != first)
+                    .unwrap();
+                assert_eq!(owner.read(cx).repo_subscription(), Some((first, 1)));
+                owner.update(cx, |owner, cx| {
+                    owner.dispatch(Intent::Activate(second), Instant::now(), cx)
+                });
+                assert_eq!(owner.read(cx).repo_subscription(), Some((second, 1)));
+            });
+        }
+        "repo-hidden-work" => {
+            window
+                .update(&mut cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.update_regions(
+                            |regions| {
+                                regions.sidebar_mode = SidebarMode::Work;
+                                regions.sidebar_collapsed = false;
+                            },
+                            cx,
+                        );
+                        shell.ensure_work_sidebars(window, cx);
+                        shell.sync_work_watch(cx);
+                    });
+                })
+                .unwrap();
+            wait_for("visible Work subscription", || {
+                cx.run_until_parked();
+                cx.read(|cx| {
+                    shell
+                        .read(cx)
+                        .work_sidebars
+                        .get(&first)
+                        .is_some_and(|view| view.read(cx).has_branch_feed())
+                })
+            });
+            cx.update(|cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.update_regions(|regions| regions.sidebar_collapsed = true, cx);
+                    shell.sync_work_watch(cx);
+                    assert!(!shell.work_sidebars[&first].read(cx).has_branch_feed());
+                });
+            });
+        }
+        "repo-recovery" => {
+            drop(fixture);
+            wait_for("retained stale Repo status", || {
+                cx.run_until_parked();
+                let view = status(&mut cx);
+                view.error.is_some_and(|error| error.contains("Stale"))
+                    && view.files.iter().any(|file| file.path == "before.txt")
+            });
+            fs::write(roots.checkout.join("after.txt"), b"after").unwrap();
+            let fixture = chat::agent_fixture::AgentFixture::restart_for_stage4_audit(
+                &roots.home,
+                &roots.desktop,
+                temporary,
+                &roots.gpui,
+            );
+            wait_for("Repo status recovered", || {
+                cx.run_until_parked();
+                let view = status(&mut cx);
+                view.error.is_none() && view.files.iter().any(|file| file.path == "after.txt")
+            });
+            wait_for("presentation after reconnect", || {
+                !live.presentation_pending()
+            });
+            phase("quit");
+            quit(cx);
+            drop(fixture);
+            return;
+        }
+        _ => unreachable!(),
+    }
+    wait_for("presentation before quit", || !live.presentation_pending());
+    phase("quit");
+    quit(cx);
+    drop(fixture);
 }
 
 fn cold_live(roots: &Roots, negative: bool) {
