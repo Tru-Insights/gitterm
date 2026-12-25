@@ -308,10 +308,14 @@ fn n_admission_gate_reopens_after_a_refusal() {
     floor.check(&old).unwrap();
 
     let sample = b"p1\0\nf7\0n/private/tmp/custom/.task-host.lock\0\nf8\0n/private/tmp/custom/.stage4-n-client.lock\0";
-    assert!(!crate::iced_retirement::old_gpui_lease_in_inventory(sample));
+    assert!(!crate::iced_retirement::old_gpui_lease_in_inventory(
+        sample,
+        gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE
+    ));
     let other = b"\np2\0\nf7\0n/private/tmp/another/.task-host.lock\0";
     assert!(crate::iced_retirement::old_gpui_lease_in_inventory(
-        &[sample.as_slice(), other].concat()
+        &[sample.as_slice(), other].concat(),
+        gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE,
     ));
 }
 

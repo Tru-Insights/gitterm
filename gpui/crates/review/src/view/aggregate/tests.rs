@@ -61,6 +61,7 @@ fn aggregate_result_draws_bounded_lines_limits_and_authoritative_marks(cx: &mut 
             error: None,
             executor,
             host: Default::default(),
+            marks_writer: None,
         });
         Root::new(view, window, cx)
     });
@@ -188,6 +189,7 @@ fn base_selection_then_collection_replaces_the_native_file_projection(cx: &mut T
             error: None,
             executor,
             host: Default::default(),
+            marks_writer: None,
         });
         Root::new(view, window, cx)
     });
@@ -356,11 +358,6 @@ fn edit_review_preserves_resolved_target_and_selects_and_scrolls_to_focus(cx: &m
     });
 }
 
-fn saver(dir: &std::path::Path) -> crate::SaveMarks {
-    let path = dir.join(gitterm_core::review::viewed::VIEWED_FILE);
-    Arc::new(move |bytes| std::fs::write(&path, bytes).map_err(|error| error.to_string()))
-}
-
 fn viewed_of(view: &AggregateView, path: &str) -> ViewedState {
     view.model
         .projection()
@@ -371,7 +368,6 @@ fn viewed_of(view: &AggregateView, path: &str) -> ViewedState {
         .viewed
 }
 
-/// The canonical checkout and content id Iced would have keyed a mark of `hello.rs` on.
 fn mark_key(cx: &mut TestAppContext, repo: &std::path::Path) -> (String, String) {
     let (view, vcx) = open_view(cx, repo, ReviewHost::default());
     view.read_with(vcx, |view, _| {
@@ -384,57 +380,89 @@ fn mark_key(cx: &mut TestAppContext, repo: &std::path::Path) -> (String, String)
 }
 
 #[gpui::test]
-fn iced_marks_show_viewed_and_toggling_writes_only_the_preview_root(cx: &mut TestAppContext) {
+fn marks_toggle_off_ui_thread(cx: &mut TestAppContext) {
     let repo = crate::fixture::aggregate_repo();
+    let probe = tempfile::tempdir().unwrap();
+    let path = probe.path().join("patch");
+    let ui = std::thread::current().id();
+    let (report, observed) = std::sync::mpsc::channel();
     let (checkout, id) = mark_key(cx, repo.path());
-    let iced = tempfile::tempdir().unwrap();
-    let preview = tempfile::tempdir().unwrap();
-    let iced_file = iced.path().join(gitterm_core::review::viewed::VIEWED_FILE);
-    std::fs::write(
-        &iced_file,
-        format!(r#"{{"checkouts":{{{checkout:?}:{{"hello.rs":{id:?}}}}}}}"#),
-    )
-    .unwrap();
-    let before = std::fs::read(&iced_file).unwrap();
-    let host = || ReviewHost {
-        iced_marks_dir: Some(iced.path().into()),
-        preview_marks_dir: Some(preview.path().into()),
-        save_marks: Some(saver(preview.path())),
+    let host = ReviewHost {
+        marks: crate::ReviewMarks::Fixture {
+            load: Arc::new(move |_| {
+                assert_ne!(
+                    std::thread::current().id(),
+                    ui,
+                    "viewed marks loaded on UI thread"
+                );
+                Ok(ViewedMarks {
+                    checkouts: [(checkout.clone(), [("hello.rs".into(), id.clone())].into())]
+                        .into(),
+                })
+            }),
+            patch: Arc::new({
+                let path = path.clone();
+                move |_, change| {
+                    let thread = std::thread::current().id();
+                    if thread == ui {
+                        report.send(thread).unwrap();
+                        return Err("viewed marks saved on UI thread".into());
+                    }
+                    use gitterm_core::remote::protocol::v6::review_mark_change::Next;
+                    assert_eq!(change.file, "hello.rs");
+                    assert_eq!(change.next, Some(Next::Clear(true)));
+                    let result = std::fs::write(&path, change.previous_id)
+                        .map_err(|error| error.to_string());
+                    report.send(thread).unwrap();
+                    result
+                }
+            }),
+        },
         ..Default::default()
     };
-    {
-        let (view, vcx) = open_view(cx, repo.path(), host());
-        view.update_in(vcx, |view, _, cx| {
-            assert_eq!(viewed_of(view, "hello.rs"), ViewedState::Viewed);
-            view.selected = Some("hello.rs".into());
-            view.toggle_viewed(cx);
-            assert_eq!(viewed_of(view, "hello.rs"), ViewedState::Unviewed);
-        });
-    }
-    assert_eq!(std::fs::read(&iced_file).unwrap(), before);
-    assert!(preview.path().join("review-viewed.json").is_file());
-    // Reopening keeps the cleared mark although Iced's file still has it.
-    let (view, vcx) = open_view(cx, repo.path(), host());
-    view.read_with(vcx, |view, _| {
-        assert_eq!(viewed_of(view, "hello.rs"), ViewedState::Unviewed)
+    let (view, cx) = open_view(cx, repo.path(), host);
+    view.update_in(cx, |view, _, cx| {
+        assert_eq!(viewed_of(view, "hello.rs"), ViewedState::Viewed);
+        view.selected = Some("hello.rs".into());
+        view.toggle_viewed(cx);
+        assert_eq!(viewed_of(view, "hello.rs"), ViewedState::Unviewed);
     });
-    assert_eq!(std::fs::read(&iced_file).unwrap(), before);
+    let seen = std::cell::Cell::new(None);
+    wait_for(cx, &view, |_| {
+        if let Ok(thread) = observed.try_recv() {
+            seen.set(Some(thread));
+        }
+        seen.get().is_some()
+    });
+    assert_ne!(
+        seen.get(),
+        Some(ui),
+        "viewed marks I/O ran on the UI thread"
+    );
+    assert!(!std::fs::read_to_string(path).unwrap().is_empty());
 }
 
 #[gpui::test]
-fn a_file_changed_since_it_was_marked_shows_changed_since_viewed(cx: &mut TestAppContext) {
+fn content_change_invalidates(cx: &mut TestAppContext) {
     let repo = crate::fixture::aggregate_repo();
-    let (checkout, _) = mark_key(cx, repo.path());
-    let iced = tempfile::tempdir().unwrap();
-    std::fs::write(
-        iced.path().join(gitterm_core::review::viewed::VIEWED_FILE),
-        format!(r#"{{"checkouts":{{{checkout:?}:{{"hello.rs":"older-content"}}}}}}"#),
-    )
-    .unwrap();
+    let (checkout, id) = mark_key(cx, repo.path());
     let host = ReviewHost {
-        iced_marks_dir: Some(iced.path().into()),
+        marks: crate::ReviewMarks::Fixture {
+            load: Arc::new(move |_| {
+                Ok(ViewedMarks {
+                    checkouts: [(checkout.clone(), [("hello.rs".into(), id.clone())].into())]
+                        .into(),
+                })
+            }),
+            patch: Arc::new(|_, _| Ok(())),
+        },
         ..Default::default()
     };
+    let (view, cx) = open_view(cx, repo.path(), host.clone());
+    view.read_with(cx, |view, _| {
+        assert_eq!(viewed_of(view, "hello.rs"), ViewedState::Viewed)
+    });
+    std::fs::write(repo.path().join("hello.rs"), b"fn edited() {}\n").unwrap();
     let (view, cx) = open_view(cx, repo.path(), host);
     view.read_with(cx, |view, _| {
         assert_eq!(viewed_of(view, "hello.rs"), ViewedState::ChangedSinceViewed)

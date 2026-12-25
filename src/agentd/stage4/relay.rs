@@ -1,4 +1,4 @@
-//! Relay only the existing remote service surfaces, on the proven local
+//! Relay the remote service allowlist on the proven local
 //! listener. HTTP bodies and trailers flow through the two HTTP/2 streams.
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -141,6 +141,7 @@ where
 
 pub const AGENT_SERVICE: &str = "gitterm.agent.v6.GitTermAgent";
 pub const CATALOG_SERVICE: &str = "gitterm.agent.v6.WorkspaceCatalog";
+const MARKS_SERVICE: &str = "gitterm.agent.v6.ReviewMarks";
 
 /// Match streaming methods on the two surfaces GPUI already calls directly.
 fn is_stream(path: &str) -> Option<bool> {
@@ -168,6 +169,11 @@ fn is_stream(path: &str) -> Option<bool> {
             | "CreatePhonePairing"
             | "ListPhones"
             | "RevokePhone" => Some(false),
+            _ => None,
+        },
+        MARKS_SERVICE => match method {
+            "Watch" => Some(true),
+            "Get" | "Patch" => Some(false),
             _ => None,
         },
         CATALOG_SERVICE => match method {

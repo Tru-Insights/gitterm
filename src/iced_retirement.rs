@@ -1104,7 +1104,7 @@ struct System;
 /// and keep writing that root after it disconnects. Inspect descriptors of
 /// GPUI processes without opening their files or reading their environment.
 #[cfg(not(test))]
-pub(crate) fn old_connection_writer(timeout: Duration) -> Result<bool, String> {
+pub(crate) fn old_stage4_writer(marker: &str, timeout: Duration) -> Result<bool, String> {
     let deadline = Instant::now() + timeout;
     let mut command = tokio::process::Command::new("/bin/ps");
     command
@@ -1133,25 +1133,23 @@ pub(crate) fn old_connection_writer(timeout: Duration) -> Result<bool, String> {
     if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
         return Err("could not verify the older GitTerm lifetime leases".into());
     }
-    Ok(old_gpui_lease_in_inventory(&output.stdout))
+    Ok(old_gpui_lease_in_inventory(&output.stdout, marker))
 }
 
-pub(crate) fn old_gpui_lease_in_inventory(output: &[u8]) -> bool {
-    use gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE;
-
+pub(crate) fn old_gpui_lease_in_inventory(output: &[u8], marker: &str) -> bool {
     let mut lifetime_roots = Vec::new();
-    let mut connections_roots = Vec::new();
+    let mut cutover_roots = Vec::new();
     for field in output.split(|byte| *byte == 0) {
         match field.strip_prefix(b"\n").unwrap_or(field) {
             [b'p', ..] => {
                 if lifetime_roots
                     .iter()
-                    .any(|root| !connections_roots.contains(root))
+                    .any(|root| !cutover_roots.contains(root))
                 {
                     return true;
                 }
                 lifetime_roots.clear();
-                connections_roots.clear();
+                cutover_roots.clear();
             }
             [b'n', path @ ..] => {
                 let path = path.strip_suffix(b" (deleted)").unwrap_or(path);
@@ -1159,8 +1157,8 @@ pub(crate) fn old_gpui_lease_in_inventory(output: &[u8]) -> bool {
                     let (root, name) = (&path[..index], &path[index + 1..]);
                     if name == state_lock::LOCK_FILE.as_bytes() {
                         lifetime_roots.push(root);
-                    } else if name == CONNECTIONS_CLIENT_LEASE.as_bytes() {
-                        connections_roots.push(root);
+                    } else if name == marker.as_bytes() {
+                        cutover_roots.push(root);
                     }
                 }
             }
@@ -1169,7 +1167,7 @@ pub(crate) fn old_gpui_lease_in_inventory(output: &[u8]) -> bool {
     }
     lifetime_roots
         .iter()
-        .any(|root| !connections_roots.contains(root))
+        .any(|root| !cutover_roots.contains(root))
 }
 
 impl Inventory for System {

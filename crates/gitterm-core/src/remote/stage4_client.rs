@@ -556,6 +556,46 @@ impl Stage4Session {
         Ok(())
     }
 
+    pub async fn activate_review_marks(&self) -> Result<(), Stage4Error> {
+        pb::stage4_activation_client::Stage4ActivationClient::new(self.channel.clone())
+            .activate_store(self.request(pb::ActivateStoreRequest {
+                handoff: stage4::HANDOFF_REVIEW_MARKS.into(),
+            }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn review_marks(
+        &self,
+        checkout: String,
+    ) -> Result<pb::ReviewMarksSnapshot, Stage4Error> {
+        Ok(
+            pb::review_marks_client::ReviewMarksClient::new(self.channel.clone())
+                .get(self.request(pb::ReviewMarksRequest {
+                    checkout,
+                    catalog_id: String::new(),
+                }))
+                .await?
+                .into_inner(),
+        )
+    }
+
+    pub async fn patch_review_marks(
+        &self,
+        checkout: String,
+        changes: Vec<pb::ReviewMarkChange>,
+    ) -> Result<(), Stage4Error> {
+        pb::review_marks_client::ReviewMarksClient::new(self.channel.clone())
+            .patch(self.request(pb::ReviewMarksPatchRequest {
+                request_id: new_request_id(),
+                checkout,
+                catalog_id: String::new(),
+                changes,
+            }))
+            .await?;
+        Ok(())
+    }
+
     pub async fn watch_work(&self, keys: Vec<String>) -> Result<WorkStream, Stage4Error> {
         Ok(pb::work_client::WorkClient::new(self.channel.clone())
             .watch(self.request(pb::WorkWatchRequest {

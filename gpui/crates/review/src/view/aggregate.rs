@@ -2,6 +2,7 @@ use crate::host::ReviewHost;
 use crate::model::AggregateModel;
 use gitterm_core::{
     git_facts::{BaseChoice, DiffSource},
+    remote::protocol::v6::{ReviewMarkChange, review_mark_change::Next},
     review::{
         model::{EditReview, FileStatus, LineOp, ReviewFile, ReviewSource},
         state::{Effect, Intent},
@@ -35,8 +36,11 @@ pub(super) struct AggregateView {
     bases: Vec<BaseChoice>,
     error: Option<String>,
     executor: Arc<tokio::runtime::Runtime>,
+    marks_writer: Option<tokio::sync::mpsc::Sender<MarkBatch>>,
     pub(super) host: ReviewHost,
 }
+
+type MarkBatch = (PathBuf, Vec<ReviewMarkChange>);
 
 impl AggregateView {
     pub(super) fn new(
@@ -72,7 +76,15 @@ impl AggregateView {
                 .build()
                 .expect("create aggregate review executor"),
         );
-        let worker = executor.spawn(crate::repo::aggregate_target(root));
+        let marks = host.marks.clone();
+        let worker = executor.spawn(async move {
+            let (target, bases) = crate::repo::aggregate_target(root).await?;
+            let checkout = edit
+                .as_ref()
+                .map_or(&target.checkout, |open| &open.target.checkout);
+            let marks = marks.load(checkout).await;
+            Ok::<_, String>((target, bases, edit, marks))
+        });
         // Keep the executor until the job finishes, even if this pane is dropped.
         let lifetime = executor.clone();
         cx.spawn(async move |view, cx| {
@@ -80,7 +92,8 @@ impl AggregateView {
                 .await
                 .unwrap_or_else(|error| Err(format!("Review branch worker failed: {error}")));
             _ = view.update(cx, |view, cx| match result {
-                Ok((target, bases)) => {
+                Ok((target, bases, edit, marks)) => {
+                    view.model.dispatch(Intent::MarksLoaded(marks));
                     view.bases = bases;
                     let (target, focus) = match edit {
                         Some(open) => (open.target, Some(open.focus)),
@@ -109,19 +122,14 @@ impl AggregateView {
             drop(lifetime);
         })
         .detach();
-        let mut model = AggregateModel::default();
-        // Iced's marks are read-only here; the host's preview root is the only write target.
-        model.dispatch(Intent::MarksLoaded(crate::marks::load_merged(
-            host.iced_marks_dir.as_deref(),
-            host.preview_marks_dir.as_deref(),
-        )));
         Self {
-            model,
+            model: AggregateModel::default(),
             selected: None,
             ui: AggregateUi::default(),
             bases: Vec::new(),
             error: None,
             executor,
+            marks_writer: None,
             host,
         }
     }
@@ -133,21 +141,52 @@ impl AggregateView {
             .pane()
             .filter(|pane| pane.loaded.is_none())
             .and_then(|pane| pane.focus.clone());
+        if matches!(intent, Intent::ToggleViewed { .. })
+            && self
+                .marks_writer
+                .as_ref()
+                .is_some_and(|queue| queue.capacity() == 0 || queue.is_closed())
+        {
+            self.error = Some("Review marks are busy; retry in a moment".into());
+            cx.notify();
+            return;
+        }
         let toggle = match &intent {
-            Intent::ToggleViewed { path, viewed } => Some((path.clone(), *viewed)),
+            Intent::ToggleViewed { path, viewed } => self
+                .model
+                .state()
+                .pane()
+                .and_then(|pane| pane.loaded.as_ref())
+                .and_then(|(diff, checkout)| {
+                    let file = diff.file(path)?;
+                    let previous_id = self
+                        .model
+                        .state()
+                        .marks()?
+                        .as_ref()
+                        .ok()?
+                        .checkouts
+                        .get(checkout.to_str()?)
+                        .and_then(|files| files.get(path))
+                        .cloned()
+                        .unwrap_or_default();
+                    Some((
+                        checkout.clone(),
+                        ReviewMarkChange {
+                            file: path.clone(),
+                            previous_id,
+                            next: if *viewed {
+                                file.content_id.clone().map(Next::NextId)
+                            } else {
+                                Some(Next::Clear(true))
+                            },
+                        },
+                        *viewed,
+                    ))
+                }),
             _ => None,
         };
         let effects = self.model.dispatch(intent);
-        if let Some((path, viewed)) = toggle
-            && self
-                .model
-                .projection()
-                .files
-                .iter()
-                .any(|row| row.file.path == path && (row.viewed == ViewedState::Viewed) == viewed)
-        {
-            self.ui.collapsed.insert(path, viewed);
-        }
         let mut changed = false;
         for effect in effects {
             match effect {
@@ -175,11 +214,18 @@ impl AggregateView {
                     changed = true;
                 }
                 Effect::Render => {
+                    self.model.marks_saved();
                     self.error = None;
                     changed = true;
                 }
                 Effect::SaveMarks => {
-                    self.error = self.save_marks().err();
+                    if let Some((checkout, change, viewed)) = &toggle {
+                        self.ui.collapsed.insert(change.file.clone(), *viewed);
+                        self.save_marks((checkout.clone(), vec![change.clone()]), cx);
+                    } else if let Some(pruned) = self.pruned_marks() {
+                        self.save_marks(pruned, cx);
+                    }
+                    self.model.marks_saved();
                     changed = true;
                 }
                 Effect::OpenFile(full) => {
@@ -227,20 +273,73 @@ impl AggregateView {
         cx.notify();
     }
 
-    /// Persists the merged marks into the host's preview root. With no writer the
-    /// marks stay in memory for this session.
-    fn save_marks(&self) -> Result<(), String> {
-        let (Some(save), Some(Ok(marks))) = (&self.host.save_marks, self.model.state().marks())
-        else {
-            return Ok(());
-        };
-        crate::marks::overlay(
-            self.host.iced_marks_dir.as_deref(),
-            self.host.preview_marks_dir.as_deref(),
-            marks,
-        )?
-        .encode()
-        .and_then(|bytes| save(bytes))
+    fn pruned_marks(&self) -> Option<(PathBuf, Vec<ReviewMarkChange>)> {
+        let (_, checkout) = self.model.state().pane()?.loaded.as_ref()?;
+        let key = checkout.to_str()?;
+        let before = self.model.state().marks_before_save()?.checkouts.get(key)?;
+        let after = self
+            .model
+            .state()
+            .marks()?
+            .as_ref()
+            .ok()?
+            .checkouts
+            .get(key);
+        let removals: Vec<_> = before
+            .iter()
+            .filter(|(file, _)| after.is_none_or(|marks| !marks.contains_key(*file)))
+            .map(|(file, id)| ReviewMarkChange {
+                file: file.clone(),
+                previous_id: id.clone(),
+                next: Some(Next::Clear(true)),
+            })
+            .collect();
+        (!removals.is_empty()).then(|| (checkout.clone(), removals))
+    }
+
+    fn save_marks(&mut self, batch: MarkBatch, cx: &mut Context<Self>) {
+        if matches!(self.host.marks, crate::ReviewMarks::Memory) {
+            return;
+        }
+        if self.marks_writer.is_none() {
+            let (send, mut receive) = tokio::sync::mpsc::channel::<MarkBatch>(64);
+            self.marks_writer = Some(send);
+            let marks = self.host.marks.clone();
+            // The queue closes with the pane. The worker still drains edits
+            // the user already made before dropping the executor.
+            let task = self.executor.spawn(async move {
+                while let Some((checkout, changes)) = receive.recv().await {
+                    if let Err(error) = marks.patch(&checkout, changes).await {
+                        receive.close();
+                        return Err((error, marks.load(&checkout).await));
+                    }
+                }
+                Ok(())
+            });
+            let lifetime = self.executor.clone();
+            cx.spawn(async move |view, cx| {
+                let result = task.await;
+                _ = view.update(cx, |view, cx| {
+                    view.marks_writer = None;
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err((error, marks))) => {
+                            view.dispatch(Intent::MarksLoaded(marks), cx);
+                            view.error = Some(format!("Could not save viewed marks: {error}"));
+                            cx.notify();
+                        }
+                        Err(error) => {
+                            view.dispatch(Intent::MarksLoaded(Err(error.to_string())), cx);
+                        }
+                    }
+                });
+                drop(lifetime);
+            })
+            .detach();
+        }
+        if let Err(error) = self.marks_writer.as_ref().unwrap().try_send(batch) {
+            self.error = Some(format!("Could not queue viewed marks: {error}"));
+        }
     }
 
     fn select_turn(&mut self, number: u64, cx: &mut Context<Self>) {
@@ -667,10 +766,10 @@ impl Render for AggregateView {
         );
         let mut top = div().flex().flex_col().child(toolbar).child(
             div().px_3().text_color(cx.theme().muted_foreground).child(
-                if self.host.save_marks.is_some() {
-                    "Aggregate review"
+                if matches!(self.host.marks, crate::ReviewMarks::Memory) {
+                    "Viewed marks are kept while this preview review is open"
                 } else {
-                    "Aggregate review · Viewed marks are kept for this preview session"
+                    "Aggregate review"
                 },
             ),
         );

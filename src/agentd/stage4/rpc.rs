@@ -167,7 +167,14 @@ impl Stage4Services {
         if self.host.work().is_some() {
             capabilities.push(names::WORK_CAPABILITY.to_owned());
         }
+        if self.review_marks_active() {
+            capabilities.push(names::REVIEW_MARKS_CAPABILITY.to_owned());
+        }
         capabilities
+    }
+
+    pub(crate) fn review_marks_active(&self) -> bool {
+        self.host.marks().is_some()
     }
 
     pub(super) async fn principal<T>(
@@ -239,6 +246,26 @@ impl Stage4Services {
         Ok(handoff_message(&receipt, receipt.notes.join("; ")))
     }
 
+    async fn activate_marks(&self) -> Result<pb::Stage4HandoffReceipt, Status> {
+        let running = self.activating.clone().lock_owned().await;
+        if self.stopping.is_cancelled() {
+            return Err(Status::unavailable("agent is stopping"));
+        }
+        let (source, _) = self.source()?;
+        let host = self.host.clone();
+        let catalog = self.catalog.clone();
+        let receipt = tokio::task::spawn_blocking(move || {
+            let _running = running;
+            host.activate_v(&source, &catalog, Duration::from_secs(30), |timeout| {
+                inspect_old_writers(names::REVIEW_MARKS_CLIENT_LEASE, timeout)
+            })
+        })
+        .await
+        .map_err(|error| Status::internal(format!("review marks move task: {error}")))?
+        .map_err(handoff_status)?;
+        Ok(handoff_message(&receipt, receipt.notes.join("; ")))
+    }
+
     /// D, then P with `gpui` (plan §2.4 "Triggers").
     pub async fn activate(
         self: &Arc<Self>,
@@ -253,7 +280,9 @@ impl Stage4Services {
         tokio::task::spawn_blocking(move || {
             let _running = running;
             let drain = if connections {
-                host.drain_n(&source, Duration::from_secs(30), inspect_connection_writers)?
+                host.drain_n(&source, Duration::from_secs(30), |timeout| {
+                    inspect_old_writers(names::CONNECTIONS_CLIENT_LEASE, timeout)
+                })?
             } else {
                 None
             };
@@ -287,12 +316,12 @@ impl Stage4Services {
     }
 }
 
-fn inspect_connection_writers(timeout: Duration) -> Result<bool, String> {
+fn inspect_old_writers(marker: &str, timeout: Duration) -> Result<bool, String> {
     #[cfg(not(test))]
-    return crate::iced_retirement::old_connection_writer(timeout);
+    return crate::iced_retirement::old_stage4_writer(marker, timeout);
     #[cfg(test)]
     {
-        let _ = timeout;
+        let _ = (marker, timeout);
         Ok(false)
     }
 }
@@ -721,6 +750,7 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
             "d" | "p" => self.0.activate(None, false).await?,
             "n" => self.0.activate(None, true).await?,
             names::HANDOFF_WORK => return self.0.activate_work().await.map(Response::new),
+            names::HANDOFF_REVIEW_MARKS => return self.0.activate_marks().await.map(Response::new),
             _ => {
                 return Err(Status::unimplemented(format!(
                     "handoff {handoff:?} is not in this build"

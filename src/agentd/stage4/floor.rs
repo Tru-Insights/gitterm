@@ -170,8 +170,8 @@ impl Stage4Floor {
             };
             return Err(Status::failed_precondition(message));
         }
-        if let Some(session) =
-            session.filter(|_| active.is_ok_and(|active| !active.contains(stage4::HANDOFF_WORK)))
+        if let Some(session) = session
+            .filter(|_| active.is_ok_and(|active| !active.contains(stage4::HANDOFF_REVIEW_MARKS)))
         {
             admission
                 .sessions

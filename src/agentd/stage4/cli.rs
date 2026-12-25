@@ -110,13 +110,18 @@ pub async fn run(
         .await
         .map_err(|status| status.message().to_owned())?;
     let mut receipts = response.into_inner().receipts;
-    let work = client
-        .activate_store(pb::ActivateStoreRequest {
-            handoff: gitterm_core::stage4::HANDOFF_WORK.into(),
-        })
-        .await
-        .map_err(|status| status.message().to_owned())?;
-    receipts.push(work.into_inner());
+    for handoff in [
+        gitterm_core::stage4::HANDOFF_WORK,
+        gitterm_core::stage4::HANDOFF_REVIEW_MARKS,
+    ] {
+        let receipt = client
+            .activate_store(pb::ActivateStoreRequest {
+                handoff: handoff.into(),
+            })
+            .await
+            .map_err(|status| status.message().to_owned())?;
+        receipts.push(receipt.into_inner());
+    }
     Ok(receipts)
 }
 
