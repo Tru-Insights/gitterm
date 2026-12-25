@@ -82,6 +82,17 @@ pub async fn maintain_cancellable(
         .await
 }
 
+pub async fn maintain_projected_cancellable(
+    root: &SnapshotRoots,
+    dirs: BTreeSet<PathBuf>,
+    chats: Option<Vec<String>>,
+    control: MaintenanceControl,
+) -> Result<(), String> {
+    MAINTENANCE
+        .scope(control, maintain_checkouts(root, dirs, chats, Vec::new()))
+        .await
+}
+
 async fn git(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
     git_input(dir, index, args, None).await
 }
@@ -1069,13 +1080,37 @@ impl CapturedSnapshot {
     }
 }
 
+#[derive(Clone)]
+pub enum FactsDirectory {
+    Fixed(PathBuf),
+    Current(std::sync::Arc<dyn Fn() -> PathBuf + Send + Sync>),
+}
+
+impl std::fmt::Debug for FactsDirectory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fixed(path) => formatter.debug_tuple("Fixed").field(path).finish(),
+            Self::Current(_) => formatter.write_str("Current"),
+        }
+    }
+}
+
+impl FactsDirectory {
+    pub fn path(&self) -> PathBuf {
+        match self {
+            Self::Fixed(path) => path.clone(),
+            Self::Current(resolve) => resolve(),
+        }
+    }
+}
+
 /// Owned by the harness loop: capture while execution is paused by a callback
 /// (Claude) or before dispatching the next prompt (ACP).
 pub struct Recorder {
     root: SnapshotRoots,
     home: Option<PathBuf>,
     cwd: PathBuf,
-    facts_dir: Option<PathBuf>,
+    facts_dir: Option<FactsDirectory>,
     checkout_grants: Option<BTreeSet<PathBuf>>,
     chat: Option<String>,
     number: Option<u64>,
@@ -1097,7 +1132,7 @@ impl Recorder {
         Self {
             cwd,
             chat,
-            facts_dir,
+            facts_dir: facts_dir.map(FactsDirectory::Fixed),
             checkout_grants: None,
             root,
             home,
@@ -1112,6 +1147,10 @@ impl Recorder {
     }
     pub fn with_close_token(mut self, token: tokio_util::sync::CancellationToken) -> Self {
         self.closed = token;
+        self
+    }
+    pub fn with_facts_directory(mut self, directory: Option<FactsDirectory>) -> Self {
+        self.facts_dir = directory;
         self
     }
     pub fn with_checkout_grants(mut self, grants: Option<BTreeSet<PathBuf>>) -> Self {
@@ -1208,7 +1247,7 @@ impl Recorder {
         }
         if let Some(facts_dir) = &self.facts_dir {
             let chats = self.chat.as_ref().map(|chat| vec![chat.clone()]);
-            if let Err(e) = maintain(&self.root, facts_dir.clone(), dirs, chats).await {
+            if let Err(e) = maintain(&self.root, facts_dir.path(), dirs, chats).await {
                 eprintln!("[turns] {e}");
             }
         }
@@ -1220,8 +1259,11 @@ impl Recorder {
             dirs.insert(root);
         }
         if let (Some(facts_dir), Some(chat)) = (&self.facts_dir, &self.chat) {
-            let path =
-                crate::chat_facts::facts_path(facts_dir, crate::chats::ChatBackend::Claude, chat)?;
+            let path = crate::chat_facts::facts_path(
+                &facts_dir.path(),
+                crate::chats::ChatBackend::Claude,
+                chat,
+            )?;
             match tokio::fs::read(&path).await {
                 Ok(bytes) => {
                     let facts: crate::chat_facts::ChatFacts = serde_json::from_slice(&bytes)
@@ -1414,9 +1456,18 @@ pub async fn maintain(
     mut dirs: BTreeSet<PathBuf>,
     chats: Option<Vec<String>>,
 ) -> Result<(), String> {
+    let (recorded, errors) = recorded_snapshot_checkouts(&facts_dir).await?;
+    dirs.extend(recorded);
+    maintain_checkouts(root, dirs, chats, errors).await
+}
+
+pub async fn recorded_snapshot_checkouts(
+    facts_dir: &Path,
+) -> Result<(BTreeSet<PathBuf>, Vec<String>), String> {
     maintenance_checkpoint()?;
     let mut errors = Vec::new();
-    match tokio::fs::read_dir(&facts_dir).await {
+    let mut dirs = BTreeSet::new();
+    match tokio::fs::read_dir(facts_dir).await {
         Ok(mut entries) => {
             while let Some(entry) = entries
                 .next_entry()
@@ -1448,6 +1499,16 @@ pub async fn maintain(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("list snapshot facts {}: {e}", facts_dir.display())),
     }
+    Ok((dirs, errors))
+}
+
+async fn maintain_checkouts(
+    root: &SnapshotRoots,
+    dirs: BTreeSet<PathBuf>,
+    chats: Option<Vec<String>>,
+    mut errors: Vec<String>,
+) -> Result<(), String> {
+    maintenance_checkpoint()?;
     let now = chrono::Utc::now().timestamp();
     for dir in dirs {
         maintenance_checkpoint()?;

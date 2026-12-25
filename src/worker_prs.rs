@@ -45,6 +45,21 @@ impl Scans {
         uid_to_chat: &HashMap<String, String>,
         now: DateTime<Utc>,
     ) -> Vec<Scan> {
+        self.take_due_from(
+            delegations.iter(),
+            |id| tasks.iter().find(|task| task.task_id == id),
+            |uid| uid_to_chat.get(uid).cloned(),
+            now,
+        )
+    }
+
+    pub fn take_due_from<'a>(
+        &mut self,
+        delegations: impl Iterator<Item = &'a Delegation>,
+        task: impl Fn(&str) -> Option<&'a TaskRecord>,
+        parent: impl Fn(&str) -> Option<String>,
+        now: DateTime<Utc>,
+    ) -> Vec<Scan> {
         if self.running {
             return Vec::new();
         }
@@ -84,9 +99,7 @@ impl Scans {
             }
             // The task session is authoritative: the delegation's copied
             // conversation may predate Codex's recorded startup identity.
-            let recorded = tasks
-                .iter()
-                .find(|task| task.task_id == *task_id)
+            let recorded = task(task_id)
                 .and_then(|task| {
                     task.sessions
                         .iter()
@@ -100,7 +113,7 @@ impl Scans {
                     .parent
                     .chat_session_id
                     .clone()
-                    .or_else(|| uid_to_chat.get(&delegation.parent.session_uid).cloned()),
+                    .or_else(|| parent(&delegation.parent.session_uid)),
                 conversation: recorded,
             });
             self.attempted.insert(delegation.delegation_id.clone());

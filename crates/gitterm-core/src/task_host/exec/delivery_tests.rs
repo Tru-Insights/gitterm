@@ -171,10 +171,19 @@ fn host(dir: &Path) -> TaskHost {
         Some(TaskStore::load(dir.join("tasks.json")).unwrap()),
         ServiceContext::production(dir, "delivery-test").unwrap(),
         sender,
+        dir,
+        dir,
     )
 }
 fn executor(dir: &Path) -> TestExecutor {
-    let executor = Executor::new(host(dir), Terminals, Sink::new(dir), Arc::new(Callers));
+    let executor = Executor::new(
+        host(dir),
+        Terminals,
+        Sink::new(dir),
+        Arc::new(Callers),
+        dir,
+        dir.join("worktrees"),
+    );
     executor.sink.chat(PARENT_UID, Some(false));
     executor
 }
@@ -586,15 +595,20 @@ async fn plain_preview_does_not_deliver_and_shell_batch_has_same_store_result() 
     let preview = Preview::validate(&dir.path().join("preview"), protected).unwrap();
     let services = ServiceContext::preview(Arc::new(preview)).unwrap();
     let (sender, _receiver) = command_channel();
+    let root = services.state_root().to_path_buf();
     let mut preview = Executor::new(
         TaskHost::new(
-            Some(TaskStore::load(services.state_root().join("tasks.json")).unwrap()),
+            Some(TaskStore::load(root.join("tasks.json")).unwrap()),
             services,
             sender,
+            &root,
+            &root,
         ),
         Terminals,
         Sink::new(dir.path()),
         Arc::new(Callers),
+        &root,
+        root.join("worktrees"),
     );
     result(&mut preview, "inert", PARENT_UID);
     preview.sink.chat(PARENT_UID, Some(false));

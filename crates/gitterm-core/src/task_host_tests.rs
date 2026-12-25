@@ -14,6 +14,15 @@ fn production(dir: &tempfile::TempDir) -> ServiceContext {
     ServiceContext::production(dir.path(), "host-test").unwrap()
 }
 
+fn task_host(
+    store: Option<TaskStore>,
+    services: ServiceContext,
+    commands: TaskControlSender,
+) -> TaskHost {
+    let root = services.state_root().to_path_buf();
+    TaskHost::new(store, services, commands, &root, &root)
+}
+
 fn preview(dir: &tempfile::TempDir) -> ServiceContext {
     let protected = ProtectedRoots::new(&dir.path().join("host"), []).unwrap();
     let preview = Preview::validate(&dir.path().join("preview"), protected).unwrap();
@@ -54,7 +63,7 @@ fn wait(pending: PendingReply) -> Result<Value, String> {
 fn preview_gate_denies_writes_and_launches_before_dispatch_and_lets_reads_through() {
     let dir = tempfile::tempdir().unwrap();
     let (commands, _receiver) = command_channel();
-    let host = TaskHost::new(None, preview(&dir), commands);
+    let host = task_host(None, preview(&dir), commands);
     for (operation, label) in [
         (
             Op::Create(req(
@@ -113,7 +122,7 @@ fn preview_gate_denies_writes_and_launches_before_dispatch_and_lets_reads_throug
 fn mcp_launch_is_agent_origin_and_keeps_the_explicit_model_choice() {
     let dir = tempfile::tempdir().unwrap();
     let (commands, _receiver) = command_channel();
-    let host = TaskHost::new(None, production(&dir), commands);
+    let host = task_host(None, production(&dir), commands);
     for choice in [false, true] {
         let operation = Op::LaunchSession(req(json!({
             "task_id": "t", "preset_name": "Codex", "user_model_choice": choice
@@ -139,7 +148,7 @@ fn reads_carry_their_own_reply_and_the_authority_projection() {
     .unwrap();
     let store = TaskStore::load(dir.path().join("tasks.json")).unwrap();
     let (commands, _receiver) = command_channel();
-    let host = TaskHost::new(Some(store), production(&dir), commands);
+    let host = task_host(Some(store), production(&dir), commands);
     let (effect, _pending) = dispatch(
         &host,
         Op::Get(req(json!({"task_id": "fixture-task"}))),
@@ -167,7 +176,7 @@ fn reads_carry_their_own_reply_and_the_authority_projection() {
 fn store_only_commands_are_answered_by_the_host() {
     let dir = tempfile::tempdir().unwrap();
     let (commands, _receiver) = command_channel();
-    let host = TaskHost::new(None, production(&dir), commands);
+    let host = task_host(None, production(&dir), commands);
     let notify = |event_type: &str| {
         Op::SessionEvent(TaskSessionEventRequest {
             task_id: "t".into(),
@@ -203,7 +212,7 @@ fn store_only_commands_are_answered_by_the_host() {
 async fn shutdown_stops_ingress_and_resolves_replies_still_held_by_deferred_work() {
     let dir = tempfile::tempdir().unwrap();
     let (commands, mut receiver) = command_channel();
-    let host = TaskHost::new(None, production(&dir), commands.clone());
+    let host = task_host(None, production(&dir), commands.clone());
     let pending = commands.enqueue(Op::PlanLimits, None).unwrap();
     let Some(HostEffect::PlanLimits { reply }) = host.dispatch(receiver.try_recv().unwrap()) else {
         panic!("expected plan limits");
@@ -281,7 +290,7 @@ fn failed_publish_drops_the_unpublished_child_and_saves_nothing() {
         Some(TaskStore::load(dir.path().join("tasks.json")).unwrap()),
     ] {
         let with_store = store.is_some();
-        let mut host = TaskHost::new(store, production(&dir), commands.clone());
+        let mut host = task_host(store, production(&dir), commands.clone());
         let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
         let error = host
             .publish_launch(ticket("absent"), session(), Child(dropped.clone()))
@@ -301,7 +310,7 @@ fn failed_publish_drops_the_unpublished_child_and_saves_nothing() {
 fn preview_host_never_promotes_queued_work() {
     let dir = tempfile::tempdir().unwrap();
     let (commands, _receiver) = command_channel();
-    let mut host = TaskHost::new(None, preview(&dir), commands);
+    let mut host = task_host(None, preview(&dir), commands);
     host.restore_launch_queue(vec![QueuedTaskLaunch {
         task_id: "t".into(),
         preset_idx: Some(0),
@@ -332,7 +341,7 @@ fn delivery_host(dir: &tempfile::TempDir, services: ServiceContext, ids: &[&str]
         insert_finished_consult(&mut store, id, Path::new("/fixture/repo"));
     }
     let (commands, _receiver) = command_channel();
-    TaskHost::new(Some(store), services, commands)
+    task_host(Some(store), services, commands)
 }
 
 /// A finished consult `id` run in `cwd`, requested by the chat [`chat`]
@@ -375,6 +384,43 @@ fn insert_finished_consult(store: &mut TaskStore, id: &str, cwd: &Path) {
             "t1",
         )
         .unwrap();
+}
+
+#[test]
+fn stage6_delegation_record_uses_current_or_historical_log() {
+    let desktop = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let mut store = TaskStore::load(work.path().join("tasks.json")).unwrap();
+    insert_finished_consult(&mut store, "consult", desktop.path());
+    let (commands, _) = command_channel();
+    let host = TaskHost::new(
+        Some(store),
+        production(&desktop),
+        commands,
+        desktop.path(),
+        work.path(),
+    );
+    let read_log = || {
+        let (effect, _) = dispatch(
+            &host,
+            Op::GetDelegation(req(json!({"delegation_id": "consult"}))),
+            Some("chat-uid"),
+        );
+        let Some(HostEffect::DelegationRecord { record, .. }) = effect else {
+            panic!("expected a delegation record");
+        };
+        PathBuf::from(record["log_path"].as_str().unwrap())
+    };
+    let write_log = |root| {
+        let path = crate::delegations::log_path(root, "consult");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"fixture").unwrap();
+        path
+    };
+    let historical = write_log(desktop.path());
+    assert_eq!(read_log(), historical);
+    let current = write_log(work.path());
+    assert_eq!(read_log(), current);
 }
 
 fn chat(streaming: bool) -> Vec<DeliveryChat> {
@@ -594,11 +640,7 @@ fn target_host(dir: &tempfile::TempDir, fixture_mode: bool) -> (TaskHost, PathBu
     store.insert(test_task("inside", &repo)).unwrap();
     store.insert(test_task("outside", &outside)).unwrap();
     let (commands, _receiver) = command_channel();
-    (
-        TaskHost::new(Some(store), services, commands),
-        repo,
-        outside,
-    )
+    (task_host(Some(store), services, commands), repo, outside)
 }
 
 /// The notice when the gate denied `operation`, else `None` (dispatched).
@@ -1109,7 +1151,7 @@ fn closed_chat_results_log_once_until_the_count_changes() {
 fn revoked_caller_is_unknown_until_reissued_and_other_callers_survive() {
     let dir = tempfile::tempdir().unwrap();
     let (commands, _receiver) = command_channel();
-    let host = TaskHost::new(None, production(&dir), commands);
+    let host = task_host(None, production(&dir), commands);
     host.issue_caller("closed");
     host.issue_caller("open");
     assert!(host
@@ -1153,7 +1195,7 @@ fn agent_recipient() -> crate::tasks::AgentDeliveryRecipient {
 
 fn reload_delivery_host(dir: &tempfile::TempDir) -> TaskHost {
     let (commands, _receiver) = command_channel();
-    TaskHost::new(
+    task_host(
         Some(TaskStore::load(dir.path().join("tasks.json")).unwrap()),
         production(dir),
         commands,
@@ -1489,7 +1531,7 @@ fn task_host_agent_manual_save_failure_preserves_held_intent_and_recipient_is_im
 fn iced_task_access_read_only_projection_refuses_task_ingress() {
     let dir = tempfile::tempdir().unwrap();
     let (commands, _receiver) = command_channel();
-    let mut host = TaskHost::read_only(None, production(&dir), commands);
+    let mut host = TaskHost::read_only(None, production(&dir), commands, dir.path());
     let target = crate::session::Target {
         tab_id: 1,
         session_uid: "chat".into(),

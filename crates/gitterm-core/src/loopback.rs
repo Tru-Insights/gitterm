@@ -37,6 +37,80 @@ impl ListenerBind {
     }
 }
 
+/// A configured listener can be temporarily occupied while the rest of the
+/// owner starts. Only an address-in-use error is eligible for retry.
+pub struct ListenerReservation {
+    address: SocketAddr,
+    listener: Option<TcpListener>,
+    error: Option<String>,
+}
+
+impl ListenerReservation {
+    pub fn reserve(bind: ListenerBind) -> io::Result<Self> {
+        match bind.bind() {
+            Ok(listener) => Self::bound(listener),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => match bind {
+                ListenerBind::Addr(address) => Ok(Self {
+                    address,
+                    listener: None,
+                    error: Some(format!("{address}: {error}")),
+                }),
+                ListenerBind::LoopbackEphemeral => Err(error),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn bound(listener: TcpListener) -> io::Result<Self> {
+        let address = listener.local_addr()?;
+        if !address.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "listener must be loopback",
+            ));
+        }
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            address,
+            listener: Some(listener),
+            error: None,
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    #[cfg(feature = "runtime")]
+    pub async fn activate(
+        self,
+        stopped: &tokio_util::sync::CancellationToken,
+    ) -> io::Result<Option<tokio::net::TcpListener>> {
+        if let Some(listener) = self.listener {
+            return tokio::net::TcpListener::from_std(listener).map(Some);
+        }
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopped.cancelled() => return Ok(None),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+            }
+            match ListenerBind::Addr(self.address).bind() {
+                Ok(listener) => {
+                    listener.set_nonblocking(true)?;
+                    return tokio::net::TcpListener::from_std(listener).map(Some);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 fn bind_ephemeral_outside(reserved: &RangeInclusive<u16>) -> io::Result<TcpListener> {
     // Rejected listeners stay bound until we return, so each new request
     // gets a different port.

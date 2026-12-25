@@ -3,6 +3,7 @@ use super::{local_host::LocalHost, task_host::AgentDeliverySink};
 use gitterm_core::work::{pr_watch::LivePrs, pr_watch_delivery::AutoTell};
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -10,12 +11,16 @@ use std::{
 pub(super) async fn run(
     live: Arc<LivePrs>,
     local: Weak<LocalHost>,
-    snapshots: tokio::sync::watch::Sender<super::protocol::v6::WatchTasksEvent>,
+    legacy: tokio::sync::watch::Sender<Option<Arc<String>>>,
     stopped: tokio_util::sync::CancellationToken,
+    settings_root: PathBuf,
+    stream: Arc<super::pr_stream::PrStream>,
 ) -> Result<(), String> {
     let registering = live.clone();
     match tokio::task::spawn_blocking(move || registering.register_background()).await {
         Ok(Ok(())) => {}
+        // Asked to stop before it registered: a clean stop, not a failure.
+        Ok(Err(_)) if stopped.is_cancelled() => return finish(live).await,
         Ok(Err(error)) => {
             live.publish_error(error.clone());
             return Err(error);
@@ -33,9 +38,20 @@ pub(super) async fn run(
     #[cfg(target_os = "macos")]
     let _catalog_watch = tokio::spawn(catalog_changes(live.clone(), catalog, stopped.clone()));
     tokio::join!(
-        watch(live.clone(), local, snapshots, stopped.clone()),
+        watch(
+            live.clone(),
+            local,
+            legacy,
+            stopped.clone(),
+            &settings_root,
+            stream,
+        ),
         workers(live.clone(), stopped)
     );
+    finish(live).await
+}
+
+async fn finish(live: Arc<LivePrs>) -> Result<(), String> {
     tokio::task::spawn_blocking(move || live.finish())
         .await
         .map_err(|e| format!("Finish PR owner: {e}"))?
@@ -115,17 +131,31 @@ async fn workers(live: Arc<LivePrs>, stopped: tokio_util::sync::CancellationToke
             Ok(Err(error)) => live.publish_error(error),
             Err(error) => live.publish_error(format!("Worker PR scan: {error}")),
         }
-        tokio::select! { _ = stopped.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(5)) => {} }
+        tokio::select! {
+            _ = stopped.cancelled() => break,
+            _ = live.worker_notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+        }
     }
 }
 async fn watch(
     live: Arc<LivePrs>,
     local: Weak<LocalHost>,
-    snapshots: tokio::sync::watch::Sender<super::protocol::v6::WatchTasksEvent>,
+    legacy: tokio::sync::watch::Sender<Option<Arc<String>>>,
     stopped: tokio_util::sync::CancellationToken,
+    settings_root: &Path,
+    stream: Arc<super::pr_stream::PrStream>,
 ) {
     let mut delivery = None;
-    let mut published = None;
+    let mut stream_revision = None;
+    let mut legacy_revision = None;
+    let mut next_legacy = tokio::time::Instant::now();
+    let mut recipient_revisions = local.upgrade().map(|local| local.pr_recipient_revisions());
+    let mut recipient_revision = None;
+    let mut recipients = HashMap::new();
+    let mut told_at = None;
+    let mut delivery_input = None;
+    let mut has_news = false;
     loop {
         if stopped.is_cancelled() {
             break;
@@ -136,22 +166,12 @@ async fn watch(
             live.publish_error(error);
         }
         if let Some(local) = local.upgrade() {
-            let mut recipients = HashMap::new();
-            for chat in local.agent_chats() {
-                if chat.activity == super::claude_chats::ChatActivity::Idle {
-                    if let Some(conversation) = chat.claude_session_id {
-                        recipients.entry(conversation).or_insert(chat.session_uid);
-                    }
-                }
-            }
-            for pane in local
-                .pane_chats()
-                .into_iter()
-                .filter(|p| !p.remote && !p.busy)
-            {
-                if let Some(conversation) = pane.chat_session_id {
-                    recipients.entry(conversation).or_insert(pane.session_uid);
-                }
+            let next = recipient_revisions
+                .as_mut()
+                .map(|revisions| *revisions.borrow_and_update());
+            if next != recipient_revision {
+                recipient_revision = next;
+                recipients = pr_recipients(&local);
             }
             if delivery.is_none() {
                 match AutoTell::load(&live.root) {
@@ -159,47 +179,106 @@ async fn watch(
                     Err(error) => live.publish_error(error),
                 }
             }
-            let enabled =
-                super::task_executor::read_settings(&live.root).map(|s| s.pr_watch.auto_tell);
-            let result = match enabled {
-                Ok(enabled) => match &mut delivery {
-                    Some(delivery) => {
-                        delivery
-                            .tick(
-                                &live,
-                                &AgentDeliverySink(Arc::downgrade(&local)),
-                                &recipients,
-                                enabled,
-                            )
-                            .await
+            let input = (live.revision(), recipient_revision);
+            if delivery_input != Some(input) {
+                has_news = AutoTell::has_new_delivery(&live, &recipients);
+                delivery_input = Some(input);
+            }
+            if let Some(delivery) = &mut delivery {
+                if has_news || delivery.has_pending() {
+                    let result = match super::task_executor::read_settings(settings_root) {
+                        Ok(settings) => {
+                            let enabled = settings.pr_watch.auto_tell;
+                            let revision = (input, enabled);
+                            if told_at != Some(revision) || (enabled && delivery.has_pending()) {
+                                let result = delivery
+                                    .tick(
+                                        &live,
+                                        &AgentDeliverySink(Arc::downgrade(&local)),
+                                        &recipients,
+                                        enabled,
+                                    )
+                                    .await;
+                                if result.is_ok() {
+                                    told_at = Some(revision);
+                                }
+                                result
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        live.publish_error(error);
                     }
-                    None => Ok(()),
-                },
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                live.publish_error(error);
+                }
             }
         }
-        let snapshot = live.snapshot();
-        if published.as_ref() != Some(&snapshot) {
-            match serde_json::to_string(&snapshot) {
-                Ok(json) => {
-                    snapshots.send_modify(|event| {
-                        event.pr_watch_json = Some(json);
-                        event.revision += 1;
-                    });
-                    published = Some(snapshot);
+        let revision = live.revision();
+        let legacy_due = legacy.receiver_count() != 0 && legacy_revision != Some(revision);
+        let publish_stream = stream_revision != Some(revision);
+        let publish_legacy = legacy_due && tokio::time::Instant::now() >= next_legacy;
+        if publish_stream || publish_legacy {
+            let source = live.clone();
+            let stream = stream.clone();
+            let legacy = legacy.clone();
+            let published = tokio::task::spawn_blocking(move || {
+                source.read(|snapshot| {
+                    if publish_stream {
+                        stream.publish(snapshot)?;
+                    }
+                    if publish_legacy {
+                        let json = serde_json::to_string(snapshot)?;
+                        legacy.send_if_modified(|previous| {
+                            if previous.as_deref() == Some(&json) {
+                                return false;
+                            }
+                            *previous = Some(Arc::new(json));
+                            true
+                        });
+                    }
+                    Ok::<_, serde_json::Error>(())
+                })
+            })
+            .await;
+            match published {
+                Ok(Ok(())) => {
+                    if publish_stream {
+                        stream_revision = Some(revision);
+                    }
+                    if publish_legacy {
+                        legacy_revision = Some(revision);
+                        next_legacy = tokio::time::Instant::now() + Duration::from_secs(1);
+                    }
                 }
-                Err(error) => live.publish_error(format!("Encode PR snapshot: {error}")),
+                Ok(Err(error)) => live.publish_error(format!("Encode PR snapshot: {error}")),
+                Err(error) => live.publish_error(format!("Publish PR snapshot: {error}")),
             }
         }
         tokio::select! {
             _ = stopped.cancelled() => break,
             _ = live.notified() => {},
+            changed = async { recipient_revisions.as_mut().expect("recipient watch").changed().await },
+                if recipient_revisions.is_some() => {
+                if changed.is_err() { recipient_revisions = None; }
+            },
+            _ = tokio::time::sleep_until(next_legacy), if legacy_due && !publish_legacy => {},
             _ = tokio::time::sleep(live.delay()) => {},
         }
     }
+}
+
+fn pr_recipients(local: &LocalHost) -> HashMap<String, String> {
+    let mut recipients = HashMap::new();
+    for chat in local.agent_chats() {
+        if chat.activity == super::claude_chats::ChatActivity::Idle {
+            if let Some(conversation) = chat.claude_session_id {
+                recipients.entry(conversation).or_insert(chat.session_uid);
+            }
+        }
+    }
+    recipients
 }
 
 #[cfg(test)]

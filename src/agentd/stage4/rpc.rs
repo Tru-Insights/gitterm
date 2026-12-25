@@ -5,7 +5,10 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
@@ -24,6 +27,7 @@ use super::writer::{StoreWriter, WriterError};
 use crate::agentd::device_identity::DesktopIdentity;
 use crate::agentd::protocol::v6 as pb;
 use crate::agentd::state_handoff::HandoffError;
+use crate::agentd::task_host::AgentTaskHost;
 use crate::agentd::workspace_catalog::{CatalogError, CatalogWriter};
 use gitterm_core::remote::catalog::Mutation;
 use gitterm_core::stage4 as names;
@@ -31,6 +35,7 @@ use gitterm_core::stage4 as names;
 pub(super) type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 const WATCH_BUFFER: usize = 64;
 const PRINCIPAL: &str = "stage4";
+pub(crate) type TaskOwner = Arc<dyn Fn() -> Option<Arc<AgentTaskHost>> + Send + Sync>;
 
 /// Everything the Stage 4 services share.
 pub struct Stage4Services {
@@ -42,6 +47,8 @@ pub struct Stage4Services {
     pub relay: super::relay::Relay,
     /// GPUI's default root (`~/.config/gitterm-gpui` or its override).
     pub default_gpui_root: Option<PathBuf>,
+    tasks: Option<TaskOwner>,
+    pane_receipts_moved: AtomicBool,
     /// One activation at a time.
     activating: Arc<tokio::sync::Mutex<()>>,
     stopping: tokio_util::sync::CancellationToken,
@@ -130,13 +137,17 @@ fn handoff_message(receipt: &HandoffReceipt, message: String) -> pb::Stage4Hando
 
 #[allow(clippy::result_large_err)] // Tonic handlers return Status by value.
 impl Stage4Services {
-    pub fn new(
+    pub(crate) fn new(
         host: Arc<Stage4Host>,
         presentation: Arc<PresentationStore>,
         identity: Option<Arc<DesktopIdentity>>,
         catalog: CatalogWriter,
         default_gpui_root: Option<PathBuf>,
+        tasks: Option<TaskOwner>,
     ) -> std::io::Result<Arc<Self>> {
+        let pane_receipts_moved = crate::agentd::stage6::pane::is_active(host.root())
+            .inspect_err(|error| eprintln!("[stage6] read pane receipt activation: {error}"))
+            .unwrap_or(false);
         Ok(Arc::new(Self {
             host,
             presentation,
@@ -145,6 +156,8 @@ impl Stage4Services {
             catalog,
             relay: super::relay::Relay::default(),
             default_gpui_root,
+            tasks,
+            pane_receipts_moved: AtomicBool::new(pane_receipts_moved),
             activating: Arc::new(tokio::sync::Mutex::new(())),
             stopping: tokio_util::sync::CancellationToken::new(),
         }))
@@ -169,6 +182,21 @@ impl Stage4Services {
         }
         if self.review_marks_active() {
             capabilities.push(names::REVIEW_MARKS_CAPABILITY.to_owned());
+        }
+        if let Some(tasks) = &self.tasks {
+            capabilities.push(names::STAGE6_TRANSFER_CAPABILITY.into());
+            if let Some(tasks) = tasks() {
+                let (work, browser) = tasks.stage6_progress(self.host.root());
+                if work {
+                    capabilities.push(names::WORK_DATA_MOVED_CAPABILITY.into());
+                }
+                if browser {
+                    capabilities.push(names::BROWSER_DATA_MOVED_CAPABILITY.into());
+                }
+            }
+        }
+        if self.pane_receipts_moved.load(Ordering::Acquire) {
+            capabilities.push(names::PANE_RECEIPTS_MOVED_CAPABILITY.into());
         }
         capabilities
     }
@@ -225,39 +253,58 @@ impl Stage4Services {
 
     async fn activate_work(&self) -> Result<pb::Stage4HandoffReceipt, Status> {
         let running = self.activating.clone().lock_owned().await;
+        let (source, _) = self.source()?;
+        let (_running, receipt) = self.activate_work_locked(running, source).await?;
+        Ok(receipt)
+    }
+
+    async fn activate_work_locked(
+        &self,
+        running: tokio::sync::OwnedMutexGuard<()>,
+        source: DesktopSource,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, pb::Stage4HandoffReceipt), Status> {
         if self.stopping.is_cancelled() {
             return Err(Status::unavailable("agent is stopping"));
         }
-        let (source, _) = self.source()?;
         let host = self.host.clone();
-        let receipt = tokio::task::spawn_blocking(move || {
-            let _running = running;
-            host.activate_k(&source, Duration::from_secs(30))
+        let (running, receipt) = tokio::task::spawn_blocking(move || {
+            let receipt = host.activate_k(&source, Duration::from_secs(30))?;
+            Ok((running, receipt))
         })
         .await
         .map_err(|error| Status::internal(format!("Work move task: {error}")))?
         .map_err(handoff_status)?;
-        Ok(handoff_message(&receipt, receipt.notes.join("; ")))
+        Ok((running, handoff_message(&receipt, receipt.notes.join("; "))))
     }
 
     async fn activate_marks(&self) -> Result<pb::Stage4HandoffReceipt, Status> {
         let running = self.activating.clone().lock_owned().await;
+        let (source, _) = self.source()?;
+        let (_running, receipt) = self.activate_marks_locked(running, source).await?;
+        Ok(receipt)
+    }
+
+    async fn activate_marks_locked(
+        &self,
+        running: tokio::sync::OwnedMutexGuard<()>,
+        source: DesktopSource,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, pb::Stage4HandoffReceipt), Status> {
         if self.stopping.is_cancelled() {
             return Err(Status::unavailable("agent is stopping"));
         }
-        let (source, _) = self.source()?;
         let host = self.host.clone();
         let catalog = self.catalog.clone();
-        let receipt = tokio::task::spawn_blocking(move || {
-            let _running = running;
-            host.activate_v(&source, &catalog, Duration::from_secs(30), |timeout| {
-                inspect_old_writers(names::REVIEW_MARKS_CLIENT_LEASE, timeout)
-            })
+        let (running, receipt) = tokio::task::spawn_blocking(move || {
+            let receipt =
+                host.activate_v(&source, &catalog, Duration::from_secs(30), |timeout| {
+                    inspect_old_writers(names::REVIEW_MARKS_CLIENT_LEASE, timeout)
+                })?;
+            Ok((running, receipt))
         })
         .await
         .map_err(|error| Status::internal(format!("review marks move task: {error}")))?
         .map_err(handoff_status)?;
-        Ok(handoff_message(&receipt, receipt.notes.join("; ")))
+        Ok((running, handoff_message(&receipt, receipt.notes.join("; "))))
     }
 
     /// D, then P with `gpui` (plan §2.4 "Triggers").
@@ -266,13 +313,27 @@ impl Stage4Services {
         gpui: Option<GpuiRoot>,
         connections: bool,
     ) -> Result<Vec<pb::Stage4HandoffReceipt>, Status> {
+        self.activate_selected(gpui, connections, false, false, false, false)
+            .await
+    }
+
+    async fn activate_selected(
+        self: &Arc<Self>,
+        gpui: Option<GpuiRoot>,
+        connections: bool,
+        work: bool,
+        marks: bool,
+        stage6: bool,
+        q: bool,
+    ) -> Result<Vec<pb::Stage4HandoffReceipt>, Status> {
         let running = self.activating.clone().lock_owned().await;
         let (source, _) = self.source()?;
+        let desktop_source = source.clone();
         let host = self.host.clone();
         let catalog = self.catalog.clone();
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            let _running = running;
+        let (running, mut receipts, presentation_active) = tokio::task::spawn_blocking(move || {
+            let source = desktop_source;
             let drain = if connections {
                 host.drain_n(&source, Duration::from_secs(30), |timeout| {
                     inspect_old_writers(names::CONNECTIONS_CLIENT_LEASE, timeout)
@@ -300,11 +361,95 @@ impl Stage4Services {
                 let n = host.activate_n(&source, document, drain)?;
                 receipts.push(handoff_message(&n, n.notes.join("; ")));
             }
-            Ok(receipts)
+            Ok((
+                running,
+                receipts,
+                p.state == super::receipt::ReceiptState::Active,
+            ))
         })
         .await
         .map_err(|error| Status::internal(format!("desktop state move task: {error}")))?
-        .map_err(handoff_status)
+        .map_err(handoff_status)?;
+        if presentation_active {
+            self.catalog.retire_presentation().await.map_err(|error| {
+                Status::unavailable(format!("Remove frozen catalog presentation: {error:?}"))
+            })?;
+        }
+        // Drain older Work and review-mark writers before the Stage 6 floor
+        // can end their connections and remove them from the admission gates.
+        let running = if work {
+            let (running, receipt) = self.activate_work_locked(running, source.clone()).await?;
+            receipts.push(receipt);
+            running
+        } else {
+            running
+        };
+        let _running = if marks {
+            let (running, receipt) = self.activate_marks_locked(running, source.clone()).await?;
+            receipts.push(receipt);
+            running
+        } else {
+            running
+        };
+        if stage6 && self.tasks.is_some() {
+            receipts.push(self.activate_stage6("rfl", source.clone()).await?);
+            receipts.push(
+                self.activate_stage6("b", source.clone())
+                    .await
+                    .unwrap_or_else(|error| pb::Stage4HandoffReceipt {
+                        handoff: "b".into(),
+                        state: "pending".into(),
+                        message: error.message().into(),
+                        ..Default::default()
+                    }),
+            );
+            if q {
+                receipts.push(self.activate_stage6("q", source).await?);
+            }
+        }
+        Ok(receipts)
+    }
+
+    async fn activate_stage6(
+        &self,
+        handoff: &str,
+        source: DesktopSource,
+    ) -> Result<pb::Stage4HandoffReceipt, Status> {
+        let owner = self
+            .tasks
+            .as_ref()
+            .and_then(|tasks| tasks())
+            .filter(|owner| owner.owns_tasks())
+            .ok_or_else(|| {
+                Status::unavailable("Wait for the task owner before moving PR and browser data")
+            })?;
+        let host = self.host.clone();
+        let result = match handoff {
+            "rfl" => owner.activate_work(host, source).await,
+            "b" => owner.activate_browser(host, source).await,
+            "q" => owner.activate_pane_receipts(host, source).await,
+            _ => {
+                return Err(Status::unimplemented(format!(
+                    "Unknown Stage 6 handoff {handoff}"
+                )))
+            }
+        }
+        .map_err(handoff_status)?;
+        if handoff == "q" {
+            self.pane_receipts_moved.store(true, Ordering::Release);
+        }
+        let message = match handoff {
+            "rfl" => format!(
+                "Edit GitHub account mappings in {}",
+                self.host.root().join("github-accounts.json").display()
+            ),
+            "b" => format!(
+                "Edit browser settings in {}",
+                self.host.root().join("browser.json").display()
+            ),
+            _ => String::new(),
+        };
+        Ok(handoff_message(&result, message))
     }
 }
 
@@ -316,6 +461,28 @@ fn inspect_old_writers(marker: &str, timeout: Duration) -> Result<bool, String> 
         let _ = (marker, timeout);
         Ok(false)
     }
+}
+
+fn names_store<T>(request: &Request<T>, handoff: &str) -> bool {
+    request
+        .metadata()
+        .get(names::STORES_HEADER)
+        .and_then(|header| header.to_str().ok())
+        .map(names::parse_stores)
+        .is_some_and(|stores| stores.contains(handoff))
+}
+
+fn names_stage6<T>(request: &Request<T>) -> bool {
+    request
+        .metadata()
+        .get(names::STORES_HEADER)
+        .and_then(|header| header.to_str().ok())
+        .map(names::parse_stores)
+        .is_some_and(|stores| {
+            ["r", "f", "l", "b"]
+                .iter()
+                .all(|name| stores.contains(*name))
+        })
 }
 
 fn catalog_folders(document: &Map<String, Value>) -> Vec<CatalogFolder> {
@@ -707,6 +874,10 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
         request: Request<pb::ActivateDesktopStateRequest>,
     ) -> Result<Response<pb::Stage4ActivationResponse>, Status> {
         self.0.principal(&request).await?;
+        let stage6 = names_stage6(&request);
+        let work = stage6 && names_store(&request, names::HANDOFF_WORK);
+        let marks = stage6 && names_store(&request, names::HANDOFF_REVIEW_MARKS);
+        let q = names_store(&request, "q");
         let request = request.into_inner();
         let gpui = if request.gpui_root.is_empty() {
             None
@@ -728,7 +899,10 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
                 confirmed: request.confirmed,
             })
         };
-        let receipts = self.0.activate(gpui, true).await?;
+        let receipts = self
+            .0
+            .activate_selected(gpui, true, work, marks, stage6, q)
+            .await?;
         Ok(Response::new(pb::Stage4ActivationResponse { receipts }))
     }
 
@@ -737,12 +911,23 @@ impl pb::stage4_activation_server::Stage4Activation for Stage4ActivationRpc {
         request: Request<pb::ActivateStoreRequest>,
     ) -> Result<Response<pb::Stage4HandoffReceipt>, Status> {
         self.0.principal(&request).await?;
+        let stage6 = names_stage6(&request);
+        let q = names_store(&request, "q");
         let handoff = request.into_inner().handoff;
         let receipts = match handoff.as_str() {
             "d" | "p" => self.0.activate(None, false).await?,
             "n" => self.0.activate(None, true).await?,
             names::HANDOFF_WORK => return self.0.activate_work().await.map(Response::new),
             names::HANDOFF_REVIEW_MARKS => return self.0.activate_marks().await.map(Response::new),
+            "rfl" | "b" | "q" if stage6 && (handoff != "q" || q) => {
+                let _running = self.0.activating.lock().await;
+                let (source, _) = self.0.source()?;
+                return self
+                    .0
+                    .activate_stage6(&handoff, source)
+                    .await
+                    .map(Response::new);
+            }
             _ => {
                 return Err(Status::unimplemented(format!(
                     "handoff {handoff:?} is not in this build"

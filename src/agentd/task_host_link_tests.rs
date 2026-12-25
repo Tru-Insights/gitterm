@@ -112,23 +112,6 @@ async fn submissions(path: &Path, count: usize) {
     .await
     .unwrap();
 }
-async fn proxy(endpoint: &str, token: &str, uid: &str, route: &str) -> hyper::StatusCode {
-    hyper::Client::new()
-        .request(
-            hyper::Request::builder()
-                .uri(format!("{endpoint}/{route}/mcp?caller={uid}"))
-                .method("POST")
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Mcp-Session-Id", "existing-fixture-session")
-                .body(hyper::Body::from(
-                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test"}}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-        .status()
-}
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -181,7 +164,6 @@ for line in sys.stdin:
     let service = service
         .with_local_host(&agent_root, "fixture-own-token".into())
         .unwrap();
-    let host = service.local.as_ref().unwrap().0.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -209,37 +191,11 @@ for line in sys.stdin:
         gitterm_core::remote::token::resolve_token_ref,
         "fixture",
     );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let mcp = tokio::spawn(async move {
-        hyper::Server::from_tcp(listener)
-            .unwrap()
-            .serve(hyper::service::make_service_fn(|_| async {
-                Ok::<_, std::convert::Infallible>(hyper::service::service_fn(
-                    |request: hyper::Request<hyper::Body>| async move {
-                        assert_eq!(
-                            request.headers()["authorization"],
-                            "Bearer fixture-backend-token"
-                        );
-                        assert_eq!(
-                            request.headers()["mcp-session-id"],
-                            "existing-fixture-session"
-                        );
-                        Ok::<_, std::convert::Infallible>(hyper::Response::new(hyper::Body::from(
-                            "{}",
-                        )))
-                    },
-                ))
-            }))
-            .await
-            .unwrap();
-    });
     let hello = Hello {
-        task_mcp_url: mcp_url.clone(),
-        task_mcp_token: "fixture-backend-token".into(),
-        browser_mcp_url: mcp_url,
-        browser_mcp_token: "fixture-backend-token".into(),
+        task_mcp_url: String::new(),
+        task_mcp_token: String::new(),
+        browser_mcp_url: String::new(),
+        browser_mcp_token: String::new(),
         app_pid: 42,
         app_version: "fixture".into(),
     };
@@ -257,22 +213,7 @@ for line in sys.stdin:
         .await
         .unwrap();
     replay(&mut link, &uid).await;
-    for route in ["tasks", "browser"] {
-        assert_eq!(
-            proxy(&host.proxy.endpoint, &host.proxy.token, &uid, route).await,
-            hyper::StatusCode::SERVICE_UNAVAILABLE
-        );
-    }
     link.commands.send(Command::Ready).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while proxy(&host.proxy.endpoint, &host.proxy.token, &uid, "tasks").await
-            != hyper::StatusCode::OK
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     let log = root.path().join("submissions.jsonl");
     let first = Deliver {
         id: uuid::Uuid::new_v4().to_string(),
@@ -294,15 +235,6 @@ for line in sys.stdin:
     drop(link.events);
     drop(link.commands);
     link.completed.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while proxy(&host.proxy.endpoint, &host.proxy.token, &uid, "browser").await
-            != hyper::StatusCode::SERVICE_UNAVAILABLE
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     // A new app link retries the unknown outcome with exactly its original ID.
     let mut link = reconnect(&backend, &hello).await;
     replay(&mut link, &uid).await;
@@ -356,7 +288,13 @@ for line in sys.stdin:
         )
         .unwrap();
     let (sender, _commands) = gitterm_core::task_commands::runtime::command_channel();
-    let mut app = TaskHost::new(Some(store), services.clone(), sender);
+    let mut app = TaskHost::new(
+        Some(store),
+        services.clone(),
+        sender,
+        services.state_root(),
+        services.state_root(),
+    );
     let chats = vec![DeliveryChat {
         tab_id: 7,
         session_uid: uid.clone(),
@@ -403,6 +341,8 @@ for line in sys.stdin:
         Some(TaskStore::load(&task_path).unwrap()),
         services.clone(),
         sender,
+        services.state_root(),
+        services.state_root(),
     );
     assert_eq!(
         app.pending_agent_deliveries(),
@@ -451,7 +391,6 @@ for line in sys.stdin:
     drop(link.commands);
     link.completed.await.unwrap();
     server.abort();
-    mcp.abort();
 }
 
 #[tokio::test]
@@ -498,13 +437,15 @@ async fn wildcard_agent_bind_accepts_its_own_local_link() {
             app_version: "fixture".into(),
         };
         let mut link = reconnect(&backend, &hello).await;
-        assert!(matches!(next(&mut link).await, Event::TaskMcp { .. }));
-        assert_eq!(
-            next(&mut link).await,
-            Event::ReplayDone {
-                task_host_error: String::new()
-            }
-        );
+        let Event::ReplayDone {
+            task_host_error,
+            link_generation,
+        } = next(&mut link).await
+        else {
+            panic!("expected replay without any MCP descriptor");
+        };
+        assert!(task_host_error.is_empty());
+        assert!(!link_generation.is_empty());
         link.commands.send(Command::Ready).unwrap();
         link.commands
             .send(Command::Deliver(Deliver {

@@ -84,7 +84,7 @@ impl SharedLocalIndex {
     pub fn register_background(&self, config: &Path) -> Result<(), String> {
         self.register_task_store(
             config,
-            &crate::tasks::TaskStore::path_for_config_root(config),
+            Some(&crate::tasks::TaskStore::path_for_config_root(config)),
             true,
         )
     }
@@ -92,22 +92,10 @@ impl SharedLocalIndex {
     pub(crate) fn register_task_store(
         &self,
         config: &Path,
-        task_store_path: &Path,
+        task_store_path: Option<&Path>,
         legacy_workspaces: bool,
     ) -> Result<(), String> {
-        {
-            let mut state = self
-                .state
-                .lock()
-                .expect("Register local background consumer: lock poisoned");
-            if state.stopped {
-                return Err("Local index owner stopped".into());
-            }
-            if state.background_consumers == 0 {
-                state.initial_background = true;
-            }
-            state.background_consumers += 1;
-        }
+        self.retain_background()?;
         if let Err(error) =
             self.inputs
                 .register_task_store(config, task_store_path, legacy_workspaces)
@@ -115,6 +103,20 @@ impl SharedLocalIndex {
             self.release_background()?;
             return Err(error);
         }
+        Ok(())
+    }
+    pub(crate) fn retain_background(&self) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Register local background consumer: lock poisoned");
+        if state.stopped {
+            return Err("Local index owner stopped".into());
+        }
+        if state.background_consumers == 0 {
+            state.initial_background = true;
+        }
+        state.background_consumers += 1;
         Ok(())
     }
     pub fn release_background(&self) -> Result<(), String> {

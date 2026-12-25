@@ -340,47 +340,41 @@ fn measure_fixture_files(source: &std::path::Path) {
     std::fs::write(source.join("remote-agents.json"), b"{}").unwrap();
     let catalog = workspace_config::IcedCatalog::from_document(source, file.clone());
     let saved_round = || {
-        workspace_bar::SavedFacts::read_from(
-            source,
+        let saved = workspace_bar::SavedFacts::read_projected(
             &catalog,
             &Default::default(),
             workspace_bar::Colors::new(true),
             &data::TaskSource::iced(source),
             None,
+            &workspace_config::ChatFactsSource::Preview,
+            None,
         )
         .unwrap();
+        assert!(saved.ready_groups.is_empty());
         data::RosterFacts::read_from(source).unwrap();
     };
-    // Same production readers and idle cadences: PR/worker scans every 5s,
-    // saved bar/roster facts every 15s, over sixty virtual seconds. No real clients,
-    // provider histories, commands or native windows are accessed.
-    let run = |cache: &Arc<ReadCache>, live: &pr_live::LivePrs| {
-        for second in 0..60 {
-            if second % 5 == 0 {
-                live.refresh().unwrap();
-                live.poll_worker_jobs().unwrap();
-            }
-            if second % 15 == 0 {
-                cache.scope(saved_round);
-            }
+    let run = |cache: &Arc<ReadCache>| {
+        for _ in 0..4 {
+            cache.scope(saved_round);
         }
     };
     let baseline = Arc::new(ReadCache::recording());
-    let live = pr_live::LivePrs::idle_read_fixture(source, baseline.clone());
-    run(&baseline, &live);
+    run(&baseline);
     let after = Arc::new(ReadCache::default());
-    let live = pr_live::LivePrs::idle_read_fixture(source, after.clone());
-    live.refresh().unwrap();
-    live.poll_worker_jobs().unwrap();
-    after.scope(saved_round); // cold fill is outside the steady-state interval
+    after.scope(saved_round);
     let warm = after.counts();
-    run(&after, &live);
+    run(&after);
     assert_eq!(
         after.counts(),
         warm,
         "zero reads/parses of unchanged fixture files"
     );
     let mut counts: Vec<_> = baseline.counts().into_iter().collect();
+    assert!(counts.iter().all(|(path, _)| {
+        !path.starts_with(source.join("chat-meta"))
+            && !path.starts_with(source.join("merge-plans"))
+            && path != &source.join("pr-watch.json")
+    }));
     counts.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, count) in counts {
         eprintln!(

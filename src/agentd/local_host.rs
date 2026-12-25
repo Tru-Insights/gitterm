@@ -122,7 +122,24 @@ struct LinkState {
     replayed: HashSet<String>,
     announced: HashSet<String>,
     replay_done: bool,
+    #[cfg(target_os = "macos")]
     pane_inflight: HashSet<String>,
+    #[cfg(target_os = "macos")]
+    pane_drain_until: Option<tokio::time::Instant>,
+}
+
+pub(super) const PANE_DELIVERY_RETIRED: &str =
+    "Pane delivery is retired; results go to the agent chat";
+
+#[cfg(target_os = "macos")]
+fn settle_pane_delivery(row: &mut LoggedDelivery, status: String, detail: String) {
+    if status == "held" {
+        row.status = "failed".into();
+        row.detail = format!("Retired pane outcome was held; never resend: {detail}");
+    } else {
+        row.status = status;
+        row.detail = detail;
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -220,6 +237,11 @@ pub struct LocalHost {
     closed_path: PathBuf,
     closed: Mutex<HashMap<String, u64>>,
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
+    task_owner: std::sync::RwLock<Weak<super::task_host::AgentTaskHost>>,
+    #[cfg(target_os = "macos")]
+    pane_receipts: tokio::sync::Notify,
+    pr_recipients: tokio::sync::watch::Sender<u64>,
+    pr_agent_recipients: Mutex<HashMap<String, String>>,
     browser_generation: std::sync::atomic::AtomicU64,
     task_host_error: Mutex<String>,
     #[cfg(target_os = "macos")]
@@ -233,7 +255,8 @@ impl Drop for LinkGuard {
         let mut link = self.0.link.lock().expect("task link poisoned");
         *self.0.app.state.lock().expect("app link poisoned") = AppConnection::default();
         link.sender = None;
-        link.pane_inflight.clear();
+        #[cfg(target_os = "macos")]
+        self.0.pane_receipts.notify_waiters();
         link.replayed.clear();
         link.announced.clear();
         link.replay_done = false;
@@ -352,12 +375,20 @@ impl LocalHost {
             }
         };
         let mut loaded = HashMap::new();
+        #[cfg(target_os = "macos")]
+        let mut pane_inflight = HashSet::new();
         for mut delivery in deliveries {
             if uuid::Uuid::parse_str(&delivery.id).is_err()
                 || !["delivered", "failed", "held"].contains(&delivery.status.as_str())
                 || loaded.contains_key(&delivery.id)
             {
                 return Err("invalid delivery log identity or outcome".into());
+            }
+            #[cfg(target_os = "macos")]
+            if delivery.status == "held" && delivery.detail == "awaiting pane receipt" {
+                pane_inflight.insert(delivery.id.clone());
+                loaded.insert(delivery.id.clone(), delivery);
+                continue;
             }
             if delivery.status == "held" {
                 delivery.detail =
@@ -373,6 +404,8 @@ impl LocalHost {
             app,
             link: Mutex::new(LinkState {
                 deliveries: loaded,
+                #[cfg(target_os = "macos")]
+                pane_inflight,
                 ..Default::default()
             }),
             records: Mutex::default(),
@@ -384,10 +417,15 @@ impl LocalHost {
             #[cfg(test)]
             acp_test_probe: None,
             workspace_root,
+            task_owner: Default::default(),
             delivery_path,
             closed_path,
             closed: Mutex::new(closed),
             task_events: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            pane_receipts: tokio::sync::Notify::new(),
+            pr_recipients: tokio::sync::watch::channel(0).0,
+            pr_agent_recipients: Mutex::default(),
             browser_generation: std::sync::atomic::AtomicU64::new(1),
             task_host_error: Mutex::new(String::new()),
             #[cfg(target_os = "macos")]
@@ -450,6 +488,23 @@ impl LocalHost {
 
     pub(super) fn owns_tasks(&self) -> bool {
         self.app.tasks.lock().expect("task MCP poisoned").is_some()
+    }
+
+    pub(super) fn install_task_owner(&self, owner: &Arc<super::task_host::AgentTaskHost>) {
+        *self.task_owner.write().unwrap() = Arc::downgrade(owner);
+    }
+
+    pub(super) fn snapshot_facts_dir(
+        self: &Arc<Self>,
+        desktop: &Path,
+    ) -> gitterm_core::turn_snapshots::FactsDirectory {
+        let host = Arc::downgrade(self);
+        let historical = gitterm_core::chat_facts::facts_dir(desktop);
+        gitterm_core::turn_snapshots::FactsDirectory::Current(Arc::new(move || {
+            host.upgrade()
+                .and_then(|host| host.task_owner.read().unwrap().upgrade())
+                .map_or_else(|| historical.clone(), |owner| owner.chat_facts_dir())
+        }))
     }
 
     fn record_tab_close(&self, uid: &str) -> Result<bool, String> {
@@ -543,16 +598,42 @@ impl LocalHost {
         }
     }
 
+    pub(super) fn browser_terminal_environment(
+        &self,
+        uid: &str,
+    ) -> Result<Option<[(String, String); 2]>, String> {
+        use gitterm_browser::browser_mcp::BrowserMcpEndpoint;
+        self.app
+            .browser
+            .lock()
+            .expect("browser MCP poisoned")
+            .clone()
+            .map(|(url, token)| {
+                BrowserMcpEndpoint::from_local_owner(url, token)
+                    .map(|endpoint| endpoint.terminal_environment(Some(uid)))
+            })
+            .transpose()
+    }
+
     pub(super) fn install_browser(&self, browser: Option<(String, String)>) {
         *self.app.browser.lock().expect("browser MCP poisoned") = browser;
-        self.emit_ready_endpoints();
     }
 
     pub(super) fn set_task_host_error(&self, error: String) {
-        *self
+        let link = self.link.lock().expect("task link poisoned");
+        let mut current = self
             .task_host_error
             .lock()
-            .expect("task host status poisoned") = error;
+            .expect("task host status poisoned");
+        if *current == error {
+            return;
+        }
+        *current = error.clone();
+        if let (true, Some(sender)) = (link.replay_done, &link.sender) {
+            let _ = sender.send(Ok(TaskHostEvent {
+                message: Some(task_host_event::Message::TaskHostErrorChanged(error)),
+            }));
+        }
     }
 
     pub(super) fn set_task_recovery_notice(&self, notice: String) {
@@ -580,54 +661,6 @@ impl LocalHost {
 
     pub(super) fn install_tasks(&self, tasks: Option<super::mcp_proxy::OwnedTasks>) {
         *self.app.tasks.lock().expect("task MCP poisoned") = tasks;
-        self.emit_ready_endpoints();
-    }
-
-    fn emit_ready_endpoints(&self) {
-        let link = self.link.lock().expect("task link poisoned");
-        if link.replay_done {
-            self.send_endpoints(&link);
-        }
-    }
-
-    // Caller holds the replay gate, so readiness cannot overtake replay or be
-    // lost between the replay's endpoint read and ReplayDone.
-    fn send_endpoints(&self, link: &LinkState) {
-        let Some(sender) = &link.sender else {
-            return;
-        };
-        let tasks = self.app.tasks.lock().expect("task MCP poisoned");
-        let Some(tasks) = tasks.as_ref() else {
-            return;
-        };
-        // The desktop accepts the task/browser pair together. Defer a partial
-        // installation until both endpoints can pass its validation.
-        let Some(browser) = self
-            .app
-            .browser
-            .lock()
-            .expect("browser MCP poisoned")
-            .clone()
-        else {
-            return;
-        };
-        let _ = sender.send(Ok(TaskHostEvent {
-            message: Some(task_host_event::Message::TaskMcp(
-                super::protocol::v6::TaskMcp {
-                    url: tasks.url.clone(),
-                    token: tasks.token.clone(),
-                    browser_url: browser.0,
-                    browser_token: browser.1,
-                    link_generation: self
-                        .app
-                        .state
-                        .lock()
-                        .expect("app link poisoned")
-                        .link_generation
-                        .clone(),
-                },
-            )),
-        }));
     }
 
     pub(super) fn install_task_events(&self, sender: Option<mpsc::UnboundedSender<ChatState>>) {
@@ -638,6 +671,30 @@ impl LocalHost {
         if let Some(sender) = &*self.task_events.lock().expect("task events poisoned") {
             let _ = sender.send(state);
         }
+    }
+
+    pub(super) fn pr_recipient_revisions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.pr_recipients.subscribe()
+    }
+
+    fn pr_recipients_changed(&self) {
+        self.pr_recipients.send_modify(|revision| *revision += 1);
+    }
+
+    fn update_pr_recipient(&self, uid: &str, conversation: Option<&str>) {
+        let mut recipients = self
+            .pr_agent_recipients
+            .lock()
+            .expect("PR recipients poisoned");
+        if recipients.get(uid).map(String::as_str) == conversation {
+            return;
+        }
+        if let Some(conversation) = conversation {
+            recipients.insert(uid.into(), conversation.into());
+        } else {
+            recipients.remove(uid);
+        }
+        self.pr_recipients_changed();
     }
 
     pub(super) fn agent_chats(&self) -> Vec<super::claude_chats::ChatInfo> {
@@ -656,72 +713,13 @@ impl LocalHost {
             .collect()
     }
 
-    pub(super) fn pane_chats(&self) -> Vec<super::protocol::v6::PaneChat> {
-        let app = self.app.state.lock().expect("app link poisoned");
-        if app.ready {
-            app.panes.clone()
-        } else {
-            Vec::new()
-        }
-    }
-
     pub(super) fn hosted_claude_sessions(&self) -> HashSet<String> {
         self.chats
             .upgrade()
             .into_iter()
             .flat_map(|chats| chats.list())
             .filter_map(|chat| chat.claude_session_id)
-            .chain(
-                self.pane_chats()
-                    .into_iter()
-                    .filter(|pane| !pane.remote)
-                    .filter_map(|pane| pane.chat_session_id),
-            )
             .collect()
-    }
-
-    #[allow(clippy::result_large_err)]
-    pub(super) fn set_pane_chats(
-        &self,
-        panes: super::protocol::v6::PaneChats,
-    ) -> Result<(), Status> {
-        let mut app = self.app.state.lock().expect("app link poisoned");
-        if !app.ready {
-            return Err(Status::failed_precondition("PaneChats requires Ready"));
-        }
-        let mut seen = HashSet::new();
-        for pane in &panes.chats {
-            if !valid_task_host_uid(&pane.session_uid) || !seen.insert(&pane.session_uid) {
-                return Err(Status::invalid_argument(
-                    "PaneChats requires unique valid pane session_uids",
-                ));
-            }
-        }
-        let ended: Vec<_> = panes
-            .chats
-            .iter()
-            .filter(|pane| {
-                !pane.busy
-                    && app
-                        .panes
-                        .iter()
-                        .any(|old| old.session_uid == pane.session_uid && old.busy)
-            })
-            .map(|pane| ChatState {
-                session_uid: pane.session_uid.clone(),
-                busy: false,
-                turn_ended: true,
-                rate_limit_json: None,
-                acp_attention: None,
-                acp_awaiting_input: None,
-            })
-            .collect();
-        app.panes = panes.chats;
-        drop(app);
-        for state in ended {
-            self.task_chat_state(state);
-        }
-        Ok(())
     }
 
     pub(super) fn validate_delivery(
@@ -746,93 +744,120 @@ impl LocalHost {
             .map(LoggedDelivery::result)
     }
 
-    pub(super) fn deliver_to_pane(
-        &self,
-        request: &gitterm_core::task_host::exec::DeliveryRequest,
-    ) -> Result<(), String> {
-        let mut link = self.link.lock().expect("task link poisoned");
-        let app = self.app.state.lock().expect("app link poisoned");
-        if !app.ready
-            || !app
-                .panes
-                .iter()
-                .any(|p| p.session_uid == request.session_uid && !p.busy)
-        {
-            return Ok(());
-        }
-        let Some(sender) = &link.sender else {
-            return Ok(());
-        };
-        let sender = sender.clone();
-        if let Some(previous) = link.deliveries.get(&request.id) {
-            if previous.session_uid != request.session_uid || previous.prompt != request.prompt {
-                return Err("pane delivery id reused with different contents".into());
+    #[cfg(target_os = "macos")]
+    pub(super) async fn drain_pane_receipts(&self, timeout: std::time::Duration) {
+        use tokio::time::{timeout_at, Instant};
+        let deadline = Instant::now() + timeout;
+        self.link
+            .lock()
+            .expect("task link poisoned")
+            .pane_drain_until = Some(deadline);
+        let _ = timeout_at(deadline, async {
+            loop {
+                let changed = self.pane_receipts.notified();
+                {
+                    let link = self.link.lock().expect("task link poisoned");
+                    if link.sender.is_none() || link.pane_inflight.is_empty() {
+                        break;
+                    }
+                }
+                changed.await;
             }
-            if previous.status != "held" || link.pane_inflight.contains(&request.id) {
-                return Ok(());
-            }
-        } else {
-            link.deliveries.insert(
-                request.id.clone(),
-                LoggedDelivery {
-                    id: request.id.clone(),
-                    session_uid: request.session_uid.clone(),
-                    prompt: request.prompt.clone(),
-                    status: "held".into(),
-                    detail: "awaiting pane receipt".into(),
-                },
-            );
-            if let Err(error) = self.save_deliveries(&link) {
-                link.deliveries.remove(&request.id);
-                return Err(error);
-            }
-        }
-        link.pane_inflight.insert(request.id.clone());
-        let _ = sender.send(Ok(TaskHostEvent {
-            message: Some(task_host_event::Message::DeliverToPane(
-                super::protocol::v6::DeliverToPane {
-                    id: request.id.clone(),
-                    session_uid: request.session_uid.clone(),
-                    prompt: request.prompt.clone(),
-                },
-            )),
-        }));
-        Ok(())
+        })
+        .await;
+        self.link
+            .lock()
+            .expect("task link poisoned")
+            .pane_drain_until = None;
     }
 
+    #[cfg(target_os = "macos")]
     #[allow(clippy::result_large_err)]
     pub(super) fn pane_delivery_result(
         &self,
         result: super::protocol::v6::PaneDeliveryResult,
     ) -> Result<(), Status> {
         let mut link = self.link.lock().expect("task link poisoned");
-        if !self.app.state.lock().expect("app link poisoned").ready
+        if !link
+            .pane_drain_until
+            .is_some_and(|until| tokio::time::Instant::now() <= until)
+            || !self.app.state.lock().expect("app link poisoned").ready
             || !link.pane_inflight.contains(&result.id)
         {
-            return Err(Status::failed_precondition(
-                "pane receipt has no Ready-fenced request",
-            ));
+            return Err(Status::failed_precondition(PANE_DELIVERY_RETIRED));
         }
         if !matches!(result.status.as_str(), "delivered" | "held" | "failed") {
             return Err(Status::invalid_argument("unknown pane receipt status"));
         }
-        let previous = link
-            .deliveries
-            .get(&result.id)
-            .expect("pane ledger entry")
-            .clone();
         let row = link
             .deliveries
             .get_mut(&result.id)
-            .expect("pane ledger entry");
-        row.status = result.status;
-        row.detail = result.detail;
+            .expect("pane receipt has a known ID");
+        let previous = row.clone();
+        settle_pane_delivery(row, result.status, result.detail);
         if let Err(error) = self.save_deliveries(&link) {
             link.deliveries.insert(result.id, previous);
             return Err(Status::internal(error));
         }
         link.pane_inflight.remove(&result.id);
+        self.pane_receipts.notify_waiters();
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn import_pane_receipts(
+        &self,
+        receipts: std::collections::BTreeMap<
+            String,
+            gitterm_core::remote::task_host_link::PaneDeliveryResult,
+        >,
+    ) -> Result<
+        std::collections::BTreeMap<
+            String,
+            gitterm_core::remote::task_host_link::PaneDeliveryResult,
+        >,
+        String,
+    > {
+        let mut link = self.link.lock().expect("task link poisoned");
+        let mut previous = Vec::new();
+        let mut provenance = std::collections::BTreeMap::new();
+        for (id, receipt) in receipts {
+            let Some(row) = link.deliveries.get_mut(&id) else {
+                provenance.insert(id, receipt);
+                continue;
+            };
+            if row.status == "held" {
+                previous.push(row.clone());
+                settle_pane_delivery(row, receipt.status, receipt.detail);
+            }
+        }
+        // A pane that closed before confirming its submission has an
+        // uncertain outcome. Finalize it without sending the prompt again.
+        let pending = std::mem::take(&mut link.pane_inflight);
+        for id in &pending {
+            if let Some(row) = link
+                .deliveries
+                .get_mut(id)
+                .filter(|row| row.status == "held")
+            {
+                previous.push(row.clone());
+                settle_pane_delivery(
+                    row,
+                    "held".into(),
+                    "No final receipt from the retired pane".into(),
+                );
+            }
+        }
+        if !previous.is_empty() {
+            if let Err(error) = self.save_deliveries(&link) {
+                link.pane_inflight = pending;
+                for row in previous {
+                    link.deliveries.insert(row.id.clone(), row);
+                }
+                return Err(error);
+            }
+        }
+        Ok(provenance)
     }
 
     // Preserve the gRPC status code for the RPC boundary.
@@ -1628,7 +1653,7 @@ impl LocalHost {
         hello: TaskHostHello,
         sender: LinkSender,
     ) -> Result<LinkGuard, Status> {
-        validate_hello(&hello, self.owns_tasks())?;
+        validate_hello(&hello)?;
         let mut link = self.link.lock().expect("task link poisoned");
         if link.sender.is_some() {
             return Err(Status::already_exists("another GitTerm app is linked"));
@@ -1637,7 +1662,6 @@ impl LocalHost {
             .browser_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.app.state.lock().expect("app link poisoned") = AppConnection {
-            hello: Some(hello),
             link_generation: uuid::Uuid::new_v4().to_string(),
             browser_generation,
             ..Default::default()
@@ -1681,12 +1705,18 @@ impl LocalHost {
             self.registered(&id);
         }
         let mut link = self.link.lock().expect("task link poisoned");
-        self.send_endpoints(&link);
         link.replay_done = true;
         if let Some(sender) = &link.sender {
             let _ = sender.send(Ok(TaskHostEvent {
                 message: Some(task_host_event::Message::ReplayDone(
                     super::protocol::v6::ReplayDone {
+                        link_generation: self
+                            .app
+                            .state
+                            .lock()
+                            .expect("app link poisoned")
+                            .link_generation
+                            .clone(),
                         task_host_error: self
                             .task_host_error
                             .lock()
@@ -1777,6 +1807,9 @@ impl LocalHost {
             record.tools_rejected = true;
         }
         drop(records);
+        if without_tools {
+            self.update_pr_recipient(uid, None);
+        }
         if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(&id)) {
             chat.set_launch_allowed(true, without_tools);
         }
@@ -1795,6 +1828,7 @@ impl LocalHost {
         }
     }
     fn unregistered(&self, uid: String) {
+        self.update_pr_recipient(&uid, None);
         let mut link = self.link.lock().expect("task link poisoned");
         link.replayed.remove(&uid);
         link.announced.remove(&uid);
@@ -1831,6 +1865,16 @@ impl LocalHost {
         else {
             return;
         };
+        if tools {
+            self.update_pr_recipient(
+                &info.session_uid,
+                if info.activity == ChatActivity::Idle {
+                    info.claude_session_id.as_deref()
+                } else {
+                    None
+                },
+            );
+        }
         let mut link = self.link.lock().expect("task link poisoned");
         if link.sender.is_none() {
             return;
@@ -2313,12 +2357,19 @@ impl ChatEventWatcher for LocalHost {
                     | HarnessEvent::RuntimeRequestResolved { .. }
             )
         {
-            let busy = self
+            let info = self
                 .chats
                 .upgrade()
                 .and_then(|chats| chats.get(chat_id))
-                .and_then(|chat| chat.info())
+                .and_then(|chat| chat.info());
+            let busy = info
+                .as_ref()
                 .is_some_and(|info| info.activity != ChatActivity::Idle);
+            let conversation = info
+                .as_ref()
+                .filter(|info| info.activity == ChatActivity::Idle)
+                .and_then(|info| info.claude_session_id.as_deref());
+            self.update_pr_recipient(&uid, conversation);
             self.emit(task_host_event::Message::ChatState(ChatState {
                 session_uid: uid.clone(),
                 busy,
@@ -2589,10 +2640,6 @@ mod tests {
     }
     fn hello() -> TaskHostHello {
         TaskHostHello {
-            task_mcp_url: "http://127.0.0.1:1/mcp".into(),
-            task_mcp_token: "tasks".into(),
-            browser_mcp_url: "http://127.0.0.1:2/mcp".into(),
-            browser_mcp_token: "browser".into(),
             ..Default::default()
         }
     }
@@ -2766,12 +2813,24 @@ mod tests {
             .unwrap();
         };
         save_workspace(vec![workspace.clone()]);
+        let save_settings_document = |source: &str| {
+            std::fs::write(directory.join("settings.json"), source).unwrap();
+            #[cfg(target_os = "macos")]
+            if let Ok(settings) = serde_json::from_str(source) {
+                gitterm_core::host_view::publish(
+                    directory,
+                    gitterm_core::host_view::HostView {
+                        settings: Arc::new(settings),
+                        guidelines: Default::default(),
+                        profiles: None,
+                    },
+                );
+            }
+        };
         let save_settings = |model: &str| {
-            std::fs::write(
-                directory.join("settings.json"),
-                json!({"chat":{"last":{"model":model,"effort":"high"}}}).to_string(),
-            )
-            .unwrap();
+            save_settings_document(
+                &json!({"chat":{"last":{"model":model,"effort":"high"}}}).to_string(),
+            );
         };
         let phones = PhoneRegistry::load(directory).unwrap();
         let pair = |scope, grant| {
@@ -2841,7 +2900,7 @@ mod tests {
             Some(r#"{"chat":{"last":{"model":"opus","effort":"max"}}}"#),
         ] {
             if let Some(source) = source {
-                std::fs::write(directory.join("settings.json"), source).unwrap();
+                save_settings_document(source);
             }
             let response = options().reply(&http).await;
             assert_eq!(response.status(), 200, "{:?}", response.body());
@@ -4040,7 +4099,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owning_agent_accepts_mirror_hello_and_sends_task_mcp_before_replay_done() {
+    async fn stage6_owning_agent_replays_without_publishing_credentials() {
         struct NoCallers;
         impl gitterm_core::task_host::exec::CallerFacts for NoCallers {
             fn caller(&self, uid: &str) -> Result<gitterm_core::delegation_state::Caller, String> {
@@ -4071,24 +4130,21 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let _guard = host.register(mirror, tx).unwrap();
         host.snapshot();
-        match rx.recv().await.unwrap().unwrap().message {
-            Some(task_host_event::Message::TaskMcp(m)) => {
-                assert_eq!(m.url, "http://127.0.0.1:9/mcp");
-                assert_eq!(m.token, "agent-tasks");
-                assert_eq!(m.browser_url, "http://127.0.0.1:10/mcp");
-                assert_eq!(m.browser_token, "agent-browser");
-            }
-            other => panic!("expected TaskMcp first, got {other:?}"),
-        }
-        assert!(matches!(
-            rx.recv().await.unwrap().unwrap().message,
-            Some(task_host_event::Message::ReplayDone(_))
-        ));
+        let Some(task_host_event::Message::ReplayDone(replay)) =
+            rx.try_recv().unwrap().unwrap().message
+        else {
+            panic!("first event must be replay completed");
+        };
+        assert!(!replay.link_generation.is_empty());
+        assert!(
+            rx.try_recv().is_err(),
+            "credentials must remain inside the agent"
+        );
         host.ready().unwrap();
     }
 
     #[tokio::test]
-    async fn endpoints_installed_after_link_reemit_after_replay_in_both_orders() {
+    async fn stage6_installing_endpoints_after_replay_does_not_publish_credentials() {
         struct NoCallers;
         impl gitterm_core::task_host::exec::CallerFacts for NoCallers {
             fn caller(&self, _: &str) -> Result<gitterm_core::delegation_state::Caller, String> {
@@ -4125,16 +4181,10 @@ mod tests {
                 assert!(rx.try_recv().is_err());
                 host.install_tasks(tasks);
             }
-            let Some(task_host_event::Message::TaskMcp(ready)) =
-                rx.recv().await.unwrap().unwrap().message
-            else {
-                panic!("missing endpoint update");
-            };
-            assert_eq!(ready.url, "tasks-endpoint");
-            assert_eq!(ready.browser_url, "browser-endpoint");
-            assert_eq!(ready.token, "tasks-token");
-            assert_eq!(ready.browser_token, "browser-token");
-            assert!(!ready.link_generation.is_empty());
+            assert!(
+                rx.try_recv().is_err(),
+                "installing endpoints must not send credentials"
+            );
             host.ready().unwrap();
             assert!(rx.try_recv().is_err());
         }
@@ -4752,42 +4802,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "malformed registry");
     }
 
-    #[tokio::test]
-    async fn pane_busy_to_idle_notifies_task_owner_after_ready_snapshot() {
-        use super::super::protocol::v6::{PaneChat, PaneChats};
-        let root = tempfile::tempdir().unwrap();
-        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
-        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
-        let (tx, mut events) = mpsc::unbounded_channel();
-        host.install_task_events(Some(tx));
-        let (tx, _link) = mpsc::unbounded_channel();
-        let _guard = host.register(hello(), tx).unwrap();
-        host.snapshot();
-        host.ready().unwrap();
-        let mut pane = PaneChat {
-            session_uid: uuid::Uuid::new_v4().to_string(),
-            busy: true,
-            ..Default::default()
-        };
-        host.set_pane_chats(PaneChats {
-            chats: vec![pane.clone()],
-        })
-        .unwrap();
-        assert!(events.try_recv().is_err());
-        pane.busy = false;
-        host.set_pane_chats(PaneChats {
-            chats: vec![pane.clone()],
-        })
-        .unwrap();
-        let ended = events.try_recv().unwrap();
-        assert_eq!(ended.session_uid, pane.session_uid);
-        assert!(ended.turn_ended && !ended.busy);
-        assert!(!host.pane_chats()[0].busy);
-        host.set_pane_chats(PaneChats { chats: vec![pane] })
-            .unwrap();
-        assert!(events.try_recv().is_err());
-    }
-
     #[test]
     fn pane_caller_identity_accepts_gpui_and_uuid_without_accepting_arbitrary_keys() {
         assert!(valid_task_host_uid(&uuid::Uuid::new_v4().to_string()));
@@ -4804,66 +4818,6 @@ mod tests {
         ] {
             assert!(!valid_task_host_uid(invalid), "{invalid:?}");
         }
-    }
-
-    #[tokio::test]
-    async fn gpui_pane_identity_survives_snapshot_delivery_and_receipt() {
-        use super::super::protocol::v6::{PaneChat, PaneChats, PaneDeliveryResult};
-        use gitterm_core::task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus};
-        let root = tempfile::tempdir().unwrap();
-        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
-        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let _guard = host.register(hello(), tx).unwrap();
-        host.snapshot();
-        host.ready().unwrap();
-        let pane = PaneChat {
-            session_uid: "gpui-42-7".into(),
-            ..Default::default()
-        };
-        host.set_pane_chats(PaneChats {
-            chats: vec![pane.clone()],
-        })
-        .unwrap();
-        // Rejected replacements cannot discard the last admitted snapshot.
-        assert!(host
-            .set_pane_chats(PaneChats {
-                chats: vec![pane.clone(), pane]
-            })
-            .is_err());
-        assert_eq!(host.pane_chats().len(), 1);
-        let sink = super::super::task_host::AgentDeliverySink(Arc::downgrade(&host));
-        let request = DeliveryRequest {
-            id: uuid::Uuid::new_v4().to_string(),
-            session_uid: "gpui-42-7".into(),
-            prompt: "result".into(),
-        };
-        assert_eq!(
-            sink.deliver(request.clone()).await.unwrap(),
-            DeliveryStatus::Held
-        );
-        let mut deliveries = 0;
-        while let Ok(Ok(event)) = events.try_recv() {
-            if let Some(task_host_event::Message::DeliverToPane(delivery)) = event.message {
-                assert_eq!(delivery.session_uid, request.session_uid);
-                deliveries += 1;
-            }
-        }
-        assert_eq!(deliveries, 1);
-        host.pane_delivery_result(PaneDeliveryResult {
-            id: request.id.clone(),
-            status: "delivered".into(),
-            detail: String::new(),
-        })
-        .unwrap();
-        assert_eq!(
-            sink.deliver(request).await.unwrap(),
-            DeliveryStatus::Delivered
-        );
-        assert!(
-            events.try_recv().is_err(),
-            "receipt retry must not resubmit"
-        );
     }
 
     #[test]
@@ -4883,5 +4837,142 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stage6_pane_delivery_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let error = host
+            .pane_delivery_result(super::super::protocol::v6::PaneDeliveryResult {
+                id: uuid::Uuid::new_v4().to_string(),
+                status: "delivered".into(),
+                detail: String::new(),
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            "Pane delivery is retired; results go to the agent chat"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn legacy_pane_log(agent: &Path, id: &str) {
+        std::fs::write(
+            agent.join("deliveries.json"),
+            serde_json::to_vec(&[LoggedDelivery {
+                id: id.into(),
+                session_uid: "gpui-123-1".into(),
+                prompt: "worker result".into(),
+                status: "held".into(),
+                detail: "awaiting pane receipt".into(),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stage6_import_q_no_resend() {
+        use super::super::{
+            stage4::{
+                floor::Stage4Floor,
+                host::{DesktopSource, Stage4Host},
+            },
+            stage6::pane,
+            task_host::AgentDeliverySink,
+        };
+        use gitterm_core::task_host::exec::{DeliveryRequest, DeliverySink, DeliveryStatus};
+        let root = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let source_root = root.path().canonicalize().unwrap();
+        let source = DesktopSource {
+            identity: crate::agentd::state_handoff::source_identity(&source_root).unwrap(),
+            root: source_root,
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let unknown = uuid::Uuid::new_v4().to_string();
+        let ledger = source.root.join("pane-deliveries.json");
+        std::fs::write(
+            &ledger,
+            serde_json::to_vec(&serde_json::json!({
+                id.clone(): {"id": id, "status": "delivered", "detail": "legacy ack"},
+                unknown.clone(): {"id": unknown, "status": "failed", "detail": "unknown delivery"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        legacy_pane_log(agent.path(), &id);
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host = LocalHost::new(&chats, agent.path(), "fixture".into()).unwrap();
+        let floor = Arc::new(Stage4Floor::load(agent.path()));
+        let stage4 = Stage4Host::open(agent.path(), floor.clone()).unwrap();
+        let result = pane::activate(stage4.clone(), source.clone(), host.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.extra["unknown_pane_receipts"][&unknown]["status"],
+            "failed"
+        );
+        assert!(ledger.exists() && floor.is_active("q"));
+        assert_eq!(
+            pane::activate(stage4, source, host.clone())
+                .await
+                .unwrap()
+                .id,
+            result.id
+        );
+        let sink = AgentDeliverySink(Arc::downgrade(&host));
+        assert_eq!(
+            sink.deliver(DeliveryRequest {
+                id: id.clone(),
+                session_uid: "gpui-123-1".into(),
+                prompt: "worker result".into(),
+            })
+            .await
+            .unwrap(),
+            DeliveryStatus::Delivered
+        );
+        let stored: Vec<LoggedDelivery> =
+            serde_json::from_slice(&std::fs::read(agent.path().join("deliveries.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].detail, "legacy ack");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stage6_q_fence_waits_for_results() {
+        use super::super::protocol::v6::PaneDeliveryResult;
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        legacy_pane_log(root.path(), &id);
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let (send, _events) = mpsc::unbounded_channel();
+        let _link = host.register(hello(), send).unwrap();
+        host.snapshot();
+        host.ready().unwrap();
+        let acknowledgement = PaneDeliveryResult {
+            id: id.clone(),
+            status: "delivered".into(),
+            detail: "before the fence".into(),
+        };
+        tokio::join!(host.drain_pane_receipts(Duration::from_secs(1)), async {
+            tokio::task::yield_now().await;
+            host.pane_delivery_result(acknowledgement.clone()).unwrap();
+        });
+        assert_eq!(host.delivery_receipt(&id).unwrap().status, "delivered");
+        assert_eq!(
+            host.pane_delivery_result(acknowledgement)
+                .unwrap_err()
+                .message(),
+            PANE_DELIVERY_RETIRED
+        );
     }
 }

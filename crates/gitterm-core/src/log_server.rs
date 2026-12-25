@@ -155,6 +155,10 @@ pub async fn start_server(state: ServerState, instance_id: &str) {
     println!("Log server shut down");
 }
 
+pub async fn start_ephemeral_server(state: ServerState) -> std::io::Result<()> {
+    start_server_on(state, ListenerBind::LoopbackEphemeral).await
+}
+
 /// [`start_server`] on a bind the host chose (a preview host: an
 /// OS-assigned loopback port) instead of the V6 band, with no OS-assigned
 /// fallback. Like [`start_server`] it has no authentication. Serves until

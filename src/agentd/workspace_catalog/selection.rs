@@ -54,13 +54,20 @@ pub(super) fn commit(
                         if row["tabs"].as_array().is_none_or(|tabs| tab >= tabs.len()) {
                             return Err(CatalogError::Target);
                         }
-                        updates.insert((index, "active_tab"), serde_json::json!(tab));
+                        if !catalog.presentation_owned {
+                            updates.insert((index, "active_tab"), serde_json::json!(tab));
+                        }
                     }
-                    if let Some(groups) = request.collapsed_issue_groups {
+                    if let Some(groups) = request
+                        .collapsed_issue_groups
+                        .filter(|_| !catalog.presentation_owned)
+                    {
                         updates
                             .insert((index, "collapsed_issue_groups"), serde_json::json!(groups));
                     }
-                    active = Some(index);
+                    if !catalog.presentation_owned {
+                        active = Some(index);
+                    }
                     Ok(request.workspace_uid)
                 })
             };

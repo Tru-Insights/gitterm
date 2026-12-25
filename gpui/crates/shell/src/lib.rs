@@ -234,9 +234,9 @@ pub struct Shell {
     usage_return_focus: Option<FocusHandle>,
     usage_page: Entity<usage::UsagePage>,
     usage_input: usage::UsageInput,
+    usage_limits_generation: u64,
     usage_cache: gitterm_core::usage::UsageCache,
     usage_scan_task: Option<gpui::Task<()>>,
-    codex_limits_task: Option<gpui::Task<()>>,
     /// Where usage sources are read from; tests point it at a fixture.
     usage_home: Option<std::path::PathBuf>,
     usage_settings_root: Option<std::path::PathBuf>,
@@ -389,7 +389,13 @@ impl Shell {
                 client_height,
             ))
         });
-        let usage_input = usage::UsageInput::default();
+        let usage_input = usage::UsageInput {
+            limits_unavailable: matches!(
+                workspace_config::ChatFactsSource::resolve(cx),
+                workspace_config::ChatFactsSource::Preview
+            ),
+            ..Default::default()
+        };
         let usage_page = cx.new(|_| usage::UsagePage::from_input(usage_input.clone()));
         gitterm_gpui_review::init(cx);
         let content = cx.new(|cx| content::window::ContentWindow::new(window, cx));
@@ -733,13 +739,6 @@ impl Shell {
                     });
                 },
             ));
-            subscriptions.push(cx.subscribe(
-                &host,
-                |shell, _, event: &task_host::BrowserStopped, cx| {
-                    shell.browser.server_stopped(event.0.clone());
-                    cx.notify();
-                },
-            ));
             subscriptions.push(cx.observe(&host, |shell, _, cx| {
                 shell
                     .owner
@@ -761,16 +760,7 @@ impl Shell {
                     shell.adopt_task_terminal(host, launched, window, cx);
                 },
             ));
-            subscriptions.push(cx.observe(&host, |shell, host, cx| {
-                if let Some(file) = host
-                    .read(cx)
-                    .chrome_plan_limits()
-                    .filter(|file| **file != shell.usage_input.plan_limits)
-                    .cloned()
-                {
-                    shell.usage_input.plan_limits = file;
-                    shell.sync_usage(cx);
-                }
+            subscriptions.push(cx.observe(&host, |_, _, cx| {
                 if let Some(prs) = cx.try_global::<pr_live::LivePrs>() {
                     prs.request_worker_scan(cx);
                 }
@@ -870,9 +860,9 @@ impl Shell {
             usage_return_focus: None,
             usage_page,
             usage_input,
+            usage_limits_generation: 0,
             usage_cache: gitterm_core::usage::UsageCache::default(),
             usage_scan_task: None,
-            codex_limits_task: None,
             usage_home: None,
             usage_settings_root: cfg!(test).then(|| config_dir.to_path_buf()),
             run_sidebar_subscriptions: HashMap::new(),
@@ -972,7 +962,6 @@ impl Shell {
                         shell.chrome.tick(cx);
                         shell.poll_chats_overview(window, cx);
                         shell.poll_task_rail_worktrees(cx);
-                        shell.auto_tell_pr_news(cx);
                         shell.sync_git_visibility(false, cx);
                         if let Some(id) = shell.active_workspace(cx) {
                             let state = shell.workspace(id);
@@ -1539,29 +1528,6 @@ impl Shell {
             return;
         };
         let callers = self.terminal_callers(cx);
-        let active = self.active_workspace(cx);
-        if host.read(cx).tasks_read_only() {
-            let app: &App = cx;
-            let chats = self
-                .workspaces
-                .iter()
-                .flat_map(|state| {
-                    state.sessions.iter().filter_map(move |session| {
-                        let pane = state.panes.get(&session_pane_id(session.id))?.read(app);
-                        let crate::pane::PaneContent::PreviewChat(chat) = &pane.content else {
-                            return None;
-                        };
-                        Some((
-                            chat.read(app).target().session_uid,
-                            pane.title.clone(),
-                            active == Some(state.workspace.id)
-                                && state.active_session == Some(session.id),
-                        ))
-                    })
-                })
-                .collect();
-            host.update(cx, |host, cx| host.set_pane_chat_metadata(chats, cx));
-        }
         host.update(cx, |host, _| host.terminal_callers = callers);
         let panes = self.task_panes(cx);
         if host.read(cx).panes() != panes.as_slice() {
@@ -1822,8 +1788,7 @@ impl Shell {
             }),
         );
         // Iced flushes a chat's held results when its turn ends.
-        self._subscriptions
-            .push(task_host::forward_turn_ends(&view, cx));
+
         self.owner.update(cx, |owner, cx| {
             owner.chats.insert(target.session_uid.clone(), view.clone());
             cx.notify();
@@ -3736,6 +3701,8 @@ impl Shell {
         };
         let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
         let tasks = data::TaskSource::resolve(&source, cx);
+        let live_prs = cx.try_global::<pr_live::LivePrs>().cloned();
+        let chat_facts = workspace_config::ChatFactsSource::resolve(cx);
         let cache = self.read_cache.clone();
         let previous_facts = self.saved_facts.shared_snapshot();
         let previous_roster = self.roster_facts.clone();
@@ -3750,19 +3717,33 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     cache.scope(|| {
-                        let facts = workspace_bar::SavedFacts::read_from(
-                            &source,
+                        let facts = workspace_bar::SavedFacts::read_projected(
                             &snapshot,
                             &roots,
                             colors,
                             &tasks,
+                            live_prs.as_ref(),
+                            &chat_facts,
                             connections.as_ref(),
                         );
                         let roster = data::RosterFacts::read(&snapshot, &tasks);
-                        let facts_error = facts.as_ref().err().map(|error| workspace_bar::News {
-                            label: format!("Workspace bar: {error:#}"),
-                            color: colors.red,
-                        });
+                        let facts_error = facts
+                            .as_ref()
+                            .err()
+                            .map(|error| workspace_bar::News {
+                                label: format!("Workspace bar: {error:#}"),
+                                color: colors.red,
+                            })
+                            .or_else(|| {
+                                matches!(chat_facts, workspace_config::ChatFactsSource::Preview)
+                                    .then(|| workspace_bar::News {
+                                        label: format!(
+                                            "Saved chat facts, pull requests and merge plans · {}",
+                                            workspace_config::PREVIEW_AGENT_UNAVAILABLE
+                                        ),
+                                        color: colors.muted,
+                                    })
+                            });
                         let roster_error = roster.as_ref().err().map(|error| format!("{error:#}"));
                         let facts_changed = facts
                             .as_ref()
@@ -3910,14 +3891,15 @@ impl Shell {
                 })
             })
             .collect();
-        let live_limits = cx
-            .try_global::<task_host::GpuiTaskHost>()
-            .and_then(|host| host.0.read(cx).chrome_plan_limits());
-        let (usage_hint, usage_badge) = spine::usage_chrome(
-            live_limits.unwrap_or(&self.usage_input.plan_limits),
+        let (mut usage_hint, mut usage_badge) = spine::usage_chrome(
+            &self.usage_input.plan_limits,
             chrono::Utc::now().timestamp(),
             workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
         );
+        if self.usage_input.limits_unavailable {
+            usage_hint = workspace_config::PREVIEW_AGENT_UNAVAILABLE.into();
+            usage_badge = None;
+        }
         let input = spine::Input {
             workspaces: self.chrome_workspaces_with_attention(cx, attention),
             active: self.active_workspace(cx),
@@ -4995,7 +4977,7 @@ impl Shell {
             });
             return;
         }
-        let launch = if let Some(host) = host {
+        let launch = if let Some(host) = &host {
             let name = self.active(cx).workspace.name.clone();
             match host.read(cx).live_terminal_launch(
                 &name,
@@ -5052,9 +5034,7 @@ impl Shell {
         });
         let target = pane.read(cx).session.clone();
         let mut launch = launch;
-        if let Some(target) = &target {
-            browser::terminal_environment(&mut launch, &target.session_uid, cx);
-        }
+        browser::terminal_environment(&mut launch, cx);
         #[cfg(test)]
         let fixture = (!use_agent).then(|| {
             let mut fixture = launch.clone();
@@ -5092,6 +5072,7 @@ impl Shell {
             "run".into(),
             false,
             catalog_workspace,
+            host.is_some(),
         ) {
             Ok(source) => terminal_setup::local_pty(source, cx),
             Err(error) => {
@@ -5977,61 +5958,9 @@ impl Shell {
             });
         }));
     }
-    /// Both opening Usage and Refresh use the host's shared limits writer.
-    fn request_codex_limits(&mut self, cx: &mut Context<Self>) {
-        if self.codex_limits_task.is_some() {
-            return;
-        }
-        let Some(home) = self.usage_home.clone().or_else(dirs::home_dir) else {
-            return;
-        };
-        let root = gitterm_core::usage::UsageSources::under(&home).codex_sessions;
-        if let Some(host) = cx
-            .try_global::<task_host::GpuiTaskHost>()
-            .map(|h| h.0.clone())
-        {
-            let result = host.update(cx, |host, _| host.request_usage_codex_limits(root));
-            if let Some(result) = result {
-                self.codex_limits_task = Some(cx.spawn(async move |shell, cx| {
-                    let event = result
-                        .await
-                        .unwrap_or(gitterm_core::limits::PlanLimitsEvent::CodexRead(None));
-                    _ = shell.update(cx, |shell, cx| {
-                        shell.codex_limits_task = None;
-                        if let Some(file) =
-                            host.update(cx, |host, cx| host.finish_usage_codex_limits(event, cx))
-                        {
-                            shell.usage_input.plan_limits = file;
-                        }
-                        shell.sync_usage(cx);
-                    });
-                }));
-            }
-            return;
-        }
-        self.codex_limits_task = Some(cx.spawn(async move |shell, cx| {
-            let reading = cx
-                .background_executor()
-                .spawn(async move { gitterm_core::plan_limits::latest_codex_limits(&root) })
-                .await;
-            let _ = shell.update(cx, |shell, cx| {
-                shell.codex_limits_task = None;
-                if let Some(reading) = reading {
-                    shell.usage_input.plan_limits.absorb(reading);
-                }
-                shell.sync_usage(cx);
-            });
-        }));
-    }
     fn sync_usage(&self, cx: &mut Context<Self>) {
         self.usage_page.update(cx, |page, cx| {
             let mut input = self.usage_input.clone();
-            if let Some(file) = cx
-                .try_global::<task_host::GpuiTaskHost>()
-                .and_then(|host| host.0.read(cx).chrome_plan_limits())
-            {
-                input.plan_limits = file.clone();
-            }
             input.now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -6067,7 +5996,6 @@ impl Shell {
         });
         if self.usage_open {
             self.refresh_usage_limits(cx);
-            self.request_codex_limits(cx);
             self.request_usage_scan(cx);
             self.focus.focus(window, cx);
         } else if let Some(focus) = self.usage_return_focus.take() {
@@ -6076,17 +6004,32 @@ impl Shell {
         cx.notify();
     }
     fn refresh_usage_limits(&mut self, cx: &mut Context<Self>) {
-        if let Some(source) = self
-            .owner
-            .read(cx)
-            .iced_catalog()
-            .map(|catalog| catalog.source.clone())
-            .filter(|source| source.is_absolute())
-        {
-            self.usage_input.plan_limits = gitterm_core::plan_limits::PlanLimitsFile::load(
-                &gitterm_core::plan_limits::PlanLimitsFile::path_in(&source),
-            );
+        if self.usage_input.limits_unavailable {
+            return;
         }
+        self.usage_limits_generation += 1;
+        let generation = self.usage_limits_generation;
+        let link = cx.try_global::<pr_live::LivePrs>().map(|live| live.link());
+        let job = cx.background_spawn(async move {
+            link.ok_or("Agent plan limits unavailable")??.plan_limits()
+        });
+        cx.spawn(async move |shell, cx| {
+            let result = job.await;
+            _ = shell.update(cx, |shell, cx| {
+                if shell.usage_limits_generation != generation
+                    || shell.usage_input.pin_saving
+                    || !shell.usage_open
+                {
+                    return;
+                }
+                match result {
+                    Ok(file) => shell.usage_input.plan_limits = file,
+                    Err(error) => shell.usage_input.pin_error = Some(error),
+                }
+                shell.sync_usage(cx);
+            });
+        })
+        .detach();
     }
     fn change_routing_pin(
         &mut self,
@@ -6097,6 +6040,7 @@ impl Shell {
         if self.usage_input.pin_saving {
             return;
         }
+        self.usage_limits_generation += 1;
         self.usage_input.pin_error = None;
         let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
@@ -6105,13 +6049,6 @@ impl Shell {
             self.usage_input.pin_error = Some("Routing host unavailable".into());
             return;
         };
-        if !host.read(cx).tasks_read_only() {
-            match host.update(cx, |host, cx| host.routing_pin_changed(pin, cx)) {
-                Some(file) => self.usage_input.plan_limits = file,
-                None => self.usage_input.pin_error = Some("Routing host unavailable".into()),
-            }
-            return;
-        }
         let link = match host.read(cx).mirror_link() {
             Ok(link) => link,
             Err(error) => {
@@ -6154,7 +6091,6 @@ impl Shell {
             }
             I::Refresh => {
                 self.refresh_usage_limits(cx);
-                self.request_codex_limits(cx);
                 self.request_usage_scan(cx);
             }
             I::SelectRepo(repo) => self.usage_input.repo = repo,
@@ -7103,9 +7039,9 @@ fn open_shell(
         };
         match started {
             Ok(owner) => {
-                if let Some(services) = pr_services {
+                if pr_services.is_some() {
                     let mirror = owner.read(cx).pr_watch_link();
-                    pr_live::LivePrs::install(services, settings.pr_watch.auto_tell, mirror, cx);
+                    pr_live::LivePrs::install(mirror, cx);
                 }
                 cx.set_global(task_host::GpuiTaskHost(owner));
             }

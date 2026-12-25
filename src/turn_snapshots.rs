@@ -94,6 +94,12 @@ impl Recorder {
         self.inner = self.inner.map(|recorder| recorder.with_close_token(token));
         self
     }
+    pub fn with_facts_directory(mut self, directory: Option<core::FactsDirectory>) -> Self {
+        self.inner = self
+            .inner
+            .map(|recorder| recorder.with_facts_directory(directory));
+        self
+    }
     pub fn with_checkout_grants(mut self, grants: Option<BTreeSet<PathBuf>>) -> Self {
         self.inner = self
             .inner

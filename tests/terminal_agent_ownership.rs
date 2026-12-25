@@ -164,6 +164,7 @@ exit 7
                 cols: 80,
                 rows: 24,
                 adopt_codex_session_id: None,
+                local_browser: false,
             };
             let started = client
                 .start_managed_terminal_for(

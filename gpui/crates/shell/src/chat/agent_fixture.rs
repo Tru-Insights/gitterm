@@ -235,7 +235,7 @@ wait "$child"
     }
 }
 
-pub(super) fn fixture_binary() -> PathBuf {
+pub(crate) fn fixture_binary() -> PathBuf {
     let project = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
@@ -600,6 +600,7 @@ fn retained_agent_terminal_exit_wakes_workspace_with_no_desktop_connected() {
             cols: 80,
             rows: 24,
             adopt_codex_session_id: None,
+            local_browser: false,
         };
         let mut outside = launch.clone();
         outside.cwd = root.to_string_lossy().into_owned();

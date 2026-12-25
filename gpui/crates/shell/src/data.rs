@@ -110,8 +110,6 @@ fn workspace_task_ids<'a>(
 /// host's store when the host runs, else Iced's `tasks.json`, read-only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TaskSource {
-    /// Admitted Live root: index loads may persist missed workspace PRs.
-    Live(std::path::PathBuf),
     /// Agent-owned tasks and PRs: catalog reads never catch up PR facts or
     /// load PR state from disk; LivePrs supplies the stream projection.
     Mirror(Option<std::path::PathBuf>),
@@ -128,16 +126,12 @@ impl TaskSource {
     /// Resolve on the GPUI thread, then load where the reader runs.
     /// `iced_config` is Iced's config root, used only when the host is down.
     pub(crate) fn resolve(iced_config: &std::path::Path, cx: &App) -> Self {
-        if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() {
-            return if live.is_mirror() {
-                let path = crate::task_panel::host(cx)
-                    .and_then(|host| host.store().as_ref())
-                    .map(|store| store.path().to_owned())
-                    .filter(|path| !path.as_os_str().is_empty());
-                Self::Mirror(path)
-            } else {
-                Self::Live(live.root.join("tasks.json"))
-            };
+        if cx.try_global::<crate::pr_live::LivePrs>().is_some() {
+            let path = crate::task_panel::host(cx)
+                .and_then(|host| host.store().as_ref())
+                .map(|store| store.path().to_owned())
+                .filter(|path| !path.as_os_str().is_empty());
+            return Self::Mirror(path);
         }
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         Self::choose(crate::task_panel::host(cx), iced_config, &LOGGED, |line| {
@@ -174,7 +168,7 @@ impl TaskSource {
         match self {
             Self::Mirror(Some(path)) => gitterm_core::tasks::TaskStore::load_read_only(path),
             Self::Mirror(None) => Ok(gitterm_core::tasks::TaskStore::empty_read_only()),
-            Self::Live(path) | Self::Host(path) | Self::Iced(path) => {
+            Self::Host(path) | Self::Iced(path) => {
                 gitterm_core::tasks::TaskStore::load_read_only(path)
             }
         }
@@ -915,7 +909,15 @@ impl IcedWorkData {
         let mut document = crate::workspace_config::read_iced_document(config)?;
         document.normalize_repos();
         Self::read_document(
-            config, &document, tasks, id, saved, focus, previous, publish,
+            config,
+            &document,
+            tasks,
+            id,
+            saved,
+            focus,
+            previous,
+            &crate::workspace_config::ChatFactsSource::fixture(config),
+            publish,
         )
     }
 
@@ -928,6 +930,7 @@ impl IcedWorkData {
         saved: &gitterm_core::workspace_config::WorkspaceConfig,
         focus: gitterm_core::work::summary::Focus,
         previous: Option<&Self>,
+        facts_source: &crate::workspace_config::ChatFactsSource,
         mut publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         #[cfg(test)]
@@ -947,6 +950,7 @@ impl IcedWorkData {
                 focus.clone(),
                 previous,
                 false,
+                facts_source,
                 &mut publish,
             )?;
         }
@@ -960,6 +964,7 @@ impl IcedWorkData {
             focus,
             previous,
             true,
+            facts_source,
             publish,
         )
     }
@@ -1009,6 +1014,7 @@ impl IcedWorkData {
             focus,
             previous,
             measure_branches,
+            &crate::workspace_config::ChatFactsSource::fixture(config),
             publish,
         )
     }
@@ -1024,6 +1030,7 @@ impl IcedWorkData {
         focus: gitterm_core::work::summary::Focus,
         previous: Option<&Self>,
         measure_branches: bool,
+        facts_source: &crate::workspace_config::ChatFactsSource,
         mut publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         use gitterm_core::{
@@ -1101,11 +1108,11 @@ impl IcedWorkData {
         let mut errors = vec![];
         let mut entries = if local {
             home.map(|home| {
-                if matches!(task_source, TaskSource::Live(_)) {
-                    read_live_chat_index(config, &document.workspaces, home)
-                } else {
-                    crate::workspace_config::read_iced_chat_index(config, home)
+                let mut entries = read_local_chat_index(home);
+                if let Err(error) = facts_source.attach(&mut entries) {
+                    errors.push(error);
                 }
+                entries
             })
             .unwrap_or_else(|| previous.map_or_else(Vec::new, |data| data.indexed_chats.clone()))
         } else {
@@ -1158,62 +1165,51 @@ impl IcedWorkData {
                 .chain(facts.open_chats.iter().cloned())
                 .map(|id| (id.clone(), id))
                 .collect();
+            let rows = facts_source
+                .read_tree(pending.iter().map(|(id, _)| id.clone()))
+                .unwrap_or_else(|error| {
+                    errors.push(error);
+                    Default::default()
+                });
+            let indexed: std::collections::HashSet<_> =
+                entries.iter().map(|entry| entry.id.clone()).collect();
             let mut seen = std::collections::HashSet::new();
             while let Some((chat, title)) = pending.pop() {
                 if !seen.insert(chat.clone()) {
                     continue;
                 }
-                let mut loaded = None;
-                for backend in chats::ChatBackend::ALL {
-                    let path = match gitterm_core::chat_facts::facts_path(
-                        &gitterm_core::chat_facts::facts_dir(config),
-                        backend,
-                        &chat,
-                    ) {
-                        Ok(path) => path,
-                        Err(error) => {
-                            errors.push(error);
-                            break;
-                        }
-                    };
-                    match gitterm_core::chat_facts::load_facts(&path) {
-                        Ok(Some(facts)) => {
-                            loaded = Some((backend, path, facts));
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(error) => errors.push(error),
-                    }
-                }
-                let Some((backend, path, chat_facts)) = loaded else {
+                let Some((backend, row)) =
+                    chats::ChatBackend::ALL.into_iter().find_map(|backend| {
+                        rows.get(&(backend, chat.clone())).map(|row| (backend, row))
+                    })
+                else {
                     continue;
                 };
+                let chat_facts = &row.facts;
                 pending.extend(chat_facts.children.iter().map(|c| {
                     (
                         c.session_id.clone(),
                         c.title.clone().unwrap_or_else(|| c.session_id.clone()),
                     )
                 }));
-                if entries.iter().any(|entry| entry.id == chat) {
+                if indexed.contains(&chat) {
                     continue;
                 }
                 entries.push(chats::ChatIndexEntry {
                     id: chat,
                     backend,
-                    path: path.clone(),
+                    path: row.path.clone(),
                     cwd: saved.dir.clone().into(),
                     repo_root: None,
                     is_worktree: false,
                     branch: None,
                     title,
                     latest: None,
-                    mtime: std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH),
+                    mtime: row.modified,
                     size: 0,
                     dead_cwd: !Path::new(&saved.dir).exists(),
                     root_id: None,
-                    facts: Some(chat_facts),
+                    facts: Some(chat_facts.clone()),
                 });
             }
         }
@@ -1357,14 +1353,6 @@ impl IcedWorkData {
             focus,
             documents: local.then_some(request),
         };
-        let (watch, plans) = if matches!(task_source, TaskSource::Mirror(_)) {
-            (Default::default(), Default::default())
-        } else {
-            (
-                gitterm_core::prs::WatchFile::load(&gitterm_core::prs::WatchFile::path_in(config)),
-                gitterm_core::merge_plan::load_plans(&gitterm_core::merge_plan::plans_dir(config)),
-            )
-        };
         let roots: Vec<_> = if saved.chats.is_empty() {
             summary
                 .coordinators
@@ -1389,12 +1377,7 @@ impl IcedWorkData {
         let pull_requests = roots
             .iter()
             .filter_map(|(id, title)| {
-                let mut keys: Vec<_> = plans
-                    .get(id)
-                    .into_iter()
-                    .flat_map(|plan| &plan.entries)
-                    .map(|entry| entry.key())
-                    .collect();
+                let mut keys: Vec<gitterm_core::merge_plan::PrKey> = Vec::new();
                 let roots = vec![id.clone()];
                 for entry in chats_under(&entries, &roots) {
                     for pr in entry.facts.iter().flat_map(|facts| &facts.prs) {
@@ -1405,13 +1388,7 @@ impl IcedWorkData {
                 }
                 let prs: Vec<_> = keys
                     .into_iter()
-                    .map(|key| {
-                        watch
-                            .prs
-                            .get(&key.id())
-                            .cloned()
-                            .unwrap_or_else(|| gitterm_core::prs::WatchedPr::new(key))
-                    })
+                    .map(gitterm_core::prs::WatchedPr::new)
                     .collect();
                 (!prs.is_empty()).then(|| crate::work_sidebar::PullRequestGroup {
                     root: id.clone(),
@@ -1679,53 +1656,6 @@ pub(crate) fn read_local_chat_index(
 }
 pub(crate) fn clear_local_chat_repo_roots(home: &std::path::Path) {
     gitterm_core::find::shared_local_index(home).clear_repo_roots();
-}
-
-/// Each Live local-index load catches PR creates missed while a chat had no
-/// native writer. Preview keeps using the read-only index adapter.
-pub(crate) fn read_live_chat_index(
-    config: &std::path::Path,
-    workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
-    home: &std::path::Path,
-) -> Vec<gitterm_core::chats::ChatIndexEntry> {
-    let mut entries = read_local_chat_index(home);
-    catch_up_workspace_index(config, workspaces, home, &mut entries);
-    entries
-}
-pub(crate) fn catch_up_workspace_index(
-    config: &std::path::Path,
-    workspaces: &[gitterm_core::workspace_config::WorkspaceConfig],
-    home: &std::path::Path,
-    entries: &mut [gitterm_core::chats::ChatIndexEntry],
-) {
-    let owned = workspaces
-        .iter()
-        .filter(|w| crate::work_focus::local(w))
-        .flat_map(|w| w.chats.iter().cloned())
-        .collect();
-    let hosted = workspaces
-        .iter()
-        .filter(|w| w.active && crate::work_focus::local(w))
-        .flat_map(|w| &w.tabs)
-        .filter(|t| {
-            t.tab_kind.as_deref() == Some("agent")
-                && t.agent_config
-                    .as_ref()
-                    .is_some_and(|c| c.backend() == gitterm_core::chat::types::AgentBackend::Claude)
-        })
-        .filter_map(|t| t.chat_session_id.clone())
-        .collect();
-    let facts = gitterm_core::chat_facts::facts_dir(config);
-    if let Err(error) = gitterm_core::chat_facts::runtime::catch_up_workspace_prs(
-        entries,
-        &owned,
-        &hosted,
-        &facts,
-        Some(home),
-    ) {
-        eprintln!("[chat-index] {error}");
-    }
-    gitterm_core::chat_facts::attach_facts(entries, &facts);
 }
 
 #[cfg(test)]
@@ -2361,85 +2291,6 @@ mod tab_context_tests {
                 "replaying unchanged events must not run discovery again"
             )
         });
-    }
-}
-
-#[cfg(test)]
-mod background_parity_tests {
-    use super::*;
-    #[test]
-    fn row85_workspace_pr_catchup_includes_parked_and_cli_but_skips_hosted() {
-        crate::work_process_tests::fixture_process(
-            "data::background_parity_tests::row85_workspace_pr_catchup_includes_parked_and_cli_but_skips_hosted",
-            |root| {
-                let config = root.join("config");
-                let mut workspace = gitterm_core::workspace_config::initial_workspace(root);
-                workspace.active = false;
-                workspace.chats = vec!["parked".into(), "cli".into(), "hosted".into()];
-                let transcript = concat!(
-                    "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"create\",\"input\":{\"command\":\"gh pr create\"}}]}}\n",
-                    "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"create\",\"content\":\"https://github.com/example/docs/pull/20\"}]}}\n"
-                );
-                let mut entries = Vec::new();
-                for id in ["parked", "cli", "hosted", "unowned"] {
-                    let path = root.join(format!("{id}.jsonl"));
-                    std::fs::write(&path, transcript).unwrap();
-                    entries.push(gitterm_core::chats::ChatIndexEntry {
-                        id: id.into(),
-                        backend: gitterm_core::chats::ChatBackend::Claude,
-                        path,
-                        cwd: root.into(),
-                        repo_root: None,
-                        is_worktree: false,
-                        branch: None,
-                        title: "Example".into(),
-                        latest: None,
-                        mtime: std::time::SystemTime::UNIX_EPOCH,
-                        size: 1,
-                        dead_cwd: false,
-                        root_id: None,
-                        facts: None,
-                    });
-                }
-                let mut opened = workspace.clone();
-                opened.active = true;
-                let mut tab: gitterm_core::workspace_config::WorkspaceTabConfig =
-                    serde_json::from_value(serde_json::json!({"dir":root})).unwrap();
-                tab.tab_kind = Some("agent".into());
-                tab.agent_config = Some(gitterm_core::chat::types::AgentBackendConfig::Claude {
-                    model: "default".into(),
-                    permission_mode: None,
-                    effort: None,
-                });
-                tab.chat_session_id = Some("hosted".into());
-                opened.tabs = vec![tab];
-                catch_up_workspace_index(&config, &[workspace, opened], root, &mut entries);
-                assert_eq!(
-                    entries[0].facts.as_ref().unwrap().prs[0].key().id(),
-                    "example/docs#20"
-                );
-                assert_eq!(
-                    entries[1].facts.as_ref().unwrap().prs[0].key().id(),
-                    "example/docs#20"
-                );
-                assert!(entries[2].facts.is_none());
-                assert!(entries[3].facts.is_none());
-                assert_eq!(
-                    std::fs::metadata(
-                        gitterm_core::chat_facts::facts_path(
-                            &gitterm_core::chat_facts::facts_dir(&config),
-                            gitterm_core::chats::ChatBackend::Claude,
-                            "parked"
-                        )
-                        .unwrap()
-                    )
-                    .unwrap()
-                    .modified()
-                    .unwrap(),
-                    std::time::SystemTime::UNIX_EPOCH
-                );
-            },
-        );
     }
 }
 

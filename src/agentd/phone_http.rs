@@ -125,6 +125,7 @@ pub struct AgentPhoneController {
     agent_name: String,
     host: Arc<dyn PhoneHost>,
     state: Mutex<State>,
+    readiness: tokio::sync::watch::Sender<super::protocol::v6::SubsystemStatus>,
 }
 impl AgentPhoneController {
     pub fn new(
@@ -146,6 +147,12 @@ impl AgentPhoneController {
             fixture_address: config.app_config_root.is_none().then_some(config.bind_addr),
             agent_name,
             host,
+            readiness: tokio::sync::watch::channel(super::task_host::subsystem(
+                "phone",
+                "unavailable",
+                "Phone access is off",
+            ))
+            .0,
             state: Mutex::new(State {
                 policy: None,
                 server: None,
@@ -175,6 +182,7 @@ impl AgentPhoneController {
             state.logged = false;
             self.tick(&mut state);
         }
+        self.publish_readiness(&state);
         Ok(super::protocol::v6::PhoneHostResponse {
             enabled: state
                 .policy
@@ -187,6 +195,27 @@ impl AgentPhoneController {
                 .unwrap_or_default(),
             status: state.status.clone(),
         })
+    }
+
+    pub(super) fn readiness(
+        &self,
+    ) -> tokio::sync::watch::Receiver<super::protocol::v6::SubsystemStatus> {
+        self.readiness.subscribe()
+    }
+
+    fn publish_readiness(&self, state: &State) {
+        let status = if state.server.is_some() {
+            super::task_host::subsystem("phone", "", "")
+        } else {
+            super::task_host::subsystem("phone", "unavailable", &state.status)
+        };
+        self.readiness.send_if_modified(|current| {
+            if *current == status {
+                return false;
+            }
+            *current = status;
+            true
+        });
     }
 
     fn tick(&self, state: &mut State) {
@@ -273,6 +302,7 @@ impl AgentPhoneController {
             tick.tick().await;
             let mut state = self.state.lock().expect("phone controller poisoned");
             self.tick(&mut state);
+            self.publish_readiness(&state);
         }
     }
 }

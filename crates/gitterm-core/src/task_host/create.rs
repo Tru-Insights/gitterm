@@ -15,6 +15,13 @@ use std::path::{Path, PathBuf};
 /// Resolve Iced's saved worktree-root setting against the admitted V6 root.
 /// Missing settings use Iced's default; malformed settings are never guessed.
 pub fn saved_task_worktree_root(config_root: &Path) -> Result<PathBuf, String> {
+    resolve_task_worktree_root(config_root, &config_root.join("worktrees"))
+}
+
+pub(super) fn resolve_task_worktree_root(
+    config_root: &Path,
+    default_worktree_root: &Path,
+) -> Result<PathBuf, String> {
     // Once the agent holds this root's settings, its file is historical.
     if let Some(view) = crate::host_view::current(config_root) {
         return Ok(view
@@ -22,7 +29,7 @@ pub fn saved_task_worktree_root(config_root: &Path) -> Result<PathBuf, String> {
             .task_worktree_root
             .0
             .clone()
-            .unwrap_or_else(|| config_root.join("worktrees")));
+            .unwrap_or_else(|| default_worktree_root.to_path_buf()));
     }
     let path = config_root.join("settings.json");
     let settings: crate::settings::DesktopSettings = match std::fs::read(&path) {
@@ -39,7 +46,7 @@ pub fn saved_task_worktree_root(config_root: &Path) -> Result<PathBuf, String> {
     Ok(settings
         .task_worktree_root
         .0
-        .unwrap_or_else(|| config_root.join("worktrees")))
+        .unwrap_or_else(|| default_worktree_root.to_path_buf()))
 }
 
 /// The task MCP's stopping boundary as the store's.

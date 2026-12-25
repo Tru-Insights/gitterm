@@ -155,6 +155,12 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             }
             let args: Vec<_> = args.collect();
             #[cfg(unix)]
+            if let [mode, root] = args.as_slice() {
+                if mode == "--preview-tasks" {
+                    return server::serve_preview_tasks(std::path::Path::new(root)).await;
+                }
+            }
+            #[cfg(unix)]
             if let [mode, root, cwd, uid] = args.as_slice() {
                 if mode == "--preview-claude" {
                     let result = server::serve_claude_preview(

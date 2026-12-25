@@ -41,19 +41,24 @@ pub(crate) fn live(root: &std::path::Path, chat: &str) -> Arc<LivePrs> {
     std::fs::write(root.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Example","dir":root,"abbrev":"E","color":"blue","tabs":[],"chats":[chat]}]}).to_string()).unwrap();
     let plan: merge_plan::MergePlan = serde_json::from_value(serde_json::json!({"root_chat_id":chat,"entries":[{"repo":"owner/repo","number":53,"step":1}]})).unwrap();
     merge_plan::write_plan(&merge_plan::plans_dir(root), &plan).unwrap();
-    let services = Arc::new(
-        gitterm_core::preview::service::ServiceContext::production(root, "pr-watch-test").unwrap(),
-    );
     let fixture = root.join("workspaces.json");
     Arc::new(
-        LivePrs::new(services, None, Arc::new(|| Ok(Box::new(FakeGh)))).with_catalog_source(
-            move || {
-                let bytes = std::fs::read(&fixture).map_err(|error| error.to_string())?;
-                serde_json::from_slice(&bytes)
-                    .map(Arc::new)
-                    .map_err(|error| error.to_string())
-            },
-        ),
+        LivePrs::new(
+            root.into(),
+            gitterm_core::tasks::TaskStore::path_for_config_root(root),
+            Arc::new(
+                gitterm_core::preview::service::ServiceContext::production(root, "pr-watch-test")
+                    .unwrap(),
+            ),
+            None,
+            Arc::new(|| Ok(Box::new(FakeGh))),
+        )
+        .with_catalog_source(move || {
+            let bytes = std::fs::read(&fixture).map_err(|error| error.to_string())?;
+            serde_json::from_slice(&bytes)
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+        }),
     )
 }
 pub(crate) fn seed_news(live: &LivePrs) {
@@ -73,19 +78,44 @@ pub(crate) fn seed_news(live: &LivePrs) {
     live.refresh().unwrap();
 }
 #[tokio::test]
-async fn agent_pr_loop_publishes_and_saves_with_fake_github() {
+async fn stage6_legacy_pr_watch_json_and_deltas() {
     let dir = tempfile::tempdir().unwrap();
     let live = live(dir.path(), "coordinator");
     let stopped = tokio_util::sync::CancellationToken::new();
-    let (send, mut snapshots) =
-        tokio::sync::watch::channel(super::super::protocol::v6::WatchTasksEvent::default());
-    let task = tokio::spawn(run(live, Weak::new(), send, stopped.clone()));
+    let (send, mut snapshots) = tokio::sync::watch::channel(None);
+    let stream = Arc::new(super::super::pr_stream::PrStream::default());
+    let mut deltas = stream.watch(Default::default(), stopped.clone());
+    let task = tokio::spawn(run(
+        live,
+        Weak::new(),
+        send,
+        stopped.clone(),
+        dir.path().into(),
+        stream,
+    ));
     tokio::time::timeout(Duration::from_secs(10), snapshots.changed())
         .await
         .unwrap()
         .unwrap();
     let snapshot: gitterm_core::work::pr_watch::Snapshot =
-        serde_json::from_str(snapshots.borrow().pr_watch_json.as_deref().unwrap()).unwrap();
+        serde_json::from_str(snapshots.borrow().as_deref().unwrap()).unwrap();
+    use super::super::protocol::v6::pr_change::Change;
+    use tokio_stream::StreamExt;
+    let row = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(event)) = deltas.next().await {
+            if event
+                .changes
+                .into_iter()
+                .any(|x| matches!(x.change, Some(Change::Pr(_))))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(row);
     assert_eq!(
         snapshot.watch.prs["owner/repo#53"]
             .snapshot

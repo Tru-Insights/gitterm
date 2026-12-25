@@ -14,6 +14,10 @@ service GitTermAgent {
   // Local operator browser controls/evidence; never exposed through MCP.
   rpc BrowserUi(BrowserUiRequest) returns (BrowserUiResponse);
   rpc WatchTasks(WatchTasksRequest) returns (stream WatchTasksEvent);
+  rpc WatchPrs(WatchPrsRequest) returns (stream WatchPrsEvent);
+  rpc GetPlanLimits(GetPlanLimitsRequest) returns (GetPlanLimitsResponse);
+  // Local owner only, capability "chat_facts_v1".
+  rpc ListChatFacts(ListChatFactsRequest) returns (ListChatFactsResponse);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
@@ -80,6 +84,7 @@ message HandshakeResponse {
   // installation ID the mutual proof covered. Empty everywhere else and from
   // older agents.
   string installation_id = 9;
+  repeated SubsystemStatus subsystems = 10;
 }
 
 // Local desktop identity (TRU-150). Served only on the agent's local-owner
@@ -325,6 +330,9 @@ message StartSessionRequest {
   // Presence requests the non-quitting Iced check. An empty value is a
   // resume preset which selects its own conversation.
   optional string adopt_codex_session_id = 9;
+  // A local desktop launch may request its existing browser integration.
+  // The agent configures the child environment and restricts terminal attachment.
+  bool local_browser = 10;
 }
 
 message EnvVar {
@@ -643,11 +651,10 @@ message TaskHostEvent {
     TaskMcp task_mcp = 7;
     ChatClosed chat_closed = 8;
     string task_recovery_notice = 9;
+    string task_host_error_changed = 10;
   }
 }
-// Agent -> app, before ReplayDone on every link while the agent owns tasks:
-// its loopback task and browser MCP endpoints and bearers, for pane descriptors.
-// A new link (reconnect or agent restart) always carries the current value.
+// Retired agent-to-client credential event. Keep its wire tag for older agents.
 message TaskMcp {
   string url = 1;
   string token = 2;
@@ -686,7 +693,11 @@ message DeliveryResult {
   string detail = 3;
 }
 
-message ReplayDone { string task_host_error = 1; }
+message ReplayDone {
+  string task_host_error = 1;
+  // Opaque per-link identity for browser caller snapshots; renewed on reconnect.
+  string link_generation = 2;
+}
 message TaskHostReady {}
 message TaskHostAck { string session_uid = 1; }
 message TaskHostReject { string session_uid = 1; string reason = 2; }
@@ -770,7 +781,109 @@ message ReleaseWorkerFolderAction {
 }
 message HostActionResponse { string result_json = 1; }
 
-message WatchTasksRequest {}
+message WatchTasksRequest { bool pr_deltas = 1; }
+
+message SubsystemStatus {
+  string name = 1;
+  bool ready = 2;
+  string reason = 3;
+  string error = 4;
+}
+
+message GetPlanLimitsRequest {}
+message GetPlanLimitsResponse {
+  string file_json = 1;
+  string report_json = 2;
+}
+
+message PrRevision {
+  string agent_epoch = 1;
+  uint64 seq = 2;
+}
+
+message WatchPrsRequest {
+  PrRevision resume_revision = 1;
+  uint32 page_size = 2;
+}
+
+message WatchPrsEvent {
+  PrRevision revision = 1;
+  bool reset = 2;
+  bool snapshot = 3;
+  bool last_page = 4;
+  repeated PrChange changes = 5;
+}
+
+message PrChange {
+  oneof change {
+    PrRow pr = 1;
+    PrWorkspace workspace = 2;
+    PrPlan plan = 3;
+    PrAccount account = 4;
+    PrWatchStatus status = 5;
+    ChatFactId facts_changed = 6;
+  }
+}
+
+message PrRow {
+  string repo = 1;
+  string id = 2;
+  // Existing WatchedPr JSON. Absent for removal.
+  optional string row_json = 3;
+}
+
+message PrWorkspace {
+  string layout_key = 1;
+  repeated PrRootGroup groups = 2;
+}
+
+message PrRootGroup {
+  string root = 1;
+  string title = 2;
+  repeated string pr_ids = 3;
+}
+
+message PrPlan {
+  string root = 1;
+  // Existing MergePlan JSON. Absent for removal.
+  optional string plan_json = 2;
+}
+
+message PrAccount {
+  string owner = 1;
+  optional string login = 2;
+}
+
+message PrWatchStatus {
+  optional string active_login = 1;
+  optional string error = 2;
+}
+
+message ChatFactId {
+  string provider = 1;
+  string conversation_id = 2;
+}
+
+message ListChatFactsRequest {
+  repeated ChatFactId chat_ids = 1;
+  // Existing checkout candidates for turn snapshot maintenance.
+  bool include_snapshot_checkouts = 2;
+}
+
+message ChatFact {
+  ChatFactId chat_id = 1;
+  string facts_json = 2;
+  // Existing Work sidebar metadata for saved facts without a transcript.
+  string path = 3;
+  optional int64 modified_seconds = 4;
+  uint32 modified_nanos = 5;
+}
+
+message ListChatFactsResponse {
+  repeated ChatFact facts = 1;
+  repeated string snapshot_checkouts = 2;
+}
+
 // Full snapshot on subscription and each change; revision is monotonic within
 // an agent lifetime. Reconnect replaces the snapshot (revision may reset).
 message WatchTasksEvent {
@@ -781,6 +894,7 @@ message WatchTasksEvent {
   // Local owner only. Load a read-only view when the durable revision changes.
   string store_path = 4;
   uint64 store_revision = 5;
+  repeated SubsystemStatus subsystems = 6;
 }
 message TaskWorkerRow {
   string task_id = 1;
