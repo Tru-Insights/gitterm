@@ -891,6 +891,44 @@ renders over ten idle seconds. The two initial Repo timing failures and
 the Stage 6 transfer timeout passed in isolation and in the full root
 rerun.
 
+### 5.4 Slice 2 relay and laptop fixture record (12-25)
+
+- The local agent relays Repo reads and advisory demand to the owning host
+  with the shared bearer. Worktree actions remain local. The relay test uses
+  separate local and upstream catalogs and an unfocused checkout stream.
+- The checkout starts with the existing Wake intent so the first snapshot
+  arrives immediately with the Git sidebar closed. The recurring hidden
+  cadence is unchanged. At 70 panes across eight active checkouts the
+  initialization runs at most once per checkout feed lifetime. It does not
+  read the transcript or notify views.
+- Task-pane and notification labels use the saved catalog tab's checkout.
+  A legacy test fixture still exercises the historical local label reader.
+  Label resolution is a catalog lookup per pane at roster synchronization.
+
+Run the isolated macOS fixture with an OS-assigned loopback listener:
+
+```sh
+fixture_tmp=$(mktemp -d /tmp/tru150-repo-bench.XXXXXX)
+TMPDIR="$fixture_tmp" RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test -j 3 \
+  -p gitterm-v6 --lib repo_bench -- --ignored --nocapture
+```
+
+The 3,000-file fixture measured these laptop p50/p95 times in milliseconds
+over 50 samples after five warm-ups. The direct and RPC paths were
+interleaved. The delta clock starts when Git status collection returns on
+the agent, and ends on client receipt.
+
+| Path | Direct p50 / p95 | Agent p50 / p95 |
+|---|---:|---:|
+| First clean status | 15.724 / 17.622 | 16.240 / 18.432 |
+| Diff | 3.729 / 4.155 | 7.157 / 8.161 |
+| Status delta after collection | | 0.287 / 0.338 |
+
+The fixture command exited 0. The designated mini checkout and its isolated
+launchd fixture are required for the §3.2 gate, including the laptop-to-mini
+comparison. GPUI status, worktrees, diff, review and branch streams and the
+client acceptance tests remain open.
+
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else

@@ -995,6 +995,19 @@ impl IcedCatalog {
             .get(&session)
             .copied()
     }
+    pub(crate) fn tab_checkout_name(
+        &self,
+        workspace: WorkspaceId,
+        session: SessionId,
+    ) -> Option<&str> {
+        let tab = self
+            .get(workspace)?
+            .tabs
+            .get(self.tab_index(workspace, session)?)?;
+        Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir))
+            .file_name()?
+            .to_str()
+    }
     pub(crate) fn transfer_tab(
         &mut self,
         workspace: WorkspaceId,
@@ -4051,12 +4064,15 @@ mod runtime_identity_tests {
         let before = IcedCatalog::from_document(path, file.clone());
         let workspace = before.active.unwrap();
         let tabs = before.tab_ids(workspace).to_vec();
+        assert_eq!(before.tab_checkout_name(workspace, tabs[0]), Some("work"));
         file.workspaces[0].name = "After".into();
         file.workspaces[0].tabs[0].dir = "/fixture/work/nested".into();
+        file.workspaces[0].tabs[0].repo_dir = Some("/fixture/checkout".into());
         let next = IcedCatalog::from_document_after(path, file, Some(&before), None);
         assert_eq!(next.active, Some(workspace));
         assert_eq!(next.tab_ids(workspace), tabs);
         assert_eq!(next.get(workspace).unwrap().name, "After");
+        assert_eq!(next.tab_checkout_name(workspace, tabs[0]), Some("checkout"));
     }
 
     #[test]

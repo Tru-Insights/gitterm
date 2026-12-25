@@ -569,7 +569,15 @@ impl Shell {
                     id: session.id.token(),
                     _attention: attention,
                     pane: pane.downgrade(),
-                    repo_title: repo_title.clone(),
+                    repo_title: self
+                        .owner
+                        .read(cx)
+                        .iced_catalog()
+                        .and_then(|catalog| {
+                            catalog.tab_checkout_name(state.workspace.id, session.id)
+                        })
+                        .unwrap_or(&repo_title)
+                        .to_owned(),
                     front,
                 });
             }
@@ -715,15 +723,10 @@ impl WorkspaceOwner {
             let topic = terminal
                 .map(strip_title_status_glyphs)
                 .filter(|s| !s.is_empty());
-            let folder_title = pane.task_folder(cx).and_then(|folder| {
-                host.and_then(|host| host.folder_labels.get(&folder))
-                    .and_then(|label| label.clone())
-            });
             let title = pane
                 .notification_chat_title
                 .clone()
                 .or_else(|| topic.map(str::to_owned))
-                .or(folder_title)
                 .unwrap_or_else(|| entry.repo_title.clone());
             titles.insert(target.clone(), title);
             observations.push(NeedsYouObservation {

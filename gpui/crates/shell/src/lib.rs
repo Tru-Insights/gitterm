@@ -1523,30 +1523,33 @@ impl Shell {
             }
         });
     }
-    /// Every pane holding a task session, in Iced's tab order (workspaces,
-    /// then their sessions), as Iced's `task_control_value` lists a task's
-    /// tabs: labelled with the pane's title, as Iced's with the tab's
-    /// (`status.repo_name`, which a task launch sets to the same
-    /// `"{child} · {task}"`), until the host reads the pane `folder`'s git
-    /// root name as Iced's status poll sets it; and active when it is the
-    /// active workspace's active session.
+    /// Every pane holding a task session, in workspace and session order.
     fn task_panes(&self, cx: &App) -> Vec<task_host::TaskPane> {
         let active = self.active_workspace(cx);
+        let catalog = self.owner.read(cx).iced_catalog();
         self.workspaces
             .iter()
             .flat_map(|state| {
                 state.sessions.iter().filter_map(move |session| {
                     let pane = state.panes.get(&session_pane_id(session.id))?.read(cx);
                     let target = pane.task_session(cx)?;
+                    let task_id = target.task_id?;
+                    let label = catalog
+                        .and_then(|catalog| {
+                            catalog.tab_checkout_name(state.workspace.id, session.id)
+                        })
+                        .unwrap_or(&pane.title)
+                        .to_owned();
                     Some(task_host::TaskPane {
-                        task_id: target.task_id?,
+                        task_id,
                         session: gitterm_core::task_host::OpenSession {
                             session_id: target.task_session_id,
-                            label: pane.title.clone(),
+                            label,
                             workspace: state.workspace.name.clone(),
                             is_active: active == Some(state.workspace.id)
                                 && state.active_session == Some(session.id),
                         },
+                        #[cfg(test)]
                         folder: pane.task_folder(cx),
                     })
                 })

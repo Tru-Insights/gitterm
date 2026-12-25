@@ -2687,6 +2687,46 @@ fn slow_preflight_blocks_shutdown(cx: &mut TestAppContext) {
     assert_eq!(runs.codex.runs(), 0, "Codex started after shutdown");
 }
 
+pub(crate) fn label_legacy_fixture_panes(
+    owner: &mut TaskHostOwner,
+    panes: &[crate::task_host::TaskPane],
+    cx: &mut gpui::Context<TaskHostOwner>,
+) {
+    let held: std::collections::HashSet<&PathBuf> = panes
+        .iter()
+        .filter_map(|pane| pane.folder.as_ref())
+        .collect();
+    owner
+        .folder_labels
+        .retain(|folder, _| held.contains(folder));
+    for folder in held {
+        if owner.folder_labels.contains_key(folder) {
+            continue;
+        }
+        owner.folder_labels.insert(folder.clone(), None);
+        let folder = folder.clone();
+        cx.spawn(async move |owner, cx| {
+            let read = folder.clone();
+            let label = cx
+                .background_executor()
+                .spawn(async move {
+                    gitterm_core::git_status::collect_repo_status_with(
+                        &read,
+                        gitterm_core::git_status::StatusReadOptions { fsmonitor: false },
+                    )
+                    .repo_name
+                })
+                .await;
+            let _ = owner.update(cx, |owner, _| {
+                if let Some(slot) = owner.folder_labels.get_mut(&folder) {
+                    *slot = Some(label);
+                }
+            });
+        })
+        .detach();
+    }
+}
+
 /// A pane of task `ready` titled `title` in `folder`.
 fn labelled_pane(folder: &Path, title: &str) -> crate::task_host::TaskPane {
     crate::task_host::TaskPane {

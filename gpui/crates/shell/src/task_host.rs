@@ -364,9 +364,8 @@ struct Servers {
 pub(crate) struct TaskPane {
     pub task_id: String,
     pub session: OpenSession,
-    /// The folder the pane's session runs in. Iced's tab label becomes that
-    /// folder's git root name once its status polls; see
-    /// [`TaskHostOwner::set_panes`].
+    /// Working folder supplied by the legacy task-host fixtures.
+    #[cfg(test)]
     pub folder: Option<PathBuf>,
 }
 
@@ -382,8 +381,7 @@ pub(crate) struct TaskHostOwner {
     /// The shell's panes holding task sessions, as last pushed.
     panes: Vec<TaskPane>,
     pub(crate) terminal_callers: Vec<gitterm_core::delegation_state::Caller>,
-    /// Iced's steady-state tab label for each pane folder: `None` while its
-    /// background read runs. Held only while a pane has the folder.
+    #[cfg(test)]
     pub(crate) folder_labels: std::collections::HashMap<PathBuf, Option<String>>,
     roots: Arc<Preview>,
     workspace_catalog: Option<gitterm_core::desktop_store::DesktopStore>,
@@ -916,6 +914,7 @@ impl TaskHostOwner {
                 _agent_lifecycle: None,
                 panes: Vec::new(),
                 terminal_callers: Vec::new(),
+                #[cfg(test)]
                 folder_labels: std::collections::HashMap::new(),
                 roots,
                 workspace_catalog,
@@ -1060,56 +1059,33 @@ impl TaskHostOwner {
     pub(crate) fn host(&self) -> &TaskHost {
         &self.host
     }
-    /// The shell's panes holding task sessions; the shell pushes them when
-    /// they change. A pane keeps its title as `open_sessions` label until
-    /// the read of its folder's label returns, as Iced's tab keeps the launch
-    /// title until its first status poll. The read runs once per folder
-    /// while a pane holds it (a `git init` in a held folder shows after the
-    /// pane closes), off the UI thread.
-    pub(crate) fn set_panes(&mut self, panes: Vec<TaskPane>, cx: &mut Context<Self>) {
-        let held: std::collections::HashSet<&PathBuf> = panes
-            .iter()
-            .filter_map(|pane| pane.folder.as_ref())
-            .collect();
-        self.folder_labels.retain(|folder, _| held.contains(folder));
-        for folder in held {
-            if self.folder_labels.contains_key(folder) {
-                continue;
-            }
-            self.folder_labels.insert(folder.clone(), None);
-            let folder = folder.clone();
-            cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                let read = folder.clone();
-                let label = cx
-                    .background_executor()
-                    .spawn(async move { folder_label(&read) })
-                    .await;
-                let _ = owner.update(cx, |owner, _| {
-                    // Gone if every pane in the folder closed meanwhile.
-                    if let Some(slot) = owner.folder_labels.get_mut(&folder) {
-                        *slot = Some(label);
-                    }
-                });
-            })
-            .detach();
-        }
+    /// The shell supplies the pane labels from its catalog projection.
+    pub(crate) fn set_panes(&mut self, panes: Vec<TaskPane>, _cx: &mut Context<Self>) {
+        #[cfg(test)]
+        crate::task_host_tests::label_legacy_fixture_panes(self, &panes, _cx);
         self.panes = panes;
     }
-    /// The panes as `open_sessions` lists them: each labelled with its
-    /// folder's name once that is read, else with its title.
+    /// The panes as `open_sessions` lists them.
     pub(crate) fn labelled_panes(&self) -> Vec<TaskPane> {
-        self.panes
-            .iter()
-            .map(|pane| {
-                let mut pane = pane.clone();
-                if let Some(Some(label)) =
-                    pane.folder.as_ref().and_then(|f| self.folder_labels.get(f))
-                {
-                    pane.session.label = label.clone();
-                }
-                pane
-            })
-            .collect()
+        #[cfg(not(test))]
+        {
+            self.panes.clone()
+        }
+        #[cfg(test)]
+        {
+            self.panes
+                .iter()
+                .map(|pane| {
+                    let mut pane = pane.clone();
+                    if let Some(Some(label)) =
+                        pane.folder.as_ref().and_then(|f| self.folder_labels.get(f))
+                    {
+                        pane.session.label = label.clone();
+                    }
+                    pane
+                })
+                .collect()
+        }
     }
     pub(crate) fn panes(&self) -> &[TaskPane] {
         &self.panes
@@ -2265,19 +2241,6 @@ pub(crate) fn read_projection(
         })),
         TaskProjection::Get(task) => value(&task),
     }
-}
-
-/// Iced's tab label once the tab's status polls (src/main.rs
-/// `status.repo_name`, from core's `collect_repo_status`): the folder name of
-/// the git root of `folder`, else the folder's own name, else `repo`.
-/// Blocking; fsmonitor off so the read starts no daemon and writes nothing
-/// under `.git`.
-fn folder_label(folder: &Path) -> String {
-    gitterm_core::git_status::collect_repo_status_with(
-        folder,
-        gitterm_core::git_status::StatusReadOptions { fsmonitor: false },
-    )
-    .repo_name
 }
 
 /// Iced lists the tabs whose task is `task` (src/main.rs
