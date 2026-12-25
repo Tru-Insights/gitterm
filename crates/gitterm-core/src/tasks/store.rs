@@ -213,6 +213,20 @@ impl TaskStore {
         self.commit_observer = Some(CommitObserver(Arc::new(observer)));
     }
 
+    #[cfg(all(feature = "agent-host", target_os = "macos"))]
+    pub fn add_commit_observer(
+        &mut self,
+        observer: impl Fn(&TaskStore, &[usize], &[usize]) + Send + Sync + 'static,
+    ) {
+        let previous = self.commit_observer.take();
+        self.observe_commits(move |store, tasks, delegations| {
+            if let Some(previous) = &previous {
+                (previous.0)(store, tasks, delegations);
+            }
+            observer(store, tasks, delegations);
+        });
+    }
+
     fn publish_commit(&mut self, tasks: &[usize], delegations: &[usize]) {
         if let Some(observer) = self.commit_observer.clone() {
             let mut pending = std::mem::take(&mut self.pending_delivery_rows);

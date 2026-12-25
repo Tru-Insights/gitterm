@@ -104,6 +104,7 @@ fn stage4_proto_additive() {
     assert_eq!(
         added,
         [
+            "Attention",
             "Connections",
             "DevicePresentation",
             "Find",

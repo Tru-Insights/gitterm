@@ -243,6 +243,8 @@ pub async fn serve(
     let repo = service.repo_service();
     #[cfg(target_os = "macos")]
     let find = service.find_service(false);
+    #[cfg(target_os = "macos")]
+    let attention = service.attention_service(false);
     let builder = Server::builder()
         .http2_keepalive_interval(Some(super::server::KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(super::server::KEEPALIVE_TIMEOUT));
@@ -263,7 +265,7 @@ pub async fn serve(
     #[cfg(target_os = "macos")]
     let router = {
         use super::protocol::v6::{
-            connections_server::ConnectionsServer,
+            attention_server::AttentionServer, connections_server::ConnectionsServer,
             device_presentation_server::DevicePresentationServer, find_server::FindServer,
             host_settings_server::HostSettingsServer, repo_server::RepoServer,
             review_marks_server::ReviewMarksServer,
@@ -282,6 +284,12 @@ pub async fn serve(
             .add_optional_service(find.map(|find| {
                 Relayed::new(
                     FindServer::with_interceptor(find, owner_only),
+                    stage4.clone(),
+                )
+            }))
+            .add_optional_service(attention.map(|attention| {
+                Relayed::new(
+                    AttentionServer::with_interceptor(attention, owner_only),
                     stage4.clone(),
                 )
             }))

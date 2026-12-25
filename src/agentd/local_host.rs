@@ -247,6 +247,8 @@ pub struct LocalHost {
     #[cfg(target_os = "macos")]
     workspace_catalog: std::sync::OnceLock<super::workspace_catalog::CatalogWriter>,
     task_recovery_notice: Mutex<Option<String>>,
+    #[cfg(target_os = "macos")]
+    attention: std::sync::OnceLock<Arc<super::attention_service::AttentionHub>>,
 }
 
 pub struct LinkGuard(Arc<LocalHost>);
@@ -431,6 +433,8 @@ impl LocalHost {
             #[cfg(target_os = "macos")]
             workspace_catalog: std::sync::OnceLock::new(),
             task_recovery_notice: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            attention: Default::default(),
         });
         let mut uids = HashSet::new();
         let mut ids = HashSet::new();
@@ -1188,6 +1192,49 @@ impl LocalHost {
     }
 
     #[cfg(target_os = "macos")]
+    pub(super) fn install_attention(&self, attention: Arc<super::attention_service::AttentionHub>) {
+        assert!(
+            self.attention.set(attention).is_ok(),
+            "Attention already installed"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn observe_attention(&self, chat_id: &str, event: &HarnessEvent) {
+        if !super::attention_service::AttentionHub::observes_chat(event) {
+            return;
+        }
+        let Some(attention) = self.attention() else {
+            return;
+        };
+        let target = self
+            .records
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .filter(|record| record.phone_start.is_none() && record.start.gitterm_tools)
+            .and_then(|record| {
+                let workspace = match &record.acp {
+                    Some(acp) => acp.attention_workspace(),
+                    None => record.start.workspace_uid.as_deref(),
+                }?;
+                Some((
+                    workspace.to_owned(),
+                    record.start.session_uid.clone(),
+                    record.start.workspace.clone(),
+                ))
+            });
+        if let Some((workspace, session, title)) = target {
+            attention.chat_event(&workspace, &session, &title, event);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn attention(&self) -> Option<&Arc<super::attention_service::AttentionHub>> {
+        self.attention.get()
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn workspace_catalog(&self) -> Option<&super::workspace_catalog::CatalogWriter> {
         self.workspace_catalog.get()
     }
@@ -1817,6 +1864,12 @@ impl LocalHost {
     }
 
     fn emit(&self, message: task_host_event::Message) {
+        #[cfg(target_os = "macos")]
+        if let (Some(attention), task_host_event::Message::ChatClosed(chat)) =
+            (self.attention(), &message)
+        {
+            attention.close_chat(&chat.session_uid);
+        }
         if let task_host_event::Message::ChatState(state) = &message {
             self.task_chat_state(state.clone());
         }
@@ -2232,6 +2285,8 @@ impl ChatEventWatcher for LocalHost {
     }
 
     fn observe(&self, chat_id: &str, event: &HarnessEvent) {
+        #[cfg(target_os = "macos")]
+        self.observe_attention(chat_id, event);
         if !matches!(
             event,
             HarnessEvent::Ready { .. }
@@ -2331,7 +2386,7 @@ impl ChatEventWatcher for LocalHost {
         drop(rows);
         #[cfg(target_os = "macos")]
         if let Some((catalog, (reason, workspace_uid))) = self.workspace_catalog().zip(wake) {
-            catalog.wake_parked_session(&workspace_uid, &uid, reason);
+            catalog.wake_parked_session(&workspace_uid, &uid, reason, self.attention().cloned());
         }
         if let Some(error) = write_error {
             eprintln!("[agent] {error}");

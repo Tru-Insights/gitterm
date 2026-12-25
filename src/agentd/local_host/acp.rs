@@ -51,6 +51,11 @@ impl Registration {
     pub(super) fn is_closed(&self) -> bool {
         self.closed
     }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn attention_workspace(&self) -> Option<&str> {
+        (!self.closed).then_some(self.workspace_uid.as_str())
+    }
     fn reap(&self) -> Result<(), String> {
         if let Some(child) = &self.child {
             worker_process::reap_recorded_child(child, self.grouped)?;
@@ -1009,6 +1014,12 @@ impl ChatEventWatcher for AcpWatcher {
     }
 
     fn observe(&self, chat_id: &str, event: &HarnessEvent) {
+        #[cfg(target_os = "macos")]
+        if super::super::attention_service::AttentionHub::observes_chat(event) {
+            if let Some(host) = self.host.upgrade() {
+                host.observe_attention(chat_id, event);
+            }
+        }
         let exited = matches!(event, HarnessEvent::ProcessExited { .. });
         let turn_ended = matches!(event, HarnessEvent::TurnCompleted { .. });
         if !matches!(

@@ -583,7 +583,10 @@ and app restarts. For a relayed viewer it is a dedupe and focus key, not an
 authority: the shared bearer already carries the owner's trust
 (CATALOG-PRINCIPALS), so a forged ID gains nothing. A host keeps at most 16
 viewers; a viewer's state is kept for 10 minutes after its stream ends (the
-replay window), then dropped.
+replay window), then dropped. If a second `Watch` replaces an active stream
+for the same viewer, the old stream ends with `ABORTED` and the message
+`viewer replaced`. The old client must stop automatic reconnects on that
+status. The replacement keeps the viewer's notifier.
 
 **Service policy.** One `AttentionService` per agent. It builds observations
 exactly as N5 builds them: chat runtime requests and turn ends from the
@@ -598,6 +601,9 @@ silence the other, as in v6, where each Mac ran its own notifier. A viewer's
 front ends when its stream ends; a disconnected viewer keeps observing (front
 cleared) until its state expires, so a resume can replay what it missed. The
 phone push watcher keeps its own notifier with `front: false`, as today.
+Any connected viewer in front of a chat consumes its shared completion or
+delegation marker. A worker-blocked notice still uses each viewer's own
+front and mute.
 
 **PTY title tracker.** It hooks title events in the existing vte
 parser paths. Worker sessions use the reader `Processor`
@@ -608,15 +614,17 @@ that keeps `Event::Title` and `Event::ResetTitle`. Ordinary sessions add
 is emitted only when the title changes, classified by N13. The bar: no
 throughput change against Stage 4's `relay_bench` (§3.2).
 
-**Timing parity with v6.** Each viewer's notifier starts when its stream
-starts without a cursor, which is at client launch, so the **v6 launch grace
-of 5 s from app launch stays**. A resumed stream keeps its notifier, so a
-reconnect opens no new grace. Same 60 s repeat per `(target, label)`, same
-level-triggered edges, same labels (only `INPUT_REQUIRED` and
-`WORKER_BLOCKED` notify), same `requires_work` rule, same parked-return
+**Timing parity with v6.** A cold stream starts the viewer's notifier with
+the **v6 launch grace of 5 s from app launch**. A resumed stream keeps its
+notifier, even when a catalog scope change requires a fresh snapshot. Same
+60 s repeat per `(target, label)`, same level-triggered edges, same labels
+(only `INPUT_REQUIRED` and `WORKER_BLOCKED` notify), same `requires_work`
+rule, same parked-return
 bypass, and with `enabled` false the notifier drops edges, as v6. The agent
 evaluates on each observation change instead of a 200 ms poll, so a notice is
-raised at the edge, no later than v6's worst case of 200 ms. An agent restart
+raised at the edge, no later than v6's worst case of 200 ms. Enabling
+notifications evaluates the viewer's current observations immediately,
+including when enabling on a resumed `Watch`. An agent restart
 changes the epoch, so every viewer starts again without a cursor (behaviour
 change 7).
 
@@ -1112,7 +1120,83 @@ renders over ten idle seconds. The two initial Repo timing failures and
 the Stage 6 transfer timeout passed in isolation and in the full root
 rerun.
 
-### 5.4 Slice 2 relay and laptop fixture record (12-25)
+### 5.4 Slice 6 agent half (12-25)
+
+The macOS agent serves `attention_v1` on the verified-device owner listener
+and on the shared desktop bearer listener, including all five RPCs through the
+Stage 4 relay. The phone routes and APNs policy stay independent. The service
+feeds the existing notifier once per viewer on a changed observation. It
+keeps notice IDs across valid resumes and gives each Watch a scoped snapshot.
+Clients echo the entire cursor, including the opaque viewer history ID.
+`SetNotify` and `Ack` carry request IDs per §2.1, as do `SetFront` and `Visit`.
+
+Chat inputs come from original agent events. Task and delegation inputs come
+from changed commit slots, and worker live inputs reuse the task host's
+publication. OSC 0/2 titles come from the ordinary mode parser and the existing
+worker screen parser. Parked-return notices follow the committed running-park
+wake and use the v6 bypass for finished and failed wakes. Only a live viewer's
+`SetFront` can acknowledge a task, on a front-task change. The acknowledgement
+runs on a blocking worker. This slice needs no desktop notification sender or
+additional timer. Detached viewer expiry is checked on access and observation
+changes.
+
+**Agent review fixes.** A delegation result can establish its parent chat
+from an admitted catalog tab after an agent restart. If a commit arrives
+while the catalog is unavailable, the next Watch or commit with a good
+catalog reseeds task projections from the store. `SetFront` publishes focus
+before waiting for the executor. Session-only focus changes skip the task
+executor lock, and task acknowledgements recheck focus once they have it.
+Focused coverage exercises reducer transitions, viewer replacement and
+scope resets, the 16-viewer cap, overflowing streams, device revocation,
+the live PTY spawn paths, and a parked terminal's committed wake.
+
+All 27 Attention tests passed with temporary files under `/tmp`.
+The default and Excalidraw root suites, formatting, build, and both Clippy
+feature sets exited 0. Earlier full-suite attempts hit failures in legacy
+ACP adoption and Repo feed deadlines. The affected tests passed in
+isolation, and the starting commit reproduced the Repo feed reconnect
+deadline failure under its agent library suite.
+
+At 70 panes and a 10,000-event chat, output text does no attention reduction.
+A relevant chat event updates one session, and only changed wire state
+publishes a session delta. A changed notifier input evaluates the full set of
+authorized targets per viewer (around 100 targets × up to three ordinary
+viewers). None of that work redraws a pane in this slice.
+
+**Laptop measurement.** `title_tracker_bench` passed on a MacBook Pro with
+Apple M5 Max using the Stage 4 70-stream, 256 MiB PTY harness. The samples
+interleaved tracking off and on, with one warm-up and five measured pairs per
+route. Throughput and frame latency are medians of the five runs.
+
+| Route | Throughput off / on | On relative to off | Frame p95 off / on | Added p95 |
+|---|---:|---:|---:|---:|
+| Direct | 38.78 / 39.31 MiB/s | 101.37% | 1.252 / 1.196 ms | −0.056 ms |
+| Relay | 37.87 / 37.81 MiB/s | 99.86% | 1.483 / 1.512 ms | +0.029 ms |
+
+The mini gate and laptop-to-mini run remain part of cutover verification.
+
+**Review throughput reruns (12-25).** The revised branch measured 33.74 and
+33.71 MiB/s with title tracking on over the relay. The starting commit
+`bcb49892` measured 33.30 and 33.95 MiB/s in the same native test environment.
+All four runs passed the p95 latency limit and missed the 98% relay
+throughput ratio. The revised branch measured 95.94% and 96.08%, compared
+with 86.61% and 97.77% for the starting commit. The absolute relay throughput
+with tracking on stayed within the range measured on the starting commit.
+On a later run with lower host load, direct and relayed throughput reached
+43.34 and 39.33 MiB/s with tracking on. That run added 0.032 and 0.007 ms
+to p95 latency and exited 101 at 97.95% direct and 97.92% relay against the
+98% ratio.
+
+**Desktop cutover checks.** `laptop_notified_for_hidden_mini_workspace` including
+the older-host fallback, the presentation half of `mute_is_per_client`,
+`hidden_chat_no_attention_ingest`, `notification_presenter_never_requests_at_notice`,
+`gpui_attention_guard`, and the standing
+`idle_redraw_tests::big_workspace_attention_pulse_budget`. Run
+`bundle_banner_while_frontmost`, `bundle_authorization_at_launch`,
+`bundle_denied_state_visible`, and `bundle_authorization_survives_two_installs`
+on the signed gate bundle.
+
+### 5.5 Slice 2 relay and laptop fixture record (12-25)
 
 - The local agent relays Repo reads and advisory demand to the owning host
   with the shared bearer. Worktree actions remain local. The relay test uses
@@ -1294,6 +1378,7 @@ runs. The earlier full-suite timeout followed a completed fixture turn and
 was treated as load-sensitive. A separate earlier run failed catalog
 activation because the sandbox denied `/bin/ps`.
 
+||||||| a433c327
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else
