@@ -142,6 +142,9 @@ fn iced_send_dims_for_pending_requests_and_queues_mid_turn(cx: &mut TestAppConte
         });
         draw(cx);
         let bounds = cx.debug_bounds("composer-send").unwrap();
+        let input = cx.debug_bounds("composer-input").unwrap();
+        assert!(bounds.left() >= input.left() && bounds.right() <= input.right());
+        assert!(bounds.top() >= input.top() && bounds.bottom() <= input.bottom());
         let color: gpui::Background = rgb(ChatAppearance::default().palette().accent)
             .opacity(opacity)
             .into();
@@ -667,6 +670,9 @@ fn tru274_item4_stop_dims_and_only_dispatches_while_running(cx: &mut TestAppCont
         });
         draw(cx);
         let bounds = cx.debug_bounds("composer-stop").unwrap();
+        let input = cx.debug_bounds("composer-input").unwrap();
+        assert!(bounds.left() >= input.left() && bounds.right() <= input.right());
+        assert!(bounds.top() >= input.top() && bounds.bottom() <= input.bottom());
         let color: gpui::Background = rgb(ChatAppearance::default().palette().err)
             .opacity(opacity)
             .into();
@@ -718,7 +724,10 @@ fn tru274_input_border_follows_iced_focus(cx: &mut TestAppContext) {
         });
         draw(cx);
         let input = cx.debug_bounds("composer-input").unwrap();
-        assert!(input.size.height >= px(56.));
+        assert!(
+            input.size.height >= px(50.) && input.size.height < px(65.),
+            "empty composer bounds: {input:?}"
+        );
         let palette = ChatAppearance::default().palette();
         let expected: gpui::Hsla = rgb(if focused {
             palette.accent
@@ -737,5 +746,20 @@ fn tru274_input_border_follows_iced_focus(cx: &mut TestAppContext) {
             })
         });
         assert!(painted, "Iced input border with focused={focused}");
+    }
+    let empty_height = cx.debug_bounds("composer-input").unwrap().size.height;
+    chat.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |input, cx| {
+            input.set_value("line\n".repeat(80), window, cx)
+        });
+    });
+    draw(cx);
+    let input = cx.debug_bounds("composer-input").unwrap();
+    assert!(input.size.height > empty_height);
+    assert!(input.size.height <= px(200.));
+    for selector in ["composer-send", "composer-stop"] {
+        let button = cx.debug_bounds(selector).unwrap();
+        assert!(button.left() >= input.left() && button.right() <= input.right());
+        assert!(button.top() >= input.top() && button.bottom() <= input.bottom());
     }
 }

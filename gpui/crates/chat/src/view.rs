@@ -184,6 +184,7 @@ pub struct ChatView {
     slash_scroll: gpui::ScrollHandle,
     roster: Vec<roster::RosterEntry>,
     roster_clocks: HashMap<String, Entity<roster::Clock>>,
+    roster_open: bool,
     transcript_surface: Entity<TranscriptSurface>,
     visual_placements: visual::VisualPlacements,
     external_runs: std::collections::BTreeMap<String, gitterm_core::chat::external::RunView>,
@@ -282,7 +283,7 @@ impl ChatView {
         )];
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(2, 8)
+                .auto_grow(1, 8)
                 .submit_on_enter(true)
                 .placeholder(crate::composer::ComposerState::default().placeholder(false))
         });
@@ -370,6 +371,7 @@ impl ChatView {
             slash_scroll: gpui::ScrollHandle::new(),
             roster: vec![],
             roster_clocks: HashMap::new(),
+            roster_open: false,
             transcript_surface,
             visual_placements: Default::default(),
             external_runs: Default::default(),
@@ -496,6 +498,10 @@ impl ChatView {
             return;
         }
         self.roster = rows;
+        if roster::visible_counts(&self.roster, &self.roster_hidden).total() == 0 {
+            self.roster_open = false;
+            self.roster_clocks.clear();
+        }
         self.refresh_external_roster();
         self.sync_activity_tick(cx);
         Self::notify_transcript(cx);
@@ -564,14 +570,69 @@ impl ChatView {
         }
         match &outcome {
             roster::RosterOutcome::Dismiss { id } => {
-                self.roster_hidden.insert(id.clone());
-                self.sync_activity_tick(cx);
+                self.dismiss_roster_row(id);
+                self.finish_roster_dismissal(cx);
             }
             roster::RosterOutcome::Open { id } => self.reveal_roster(id, window, cx),
             _ => unreachable!(),
         }
         cx.emit(outcome);
         Self::notify_transcript(cx);
+    }
+
+    fn dismiss_roster_row(&mut self, id: &str) {
+        self.roster_hidden.insert(id.to_owned());
+    }
+
+    fn finish_roster_dismissal(&mut self, cx: &mut Context<Self>) {
+        if roster::visible_counts(&self.roster, &self.roster_hidden).total() == 0 {
+            self.roster_open = false;
+            self.roster_clocks.clear();
+        }
+        self.sync_activity_tick(cx);
+    }
+
+    pub(crate) fn toggle_roster(&mut self, cx: &mut Context<Self>) {
+        self.roster_open = !self.roster_open;
+        if !self.roster_open {
+            self.roster_clocks.clear();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn hide_finished_roster(&mut self, cx: &mut Context<Self>) {
+        let parents_with_live_children: HashSet<_> = self
+            .roster
+            .iter()
+            .filter(|child| child.state != roster::WorkerState::Done)
+            .filter_map(|child| roster::exec_parent(&child.id))
+            .collect();
+        let ids: Vec<_> = self
+            .roster
+            .iter()
+            .filter(|row| {
+                row.state == roster::WorkerState::Done
+                    && !self.roster_hidden.contains(&row.id)
+                    && roster::exec_parent(&row.id)
+                        .is_none_or(|parent| !self.roster_hidden.contains(parent))
+                    && !parents_with_live_children.contains(row.id.as_str())
+            })
+            .map(|row| row.id.clone())
+            .collect();
+        let mut outcomes = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.roster.iter().any(|row| row.id == id) && !self.roster_hidden.contains(&id) {
+                self.dismiss_roster_row(&id);
+                outcomes.push(roster::RosterOutcome::Dismiss { id });
+            }
+        }
+        if !outcomes.is_empty() {
+            for outcome in outcomes {
+                cx.emit(outcome);
+            }
+            self.finish_roster_dismissal(cx);
+            Self::notify_transcript(cx);
+        }
     }
 
     /// Iced's `__reviewNote`: a warning note in the transcript saying why an
@@ -2150,6 +2211,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
         let palette = self.appearance.palette();
+        let roster_counts = roster::visible_counts(&self.roster, &self.roster_hidden);
         // `set_read_only` has no window; the placeholder follows it here.
         let placeholder = self
             .composer_state
@@ -2374,18 +2436,52 @@ impl Render for ChatView {
                     .mx_auto()
                     .px(px(8.))
                     .pt(px(6.))
-                    .pb(px(8.))
+                    // The one-row composer removes 20px; hold the transcript viewport steady.
+                    .pb(px(28.))
+                    .relative()
                     .bg(rgb(palette.footer))
                     .border_1()
                     .border_color(rgb(palette.border))
                     .rounded(px(10.))
+                    .children((self.roster_open && roster_counts.total() > 0).then(|| {
+                        div()
+                            .absolute()
+                            .bottom(gpui::relative(1.))
+                            .mb(px(6.))
+                            .left_0()
+                            .right_0()
+                            .child(roster::render(
+                                &self.roster,
+                                &self.roster_hidden,
+                                crate::composer::now_ms(),
+                                self.appearance,
+                                window.bounds().size.height * 0.45,
+                                &mut self.roster_clocks,
+                                cx,
+                            ))
+                    }))
                     .child(self.render_imported_offer(cx))
                     // Iced shows no activity until a turn runs, and a
                     // read-only chat never runs one: no `Ready` there.
                     .children(
-                        self.composer_state
-                            .activity_visible()
-                            .then(|| self.composer_state.render_activity(self.appearance)),
+                        (self.composer_state.activity_visible() || roster_counts.total() > 0).then(
+                            || {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .w_full()
+                                    .children(self.composer_state.activity_visible().then(|| {
+                                        self.composer_state.render_activity(self.appearance)
+                                    }))
+                                    .children(roster::render_summary(
+                                        roster_counts,
+                                        self.roster_open,
+                                        self.appearance,
+                                        cx,
+                                    ))
+                            },
+                        ),
                     )
                     .child(self.pending_panel(window, cx))
                     // Iced's `#read-only-note`, above the composer.
@@ -2433,14 +2529,6 @@ impl Render for ChatView {
                         &self.slash_scroll,
                         self.appearance,
                         window,
-                        cx,
-                    ))
-                    .child(roster::render(
-                        &self.roster,
-                        &self.roster_hidden,
-                        crate::composer::now_ms(),
-                        self.appearance,
-                        &mut self.roster_clocks,
                         cx,
                     )),
             );

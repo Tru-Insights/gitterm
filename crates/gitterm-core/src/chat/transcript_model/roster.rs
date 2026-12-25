@@ -43,6 +43,58 @@ pub struct RosterRow {
     pub state: WorkerState,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RosterCounts {
+    pub waiting: usize,
+    pub blocked: usize,
+    pub failed: usize,
+    pub running: usize,
+    pub queued: usize,
+    pub done: usize,
+}
+
+impl RosterCounts {
+    pub fn total(self) -> usize {
+        self.waiting + self.blocked + self.failed + self.running + self.queued + self.done
+    }
+
+    pub fn summary_state(self) -> Option<WorkerState> {
+        if self.waiting + self.blocked > 0 {
+            Some(WorkerState::Waiting)
+        } else if self.failed > 0 {
+            Some(WorkerState::Failed)
+        } else if self.running + self.queued > 0 {
+            Some(WorkerState::Running)
+        } else if self.done > 0 {
+            Some(WorkerState::Done)
+        } else {
+            None
+        }
+    }
+}
+
+/// Count exactly the rows that the visible roster list would render.
+pub fn visible_counts(
+    input: &[RosterEntry],
+    hidden: &std::collections::HashSet<String>,
+) -> RosterCounts {
+    let mut counts = RosterCounts::default();
+    for row in input.iter().filter(|row| {
+        !hidden.contains(&row.id)
+            && exec_parent(&row.id).is_none_or(|parent| !hidden.contains(parent))
+    }) {
+        match row.state {
+            WorkerState::Waiting => counts.waiting += 1,
+            WorkerState::Blocked => counts.blocked += 1,
+            WorkerState::Failed => counts.failed += 1,
+            WorkerState::Running => counts.running += 1,
+            WorkerState::Queued => counts.queued += 1,
+            WorkerState::Done => counts.done += 1,
+        }
+    }
+    counts
+}
+
 /// Preserve host-only order; merge chat-owned rows like Iced: live, then newest.
 pub fn rows(input: &[RosterEntry], now_ms: u64) -> Vec<RosterRow> {
     let mut ordered: Vec<_> = input.iter().collect();
@@ -167,6 +219,76 @@ mod tests {
         for done in [WorkerState::Blocked, WorkerState::Done, WorkerState::Failed] {
             assert!(shows_dismiss(done), "{done:?}");
         }
+    }
+    #[test]
+    fn visible_counts_match_roster_visibility_and_state_order_fields() {
+        let entry = |id: &str, state| RosterEntry {
+            id: id.into(),
+            name: id.into(),
+            model: String::new(),
+            checkout: String::new(),
+            activity: String::new(),
+            state,
+            started_at_ms: None,
+            ended_at_ms: None,
+            duration_ms: None,
+            tokens: None,
+            sequence: 0,
+        };
+        let input = [
+            entry("waiting", WorkerState::Waiting),
+            entry("blocked", WorkerState::Blocked),
+            entry("failed", WorkerState::Failed),
+            entry("running", WorkerState::Running),
+            entry("queued", WorkerState::Queued),
+            entry("done", WorkerState::Done),
+            entry("cx:parent:child", WorkerState::Done),
+            entry("cx:parent", WorkerState::Done),
+        ];
+        let hidden = ["done".to_owned()].into_iter().collect();
+        assert_eq!(
+            visible_counts(&input, &hidden),
+            RosterCounts {
+                waiting: 1,
+                blocked: 1,
+                failed: 1,
+                running: 1,
+                queued: 1,
+                done: 2,
+            }
+        );
+        let counts = visible_counts(&input, &hidden);
+        assert_eq!(counts.summary_state(), Some(WorkerState::Waiting));
+        assert_eq!(
+            RosterCounts {
+                failed: 1,
+                running: 1,
+                queued: 1,
+                done: 1,
+                ..Default::default()
+            }
+            .summary_state(),
+            Some(WorkerState::Failed)
+        );
+        assert_eq!(
+            RosterCounts {
+                running: 1,
+                queued: 1,
+                done: 1,
+                ..Default::default()
+            }
+            .summary_state(),
+            Some(WorkerState::Running)
+        );
+        assert_eq!(
+            RosterCounts {
+                done: 1,
+                ..Default::default()
+            }
+            .summary_state(),
+            Some(WorkerState::Done)
+        );
+        assert_eq!(visible_counts(&[], &hidden).total(), 0);
     }
     #[test]
     fn subagents_merge_with_delegations_by_live_then_start_or_appearance() {

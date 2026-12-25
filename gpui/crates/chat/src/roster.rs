@@ -1,11 +1,81 @@
 pub use gitterm_core::chat::transcript_model::model::roster::*;
 
 #[cfg(target_os = "macos")]
+pub(crate) fn render_summary(
+    counts: RosterCounts,
+    open: bool,
+    appearance: crate::ChatAppearance,
+    cx: &mut gpui::Context<crate::ChatView>,
+) -> Option<impl gpui::IntoElement> {
+    use gpui::{InteractiveElement, ParentElement, Styled, div, px, rgb};
+    use gpui_component::button::Button;
+    if counts.total() == 0 {
+        return None;
+    }
+    let palette = appearance.palette();
+    let color = match counts.summary_state() {
+        Some(WorkerState::Waiting | WorkerState::Blocked) => palette.warn,
+        Some(WorkerState::Failed) => palette.err,
+        Some(WorkerState::Running | WorkerState::Queued) => palette.accent,
+        Some(WorkerState::Done) | None => palette.result,
+    };
+    let mut parts = Vec::new();
+    for (count, label) in [
+        (counts.waiting, "waiting"),
+        (counts.blocked, "blocked"),
+        (counts.failed, "failed"),
+        (counts.running, "running"),
+        (counts.queued, "queued"),
+        (counts.done, "done"),
+    ] {
+        if count > 0 {
+            parts.push(format!("{count} {label}"));
+        }
+    }
+    let label = parts.join(" · ");
+    Some(
+        Button::new("chat-roster-toggle")
+            .debug_selector(|| "chat-roster-toggle".into())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .id("chat-roster-summary-dot")
+                            .debug_selector(|| "chat-roster-summary-dot".into())
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(rgb(color)),
+                    )
+                    .child(label),
+            )
+            .accessibility_label(if open {
+                "Hide agent list"
+            } else {
+                "Show agent list"
+            })
+            .text_size(px(appearance.size(11.5)))
+            .px(px(7.))
+            .py(px(2.))
+            .h_auto()
+            .bg(gpui::rgba(0))
+            .border_1()
+            .border_color(rgb(color))
+            .text_color(rgb(color))
+            .flex_none()
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_roster(cx))),
+    )
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn render(
     input: &[RosterEntry],
     hidden: &std::collections::HashSet<String>,
     now_ms: u64,
     appearance: crate::ChatAppearance,
+    max_height: gpui::Pixels,
     clocks: &mut std::collections::HashMap<String, gpui::Entity<Clock>>,
     cx: &mut gpui::Context<crate::ChatView>,
 ) -> impl gpui::IntoElement {
@@ -22,10 +92,12 @@ pub(crate) fn render(
                 && exec_parent(&row.id).is_none_or(|parent| !hidden.contains(parent))
         })
         .collect();
-    clocks.retain(|id, _| rows.iter().any(|row| &row.id == id));
+    let visible_ids: std::collections::HashSet<_> =
+        rows.iter().map(|row| row.id.as_str()).collect();
+    clocks.retain(|id, _| visible_ids.contains(id.as_str()));
     for row in input
         .iter()
-        .filter(|entry| rows.iter().any(|row| row.id == entry.id))
+        .filter(|entry| visible_ids.contains(entry.id.as_str()))
     {
         if let Some(clock) = clocks.get(&row.id) {
             clock.update(cx, |clock, cx| clock.set(row.clone(), cx));
@@ -33,9 +105,21 @@ pub(crate) fn render(
             clocks.insert(row.id.clone(), cx.new(|cx| Clock::new(row.clone(), cx)));
         }
     }
+    let parents_with_live_children: std::collections::HashSet<_> = input
+        .iter()
+        .filter(|child| child.state != WorkerState::Done)
+        .filter_map(|child| exec_parent(&child.id))
+        .collect();
+    let hide_finished = input.iter().any(|row| {
+        row.state == WorkerState::Done
+            && !hidden.contains(&row.id)
+            && exec_parent(&row.id).is_none_or(|parent| !hidden.contains(parent))
+            && !parents_with_live_children.contains(row.id.as_str())
+    });
     div()
         .id("chat-roster")
-        .max_h(px(98.))
+        .debug_selector(|| "chat-roster".into())
+        .max_h(max_height)
         .overflow_y_scroll()
         .flex()
         .flex_col()
@@ -43,6 +127,10 @@ pub(crate) fn render(
         .font_family("Menlo")
         .text_size(px(appearance.size(12.)))
         .text_color(rgb(palette.muted))
+        .bg(rgb(palette.alt))
+        .border_1()
+        .border_color(rgb(palette.strong))
+        .rounded(px(8.))
         .children((!rows.is_empty()).then(|| {
             div()
                 .flex()
@@ -53,6 +141,28 @@ pub(crate) fn render(
                 .pt(px(4.))
                 .px(px(6.))
                 .pb(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(4.))
+                        .py(px(3.))
+                        .text_color(rgb(palette.fg))
+                        .child("Agents")
+                        .children(hide_finished.then(|| {
+                            Button::new("roster-hide-finished")
+                                .debug_selector(|| "roster-hide-finished".into())
+                                .label("Hide finished")
+                                .accessibility_label("Hide finished agent rows")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .h_auto()
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.hide_finished_roster(cx)),
+                                )
+                        })),
+                )
                 .children(rows.into_iter().map(|row| {
                     let id = row.id.clone();
                     let dismiss_id = row.id.clone();

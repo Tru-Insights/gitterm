@@ -215,7 +215,7 @@ impl ReviewComposer {
             .absolute()
             .bottom(gpui::relative(1.))
             .left_0()
-            .mb(px(6.))
+            .mb(px(58.))
             .w(px(340.))
             .max_h(px(600.))
             .overflow_y_scroll()
