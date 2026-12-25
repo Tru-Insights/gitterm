@@ -1281,7 +1281,20 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !state.accepts_stream(source, &source.target) {
+        self.present_all(source, state, vec![update], window, cx);
+    }
+    /// Apply queued updates in order. `state` is the state after the last one.
+    /// A chat that worked while hidden can queue hundreds, so work that covers
+    /// the whole conversation runs once for all of them.
+    pub fn present_all(
+        &mut self,
+        source: &gitterm_core::chat::state::RuntimeStamp,
+        state: &gitterm_core::chat::state::State,
+        updates: Vec<Update>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if updates.is_empty() || !state.accepts_stream(source, &source.target) {
             return;
         }
         if self
@@ -1304,24 +1317,72 @@ impl ChatView {
             }
         }
         self.projection_runtime = Some(source.clone());
-        self.composer_state.project(state, update.event.as_ref());
-        match &update.presentation {
-            Some(Presentation::Replay) => self.composer_state.activity_replayed = true,
-            Some(Presentation::Append(events))
-                if events.iter().any(|event| {
-                    matches!(
-                        event,
-                        gitterm_core::chat::state::AgentEvent::Harness(
-                            HarnessEvent::TurnStarted { .. }
-                        )
-                    )
-                }) =>
+        let mut following = None;
+        let last = updates.len() - 1;
+        for (index, update) in updates.into_iter().enumerate() {
+            // Every update sees the same state, so projecting it again changes
+            // nothing but two things: an effect can close the picker, and the
+            // projection after the one that ends a pre-start pick drops it.
+            if index == 0
+                || index == last
+                || update.event.as_ref().is_some_and(|effects| {
+                    !effects.notices.is_empty() || effects.settings_changed.is_some()
+                })
             {
-                self.composer_state.activity_replayed = false
+                self.composer_state.project(state, update.event.as_ref());
+                self.project_remote_checkout();
             }
-            _ => {}
+            match &update.presentation {
+                Some(Presentation::Replay) => self.composer_state.activity_replayed = true,
+                Some(Presentation::Append(events))
+                    if events.iter().any(|event| {
+                        matches!(
+                            event,
+                            gitterm_core::chat::state::AgentEvent::Harness(
+                                HarnessEvent::TurnStarted { .. }
+                            )
+                        )
+                    }) =>
+                {
+                    self.composer_state.activity_replayed = false
+                }
+                _ => {}
+            }
+            // A request the state no longer holds resolves as soon as its row
+            // exists: turn ends and receipts later in the queue read that.
+            let mut requests = index == 0;
+            match update.presentation {
+                Some(Presentation::Replay) => {
+                    self.present_replay(source, state, cx);
+                    following = None;
+                    requests = true;
+                }
+                Some(Presentation::Append(events)) => {
+                    for event in events {
+                        let was_following = self.scroller.read(cx).is_following_tail();
+                        let count = self.model.rows.len();
+                        let changed = self.model.apply_agent(&event);
+                        requests |= changed
+                            .iter()
+                            .copied()
+                            .chain(count..self.model.rows.len())
+                            .chain(self.model.insertions.iter().flat_map(|insertion| {
+                                insertion.index..insertion.index + insertion.count
+                            }))
+                            .any(|row| self.model.rows[row].request.is_some());
+                        self.apply_rows(count, was_following, changed, cx);
+                        following = Some(was_following);
+                    }
+                }
+                None => {}
+            }
+            if requests {
+                self.sync_requests(source, state, cx);
+            }
+            for receipt in update.receipts {
+                self.update_receipt(receipt, window, cx);
+            }
         }
-        self.project_remote_checkout();
         self.shadow = (!self.composer_state.commands_ready).then(|| {
             let mut shadow = gitterm_core::chat::state::State::default();
             shadow.conversation = state.conversation.clone();
@@ -1331,66 +1392,77 @@ impl ChatView {
             shadow
         });
         self.schedule_prestart(cx);
-        self.sync_activity_tick(cx);
-        match update.presentation {
-            Some(Presentation::Replay) => {
-                self.derived = derived::Cache::default();
-                self.model = ChatModel::from_timed_conversation(
-                    &state.conversation,
-                    &state.history_source_times,
-                    self.composer_state.backend,
-                );
-                for row in &mut self.model.rows {
-                    if let Some(request) = &mut row.request
-                        && !request.resolved
-                    {
-                        request.identity =
-                            state.request_identity(source, &request.owner, &request.id);
-                        request.resolved = request.identity.is_none();
-                    }
-                }
-                // Row IDs are positional after prepend; never reuse a card under a new request.
-                let old_cards = std::mem::take(&mut self.cards);
-                for row in &self.model.rows {
-                    if row.request.is_some()
-                        && let Some(card) = old_cards
-                            .values()
-                            .find(|card| card.read(cx).matches_request(row))
-                    {
-                        card.update(cx, |card, cx| {
-                            card.sync(row.clone(), self.read_only_reason.is_some(), cx)
-                        });
-                        self.cards.insert(row.id, card.clone());
-                    }
-                }
-                self.row_views = vec![None; self.model.rows.len()];
-                self.recent_rows.clear();
-                self.folded.clear();
-                self.retained_edit_expansion.clear();
-                self.retained_finding_selection.clear();
-                self.folded_turns.clear();
-                self.open_runs.clear();
-                self.open_work.clear();
-                self.open_subs.clear();
-                self.completed_seen = self.model.completed_turns.len();
-                self.open_folds_for_attention();
-                self.history_start = self.derived.get(&self.model).initial_start();
-                self.scroller
-                    .update(cx, |scroller, cx| scroller.reset(self.model.rows.len(), cx));
-                self.reset_find(cx);
-            }
-            Some(Presentation::Append(events)) => {
-                for event in events {
-                    let following = self.scroller.read(cx).is_following_tail();
-                    let count = self.model.rows.len();
-                    let changed = self.model.apply_agent(&event);
-                    self.refresh_rows(count, following, changed, cx);
-                }
-            }
-            None => {}
+        if let Some(following) = following {
+            self.settle_rows(following, cx);
+        } else {
+            self.refresh_external_roster();
+            self.sync_activity_tick(cx);
         }
-        self.refresh_external_roster();
-        self.sync_activity_tick(cx);
+        // Create the first card even before the transcript has ever been measured.
+        self.pending_panel(window, cx);
+        self.turn_running = matches!(
+            state.state,
+            gitterm_core::chat::types::AgentSessionState::Streaming
+        );
+        self.sync_queued(cx);
+        Self::notify_transcript(cx);
+    }
+    fn present_replay(
+        &mut self,
+        source: &gitterm_core::chat::state::RuntimeStamp,
+        state: &gitterm_core::chat::state::State,
+        cx: &mut Context<Self>,
+    ) {
+        self.derived = derived::Cache::default();
+        self.model = ChatModel::from_timed_conversation(
+            &state.conversation,
+            &state.history_source_times,
+            self.composer_state.backend,
+        );
+        for row in &mut self.model.rows {
+            if let Some(request) = &mut row.request
+                && !request.resolved
+            {
+                request.identity = state.request_identity(source, &request.owner, &request.id);
+                request.resolved = request.identity.is_none();
+            }
+        }
+        // Row IDs are positional after prepend; never reuse a card under a new request.
+        let old_cards = std::mem::take(&mut self.cards);
+        for row in &self.model.rows {
+            if row.request.is_some()
+                && let Some(card) = old_cards
+                    .values()
+                    .find(|card| card.read(cx).matches_request(row))
+            {
+                card.update(cx, |card, cx| {
+                    card.sync(row.clone(), self.read_only_reason.is_some(), cx)
+                });
+                self.cards.insert(row.id, card.clone());
+            }
+        }
+        self.row_views = vec![None; self.model.rows.len()];
+        self.recent_rows.clear();
+        self.folded.clear();
+        self.retained_edit_expansion.clear();
+        self.retained_finding_selection.clear();
+        self.folded_turns.clear();
+        self.open_runs.clear();
+        self.open_work.clear();
+        self.open_subs.clear();
+        self.completed_seen = self.model.completed_turns.len();
+        self.open_folds_for_attention();
+        self.history_start = self.derived.get(&self.model).initial_start();
+        self.scroller
+            .update(cx, |scroller, cx| scroller.reset(self.model.rows.len(), cx));
+        self.reset_find(cx);
+    }
+    fn sync_requests(
+        &mut self,
+        source: &gitterm_core::chat::state::RuntimeStamp,
+        state: &gitterm_core::chat::state::State,
+        cx: &mut Context<Self>,
+    ) {
         let mut requests_changed = false;
         for row in &mut self.model.rows {
             if let Some(request) = &mut row.request
@@ -1409,17 +1481,6 @@ impl ChatView {
         if requests_changed {
             self.derived.invalidate();
         }
-        // Create the first card even before the transcript has ever been measured.
-        self.pending_panel(window, cx);
-        for receipt in update.receipts {
-            self.update_receipt(receipt, window, cx);
-        }
-        self.turn_running = matches!(
-            state.state,
-            gitterm_core::chat::types::AgentSessionState::Streaming
-        );
-        self.sync_queued(cx);
-        Self::notify_transcript(cx);
     }
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         if self.read_only_reason.is_none()
@@ -1919,6 +1980,18 @@ impl ChatView {
         changed: Vec<usize>,
         cx: &mut Context<Self>,
     ) {
+        self.apply_rows(count, following, changed, cx);
+        self.settle_rows(following, cx);
+    }
+    /// What one model change needs, in proportion to the rows it touched.
+    /// The caller runs `settle_rows` after the last one.
+    fn apply_rows(
+        &mut self,
+        count: usize,
+        following: bool,
+        changed: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
         let insertions = std::mem::take(&mut self.model.insertions);
         let split_rows = std::mem::take(&mut self.model.split_rows);
         let inserted: usize = insertions.iter().map(|insertion| insertion.count).sum();
@@ -1963,8 +2036,6 @@ impl ChatView {
                 }
             }
         }
-        self.refresh_external_roster();
-        self.sync_activity_tick(cx);
         self.derived.invalidate();
         self.row_views.resize(self.model.rows.len(), None);
         // Iced opens a live thinking block (a replayed one starts closed)...
@@ -2013,11 +2084,6 @@ impl ChatView {
                 self.open_folds_around(index);
             }
         }
-        if following && !self.find_open {
-            self.trim_history(cx);
-        }
-        self.restore_history_after_fold(cx);
-        self.sync_block_gaps(cx);
         if !changed.is_empty() && !following && insertions.is_empty() {
             self.new_messages = true;
         }
@@ -2052,8 +2118,6 @@ impl ChatView {
                 view.update(cx, |view, cx| view.set_row(row, cx));
             }
         }
-        self.sync_runs(cx);
-        self.sync_queued(cx);
         if self.find_open && !self.find.query.is_empty() {
             self.find.refresh(&self.model, &changed, &split_rows);
             for index in 0..self.row_views.len() {
@@ -2061,6 +2125,19 @@ impl ChatView {
             }
         }
         self.replay_position += 1;
+    }
+    /// Whole-conversation work, once after a run of `apply_rows`.
+    /// `following` is whether the last change found the transcript at its end.
+    fn settle_rows(&mut self, following: bool, cx: &mut Context<Self>) {
+        self.refresh_external_roster();
+        self.sync_activity_tick(cx);
+        if following && !self.find_open {
+            self.trim_history(cx);
+        }
+        self.restore_history_after_fold(cx);
+        self.sync_block_gaps(cx);
+        self.sync_runs(cx);
+        self.sync_queued(cx);
         Self::notify_transcript(cx);
     }
 }
@@ -3321,6 +3398,8 @@ fn running_after(entry: &Entry, previous: bool) -> bool {
     }
 }
 
+#[cfg(test)]
+mod batch_tests;
 #[cfg(test)]
 mod fold_tests;
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Headless synthetic render regressions; never load a saved conversation.
 use super::*;
-use gpui::TestAppContext;
+use gpui::{TestAppContext, VisualTestContext};
 
 thread_local! {
     pub(crate) static TRANSCRIPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -199,6 +199,189 @@ fn running_delegation_card_duration_is_never_frozen_by_transcript_cache(cx: &mut
         assert!(
             TRANSCRIPTS.get() > before,
             "the running duration still paints at its original sampling cadence"
+        );
+    }
+}
+
+/// Baseline, run by hand: `cargo test --release -p gitterm-gpui-chat long_chat_update_cost -- --ignored --nocapture`
+#[gpui::test]
+#[ignore = "timing measurement"]
+fn long_chat_update_cost(cx: &mut TestAppContext) {
+    let (chat, cx) = tests::setup(transcript(1_700), cx);
+    tests::draw(cx);
+    let rows = chat.read_with(cx, |view, _| view.model.rows.len());
+    let views = chat.read_with(cx, |view, _| view.row_views.iter().flatten().count());
+    eprintln!("{rows} rows, {views} row views");
+    chat.update(cx, |view, cx| {
+        view.append_event(
+            HarnessEvent::TurnStarted {
+                session_id: None,
+                model: None,
+            },
+            cx,
+        );
+        view.append_event(HarnessEvent::TextDelta("start".into()), cx);
+    });
+    tests::draw(cx);
+    let time = |label: &str,
+                count: u32,
+                cx: &mut VisualTestContext,
+                run: &mut dyn FnMut(&mut ChatView, &mut Context<ChatView>)| {
+        let mut worst = Duration::ZERO;
+        let started = std::time::Instant::now();
+        for _ in 0..count {
+            let one = std::time::Instant::now();
+            chat.update(cx, |view, cx| run(view, cx));
+            worst = worst.max(one.elapsed());
+        }
+        eprintln!(
+            "{label}: {:?} each, worst {worst:?}",
+            started.elapsed() / count
+        );
+    };
+    time("text delta", 50, cx, &mut |view, cx| {
+        view.append_event(HarnessEvent::TextDelta(" more".into()), cx)
+    });
+    time("sync_card_clocks", 50, cx, &mut |view, _| {
+        view.sync_card_clocks()
+    });
+    time("refresh_external_roster", 50, cx, &mut |view, _| {
+        view.refresh_external_roster()
+    });
+    time("derive", 50, cx, &mut |view, _| {
+        view.derived.invalidate();
+        view.derived.get(&view.model);
+    });
+    time("sync_runs (derived cached)", 50, cx, &mut |view, cx| {
+        view.sync_runs(cx)
+    });
+    time("sync_block_gaps", 50, cx, &mut |view, cx| {
+        view.sync_block_gaps(cx)
+    });
+    time("sync_queued", 50, cx, &mut |view, cx| view.sync_queued(cx));
+    let before = TRANSCRIPTS.get();
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        chat.update(cx, |view, cx| {
+            view.append_event(HarnessEvent::TextDelta(" more".into()), cx)
+        });
+        tests::draw(cx);
+    }
+    eprintln!(
+        "delta + draw: {:?} each, {} transcript renders for 20",
+        started.elapsed() / 20,
+        TRANSCRIPTS.get() - before
+    );
+    let before = TRANSCRIPTS.get();
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        chat.update(cx, |view, cx| {
+            view.tick_activity(crate::composer::now_ms(), cx)
+        });
+        tests::draw(cx);
+    }
+    eprintln!(
+        "timer tick + draw: {:?} each, {} transcript renders for 20",
+        started.elapsed() / 20,
+        TRANSCRIPTS.get() - before
+    );
+}
+
+/// A chat that worked while hidden, then is shown: its queued updates.
+#[gpui::test]
+#[ignore = "timing measurement"]
+fn hidden_backlog_cost(cx: &mut TestAppContext) {
+    use crate::adapter::ChatAdapter;
+    use gitterm_core::{
+        chat::{
+            state::AgentEvent,
+            types::{AgentBackend, AgentBackendConfig},
+        },
+        session,
+    };
+    let (chat, cx) = tests::setup(vec![], cx);
+    let mut adapter = ChatAdapter::default();
+    let target = session::Target {
+        tab_id: 1,
+        session_uid: "synthetic".into(),
+        task_id: None,
+        task_session_id: None,
+    };
+    adapter.bind_session(Some("synthetic-history".into()));
+    let stamp = adapter.begin_runtime(target.clone());
+    let (ticket, _) = adapter
+        .begin_history(
+            target.clone(),
+            AgentBackendConfig::Claude {
+                model: String::new(),
+                permission_mode: None,
+                effort: None,
+            },
+        )
+        .unwrap();
+    let history = transcript(1_700)
+        .into_iter()
+        .map(|record| match record.entry {
+            Entry::Harness(event) => AgentEvent::Harness(event),
+            Entry::UserPrompt(text) => AgentEvent::user_prompt(&text),
+            _ => unreachable!(),
+        })
+        .collect();
+    let update = adapter
+        .complete_history(&ticket, &target, AgentBackend::Claude, Ok(history))
+        .unwrap()
+        .unwrap();
+    chat.update_in(cx, |view, window, cx| {
+        view.present(&stamp, adapter.state(), update, window, cx)
+    });
+    tests::draw(cx);
+    for ready in [false, true] {
+        let mut events = vec![HarnessEvent::TurnStarted {
+            session_id: None,
+            model: None,
+        }];
+        if ready {
+            events.insert(
+                0,
+                HarnessEvent::Ready {
+                    session_id: None,
+                    permission_mode: None,
+                    models: vec![],
+                    modes: vec![],
+                    commands: vec![],
+                },
+            );
+        }
+        for index in 0..100 {
+            events.push(HarnessEvent::TextDelta(format!("Step {index}")));
+            events.push(crate::model::subagent_tests::tool(
+                &format!("tool-{ready}-{index}"),
+                "Bash",
+                serde_json::json!({"command": "check"}),
+            ));
+            events.push(HarnessEvent::ItemCompleted {
+                id: format!("tool-{ready}-{index}"),
+                output: "ok".into(),
+                is_error: false,
+            });
+        }
+        let updates: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| {
+                adapter.receive(&stamp, &target, AgentEvent::Harness(event), None, |_, _| {})
+            })
+            .collect();
+        let count = updates.len() as u32;
+        let started = std::time::Instant::now();
+        chat.update_in(cx, |view, window, cx| {
+            view.present_all(&stamp, adapter.state(), updates, window, cx);
+        });
+        let applied = started.elapsed();
+        tests::draw(cx);
+        eprintln!(
+            "commands ready {ready}: {count} queued updates applied in {applied:?} ({:?} each), first draw {:?}",
+            applied / count,
+            started.elapsed() - applied
         );
     }
 }
