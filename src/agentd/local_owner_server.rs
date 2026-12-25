@@ -40,6 +40,7 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 pub struct LocalOwnerConnection {
     pub peer: SocketAddr,
     /// The Stage 4 handoffs this connection's requests name.
+    #[cfg(target_os = "macos")]
     pub stores: Arc<super::stage4::floor::SessionStores>,
 }
 
@@ -54,6 +55,7 @@ pub fn owner_proof<T>(request: &Request<T>) -> Option<OwnerProof> {
 pub struct LocalOwnerIo {
     stream: local_owner::ServerStream,
     peer: SocketAddr,
+    #[cfg(target_os = "macos")]
     stores: Arc<super::stage4::floor::SessionStores>,
     /// Resolves when a Stage 4 handoff this connection does not name
     /// activates; the connection then closes, ending all its streams.
@@ -65,17 +67,22 @@ impl LocalOwnerIo {
     fn new(
         stream: local_owner::ServerStream,
         peer: SocketAddr,
-        floor: Option<&super::stage4::floor::Stage4Floor>,
+        #[cfg(target_os = "macos")] floor: Option<&super::stage4::floor::Stage4Floor>,
         closing: tokio_util::sync::CancellationToken,
     ) -> Self {
+        #[cfg(target_os = "macos")]
         let stores = Arc::<super::stage4::floor::SessionStores>::default();
+        #[cfg(target_os = "macos")]
         let raised: Pin<Box<dyn Future<Output = ()> + Send>> = match floor {
             Some(floor) => Box::pin(floor.session_end(stores.clone())),
             None => Box::pin(std::future::pending()),
         };
+        #[cfg(not(target_os = "macos"))]
+        let raised = std::future::pending::<()>();
         Self {
             stream,
             peer,
+            #[cfg(target_os = "macos")]
             stores,
             ended: Box::pin(async move {
                 tokio::select! {
@@ -108,6 +115,7 @@ impl Connected for LocalOwnerIo {
     fn connect_info(&self) -> Self::ConnectInfo {
         LocalOwnerConnection {
             peer: self.peer,
+            #[cfg(target_os = "macos")]
             stores: self.stores.clone(),
         }
     }
@@ -168,6 +176,7 @@ pub async fn serve(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<LocalOwnerIo, std::io::Error>>(8);
     let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_PROOFS));
     let accepting = identity.clone();
+    #[cfg(target_os = "macos")]
     let session_floor = service.stage4_floor();
     let closing = tokio_util::sync::CancellationToken::new();
     let _close_connections = closing.clone().drop_guard();
@@ -185,12 +194,13 @@ pub async fn serve(
                 // Too many unfinished proofs: refuse rather than queue.
                 continue;
             };
-            let (tls, token, identity, tx, floor) = (
+            #[cfg(target_os = "macos")]
+            let floor = session_floor.clone();
+            let (tls, token, identity, tx) = (
                 tls.clone(),
                 owner_token.clone(),
                 accepting.clone(),
                 tx.clone(),
-                session_floor.clone(),
             );
             let closing = closing.clone();
             tokio::spawn(async move {
@@ -214,7 +224,13 @@ pub async fn serve(
                     };
                 match proven.admit(&installation).await {
                     Ok(stream) => {
-                        let io = LocalOwnerIo::new(stream, peer, floor.as_deref(), closing);
+                        let io = LocalOwnerIo::new(
+                            stream,
+                            peer,
+                            #[cfg(target_os = "macos")]
+                            floor.as_deref(),
+                            closing,
+                        );
                         let _ = tx.send(Ok(io)).await;
                     }
                     Err(error) => eprintln!("[agent] local owner admission of {peer}: {error}"),
@@ -230,12 +246,13 @@ pub async fn serve(
         {
             return Err(Status::permission_denied("service cannot be relayed"));
         }
-        if let Some(connection) = request.extensions().get::<LocalOwnerConnection>() {
-            connection.stores.note(request.metadata());
-            Ok(request)
-        } else {
-            Err(Status::unauthenticated("local owner proof required"))
-        }
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        let Some(connection) = request.extensions().get::<LocalOwnerConnection>() else {
+            return Err(Status::unauthenticated("local owner proof required"));
+        };
+        #[cfg(target_os = "macos")]
+        connection.stores.note(request.metadata());
+        Ok(request)
     };
     #[cfg(target_os = "macos")]
     let stage4 = service.stage4();

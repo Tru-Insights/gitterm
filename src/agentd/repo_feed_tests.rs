@@ -465,8 +465,8 @@ exec /usr/bin/git "$@"
     let mut feed = fixture
         .watch_fields(&[pb::RepoField::Status, pb::RepoField::Worktrees])
         .await;
-    let first = snapshot(event(&mut feed).await);
-    let rows = snapshot(event(&mut feed).await).worktrees.unwrap();
+    let first = snapshot(recovery_event(&mut feed).await);
+    let rows = snapshot(recovery_event(&mut feed).await).worktrees.unwrap();
     let prior = rows
         .worktrees
         .iter()
