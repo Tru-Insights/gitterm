@@ -81,7 +81,7 @@ pub(crate) fn delivery_chats(cx: &App) -> Vec<DeliveryChat> {
         .collect()
 }
 
-pub(super) fn chat_pane(tab_id: usize, cx: &App) -> Option<Entity<crate::chat::ChatPane>> {
+fn chat_pane(tab_id: usize, cx: &App) -> Option<Entity<crate::chat::ChatPane>> {
     chat_panes(cx)
         .into_iter()
         .find(|pane| pane.read(cx).target().tab_id == tab_id)

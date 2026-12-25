@@ -1,10 +1,9 @@
-//! Agent registrations are link-scoped authority; delivery reservations outlive a link.
+//! Agent registrations are link-scoped authority.
 use super::*;
 #[cfg(test)]
 use crate::local_agent::LocalAgentLink;
-use crate::local_agent::{Command, Connection, Deliver, Event};
-use gitterm_core::task_host::{DeliveryCompletion, DeliveryReceipt, Submission};
-use gitterm_core::tasks::{AgentDelivery, AgentDeliveryRecipient};
+use crate::local_agent::{Command, Connection, Event};
+use gitterm_core::tasks::AgentDeliveryRecipient;
 use std::collections::HashMap;
 
 pub(super) struct Registered {
@@ -20,12 +19,9 @@ pub(super) struct AgentHost {
     ready: bool,
     pub(super) generation: u64,
     pub(super) registrations: HashMap<String, Registered>,
-    // Retain target identity across replays, including temporarily absent chats.
+    // Recognize agent callers across replays, including temporarily absent chats.
     targets: HashMap<String, usize>,
     identities: HashMap<String, AgentDeliveryRecipient>,
-    receipts: HashMap<String, DeliveryCompletion>,
-    // A fresh draft may need durable agent registration before reserving a receipt.
-    pending_opens: HashMap<String, Submission>,
 }
 impl AgentHost {
     pub(super) fn connected(&self) -> bool {
@@ -213,20 +209,12 @@ impl TaskHostOwner {
         self.agent.commands = None;
         self.agent.binding = None;
         self.agent.registrations.clear();
-        for (_, pending) in std::mem::take(&mut self.agent.pending_opens) {
-            self.host.delivery_completed(
-                pending.tab_id,
-                pending.delivery,
-                DeliveryCompletion::Rejected,
-            );
-        }
         if cx
             .try_global::<crate::local_agent::Access>()
             .is_some_and(|access| access.0.is_some())
         {
             cx.set_global(crate::local_agent::Access(None));
         }
-        // Unknown delivery outcomes retain both UUID and core reservation.
     }
 
     fn apply_task_host_error(&mut self, cause: &str, cx: &mut Context<Self>) {
@@ -276,26 +264,13 @@ impl TaskHostOwner {
                     if self.agent.registrations.remove(&session_uid).is_some() {
                         self.host.revoke_caller(&session_uid);
                     }
-                    if let Some(pending) = self.agent.pending_opens.remove(&session_uid) {
-                        self.host.delivery_completed(
-                            pending.tab_id,
-                            pending.delivery,
-                            DeliveryCompletion::Rejected,
-                        );
-                    }
                     self.agent.send(Command::Reject {
                         session_uid,
                         reason,
                     });
                     return;
                 }
-                let next = self
-                    .agent
-                    .pending_opens
-                    .get(&session_uid)
-                    .map_or(usize::MAX - self.agent.targets.len(), |pending| {
-                        pending.tab_id
-                    });
+                let next = usize::MAX - self.agent.targets.len();
                 let tab_id = *self
                     .agent
                     .targets
@@ -346,9 +321,6 @@ impl TaskHostOwner {
                 }) && self.agent.linked()
                 {
                     self.host.issue_caller(&session_uid);
-                    if let Some(pending) = self.agent.pending_opens.remove(&session_uid) {
-                        self.submit_to_agent(&pending, cx);
-                    }
                 }
             }
             Event::DeliverToPane(_) => return,
@@ -407,13 +379,11 @@ impl TaskHostOwner {
             Event::Closed { session_uid } => {
                 self.agent.registrations.remove(&session_uid);
                 self.host.revoke_caller(&session_uid);
-                self.agent_delivery_open_failed(&session_uid);
                 crate::remote_workspaces::closed_on_host(session_uid, cx);
             }
             Event::Unregistered { session_uid } => {
                 self.agent.registrations.remove(&session_uid);
                 self.host.revoke_caller(&session_uid);
-                // A pending outcome is still unknown. Never free it on unregister.
             }
             Event::State {
                 session_uid,
@@ -440,24 +410,15 @@ impl TaskHostOwner {
                 };
                 registration.busy = busy;
             }
-            Event::DeliveryResult { id, status, detail } => {
-                if !self.agent.linked() {
-                    return;
-                }
-                let completion = match status.as_str() {
-                    "delivered" => DeliveryCompletion::Accepted,
-                    "failed" => DeliveryCompletion::Rejected,
-                    "held" => return,
-                    _ => {
-                        eprintln!("[local-agent] unknown delivery status {status}");
-                        return;
+            Event::DeliveryResult { status, detail, .. } => {
+                if self.agent.linked() {
+                    match status.as_str() {
+                        "failed" => eprintln!("[local-agent] delivery failed: {detail}"),
+                        "delivered" | "held" => {}
+                        _ => eprintln!("[local-agent] unknown delivery status {status}"),
                     }
-                };
-                if completion == DeliveryCompletion::Rejected {
-                    eprintln!("[local-agent] delivery failed: {detail}");
                 }
-                self.agent.receipts.insert(id, completion);
-                self.retry_agent_receipts();
+                return;
             }
         }
         cx.notify();
@@ -596,113 +557,9 @@ impl TaskHostOwner {
         self.agent.targets.get(uid).copied()
     }
 
-    pub(super) fn agent_recipient(&self, tab_id: usize) -> Option<AgentDeliveryRecipient> {
-        let (uid, _) = self
-            .agent
-            .targets
-            .iter()
-            .find(|(_, target)| **target == tab_id)?;
-        self.agent.identities.get(uid).cloned()
-    }
-
-    pub(crate) fn submit_to_agent(&mut self, submission: &Submission, cx: &mut App) -> bool {
-        let Some(recipient) = self.agent_recipient(submission.tab_id) else {
-            return self.register_agent_delivery_target(submission, cx);
-        };
-        match self.host.reserve_agent_delivery(submission, recipient) {
-            Ok(delivery) => self.send_agent_delivery(&delivery, cx),
-            Err(error) => {
-                eprintln!("[local-agent] reserve delivery before send: {error}");
-                self.host.delivery_completed(
-                    submission.tab_id,
-                    submission.delivery,
-                    DeliveryCompletion::Rejected,
-                );
-            }
-        }
-        true
-    }
-
-    fn register_agent_delivery_target(&mut self, submission: &Submission, cx: &mut App) -> bool {
-        let Some(pane) = delivery::chat_pane(submission.tab_id, cx) else {
-            return false;
-        };
-        let chat = pane.read(cx);
-        if !chat.is_agent_local() {
-            return false;
-        }
-        let uid = chat.target().session_uid;
-        if let Some(pending) = self.agent.pending_opens.get(&uid) {
-            if pending.delivery != submission.delivery || pending.tab_id != submission.tab_id {
-                self.host.delivery_completed(
-                    submission.tab_id,
-                    submission.delivery,
-                    DeliveryCompletion::Rejected,
-                );
-            }
-            return true;
-        }
-        let result = pane.update(cx, |pane, cx| pane.open_local_agent_for_delivery(cx));
-        match result {
-            Ok(()) => {
-                self.agent.pending_opens.insert(uid, submission.clone());
-            }
-            Err(error) => {
-                pane.update(cx, |pane, cx| {
-                    pane.show_notice(format!("Not sent: {error:#}"), cx)
-                });
-                self.host.delivery_completed(
-                    submission.tab_id,
-                    submission.delivery,
-                    DeliveryCompletion::Rejected,
-                );
-            }
-        }
-        true
-    }
-
     #[cfg(test)]
     pub(crate) fn test_agent_conversation(&self, uid: &str) -> Option<String> {
         self.agent.registrations.get(uid)?.chat.conversation.clone()
-    }
-
-    pub(crate) fn agent_delivery_open_failed(&mut self, uid: &str) {
-        if let Some(pending) = self.agent.pending_opens.remove(uid) {
-            self.host.delivery_completed(
-                pending.tab_id,
-                pending.delivery,
-                DeliveryCompletion::Rejected,
-            );
-        }
-    }
-
-    pub(super) fn send_agent_delivery(&self, delivery: &AgentDelivery, cx: &App) {
-        let uid = &delivery.recipient.session_uid;
-        if self.agent_caller(uid, cx).is_some()
-            && self.agent.identities.get(uid).is_some_and(|identity| {
-                identity.agent_chat_id == delivery.recipient.agent_chat_id
-                    && identity.workspace == delivery.recipient.workspace
-                    && identity.cwd == delivery.recipient.cwd
-                    && !matches!((&identity.claude_session_id, &delivery.recipient.claude_session_id),
-                        (Some(current), Some(reserved)) if current != reserved)
-            })
-        {
-            self.agent.send(Command::Deliver(Deliver { id: delivery.id.clone(),
-                session_uid: uid.clone(), prompt: delivery.prompt.clone() }));
-        }
-    }
-
-    pub(super) fn retry_agent_receipts(&mut self) {
-        for (id, completion) in self.agent.receipts.clone() {
-            match self.host.complete_agent_delivery(&id, completion) {
-                DeliveryReceipt::SaveFailed(error) => {
-                    eprintln!("[local-agent] save delivery receipt: {error}")
-                }
-                _ => {
-                    self.agent.receipts.remove(&id);
-                }
-            }
-        }
     }
 }
 

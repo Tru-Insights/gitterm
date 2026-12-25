@@ -216,12 +216,29 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
   `LaunchFromUi`, `ResumeTaskWorker`, `StopTask`, `CloseWorker`,
   `ArchiveTask`, `CancelTaskQueue`, `CleanupTaskWorktree`, `PublishTask`
   and `ReleaseWorkerFolder` actions. Worker attachment uses the agent’s PTY.
-  `tests/gpui_task_host_boundary.rs` checks the desktop task-host sources
-  and rejects a planted Git call. The phone host was already removed (F13).
-  Ordinary terminal setup still rechecks its authorized folders through
-  `ServiceContext::recheck_git_work_trees`. This admission check is live and
-  has no separate agent command. Live chat and worktree observations remain
-  in `task_host_progress.rs`. The deleted flush was specific to the old task store.
+  `tests/gpui_task_host_boundary.rs` scans at least eight desktop task-host
+  source files and rejects planted Git calls and local task writes. The
+  phone host was already removed (F13). Ordinary terminal setup still
+  rechecks its authorized folders through `ServiceContext::recheck_git_work_trees`.
+  This admission check is live and has no separate agent command.
+  The agent executor completes delivery receipts
+  (`crates/gitterm-core/src/task_host/exec/delivery.rs:215-273`). GPUI
+  logs a failed result once per event, and its delegation cards still send
+  actions and surface agent errors. The chat stream still shows delivered
+  messages. `tru150_delivery_results_do_not_save_or_accumulate` sends 101
+  results and checks for one failure log, zero receipt save errors, unchanged
+  store bytes, and zero task-host notifications.
+- **Task overview observations.** The agent publishes chat busy and turn-end
+  state (`src/agentd/local_host.rs:2350-2386`), and the executor observes
+  rate limits and triggers delivery on turn end
+  (`src/agentd/task_executor.rs:387-401`). It does not persist chat phase,
+  the latest chat line, chat-event activity timestamps, or worktree counts
+  to the task overview. That overview still renders stored values or its
+  lifecycle, timestamp and unchecked defaults. This matches the production
+  mirror at `7d3a5981`: the progress flush there ran only in the writable
+  host (`task_host.rs:992-1004` at that revision), whose decisions were
+  test-only (`task_host_mirror.rs:14-23` at that revision). The desktop no
+  longer collects progress snapshots that had no consumer.
 - **Stage 6 gap.** The old standalone GPUI PR scan and watcher cited by the
   inventory survive in test-only paths
   (`S/pr_live.rs:131-240,557-601,2561-2590`). Live still accepts full
@@ -286,9 +303,9 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
 **`task_host_launch_close_tests.rs`**
 
 - `closing_an_adopted_task_pane_stops_its_task`, `closing_a_task_pane_lands_on_its_sibling`, `closing_a_task_s_last_pane_lands_on_its_overview`, `closing_a_task_s_last_pane_with_no_general_pane_lands_on_the_first`.
-  Mirror `tru150_s7_worker_rows_attach_detach_and_reopen` covers the attached worker and local tab detachment. Mirror `tru274_final_worker_close_keeps_active_chat_after_live_save` retains the close selection coverage.
+  Mirror `tru150_s7_worker_rows_attach_detach_and_reopen` covers the attached worker and local tab detachment. The old automatic desktop close and its test `tru274_final_worker_close_keeps_active_chat_after_live_save` used only the retired local executor. The mirror test distinguishes local tab detachment from forwarding an explicit Stop or Close Worker.
 - `a_blocked_worker_pane_needs_the_user_until_typed_into`, `a_blocked_worker_pane_counts_in_the_workspace_bar`, `a_blocked_worker_pane_title_shows_the_needs_you_glyph`, `typing_into_a_blocked_worker_makes_it_working`.
-  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` reads worker attention from snapshots. Agent `stable_prompt_blocks_at_sixty_seconds_without_sending_input` covers the blocked transition. The old desktop PTY input and title callbacks were removed.
+  Mirror `tru150_s7_worker_rows_attach_detach_and_reopen` checks that the agent's blocked snapshot adds the dock tab's glyph and counts the worker once as Needs You in the workspace bar. A subsequent working snapshot clears both. It uses snapshot transitions, while agent `stable_prompt_blocks_at_sixty_seconds_without_sending_input` covers the blocked transition. The old desktop PTY input callback was removed.
 
 **`task_host_launch_tests.rs`**
 
@@ -352,7 +369,7 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
 - `tru274_w6a_ev53_selected_missing_worktree_records_missing`, `tru274_w6a_ev53_discovery_saves_bytes_and_draft_behind_copy`.
   The desktop delivery probe was removed. The mirror renders delivery fields from task snapshots, and agent cleanup uses the tested worktree inspection in `cleanup_inspection_refuses_dirty_unpushed_active_or_published_work`.
 - `tru274_w6a_ev267_worktree_snapshot_saves_task_change_counts`, `tru274_w6a_bg62_pty_output_saves_activity_on_tick`, `tru274_w6a_bg62_chat_notes_match_iced_phase_and_line`, `tru274_review_f5_changes_wait_for_progress_flush`, `tru274_review_f6_grid_edits_do_not_stamp_task_activity`.
-  The desktop progress flush and local task writes were removed. The agent owns persisted activity and the mirror displays snapshot updates.
+  These tests covered the old desktop progress flush and local task writes. The production mirror displayed saved values at `7d3a5981` and continues to display agent snapshots. The agent does not populate those chat observations.
 - `tru274_w6a_bg56_startup_prunes_and_saves_phantom_claude_refs`.
   The desktop no longer reconciles or prunes tasks at startup. Agent `restart_reconciles_dead_workers_and_retains_recorded_reports` covers startup reconciliation.
 - `tru274_w6a_bg65_task_update_refreshes_roster_before_periodic_poll`.
@@ -403,17 +420,24 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
 **`task_panel_live_tests.rs`**
 
 - `task_panel_live_stop_waits_and_preserves_new_session`, `task_panel_live_stop_all_sessions_and_cancel_queue`, `task_panel_live_publish_allows_stop_and_cancel`.
-  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` and `tru150_s7_worker_rows_attach_detach_and_reopen` cover the corresponding commands and agent snapshots. Agent `queue_obeys_slots_preserves_fifo_and_rechecks_plan_limits` and `executor_launch_completion_distinguishes_queued_and_failed`.
+  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` asserts Stop,
+  Cancel Queue, Push Branch and Open Draft PR payloads. Mirror
+  `tru150_s7_worker_rows_attach_detach_and_reopen` asserts the panel forwards
+  Stop and Close Worker. These tests cover forwarding. The retired tests also
+  covered the local executor's stop timing and concurrent panel actions.
 - `task_panel_live_launch_keeps_duplicate_preset_index`.
-  Agent `queue_promotion_preserves_the_recorded_preset_index_with_duplicate_names`. Mirror launch sends the selected preset name through the existing contract.
+  Mirror `task_panel_launch_sends_the_chosen_preset_name` checks that the selected index resolves to its configured name in `LaunchFromUi`. As before, the app sends only the name, so duplicate names are indistinguishable on this route. Agent `queue_promotion_preserves_the_recorded_preset_index_with_duplicate_names` covers an index already recorded by the agent.
 - `task_panel_live_form_uses_form_authority_and_prepares_worktree`.
   Mirror `task_panel_form_creates_through_the_agent` checks form authority and payload. Agent `executor_create_and_read_match_prepared_store` and `rpc_create_read_persists_and_watch_revisions_advance`.
 - `task_panel_live_start_continue_and_resume_use_host_terminal`.
-  Mirror `tru150_s7_worker_rows_attach_detach_and_reopen` covers the attached worker and local tab detachment. Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` and `tru150_s7_worker_rows_attach_detach_and_reopen` cover the corresponding commands and agent snapshots.
+  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` asserts
+  `LaunchFromUi`. Mirror `tru150_s7_worker_rows_attach_detach_and_reopen`
+  checks resume from the agent's returned terminal, worker attachment and
+  local tab detachment.
 - `task_panel_live_archives_every_workspace_match`.
   Mirror `task_panel_bulk_archive_sends_each_matching_task_to_the_agent`.
 - `task_panel_live_delete_inspection_guards_remove_and_clear`.
-  Mirror `tru150_s6_mirror_hello_tools_actions_watch_and_reseed` and `tru150_s7_worker_rows_attach_detach_and_reopen` cover the corresponding commands and agent snapshots. Core `cleanup_inspection_refuses_dirty_unpushed_active_or_published_work` covers local inspection behind the agent command.
+  Mirror `task_panel_delete_modal_sends_only_safe_cleanup` uses the real delete modal. Dirty and unpushed checkouts send no action, clean sends `remove_checkout: true`, and missing sends `remove_checkout: false` to clear the record. Core `cleanup_inspection_refuses_dirty_unpushed_active_or_published_work` covers agent-side cleanup checks.
 - `task_panel_live_review_lands_in_task_session_with_git_changes`.
   Mirror `review_task_changes_uses_the_agent_launch_when_a_task_has_no_open_tab` covers the Review command and sidebar selection.
 

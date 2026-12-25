@@ -198,3 +198,178 @@ fn review_task_changes_uses_the_agent_launch_when_a_task_has_no_open_tab(cx: &mu
     });
     host.update(cx, |host, cx| host.quit(cx));
 }
+
+#[gpui::test]
+fn task_panel_delete_modal_sends_only_safe_cleanup(cx: &mut TestAppContext) {
+    if child("task_panel_delete_modal_sends_only_safe_cleanup") {
+        return;
+    }
+    use gitterm_core::remote::client::CleanupTaskWorktreeAction;
+    use gitterm_core::tasks::{CleanupInspection, WorkspaceLocationIdentity};
+
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let (fixture, git_fixture) = fixture();
+    let repo = &git_fixture.repo;
+    golive10_workspace(&fixture, repo, json!([]), json!([]));
+    let base = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let checkout = |id: &str| git_fixture.root.join(id);
+    let mut records = Vec::new();
+    for id in ["dirty", "unpushed", "clean", "missing"] {
+        let path = checkout(id);
+        let branch = format!("task/{id}");
+        if id == "missing" {
+            git(repo, &["branch", &branch]);
+        } else {
+            git(
+                repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &branch,
+                    path.to_str().unwrap(),
+                ],
+            );
+        }
+        let mut task = task_at(id, TaskLifecycle::Ready, &path);
+        task.branch = branch;
+        task.base.commit = base.clone();
+        task.workspace.location = WorkspaceLocationIdentity::Local {
+            directory: repo.clone(),
+        };
+        records.push(task);
+    }
+    std::fs::write(checkout("dirty").join("unsaved.txt"), "unsaved").unwrap();
+    git(
+        &checkout("unpushed"),
+        &["commit", "-q", "--allow-empty", "-m", "unpushed"],
+    );
+    fixture.write_iced(records, vec![]);
+
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (host, _) = start_mirror(&fixture, fake.clone(), cx);
+    peer.events
+        .send(MirrorEvent::ReplayDone {
+            task_host_error: String::new(),
+            link_generation: "fixture-link".into(),
+        })
+        .unwrap();
+    assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+    let (shell, cx) = golive10_shell(&fixture, &host, cx);
+    let panel = shell.update_in(cx, |shell, window, cx| shell.ensure_task_panel(window, cx));
+    let inputs = panel_inputs(repo);
+    let inspect = |id, cx: &mut gpui::VisualTestContext| -> CleanupInspection {
+        panel.update(cx, |panel, cx| panel.open_delete(id, &inputs, cx));
+        let mut result = None;
+        mirror_wait(cx, |cx| {
+            result = panel.read_with(cx, |panel, _| match &panel.modal {
+                Some(PanelModal::Delete { inspection, .. }) => inspection.clone(),
+                _ => panic!("expected delete modal for {id}"),
+            });
+            result.is_some()
+        });
+        crate::h2_tests::draw(cx);
+        result.unwrap().unwrap()
+    };
+    for (id, dirty, unpushed) in [("dirty", true, 0), ("unpushed", false, 1)] {
+        let inspection = inspect(id, cx);
+        assert_eq!(
+            (inspection.dirty, inspection.unpushed_commits),
+            (dirty, unpushed)
+        );
+        assert!(cx.debug_bounds("task-delete-confirm").is_none());
+        // The write path must refuse the same unsafe inspection.
+        panel.update(cx, |panel, cx| {
+            panel.write(PanelWrite::DeleteConfirm, &inputs, cx)
+        });
+        crate::h2_tests::click(cx, "task-delete-keep");
+    }
+    assert!(fake.actions.lock().unwrap().is_empty());
+
+    for (index, (id, remove_checkout)) in [("clean", true), ("missing", false)]
+        .into_iter()
+        .enumerate()
+    {
+        let inspection = inspect(id, cx);
+        assert_eq!(
+            (inspection.path_exists, inspection.registered),
+            (remove_checkout, remove_checkout)
+        );
+        crate::h2_tests::click(cx, "task-delete-confirm");
+        mirror_wait(cx, |_| fake.actions.lock().unwrap().len() > index);
+        assert_eq!(
+            fake.actions.lock().unwrap()[index],
+            MirrorAction::CleanupTaskWorktree(CleanupTaskWorktreeAction {
+                task_id: id.into(),
+                expected_worktree: checkout(id).to_string_lossy().into_owned(),
+                remove_checkout,
+            })
+        );
+    }
+    assert_eq!(fake.actions.lock().unwrap().len(), 2);
+    host.update(cx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn task_panel_launch_sends_the_chosen_preset_name(cx: &mut TestAppContext) {
+    if child("task_panel_launch_sends_the_chosen_preset_name") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    fixture.write_iced(
+        vec![task_at("worker", TaskLifecycle::Ready, &git.worktree)],
+        vec![],
+    );
+    std::fs::write(
+        fixture.iced.join("settings.json"),
+        serde_json::to_vec(&json!({
+            "agent_presets": [
+                {"name": "First fixture preset", "command": "first"},
+                {"name": "Chosen fixture preset", "command": "chosen"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (host, _) = start_mirror(&fixture, fake.clone(), cx);
+    peer.events
+        .send(MirrorEvent::ReplayDone {
+            task_host_error: String::new(),
+            link_generation: "fixture-link".into(),
+        })
+        .unwrap();
+    assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+
+    let panel = cx.update(|cx| {
+        cx.set_global(crate::task_host::GpuiTaskHost(host.clone()));
+        cx.new(|_| crate::task_panel::TaskPanel::default())
+    });
+    panel.update(cx, |panel, cx| {
+        panel.write(
+            PanelWrite::Launch {
+                task_id: "worker".into(),
+                preset: Some(1),
+            },
+            &panel_inputs(&git.repo),
+            cx,
+        );
+    });
+    mirror_wait(cx, |_| !fake.actions.lock().unwrap().is_empty());
+    assert_eq!(
+        *fake.actions.lock().unwrap(),
+        [MirrorAction::LaunchFromUi(
+            gitterm_core::remote::client::LaunchFromUiAction {
+                task_id: "worker".into(),
+                preset_name: Some("Chosen fixture preset".into()),
+            }
+        )]
+    );
+    host.update(cx, |host, cx| host.quit(cx));
+}

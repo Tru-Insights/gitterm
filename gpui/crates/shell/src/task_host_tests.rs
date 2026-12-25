@@ -19,6 +19,21 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+/// Preview UI tests simulate mutations to their private seed.
+pub(crate) fn writable_preview_seed(
+    store: gitterm_core::tasks::TaskStore,
+    services: &gitterm_core::preview::service::ServiceContext,
+    sender: TaskControlSender,
+) -> gitterm_core::task_host::TaskHost {
+    gitterm_core::task_host::TaskHost::new(
+        Some(store),
+        services.clone(),
+        sender,
+        services.state_root(),
+        services.state_root(),
+    )
+}
+
 const LOCK_CHILD_ENV: &str = "GITTERM_B4_LOCK_CHILD_ROOT";
 
 #[test]
@@ -917,6 +932,16 @@ mod live_writes {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        if name == "tru150_delivery_results_do_not_save_or_accumulate" {
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                log.matches("delivery failed: fixture delivery failure")
+                    .count(),
+                1,
+                "{log}"
+            );
+            assert!(!log.contains("save delivery receipt"), "{log}");
+        }
         if name == "tru150_mirror_readiness_timeout_logs_once" {
             let log = String::from_utf8_lossy(&output.stderr);
             assert_eq!(
@@ -1012,64 +1037,6 @@ mod live_writes {
             )
             .unwrap()
         })
-    }
-
-    fn add_caller_chat(
-        shell: &Entity<crate::Shell>,
-        owner: &Entity<TaskHostOwner>,
-        fixture: &Fixture,
-        cx: &mut gpui::VisualTestContext,
-    ) -> Entity<crate::chat::ChatPane> {
-        let mut chat = None;
-        shell.update_in(cx, |shell, window, cx| {
-            let saved = crate::chat::SavedChat {
-                uid: "history".into(),
-                cwd: fixture.iced.clone(),
-                provider: fixture.roots.provider(),
-                session_id: None,
-                records: vec![],
-            };
-            let view = cx.new(|cx| {
-                crate::chat::ChatPane::history(
-                    shell.owner.read(cx).chat_shutdown.clone(),
-                    saved,
-                    window,
-                    cx,
-                )
-            });
-            let target = view.read(cx).target();
-            owner.read(cx).claude_mcp_servers(&target.session_uid);
-            let id = crate::data::SessionId::fixture(target.tab_id as u64);
-            let pane_id = crate::session_pane_id(id);
-            let workspace = shell.active(cx).workspace.id;
-            let pane = cx.new(|cx| {
-                crate::pane::Pane::new(
-                    pane_id.clone(),
-                    "Chat".into(),
-                    crate::pane::PaneKind::PreviewChat(view.clone()),
-                    workspace,
-                    shell.data.clone(),
-                    window,
-                    cx,
-                )
-            });
-            shell.owner.update(cx, |owner, _| {
-                owner.chats.insert(target.session_uid.clone(), view.clone());
-            });
-            let state = shell
-                .workspaces
-                .iter_mut()
-                .find(|state| state.workspace.id == workspace)
-                .unwrap();
-            state.panes.insert(pane_id, pane);
-            state.sessions.push(crate::data::Session {
-                id,
-                title: "Chat".into(),
-                kind: crate::data::SessionKind::Chat,
-            });
-            chat = Some(view);
-        });
-        chat.unwrap()
     }
 
     include!("task_host_mirror_tests.rs");

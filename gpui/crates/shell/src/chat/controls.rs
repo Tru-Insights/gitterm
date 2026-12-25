@@ -91,13 +91,8 @@ impl ChatPane {
                 .await;
             let _ = pane.update(cx, |pane, cx| {
                 pane.finish_launch_defaults(settings, cx);
-                if (save_draft || pane.agent_delivery_after_save)
-                    && let Err(error) = pane.save_durable_open(cx)
-                {
+                if save_draft && let Err(error) = pane.save_durable_open(cx) {
                     pane.show_notice(format!("Save Claude tab: {error:#}"), cx);
-                    if std::mem::take(&mut pane.agent_delivery_after_save) {
-                        pane.agent_delivery_open_failed(cx);
-                    }
                 }
             });
         })

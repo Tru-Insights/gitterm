@@ -144,13 +144,6 @@ pub(crate) struct RailWorktree {
     pub available: bool,
     pub counts: [usize; 3],
 }
-pub(crate) fn worktree_counts_loaded(rows: Vec<(PathBuf, [usize; 3])>, cx: &mut App) {
-    if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone())
-        && host.read(cx).is_live()
-    {
-        host.update(cx, |host, cx| host.worktree_changes(rows, cx));
-    }
-}
 
 /// What the shell knows that the store does not, read at each render.
 #[derive(Clone, Debug, Default)]
@@ -3829,12 +3822,6 @@ impl crate::Shell {
                 shell.rail_worktrees_loading = false;
                 match rows {
                     Ok(rows) => {
-                        worktree_counts_loaded(
-                            rows.iter()
-                                .map(|row| (row.path.clone(), row.counts))
-                                .collect(),
-                            cx,
-                        );
                         let next = Some((root, rows));
                         if shell.rail_worktrees != next {
                             shell.rail_worktrees = next;

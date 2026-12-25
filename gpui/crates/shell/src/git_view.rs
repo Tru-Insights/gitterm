@@ -177,14 +177,6 @@ impl GitView {
                 this.loading = false;
                 // A followed checkout may have changed while the job was running.
                 if this.root(cx).as_ref() == Some(&root) {
-                    crate::task_panel::worktree_counts_loaded(
-                        snapshot
-                            .worktrees
-                            .iter()
-                            .map(|row| (row.path.clone(), row.counts))
-                            .collect(),
-                        cx,
-                    );
                     this.snapshot = Some(snapshot);
                 } else {
                     this.snapshot = None;

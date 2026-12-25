@@ -459,19 +459,15 @@ impl TaskHostOwner {
                 .is_some();
         #[cfg(not(test))]
         let use_agent = true;
-        let agent_kind = if use_agent {
-            Some(preset_kind.unwrap_or(if tab.startup_command.is_some() {
-                "command"
-            } else {
-                "shell"
-            }))
+        let agent_kind = preset_kind.unwrap_or(if tab.startup_command.is_some() {
+            "command"
         } else {
-            None
-        };
+            "shell"
+        });
         let identity = tab
             .session_identity()
             .open(|| {
-                if agent_kind.is_some() {
+                if use_agent {
                     crate::terminal_setup::fresh_terminal_uid()
                 } else {
                     crate::sessions::fresh_target().session_uid
@@ -515,14 +511,14 @@ impl TaskHostOwner {
         // The UID identifies a PTY that this desktop reserved in the agent.
         // Looking up that PTY cannot adopt a conversation in the Codex home.
         let reattach_terminal = restore
-            && agent_kind.is_some()
+            && use_agent
             && tab
                 .session_uid
                 .as_deref()
                 .and_then(|uid| uid.strip_prefix("pty-"))
                 .is_some_and(|uid| uuid::Uuid::parse_str(uid).is_ok());
         let adoption = match (&command, agent_kind) {
-            (Some(command), Some("codex")) => prepare_saved_codex(
+            (Some(command), "codex") => prepare_saved_codex(
                 command,
                 chat_session_id.as_deref(),
                 restore && !reattach_terminal,
@@ -567,10 +563,10 @@ impl TaskHostOwner {
                     .recheck_git_work_trees(&authorized, &env)
             })
             .map_err(|e| e.notice().to_string())?;
-        let terminal = if let Some(kind) = agent_kind {
+        let launch_managed_terminal = |cx: &mut Context<Self>| {
             use gitterm_terminal::AgentTerminalSource;
             let source = if reattach_terminal
-                && matches!(kind, "codex" | "pi")
+                && matches!(agent_kind, "codex" | "pi")
                 && adopt_codex_session_id.is_none()
             {
                 AgentTerminalSource::Attach {
@@ -590,7 +586,7 @@ impl TaskHostOwner {
                     launch,
                     workspace_uid.unwrap_or_else(|| workspace.to_owned()),
                     session_id.clone(),
-                    kind.into(),
+                    agent_kind.into(),
                     reattach_terminal,
                     catalog_workspace,
                     true,
@@ -608,15 +604,16 @@ impl TaskHostOwner {
                     cx,
                 )
             });
-            HostTerminal { view, group: None }
+            Ok::<_, String>(HostTerminal { view, group: None })
+        };
+        #[cfg(not(test))]
+        let terminal = launch_managed_terminal(cx)?;
+        #[cfg(test)]
+        let terminal = if use_agent {
+            launch_managed_terminal(cx)?
         } else {
-            #[cfg(test)]
-            {
-                let launch = self.live_launch_spec(&cwd, runtime.as_deref(), &env)?;
-                spawn_fixture_terminal(&cwd, launch, cx)?
-            }
-            #[cfg(not(test))]
-            return Err("Task terminals require the owning GitTerm agent".into());
+            let launch = self.live_launch_spec(&cwd, runtime.as_deref(), &env)?;
+            spawn_fixture_terminal(&cwd, launch, cx)?
         };
         if let Some(id) = conversation {
             self.terminal_conversations

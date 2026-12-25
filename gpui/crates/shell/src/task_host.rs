@@ -41,8 +41,6 @@ mod delivery;
 mod launch;
 #[path = "task_host_panel.rs"]
 mod panel;
-#[path = "task_host_progress.rs"]
-mod progress;
 
 pub(crate) struct TaskNotice(pub(crate) String);
 impl gpui::EventEmitter<TaskNotice> for TaskHostOwner {}
@@ -288,7 +286,6 @@ pub(crate) struct TaskHostOwner {
         std::collections::HashMap<String, gpui::WeakEntity<gitterm_terminal::TerminalView>>,
     #[cfg(test)]
     pub(crate) terminal_spec_hook: Option<TerminalSpecHook>,
-    progress: std::collections::HashMap<String, progress::Pending>,
     _pump: Task<()>,
     #[cfg(test)]
     _reseed: Option<Task<()>>,
@@ -525,11 +522,7 @@ impl TaskHostOwner {
         let (store, stamp) = if startup.seeded_fixture {
             seed_copy(&roots, &iced_tasks)?
         } else if startup.load_fixture_snapshot {
-            let store = if startup.connect_fixture {
-                TaskStore::load_read_only(&iced_tasks)?
-            } else {
-                TaskStore::load(&iced_tasks)?
-            };
+            let store = TaskStore::load_read_only(&iced_tasks)?;
             (store, source_stamp(&iced_tasks)?)
         } else {
             (TaskStore::empty_read_only(), None)
@@ -610,19 +603,13 @@ impl TaskHostOwner {
             Some(reaped)
         };
         #[cfg(test)]
-        let host = if startup.connect_fixture {
+        let host = if startup.seeded_fixture {
+            crate::task_host_tests::writable_preview_seed(store, &services, sender)
+        } else {
             TaskHost::read_only(
                 Some(store),
                 (*services).clone(),
                 sender,
-                services.state_root(),
-            )
-        } else {
-            TaskHost::new(
-                Some(store),
-                (*services).clone(),
-                sender,
-                services.state_root(),
                 services.state_root(),
             )
         };
@@ -707,7 +694,6 @@ impl TaskHostOwner {
                 terminal_conversations: Default::default(),
                 #[cfg(test)]
                 terminal_spec_hook: None,
-                progress: Default::default(),
                 _pump: pump,
                 #[cfg(test)]
                 _reseed: reseed,

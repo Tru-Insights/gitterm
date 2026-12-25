@@ -400,6 +400,68 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn tru150_delivery_results_do_not_save_or_accumulate(cx: &mut TestAppContext) {
+    if child("tru150_delivery_results_do_not_save_or_accumulate") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let (fixture, _) = fixture();
+    let before = std::fs::read(fixture.source()).unwrap();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (owner, _) = start_mirror(&fixture, fake, cx);
+    peer.events
+        .send(MirrorEvent::ReplayDone {
+            task_host_error: String::new(),
+            link_generation: "fixture-link".into(),
+        })
+        .unwrap();
+    assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+
+    let updates = std::rc::Rc::new(std::cell::Cell::new(0));
+    let observer = cx.update(|cx| {
+        let updates = updates.clone();
+        cx.observe(&owner, move |_, _| updates.set(updates.get() + 1))
+    });
+    peer.events
+        .send(MirrorEvent::DeliveryResult {
+            id: "failed".into(),
+            status: "failed".into(),
+            detail: "fixture delivery failure".into(),
+        })
+        .unwrap();
+    for index in 0..100 {
+        peer.events
+            .send(MirrorEvent::DeliveryResult {
+                id: format!("delivery-{index}"),
+                status: "delivered".into(),
+                detail: String::new(),
+            })
+            .unwrap();
+    }
+    // The rejected registration fences the batch without a UI notification.
+    peer.events
+        .send(MirrorEvent::Registered {
+            session_uid: "invalid".into(),
+            agent_chat_id: String::new(),
+            claude_session_id: None,
+            workspace: String::new(),
+            cwd: PathBuf::new(),
+        })
+        .unwrap();
+    assert!(matches!(
+        mirror_command(&mut peer, cx),
+        MirrorCommand::Reject { .. }
+    ));
+    assert_eq!(updates.get(), 0);
+    assert!(peer.commands.try_recv().is_err());
+    assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
+    drop(observer);
+    owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
 fn tru150_s6_lock_busy_unreachable_and_rejected_hello_stay_read_only(cx: &mut TestAppContext) {
     if child("tru150_s6_lock_busy_unreachable_and_rejected_hello_stay_read_only") {
         return;
@@ -509,21 +571,19 @@ fn tru150_s7_worker_rows_attach_detach_and_reopen(cx: &mut TestAppContext) {
     assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
     let (shell, vcx) = caller_shell(&fixture, &owner, cx);
     let workspace = shell.read_with(vcx, |shell, cx| shell.active(cx).workspace.name.clone());
-    peer.workers
-        .send(Ok(MirrorSnapshot {
-            pr_watch_json: None,
-            revision: 1,
-            workers: vec![MirrorWorker {
-                task_id: "worker".into(),
-                task_session_id: "child".into(),
-                workspace,
-                live: true,
-                needs_input: false,
-                agent_session_id: "worker pty's id".into(),
-            }],
-            ..Default::default()
-        }))
-        .unwrap();
+    let worker_snapshot = |revision, needs_input| MirrorSnapshot {
+        revision,
+        workers: vec![MirrorWorker {
+            task_id: "worker".into(),
+            task_session_id: "child".into(),
+            workspace: workspace.clone(),
+            live: true,
+            needs_input,
+            agent_session_id: "worker pty's id".into(),
+        }],
+        ..Default::default()
+    };
+    peer.workers.send(Ok(worker_snapshot(1, false))).unwrap();
     mirror_wait(vcx, |cx| {
         owner.read_with(cx, |owner, _| owner.mirror_worker("child").is_some())
     });
@@ -558,6 +618,26 @@ fn tru150_s7_worker_rows_attach_detach_and_reopen(cx: &mut TestAppContext) {
         matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
     }));
     assert!(!sentinel.exists());
+    for (revision, blocked) in [(2, true), (3, false)] {
+        peer.workers.send(Ok(worker_snapshot(revision, blocked))).unwrap();
+        mirror_wait(vcx, |cx| {
+            owner.read_with(cx, |owner, _| owner.needs_input("child") == blocked)
+        });
+        pane.read_with(vcx, |pane, cx| {
+            let plain = pane.tab_title();
+            let expected = if blocked { format!("● {plain}") } else { plain };
+            assert_eq!(pane.dock_title(cx), expected);
+        });
+        shell.read_with(vcx, |shell, cx| {
+            let chip = shell.bar_input(cx).workspaces.into_iter()
+                .find(|row| Some(row.id) == shell.active_workspace(cx))
+                .expect("worker workspace on the bar");
+            assert_eq!(
+                chip.attention().map(|attention| (attention.count, attention.kind)),
+                blocked.then_some((1, crate::workspace_bar::AttentionKind::NeedsYou))
+            );
+        });
+    }
     shell.update_in(vcx, |shell, window, cx| {
         // Refresh the synthetic roster after the shell's background refresh.
         shell.roster_facts = Some(std::sync::Arc::new(crate::data::RosterFacts {
