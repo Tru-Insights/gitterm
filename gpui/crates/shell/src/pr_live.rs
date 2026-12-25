@@ -30,6 +30,7 @@ pub(crate) struct Snapshot {
     pub logins: BTreeMap<Option<String>, String>,
     pub groups: HashMap<String, Vec<PullRequestGroup>>,
     pub error: Option<String>,
+    pub offline: bool,
 }
 
 #[derive(Clone)]
@@ -59,6 +60,7 @@ impl LivePrs {
             commands,
             snapshot: Arc::new(Mutex::new(Snapshot {
                 error: Some(error),
+                offline: true,
                 ..Default::default()
             })),
             revision: Default::default(),
@@ -100,6 +102,7 @@ impl LivePrs {
             Ok(snapshot) => read(&snapshot),
             Err(error) => read(&Snapshot {
                 error: Some(error),
+                offline: true,
                 ..Default::default()
             }),
         }
@@ -151,6 +154,9 @@ impl LivePrs {
     }
 
     fn forward(&self, command: Command) -> Result<serde_json::Value, String> {
+        if self.read(|snapshot| snapshot.offline) {
+            return Err(crate::task_host::RECONNECT_AGENT.into());
+        }
         mirror_command(self.link.as_ref().map_err(Clone::clone)?, command)
     }
 
@@ -173,11 +179,9 @@ impl LivePrs {
     }
 
     pub(crate) fn mirror_unavailable(&self, error: String) {
-        if let Ok(mut snapshot) = self.snapshot.lock()
-            && snapshot.error.as_ref() != Some(&error)
-        {
+        if let Ok(mut snapshot) = self.snapshot.lock() {
+            snapshot.offline = true;
             snapshot.error = Some(error);
-            self.changed();
         }
     }
 }

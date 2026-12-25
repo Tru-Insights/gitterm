@@ -333,6 +333,8 @@ pub(crate) struct MirrorWorkers {
     pub offline: bool,
 }
 
+const PR_STALE: &str = "Pull request state is stale. Start or reconnect the GitTerm agent.";
+
 pub struct WorkSidebar {
     read_cache: std::sync::Arc<gitterm_core::file_read_cache::ReadCache>,
     scroll: gpui::ScrollHandle,
@@ -357,6 +359,8 @@ pub struct WorkSidebar {
     pr_plans: HashMap<String, gitterm_core::merge_plan::MergePlan>,
     pr_accounts: BTreeMap<String, String>,
     pr_revision: Option<u64>,
+    prs_offline: bool,
+    pr_error: Option<String>,
     preview_service_notice: bool,
     issues: gitterm_core::issues::IssueTitlesFile,
     collapsed_issue_groups: Vec<gitterm_core::issues::IssueGroup>,
@@ -471,6 +475,8 @@ impl WorkSidebar {
             pr_plans: HashMap::new(),
             pr_accounts: BTreeMap::new(),
             pr_revision: None,
+            prs_offline: false,
+            pr_error: None,
             preview_service_notice: false,
             issues: Default::default(),
             collapsed_issue_groups: vec![],
@@ -1164,6 +1170,11 @@ impl WorkSidebar {
         );
         let mut rows = vec![title];
         if let Some(error) = &self.error {
+            rows.push(Row::text(error));
+        }
+        if self.prs_offline {
+            rows.push(Row::text(PR_STALE));
+        } else if let Some(error) = &self.pr_error {
             rows.push(Row::text(error));
         }
         if self.preview_service_notice {
@@ -2320,7 +2331,13 @@ impl WorkSidebar {
         if self.confirm.as_ref().is_some_and(|c| c.running) {
             return;
         }
-        self.sync_live_prs(cx);
+        if self.sync_live_prs(cx) {
+            cx.notify();
+        }
+        // The offline row already says why; a notice would outlive the outage.
+        if self.prs_offline {
+            return;
+        }
         self.live_guard = cx.try_global::<crate::pr_live::LivePrs>().map(|_| {
             let watched = self
                 .pull_requests
@@ -2371,6 +2388,12 @@ impl WorkSidebar {
     /// Live validates the opening facts and executes the shared action off
     /// the UI thread. Preview keeps its notice in the panel and shell.
     pub(crate) fn confirm_run(&mut self, cx: &mut Context<Self>) {
+        if self.sync_live_prs(cx) {
+            cx.notify();
+        }
+        if self.prs_offline {
+            return;
+        }
         if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>().cloned() {
             let Some(confirm) = self.confirm.as_mut().filter(|c| c.run_enabled()) else {
                 return;
@@ -2422,12 +2445,13 @@ impl WorkSidebar {
             return false;
         };
         let revision = live.revision();
-        if self.pr_revision == Some(revision) {
-            return false;
-        }
-        self.pr_revision = Some(revision);
         live.read(|snapshot| {
-            let mut changed = false;
+            let mut changed = self.prs_offline != snapshot.offline;
+            self.prs_offline = snapshot.offline;
+            if self.pr_revision == Some(revision) {
+                return changed;
+            }
+            self.pr_revision = Some(revision);
             let groups = self
                 .source
                 .as_ref()
@@ -2460,11 +2484,9 @@ impl WorkSidebar {
                 self.active_login = Some(login.clone());
                 changed = true;
             }
-            if let Some(error) = &snapshot.error
-                && self.error.as_ref() != Some(error)
-            {
-                self.error = Some(error.clone());
-                changed = true;
+            if self.pr_error != snapshot.error {
+                self.pr_error.clone_from(&snapshot.error);
+                changed |= !self.prs_offline;
             }
             changed
         })
@@ -2549,6 +2571,10 @@ impl WorkSidebar {
             status.as_ref(),
             self.active_login.as_deref(),
         );
+        if self.prs_offline {
+            model.run_enabled = false;
+            model.error = Some(PR_STALE.into());
+        }
         if confirm.kind == ActionKind::Merge
             && let Some(Ok(guard)) = &self.live_guard
         {
@@ -2637,7 +2663,20 @@ impl WorkSidebar {
             _ => &control.label,
         }
         .to_string();
-        let tooltip = if matches!(
+        let unavailable = match &control.action {
+            Action::Confirm(..) | Action::ReviewPr(_) | Action::LocalPr(_) if self.prs_offline => {
+                Some(PR_STALE)
+            }
+            Action::Emit(WorkSidebarOutcome::IndexOlderChats)
+                if crate::task_host::actions_offline(cx) =>
+            {
+                Some(crate::task_host::RECONNECT_AGENT)
+            }
+            _ => None,
+        };
+        let tooltip = if let Some(message) = unavailable {
+            message.into()
+        } else if matches!(
             control.action,
             Action::Emit(WorkSidebarOutcome::OpenEditor { .. })
         ) {
@@ -2666,7 +2705,7 @@ impl WorkSidebar {
                     .py(px(3.))
                     .h_auto()
             })
-            .disabled(matches!(control.action, Action::Inert))
+            .disabled(unavailable.is_some() || matches!(control.action, Action::Inert))
             .text_color(rgb(color))
             .tooltip(tooltip)
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -3450,8 +3489,7 @@ impl crate::Shell {
                     if renamed {
                         owner.finish_workspace_rename(order.as_ref().ok().copied(), cx);
                     } else {
-                        owner.workspace_save_pending = false;
-                        cx.notify();
+                        owner.finish_workspace_save(cx);
                     }
                     order
                 });
@@ -3834,9 +3872,7 @@ impl crate::Shell {
         cx.spawn_in(window, async move |shell, cx| {
             let result = save.await;
             _ = shell.update_in(cx, |shell, window, cx| {
-                shell
-                    .owner
-                    .update(cx, |o, _| o.workspace_save_pending = false);
+                shell.owner.update(cx, |o, cx| o.finish_workspace_save(cx));
                 let (order, (file, target)) = match result {
                     Ok(saved) => saved,
                     Err(error) => {

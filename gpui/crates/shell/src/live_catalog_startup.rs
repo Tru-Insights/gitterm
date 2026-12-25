@@ -99,7 +99,7 @@ pub(crate) fn open(source: &Path) -> Result<Prepared, Waiting> {
     connect(source, false, false)
 }
 
-struct MovingWorkspaces {
+pub(crate) struct MovingWorkspaces {
     source: PathBuf,
     message: String,
     running: bool,

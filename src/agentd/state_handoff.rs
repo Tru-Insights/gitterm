@@ -246,7 +246,10 @@ fn persist_with(
     verify_root(lock)?;
     replace_file_atomically(&temporary.0, destination)
         .map_err(|error| io_at(destination, error))?;
-    sync_root(lock)
+    sync_root(lock)?;
+    #[cfg(all(test, target_os = "macos"))]
+    super::stage6::test_write::published(destination)?;
+    Ok(())
 }
 
 fn verify_root(lock: &StateLock) -> Result<()> {

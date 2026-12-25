@@ -6,7 +6,7 @@
 //! no handoff runs and the floor is empty.
 
 pub mod cli;
-mod connection_credentials;
+pub(super) mod connection_credentials;
 mod connections;
 pub(super) mod connections_rpc;
 pub mod floor;
@@ -46,6 +46,6 @@ mod relay_tests;
 #[cfg(test)]
 mod review_marks_tests;
 #[cfg(test)]
-mod rpc_tests;
+pub(super) mod rpc_tests;
 #[cfg(test)]
 mod tests;

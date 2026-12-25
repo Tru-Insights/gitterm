@@ -598,22 +598,29 @@ impl AgentPhoneHost {
         })
     }
 
-    fn index(&self, catalog: &Catalog) -> Result<Vec<ChatIndexEntry>, String> {
-        let entries: Vec<_> = crate::find::shared_local_index(&self.transcript_home)
-            .refresh()?
+    /// The published index. Only a phone that asks before the agent's first
+    /// walk finishes waits for it, so chats never look missing after a restart.
+    fn index(&self) -> Result<crate::find::IndexSnapshot, String> {
+        let index = crate::find::shared_local_index(&self.transcript_home);
+        let snapshot = index.snapshot();
+        if snapshot.generation == 0 {
+            return index.refresh();
+        }
+        Ok(snapshot)
+    }
+
+    fn recent<'a>(
+        snapshot: &'a crate::find::IndexSnapshot,
+        catalog: &'a Catalog,
+    ) -> impl Iterator<Item = &'a ChatIndexEntry> {
+        snapshot
             .entries
             .iter()
             .filter(|entry| {
                 entry.backend == crate::chats::ChatBackend::Claude
                     && catalog.by_session.contains_key(&entry.id)
             })
-            .cloned()
-            .collect();
-        for entry in entries.iter().rev() {
-            self.chats
-                .record_transcript_path(&entry.id, entry.path.clone());
-        }
-        Ok(entries)
+            .take(phone_http::RECENT_CHATS)
     }
 }
 
@@ -672,9 +679,27 @@ impl PhoneHost for AgentPhoneHost {
 
     fn listing(&self) -> Result<Value, String> {
         let catalog = self.catalog()?;
-        let index = self.index(&catalog)?;
+        let snapshot = self.index()?;
+        let mut entries: Vec<_> = Self::recent(&snapshot, &catalog).cloned().collect();
+        // Keep indexed titles for running chats outside the recent window.
+        let recent_ids: std::collections::HashSet<_> =
+            entries.iter().map(|entry| entry.id.clone()).collect();
+        entries.extend(catalog.running.iter().filter_map(|chat| {
+            let id = chat.phone_claude_session_id()?;
+            if recent_ids.contains(id) {
+                return None;
+            }
+            snapshot.claude_entry(id).cloned()
+        }));
         let (mut running, mut recent) =
-            phone_http::chats_listing_from_index(catalog.running, &index);
+            phone_http::chats_listing_with_repo(catalog.running, &entries, |cwd| {
+                let checkout = snapshot.checkout_root(cwd);
+                checkout
+                    .file_name()
+                    .unwrap_or(checkout.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            });
         for row in &mut running {
             row["workspace"] =
                 catalog.by_chat[row["chat_id"].as_str().ok_or("missing chat id")?].clone();
@@ -725,13 +750,10 @@ impl PhoneHost for AgentPhoneHost {
             }
             return Ok(None);
         }
-        let index = self.index(&catalog)?;
+        let snapshot = self.index()?;
         // Match the app's bounded recent authority, while keeping running
         // sessions readable even when they are older than the recent window.
-        let entry = index
-            .iter()
-            .take(phone_http::RECENT_CHATS)
-            .find(|entry| entry.id == session);
+        let entry = Self::recent(&snapshot, &catalog).find(|entry| entry.id == session);
         let Some(entry) = entry else {
             return Ok(None);
         };
@@ -1043,6 +1065,13 @@ pub(super) mod tests {
             );
             std::fs::write(project.join(format!("{id}.jsonl")), transcript).unwrap();
         }
+        // No walk yet: the first phone request waits for one.
+        assert_eq!(
+            crate::find::shared_local_index(root.path())
+                .snapshot()
+                .generation,
+            0
+        );
         let tab = |id: &str| json!({"dir": root.path(), "tab_kind":"agent", "agent_config":{"backend":"claude", "model":"fixture"}, "chat_session_id":id, "agent_local":true, "session_uid":uuid::Uuid::new_v4().to_string()});
         let mut registered = tab("saved");
         registered.as_object_mut().unwrap().remove("agent_local");

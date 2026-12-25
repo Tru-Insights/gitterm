@@ -2001,7 +2001,7 @@ impl Shell {
         cx.spawn_in(window, async move |shell, cx| {
             let result = job.await;
             _ = shell.update_in(cx, |s, window, cx| {
-                s.owner.update(cx, |o, _| o.workspace_save_pending = false);
+                s.owner.update(cx, |o, cx| o.finish_workspace_save(cx));
                 match result {
                     Err(error) => {
                         if let Some(sheet) = &sheet_open {

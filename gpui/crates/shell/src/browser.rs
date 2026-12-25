@@ -111,6 +111,10 @@ pub(crate) struct State {
     pub evidence_open: bool,
     focus: FocusHandle,
     return_focus: Option<FocusHandle>,
+    /// What the bar last drew. Its hints expire with time, so a poll compares
+    /// with this and not with the state before the poll.
+    drawn: std::cell::RefCell<Option<Browser>>,
+    poll_redraw: std::time::Instant,
 }
 impl State {
     #[cfg(test)]
@@ -136,6 +140,8 @@ impl State {
             evidence_open: false,
             focus: cx.focus_handle(),
             return_focus: None,
+            drawn: Default::default(),
+            poll_redraw: std::time::Instant::now(),
         }
     }
     fn source(&mut self, generation: u64) {
@@ -147,6 +153,22 @@ impl State {
             self.status = None;
             self.action = None;
         }
+    }
+    pub fn drew(&self, bar: &Browser) {
+        if self.drawn.borrow().as_ref() != Some(bar) {
+            *self.drawn.borrow_mut() = Some(bar.clone());
+        }
+    }
+    /// Whether a poll has something new to show. The open evidence sheet counts
+    /// seconds, and the ages drawn around it move on Iced's five-second tick.
+    fn poll_redraws(&mut self, c: Colors, now: std::time::Instant) -> bool {
+        let redraw = self.evidence_open
+            || self.drawn.borrow().as_ref() != Some(&self.bar(c))
+            || now.saturating_duration_since(self.poll_redraw) >= crate::chrome_cache::AGE_INTERVAL;
+        if redraw {
+            self.poll_redraw = now;
+        }
+        redraw
     }
     fn running(&self) -> bool {
         self.status
@@ -428,7 +450,14 @@ impl Shell {
                                         Some(format!("managed browser refresh failed: {error}"))
                                 }
                             }
-                            cx.notify();
+                            let colors =
+                                Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
+                            if shell
+                                .browser
+                                .poll_redraws(colors, std::time::Instant::now())
+                            {
+                                cx.notify();
+                            }
                         })
                         .is_err()
                     {
@@ -873,6 +902,55 @@ mod tests {
             assert_eq!(state.bar(colors).hint, "Browser · fixture error");
             assert!(!state.bar(colors).driving);
             assert_eq!(state.bar(colors).action, Some(BrowserAction::Open));
+        });
+    }
+    #[gpui::test]
+    fn browser_poll_redraws_only_for_something_new(cx: &mut gpui::TestAppContext) {
+        use gitterm_browser::browser_control::{BrowserOperation, BrowserOperationOutcome};
+        cx.update(|cx| {
+            let mut state = State::new(cx);
+            let colors = Colors::new(true);
+            let start = std::time::Instant::now();
+            state.available = true;
+            assert!(state.poll_redraws(colors, start), "never drawn");
+            state.drew(&state.bar(colors));
+            assert!(!state.poll_redraws(colors, start + Duration::from_secs(1)));
+            assert!(!state.poll_redraws(colors, start + Duration::from_secs(4)));
+            // Ages drawn elsewhere keep Iced's five-second tick.
+            assert!(state.poll_redraws(colors, start + Duration::from_secs(5)));
+            assert!(!state.poll_redraws(colors, start + Duration::from_secs(6)));
+            state.error = Some("fixture error".into());
+            assert!(state.poll_redraws(colors, start + Duration::from_secs(6)));
+            state.error = None;
+            // A finished step was drawn, then its hint ran out with no new state.
+            let outcome = |finished_at| BrowserOperationOutcome {
+                operation: BrowserOperation::Click,
+                finished_at,
+                error: None,
+            };
+            state.telemetry.last_agent_operation = Some(outcome(SystemTime::now()));
+            state.drew(&state.bar(colors));
+            assert!(!state.poll_redraws(colors, start + Duration::from_secs(7)));
+            state.telemetry.last_agent_operation =
+                Some(outcome(SystemTime::now() - Duration::from_secs(3)));
+            assert!(state.poll_redraws(colors, start + Duration::from_secs(7)));
+            state.drew(&state.bar(colors));
+            state.evidence_open = true;
+            assert!(state.poll_redraws(colors, start + Duration::from_secs(8)));
+        });
+    }
+    #[gpui::test]
+    fn drawing_the_bar_records_what_the_poll_compares(cx: &mut gpui::TestAppContext) {
+        let (_root, shell, cx) = crate::h7_tests::fixture(cx);
+        shell.update(cx, |shell, cx| {
+            *shell.browser.drawn.borrow_mut() = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        shell.read_with(cx, |shell, cx| {
+            let input = shell.chrome.bar_input(shell, cx);
+            assert_eq!(shell.browser.drawn.borrow().as_ref(), Some(&input.browser));
         });
     }
     #[gpui::test]

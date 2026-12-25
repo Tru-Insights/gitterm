@@ -718,7 +718,7 @@ pub struct RemoteWorkspace {
     pub name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Browser {
     pub color: u32,
     pub driving: bool,
@@ -1688,7 +1688,7 @@ impl crate::Shell {
                     _ = shell.update(cx, |shell, cx| {
                         shell
                             .owner
-                            .update(cx, |owner, _| owner.workspace_save_pending = false);
+                            .update(cx, |owner, cx| owner.finish_workspace_save(cx));
                         match result {
                             Ok(file) => shell.repo_document_saved(&root, file, cx),
                             Err(error) => {
@@ -1731,7 +1731,7 @@ impl crate::Shell {
                     _ = shell.update_in(cx, |shell, window, cx| {
                         shell
                             .owner
-                            .update(cx, |owner, _| owner.workspace_save_pending = false);
+                            .update(cx, |owner, cx| owner.finish_workspace_save(cx));
                         match result {
                             Ok(saved) => {
                                 let id = shell.owner.update(cx, |owner, cx| {

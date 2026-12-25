@@ -9,7 +9,7 @@ use tokio::sync::{broadcast, mpsc};
 use warp::Filter;
 
 #[tokio::test]
-async fn agent_host_lists_workspace_owned_claude_chats_over_protocol_one() {
+async fn agent_host_cold_start_and_revocation_over_protocol_one() {
     use gitterm_core::{
         harness::claude::ClaudeSessionConfig,
         remote::phone::{
@@ -78,7 +78,7 @@ async fn agent_host_lists_workspace_owned_claude_chats_over_protocol_one() {
         .with_catalog_workspaces(read_catalog, |chat| {
             (chat == "chat-owned").then(|| "workspace-example".into())
         });
-    let state = PhoneState::new("Configured agent".into(), phones, Arc::new(host)).unwrap();
+    let state = PhoneState::new("Configured agent".into(), phones.clone(), Arc::new(host)).unwrap();
     let (shutdown, stop) = tokio::sync::oneshot::channel();
     let (address, server) = warp::serve(routes(state)).bind_with_graceful_shutdown(
         (std::net::Ipv4Addr::LOCALHOST, 0),
@@ -106,7 +106,8 @@ async fn agent_host_lists_workspace_owned_claude_chats_over_protocol_one() {
             .as_ref(),
         b"fixture recording"
     );
-    let client = Client::with_agent_name(address, paired.token, paired.agent_name).unwrap();
+    let client =
+        Client::with_agent_name(address.clone(), paired.token.clone(), paired.agent_name).unwrap();
     let groups = client.list_workspaces().await.unwrap();
     assert_eq!(
         groups
@@ -135,6 +136,18 @@ async fn agent_host_lists_workspace_owned_claude_chats_over_protocol_one() {
             .any(|row| row.markdown == "Workspace reply")
     })
     .await;
+    let phone = phones.authenticate(&paired.token).expect("paired phone");
+    phones.revoke(&phone.id).unwrap();
+    let revoked = until(&mut updates, |snapshot| {
+        snapshot.state == ChatState::Stopped
+    })
+    .await;
+    assert!(!revoked.can_reply);
+    let cold = Client::with_agent_name(address, paired.token, "Configured agent".into()).unwrap();
+    assert!(matches!(
+        cold.list_workspaces().await,
+        Err(MobileError::Server { status: 401, .. })
+    ));
     handle.close();
     let _ = shutdown.send(());
 }

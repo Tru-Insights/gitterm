@@ -1692,14 +1692,27 @@ mod stage6_incremental {
             "Task progress 99"
         );
 
-        // Independently force discovery and worker admission. An accidental
-        // fallback to the file fails even if it would otherwise hit a read cache.
+        // Force discovery and admission with an owner-size disk image, then
+        // with unreadable bytes to catch fallback even through a read cache.
+        let mut disk = TaskStoreDocument {
+            tasks: (0..824)
+                .map(|n| sample_task(&format!("fixture-{n}")))
+                .collect(),
+            ..Default::default()
+        };
+        disk.extra
+            .insert("fixture_padding".into(), "x".repeat(23_400_000).into());
+        serde_json::to_writer(std::fs::File::create(&path).unwrap(), &disk).unwrap();
+        let verify = || {
+            live.catalog_changed();
+            live.poll_worker_jobs().unwrap();
+            live.refresh_background().unwrap();
+            assert!(!live.read_cache.counts().contains_key(&path));
+            assert_eq!(live.input_gates.lock().unwrap().worker_reads, 0);
+        };
+        verify();
         std::fs::write(&path, "invalid task file").unwrap();
-        live.catalog_changed();
-        live.poll_worker_jobs().unwrap();
-        live.refresh_background().unwrap();
-        assert!(!live.read_cache.counts().contains_key(&path));
-        assert_eq!(live.input_gates.lock().unwrap().worker_reads, 0);
+        verify();
         live.finish().unwrap();
     }
 
@@ -1735,4 +1748,209 @@ mod stage6_incremental {
         assert_eq!(watch.prs.len(), 20);
         assert!(watch.prs.values().all(|pr| pr.snapshot.core.is_some()));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn stage6_pr_backlog_matches_v6_process_budget() {
+    use super::super::pr_live::{poll_reads, Gh};
+    use std::{os::unix::fs::PermissionsExt as _, process::Command};
+
+    const LOG: &str = "GITTERM_STAGE6_GH_LOG";
+    if let Some(log) = std::env::var_os(LOG) {
+        assert_eq!(prs::OPEN_INTERVAL, Duration::from_secs(120));
+        assert_eq!(prs::PARKED_INTERVAL, Duration::from_secs(600));
+        assert_eq!(prs::PENDING_INTERVAL, Duration::from_secs(30));
+        assert_eq!(prs::POLL_DEADLINE, Duration::from_secs(90));
+        let accounts = (1..=3)
+            .map(|n| (format!("example-{n}"), format!("fixture-{n}")))
+            .collect();
+        let wanted: Vec<_> = (1..=150)
+            .map(|n| {
+                (
+                    PrKey::new(&format!("example-{}/repo", 1 + n % 3), n),
+                    prs::OPEN_INTERVAL,
+                )
+            })
+            .collect();
+        let mut watch = prs::WatchFile::default();
+        let mut gh = Gh::new().unwrap();
+        for round in 1..=7 {
+            let before = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            let start = Instant::now();
+            let (logins, changed) =
+                poll_reads(&mut watch, wanted.clone(), &accounts, &mut gh).unwrap();
+            assert!(changed);
+            assert_eq!(logins.len(), 3);
+            let log = std::fs::read_to_string(&log).unwrap();
+            let calls: Vec<_> = log.lines().skip(before).collect();
+            let reads = calls.iter().filter(|line| line.starts_with("api ")).count();
+            assert_eq!(reads, 25 * 8);
+            assert_eq!(calls.len(), reads + 3 + usize::from(round == 1));
+            let checked = watch
+                .prs
+                .values()
+                .filter(|pr| {
+                    assert!(pr.error.is_none(), "{:?}", pr.error);
+                    pr.checked_at.is_some()
+                })
+                .count();
+            assert_eq!(checked, 150.min(25 * round));
+            if round == 6 {
+                // Make the drained backlog due again without sleeping through
+                // the open-workspace interval. The next round exercises 304s.
+                for pr in watch.prs.values_mut() {
+                    pr.checked_at = Some("2000-01-01T00:00:00Z".into());
+                }
+            }
+            if round == 7 {
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|line| line.contains("If-None-Match: fixture"))
+                        .count(),
+                    reads
+                );
+            }
+            let deferred = if round == 7 { 125 } else { 150 - checked };
+            eprintln!(
+                "Stage 6 backlog round {round}: {} gh processes, {deferred} deferred, {:.3}s",
+                calls.len(),
+                start.elapsed().as_secs_f64()
+            );
+        }
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let gh = root.path().join("gh");
+    std::fs::write(&gh, include_str!("../../../../tests/fixtures/stage6-gh.sh")).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            concat!(
+                module_path!(),
+                "::stage6_pr_backlog_matches_v6_process_budget"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", root.path())
+        .env(LOG, root.path().join("gh.log"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("Stage 6 backlog round 7"),
+        "{stdout}\n{stderr}"
+    );
+    eprintln!("{stderr}");
+}
+
+// Inject epochs directly so a missed event and a burst are deterministic
+// across the native watcher implementations, without another watcher.
+fn find_scheduler_fixture() -> (
+    tempfile::TempDir,
+    LivePrs,
+    Arc<crate::find::SharedLocalIndex>,
+) {
+    let (root, mut live) = fixture();
+    let home = root.path().join("home");
+    for leaf in [
+        ".claude/projects/fixture",
+        ".codex/sessions",
+        ".pi/agent/sessions",
+    ] {
+        std::fs::create_dir_all(home.join(leaf)).unwrap();
+    }
+    live.home = Some(home.clone());
+    let owner = crate::find::shared_local_index(&home);
+    owner.retain_background().unwrap();
+    *live.background_owner.lock().unwrap() = Some(owner.clone());
+    live.refresh_background().unwrap();
+    live.refresh_background().unwrap();
+    (root, live, owner)
+}
+
+fn find_write_transcript(live: &LivePrs, id: &str, title: &str) {
+    std::fs::write(
+        live.home
+            .as_ref()
+            .unwrap()
+            .join(".claude/projects/fixture")
+            .join(format!("{id}.jsonl")),
+        serde_json::json!({
+            "type": "user", "cwd": live.root,
+            "message": {"role": "user", "content": title},
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn find_missed_watch_event_recovered_by_safety_walk() {
+    use crate::find::watch::INPUT_SAFETY_INTERVAL;
+    let (_root, live, owner) = find_scheduler_fixture();
+    let source = live.find_publication();
+    let mut changes = source.subscribe();
+    let before = changes.borrow_and_update().seq;
+    let walks = owner.passes_started();
+    find_write_transcript(&live, "missed", "Missed transcript event");
+    live.refresh_background().unwrap();
+    assert_eq!(owner.passes_started(), walks);
+    assert!(!changes.has_changed().unwrap());
+    owner.age_for_test(INPUT_SAFETY_INTERVAL);
+    live.refresh_background().unwrap();
+    assert_eq!(owner.passes_started(), walks + 1);
+    assert!(changes.has_changed().unwrap());
+    let after = changes.borrow_and_update();
+    assert_eq!(after.seq, before + 1);
+    assert_eq!(after.changes.len(), 1);
+    assert_eq!(after.changes[0].id, "claude:missed");
+    live.finish().unwrap();
+    assert!(owner.refresh().is_err());
+}
+
+#[test]
+fn find_burst_coalesced() {
+    use crate::find::watch::{Domain, INPUT_FLOOR};
+    let (_root, live, owner) = find_scheduler_fixture();
+    let source = live.find_publication();
+    let mut changes = source.subscribe();
+    let before = changes.borrow_and_update().seq;
+    let walks = owner.passes_started();
+    for n in 0..100 {
+        find_write_transcript(&live, "burst", &format!("burst event {n}"));
+        owner.inputs.dirty(Domain::Index, false);
+        owner.inputs.dirty(Domain::Discovery, false);
+        live.refresh_background().unwrap();
+        assert_eq!(owner.passes_started(), walks);
+        assert!(!changes.has_changed().unwrap());
+    }
+    owner.age_for_test(INPUT_FLOOR);
+    live.input_gates
+        .lock()
+        .unwrap()
+        .discovery
+        .age_for_test(INPUT_FLOOR);
+    live.refresh_background().unwrap();
+    assert_eq!(owner.passes_started(), walks + 1);
+    assert!(changes.has_changed().unwrap());
+    let after = changes.borrow_and_update().clone();
+    assert_eq!(after.seq, before + 1);
+    assert_eq!(after.changes.len(), 1);
+    assert_eq!(after.changes[0].id, "claude:burst");
+    live.refresh_background().unwrap();
+    assert!(!changes.has_changed().unwrap());
+    live.finish().unwrap();
 }

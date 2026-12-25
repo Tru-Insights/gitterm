@@ -25,6 +25,8 @@ pub mod worker_guard;
 pub mod worker_terminals;
 
 mod browser_host;
+#[cfg(target_os = "macos")]
+mod find_service;
 mod keep_awake;
 mod mcp_credentials;
 mod pr_stream;

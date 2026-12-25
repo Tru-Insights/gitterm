@@ -249,7 +249,7 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
         let Err(error) = owner.execute_panel_action(TaskMutationAction::ArchiveTask { task_id: "worker".into() }, cx) else {
             panic!("offline task action was allowed");
         };
-        assert_eq!(error, "Agent task connection is unavailable");
+        assert_eq!(error, crate::task_host::RECONNECT_AGENT);
     });
     assert!(fake.actions.lock().unwrap().is_empty());
     let hello = fake.hellos.lock().unwrap()[0].clone();
@@ -729,6 +729,8 @@ fn tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files(cx: &mu
     let mut peer = mirror_peer(&fake, &fixture);
     let _task_lock = HostLock::acquire_named(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE).unwrap();
     let (owner, _sender) = start_mirror(&fixture, fake.clone(), true, cx);
+    let (pr_send, pr_receive) = tokio::sync::mpsc::channel(1);
+    fake.pr_watches.lock().unwrap().push_back(pr_receive);
     cx.update(|cx| {
         let link = owner.read(cx).pr_watch_link();
         crate::pr_live::LivePrs::install(link, cx);
@@ -737,7 +739,22 @@ fn tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files(cx: &mu
     mirror_until(&mut peer, cx, |c| matches!(c, MirrorCommand::Ready));
     let key = gitterm_core::merge_plan::PrKey::new("owner/repo", 53);
     let live = cx.update(|cx| cx.global::<crate::pr_live::LivePrs>().clone());
-    let control = gitterm_core::work::pr_actions::LocalControl::ClearHold { root: "root".into(), key };
+    let control = gitterm_core::work::pr_actions::LocalControl::ClearHold { root: "root".into(), key: key.clone() };
+    use gitterm_core::remote::protocol::v6::{PrChange, PrRevision, PrRow, pr_change::Change};
+    let pr = gitterm_core::prs::WatchedPr::new(key.clone());
+    let page = |seq| MirrorPrEvent::Ok(gitterm_core::remote::client::WatchPrsEvent {
+        revision: Some(PrRevision { agent_epoch: "fixture".into(), seq }),
+        changes: vec![PrChange { change: Some(Change::Pr(PrRow {
+            repo: key.repo.clone(),
+            id: key.id(),
+            row_json: Some(serde_json::to_string(&pr).unwrap()),
+        })) }],
+        snapshot: true,
+        reset: true,
+        last_page: true,
+    });
+    pr_send.try_send(page(1)).unwrap();
+    mirror_wait(cx, |_| !live.read(|snapshot| snapshot.offline));
     live.local_control(control.clone()).unwrap();
     assert!(matches!(cx.update(|cx| crate::data::TaskSource::resolve(&fixture.iced, cx)), crate::data::TaskSource::Mirror(_)));
 
@@ -747,6 +764,17 @@ fn tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files(cx: &mu
     assert!(!fixture.iced.join("merge-plans").exists());
     assert!(!fixture.iced.join("chat-facts").exists());
     drop(actions);
+    let (reconnected, receive) = tokio::sync::mpsc::channel(1);
+    fake.pr_watches.lock().unwrap().push_back(receive);
+    drop(pr_send);
+    mirror_wait(cx, |_| live.read(|snapshot| snapshot.offline));
+    assert_eq!(live.read(|snapshot| snapshot.watch.prs[&key.id()].clone()), pr);
+    let sent = fake.actions.lock().unwrap().len();
+    assert_eq!(live.local_control(control.clone()), Err(crate::task_host::RECONNECT_AGENT.into()));
+    assert_eq!(fake.actions.lock().unwrap().len(), sent);
+    reconnected.try_send(page(2)).unwrap();
+    mirror_wait(cx, |_| !live.read(|snapshot| snapshot.offline));
+    live.local_control(control).unwrap();
     owner.update(cx, |owner, _| owner.shutdown());
 }
 
@@ -858,6 +886,15 @@ fn round6_usage_pin_uses_agent_result(cx: &mut TestAppContext) {
             !shell.usage_input.pin_saving && shell.usage_input.plan_limits.pin.is_none()
         })
     });
+    drop(peer);
+    mirror_wait(vcx, |cx| shell.read_with(cx, |shell, cx| {
+        shell.usage_page.read(cx).display_lines().iter().any(|line| line == crate::task_host::RECONNECT_AGENT)
+    }));
+    let sent = fake.actions.lock().unwrap().len();
+    let pin = vcx.debug_bounds("pin-Codex-1h").expect("routing pin control");
+    vcx.simulate_click(pin.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(fake.actions.lock().unwrap().len(), sent);
     assert!(!gitterm_core::plan_limits::PlanLimitsFile::path_in(&fixture.iced).exists());
     host.update(vcx, |host, cx| host.quit(cx));
 }
@@ -930,6 +967,74 @@ fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppConte
     wait_until(vcx, |cx| shell.read_with(cx, |shell, _| {
         shell.chat_backfill_note.as_deref() == Some("Indexing failed: fixture action rejected")
     }));
+    shell.update_in(vcx, |shell, window, cx| shell.open_find_sidebar(window, cx));
+    drop(peer);
+    mirror_wait(vcx, |cx| host.read_with(cx, |host, _| {
+        host.notice.as_ref().is_some_and(|notice| notice.starts_with("Agent disconnected"))
+    }));
+    let backfill = vcx.debug_bounds("find-backfill").expect("backfill control");
+    assert!(vcx.debug_bounds("find-backfill-note").is_some());
+    let sent = fake.actions.lock().unwrap().len();
+    vcx.simulate_click(backfill.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    shell.read_with(vcx, |shell, _| {
+        assert_eq!(shell.chat_backfill_note.as_deref(), Some("Indexing failed: fixture action rejected"));
+    });
+    assert_eq!(fake.actions.lock().unwrap().len(), sent);
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn stage6_task_rail_keeps_last_agent_rows_and_marks_them_stale(cx: &mut TestAppContext) {
+    if child("stage6_task_rail_keeps_last_agent_rows_and_marks_them_stale") { return; }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (host, _) = start_mirror(&fixture, fake, true, cx);
+    peer.events.send(MirrorEvent::ReplayDone {
+        task_host_error: String::new(),
+        link_generation: String::new(),
+    }).unwrap();
+    mirror_until(&mut peer, cx, |command| matches!(command, MirrorCommand::Ready));
+    let snapshot = fixture.iced.join("agent-projection.json");
+    let mut saved = task_at("last-known-task", TaskLifecycle::Running, &git.worktree);
+    saved.workspace.location = gitterm_core::tasks::WorkspaceLocationIdentity::Local {
+        directory: git.repo.clone(),
+    };
+    let document = TaskStoreDocument {
+        tasks: vec![saved],
+        ..Default::default()
+    };
+    std::fs::write(&snapshot, serde_json::to_vec(&document).unwrap()).unwrap();
+    peer.workers.send(Ok(MirrorSnapshot {
+        revision: 1,
+        store_path: snapshot.to_string_lossy().into_owned(),
+        store_revision: 1,
+        ..Default::default()
+    })).unwrap();
+    mirror_wait(cx, |cx| host.read_with(cx, |host, _| {
+        host.host().store().as_ref().is_some_and(|store| store.get("last-known-task").is_some())
+    }));
+    let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    shell.update(vcx, |shell, cx| shell.update_regions(|regions| {
+        regions.sidebar_mode = crate::SidebarMode::Tasks;
+        regions.sidebar_collapsed = false;
+    }, cx));
+    crate::h2_tests::draw(vcx);
+    assert!(vcx.debug_bounds("task-rail").is_some());
+    assert!(vcx.debug_bounds("task-row-last-known-task").is_some());
+    assert!(vcx.debug_bounds("task-state-stale").is_none());
+    drop(peer);
+    mirror_wait(vcx, |cx| host.read_with(cx, |host, _| {
+        host.notice.as_ref().is_some_and(|notice| notice.starts_with("Agent disconnected"))
+    }));
+    crate::h2_tests::draw(vcx);
+    assert!(vcx.debug_bounds("task-state-stale").is_some());
+    assert!(vcx.debug_bounds("task-row-last-known-task").is_some());
+    assert!(host.read_with(vcx, |host, _| host.host().store().as_ref().unwrap().get("last-known-task").is_some()));
     host.update(vcx, |host, cx| host.quit(cx));
 }
 
@@ -951,7 +1056,7 @@ fn tru150_mirror_disconnect_logs_cause_once(cx: &mut TestAppContext) {
         mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| owner.notice.as_ref().is_some_and(|n| n.starts_with("Agent disconnected ("))));
         let expected = cause.unwrap_or("event stream closed without a terminal cause");
         owner.read_with(cx, |owner, _| {
-            assert_eq!(owner.notice.as_deref(), Some(format!("Agent disconnected ({expected}); tasks are read-only until it reconnects").as_str()));
+            assert_eq!(owner.notice.as_deref(), Some(format!("Agent disconnected ({expected}). Task state is stale. Start or reconnect the GitTerm agent.").as_str()));
             assert!(!owner.chat_mcp_ready());
         });
         owner.update(cx, |owner, _| owner.shutdown());

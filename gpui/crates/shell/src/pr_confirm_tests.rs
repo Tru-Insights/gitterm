@@ -73,6 +73,49 @@ pub(super) fn open_panel(
 }
 
 #[gpui::test]
+fn stage6_open_pr_confirmation_stays_visible_and_disables_submission(
+    cx: &mut gpui::TestAppContext,
+) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (sidebar, cx, _) = open_panel(cx);
+    click_control(&sidebar, cx, "Second change", "Approve");
+    assert!(model(&sidebar, cx).run_enabled);
+    let (live, commands) =
+        cx.update(|_, cx| crate::pr_live::LivePrs::fixture_commands(cx, serde_json::json!("ok")));
+    sidebar.update(cx, |sidebar, cx| {
+        // Keep the PR rows loaded by the sidebar fixture and publish the
+        // connection transition without replacing the already rendered rows.
+        sidebar.pr_revision = Some(live.revision());
+        cx.set_global(live.clone());
+    });
+    live.mirror_unavailable("fixture connection closed".into());
+    sidebar.update(cx, |sidebar, cx| sidebar.confirm_run(cx));
+    draw_sidebar(cx);
+    let stale = model(&sidebar, cx);
+    assert_eq!(stale.pr_title.as_deref(), Some("Second change"));
+    assert_eq!(stale.error.as_deref(), Some(PR_STALE));
+    assert!(!stale.run_enabled);
+    assert!(sidebar.read_with(cx, |sidebar, _| {
+        sidebar.rows().iter().any(|row| row.label == PR_STALE)
+    }));
+    assert!(commands.try_recv().is_err());
+
+    // Opening another panel while offline leaves nothing behind after recovery.
+    let before = sidebar.read_with(cx, |sidebar, _| sidebar.error.clone());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let key = sidebar.confirm.take().unwrap().key;
+        sidebar.open_confirm(
+            key,
+            gitterm_core::work::pr_actions::ActionKind::Approve,
+            window,
+            cx,
+        );
+        assert!(!sidebar.confirm_open());
+        assert_eq!(sidebar.error, before);
+    });
+}
+
+#[gpui::test]
 fn approve_merge_and_ready_open_iceds_panel_with_its_labels(cx: &mut gpui::TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (sidebar, cx, events) = open_panel(cx);

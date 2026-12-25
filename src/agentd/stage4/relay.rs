@@ -141,6 +141,7 @@ where
 
 pub const AGENT_SERVICE: &str = "gitterm.agent.v6.GitTermAgent";
 pub const CATALOG_SERVICE: &str = "gitterm.agent.v6.WorkspaceCatalog";
+const FIND_SERVICE: &str = "gitterm.agent.v6.Find";
 const MARKS_SERVICE: &str = "gitterm.agent.v6.ReviewMarks";
 
 /// Match streaming methods on the two surfaces GPUI already calls directly.
@@ -169,6 +170,11 @@ fn is_stream(path: &str) -> Option<bool> {
             | "CreatePhonePairing"
             | "ListPhones"
             | "RevokePhone" => Some(false),
+            _ => None,
+        },
+        FIND_SERVICE => match method {
+            "Query" => Some(false),
+            "Watch" | "WatchOverview" => Some(true),
             _ => None,
         },
         MARKS_SERVICE => match method {

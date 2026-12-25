@@ -9,6 +9,7 @@ fn main() {
         tonic_build::configure()
             .build_client(true)
             .build_server(true)
+            .skip_debug(".gitterm.agent.v6.FindSetRankingKeyRequest")
             .bytes([
                 ".gitterm.agent.v6.TerminalOutput.data",
                 ".gitterm.agent.v6.TerminalReplay",

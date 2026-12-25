@@ -327,7 +327,17 @@ fn repeated_atomic_config_saves_never_restart_stream_or_dirty_unrelated_domains(
     let inputs = Inputs::new(home);
     inputs.register(&config).unwrap();
     let starts = inputs.counts().stream_starts;
-    let index = inputs.token(Domain::Index);
+    // macOS can still deliver the layout's own events; wait until they stop.
+    let mut index = inputs.token(Domain::Index);
+    let mut quiet = Instant::now();
+    wait_for(|| {
+        let now = inputs.token(Domain::Index);
+        if now != index {
+            index = now;
+            quiet = Instant::now();
+        }
+        quiet.elapsed() >= Duration::from_millis(500)
+    });
     for n in 0..5 {
         crate::atomic_file::write_atomically(
             &config.join("tasks.json"),

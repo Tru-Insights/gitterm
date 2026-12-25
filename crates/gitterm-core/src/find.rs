@@ -280,6 +280,10 @@ pub use index::{build_local_index, codex_subagent_conversations_under, resolve_r
 pub mod watch;
 
 #[cfg(feature = "runtime")]
+#[path = "find_publication.rs"]
+pub mod publication;
+
+#[cfg(feature = "runtime")]
 #[path = "find_index.rs"]
 mod shared_index;
 #[cfg(feature = "runtime")]
@@ -736,6 +740,12 @@ pub mod index {
 
     /// Resolved git identity of a cwd: (main-repo root, is_worktree).
     pub fn resolve_repo_root(cwd: &Path) -> Option<(PathBuf, bool)> {
+        let (main, checkout) = resolve_checkout(cwd)?;
+        let is_worktree = main != checkout;
+        Some((main, is_worktree))
+    }
+
+    fn resolve_checkout(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
         let out = crate::git_status::git_command()
             .args([
                 "--no-optional-locks",
@@ -757,8 +767,7 @@ pub mod index {
         // Main checkout: common dir is <root>/.git. Linked worktree: common
         // dir still points into the main checkout.
         let main_root = common_dir.parent()?.to_path_buf();
-        let is_worktree = toplevel != main_root;
-        Some((main_root, is_worktree))
+        Some((main_root, toplevel))
     }
 
     pub fn codex_subagent_conversations_under(
@@ -812,7 +821,7 @@ pub mod index {
     struct Cwd {
         proof: Option<GitProof>,
         exists: bool,
-        resolved: Option<(PathBuf, bool)>,
+        resolved: Option<(PathBuf, PathBuf)>,
         checked: std::time::Instant,
     }
 
@@ -1013,6 +1022,7 @@ pub mod index {
         home: Option<PathBuf>,
         paths: HashMap<PathBuf, Transcript>,
         cwds: HashMap<PathBuf, Cwd>,
+        checkout_revision: u64,
         counts: RefreshCounts,
         fallback: bool,
     }
@@ -1024,6 +1034,16 @@ pub mod index {
         /// Explicit Refresh re-resolves cwd repository roots without reparsing transcripts.
         pub fn clear_repo_roots(&mut self) {
             self.cwds.clear();
+            self.checkout_revision += 1;
+        }
+        pub(crate) fn checkout_revision(&self) -> u64 {
+            self.checkout_revision
+        }
+        pub(crate) fn checkout_path<'a>(&'a self, cwd: &'a Path) -> &'a Path {
+            self.cwds
+                .get(cwd)
+                .and_then(|cwd| cwd.resolved.as_ref())
+                .map_or(cwd, |(_, checkout)| checkout.as_path())
         }
         pub fn counts(&self) -> RefreshCounts {
             self.counts
@@ -1165,10 +1185,18 @@ pub mod index {
                     if stale {
                         let resolved = if exists && proof.as_ref().is_none_or(|p| p.has_git) {
                             self.counts.git_calls += 1;
-                            resolve_repo_root(&entry.cwd)
+                            resolve_checkout(&entry.cwd)
                         } else {
                             None
                         };
+                        if self
+                            .cwds
+                            .get(&entry.cwd)
+                            .and_then(|cwd| cwd.resolved.as_ref())
+                            != resolved.as_ref()
+                        {
+                            self.checkout_revision += 1;
+                        }
                         self.cwds.insert(
                             entry.cwd.clone(),
                             Cwd {
@@ -1183,7 +1211,10 @@ pub mod index {
                 let cwd = &self.cwds[&entry.cwd];
                 entry.dead_cwd = !cwd.exists;
                 entry.repo_root = cwd.resolved.as_ref().map(|(root, _)| root.clone());
-                entry.is_worktree = cwd.resolved.as_ref().is_some_and(|(_, worktree)| *worktree);
+                entry.is_worktree = cwd
+                    .resolved
+                    .as_ref()
+                    .is_some_and(|(main, checkout)| main != checkout);
             }
             self.cwds.retain(|cwd, _| seen_cwds.contains(cwd));
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.mtime));

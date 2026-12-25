@@ -464,7 +464,7 @@ impl crate::Shell {
                         _ = shell.update_in(cx, |shell, window, cx| {
                             shell
                                 .owner
-                                .update(cx, |owner, _| owner.workspace_save_pending = false);
+                                .update(cx, |owner, cx| owner.finish_workspace_save(cx));
                             match result {
                                 Ok(saved) => {
                                     if let Some(saved) = saved {
@@ -1057,6 +1057,20 @@ impl crate::Shell {
         match outcome {
             O::SelectWorkspace(id) => self.pick_workspace_id(id, window, cx),
             O::Jump { workspace, target } => {
+                let session = match &target {
+                    crate::spine::Target::Tab(id) => self
+                        .workspaces
+                        .iter()
+                        .find(|w| w.workspace.id == workspace)
+                        .and_then(|w| w.resolve_session_token(*id)),
+                    crate::spine::Target::Task(_) => None,
+                };
+                // A task here only shows its notice, which needs no waiting.
+                if (session.is_some() || self.active_workspace(cx) != Some(workspace))
+                    && self.keep_pick(workspace, session, cx)
+                {
+                    return;
+                }
                 self.select_workspace_id(workspace, window, cx);
                 if self.active_workspace(cx) == Some(workspace) {
                     match target {
@@ -1080,7 +1094,7 @@ impl crate::Shell {
     ) {
         use crate::session_strip::Outcome as O;
         match outcome {
-            O::SelectSession(id) => self.select_session_id(id, window, cx),
+            O::SelectSession(id) => self.pick_session_id(id, window, cx),
             O::CloseSession(id) => {
                 let target = self
                     .active(cx)
@@ -2374,7 +2388,7 @@ impl crate::Shell {
             let _ = shell.update_in(cx, |shell, window, cx| {
                 shell
                     .owner
-                    .update(cx, |owner, _| owner.workspace_save_pending = false);
+                    .update(cx, |owner, cx| owner.finish_workspace_save(cx));
                 match saved {
                     Err(error) => {
                         if let Some(sheet) = &shell.new_work_sheet {

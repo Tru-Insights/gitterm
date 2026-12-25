@@ -2895,7 +2895,7 @@ mod live_writes {
         if name == "tru150_mirror_readiness_timeout_logs_once" {
             let log = String::from_utf8_lossy(&output.stderr);
             assert_eq!(
-                log.matches("Agent disconnected (not ready within 15 seconds);")
+                log.matches("Agent disconnected (not ready within 15 seconds).")
                     .count(),
                 1,
                 "{log}"
@@ -2908,7 +2908,7 @@ mod live_writes {
                 "event stream closed without a terminal cause",
             ] {
                 assert_eq!(
-                    log.matches(&format!("Agent disconnected ({cause});"))
+                    log.matches(&format!("Agent disconnected ({cause})."))
                         .count(),
                     1,
                     "{log}"

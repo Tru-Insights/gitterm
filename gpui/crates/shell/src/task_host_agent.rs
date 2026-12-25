@@ -241,7 +241,12 @@ impl TaskHostOwner {
                 DeliveryCompletion::Rejected,
             );
         }
-        cx.set_global(crate::local_agent::Access(None));
+        if cx
+            .try_global::<crate::local_agent::Access>()
+            .is_some_and(|access| access.0.is_some())
+        {
+            cx.set_global(crate::local_agent::Access(None));
+        }
         // Unknown delivery outcomes retain both UUID and core reservation.
     }
 

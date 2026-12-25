@@ -1047,6 +1047,183 @@ field, preserves an explicit legacy selection, and rejects an invalid
 one. The audit exercises reconnect and offline quit against the rebuilt
 agent. Applying incremental catalog deltas still decodes only changed rows.
 
+### Slice 8 release record
+
+- [x] Cold Live launch and quit, with the agent absent. The existing Stage 4
+  audit child takes the production catalog startup path on GPUI's test
+  platform. `stage6_cold_live_has_no_agent_effects` checks that the waiting
+  window opens and closes with zero agent-owned file writes, Internet socket
+  binds, listeners or subprocess attempts. Its negative control plants a
+  write for each service family, attempts a bind and a listen, and attempts to
+  start a harmless subprocess. The tracer records and refuses those attempts
+  before creating a listener or starting a process.
+- [x] Disconnect and reconnect. The PR stream retains its last rows while it
+  reconnects. Work labels them stale and disables PR controls, including any
+  open confirmation. The task rail retains the last task store and labels it
+  stale. Usage and both backfill entry points disable agent actions until the
+  link returns. The status tells the user to start or reconnect the agent.
+  `stage6_open_pr_confirmation_stays_visible_and_disables_submission`,
+  `tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files`,
+  `stage6_task_rail_keeps_last_agent_rows_and_marks_them_stale`,
+  `round6_usage_pin_uses_agent_result` and
+  `tru150_mirror_find_and_backfill_leave_pr_facts_to_agent` exercise these
+  paths and the in-process action guards.
+- [x] Mixed-version protocol fixtures. `stage6_legacy_pr_watch_json_and_deltas`
+  checks old local-owner WatchTasks and current WatchPrs publications.
+  `stage6_subsystem_bind_error_scoped` exercises the current WatchTasks
+  request and the shared-bearer refusal for local PR and limits data.
+  `protocol_one_default_http_responses` and
+  `protocol_one_history_payload_shape_is_legacy_page_payloads` pin the
+  old phone response shapes. The local floor and missing-capability cases
+  are covered by `launcher_floor_refuses_before_mounting` and
+  `tru150_pr_watch_capability_missing_never_claims_local_writer`.
+- [x] Scoped port conflicts with disposable loopback ports.
+  `stage6_either_occupied_port_leaves_the_other_service_running` covers
+  both MCP roles. `occupied_address_retries_with_backoff_and_stops_on_disable`
+  covers the phone listener.
+- [x] Restart after each publication. The R/F/L and B fixture uses the real
+  staging, receipt, rename, floor and archival operations.
+  `stage6_restarts_after_each_work_and_browser_publication` stops after each
+  publication, reopens the writer and floor from disk, checks service-root
+  selection and verifies all migrated and archived bytes.
+  `stage6_q_restarts_after_each_publication` covers Q's floor, staged ledger,
+  staged receipt, delivery update and active receipt.
+  `stage6_import_q_no_resend` verifies the delivered result is never replayed.
+- [x] Phone cold start and revocation.
+  `agent_host_cold_start_and_revocation_over_protocol_one` constructs a
+  mobile client from the saved pairing, loads agent-owned workspaces and chat
+  history, revokes an open phone, then rejects a cold client with the same
+  saved credential. `first_bind_imports_the_final_desktop_registry` covers
+  stale legacy grants during cutover.
+- [x] Caller and forwarding boundaries.
+  `live_browser_mcp_two_callers_write_and_refuse_foreign_owner_and_bearer`
+  exercises two principals with fake Chrome and rejects foreign access.
+  `revoked_caller_is_unknown_until_reissued_and_other_callers_survive`,
+  `no_tokens_to_client` and `legacy_backend_forwarding_rejected` cover
+  task caller revocation, GPUI's hello and the legacy proxy.
+- [x] Automated §4 scale coverage.
+  `stage6_pr_backlog_matches_v6_process_budget` drives the real CLI polling
+  path against a read-only `gh` stub with 150 due PRs across three accounts.
+  It checks v6's 25-PR cap, eight reads per open PR, one identity lookup per
+  account, cadence, deadline configuration and conditional reads after the
+  backlog drains. `stage6_poll_reads_unchanged` pins the call order.
+  `stage6_idle_pr_owner_no_listing`, `stage6_pr_owner_reads_no_task_file`
+  and `stage6_one_watch_write_per_round` cover idle work, the synthetic
+  824-task disk image at approximately 23.7 MB, and persistence.
+  `roster_and_pr_snapshot_budgets_at_live_scale`,
+  `big_workspace_attention_pulse_budget`,
+  `stage6_pr_delta_one_row_and_epoch_reset` and `stage6_facts_changed_scoped`
+  cover desktop fan-out and wire publication. `f_hold_copies_only_changes`
+  checks the 601-file transfer and the 2 s hold ceiling;
+  `f_move_stays_under_the_ceiling` checks the 10 s end-to-end ceiling and runs
+  alone in the release gate, because parallel tests' disk writes slow it.
+  `precopy_920_small_files` records the larger filesystem run.
+- [x] Release gate on this Mac. Agent build, root and GPUI format checks,
+  full root, GPUI and mobile suites, and default, Excalidraw and mobile
+  Clippy with `-D warnings` exited 0. The suites used the agent rebuilt
+  from this checkout. The new proofs also ran with `TMPDIR` below
+  `/tmp` through the macOS symlink. The first full GPUI run and the
+  isolated reproduction exited 101 in
+  `tru274_w6a_bg101_bottom_browser_caller_is_labelled_and_removed`.
+  The fixture now restores its pane before the retained session and dock
+  render again. The caller-removal assertion is unchanged. The isolated
+  rerun and the full retry exited 0. Both
+  `repeated_atomic_config_saves_never_restart_stream_or_dirty_unrelated_domains`
+  and `occupied_address_retries_with_backoff_and_stops_on_disable`
+  also passed in isolation.
+
+The polling source files `prs.rs` and `work/pr_live.rs` match v6 at
+`72d91f7c` byte for byte. On the symlinked-temp fixture the first round had
+204 processes including CLI discovery, and each subsequent round had 203.
+The 150 initial due PRs drained in six rounds. The seventh repeated the
+first 25 with 200 conditional reads. The local, no-delay stub rounds took
+0.876–1.274 s. The native latency comparison is a separate live check below.
+The 920-file pre-copy took 5.089 s on the first run and 4.753 s on the
+isolated repeat. The asserted 601-file end-to-end and hold ceilings passed.
+`tru150_agent_idle_sixty_second_budget` ran against 1,700 transcripts and
+recorded zero parses, git calls, task parses and document clones, with
+58.055 ms combined blocking work over 60 seconds.
+
+The connection change uses the existing link notification. It redraws only
+the visible command surface whose availability changed, and keeps the task
+rail's inputs and projection. Work reads PR availability through the existing
+visible-view poll. A disconnect compares one status bit and performs no
+PR row clone, task-store scan or transcript read in the new path. The cost
+of the new availability work is the same with 70 panes and 10,000 chat
+events. The task switch still uses the existing owner and roster projection.
+
+#### Coordinator live checks
+
+Use a disposable macOS login on a test Mac, two disposable desktop roots for
+the two versions and an empty GPUI presentation root for each. Set
+`GITTERM_V6_CONFIG_DIR` and `GITTERM_GPUI_CONFIG_DIR` to those absolute
+scratch paths. Use that login's own agent config directory and a private token
+file with mode 0600. Set `bind_addr`, `task_mcp_bind_addr` and
+`browser_mcp_bind_addr` in its `config.json` to three unused high loopback
+ports. Start the fixture agent in a dedicated terminal with
+`target/debug/gitterm-v6-agent serve --name stage6-fixture`. Activate the
+scratch catalog with `gitterm-v6-agent catalog-activate` and follow
+`gitterm-v6-agent state-activate --gpui-root PATH --yes` using the
+disposable presentation path. Build GPUI with
+`nice -n 10 scripts/cargo.sh build --manifest-path gpui/Cargo.toml -j 3`
+and start `gpui/target/debug/gitterm-gpui --live`. Keep both PIDs from the
+launch terminals. Use the native menus and stop or restart only processes
+started for the rehearsal.
+
+1. **AppKit startup and quit.** Quit the fixture desktop, stop the fixture
+   agent from its terminal, and snapshot the scratch trees with `find`.
+   Start GPUI with `--live` and check `lsof -a -p PID -iTCP -sTCP:LISTEN`
+   for its PID while the waiting window is open. Capture
+   `ps -axo pid,ppid,command` before and during launch, then press Cmd+Q
+   and compare the scratch paths.
+   Expect a retry window, no listener or browser process, normal AppKit
+   termination, and no new files for the agent-owned services.
+2. **Native disconnect and reconnect.** Start both fixture processes, open
+   Work with an open PR confirmation, and show a saved task in the task rail.
+   Stop the fixture agent from its terminal. In Work and the task rail,
+   verify the previous rows and stale messages. Attempt the open confirmation,
+   the Usage routing pin, and Index older chats in Find and Work. Expect
+   disabled controls and instructions to reconnect. Start the same agent
+   again and verify refreshed rows, cleared stale messages and available
+   controls after the connection and PR snapshot return.
+3. **Installed old remote Mac and phone.** Make the fixture agent's shared
+   listener reachable on the isolated test network. On a second Mac running
+   the pre-Stage-6 client, add that test endpoint and share token in Machines,
+   select the remote test workspace, and attach its seeded chat. Expect the
+   supported remote catalog and chat flows to work. The shared token must
+   receive no local-owner PR index, subsystem data, or MCP credentials.
+   For the legacy PR projection, run a compatible older desktop as local
+   owner before raising the Stage 6 floor, open Work and trigger a seeded PR
+   refresh. Expect the full legacy update within the 1 s coalescing interval.
+   Start an old paired phone application from a terminated state and open an
+   agent-owned chat. Pair a current phone, open the same chat, then revoke
+   only the current phone in the pairing panel. Expect the old phone to
+   retain access. Expect the current phone's socket to close and a fresh
+   launch with its saved credential to require pairing again. With the
+   desktop closed, complete one fixture chat turn and confirm the paired
+   phone receives one push. This part verifies actual device and APNs
+   behavior with the coordinator's test signing and provisioning.
+4. **Inherited Chrome and native recording.** On the test login, start the
+   scratch browser before activating B and leave its profile open. Start the
+   Stage 6 agent and activate B. Expect a message to close the browser, the
+   existing browser to stay open, and the other services to remain available.
+   Quit the fixture browser normally and retry B. Verify the same profile and
+   recordings in the agent root, and verify a new recording can be opened
+   through the agent.
+5. **PR timing with native focus.** Use the §5 slice 0 synthetic data
+   (45 workspaces, 170 repositories, 905 PRs, three account mappings) and the
+   same seeded-latency `gh` stub for both versions. Put the stub first on the
+   polling owner's PATH in each launch terminal. Restore identical scratch
+   seed files at each start with 150 PRs due. Record API and identity
+   processes, median and p95 latency, round duration, admission deferrals,
+   deadline skips and five-round backlog throughput. Run v6 with Work
+   focused and then with a different application focused. Run Stage 6 in
+   both focus states and with GPUI closed while the agent continues running.
+   Expect eight reads per open PR, one per closed or merged read, at most 25
+   admissions, the 90 s deadline behavior and timing within the noise of the
+   repeated v6 runs. The release test verifies process and admission counts
+   independently of AppKit scheduling or network timing.
+
 ## 6. Behaviour changes versus v6
 
 1. **PR, fact, plan-limit, browser and new delegation-log files move to the
@@ -1063,9 +1240,10 @@ agent. Applying incremental catalog deltas still decodes only changed rows.
    stays open if inherited. Handoff B waits for the user to close it, and
    browser tools are unavailable until B is active. The old path is empty
    after the move.
-6. **PR updates on the wire are deltas** for new clients. Old remote Macs
-   still get the full snapshot, **delayed up to 1 s** by the
-   once-per-second coalescing.
+6. **PR updates on the wire are deltas** for new local-owner clients.
+   Compatible local-owner clients without `pr_deltas` receive a full snapshot
+   **delayed up to 1 s** by coalescing. Shared bearers receive no PR index
+   under §3.3.
 7. **Task commands pause during the transfer**, while the executor mutex is
    held for the R/F/L activation: at most 2 s. PR polling stops from the
    owner's stop to the restart on the agent root.
