@@ -91,5 +91,6 @@
   },
   "work_notes": {
     "auto_commit": true
-  }
+  },
+  "selection_color": "blue"
 }

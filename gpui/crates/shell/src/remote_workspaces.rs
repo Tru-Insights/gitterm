@@ -1069,6 +1069,12 @@ impl Shell {
         }
         self.watch_host_catalogs(window, cx);
         self.prune_mirror_workers(cx);
+        let remotes = &self.remote.remotes;
+        self.owner.update(cx, |owner, cx| {
+            if owner.retain_host_notices(|id| remotes.iter().any(|remote| remote.id == id)) {
+                cx.notify();
+            }
+        });
         let capability = if cx
             .try_global::<LiveWorkspaces>()
             .is_some_and(|live| live.0.uses_agent_catalog())
@@ -1371,12 +1377,7 @@ impl Shell {
                                 let notice = s.remote.mirrors.migration_notices.get(&remote.id)
                                     .filter(|notices| !notices.is_empty())
                                     .map(|notices| format!("{error_prefix}{}", notices.join(". ")));
-                                s.owner.update(cx, |o, _| {
-                                    if o.error != notice && (notice.is_some() || o.error.as_ref().is_some_and(|error| error.starts_with(&error_prefix))) {
-                                        o.error = notice;
-                                        changed = true;
-                                    }
-                                });
+                                changed |= s.owner.update(cx, |o, _| o.set_host_notice(&remote.id, notice));
                                 if !streaming {
                                     changed |= !matches!(s.remote.mirrors.catalogs.get(&remote.id), Some(Ok(old)) if old == &catalog);
                                     s.remote.mirrors.catalogs.insert(remote.id.clone(), Ok(catalog));
@@ -1424,8 +1425,7 @@ impl Shell {
                                 }
                                 let message = format!("{error_prefix}{error}");
                                 s.owner.update(cx, |o, cx| {
-                                    if o.error.as_ref() != Some(&message) {
-                                        o.error = Some(message);
+                                    if o.set_host_notice(&remote.id, Some(message)) {
                                         cx.notify();
                                     }
                                 });

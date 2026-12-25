@@ -470,7 +470,10 @@ fn remote_parity_live_failures_surface_without_local_fallback(cx: &mut TestAppCo
             &source,
             Path::new(&format!("{ROOT}/src/example.rs")),
             true,
-            14.
+            crate::content::TextLook {
+                font: 14.,
+                selection: 0,
+            },
         )
         .unwrap()
         .html()
