@@ -984,6 +984,7 @@ impl CatalogWriter {
         workspace_uid: &str,
         session_uid: &str,
         reason: gitterm_core::park::WakeReason,
+        attention: Option<Arc<super::attention_service::AttentionHub>>,
     ) {
         let Ok(snapshot) = self.snapshot() else {
             return;
@@ -1008,6 +1009,7 @@ impl CatalogWriter {
             },
         };
         let queue = self.queue.clone();
+        let workspace_uid = workspace_uid.to_owned();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             eprintln!("[workspace catalog] cannot wake {workspace_uid}: agent runtime unavailable");
             return;
@@ -1026,8 +1028,14 @@ impl CatalogWriter {
                 Err(CatalogError::Busy | CatalogError::Uncertain(_)) => wake(request).await,
                 result => result,
             };
-            if let Err(error) = result {
-                eprintln!("[workspace catalog] cannot wake running park: {error:?}");
+            match result {
+                Ok((_, Some(_))) => {
+                    if let Some(attention) = attention {
+                        attention.parked_return(&workspace_uid, reason);
+                    }
+                }
+                Ok((_, None)) => {}
+                Err(error) => eprintln!("[workspace catalog] cannot wake running park: {error:?}"),
             }
         });
     }

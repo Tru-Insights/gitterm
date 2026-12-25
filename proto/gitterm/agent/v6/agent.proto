@@ -1849,3 +1849,114 @@ message FindRankingState {
   bool present = 1;
   string state = 2;
 }
+
+// Stage 7, slice 6. Desktop only. Requires gitterm-stage7: v1.
+service Attention {
+  rpc Watch(AttentionWatchRequest) returns (stream AttentionWatchEvent);
+  rpc SetFront(AttentionSetFrontRequest) returns (AttentionReceipt);
+  rpc SetNotify(AttentionSetNotifyRequest) returns (AttentionReceipt);
+  rpc Visit(AttentionVisitRequest) returns (AttentionReceipt);
+  rpc Ack(AttentionAckRequest) returns (AttentionReceipt);
+}
+
+message AttentionCursor {
+  string agent_epoch = 1;
+  uint64 seq = 2;
+  // An opaque identifier for this viewer's retained stream history.
+  string history = 3;
+}
+
+message AttentionWatchRequest {
+  string viewer_id = 1;
+  bool notify = 2;
+  AttentionCursor from = 3;
+}
+
+message AttentionSetFrontRequest {
+  string request_id = 1;
+  string viewer_id = 2;
+  optional string workspace_uid = 3;
+  optional string session_uid = 4;
+  optional string task_id = 5;
+}
+
+message AttentionSetNotifyRequest {
+  string viewer_id = 1;
+  bool enabled = 2;
+  string request_id = 3;
+}
+
+message AttentionVisitRequest {
+  string request_id = 1;
+  string session_uid = 2;
+}
+
+message AttentionAckRequest {
+  string viewer_id = 1;
+  repeated string notice_ids = 2;
+  string request_id = 3;
+}
+
+message AttentionReceipt {}
+
+enum SessionAttentionReason {
+  SESSION_ATTENTION_REASON_UNSPECIFIED = 0;
+  SESSION_ATTENTION_REASON_HUMAN_INPUT_REQUIRED = 1;
+  SESSION_ATTENTION_REASON_AGENT_FAILED = 2;
+  SESSION_ATTENTION_REASON_COMPLETED_UNREAD = 3;
+  SESSION_ATTENTION_REASON_DELEGATION_READY = 4;
+  SESSION_ATTENTION_REASON_DELEGATION_FAILED = 5;
+  SESSION_ATTENTION_REASON_DELEGATION_BLOCKED = 6;
+}
+
+enum AttentionDelegationKind {
+  ATTENTION_DELEGATION_KIND_UNSPECIFIED = 0;
+  ATTENTION_DELEGATION_KIND_REVIEW = 1;
+  ATTENTION_DELEGATION_KIND_CONSULT = 2;
+  ATTENTION_DELEGATION_KIND_IMPLEMENT = 3;
+}
+
+message SessionAttention {
+  string session_uid = 1;
+  SessionAttentionReason reason = 2;
+  uint32 pending = 3;
+  // Unix milliseconds. Zero when there is no reason.
+  uint64 since = 4;
+  string workspace_uid = 5;
+  AttentionDelegationKind delegation_kind = 6;
+  bool running = 7;
+}
+
+message AttentionTarget {
+  oneof target {
+    string session_uid = 1;
+    string task_id = 2;
+    string workspace_uid = 3;
+  }
+}
+
+message AttentionNotice {
+  string notice_id = 1;
+  AttentionTarget target = 2;
+  string label = 3;
+  string title = 4;
+  string body = 5;
+  // Unix milliseconds.
+  uint64 raised_at = 6;
+  uint64 expires_at = 7;
+}
+
+message AttentionSnapshot {
+  repeated SessionAttention sessions = 1;
+  bool reset = 2;
+}
+
+message AttentionWatchEvent {
+  AttentionCursor cursor = 1;
+  oneof event {
+    AttentionSnapshot snapshot = 2;
+    SessionAttention session = 3;
+    AttentionNotice notice = 4;
+    string removed_session_uid = 5;
+  }
+}

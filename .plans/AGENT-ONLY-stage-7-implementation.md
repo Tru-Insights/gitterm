@@ -891,6 +891,53 @@ renders over ten idle seconds. The two initial Repo timing failures and
 the Stage 6 transfer timeout passed in isolation and in the full root
 rerun.
 
+### 5.4 Slice 6 agent half (12-25)
+
+The macOS agent serves `attention_v1` on the verified-device owner listener
+and on the shared desktop bearer listener, including all five RPCs through the
+Stage 4 relay. The phone routes and APNs policy stay independent. The service
+feeds the existing notifier once per viewer on a changed observation. It
+keeps notice IDs across valid resumes and gives each Watch a scoped snapshot.
+Clients echo the entire cursor, including the opaque viewer history ID.
+`SetNotify` and `Ack` carry request IDs per §2.1, as do `SetFront` and `Visit`.
+
+Chat inputs come from original agent events. Task and delegation inputs come
+from changed commit slots, and worker live inputs reuse the task host's
+publication. OSC 0/2 titles come from the ordinary mode parser and the existing
+worker screen parser. Parked-return notices follow the committed running-park
+wake and use the v6 bypass for finished and failed wakes. Only a live viewer's
+`SetFront` can acknowledge a task, on a front-task change. The acknowledgement
+runs on a blocking worker. This slice needs no desktop notification sender or
+additional timer. Detached viewer expiry is checked on access and observation
+changes.
+
+At 70 panes and a 10,000-event chat, output text does no attention reduction.
+A relevant chat event updates one session, and only changed wire state
+publishes a session delta. A changed notifier input evaluates the full set of
+authorized targets per viewer (around 100 targets × up to three ordinary
+viewers). None of that work redraws a pane in this slice.
+
+**Laptop measurement.** `title_tracker_bench` passed on a MacBook Pro with
+Apple M5 Max using the Stage 4 70-stream, 256 MiB PTY harness. The samples
+interleaved tracking off and on, with one warm-up and five measured pairs per
+route. Throughput and frame latency are medians of the five runs.
+
+| Route | Throughput off / on | On relative to off | Frame p95 off / on | Added p95 |
+|---|---:|---:|---:|---:|
+| Direct | 38.78 / 39.31 MiB/s | 101.37% | 1.252 / 1.196 ms | −0.056 ms |
+| Relay | 37.87 / 37.81 MiB/s | 99.86% | 1.483 / 1.512 ms | +0.029 ms |
+
+The mini gate and laptop-to-mini run remain part of cutover verification.
+
+**Desktop cutover checks.** `laptop_notified_for_hidden_mini_workspace` including
+the older-host fallback, the presentation half of `mute_is_per_client`,
+`hidden_chat_no_attention_ingest`, `notification_presenter_never_requests_at_notice`,
+`gpui_attention_guard`, and the standing
+`idle_redraw_tests::big_workspace_attention_pulse_budget`. Run
+`bundle_banner_while_frontmost`, `bundle_authorization_at_launch`,
+`bundle_denied_state_visible`, and `bundle_authorization_survives_two_installs`
+on the signed gate bundle.
+
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else

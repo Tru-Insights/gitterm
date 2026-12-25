@@ -350,7 +350,8 @@ if [ -f "${0%/*}/hang" ]; then
 fi
 exec /usr/bin/git "$@"
 "#,
-            Duration::from_millis(400),
+            // Also covers healthy reads, which are slow under a full suite.
+            Duration::from_millis(1500),
         )),
     )
     .await;
@@ -389,7 +390,8 @@ if [ -f "${0%/*}/hang" ]; then
 fi
 exec /usr/bin/git "$@"
 "#,
-            Duration::from_millis(400),
+            // Also covers healthy reads, which are slow under a full suite.
+            Duration::from_millis(1500),
         )),
     )
     .await;

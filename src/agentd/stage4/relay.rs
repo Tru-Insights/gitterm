@@ -141,6 +141,7 @@ where
 
 pub const AGENT_SERVICE: &str = "gitterm.agent.v6.GitTermAgent";
 pub const CATALOG_SERVICE: &str = "gitterm.agent.v6.WorkspaceCatalog";
+const ATTENTION_SERVICE: &str = "gitterm.agent.v6.Attention";
 const FIND_SERVICE: &str = "gitterm.agent.v6.Find";
 const MARKS_SERVICE: &str = "gitterm.agent.v6.ReviewMarks";
 
@@ -170,6 +171,11 @@ fn is_stream(path: &str) -> Option<bool> {
             | "CreatePhonePairing"
             | "ListPhones"
             | "RevokePhone" => Some(false),
+            _ => None,
+        },
+        ATTENTION_SERVICE => match method {
+            "Watch" => Some(true),
+            "SetFront" | "SetNotify" | "Visit" | "Ack" => Some(false),
             _ => None,
         },
         FIND_SERVICE => match method {
