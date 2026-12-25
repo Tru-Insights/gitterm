@@ -37,6 +37,7 @@ const RETIRED_PATHS: &[&str] = &[
     "plan-limits.json",
     "github-accounts.json",
     "chat-meta",
+    "worker-pr-scans",
     "merge-plans",
     "pane-deliveries.json",
     "browser-profile",
@@ -144,6 +145,7 @@ fn stage6_guard_rejects_planted_writer_and_path() {
                 prepare_on(listener);
         }
         fn preview(dir: &Path) {
+            let markers = dir.join("worker-pr-scans");
             chat_facts::load_facts(&dir.join("chat-meta"));
             WatchFile::load(&WatchFile::path_in(dir));
             merge_plan::load_plans(&merge_plan::plans_dir(dir));
@@ -157,6 +159,7 @@ fn stage6_guard_rejects_planted_writer_and_path() {
     assert!(!found.contains(&"recordings"));
     for prohibited in [
         "load_facts",
+        "worker-pr-scans",
         "WatchFile::load",
         "merge_plan::load_plans",
         "PlanLimitsFile::load",

@@ -317,6 +317,48 @@ fn import_f_keeps_unknown_and_corrupt_and_imports_l() {
 }
 
 #[test]
+fn import_f_keeps_worker_pr_scan_markers() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.source("worker-pr-scans")).unwrap();
+    fs::write(fixture.source("worker-pr-scans/finished"), b"").unwrap();
+    let pending = work::Pending::precopy(&fixture.lock, &fixture.source).unwrap();
+    fs::write(fixture.source("worker-pr-scans/finished-during-copy"), b"").unwrap();
+    pending
+        .activate(&fixture.lock, &fixture.source, &fixture.floor)
+        .unwrap();
+    for name in ["finished", "finished-during-copy"] {
+        let marker = format!("worker-pr-scans/{name}");
+        assert_eq!(fs::read(fixture.destination(&marker)).unwrap(), b"");
+        assert!(fixture.source(&marker).is_file());
+    }
+}
+
+#[test]
+#[ignore = "manual Stage 6 pre-copy timing on the host filesystem"]
+fn precopy_920_small_files() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.source("chat-meta")).unwrap();
+    fs::create_dir(fixture.source("worker-pr-scans")).unwrap();
+    let fact = serde_json::to_vec(&gitterm_core::chat_facts::ChatFacts::default()).unwrap();
+    for id in 0..900 {
+        fs::write(
+            fixture.source(&format!("chat-meta/claude-{id}.json")),
+            &fact,
+        )
+        .unwrap();
+    }
+    for id in 0..20 {
+        fs::write(fixture.source(&format!("worker-pr-scans/{id}")), b"").unwrap();
+    }
+    let start = Instant::now();
+    work::Pending::precopy(&fixture.lock, &fixture.source).unwrap();
+    eprintln!(
+        "Stage 6 pre-copy of 920 files: {:.3}s",
+        start.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
 fn import_b_rename() {
     let fixture = Fixture::new();
     let profile = fixture.source("browser-profile");
@@ -374,6 +416,54 @@ fn import_b_waits_for_chrome_and_resumes_after_rename() {
     })
     .unwrap();
     assert_eq!(fs::metadata(&installed).unwrap().ino(), inode);
+    assert!(fixture.floor.is_active("b"));
+}
+
+#[test]
+fn import_b_resumes_with_renumbered_devices_and_refuses_replacement() {
+    let fixture = Fixture::new();
+    let profile = fixture.source("browser-profile");
+    let installed = fixture.destination("browser-profile");
+    let recordings = fixture.source("recordings");
+    fs::create_dir(&profile).unwrap();
+    fs::create_dir(&recordings).unwrap();
+    browser::activate_after_release(&fixture.lock, &fixture.source, &fixture.floor, |_| {
+        Err(work::bad("profile busy"))
+    })
+    .unwrap_err();
+    let mut saved = receipt::load(&fixture.lock, "b").unwrap().unwrap();
+    let profile_info = fs::metadata(&profile).unwrap();
+    let recordings_info = fs::metadata(&recordings).unwrap();
+    saved.extra.insert(
+        "moves".into(),
+        serde_json::json!({
+            "browser-profile": [profile_info.dev() + 1, profile_info.ino()],
+            "recordings": [recordings_info.dev() + 1, recordings_info.ino()],
+        }),
+    );
+    receipt::save(&fixture.lock, &saved).unwrap();
+    fs::rename(&profile, &installed).unwrap();
+    // Keep the original directory allocated so the replacement has a
+    // different inode, even on a filesystem that reuses freed inodes.
+    let original = fixture.source("original-recordings");
+    fs::rename(&recordings, &original).unwrap();
+    fs::create_dir(&recordings).unwrap();
+    let error =
+        browser::activate_after_release(&fixture.lock, &fixture.source, &fixture.floor, |_| Ok(()))
+            .unwrap_err();
+    assert!(error.to_string().contains("recordings"), "{error}");
+    assert!(!fixture.floor.is_active("b"));
+    fs::remove_dir(&recordings).unwrap();
+    fs::rename(&original, &recordings).unwrap();
+    browser::activate_after_release(&fixture.lock, &fixture.source, &fixture.floor, |_| Ok(()))
+        .unwrap();
+    assert_eq!(fs::metadata(&installed).unwrap().ino(), profile_info.ino());
+    assert_eq!(
+        fs::metadata(fixture.destination("recordings"))
+            .unwrap()
+            .ino(),
+        recordings_info.ino()
+    );
     assert!(fixture.floor.is_active("b"));
 }
 

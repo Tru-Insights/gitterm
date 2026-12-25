@@ -27,7 +27,7 @@ const R: &[&str] = &[
     "merge-plans",
     "github-accounts.json",
 ];
-const F: &[&str] = &["chat-meta", "stage6-recovery"];
+const F: &[&str] = &["chat-meta", "worker-pr-scans", "stage6-recovery"];
 const L: &[&str] = &["plan-limits.json"];
 const GROUP: &str = "rfl";
 const MEMBERS: [(&str, &[&str]); 3] = [("r", R), ("f", F), ("l", L)];
@@ -155,6 +155,11 @@ pub(in crate::agentd) fn write_stage(
     bytes: &[u8],
     modified: SystemTime,
 ) -> Result<()> {
+    write_staged_file(path, bytes, modified)?;
+    sync_dir(path.parent().expect("Stage 6 file parent"))
+}
+
+fn write_staged_file(path: &Path, bytes: &[u8], modified: SystemTime) -> Result<()> {
     let parent = path.parent().expect("Stage 6 file parent");
     let scratch = parent.join(format!(".stage6-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
@@ -172,7 +177,7 @@ pub(in crate::agentd) fn write_stage(
         let _ = fs::remove_file(&scratch);
         return Err(state_handoff::context(path, "copy Stage 6 file", error));
     }
-    sync_dir(parent)
+    Ok(())
 }
 
 fn inspect_tree(inventory: &mut Inventory, path: &Path, target: &Path) -> Result<()> {
@@ -328,6 +333,7 @@ fn materialize(
         .map(|record| (record.path.clone(), record))
         .collect();
     let mut notes: BTreeSet<_> = std::mem::take(&mut saved.notes).into_iter().collect();
+    let mut dirty_dirs = BTreeSet::new();
     let accounts = Path::new("github-accounts.json");
     if final_read && prior.stamps.contains_key(accounts) != current.files.contains_key(accounts) {
         return Err(bad("github-accounts.json changed during the move; retry"));
@@ -340,6 +346,7 @@ fn materialize(
         let path = staged.join(relative);
         fs::remove_file(&path)
             .map_err(|error| state_handoff::context(&path, "remove stale Stage 6 copy", error))?;
+        dirty_dirs.insert(relative.parent().expect("Stage 6 file parent"));
     }
     for relative in prior
         .dirs
@@ -351,9 +358,14 @@ fn materialize(
         fs::remove_dir(&path).map_err(|error| {
             state_handoff::context(&path, "remove stale Stage 6 directory", error)
         })?;
+        dirty_dirs.insert(relative.parent().expect("Stage 6 directory parent"));
     }
     for relative in &current.dirs {
         private_dir(&staged.join(relative))?;
+        if !prior.dirs.contains(relative) {
+            dirty_dirs.insert(relative.as_path());
+            dirty_dirs.insert(relative.parent().expect("Stage 6 directory parent"));
+        }
     }
     for (relative, input) in &current.files {
         let unchanged = prior.stamps.get(relative) == Some(&input.stamp);
@@ -380,10 +392,21 @@ fn materialize(
             notes.insert(note);
         }
         if !unchanged {
-            write_stage(&staged.join(relative), &bytes, record.modified)?;
+            write_staged_file(&staged.join(relative), &bytes, record.modified)?;
+            dirty_dirs.insert(relative.parent().expect("Stage 6 file parent"));
             recopy += 1;
         }
         saved.files.push(record);
+    }
+    // The files are already synced. Flush each surviving changed directory
+    // once, children first. Both callers sync the staging root before saving
+    // the receipt, which also flushes changes made directly in that root.
+    for relative in dirty_dirs
+        .into_iter()
+        .rev()
+        .filter(|dir| current.dirs.contains(*dir))
+    {
+        sync_dir(&staged.join(relative))?;
     }
     saved.notes = notes.into_iter().collect();
     let manifest = Manifest {

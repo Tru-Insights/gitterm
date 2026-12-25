@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, os::unix::fs::MetadataExt, path::Path};
 
-use gitterm_core::state_lock::StateLock;
+use gitterm_core::state_lock::{same_saved_directory, StateLock};
 
 use crate::agentd::{
     stage4::{
@@ -76,7 +76,7 @@ pub(super) fn activate_after_release(
         let expected = moves.get(name).copied();
         match (from_id, to_id, expected) {
             (None, None, None) => {}
-            (Some(id), None, Some(expected)) if id == expected => {
+            (Some(id), None, Some(expected)) if same_saved_directory(expected, id) => {
                 if id.0 != lock.identity().0 {
                     return Err(bad(format!(
                         "Browser data at {} and {} are on different volumes; select an agent root on the same volume and retry",
@@ -88,7 +88,13 @@ pub(super) fn activate_after_release(
                 }
                 pending.push((from, to));
             }
-            (None, Some(id), Some(expected)) if id == expected => {
+            (None, Some(id), Some(expected)) if same_saved_directory(expected, id) => {
+                if id.0 != lock.identity().0 {
+                    return Err(bad(format!(
+                        "Browser data at {} and {} are on different volumes; select an agent root on the same volume and retry",
+                        to.display(), agent.display(),
+                    )));
+                }
                 if name == "browser-profile" {
                     verify_profile(&to)?;
                 }
