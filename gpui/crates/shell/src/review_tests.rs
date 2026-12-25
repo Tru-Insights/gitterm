@@ -295,3 +295,49 @@ fn exercise_review(cx: &mut TestAppContext, git_first: bool) {
         state.store.save(&state.dock.read(cx).dump(cx)).unwrap();
     });
 }
+
+pub(crate) fn fixture_review(
+    owner: usize,
+    root: std::path::PathBuf,
+) -> Result<
+    (
+        gitterm_core::status::GitStatusSnapshot,
+        gitterm_gpui_review::model::Patches,
+    ),
+    String,
+> {
+    use gitterm_core::git_diff::{DiffRequest, collect_review_patches};
+    let status = gitterm_core::git_status::collect_repo_status(&root);
+    let snapshot = gitterm_core::status::GitStatusSnapshot {
+        tab_id: owner,
+        repo_path: status.root,
+        repo_name: status.repo_name,
+        branch_name: status.branch_name,
+        is_git_repo: status.is_git_repo,
+        staged: status.staged,
+        unstaged: status.unstaged,
+        untracked: status.untracked,
+        error: None,
+    };
+    if !snapshot.is_git_repo {
+        return Err(format!("not a Git repository: {}", root.display()));
+    }
+    let mut patches = gitterm_gpui_review::model::Patches::new();
+    for (group, files) in [
+        (Group::Staged, &snapshot.staged),
+        (Group::Unstaged, &snapshot.unstaged),
+        (Group::Untracked, &snapshot.untracked),
+    ] {
+        for file in files {
+            let request = DiffRequest {
+                root: root.clone(),
+                file_path: file.path.clone(),
+                staged: file.is_staged,
+            };
+            for patch in collect_review_patches(&request, 100, 20_000, 4 * 1024 * 1024)? {
+                patches.insert((group, patch.path), patch.patch.into());
+            }
+        }
+    }
+    Ok((snapshot, patches))
+}

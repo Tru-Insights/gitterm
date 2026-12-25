@@ -17,7 +17,6 @@ use gpui_component::{
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 actions!(native_review, [NextFile, PreviousFile, ToggleViewed]);
@@ -40,41 +39,25 @@ pub fn run_fixture(args: Vec<OsString>) {
             std::process::exit(1);
         }
     };
-    run(model, None);
+    run(model, "GitTerm · Native review fixtures");
 }
 
-pub fn run_repo(path: PathBuf) {
-    run(ReviewModel::default(), Some(path));
+pub fn run_repo(
+    snapshot: &gitterm_core::status::GitStatusSnapshot,
+    patches: &crate::model::Patches,
+) -> Result<(), String> {
+    run(
+        ReviewModel::new(snapshot, patches)?,
+        "GitTerm · Repository review",
+    );
+    Ok(())
 }
 
-fn run(model: ReviewModel, repo: Option<PathBuf>) {
-    let executor = repo.as_ref().map(|_| {
-        Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .build()
-                .expect("create review executor"),
-        )
-    });
-    let title = if repo.is_some() {
-        "GitTerm · Repository review"
-    } else {
-        "GitTerm · Native review fixtures"
-    };
+fn run(model: ReviewModel, title: &'static str) {
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
         init(cx);
-        // Retain the one host executor through application shutdown, even after
-        // the one-shot review load finishes. Job runtimes also close on drop.
-        let process_executor = executor.clone();
-        cx.on_app_quit(move |_| {
-            let executor = process_executor.clone();
-            async move {
-                drop(executor);
-            }
-        })
-        .detach();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -90,26 +73,6 @@ fn run(model: ReviewModel, repo: Option<PathBuf>) {
             },
             move |window, cx| {
                 let view = cx.new(|cx| ReviewView::new(model, window, cx));
-                if let (Some(path), Some(executor)) = (repo, executor) {
-                    view.update(cx, |view, _| view.loading = true);
-                    let review = view.downgrade();
-                    cx.spawn(async move |cx| {
-                        let result = crate::repo::load(executor.handle(), 0, path).await;
-                        _ = review.update(cx, |view, cx| {
-                            view.loading = false;
-                            match result {
-                                Ok((snapshot, patches)) => {
-                                    if let Err(error) = view.replace(&snapshot, &patches, cx) {
-                                        view.model.error = Some(error);
-                                    }
-                                }
-                                Err(error) => view.model.error = Some(error),
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )

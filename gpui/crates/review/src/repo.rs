@@ -1,204 +1,412 @@
-//! One-shot local review source. Hosts supply the process executor; no polling.
+//! Repo service adapters for both review renderers.
 use crate::model::{Group, Patches};
 use gitterm_core::{
-    git_diff::DiffRequest,
-    runtime::{DiffOutcome, DiffRuntime, StatusOutcome, StatusRuntime},
-    status::{GitFileStatus, GitStatusSnapshot, StatusCommand},
-};
-use std::path::PathBuf;
-use tokio::runtime::Handle;
-
-use gitterm_core::{
-    git_facts::{
-        BaseChoice, BaseSource, GIT_TIMEOUT, base_candidates, choose_nearest, git_text,
-        measure_bases, run_git_lines,
+    remote::repo::{BaseChoice, BaseSource, DiffSource},
+    remote::{
+        protocol::v6 as pb,
+        repo::{self, Scope},
     },
     review::{
-        model::ReviewTarget,
+        model::{
+            FileStatus, LineOp, ReviewCommit, ReviewDiff, ReviewFile, ReviewHunk, ReviewLine,
+            ReviewLoad, ReviewSource, ReviewTarget, ReviewTotals, ReviewTurn, classify_path,
+        },
         state::{CollectStamp, Intent},
     },
-    work::summary::StatusCounts,
+    status::GitStatusSnapshot,
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
 };
 
-/// Read-only branch choices; default selection uses the shared nearest-base policy.
-pub async fn aggregate_target(root: PathBuf) -> Result<(ReviewTarget, Vec<BaseChoice>), String> {
-    let mut counts = StatusCounts::default();
-    run_git_lines(
-        &root,
-        &[
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain=v2",
-            "--branch",
-        ],
-        GIT_TIMEOUT,
-        |line| counts.observe(line, 1),
-    )
-    .await?;
-    let mut candidates = base_candidates(None, counts.head.as_deref(), counts.upstream.as_deref());
-    let measured = measure_bases(&root, &mut candidates, &mut 0).await?;
-    let base = choose_nearest(&candidates, &measured).map(|(base, _)| base);
-    let refs = git_text(
-        &root,
-        &[
-            "--no-optional-locks",
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/heads/",
-            "refs/remotes/",
-        ],
-        GIT_TIMEOUT,
-    )
-    .await?;
-    let mut choices = Vec::new();
-    for reference in refs.lines() {
-        let (reference, source) = if let Some(local) = reference.strip_prefix("refs/heads/") {
-            (local, BaseSource::Local)
-        } else if let Some(remote) = reference.strip_prefix("refs/remotes/") {
-            if remote.ends_with("/HEAD") {
-                continue;
+pub async fn review(
+    scope: Scope,
+    owner: usize,
+    root: PathBuf,
+    revision: u64,
+) -> Result<(GitStatusSnapshot, Patches), String> {
+    use pb::{repo_file_change::Group as WireGroup, repo_review_event::Update};
+    let request = scope
+        .request(pb::RepoReviewRequest {
+            workspace_uid: scope.workspace_uid.clone(),
+            checkout: root.to_string_lossy().into_owned(),
+            revision,
+        })
+        .map_err(repo::message)?;
+    let mut stream = scope
+        .client()
+        .await
+        .map_err(repo::message)?
+        .review(request)
+        .await
+        .map_err(repo::message)?
+        .into_inner();
+    let mut status = None;
+    let mut patches = Patches::new();
+    let mut renames = BTreeMap::new();
+    while let Some(event) = stream.message().await.map_err(repo::message)? {
+        if event.revision != revision {
+            return Err("Repo review revision changed".into());
+        }
+        match event.update {
+            Some(Update::Status(value)) => status = Some(repo::status_snapshot(value, owner)),
+            Some(Update::Patch(patch)) => {
+                let group = match WireGroup::try_from(patch.group) {
+                    Ok(WireGroup::Staged) => Group::Staged,
+                    Ok(WireGroup::Unstaged) => Group::Unstaged,
+                    Ok(WireGroup::Untracked) => Group::Untracked,
+                    _ => return Err("Invalid Repo review group".into()),
+                };
+                let key = (group, patch.path);
+                if let Some(old_path) = patch.old_path {
+                    renames.insert((group, old_path), key.1.clone());
+                }
+                patches.insert(key, patch.patch.into());
             }
-            (remote, BaseSource::Remote)
-        } else {
-            continue;
-        };
-        choices.push(BaseChoice {
-            reference: reference.into(),
-            source,
-            considered: 1,
+            None => return Err("Empty Repo review event".into()),
+        }
+    }
+    let mut status = status.ok_or("Repo review contained no status")?;
+    for (group, files) in [
+        (Group::Staged, &mut status.staged),
+        (Group::Unstaged, &mut status.unstaged),
+        (Group::Untracked, &mut status.untracked),
+    ] {
+        let mut seen = HashSet::new();
+        files.retain_mut(|file| {
+            let key = (group, file.path.clone());
+            if !patches.contains_key(&key)
+                && let Some(path) = renames.get(&key)
+            {
+                file.path.clone_from(path);
+            }
+            patches.contains_key(&(group, file.path.clone())) && seen.insert(file.path.clone())
         });
     }
-    let target = ReviewTarget {
-        repo: root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        checkout: root,
-        branch: counts.head.unwrap_or_else(|| "(detached)".into()),
-        owner: "local review".into(),
-        base,
+    Ok((status, patches))
+}
+
+/// Resolve a chat file against its own checkout's latest status.
+pub async fn edit(
+    scope: Scope,
+    checkout: PathBuf,
+    file: PathBuf,
+    known: Option<ReviewTarget>,
+) -> Result<gitterm_core::review::model::EditReview, String> {
+    use gitterm_core::review::{
+        edit::checkout_relative,
+        model::{EditReview, edit_review_source},
     };
-    Ok((target, choices))
-}
-
-/// Preserve the effect's stamp verbatim. Only State decides whether it still applies.
-pub async fn collect_aggregate(stamp: CollectStamp) -> Intent {
-    collect_aggregate_with(stamp, None).await
-}
-
-/// `roots` is the host's read-only turn snapshot source; without it turn
-/// sources fail loudly and every other source is unaffected.
-pub async fn collect_aggregate_with(
-    stamp: CollectStamp,
-    roots: Option<gitterm_core::turn_snapshots::SnapshotRoots>,
-) -> Intent {
-    let result = match roots {
-        Some(roots) => {
-            gitterm_core::review::collect::load_review_source(
-                stamp.target.clone(),
-                stamp.source.clone(),
-                &roots,
-            )
-            .await
-        }
+    use pb::repo_checkout_event::Update;
+    let focus = checkout_relative(&checkout, &file)?;
+    let mut client = scope.client().await.map_err(repo::message)?;
+    let mut stream = client
+        .watch_checkout(
+            scope
+                .request(pb::RepoWatchCheckoutRequest {
+                    workspace_uid: scope.workspace_uid.clone(),
+                    checkout: checkout.to_string_lossy().into_owned(),
+                    fields: vec![pb::RepoField::Status as i32],
+                    focused: true,
+                    from: None,
+                })
+                .map_err(repo::message)?,
+        )
+        .await
+        .map_err(repo::message)?
+        .into_inner();
+    let status = match stream
+        .message()
+        .await
+        .map_err(repo::message)?
+        .and_then(|event| event.update)
+    {
+        Some(Update::Snapshot(snapshot)) => snapshot.status,
+        _ => None,
+    }
+    .ok_or("Repo returned no checkout status")?;
+    if !status.is_git_repo {
+        return Err("The file is outside a Git checkout".into());
+    }
+    drop(stream);
+    let uncommitted = status
+        .staged
+        .iter()
+        .chain(&status.unstaged)
+        .any(|row| row.path == focus)
+        || status.untracked.iter().any(|row| {
+            row.path == focus || row.path.ends_with('/') && focus.starts_with(&row.path)
+        });
+    let target = match known {
+        Some(target) => target,
         None => {
-            gitterm_core::review::collect::load_review_source_with_snapshots(
-                stamp.target.clone(),
-                stamp.source.clone(),
-                async { Err("turn review requires a host-provided snapshot source".into()) },
-            )
-            .await
+            let (mut target, _) = target(&scope, status.root.into()).await?;
+            target.owner = "opened from a chat".into();
+            target
         }
     };
+    let source = edit_review_source(uncommitted, target.base.is_some());
+    Ok(EditReview {
+        target,
+        source,
+        focus,
+    })
+}
+
+pub async fn target(
+    scope: &Scope,
+    root: PathBuf,
+) -> Result<(ReviewTarget, Vec<BaseChoice>), String> {
+    let checkout = root.to_string_lossy().into_owned();
+    let mut client = scope.client().await.map_err(repo::message)?;
+    let branches = client
+        .list_branches(
+            scope
+                .request(pb::RepoListBranchesRequest {
+                    workspace_uid: scope.workspace_uid.clone(),
+                    checkout: checkout.clone(),
+                })
+                .map_err(repo::message)?,
+        )
+        .await
+        .map_err(repo::message)?
+        .into_inner()
+        .branches;
+    let mut stream = client
+        .watch_branches(
+            scope
+                .request(pb::RepoWatchBranchesRequest {
+                    workspace_uid: scope.workspace_uid.clone(),
+                    branches: vec![pb::RepoWatchBranch {
+                        checkout,
+                        task_base: None,
+                    }],
+                    from: None,
+                })
+                .map_err(repo::message)?,
+        )
+        .await
+        .map_err(repo::message)?
+        .into_inner();
+    let first = stream
+        .message()
+        .await
+        .map_err(repo::message)?
+        .and_then(|event| event.branches.into_iter().next())
+        .ok_or("Repo returned no branch status")?;
+    let mut references = std::collections::BTreeMap::new();
+    for branch in branches {
+        references.insert(branch.name, BaseSource::Local);
+        if let Some(upstream) = branch.upstream {
+            references.entry(upstream).or_insert(BaseSource::Remote);
+        }
+    }
+    let choices = references
+        .into_iter()
+        .map(|(reference, source)| BaseChoice {
+            reference,
+            source,
+            considered: 1,
+        })
+        .collect();
+    Ok((
+        ReviewTarget {
+            checkout: first.checkout.into(),
+            repo: root
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            branch: first.head.unwrap_or_else(|| "(detached)".into()),
+            owner: "local review".into(),
+            base: first.base.map(decode_base).transpose()?,
+        },
+        choices,
+    ))
+}
+
+pub async fn aggregate(scope: Scope, stamp: CollectStamp) -> Intent {
+    let result = collect(&scope, &stamp).await;
     Intent::CollectFinished {
         stamp,
         result: Box::new(result),
     }
 }
 
-pub async fn load(
-    handle: &Handle,
-    owner: usize,
-    root: PathBuf,
-) -> Result<(GitStatusSnapshot, Patches), String> {
-    let (status_jobs, mut status_results) = StatusRuntime::new();
-    let (diff_jobs, mut diff_results) = DiffRuntime::new();
-    let result = async {
-        let id = status_jobs
-            .execute_with(
-                handle,
-                owner,
-                StatusCommand::CollectStatus { root: root.clone() },
-                gitterm_core::git_status::StatusReadOptions { fsmonitor: false },
-            )
-            .ok_or("status runtime closed")?;
-        let Some(StatusOutcome::Completed { job, mut snapshot }) = status_results.recv().await
-        else {
-            return Err("repository status cancelled".into());
-        };
-        if job != id {
-            return Err("unexpected status job".into());
-        }
-        if let Some(error) = &snapshot.error {
-            return Err(error.clone());
-        }
-        if !snapshot.is_git_repo {
-            return Err(format!("not a Git repository: {}", root.display()));
-        }
-        let mut patches = Patches::new();
-        for (group, statuses) in [
-            (Group::Staged, &mut snapshot.staged),
-            (Group::Unstaged, &mut snapshot.unstaged),
-            (Group::Untracked, &mut snapshot.untracked),
-        ] {
-            let mut files = Vec::new();
-            for status in statuses.iter() {
-                let request = DiffRequest {
-                    root: snapshot.repo_path.clone(),
-                    file_path: status.path.clone(),
-                    staged: status.is_staged,
-                };
-                let id = diff_jobs
-                    .collect_diff(handle, owner, request.clone())
-                    .ok_or("diff runtime closed")?;
-                let Some(DiffOutcome::Completed {
-                    job,
-                    snapshot: diff,
-                }) = diff_results.recv().await
-                else {
-                    return Err(format!("diff cancelled for {}", status.path));
-                };
-                if job != id || diff.request != request {
-                    return Err("unexpected diff job".into());
-                }
-                for patch in diff.patches? {
-                    let key = (group, patch.path.clone());
-                    if patches.insert(key, patch.patch.into()).is_some() {
-                        return Err(format!(
-                            "duplicate {} patch for {}",
-                            group.label(),
-                            patch.path
-                        ));
-                    }
-                    files.push(GitFileStatus {
-                        path: patch.path,
-                        ..status.clone()
-                    });
-                }
-            }
-            *statuses = files;
-        }
-        Ok((snapshot, patches))
-    }
-    .await;
-    // Account for all blocking workers even on source failure.
-    status_jobs.teardown().await;
-    diff_jobs.teardown().await;
-    result
+async fn collect(scope: &Scope, stamp: &CollectStamp) -> Result<ReviewLoad, String> {
+    use pb::repo_aggregate_review_request::Source;
+    let source = match &stamp.source {
+        ReviewSource::Uncommitted => Source::Uncommitted(true),
+        ReviewSource::VsBase => Source::VsBase(true),
+        ReviewSource::Commits(range) => Source::Commits(pb::RepoCommitReview {
+            range: range.as_ref().map(|range| pb::RepoCommitRange {
+                first: range.first.clone(),
+                last: range.last.clone(),
+                pending: range.pending,
+            }),
+        }),
+        ReviewSource::Turns { chat, selected } => Source::Turns(pb::RepoTurnReview {
+            chat: chat.clone(),
+            selected: *selected,
+        }),
+    };
+    let request = scope
+        .request(pb::RepoAggregateReviewRequest {
+            workspace_uid: scope.workspace_uid.clone(),
+            checkout: stamp.target.checkout.to_string_lossy().into_owned(),
+            base: stamp.target.base.as_ref().map(encode_base),
+            source: Some(source),
+        })
+        .map_err(repo::message)?;
+    let response = scope
+        .client()
+        .await
+        .map_err(repo::message)?
+        .aggregate_review(request)
+        .await
+        .map_err(repo::message)?
+        .into_inner();
+    let checkout = PathBuf::from(response.checkout);
+    let files = response
+        .files
+        .into_iter()
+        .map(review_file)
+        .collect::<Result<Vec<_>, _>>()?;
+    let source = if stamp.source == ReviewSource::Uncommitted {
+        DiffSource::Uncommitted
+    } else {
+        DiffSource::VsBase
+    };
+    Ok(ReviewLoad {
+        diff: ReviewDiff {
+            checkout: checkout.clone(),
+            branch: response.branch,
+            base: response.base.map(decode_base).transpose()?,
+            source,
+            merge_base: response.merge_base,
+            totals: ReviewTotals::of(&files),
+            files,
+            unlisted: response.unlisted as usize,
+        },
+        commits: response
+            .commits
+            .into_iter()
+            .map(|commit| ReviewCommit {
+                sha: commit.sha,
+                short_sha: commit.short_sha,
+                subject: commit.subject,
+                author: commit.author,
+                authored_at: commit.authored_at,
+            })
+            .collect(),
+        turns: response
+            .turns
+            .into_iter()
+            .map(|turn| ReviewTurn {
+                number: turn.number,
+                start: turn.start,
+                end: turn.end,
+                timestamp: turn.timestamp,
+            })
+            .collect(),
+        commits_truncated: response.commits_truncated,
+        commits_error: response.commits_error,
+        canonical_checkout: checkout,
+        live_paths: response
+            .live_paths
+            .map(|paths| paths.paths.into_iter().collect()),
+    })
 }
 
+pub fn decode_base(base: pb::RepoReviewBase) -> Result<BaseChoice, String> {
+    use pb::repo_review_base::Source;
+    let source = match Source::try_from(base.source) {
+        Ok(Source::Task) => BaseSource::Task,
+        Ok(Source::Tracking) => BaseSource::Tracking,
+        Ok(Source::Local) => BaseSource::Local,
+        Ok(Source::Remote) => BaseSource::Remote,
+        _ => return Err("Invalid Repo review base source".into()),
+    };
+    Ok(BaseChoice {
+        reference: base.reference,
+        source,
+        considered: base.considered as usize,
+    })
+}
+
+fn encode_base(base: &BaseChoice) -> pb::RepoReviewBase {
+    use pb::repo_review_base::Source;
+    let source = match base.source {
+        BaseSource::Task => Source::Task,
+        BaseSource::Tracking => Source::Tracking,
+        BaseSource::Local => Source::Local,
+        BaseSource::Remote => Source::Remote,
+    };
+    pb::RepoReviewBase {
+        reference: base.reference.clone(),
+        source: source as i32,
+        considered: base.considered as u64,
+    }
+}
+
+fn review_file(file: pb::RepoAggregateReviewFile) -> Result<ReviewFile, String> {
+    let status = match file.status.as_str() {
+        "A" => FileStatus::Added,
+        "M" => FileStatus::Modified,
+        "D" => FileStatus::Deleted,
+        "R" => FileStatus::Renamed,
+        "U" => FileStatus::Untracked,
+        "B" => FileStatus::Binary,
+        _ => return Err("Invalid Repo review file status".into()),
+    };
+    let hunks = file
+        .hunks
+        .into_iter()
+        .map(|hunk| {
+            let lines = hunk
+                .lines
+                .into_iter()
+                .map(|line| {
+                    let op = match pb::GitDiffLineKind::try_from(line.kind) {
+                        Ok(pb::GitDiffLineKind::Context) => LineOp::Context,
+                        Ok(pb::GitDiffLineKind::Addition) => LineOp::Add,
+                        Ok(pb::GitDiffLineKind::Deletion) => LineOp::Del,
+                        _ => return Err("Invalid Repo review line kind".to_owned()),
+                    };
+                    Ok(ReviewLine {
+                        op,
+                        old_no: line.old_no,
+                        new_no: line.new_no,
+                        text: line.text,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ReviewHunk {
+                header: hunk.header,
+                lines,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(ReviewFile {
+        kind: classify_path(&file.path),
+        path: file.path,
+        old_path: file.old_path,
+        status,
+        additions: file.additions as usize,
+        deletions: file.deletions as usize,
+        truncated: file.truncated,
+        omitted: file.omitted,
+        note: file.note,
+        hunks,
+        content_id: file.content_id,
+    })
+}
+
+#[cfg(test)]
+#[path = "repo/legacy_tests.rs"]
+mod legacy;
+#[cfg(test)]
+pub(crate) use legacy::*;
 #[cfg(test)]
 pub(crate) mod tests;

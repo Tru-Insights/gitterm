@@ -113,6 +113,7 @@ mod remote_shell;
 #[cfg(test)]
 mod remote_shell_tests;
 mod remote_workspaces;
+mod repo_client;
 mod review_reload;
 #[cfg(test)]
 mod roster_sync_tests;
@@ -565,6 +566,27 @@ impl Shell {
             &owner,
             |shell, _, _: &notifications::AttentionPulse, cx| {
                 shell.chrome.invalidate_pulse(cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &owner,
+            |shell, _, event: &owner::RepoStatusChanged, cx| {
+                if shell.active_workspace(cx) != Some(event.workspace) {
+                    return;
+                }
+                let state = shell.workspace(event.workspace);
+                if !state.store.regions.sidebar_collapsed
+                    && state.store.regions.sidebar_mode == SidebarMode::Git
+                    && let Some(view) = state
+                        .panes
+                        .get(&format!("workspace-{}-git", state.workspace.layout_key))
+                        .and_then(|pane| pane.read(cx).git.clone())
+                {
+                    view.update(cx, |_, cx| cx.notify());
+                }
+                if event.branch_changed {
+                    shell.chrome.redraw_strip(cx);
+                }
             },
         ));
         subscriptions.push(cx.observe(&owner, |this, _, cx| {
@@ -1479,7 +1501,8 @@ impl Shell {
             .iter()
             .find(|w| Some(w.workspace.id) == self.active_workspace(cx))
             .is_some_and(|w| {
-                w.store.regions.sidebar_mode == SidebarMode::Git
+                (!w.store.regions.sidebar_collapsed
+                    && w.store.regions.sidebar_mode == SidebarMode::Git)
                     || self
                         .selected_files
                         .get(&w.workspace.id)
@@ -6892,6 +6915,80 @@ impl LiveStartup {
             stage4: live,
         }))
     }
+}
+
+pub fn standalone_repo_review(
+    mode: launch::LaunchMode,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    use gitterm_core::remote::{protocol::v6 as pb, repo, stage4_client};
+    if mode != launch::LaunchMode::Live {
+        return Err(
+            "Repository review needs a Live agent. Use --live with an admitted checkout.".into(),
+        );
+    }
+    let checkout = std::fs::canonicalize(&path)
+        .map_err(|error| format!("Open checkout {}: {error}", path.display()))?;
+    let root = live_catalog_startup::live_agent_root().ok_or("Cannot resolve the agent root")?;
+    let config = local_agent::agent_from_config_dir(&root)?;
+    let agent = stage4_client::LocalAgent::read(&root).map_err(|error| error.to_string())?;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Start review executor: {error}"))?;
+    let (status, patches) = executor.block_on(async {
+        let session = stage4_client::open(
+            &agent,
+            &stage4_live::KeychainVault,
+            gitterm_core::stage4::CLIENT_STORES,
+            false,
+            "GitTerm",
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if !session.has_capability(repo::CAPABILITY) {
+            return Err("Update agent".into());
+        }
+        let backend = session.owner_backend(config.into());
+        let catalog = backend
+            .catalog_snapshot()
+            .await
+            .map_err(|error| error.to_string())?;
+        let checkout_string = checkout.to_string_lossy().into_owned();
+        let admission = backend
+            .resolve_catalog_checkout(catalog.catalog_id, checkout_string.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let scope = repo::Scope {
+            backend,
+            workspace_uid: admission.workspace_uid,
+        };
+        let mut stream = scope
+            .client()
+            .await
+            .map_err(repo::message)?
+            .watch_checkout(
+                scope
+                    .request(pb::RepoWatchCheckoutRequest {
+                        workspace_uid: scope.workspace_uid.clone(),
+                        checkout: checkout_string,
+                        fields: vec![pb::RepoField::Status as i32],
+                        focused: true,
+                        from: None,
+                    })
+                    .map_err(repo::message)?,
+            )
+            .await
+            .map_err(repo::message)?
+            .into_inner();
+        let snapshot = stream
+            .message()
+            .await
+            .map_err(repo::message)?
+            .ok_or("Repo stream ended")?;
+        gitterm_gpui_review::repo::review(scope, 0, checkout, snapshot.revision).await
+    })?;
+    gitterm_gpui_review::run_repo(&status, &patches)
 }
 
 pub fn run(

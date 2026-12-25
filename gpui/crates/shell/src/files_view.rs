@@ -833,7 +833,7 @@ mod tests;
 
 #[cfg(test)]
 #[path = "review_tests.rs"]
-mod review_tests;
+pub(crate) mod review_tests;
 
 // Iced lists the work's repositories first, then its docs directory, once each.
 fn work_roots(repos: &[String], docs: PathBuf) -> Vec<PathBuf> {

@@ -214,6 +214,7 @@ impl WorkspaceStatus {
     }
     // The owner has matched the job's context generation. A current cd may
     // legitimately rediscover a toplevel visited by an earlier tab/context.
+    #[cfg(test)]
     pub(crate) fn accept_current_status_root(
         &mut self,
         workspace: WorkspaceId,

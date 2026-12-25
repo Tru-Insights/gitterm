@@ -1,16 +1,38 @@
+use crate::repo_client;
+#[cfg(test)]
+use crate::workspace_status::Command;
 use crate::{
     workspace_config::{
         LiveCloseReceipt, LiveWorkspaceSaved, WorkspaceAcknowledgement, WorkspaceStore,
     },
-    workspace_status::{Command, Intent, WorkspaceStatus},
+    workspace_status::{Intent, WorkspaceStatus},
 };
+use gitterm_core::remote::{
+    protocol::v6::{self as pb, repo_checkout_event::Update as CheckoutUpdate},
+    repo::Scope,
+};
+#[cfg(test)]
 use gitterm_core::runtime::{StatusOutcome, StatusRuntime};
 use gpui::*;
 use std::{
     path::PathBuf,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
+
+struct StatusWatch {
+    watch: repo_client::Watch,
+    _delivery: Task<()>,
+    state: gitterm_core::status::GitStatusState,
+    revision: Option<u64>,
+    review_revision: u64,
+    root: PathBuf,
+}
+
+pub(crate) struct RepoStatusChanged {
+    pub workspace: crate::WorkspaceId,
+    pub branch_changed: bool,
+}
 
 type CommittedRename = Arc<OnceLock<(u64, gitterm_core::workspace_config::WorkspaceConfig)>>;
 
@@ -58,8 +80,15 @@ pub struct WorkspaceOwner {
     full_publication_order: u64,
     pending_rename: Option<PendingRename>,
     catalog_refresh_pending: bool,
+    repo_watches: std::collections::HashMap<PathBuf, StatusWatch>,
+    repo_workspace: Option<crate::WorkspaceId>,
+    repo_authority: Option<(String, String)>,
+    repo_selected: Option<PathBuf>,
+    #[cfg(test)]
     jobs: Arc<StatusRuntime>,
+    #[cfg(test)]
     status_contexts: std::collections::HashMap<crate::data::WorkspaceId, u64>,
+    #[cfg(test)]
     status_requests:
         std::collections::HashMap<gitterm_core::runtime::JobId, (crate::data::WorkspaceId, u64)>,
     executor: Option<Arc<tokio::runtime::Runtime>>,
@@ -224,6 +253,7 @@ impl WorkspaceOwner {
         Self::new_with_executor(model, store, cx, || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                .enable_all()
                 .build()
         })
     }
@@ -241,7 +271,9 @@ impl WorkspaceOwner {
                 owner: cx.entity().downgrade(),
             });
         }
+        #[cfg(test)]
         let (jobs, mut receiver) = StatusRuntime::new();
+        #[cfg(test)]
         let jobs = Arc::new(jobs);
         let mut startup_error = None;
         let executor = store.as_ref().and_then(|_| match create_executor() {
@@ -274,6 +306,7 @@ impl WorkspaceOwner {
         let mut quit = None;
         let managed_shutdown = cx.try_global::<crate::lifetime::Barrier>().is_some();
         if executor.is_some() {
+            #[cfg(test)]
             tasks.push(cx.spawn(async move |owner, cx| {
                 while let Some(outcome) = receiver.recv().await {
                     if owner
@@ -295,39 +328,11 @@ impl WorkspaceOwner {
                     }
                 }
             }));
-            // This is the only maintenance clock. SchedulePoll commands are left
-            // to the next tick, preserving core backoff and the hidden Git floor.
-            tasks.push(cx.spawn(async move |owner, cx| {
-                let mut last = Instant::now();
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(5)).await;
-                    let now = Instant::now();
-                    if owner
-                        .update(cx, |owner, cx| {
-                            if crate::safe_mode::active(cx) {
-                                return;
-                            }
-                            if now.saturating_duration_since(last) > Duration::from_secs(300) {
-                                owner.dispatch(Intent::Wake, now, cx);
-                            }
-                            owner.dispatch(
-                                Intent::Maintenance {
-                                    focused: owner.git_visible,
-                                },
-                                now,
-                                cx,
-                            );
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    last = now;
-                }
-            }));
+            #[cfg(test)]
             let shutdown = jobs.clone();
             let workers = review_workers.clone();
             quit = Some(cx.on_app_quit(move |_, _| {
+                #[cfg(test)]
                 let shutdown = shutdown.clone();
                 let workers = match crate::lock(&workers, "Close review workers") {
                     Ok(mut workers) => {
@@ -340,8 +345,10 @@ impl WorkspaceOwner {
                     }
                     Err(_) => Vec::new(),
                 };
+                #[cfg(test)]
                 shutdown.close();
                 async move {
+                    #[cfg(test)]
                     if !managed_shutdown {
                         shutdown.teardown().await;
                     }
@@ -355,6 +362,7 @@ impl WorkspaceOwner {
         if let Some(barrier) = cx.try_global::<crate::lifetime::Barrier>() {
             let chats = chat_shutdown.clone();
             barrier.register("chat-runtimes", move || chats.drain());
+            #[cfg(test)]
             let jobs = jobs.clone();
             let workers = review_workers.clone();
             let executor = executor.clone();
@@ -367,9 +375,14 @@ impl WorkspaceOwner {
                 };
                 if let Some(executor) = executor {
                     executor.block_on(async {
+                        #[cfg(test)]
                         jobs.teardown().await;
                         for worker in workers {
-                            worker.await.map_err(anyhow::Error::from)?;
+                            if let Err(error) = worker.await
+                                && !error.is_cancelled()
+                            {
+                                return Err(anyhow::Error::from(error));
+                            }
                         }
                         Ok::<_, anyhow::Error>(())
                     })?;
@@ -419,13 +432,20 @@ impl WorkspaceOwner {
             full_publication_order: 0,
             pending_rename: None,
             catalog_refresh_pending: false,
+            repo_watches: Default::default(),
+            repo_workspace: None,
+            repo_authority: None,
+            repo_selected: None,
+            #[cfg(test)]
             jobs,
+            #[cfg(test)]
             status_contexts: Default::default(),
+            #[cfg(test)]
             status_requests: Default::default(),
             executor,
             _tasks: tasks,
             _quit: quit,
-            git_visible: true,
+            git_visible: false,
             review_loads: Default::default(),
             review_workers,
         }
@@ -743,8 +763,19 @@ impl WorkspaceOwner {
         for (&workspace, callers) in &self.mounted_callers {
             catalog.bind_mounted_tabs(workspace, callers);
         }
+        let repo_scope_changed = self.model.active().is_some_and(|id| {
+            match (self.iced_workspace(id), catalog.get(id)) {
+                (Some(old), Some(next)) => {
+                    old.dir != next.dir
+                        || old.repos != next.repos
+                        || old.location != next.location
+                        || old.remote_session != next.remote_session
+                }
+                _ => true,
+            }
+        });
         let mut renamed = Vec::new();
-        let changed_files = self
+        let changed_files: std::collections::HashSet<_> = self
             .model
             .workspaces
             .iter()
@@ -822,6 +853,11 @@ impl WorkspaceOwner {
         if self.error != error {
             self.error = error;
             cx.notify();
+        }
+        if repo_scope_changed {
+            self.repo_watches.clear();
+            self.repo_selected = None;
+            self.sync_repo_status(cx);
         }
         cx.emit(CatalogPublished {
             mount_new,
@@ -1299,6 +1335,7 @@ impl WorkspaceOwner {
         cx.notify();
     }
 
+    #[cfg(test)]
     fn complete_context_status(
         &mut self,
         workspace: crate::data::WorkspaceId,
@@ -1362,7 +1399,23 @@ impl WorkspaceOwner {
     }
 
     pub fn dispatch(&mut self, intent: Intent, now: Instant, cx: &mut Context<Self>) {
+        let demand = match &intent {
+            Intent::Wake => Some(pb::RepoDemandEvent::Wake),
+            Intent::EnterGit => Some(pb::RepoDemandEvent::EnterGit),
+            Intent::ContextChanged { .. } | Intent::SelectSession { .. } => {
+                Some(pb::RepoDemandEvent::ContextChanged)
+            }
+            Intent::Input { workspace, session }
+                if self.model.active() == Some(*workspace)
+                    && self.model.active_sessions.get(workspace) == Some(session) =>
+            {
+                Some(pb::RepoDemandEvent::Input)
+            }
+            _ => None,
+        };
+        #[cfg(test)]
         let maintenance = matches!(&intent, Intent::Maintenance { .. });
+        #[cfg(test)]
         let changed_context = match &intent {
             Intent::ContextChanged { workspace, root } => self
                 .model
@@ -1384,9 +1437,11 @@ impl WorkspaceOwner {
             .then_some(*workspace),
             _ => None,
         };
+        #[cfg(test)]
         if let Some(workspace) = changed_context {
             *self.status_contexts.entry(workspace).or_default() += 1;
         }
+        #[cfg(test)]
         let completed = match &intent {
             Intent::Completed(snapshot) => self.resolve_workspace_token(snapshot.tab_id as u64),
             _ => None,
@@ -1398,55 +1453,71 @@ impl WorkspaceOwner {
                 | Intent::ContextChanged { .. }
                 | Intent::SelectSession { .. }
         );
-        let commands = self.model.dispatch(intent, now);
-        // A maintenance tick that only schedules the next poll changes no
-        // visible state. Actual collections still publish their loading edge.
-        if maintenance
-            && commands.iter().all(|command| {
-                matches!(
-                    command,
-                    Command::Status {
-                        command: gitterm_core::status::StatusCommand::SchedulePoll { .. },
-                        ..
-                    }
-                )
-            })
-        {
-            return;
+        let sync_repo = refresh_files || matches!(&intent, Intent::Opened);
+        #[cfg(test)]
+        let _commands = self.model.dispatch(intent, now);
+        #[cfg(not(test))]
+        if sync_repo {
+            self.model.dispatch(intent, now);
         }
-        for command in commands {
-            if let Command::Status { owner, command } = command
-                && let Some(executor) = &self.executor
-            {
-                let Some(workspace) = self.resolve_workspace_token(owner as u64) else {
-                    continue;
-                };
-                let source = self.remote_source(workspace, cx);
-                if !matches!(source, Ok(None)) {
-                    if matches!(
+        if sync_repo {
+            self.sync_repo_status(cx);
+        }
+        if let Some(event) = demand {
+            self.repo_demand(event);
+        }
+        #[cfg(test)]
+        if self.repo_workspace.is_none() {
+            let commands = _commands;
+
+            // A maintenance tick that only schedules the next poll changes no
+            // visible state. Actual collections still publish their loading edge.
+            if maintenance
+                && commands.iter().all(|command| {
+                    matches!(
                         command,
-                        gitterm_core::status::StatusCommand::CollectStatus { .. }
-                    ) {
-                        let context = self
-                            .status_contexts
-                            .get(&workspace)
-                            .copied()
-                            .unwrap_or_default();
-                        let root = self
-                            .model
-                            .workspaces
-                            .iter()
-                            .find(|w| w.id == workspace)
-                            .unwrap()
-                            .root
-                            .clone();
-                        let failed_root = root.clone();
-                        let job = self.jobs.collect_remote(
-                            executor.handle(),
-                            owner,
-                            root.clone(),
-                            async move {
-                                tokio::task::spawn_blocking(move || match source {
+                        Command::Status {
+                            command: gitterm_core::status::StatusCommand::SchedulePoll { .. },
+                            ..
+                        }
+                    )
+                })
+            {
+                return;
+            }
+            for command in commands {
+                if let Command::Status { owner, command } = command
+                    && let Some(executor) = &self.executor
+                {
+                    let Some(workspace) = self.resolve_workspace_token(owner as u64) else {
+                        continue;
+                    };
+                    let source = self.remote_source(workspace, cx);
+                    if !matches!(source, Ok(None)) {
+                        if matches!(
+                            command,
+                            gitterm_core::status::StatusCommand::CollectStatus { .. }
+                        ) {
+                            let context = self
+                                .status_contexts
+                                .get(&workspace)
+                                .copied()
+                                .unwrap_or_default();
+                            let root = self
+                                .model
+                                .workspaces
+                                .iter()
+                                .find(|w| w.id == workspace)
+                                .unwrap()
+                                .root
+                                .clone();
+                            let failed_root = root.clone();
+                            let job = self.jobs.collect_remote(
+                                executor.handle(),
+                                owner,
+                                root.clone(),
+                                async move {
+                                    tokio::task::spawn_blocking(move || match source {
                                     Ok(Some(source)) => source.status(owner),
                                     Err(error) => {
                                         gitterm_core::remote::source::source_git_status_snapshot(
@@ -1465,44 +1536,52 @@ impl WorkspaceOwner {
                                         Err(format!("Remote status worker failed: {error}")),
                                     )
                                 })
-                            },
-                        );
-                        if let Some(job) = job {
+                                },
+                            );
+                            if let Some(job) = job {
+                                self.status_requests.insert(job, (workspace, context));
+                            }
+                        }
+                        continue;
+                    }
+                    let target = self
+                        .model
+                        .workspaces
+                        .iter()
+                        .find(|w| w.id == workspace)
+                        .map(|w| w.folder.as_path())
+                        .unwrap_or(std::path::Path::new("<status>"));
+                    if let Err(error) = crate::preview::executable(
+                        self.preview().as_deref(),
+                        gitterm_core::preview::Effect::Git,
+                        target,
+                    ) {
+                        self.error = Some(error.to_string());
+                    } else {
+                        if let Some(job) = self.jobs.execute_with(
+                            executor.handle(),
+                            owner,
+                            command,
+                            gitterm_core::git_status::StatusReadOptions { fsmonitor: false },
+                        ) {
+                            let context = *self.status_contexts.entry(workspace).or_default();
                             self.status_requests.insert(job, (workspace, context));
                         }
                     }
-                    continue;
-                }
-                let target = self
-                    .model
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == workspace)
-                    .map(|w| w.folder.as_path())
-                    .unwrap_or(std::path::Path::new("<status>"));
-                if let Err(error) = crate::preview::executable(
-                    self.preview().as_deref(),
-                    gitterm_core::preview::Effect::Git,
-                    target,
-                ) {
-                    self.error = Some(error.to_string());
-                } else {
-                    if let Some(job) = self.jobs.execute_with(
-                        executor.handle(),
-                        owner,
-                        command,
-                        gitterm_core::git_status::StatusReadOptions { fsmonitor: false },
-                    ) {
-                        let context = *self.status_contexts.entry(workspace).or_default();
-                        self.status_requests.insert(job, (workspace, context));
-                    }
                 }
             }
+            // shortcut: patches with unchanged paths/groups/status letters stay stale,
+            // as in Iced; use content-based invalidation if live patch refresh is needed.
+            if let Some(workspace) = completed {
+                self.request_review(workspace, false, cx);
+            }
         }
-        // shortcut: patches with unchanged paths/groups/status letters stay stale,
-        // as in Iced; use content-based invalidation if live patch refresh is needed.
-        if let Some(workspace) = completed {
-            self.request_review(workspace, false, cx);
+        if !sync_repo {
+            #[cfg(test)]
+            if self.repo_workspace.is_none() {
+                cx.notify();
+            }
+            return;
         }
         if refresh_files
             && self.executor.is_some()
@@ -1615,6 +1694,366 @@ impl WorkspaceOwner {
             });
         }
     }
+    pub(crate) fn repo_executor(&self) -> Option<Arc<tokio::runtime::Runtime>> {
+        self.executor.clone()
+    }
+
+    pub(crate) fn repo_scope(
+        &self,
+        workspace: crate::WorkspaceId,
+        cx: &App,
+    ) -> Result<Scope, String> {
+        use gitterm_core::remote::config::WorkspaceLocationConfig;
+        #[cfg(test)]
+        if let Some(fixture) = cx.try_global::<crate::repo_client::FixtureScope>() {
+            return Ok(fixture.0.clone());
+        }
+        let saved = self
+            .iced_workspace(workspace)
+            .ok_or("Workspace catalog unavailable")?;
+        let (uid, remote) = match &saved.location {
+            Some(WorkspaceLocationConfig::RemoteAgent {
+                remote_id,
+                workspace_id,
+                ..
+            }) => (workspace_id.clone(), Some(remote_id.clone())),
+            _ => (
+                saved
+                    .workspace_uid
+                    .clone()
+                    .ok_or("Workspace catalog identity unavailable")?,
+                None,
+            ),
+        };
+        let session = cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .and_then(crate::stage4_live::Stage4Live::agent_session)
+            .ok_or("This Mac's agent is unavailable")?;
+        if !session.has_capability(gitterm_core::remote::repo::CAPABILITY) {
+            return Err("Update agent".into());
+        }
+        Ok(session.repo_scope(uid, remote))
+    }
+
+    fn repo_demand(&self, event: pb::RepoDemandEvent) {
+        if let Some(watch) = self
+            .repo_selected
+            .as_ref()
+            .and_then(|root| self.repo_watches.get(root))
+        {
+            watch.watch.demand(self.git_visible, event);
+        }
+    }
+
+    fn sync_repo_status(&mut self, cx: &mut Context<Self>) {
+        let active = self.model.active();
+        if self.repo_workspace != active {
+            self.repo_watches.clear();
+            self.repo_selected = None;
+            self.repo_workspace = None;
+        }
+        let Some(workspace) = active else { return };
+        let Some(executor) = self.executor.clone() else {
+            return;
+        };
+        let Some(local) = self.model.workspaces.iter().find(|row| row.id == workspace) else {
+            return;
+        };
+        if crate::safe_mode::active(cx) {
+            return;
+        }
+        let name = local.name.clone();
+        let scope = match self.repo_scope(workspace, cx) {
+            Ok(scope) => scope,
+            Err(error) => {
+                #[cfg(not(test))]
+                self.mark_repo_unavailable(workspace, error, cx);
+                #[cfg(test)]
+                let _ = error;
+                return;
+            }
+        };
+        let authority = (
+            scope.workspace_uid.clone(),
+            scope.backend.config().remote_id.clone(),
+        );
+        if self.repo_authority.as_ref() != Some(&authority) {
+            self.repo_watches.clear();
+            self.repo_selected = None;
+            self.repo_authority = Some(authority);
+        }
+        self.repo_workspace = active;
+        let current = self
+            .model
+            .active_sessions
+            .get(&workspace)
+            .and_then(|id| self.model.session_contexts.get(id))
+            .map(|tab| tab.panel_root())
+            .unwrap_or_else(|| local.root.clone());
+        let mut roots = std::collections::HashSet::from([current.clone()]);
+        if let Some(saved) = self.iced_workspace(workspace) {
+            for (session, tab) in self
+                .iced_catalog()
+                .unwrap()
+                .tab_ids(workspace)
+                .iter()
+                .zip(&saved.tabs)
+            {
+                let root = self
+                    .model
+                    .session_contexts
+                    .get(session)
+                    .map(|context| context.panel_root())
+                    .unwrap_or_else(|| tab.repo_dir.as_ref().unwrap_or(&tab.dir).into());
+                roots.insert(root);
+            }
+        }
+        let selected = current;
+        if self.repo_selected.as_ref() != Some(&selected) {
+            if let Some(old) = self
+                .repo_selected
+                .take()
+                .and_then(|path| self.repo_watches.get(&path))
+            {
+                old.watch.demand(false, pb::RepoDemandEvent::Unspecified);
+            }
+            self.repo_selected = Some(selected.clone());
+        }
+        self.repo_watches.retain(|root, _| roots.contains(root));
+        for path in roots {
+            if self.repo_watches.contains_key(&path) {
+                continue;
+            }
+            let (watch, mut updates) = repo_client::Watch::start(
+                executor.handle(),
+                scope.clone(),
+                path.to_string_lossy().into_owned(),
+                vec![pb::RepoField::Status],
+                self.git_visible && path == selected,
+            );
+            let root = path.clone();
+            let _delivery = cx.spawn(async move |owner, cx| {
+                while let Some(update) = updates.recv().await {
+                    if owner
+                        .update(cx, |owner, cx| {
+                            owner.repo_status_update(workspace, &root, update, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.repo_watches.insert(
+                path.clone(),
+                StatusWatch {
+                    watch,
+                    _delivery,
+                    state: gitterm_core::status::GitStatusState::new(
+                        name.clone(),
+                        false,
+                        Instant::now(),
+                    ),
+                    revision: None,
+                    review_revision: 0,
+                    root: path,
+                },
+            );
+        }
+        if self
+            .repo_watches
+            .get(&selected)
+            .is_some_and(|entry| entry.revision.is_some())
+        {
+            self.publish_repo_status(workspace, &selected, cx);
+        }
+    }
+
+    fn mark_repo_unavailable(
+        &mut self,
+        workspace: crate::WorkspaceId,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(local) = self
+            .model
+            .workspaces
+            .iter_mut()
+            .find(|row| row.id == workspace)
+        {
+            let error = if local.checked {
+                format!("Stale · {error}")
+            } else {
+                error
+            };
+            if local.status.git_status_error.as_ref() != Some(&error) {
+                local.status.git_status_loading = false;
+                local.status.git_status_error = Some(error);
+                cx.emit(RepoStatusChanged {
+                    workspace,
+                    branch_changed: false,
+                });
+            }
+        }
+    }
+
+    fn repo_status_update(
+        &mut self,
+        workspace: crate::WorkspaceId,
+        path: &std::path::Path,
+        update: repo_client::Update,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repo_workspace != Some(workspace) {
+            return;
+        }
+        let Some(entry) = self.repo_watches.get_mut(path) else {
+            return;
+        };
+        let selected = self.repo_selected.as_deref() == Some(path);
+        match update {
+            repo_client::Update::Unavailable {
+                detail,
+                checkout_moved,
+            } => {
+                entry.revision = None;
+                entry.state.git_status_error = Some(detail.clone());
+                if selected {
+                    if checkout_moved
+                        && let Some(session) = self.model.active_sessions.get(&workspace)
+                        && let Some(tab) = self.model.session_contexts.get_mut(session)
+                        && tab.follow.panel_root() == Some(path)
+                    {
+                        tab.follow.check_removed(|_| false);
+                        let root = tab.panel_root();
+                        self.dispatch(
+                            Intent::ContextChanged { workspace, root },
+                            Instant::now(),
+                            cx,
+                        );
+                        return;
+                    }
+                    self.mark_repo_unavailable(workspace, detail, cx);
+                    if let Some(state) = self.review_loads.get_mut(&workspace) {
+                        state.cancel();
+                        state.retry_on_snapshot();
+                        if state.visible
+                            && let Some(view) = self.reviews.get(&workspace)
+                        {
+                            let detail = self
+                                .model
+                                .workspaces
+                                .iter()
+                                .find(|row| row.id == workspace)
+                                .and_then(|row| row.status.git_status_error.clone())
+                                .unwrap_or_else(|| "Repository status is unavailable".into());
+                            view.update(cx, |view, cx| {
+                                let generation = view.begin_load(cx);
+                                view.finish_load(generation, Err(detail), cx);
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+            repo_client::Update::Event(event) => {
+                match event.update {
+                    Some(CheckoutUpdate::Snapshot(snapshot)) => {
+                        let Some(status) = snapshot.status else {
+                            return;
+                        };
+                        let status = gitterm_core::remote::repo::status_snapshot(status, 0);
+                        entry.root = status.repo_path.clone();
+                        entry.review_revision = event.revision;
+                        entry.state.reduce(
+                            gitterm_core::status::StatusEvent::Completed(status),
+                            Instant::now(),
+                        );
+                    }
+                    Some(CheckoutUpdate::Delta(delta)) => {
+                        let Some(status) = delta.status else { return };
+                        entry.revision = Some(event.revision);
+                        if status.root.is_some() || !status.files.is_empty() {
+                            entry.review_revision = event.revision;
+                        }
+                        if let Some(root) = &status.root {
+                            entry.root = root.into();
+                        }
+                        let visible = selected.then(|| status.clone());
+                        repo_client::apply_status_delta(&mut entry.state, status);
+                        if let Some(status) = visible
+                            && let Some(local) = self
+                                .model
+                                .workspaces
+                                .iter_mut()
+                                .find(|row| row.id == workspace)
+                        {
+                            let branch_changed = status
+                                .branch_name
+                                .as_ref()
+                                .is_some_and(|branch| local.status.branch_name != *branch);
+                            if let Some(root) = &status.root {
+                                local.root = root.into();
+                            }
+                            repo_client::apply_status_delta(&mut local.status, status);
+                            cx.emit(RepoStatusChanged {
+                                workspace,
+                                branch_changed,
+                            });
+                            self.request_review(workspace, false, cx);
+                        }
+                        return;
+                    }
+                    None => return,
+                }
+                entry.revision = Some(event.revision);
+            }
+        }
+        if selected {
+            self.publish_repo_status(workspace, path, cx);
+        }
+    }
+
+    fn publish_repo_status(
+        &mut self,
+        workspace: crate::WorkspaceId,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.repo_watches.get(path) else {
+            return;
+        };
+        let Some(local) = self
+            .model
+            .workspaces
+            .iter_mut()
+            .find(|row| row.id == workspace)
+        else {
+            return;
+        };
+        let state = &entry.state;
+        let branch_changed = local.status.branch_name != state.branch_name;
+        let changed = !local.checked
+            || branch_changed
+            || local.status.repo_name != state.repo_name
+            || local.status.is_git_repo != state.is_git_repo
+            || local.status.git_status_error != state.git_status_error
+            || local.status.staged != state.staged
+            || local.status.unstaged != state.unstaged
+            || local.status.untracked != state.untracked
+            || local.root != entry.root;
+        local.checked = true;
+        if changed {
+            local.root.clone_from(&entry.root);
+            local.status = state.clone();
+            cx.emit(RepoStatusChanged {
+                workspace,
+                branch_changed,
+            });
+        }
+        self.request_review(workspace, false, cx);
+    }
+
     pub(crate) fn reload_review(
         &mut self,
         workspace: crate::data::WorkspaceId,
@@ -1631,6 +2070,9 @@ impl WorkspaceOwner {
         let state = self.review_loads.entry(workspace).or_default();
         let showing = visible && !state.visible;
         state.visible = visible;
+        if !visible {
+            state.cancel();
+        }
         if showing {
             self.request_review(workspace, false, cx);
         }
@@ -1641,17 +2083,26 @@ impl WorkspaceOwner {
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        let target = self
-            .model
-            .workspaces
-            .iter()
-            .find(|w| w.id == workspace)
-            .map(|w| w.root.as_path())
-            .unwrap_or(std::path::Path::new("<review>"));
+        if crate::safe_mode::active(cx)
+            || self.model.active() != Some(workspace)
+            || (!force
+                && !self
+                    .review_loads
+                    .get(&workspace)
+                    .is_some_and(|state| state.visible))
+        {
+            return;
+        }
+        #[cfg(test)]
         if let Err(error) = crate::preview::executable(
             self.preview().as_deref(),
             gitterm_core::preview::Effect::Git,
-            target,
+            self.model
+                .workspaces
+                .iter()
+                .find(|w| w.id == workspace)
+                .map(|w| w.root.as_path())
+                .unwrap_or(std::path::Path::new("<review>")),
         ) {
             self.error = Some(error.to_string());
             return;
@@ -1665,53 +2116,94 @@ impl WorkspaceOwner {
         let Some(local) = self.model.workspaces.iter().find(|w| w.id == workspace) else {
             return;
         };
-        let source = self.remote_source(workspace, cx);
-        let state = self.review_loads.entry(workspace).or_default();
-        if !force && !state.visible {
+        let scope = self.repo_scope(workspace, cx);
+        #[cfg(test)]
+        let fixture_source = self.remote_source(workspace, cx);
+        let watch = self
+            .repo_selected
+            .as_ref()
+            .and_then(|root| self.repo_watches.get(root));
+        let revision = watch.and_then(|watch| watch.revision);
+        if scope.is_ok() && revision.is_none() && local.status.git_status_error.is_none() {
             return;
         }
+        let key = crate::review_reload::SnapshotKey::Repo(
+            local.root.clone(),
+            watch.map_or(0, |watch| watch.review_revision),
+        );
+        #[cfg(test)]
+        let key = if scope.is_err() {
+            crate::review_reload::SnapshotKey::new(local)
+        } else {
+            key
+        };
+        let state = self.review_loads.entry(workspace).or_default();
         let Ok(mut workers) = crate::lock(&self.review_workers, "Start review worker") else {
             return;
         };
-        if workers.closed || !state.request(crate::review_reload::SnapshotKey::new(local), force) {
+        if workers.closed || !state.request(key, force) {
             return;
         }
         let root = local.root.clone();
+        let unavailable = local.status.git_status_error.clone();
+        state.generation += 1;
+        let current = state.generation;
         let generation = view.update(cx, |view, cx| view.begin_load(cx));
         let view = view.downgrade();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let handle = executor.handle().clone();
         workers.jobs.retain(|job| !job.is_finished());
-        workers.jobs.push(executor.spawn(async move {
-            let result = match source {
-                Ok(Some(source)) => {
-                    executor_source_review(source, workspace.token() as usize).await
+        let worker = executor.spawn(async move {
+            let result = match (scope, revision) {
+                (Ok(scope), Some(revision)) => {
+                    gitterm_gpui_review::repo::review(
+                        scope,
+                        workspace.token() as usize,
+                        root,
+                        revision,
+                    )
+                    .await
                 }
-                Ok(None) => {
-                    gitterm_gpui_review::repo::load(&handle, workspace.token() as usize, root).await
+                #[cfg(test)]
+                (Err(_), _) => {
+                    let owner = workspace.token() as usize;
+                    tokio::task::spawn_blocking(move || match fixture_source? {
+                        Some(source) => source.review(owner),
+                        None => crate::files_view::review_tests::fixture_review(owner, root),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result)
                 }
-                Err(error) => Err(error),
+                (Ok(_), None) => {
+                    Err(unavailable.unwrap_or_else(|| "Repository status is unavailable".into()))
+                }
+                #[cfg(not(test))]
+                (Err(error), _) => Err(error),
             };
             let _ = sender.send(result);
-        }));
+        });
+        state.worker = Some(worker.abort_handle());
+        workers.jobs.push(worker);
         drop(workers);
         cx.spawn(async move |owner, cx| {
             let result = receiver
                 .await
                 .unwrap_or_else(|error| Err(format!("Review worker failed: {error}")));
-            let alive = view
-                .update(cx, |view, cx| view.finish_load(generation, result, cx))
-                .is_ok();
             _ = owner.update(cx, |owner, cx| {
-                if let Some(state) = owner.review_loads.get_mut(&workspace) {
-                    state.finish();
+                let Some(state) = owner.review_loads.get_mut(&workspace) else {
+                    return;
+                };
+                if state.generation != current {
+                    return;
                 }
+                state.finish();
+                let alive = view
+                    .update(cx, |view, cx| view.finish_load(generation, result, cx))
+                    .is_ok();
                 if alive {
                     owner.request_review(workspace, false, cx);
                 }
             });
-            // Keep the executor alive until repo::load has joined its workers,
-            // even if the owner or the weak review view has gone away.
             drop(executor);
         })
         .detach();
@@ -1754,12 +2246,16 @@ impl WorkspaceOwner {
         .detach();
     }
     pub fn set_git_visible(&mut self, visible: bool, enter: bool, cx: &mut Context<Self>) {
-        if enter && visible && !self.git_visible {
-            self.dispatch(Intent::EnterGit, Instant::now(), cx);
-        }
+        let changed = visible != self.git_visible;
         self.git_visible = visible;
+        if enter && visible {
+            self.dispatch(Intent::EnterGit, Instant::now(), cx);
+        } else if changed {
+            self.repo_demand(pb::RepoDemandEvent::Unspecified);
+        }
     }
 }
+#[cfg(test)]
 impl Drop for WorkspaceOwner {
     fn drop(&mut self) {
         self.jobs.close();
@@ -1772,6 +2268,7 @@ pub(crate) struct CatalogPublished {
     pub renamed: Vec<(crate::WorkspaceId, String)>,
 }
 impl EventEmitter<CatalogPublished> for WorkspaceOwner {}
+impl EventEmitter<RepoStatusChanged> for WorkspaceOwner {}
 
 /// File activation shared by Files and Git status; unchanged files retain the log fallback.
 #[derive(Clone, Debug)]
@@ -1893,21 +2390,6 @@ impl WorkspaceOwner {
         self.install_catalog(catalog, target.or(transition.then_some(id)), false, cx);
         open.then_some(id)
     }
-}
-
-async fn executor_source_review(
-    source: crate::remote_client::source::RemoteSource,
-    owner: usize,
-) -> Result<
-    (
-        gitterm_core::status::GitStatusSnapshot,
-        gitterm_gpui_review::model::Patches,
-    ),
-    String,
-> {
-    tokio::task::spawn_blocking(move || source.review(owner))
-        .await
-        .map_err(|error| format!("Remote review worker failed: {error}"))?
 }
 
 #[cfg(test)]
