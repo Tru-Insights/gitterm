@@ -124,6 +124,8 @@ pub mod settings;
 mod small_parity_tests;
 pub mod spine;
 mod stage4_live;
+#[cfg(test)]
+mod stage4_trace_tests;
 mod task_host;
 #[cfg(test)]
 mod task_host_tests;
@@ -6728,6 +6730,7 @@ impl LiveStartup {
     fn prepare(
         source: &std::path::Path,
         prepared: live_catalog_startup::Prepared,
+        vault: &dyn gitterm_core::remote::stage4_client::DeviceVault,
     ) -> Result<Result<Self, stage4_live::ConnectError>> {
         use gitterm_core::desktop_store::DesktopStore;
 
@@ -6740,7 +6743,7 @@ impl LiveStartup {
         // writes all go through the agent.
         let agent_root = live_catalog_startup::live_agent_root()
             .ok_or_else(|| anyhow::anyhow!("resolve the agent root"))?;
-        let live = match stage4_live::connect(&agent_root, source, roots.root(), false) {
+        let live = match stage4_live::connect(&agent_root, source, roots.root(), false, vault) {
             Ok(live) => live,
             Err(error) => return Ok(Err(error)),
         };
@@ -6813,9 +6816,19 @@ pub fn run(
             }
         })
         .detach();
-        let open = move |live, cx: &mut App| match open_shell(
-            live, folders, sample, started, platform, cx,
-        ) {
+        let open = move |live, cx: &mut App| match safe_mode::enter(sample).and_then(|recovery| {
+            open_shell(
+                live,
+                folders,
+                sample,
+                started,
+                recovery,
+                |cx| {
+                    platform.on_quit(lifetime::native_quit_callback(cx));
+                },
+                cx,
+            )
+        }) {
             Ok(shutdown) => *active.borrow_mut() = Some(shutdown),
             Err(error) => startup_failure::show(cx, &format!("{error:#}")),
         };
@@ -6840,8 +6853,10 @@ pub fn run(
             {
                 let source = source.clone();
                 move || match live_catalog_startup::open(&source) {
-                    Ok(prepared) => LiveStartup::prepare(&source, prepared)
-                        .map(|prepared| prepared.map_err(StartupWait::Settings)),
+                    Ok(prepared) => {
+                        LiveStartup::prepare(&source, prepared, &stage4_live::KeychainVault)
+                            .map(|prepared| prepared.map_err(StartupWait::Settings))
+                    }
                     Err(waiting) => Ok(Err(StartupWait::Catalog(waiting))),
                 }
             },
@@ -6879,7 +6894,8 @@ fn open_shell(
     folders: Vec<std::path::PathBuf>,
     sample: bool,
     started: Instant,
-    platform: Rc<dyn gpui::Platform>,
+    (safe_mode, launch_marker): (safe_mode::SafeMode, safe_mode::LaunchMarker),
+    install_native_quit: impl FnOnce(&App),
     cx: &mut App,
 ) -> Result<lifetime::Shutdown> {
     let mode = if live.is_some() {
@@ -6887,7 +6903,6 @@ fn open_shell(
     } else {
         launch::LaunchMode::Preview
     };
-    let (safe_mode, launch_marker) = safe_mode::enter(sample)?;
     let (settings, roots, lifetime, live_services, live_desktop, live_workspaces, workspace_notice) =
         if let Some(ready) = live {
             // The connecting window can close while background preparation runs.
@@ -7004,9 +7019,9 @@ fn open_shell(
         .transpose()?;
     cx.set_global(safe_mode);
     launch_marker.install(started.elapsed(), cx);
-    // Replace GPUI's native App::shutdown-only callback: AppKit termination
-    // does not return from run(), so cleanup after run() cannot own drains.
-    platform.on_quit(lifetime::native_quit_callback(cx));
+    // AppKit termination does not return from run(), so the native
+    // callback must own the drains.
+    install_native_quit(cx);
     if let Some(desktop) = live_desktop {
         cx.set_global(workspace_config::LiveWorkspaces(desktop));
     }

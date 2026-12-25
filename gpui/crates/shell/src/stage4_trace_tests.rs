@@ -1,0 +1,606 @@
+//! Runtime half of the Stage 4 guard. The subprocess uses GPUI's test
+//! platform, the production Live composition and RPCs, and a disposable agent.
+use super::*;
+use gitterm_core::{
+    remote::{protocol::v6 as pb, stage4_client::MemoryVault},
+    stage4_outbox::OUTBOX_FILE,
+};
+use gpui::TestAppContext;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+const CHILD: &str = "stage4_trace_tests::stage4_trace_child";
+const CHILD_MODE: &str = "GITTERM_STAGE4_AUDIT_CHILD";
+const QUIT_DOWN: &str = "quit with agent down";
+
+const FILES: &[&str] = &[
+    "settings.json",
+    "profiles.json",
+    "agent-guidelines.json",
+    "workspaces.json",
+    "local-workspaces.json",
+    "workspace-identities.json",
+    "remote-workspace-views.json",
+    "live-source.json",
+    "live-activation.json",
+    "remote-agents.json",
+    "remotes.json",
+    "overview-focus.json",
+    "issue-titles.json",
+    "review-viewed.json",
+    "host-settings.json",
+    "host-settings.last-good.json",
+    "connections.json",
+    "presentation-desktop.json",
+    "global.json",
+    "catalog-tabs.json",
+    "seed-claim.json",
+    "recovery-focus.json",
+    "stage4-floor.json",
+    ".stage4-state.lock",
+    ".stage4-store.lock",
+    OUTBOX_FILE,
+];
+const DIRECTORIES: &[&str] = &[
+    "tokens",
+    "connection-credentials",
+    "connections",
+    "host-tab-imports",
+    "presentation-parts",
+    "presentation-seed",
+    "stage4-presentation",
+    "stage4-staging",
+    "stage4-sources",
+    "stage4-d",
+    "stage4-p",
+    "stage4-k",
+    "stage4-v",
+    "review-marks",
+];
+
+struct Roots {
+    home: PathBuf,
+    desktop: PathBuf,
+    agent: PathBuf,
+    gpui: PathBuf,
+    checkout: PathBuf,
+}
+
+impl Roots {
+    fn new(root: &Path) -> Self {
+        let home = root.join("home");
+        Self {
+            agent: home.join(".config/gitterm-v6-agent"),
+            home,
+            desktop: root.join("desktop"),
+            gpui: root.join("gpui"),
+            checkout: root.join("checkout"),
+        }
+    }
+
+    fn from_child() -> Self {
+        let roots = Self::new(&std::env::current_dir().unwrap());
+        for (var, path) in roots.environment() {
+            assert_eq!(std::env::var_os(var).as_deref(), Some(path.as_os_str()));
+        }
+        roots
+    }
+
+    fn environment(&self) -> [(&str, &Path); 4] {
+        [
+            ("HOME", &self.home),
+            ("GITTERM_V6_CONFIG_DIR", &self.desktop),
+            ("GITTERM_V6_AGENT_CONFIG_DIR", &self.agent),
+            ("GITTERM_GPUI_CONFIG_DIR", &self.gpui),
+        ]
+    }
+
+    fn scoped_path<'a>(&self, path: &'a Path) -> Option<(&Path, &'a Path)> {
+        [&self.desktop, &self.agent, &self.gpui]
+            .into_iter()
+            .find_map(|root| {
+                path.strip_prefix(root)
+                    .ok()
+                    .map(|relative| (root.as_path(), relative))
+            })
+    }
+}
+
+fn matches_file(name: &str, file: &str) -> bool {
+    name == file
+        || name
+            .strip_prefix('.')
+            .unwrap_or(name)
+            .strip_prefix(file)
+            .is_some_and(|suffix| suffix.starts_with('.') && suffix.ends_with(".tmp"))
+}
+
+fn stage4_path(path: &Path) -> bool {
+    let mut instance = false;
+    path.iter().any(|part| {
+        let part = part.to_str().expect("UTF-8 path in audit fixture");
+        let name = part.strip_prefix('.').unwrap_or(part);
+        let legacy_settings = instance && matches_file(part, "config.json");
+        instance = part.starts_with("instance-");
+        legacy_settings
+            || FILES.iter().any(|file| matches_file(part, file))
+            || DIRECTORIES.contains(&part)
+            || [
+                "layout-",
+                "host-settings.unreadable-",
+                "stage4-receipt-",
+                "ws-",
+                "remote-",
+                "catalog-tabs-",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+                && (name.ends_with(".json") || name.contains(".json.") && name.ends_with(".tmp"))
+    })
+}
+
+struct Trace {
+    violations: Vec<String>,
+    outbox_publications: usize,
+}
+
+fn inspect(roots: &Roots, stderr: &str) -> Trace {
+    let mut phase = "before startup";
+    let mut trace = Trace {
+        violations: Vec::new(),
+        outbox_publications: 0,
+    };
+    assert_eq!(
+        stderr.lines().filter(|l| *l == "stage4-fs-ready").count(),
+        1,
+        "the client process must load the tracer exactly once:\n{stderr}"
+    );
+    for line in stderr.lines() {
+        if let Some(next) = line.strip_prefix("stage4-phase\t") {
+            phase = next;
+        }
+        let Some(event) = line.strip_prefix("stage4-fs\t") else {
+            continue;
+        };
+        let fields: Vec<_> = event.splitn(3, '\t').collect();
+        let [operation, path, stack] = fields.as_slice() else {
+            panic!("truncated trace event: {line}");
+        };
+        let path = Path::new(path);
+        let (root, relative) = roots
+            .scoped_path(path)
+            .expect("event under an isolated root");
+        if !stage4_path(relative) {
+            continue;
+        }
+        let outbox = root == roots.gpui
+            && relative.iter().count() == 1
+            && relative
+                .to_str()
+                .is_some_and(|name| matches_file(name, OUTBOX_FILE));
+        if outbox
+            && phase == QUIT_DOWN
+            && matches!(*operation, "open" | "rename-from" | "rename-to")
+        {
+            trace.outbox_publications +=
+                usize::from(*operation == "rename-to" && relative == Path::new(OUTBOX_FILE));
+        } else {
+            trace.violations.push(format!(
+                "{phase}: {operation} {}\n  {stack}",
+                path.display()
+            ));
+        }
+    }
+    trace
+}
+
+fn run_audit(scenario: &str) -> Trace {
+    let temporary = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = temporary.path();
+    let roots = Roots::new(root);
+    for dir in [&roots.home, &roots.desktop, &roots.gpui, &roots.checkout] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(roots.desktop.join("settings.json"), b"{}\n").unwrap();
+    fs::write(
+        roots.desktop.join("workspaces.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "workspaces": [{
+                "name": "Audit checkout", "dir": roots.checkout, "tabs": [],
+                "abbrev": "A", "color": "blue",
+            }],
+            "active_workspace": 0,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let agent_binary = std::env::var_os("GITTERM_V6_FIXTURE_AGENT")
+        .map(PathBuf::from)
+        .expect("GITTERM_V6_FIXTURE_AGENT must point to this checkout's built agent");
+    assert!(agent_binary.is_absolute() && agent_binary.is_file());
+    // Keep the Stage 4 services off while the fixture still serves its
+    // catalog and device identity, as on a pre-Stage-4 agent.
+    let _disable_stage4 = (scenario == "outdated").then(|| {
+        gitterm_core::state_lock::StateLock::acquire_named(&roots.agent, ".stage4-state.lock")
+            .unwrap()
+    });
+    let dylib = root.join("write-trace.dylib");
+    build_library(root, &dylib, "stage4_write_trace.c", &[]);
+    build_library(
+        root,
+        &root.join(chat::agent_fixture::STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+
+    // Both the phase markers and syscall events use one stream. A file keeps
+    // the traced process from blocking when a mutation produces many frames.
+    let output = root.join("trace.log");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", CHILD, "--ignored", "--nocapture"])
+        .current_dir(root)
+        .env_clear()
+        .envs(roots.environment())
+        .env("TMPDIR", root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GITTERM_V6_FIXTURE_AGENT", agent_binary)
+        .env("DYLD_INSERT_LIBRARIES", dylib)
+        .env(CHILD_MODE, scenario)
+        .stderr(Stdio::from(fs::File::create(&output).unwrap()))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(100) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!(
+                "timed out in audit child:\n{}",
+                fs::read_to_string(&output).unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = fs::read_to_string(output).unwrap();
+    let trace = inspect(&roots, &stderr);
+    assert!(
+        status.success() && stderr.contains("stage4-phase\tfinished\n"),
+        "audit child {status}:\n{stderr}\nviolations:\n{}",
+        trace.violations.join("\n")
+    );
+    trace
+}
+
+fn build_library(root: &Path, dylib: &Path, source: &str, flags: &[&str]) {
+    let compiler = Command::new("/usr/bin/cc")
+        .args(["-Wall", "-Wextra", "-Werror", "-dynamiclib"])
+        .args(flags)
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(source),
+        )
+        .arg("-o")
+        .arg(dylib)
+        .env("TMPDIR", root)
+        .output()
+        .unwrap();
+    assert!(
+        compiler.status.success(),
+        "compile {source}: {}",
+        String::from_utf8_lossy(&compiler.stderr)
+    );
+}
+
+fn assert_clean(trace: &Trace) {
+    assert!(
+        trace.violations.is_empty(),
+        "Stage 4 client writes:\n{}",
+        trace.violations.join("\n")
+    );
+}
+
+#[test]
+fn stage4_trace_client_writes() {
+    let trace = run_audit("audit");
+    assert_clean(&trace);
+    assert_eq!(trace.outbox_publications, 1);
+    assert_clean(&run_audit("outdated"));
+    let negative = run_audit("restore-settings-writer");
+    assert!(
+        negative.violations.iter().any(|event| {
+            event.starts_with("ordinary use: rename-to ")
+                && event.contains("/desktop/settings.json\n")
+        }),
+        "the restored settings writer was missed: {:?}",
+        negative.violations
+    );
+    eprintln!(
+        "Stage 4 audit: zero forbidden client writes, one offline quit outbox; restored settings writer detected"
+    );
+}
+
+// Run explicitly to see the same zero-write assertion fail (cargo exit 101).
+#[test]
+#[ignore = "intentionally fails when the trace detects the restored writer"]
+fn stage4_trace_client_writes_negative_control() {
+    assert_clean(&run_audit("restore-settings-writer"));
+}
+
+fn phase(label: &str) {
+    eprintln!("stage4-phase\t{label}");
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !done() {
+        assert!(Instant::now() < deadline, "timeout waiting for {what}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn prepare(roots: &Roots, vault: &MemoryVault) -> LiveStartup {
+    assert!(live_catalog_startup::floor_refusal(&roots.agent).is_none());
+    let prepared = live_catalog_startup::open(&roots.desktop)
+        .unwrap_or_else(|error| panic!("prepare catalog: {}", error.message));
+    LiveStartup::prepare(&roots.desktop, prepared, vault)
+        .unwrap()
+        .unwrap()
+}
+
+fn mount(roots: &Roots, startup: LiveStartup) -> (TestAppContext, gpui::WindowHandle<Root>) {
+    let cx = TestAppContext::single();
+    cx.background_executor.allow_parking();
+    let marker = safe_mode::LaunchMarker::begin(roots.gpui.join("startup-launch")).unwrap();
+    let window = cx.update(|cx| {
+        gpui_kit::init(cx);
+        open_shell(
+            Some(startup),
+            Vec::new(),
+            false,
+            Instant::now(),
+            (safe_mode::SafeMode::default(), marker),
+            |_| {},
+            cx,
+        )
+        .unwrap();
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 1);
+        windows[0].downcast::<Root>().expect("Live shell mounted")
+    });
+    cx.run_until_parked();
+    (cx, window)
+}
+
+fn quit(cx: TestAppContext) {
+    assert!(cx.update(lifetime::shutdown));
+    cx.quit();
+}
+
+#[inline(never)]
+fn restore_deleted_settings_writer(roots: &Roots, live: &stage4_live::Stage4Live) {
+    gitterm_core::settings::save_to(&roots.desktop, &*live.settings()).unwrap();
+}
+
+fn await_work(
+    updates: &mut tokio::sync::mpsc::Receiver<work_client::Update>,
+    what: &str,
+    expected: impl Fn(work_client::Update) -> bool,
+) {
+    wait_for(what, || updates.try_recv().is_ok_and(&expected));
+}
+
+#[test]
+#[ignore = "started only inside the audited subprocess"]
+fn stage4_trace_child() {
+    use chat::agent_fixture::AgentFixture;
+    let scenario = std::env::var(CHILD_MODE).expect("launch with the Stage 4 write tracer");
+    assert!(matches!(
+        scenario.as_str(),
+        "audit" | "outdated" | "restore-settings-writer"
+    ));
+    let roots = Roots::from_child();
+    let temporary = std::env::current_dir().unwrap();
+    let fixture =
+        AgentFixture::start_for_stage4_audit(&roots.home, &roots.desktop, &temporary, &roots.gpui);
+    let vault = MemoryVault::default();
+
+    if scenario == "outdated" {
+        phase("agent outdated");
+        let prepared = live_catalog_startup::open(&roots.desktop).unwrap_or_else(|error| {
+            panic!(
+                "outdated agent must still serve the catalog: {}",
+                error.message
+            )
+        });
+        let result = LiveStartup::prepare(&roots.desktop, prepared, &vault).unwrap();
+        assert!(matches!(result, Err(stage4_live::ConnectError::Waiting(_))));
+        phase("finished");
+        return;
+    }
+
+    phase("startup");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mode, _) = live::launch_mode(&mut vec!["--live".into()]).unwrap();
+    assert_eq!(mode, launch::LaunchMode::Live);
+    assert_eq!(live::selected_root().unwrap(), roots.desktop);
+    let startup = prepare(&roots, &vault);
+    let uid = startup.workspaces.workspaces[0]
+        .workspace_uid
+        .clone()
+        .unwrap();
+    let live = startup.stage4.clone();
+    let (mut cx, window) = mount(&roots, startup);
+    let session = live.agent_session().unwrap();
+    assert!(live.presentation_saved());
+    assert!(
+        gitterm_core::stage4::read_floor(&roots.agent)
+            .unwrap()
+            .contains("v")
+    );
+
+    phase("ordinary use");
+    window
+        .update(&mut cx, |root, window, cx| {
+            let shell = root.view().clone().downcast::<Shell>().ok().unwrap();
+            shell.update(cx, |shell, cx| {
+                shell.toggle_view_theme(window, cx);
+                let workspace = shell.workspaces.first_mut().expect("mounted workspace");
+                workspace.store.regions.resize_sidebar(341.);
+                save_layout(workspace, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    work_focus::stage_focus(&live, &uid, &gitterm_core::work::summary::Focus::AllRecent);
+    if scenario == "restore-settings-writer" {
+        restore_deleted_settings_writer(&roots, &live);
+    }
+    let old_mirroring = live.settings().terminal_log_mirroring_enabled;
+    runtime
+        .block_on(live.patch_settings(|settings| {
+            settings.terminal_log_mirroring_enabled = !old_mirroring;
+        }))
+        .unwrap();
+    wait_for("settings receipt and projection", || {
+        live.settings().terminal_log_mirroring_enabled != old_mirroring
+    });
+    let saved = live
+        .save_connection(
+            "Audit connection".into(),
+            "http://127.0.0.1:1".into(),
+            "audit-fixture-token".into(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(saved.name, "Audit connection");
+    let checkout = roots.checkout.to_string_lossy().into_owned();
+    fs::write(roots.checkout.join("sample.txt"), b"review fixture").unwrap();
+    runtime
+        .block_on(session.patch_review_marks(
+            checkout.clone(),
+            vec![pb::ReviewMarkChange {
+                file: "sample.txt".into(),
+                next: Some(pb::review_mark_change::Next::NextId(
+                    "fixture-content".into(),
+                )),
+                ..Default::default()
+            }],
+        ))
+        .unwrap();
+    let marks = runtime.block_on(session.review_marks(checkout)).unwrap();
+    assert_eq!(marks.marks.len(), 1);
+    let (work, mut updates) = live.watch_work(vec![]).unwrap();
+    await_work(&mut updates, "initial Work subscription", |update| {
+        matches!(update, work_client::Update::Snapshot(..))
+    });
+    work.set_interest(vec!["TRU-150".into()]);
+    await_work(
+        &mut updates,
+        "applied Work interest",
+        |update| matches!(update, work_client::Update::Applied(keys) if keys == ["TRU-150"]),
+    );
+    wait_for("settled initial layout, theme and focus", || {
+        live.patches_sent() >= 2 && !live.presentation_pending()
+    });
+
+    if scenario == "restore-settings-writer" {
+        phase("quit");
+        quit(cx);
+        phase("finished");
+        return;
+    }
+
+    phase("agent down");
+    drop(fixture);
+    await_work(&mut updates, "disconnected Work subscription", |update| {
+        matches!(update, work_client::Update::Unavailable)
+    });
+    assert!(live_catalog_startup::open(&roots.desktop).is_err());
+    live.stage_presentation(
+        "global",
+        serde_json::json!({"sidebar_width": 367.})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    assert!(!roots.gpui.join(OUTBOX_FILE).exists());
+
+    phase("agent restarted");
+    let fixture = AgentFixture::restart_for_stage4_audit(
+        &roots.home,
+        &roots.desktop,
+        &temporary,
+        &roots.gpui,
+    );
+    phase("reconnect");
+    await_work(&mut updates, "reconnected Work subscription", |update| {
+        matches!(update, work_client::Update::Snapshot(..))
+    });
+    wait_for("offline patch receipt after reconnect", || {
+        !live.presentation_pending() && presentation_width(&runtime, &session) == Some(367.)
+    });
+    drop(work);
+    phase("quit");
+    quit(cx);
+    assert!(!roots.gpui.join(OUTBOX_FILE).exists());
+
+    phase("startup before offline quit");
+    let startup = prepare(&roots, &vault);
+    let live = startup.stage4.clone();
+    let (cx, _) = mount(&roots, startup);
+    phase("agent down before offline quit");
+    drop(fixture);
+    live.stage_presentation(
+        "global",
+        serde_json::json!({"sidebar_width": 391.})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    assert!(!roots.gpui.join(OUTBOX_FILE).exists());
+    phase(QUIT_DOWN);
+    quit(cx);
+    let patches = gitterm_core::stage4_outbox::read(&roots.gpui).unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].fields["sidebar_width"], 391.);
+    let mode = fs::metadata(roots.gpui.join(OUTBOX_FILE))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    phase("finished");
+}
+
+fn presentation_width(
+    runtime: &tokio::runtime::Runtime,
+    session: &gitterm_core::remote::stage4_client::Stage4Session,
+) -> Option<f64> {
+    runtime.block_on(async {
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), session.presentation())
+            .await
+            .ok()?
+            .ok()?;
+        let shard = snapshot.shards.iter().find(|shard| shard.key == "global")?;
+        serde_json::from_str::<serde_json::Value>(&shard.json).ok()?["sidebar_width"].as_f64()
+    })
+}

@@ -314,6 +314,7 @@ pub(crate) fn connect(
     desktop_root: &Path,
     gpui_root: &Path,
     trust_new: bool,
+    vault: &dyn DeviceVault,
 ) -> Result<Stage4Live, ConnectError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -332,13 +333,7 @@ pub(crate) fn connect(
     let session = runtime.block_on(async {
         let session = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            client::open(
-                &agent,
-                &KeychainVault,
-                stage4::CLIENT_STORES,
-                trust_new,
-                &label,
-            ),
+            client::open(&agent, vault, stage4::CLIENT_STORES, trust_new, &label),
         )
         .await
         .map_err(|_| {
@@ -416,7 +411,7 @@ fn try_connect(source: &Path, trust_new: bool) -> Result<(), ConnectError> {
     let _lease = crate::lifetime::Lifetime::check_live_startup(&roots).map_err(waiting)?;
     let agent_root = crate::live_catalog_startup::live_agent_root()
         .ok_or_else(|| ConnectError::Waiting("Cannot resolve this Mac's home directory".into()))?;
-    connect(&agent_root, source, roots.root(), trust_new).map(drop)
+    connect(&agent_root, source, roots.root(), trust_new, &KeychainVault).map(drop)
 }
 
 /// "Moving settings": the first proven handshake could not move or read
@@ -690,6 +685,16 @@ impl Stage4Live {
     #[cfg(test)]
     pub(crate) fn patches_sent(&self) -> u64 {
         self.0.sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn presentation_pending(&self) -> bool {
+        !self
+            .0
+            .outbox
+            .lock()
+            .expect("stage 4 outbox poisoned")
+            .is_empty()
     }
 
     /// Change presentation fields of one shard: applied in memory now, sent
@@ -1473,7 +1478,13 @@ mod tests {
         .unwrap();
         std::fs::write(gpui.path().join("layout-1.json"), b"{}").unwrap();
         let before = (listing(desktop.path()), listing(gpui.path()));
-        let result = connect(agent.path(), desktop.path(), gpui.path(), false);
+        let result = connect(
+            agent.path(),
+            desktop.path(),
+            gpui.path(),
+            false,
+            &KeychainVault,
+        );
         assert!(
             matches!(result, Err(ConnectError::Waiting(_))),
             "expected the agent-down wait"

@@ -190,7 +190,9 @@ pub(crate) fn agent_from_config_dir(root: &std::path::Path) -> Result<RemoteAgen
 }
 
 #[cfg(not(test))]
-pub(crate) fn local_backend(
+pub(crate) use owner_backend as local_backend;
+
+pub(crate) fn owner_backend(
     agent: RemoteAgentConfig,
 ) -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {
     use gitterm_core::remote::{client::RemoteAgentBackend, config::RemoteAgentAuthConfig};
