@@ -177,7 +177,6 @@ fn inputs(open: &[&str]) -> Inputs {
         open_chats: vec![],
         conversations: vec![],
         worktrees: vec![],
-        delivery_probes: Default::default(),
     }
 }
 

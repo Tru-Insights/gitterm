@@ -141,13 +141,6 @@ pub(crate) struct RailWorktree {
     pub available: bool,
     pub counts: [usize; 3],
 }
-pub(crate) fn worktree_counts_loaded(rows: Vec<(PathBuf, [usize; 3])>, cx: &mut App) {
-    if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone())
-        && host.read(cx).is_live()
-    {
-        host.update(cx, |host, cx| host.worktree_changes(rows, cx));
-    }
-}
 
 /// What the shell knows that the store does not, read at each render.
 #[derive(Clone, Debug, Default)]
@@ -176,8 +169,6 @@ pub(crate) struct Inputs {
     pub open_chats: Vec<OpenChat>,
     pub conversations: Vec<gitterm_core::task_commands::TaskConversationFact>,
     pub worktrees: Vec<RailWorktree>,
-    pub delivery_probes:
-        std::collections::HashMap<String, gitterm_core::task_commands::DeliveryDiscovery>,
 }
 
 /// An open chat tab and the provider conversation it carries.
@@ -568,18 +559,7 @@ pub(crate) fn detail_rows(task: &TaskRecord, inputs: &Inputs) -> Vec<(&'static s
     let mut rows = vec![("STATE", state_line(task, inputs))];
     let delivery = &task.delivery;
     if let (Some(url), Some(number)) = (&delivery.pr_url, delivery.pr_number) {
-        let mut copy = format!("PR #{number}");
-        if let Some(probe) = inputs.delivery_probes.get(&task.task_id)
-            && let Some(pr) = &probe.pull_request
-        {
-            if pr.is_draft {
-                copy.push_str(" · draft");
-            }
-            if pr.head_sha != probe.local_head {
-                copy.push_str(" · behind local work");
-            }
-        }
-        rows.push(("DELIVERY", format!("{copy} · {url}")));
+        rows.push(("DELIVERY", format!("PR #{number} · {url}")));
     } else if let Some(commit) = &delivery.commit_sha {
         let short: String = commit.chars().take(10).collect();
         rows.push(("DELIVERY", format!("{short} · no PR")));
@@ -1634,17 +1614,6 @@ impl TaskPanel {
             self.submit_create(cx);
             return;
         }
-        // Preserve the test host's existing ability to close a fixture session
-        // it actually launched; ordinary Preview still owns no such process.
-        if write == Write::StopAndClose
-            && let Some(Modal::StopAndClose { target, .. }) = &self.modal
-            && cx
-                .try_global::<GpuiTaskHost>()
-                .is_some_and(|h| h.0.read(cx).owns_fixture_terminal(target))
-        {
-            self.write_live(write, inputs, cx);
-            return;
-        }
         // Iced `resume_task_conversation` focuses the tab of an open conversation.
         let open = match &write {
             Write::OpenConversation { task_id, chat_id } => {
@@ -1899,19 +1868,17 @@ impl TaskPanel {
                 _ => None,
             };
             let action = owner.update(cx, |o, cx| {
-                if o.tasks_read_only() {
-                    match mutation {
-                        TaskMutation::Stop { task_id } => {
-                            return Ok(TaskMutationAction::StopTask {
-                                task_id,
-                                targets: vec![],
-                            });
-                        }
-                        TaskMutation::CloseSession { target, .. } => {
-                            return Ok(TaskMutationAction::Session(session::Effect::Close(target)));
-                        }
-                        _ => {}
+                match mutation {
+                    TaskMutation::Stop { task_id } => {
+                        return Ok(TaskMutationAction::StopTask {
+                            task_id,
+                            targets: vec![],
+                        });
                     }
+                    TaskMutation::CloseSession { target, .. } => {
+                        return Ok(TaskMutationAction::Session(session::Effect::Close(target)));
+                    }
+                    _ => {}
                 }
                 let mut facts = o.panel_facts(cx);
                 facts
@@ -1923,9 +1890,6 @@ impl TaskPanel {
                         last_tab: false,
                     }));
                 facts.conversations = inputs.conversations.clone();
-                if !o.tasks_read_only() {
-                    o.panel_resume_facts(&mutation, &mut facts);
-                }
                 gitterm_core::tasks::state::TaskAuthority::plan_panel_mutation(
                     o.host().store().as_ref(),
                     mutation,
@@ -2053,7 +2017,7 @@ impl TaskPanel {
             if self.in_flight.contains(&key) {
                 return;
             }
-            match owner.update(cx, |owner, cx| owner.create_from_panel(input, task_id, cx)) {
+            match owner.update(cx, |owner, cx| owner.create_from_panel(input, cx)) {
                 Ok(reply) => {
                     self.in_flight.insert(key.clone());
                     cx.notify();
@@ -3405,105 +3369,9 @@ impl crate::Shell {
         if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|host| host.0.clone()) {
             self._subscriptions
                 .push(cx.observe(&host, |_, _, cx| cx.notify()));
-            self._subscriptions.push(cx.subscribe_in(
-                &host,
-                window,
-                |shell, _, stop: &crate::task_host::StopTask, window, cx| {
-                    shell.stop_panel_task(stop.clone(), window, cx);
-                },
-            ));
         }
         self.task_panel = Some(panel.clone());
         panel
-    }
-
-    fn stop_panel_task(
-        &mut self,
-        mut stop: crate::task_host::StopTask,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.owner.read(cx).workspace_save_pending {
-            cx.spawn_in(window, async move |shell, cx| {
-                loop {
-                    if !shell
-                        .read_with(cx, |s, cx| s.owner.read(cx).workspace_save_pending)
-                        .unwrap_or(false)
-                    {
-                        break;
-                    }
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(10))
-                        .await;
-                }
-                _ = shell.update_in(cx, |shell, window, cx| {
-                    shell.stop_panel_task(stop, window, cx)
-                });
-            })
-            .detach();
-            return;
-        }
-        if stop.targets.is_empty() {
-            let result = cx
-                .try_global::<GpuiTaskHost>()
-                .map(|h| h.0.clone())
-                .ok_or_else(|| "The task host closed before Stop completed".to_owned())
-                .and_then(|host| {
-                    host.update(cx, |o, cx| o.panel_stop_completed(&stop.task_id, cx))
-                });
-            stop.complete(result);
-            return;
-        }
-        let target = stop.targets.remove(0);
-        let replacement = self
-            .workspaces
-            .iter()
-            .find(|state| {
-                state.sessions.len() == 1
-                    && state
-                        .panes
-                        .values()
-                        .any(|p| p.read(cx).session.as_ref() == Some(&target))
-            })
-            .map(|state| {
-                (
-                    state.workspace.id,
-                    self.data.terminal_cwd(state.workspace.id, cx),
-                )
-            });
-        if let Some((workspace, cwd)) = replacement {
-            let previous = self.active_workspace(cx);
-            self.select_workspace_id(workspace, window, cx);
-            self.new_terminal_launch(crate::DockPlacement::Center, cwd, None, window, cx);
-            if let Some(previous) = previous {
-                self.select_workspace_id(previous, window, cx);
-            }
-        }
-        self.close_target_with(&target, true, window, cx);
-        cx.spawn_in(window, async move |shell, cx| {
-            loop {
-                let pending = shell
-                    .read_with(cx, |shell, cx| shell.owner.read(cx).workspace_save_pending)
-                    .unwrap_or(false);
-                if !pending {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(10))
-                    .await;
-            }
-            _ = shell.update_in(cx, |shell, window, cx| {
-                if shell
-                    .find_open_session(|current| current == &target, cx)
-                    .is_none()
-                {
-                    shell.stop_panel_task(stop, window, cx);
-                } else {
-                    stop.complete(Err("The task session could not be closed".into()));
-                }
-            });
-        })
-        .detach();
     }
 
     pub(crate) fn sync_task_git_changes(&self, cx: &mut Context<Self>) {
@@ -3556,9 +3424,6 @@ impl crate::Shell {
                 });
             }
             return;
-        }
-        if let Some(host) = cx.try_global::<GpuiTaskHost>().map(|h| h.0.clone()) {
-            host.update(cx, |host, cx| host.probe_task_delivery(task_id, cx));
         }
         let inputs = self.task_inputs(cx);
         if let Some(target) = inputs.open_session(task_id) {
@@ -3978,10 +3843,6 @@ impl crate::Shell {
             .collect();
         Inputs {
             directories: self.task_directories.clone(),
-            delivery_probes: cx
-                .try_global::<GpuiTaskHost>()
-                .map(|h| h.0.read(cx).delivery_probes.clone())
-                .unwrap_or_default(),
             worktrees: self
                 .rail_worktrees
                 .as_ref()
@@ -4152,13 +4013,6 @@ impl crate::Shell {
                         if let Some(next) = next
                             && shell.rail_worktrees.as_ref() != Some(&next)
                         {
-                            worktree_counts_loaded(
-                                next.1
-                                    .iter()
-                                    .map(|row| (row.path.clone(), row.counts))
-                                    .collect(),
-                                cx,
-                            );
                             shell.rail_worktrees = Some(next);
                             shell.chrome.invalidate_task_rail(cx);
                         } else if changed && was_stale {

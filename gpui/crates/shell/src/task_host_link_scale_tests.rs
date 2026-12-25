@@ -171,14 +171,7 @@ fn real_link_scale(cx: &mut gpui::TestAppContext) {
     let start = std::time::Instant::now();
     let owner = cx
         .update(|cx| {
-            TaskHostOwner::start_agent_tasks_for_test(
-                config,
-                lock,
-                services,
-                true,
-                link.clone(),
-                cx,
-            )
+            TaskHostOwner::start_agent_tasks_for_test(config, lock, services, link.clone(), cx)
         })
         .unwrap();
     let duration = Duration::from_secs(

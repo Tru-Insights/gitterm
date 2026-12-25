@@ -9,7 +9,6 @@ mod background;
 pub(crate) use acp::{host_attention as acp_host_attention, live_acp_catalog};
 mod checkout;
 mod controls;
-pub(crate) use controls::delegation_workspace;
 mod external;
 #[cfg(test)]
 mod fence;
@@ -525,7 +524,6 @@ pub(crate) struct ChatPane {
     remote: Option<remote::Binding>,
     durable_open_saved: bool,
     attach_after_save: bool,
-    agent_delivery_after_save: bool,
     send_after_save: Option<(ChatIntent, gitterm_core::chat_facts::runtime::PromptSource)>,
     discarding_unconfirmed_launch: bool,
     #[cfg(unix)]
@@ -747,7 +745,6 @@ impl ChatPane {
             remote: None,
             durable_open_saved: false,
             attach_after_save: false,
-            agent_delivery_after_save: false,
             send_after_save: None,
             discarding_unconfirmed_launch: false,
             #[cfg(unix)]
@@ -1152,7 +1149,6 @@ impl ChatPane {
             remote: None,
             durable_open_saved: false,
             attach_after_save: false,
-            agent_delivery_after_save: false,
             send_after_save: None,
             discarding_unconfirmed_launch: false,
             #[cfg(unix)]
@@ -1435,13 +1431,6 @@ impl ChatPane {
         self.saved.session_id = Some(id);
     }
 
-    /// Preview panes start without a task; host tests bind one to a task
-    /// session, as a launched task session pane will be.
-    #[cfg(test)]
-    pub(crate) fn bind_task_session(&mut self, task_id: &str, task_session_id: &str) {
-        self.controller.target.task_id = Some(task_id.into());
-        self.controller.target.task_session_id = Some(task_session_id.into());
-    }
     pub fn close(&mut self, cx: &mut Context<Self>) -> bool {
         self.host_delivery_closing = true;
         let agent_owns_recorder =
@@ -1453,7 +1442,6 @@ impl ChatPane {
             self.host_delivery_closing = false;
             return false;
         }
-        self.agent_delivery_open_failed(cx);
         if !agent_owns_recorder && self.acp_read_only.is_none() {
             self.cleanup_turn_snapshots(cx);
         }
@@ -1476,8 +1464,6 @@ impl ChatPane {
                 return;
             }
             self.attach_after_save = false;
-            self.agent_delivery_after_save = false;
-            self.agent_delivery_open_failed(cx);
             if self.send_after_save.take().is_some() {
                 self.failed_agent_open = Some("Chat stopped before sending".into());
                 cx.notify();
@@ -1503,7 +1489,6 @@ impl ChatPane {
             return false;
         }
         self.send_after_save = None;
-        self.agent_delivery_after_save = false;
         self.attach_after_save = false;
         self.deferred_live = None;
         self.deferred_history = None;
@@ -1634,16 +1619,6 @@ impl ChatPane {
             })
             .collect()
     }
-    fn agent_delivery_open_failed(&self, cx: &mut gpui::App) {
-        if let Some(host) = cx
-            .try_global::<crate::task_host::GpuiTaskHost>()
-            .map(|host| host.0.clone())
-        {
-            host.update(cx, |host, _| {
-                host.agent_delivery_open_failed(&self.saved.uid)
-            });
-        }
-    }
 
     fn discard_unconfirmed_launch(&mut self, cx: &mut Context<Self>) {
         let Some(runtime) = self.controller.runtime.as_ref() else {
@@ -1706,23 +1681,14 @@ impl ChatPane {
         }
         if let RuntimeEvent::Harness(HarnessEvent::RemoteChatOpenFailed { reason }) = &event {
             self.failed_agent_open = Some(reason.clone());
-            self.agent_delivery_open_failed(cx);
             cx.notify();
             return;
         }
         if let RuntimeEvent::Harness(HarnessEvent::RemoteChatRecoveryRequired { reason }) = &event {
             self.resume_error = Some(reason.clone());
             self.rejected_agent_open = true;
-            self.agent_delivery_open_failed(cx);
             cx.notify();
             return;
-        }
-        if let Some(task_id) = self.controller.target.task_id.clone()
-            && let Some(host) = cx
-                .try_global::<crate::task_host::GpuiTaskHost>()
-                .map(|h| h.0.clone())
-        {
-            host.update(cx, |host, _| host.chat_progress(&task_id, &event));
         }
         let history_gap = matches!(
             &event,
@@ -1847,7 +1813,6 @@ impl ChatPane {
             cx.emit(TurnEnded);
         }
         if exited {
-            self.agent_delivery_open_failed(cx);
             if std::mem::take(&mut self.discarding_unconfirmed_launch) {
                 self.resume_error = None;
                 self.rejected_agent_open = false;
@@ -2651,7 +2616,7 @@ fn live_mcp_servers(
         host.claude_mcp_tools(caller)
     };
     anyhow::ensure!(
-        (host.tasks_read_only() && !host.is_shut_down()) || (cfg!(test) && servers.len() == 1),
+        !host.is_shut_down(),
         "Live Claude task/browser host has shut down"
     );
     Ok(servers)

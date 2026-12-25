@@ -751,14 +751,12 @@ impl Shell {
                 }
             }),
         );
-        // A fixture task launch's terminal becomes a pane here (H5b B10b).
+        // Adopt attached agent terminals and project task snapshots.
         if let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         {
-            if (host.read(cx).tasks_read_only() || host.read(cx).agent_task_failure.is_some())
-                && let Some(notice) = host.read(cx).notice.clone()
-            {
+            if let Some(notice) = host.read(cx).notice.clone() {
                 owner.update(cx, |owner, cx| {
                     owner.error = Some(notice);
                     cx.notify();
@@ -782,11 +780,6 @@ impl Shell {
                     shell.refresh_saved_facts(cx);
                 }
             }));
-            subscriptions.push(
-                cx.subscribe(&host, |shell, _, _: &task_host::RunOutcomeRecorded, cx| {
-                    shell.refresh_saved_facts(cx)
-                }),
-            );
             subscriptions.push(cx.subscribe_in(
                 &host,
                 window,
@@ -799,45 +792,6 @@ impl Shell {
                     prs.request_worker_scan(cx);
                 }
             }));
-            subscriptions.push(cx.subscribe(
-                &host,
-                |shell, _, exited: &task_host::TerminalExited, cx| {
-                    shell.task_terminal_exited(exited, cx);
-                },
-            ));
-            subscriptions.push(cx.subscribe(
-                &host,
-                |shell, _, found: &task_host::TerminalConversationFound, cx| {
-                    let mut changed = Vec::new();
-                    for state in &shell.workspaces {
-                        for pane in state.panes.values() {
-                            if pane.read(cx).session.as_ref().is_some_and(|target| {
-                                target.task_session_id.as_deref() == Some(&found.session_id)
-                            }) {
-                                pane.update(cx, |pane, cx| {
-                                    pane.chat_session_id = Some(found.conversation_id.clone());
-                                    cx.notify();
-                                });
-                                for session in &state.sessions {
-                                    if state.panes.get(&session_pane_id(session.id)) == Some(pane) {
-                                        changed.push((state.workspace.id, session.id));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for (workspace, session) in changed {
-                        shell.persist_live_local_terminal(workspace, session, false, cx);
-                    }
-                },
-            ));
-            subscriptions.push(cx.subscribe_in(
-                &host,
-                window,
-                |shell, _, close: &task_host::FinalWorkerClose, window, cx| {
-                    shell.close_final_worker(&close.target, window, cx);
-                },
-            ));
         }
         if local && !safe_mode::active(cx) {
             owner.update(cx, |owner, cx| {
@@ -2612,27 +2566,6 @@ impl Shell {
             }
         }
         Some(pane)
-    }
-    /// The pane holding an adopted task terminal whose child exited shows
-    /// it exited, as a pane's own terminal does.
-    fn task_terminal_exited(&mut self, exited: &task_host::TerminalExited, cx: &mut Context<Self>) {
-        let panes: Vec<_> = self
-            .workspaces
-            .iter()
-            .flat_map(|state| state.panes.values())
-            .filter(|pane| {
-                pane.read(cx).session.as_ref().is_some_and(|target| {
-                    target.task_session_id.as_deref() == Some(exited.session_id.as_str())
-                })
-            })
-            .cloned()
-            .collect();
-        for pane in panes {
-            pane.update(cx, |pane, cx| {
-                pane.mark_exited(cx);
-                cx.notify();
-            });
-        }
     }
     /// [`Self::launch_run_terminal`] for a terminal that is already running.
     fn adopt_terminal_view(
@@ -7558,12 +7491,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(host) = cx
-            .try_global::<task_host::GpuiTaskHost>()
-            .map(|h| h.0.clone())
-        {
-            host.update(cx, |host, cx| host.probe_task_delivery(task, cx));
-        }
         let mru = self.context_mru.clone();
         if self.active_workspace(cx) != Some(workspace) {
             self.select_workspace_id(workspace, window, cx);

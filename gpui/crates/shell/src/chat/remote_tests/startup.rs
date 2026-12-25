@@ -71,7 +71,7 @@ fn startup(cx: &mut TestAppContext, ready_before_shell: bool) {
             cx,
         )
         .unwrap();
-        host.update(cx, |host, _| host.pause_live_worker_tick());
+
         cx.set_global(task_host::GpuiTaskHost(host.clone()));
         policy::install_live((*services).clone(), cx).unwrap();
         let generation = host.update(cx, |host, cx| {

@@ -1,14 +1,5 @@
 use std::{fs, path::Path};
 
-// Stage 1(b) is deleting these four legacy task-host paths on its own branch.
-// Remove this list when the branches are combined.
-const STAGE_1B_TASK_HOST: &[&str] = &[
-    "shell/src/task_host.rs",
-    "shell/src/task_host_delegate.rs",
-    "shell/src/task_host_panel.rs",
-    "shell/src/task_host_runs.rs",
-];
-
 const REPO_OPERATIONS: &[&str] = &[
     "git_status::collect",
     "git_status::git_command",
@@ -56,12 +47,6 @@ fn scan(directory: &Path, root: &Path, failures: &mut Vec<String>) {
             && path.extension().is_some_and(|ext| ext == "rs")
         {
             let relative = path.strip_prefix(root).unwrap();
-            if STAGE_1B_TASK_HOST
-                .iter()
-                .any(|entry| Path::new(entry) == relative)
-            {
-                continue;
-            }
             let source = fs::read_to_string(&path).unwrap();
             for (line, operation) in operations(&source) {
                 failures.push(format!("{}:{line}: {operation}", relative.display()));

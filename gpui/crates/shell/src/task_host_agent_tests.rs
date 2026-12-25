@@ -1,5 +1,4 @@
-//! Round-2 fake-agent acceptance without the real agent, tokens, or GUI launch.
-use super::*;
+// Round-2 fake-agent acceptance without the real agent, tokens, or GUI launch.
 use crate::local_agent::{Command, Connection, Event, Hello, LocalAgentLink};
 use std::{collections::VecDeque, sync::Mutex};
 use tokio::sync::mpsc;
@@ -104,15 +103,38 @@ impl Peer {
     }
 }
 
-fn close_parent(runs: &mut Runs, cx: &mut TestAppContext) {
-    runs._chats.owner.update(cx, |owner, _| owner.chats.clear());
+struct RegistrationFixture {
+    fixture: Fixture,
+    git: GitFixture,
+    chats: Chats,
+    caller: String,
+    owner: Entity<TaskHostOwner>,
+}
+impl RegistrationFixture {
+    fn start(cx: &mut TestAppContext) -> Self {
+        cx.background_executor.allow_parking();
+        let fixture = Fixture::new();
+        let git = GitFixture::new(&fixture);
+        let chats = Chats::new(&fixture, cx);
+        chats.set_workspaces(vec![req(json!({
+            "name": "FX", "abbrev": "FX", "color": "blue",
+            "dir": git.root, "repos": [git.repo], "tabs": []
+        }))], cx);
+        let caller = chats.open_in(&fixture, Some("root-chat"), &git.repo, cx);
+        let (owner, _) = fixture.start(cx);
+        Self { fixture, git, chats, caller, owner }
+    }
+}
+
+fn close_parent(runs: &mut RegistrationFixture, cx: &mut TestAppContext) {
+    runs.chats.owner.update(cx, |owner, _| owner.chats.clear());
     runs.caller = uuid::Uuid::new_v4().to_string();
 }
 
 #[gpui::test]
 fn tru150_uid_conflict_and_unverified_workspace_rejected(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let runs = Runs::start(2, cx);
+    let runs = RegistrationFixture::start(cx);
     let link = FakeLink::default();
     let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);
     peer.event(
@@ -163,11 +185,11 @@ fn tru150_uid_conflict_and_unverified_workspace_rejected(cx: &mut TestAppContext
 #[gpui::test]
 fn tru150_agent_pane_never_confers_authority_and_close_keeps_registration(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let mut runs = Runs::start(2, cx);
+    let mut runs = RegistrationFixture::start(cx);
     close_parent(&mut runs, cx);
-    let old_uid = runs._chats.open_in(&runs.fixture, None, &runs.git.repo, cx);
+    let old_uid = runs.chats.open_in(&runs.fixture, None, &runs.git.repo, cx);
     let pane = runs
-        ._chats
+        .chats
         .owner
         .update(cx, |owner, _| owner.chats.remove(&old_uid).unwrap());
     let binding = crate::chat::remote::Binding {
@@ -180,7 +202,7 @@ fn tru150_agent_pane_never_confers_authority_and_close_keeps_registration(cx: &m
     pane.update(cx, |pane, cx| pane.bind_remote(Some(binding), cx));
     runs.caller = pane.read_with(cx, |pane, _| pane.target().session_uid);
     assert!(uuid::Uuid::parse_str(&runs.caller).is_ok());
-    runs._chats.owner.update(cx, |owner, _| {
+    runs.chats.owner.update(cx, |owner, _| {
         owner.chats.insert(runs.caller.clone(), pane);
     });
     assert!(runs.owner.read_with(cx, |owner, cx| {
@@ -193,7 +215,7 @@ fn tru150_agent_pane_never_confers_authority_and_close_keeps_registration(cx: &m
     assert!(runs.owner.read_with(cx, |owner, cx| {
         owner.test_caller_admission(&runs.caller, None, cx).is_ok()
     }));
-    runs._chats.owner.update(cx, |owner, _| owner.chats.clear());
+    runs.chats.owner.update(cx, |owner, _| owner.chats.clear());
     assert!(
         runs.owner.read_with(cx, |owner, cx| owner
             .test_caller_admission(&runs.caller, None, cx)
@@ -211,7 +233,7 @@ fn tru150_agent_pane_never_confers_authority_and_close_keeps_registration(cx: &m
 #[gpui::test]
 fn tru150_registration_adds_provider_id_and_rejects_identity_replacement(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let mut runs = Runs::start(2, cx);
+    let mut runs = RegistrationFixture::start(cx);
     close_parent(&mut runs, cx);
     let link = FakeLink::default();
     let mut peer = Peer::connect(&link, &runs.owner, &runs.fixture, cx);

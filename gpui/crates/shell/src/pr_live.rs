@@ -130,13 +130,6 @@ impl LivePrs {
         self.forward(Command::Review(key.clone())).map(|_| ())
     }
 
-    pub(crate) fn request_task_branch(
-        &self,
-        branch: &gitterm_core::work::pr_discovery::TaskBranch,
-    ) {
-        self.queue(Command::TaskBranch(branch.clone()));
-    }
-
     pub(crate) fn row_opened(&self, id: String, _now: Instant) {
         self.queue(Command::RowOpened(id));
     }

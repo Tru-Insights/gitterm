@@ -10,89 +10,64 @@ pub(super) struct Startup {
     pub ephemeral: bool,
     pub decision: Decision,
     pub agent_task_failure: Option<String>,
+    #[cfg(test)]
+    pub seeded_fixture: bool,
+    #[cfg(test)]
+    pub load_fixture_snapshot: bool,
+    #[cfg(test)]
+    pub connect_fixture: bool,
 }
-#[cfg_attr(test, derive(Default))]
 pub(super) enum Decision {
-    #[cfg(test)]
-    #[default]
-    Legacy,
-    #[cfg(test)]
-    Host(Option<Arc<HostLock>>),
     Mirror(Arc<dyn LocalAgentLink>),
     ReadOnly(String),
 }
-#[cfg(not(test))]
+
 impl Default for Decision {
     fn default() -> Self {
         Self::ReadOnly("Agent task connection is unavailable".into())
     }
 }
+
 #[cfg(test)]
 impl Startup {
-    pub(super) fn decide(
-        enabled: bool,
-        ephemeral: bool,
-        root: &Path,
-        link: Arc<dyn LocalAgentLink>,
-    ) -> Result<Self> {
+    pub(super) fn fixture(link: Arc<dyn LocalAgentLink>) -> Self {
         let mut agent_task_failure = None;
-        let decision = if !enabled {
-            Decision::Legacy
-        } else {
-            match link.handshake() {
-                Ok(hello)
-                    if hello.owns_tasks && hello.capabilities.iter().any(|c| c == "task_host") =>
-                {
-                    if hello.capabilities.iter().any(|c| c == "pr_watch") {
-                        Decision::Mirror(link)
-                    } else {
-                        Decision::ReadOnly(
-                            "Agent is missing PR watch support; update the agent".into(),
-                        )
-                    }
+        let decision = match link.handshake() {
+            Ok(hello)
+                if hello.owns_tasks && hello.capabilities.iter().any(|c| c == "task_host") =>
+            {
+                if hello.capabilities.iter().any(|c| c == "pr_watch") {
+                    Decision::Mirror(link)
+                } else {
+                    Decision::ReadOnly("Agent is missing PR watch support; update the agent".into())
                 }
-                Ok(hello) => {
-                    agent_task_failure = startup_failure(&hello.task_host_error);
-                    Decision::fallback(root, "Agent is not hosting tasks")?
-                }
-                Err(error) => Decision::fallback(root, &format!("Agent unavailable: {error}"))?,
+            }
+            Ok(hello) => {
+                agent_task_failure = startup_failure(&hello.task_host_error);
+                Decision::ReadOnly("Tasks are read-only: Agent is not hosting tasks".into())
+            }
+            Err(error) => {
+                Decision::ReadOnly(format!("Tasks are read-only: Agent unavailable: {error}"))
             }
         };
-        Ok(Self {
-            ephemeral,
+        Self {
+            ephemeral: true,
             decision,
             agent_task_failure,
-        })
+            load_fixture_snapshot: true,
+            connect_fixture: true,
+            ..Default::default()
+        }
     }
 }
+
 impl Decision {
-    #[cfg(test)]
-    pub(super) fn fallback(root: &Path, reason: &str) -> Result<Self> {
-        Ok(
-            match HostLock::try_acquire(root, gitterm_core::state_lock::TASK_LOCK_FILE)? {
-                Some(lock) => Self::Host(Some(Arc::new(lock))),
-                None => Self::ReadOnly(format!(
-                    "Tasks are read-only: {reason}; another process holds the task lock"
-                )),
-            },
-        )
-    }
-    pub(super) fn read_only(&self) -> bool {
-        matches!(self, Self::Mirror(_) | Self::ReadOnly(_))
-    }
     pub(super) fn notice(&self) -> Option<String> {
         if let Self::ReadOnly(error) = self {
             Some(error.clone())
         } else {
             None
         }
-    }
-    pub(super) fn take_lock(&mut self) -> Option<Arc<HostLock>> {
-        #[cfg(test)]
-        if let Self::Host(lock) = self {
-            return lock.take();
-        }
-        None
     }
     pub(super) fn into_mirror(self) -> Option<Mirror> {
         if let Self::Mirror(link) = self {
@@ -128,7 +103,7 @@ pub(super) fn hello() -> Hello {
         browser_mcp_url: String::new(),
         browser_mcp_token: String::new(),
         app_pid: std::process::id(),
-        app_version: SERVER_VERSION.into(),
+        app_version: env!("CARGO_PKG_VERSION").into(),
     }
 }
 // Foreground wait: background/Tokio code owns only the std sender, never
@@ -175,7 +150,7 @@ pub(crate) fn actions_offline(cx: &App) -> bool {
 
 impl TaskHostOwner {
     pub(crate) fn pr_watch_link(&self) -> Option<Result<Arc<dyn LocalAgentLink>, String>> {
-        self.task_read_only.then(|| {
+        Some({
             self.mirror.as_ref().map(|m| m.link.clone()).ok_or_else(|| {
                 self.notice
                     .clone()
@@ -184,17 +159,6 @@ impl TaskHostOwner {
         })
     }
 
-    pub(crate) fn tasks_read_only(&self) -> bool {
-        self.task_read_only
-    }
-
-    pub(super) fn task_connection(&self) -> Option<&TaskMcpConnection> {
-        self.servers
-            .as_ref()
-            .filter(|s| s.task_available)?
-            .task_mcp
-            .as_ref()
-    }
     pub(crate) fn mirror_link(&self) -> Result<Arc<dyn LocalAgentLink>, String> {
         if self.is_shut_down() || !self.agent.linked() {
             return Err(if self.is_live() {
