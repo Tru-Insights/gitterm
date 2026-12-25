@@ -967,6 +967,22 @@ impl IcedCatalog {
     pub(crate) fn open(&self) -> impl Iterator<Item = (WorkspaceId, &WorkspaceConfig)> {
         self.open_ids.iter().copied().zip(self.workspaces.iter())
     }
+    pub(crate) fn claim_published_creation(
+        &mut self,
+        saved: &WorkspaceConfig,
+    ) -> Option<WorkspaceId> {
+        let key = RowKey::from(saved);
+        let id = {
+            let mut matching = self.open().filter(|(_, row)| RowKey::from(*row) == key);
+            let (id, _) = matching.next()?;
+            if matching.next().is_some() || self.is_ambiguous(id) {
+                return None;
+            }
+            id
+        };
+        self.claims.insert(id);
+        Some(id)
+    }
     pub(crate) fn closed_rows(&self) -> impl Iterator<Item = (WorkspaceId, &WorkspaceConfig)> {
         self.closed_ids.iter().copied().zip(self.closed.iter())
     }
@@ -2147,8 +2163,10 @@ impl LiveWorkspaceSaved {
         file: &gitterm_core::workspace_config::WorkspacesFile,
         index: usize,
     ) -> Self {
+        let mut workspace = file.workspaces[index].clone();
+        workspace.repair_local_tab_directories();
         Self {
-            workspace: file.workspaces[index].clone(),
+            workspace,
             transition: None,
             order: None,
             repos: file.repos.clone(),
@@ -2157,6 +2175,10 @@ impl LiveWorkspaceSaved {
                 .iter()
                 .filter(|w| !w.active)
                 .cloned()
+                .map(|mut row| {
+                    row.repair_local_tab_directories();
+                    row
+                })
                 .collect(),
         }
     }

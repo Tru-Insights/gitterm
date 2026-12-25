@@ -1256,6 +1256,7 @@ impl crate::Shell {
                         window,
                         cx,
                     );
+                    return;
                 } else if let Some(sheet) = &self.new_work_sheet {
                     sheet.update(cx, |sheet, cx| {
                         sheet.show_error("no home directory to put ~/Work in".into(), cx)
@@ -2303,6 +2304,10 @@ impl crate::Shell {
         } else {
             None
         };
+        let created = matches!(&completion, WorkspaceCompletion::Open { created: true });
+        if created && let Some(sheet) = &self.new_work_sheet {
+            sheet.update(cx, |sheet, cx| sheet.begin_create(cx));
+        }
         self.remote.mirrors.invalidate();
         self.owner
             .update(cx, |owner, _| owner.workspace_save_pending = true);
@@ -2378,6 +2383,10 @@ impl crate::Shell {
                 match saved {
                     Err(error) => {
                         if let Some(sheet) = &shell.new_work_sheet {
+                            if created {
+                                sheet.update(cx, |sheet, cx| sheet.create_failed(error, cx));
+                                return;
+                            }
                             sheet.update(cx, |sheet, cx| sheet.show_error(error.clone(), cx));
                         }
                         shell.owner.update(cx, |owner, cx| {
@@ -2386,11 +2395,15 @@ impl crate::Shell {
                         });
                     }
                     Ok(saved) => {
+                        if created && shell.new_work_sheet.take().is_some() {
+                            shell.new_work_subscription = None;
+                            shell.cover_sheet(false, window, cx);
+                            shell.focus.focus(window, cx);
+                            cx.notify();
+                        }
                         shell.cleanup_done_snapshots(&saved, cx);
                         // Register before publication: an immediate close must await summaries.
                         shell.poll_activating_mirror(&saved.workspace, window, cx);
-                        let claims_new_chats =
-                            matches!(&completion, WorkspaceCompletion::Open { created: true });
                         let id = shell.owner.update(cx, |owner, cx| {
                             if let WorkspaceCompletion::LocalFolder { new_workspace } = &completion
                             {
@@ -2401,7 +2414,7 @@ impl crate::Shell {
                                     cx,
                                 )
                             } else {
-                                owner.publish_workspace_for(saved, claims_new_chats, target, cx)
+                                owner.publish_workspace_for(saved, created, target, cx)
                             }
                         });
                         shell.prune_mirror_workers(cx);
@@ -2451,10 +2464,6 @@ impl crate::Shell {
                             completion @ (WorkspaceCompletion::Open { .. }
                             | WorkspaceCompletion::LocalFolder { .. }
                             | WorkspaceCompletion::ResumeChat(_)) => {
-                                let created = matches!(
-                                    completion,
-                                    WorkspaceCompletion::Open { created: true }
-                                );
                                 let local_folder =
                                     matches!(completion, WorkspaceCompletion::LocalFolder { .. });
                                 let resume = match completion {
@@ -2462,6 +2471,12 @@ impl crate::Shell {
                                     _ => None,
                                 };
                                 let Some(id) = id else {
+                                    if created {
+                                        shell.bar_error(
+                                            "Open workspace: Created workspace is unavailable in the saved catalog".into(),
+                                            cx,
+                                        );
+                                    }
                                     return;
                                 };
                                 if shell.workspaces.iter().any(|w| {
@@ -2529,11 +2544,6 @@ impl crate::Shell {
                                             target_owner,
                                         ),
                                     );
-                                }
-                                if created {
-                                    shell.new_work_sheet = None;
-                                    shell.new_work_subscription = None;
-                                    shell.cover_sheet(false, window, cx);
                                 }
                             }
                         }

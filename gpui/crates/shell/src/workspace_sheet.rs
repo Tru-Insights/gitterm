@@ -125,6 +125,7 @@ pub struct WorkspaceSheet {
     name: Entity<InputState>,
     decisions: Entity<SelectState<Vec<DecisionsChoice>>>,
     picking_folder: bool,
+    creating: bool,
     show_done: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -191,6 +192,7 @@ impl WorkspaceSheet {
             name,
             decisions,
             picking_folder: false,
+            creating: false,
             show_done: false,
             _subscriptions: subscriptions,
         }
@@ -213,7 +215,7 @@ impl WorkspaceSheet {
     }
 
     fn remote_outcome(&mut self, outcome: WorkspaceSheetOutcome, cx: &mut Context<Self>) {
-        if !self.picking_folder {
+        if !self.busy() {
             if matches!(outcome, WorkspaceSheetOutcome::BrowseRemote { .. }) {
                 self.picking_folder = true;
             }
@@ -275,6 +277,21 @@ impl WorkspaceSheet {
         cx.notify();
     }
 
+    pub(crate) fn begin_create(&mut self, cx: &mut Context<Self>) {
+        self.creating = true;
+        self.sheet.error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn create_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.creating = false;
+        self.show_error(error, cx);
+    }
+
+    fn busy(&self) -> bool {
+        self.picking_folder || self.creating
+    }
+
     /// Call with None when the picker is cancelled. The original draft survives.
     pub fn folder_picker_finished(
         &mut self,
@@ -311,8 +328,7 @@ impl WorkspaceSheet {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        // Enter belongs to the folder picker while it is above this sheet.
-        if self.picking_folder {
+        if self.busy() {
             return;
         }
         self.sheet.name = self.name.read(cx).value().to_string();
@@ -323,13 +339,13 @@ impl WorkspaceSheet {
     }
 
     pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.picking_folder {
+        if !self.busy() {
             cx.emit(WorkspaceSheetOutcome::Cancel);
         }
     }
 
     fn browse(&mut self, cx: &mut Context<Self>) {
-        if !self.picking_folder {
+        if !self.busy() {
             self.picking_folder = true;
             cx.emit(WorkspaceSheetOutcome::PickFolder {
                 purpose: FolderPickerPurpose::NewWork,
@@ -370,7 +386,9 @@ impl WorkspaceSheet {
     }
 
     fn create_label(&self) -> &'static str {
-        if existing_work_named(&self.existing, &self.sheet.name) {
+        if self.creating {
+            "Creating…"
+        } else if existing_work_named(&self.existing, &self.sheet.name) {
             "Create another"
         } else {
             "Create workspace"
@@ -459,7 +477,7 @@ impl Render for WorkspaceSheet {
                             .px(px(7.))
                             .py(px(5.))
                             .bg(rgb(p.base))
-                            .disabled(self.picking_folder),
+                            .disabled(self.busy()),
                     ),
             );
 
@@ -493,7 +511,7 @@ impl Render for WorkspaceSheet {
                         )
                         .debug_selector(|| "workspace-sheet-show-done".into())
                         .ghost()
-                        .disabled(self.picking_folder)
+                        .disabled(self.busy())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_done = !this.show_done;
                             cx.notify();
@@ -535,7 +553,7 @@ impl Render for WorkspaceSheet {
                         .px(px(10.))
                         .outline()
                         .border_color(rgb(button_border))
-                        .disabled(self.picking_folder)
+                        .disabled(self.busy())
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(outcome.clone()))),
                 );
             }
@@ -606,7 +624,7 @@ impl Render for WorkspaceSheet {
                             .px(px(10.))
                             .outline()
                             .border_color(rgb(button_border))
-                            .disabled(self.picking_folder)
+                            .disabled(self.busy())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| this.remote_outcome(outcome.clone(), cx),
                             )),
@@ -624,7 +642,7 @@ impl Render for WorkspaceSheet {
                     )
                     .debug_selector(move || format!("workspace-sheet-browse-{group_index}"))
                     .ghost()
-                    .disabled(self.picking_folder)
+                    .disabled(self.busy())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.remote_outcome(
                             WorkspaceSheetOutcome::BrowseRemote {
@@ -676,7 +694,7 @@ impl Render for WorkspaceSheet {
                                 .ghost()
                                 .h(px(16.))
                                 .px(px(4.))
-                                .disabled(self.picking_folder)
+                                .disabled(self.busy())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.remove_repo(&path, window, cx)
                                 })),
@@ -693,7 +711,7 @@ impl Render for WorkspaceSheet {
                     .px(px(10.))
                     .outline()
                     .border_color(rgb(button_border))
-                    .disabled(self.picking_folder)
+                    .disabled(self.busy())
                     .on_click(cx.listener(|this, _, _, cx| this.browse(cx))),
             ),
         );
@@ -715,7 +733,7 @@ impl Render for WorkspaceSheet {
                         .px(px(6.))
                         .text_size(px(small))
                         .tooltip(shown(&dir, self.home.as_deref()))
-                        .disabled(self.picking_folder)
+                        .disabled(self.busy())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.add_repo(dir.clone(), window, cx)
                         })),
@@ -742,7 +760,7 @@ impl Render for WorkspaceSheet {
                                     .small()
                                     .text_size(px(small))
                                     .w_full()
-                                    .disabled(self.picking_folder),
+                                    .disabled(self.busy()),
                             ),
                     ),
             );
@@ -761,14 +779,14 @@ impl Render for WorkspaceSheet {
                         .debug_selector(|| "workspace-sheet-cancel".into())
                         .outline()
                         .border_color(rgb(button_border))
-                        .disabled(self.picking_folder)
+                        .disabled(self.busy())
                         .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 )
                 .child(
                     sheet_button("create-workspace", self.create_label(), small)
                         .debug_selector(|| "workspace-sheet-create".into())
                         .primary()
-                        .disabled(self.sheet.name.trim().is_empty() || self.picking_folder)
+                        .disabled(self.sheet.name.trim().is_empty() || self.busy())
                         .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                 ),
         );
