@@ -230,8 +230,12 @@ pub struct Shell {
     run_url_poll: Option<gpui::Task<()>>,
     cwd_save: Option<gpui::Task<()>>,
     rail_worktrees: Option<(std::path::PathBuf, Vec<task_panel::RailWorktree>)>,
-    rail_worktrees_poll: Option<(std::path::PathBuf, Instant)>,
-    rail_worktrees_loading: bool,
+    rail_worktrees_watch: Option<(
+        (WorkspaceId, std::path::PathBuf),
+        repo_client::Watch,
+        gpui::Task<()>,
+    )>,
+    rail_worktree_revision: Option<u64>,
     terminal_mirror: Option<gpui::Task<()>>,
     plans_open: bool,
     plans_content: Entity<content::window::ContentWindow>,
@@ -907,8 +911,8 @@ impl Shell {
             run_url_poll: None,
             cwd_save: None,
             rail_worktrees: None,
-            rail_worktrees_poll: None,
-            rail_worktrees_loading: false,
+            rail_worktrees_watch: None,
+            rail_worktree_revision: None,
             terminal_mirror: None,
             plans_open: false,
             plans_content,
@@ -1020,19 +1024,6 @@ impl Shell {
                         shell.sync_task_worktree_presence(cx);
                         shell.chrome.tick(cx);
                         shell.poll_chats_overview(window, cx);
-                        shell.poll_task_rail_worktrees(cx);
-                        shell.sync_git_visibility(false, cx);
-                        if let Some(id) = shell.active_workspace(cx) {
-                            let state = shell.workspace(id);
-                            if state.store.regions.sidebar_mode == SidebarMode::Git
-                                && let Some(view) = state
-                                    .panes
-                                    .get(&format!("workspace-{}-git", state.workspace.layout_key))
-                                    .and_then(|pane| pane.read(cx).git.clone())
-                            {
-                                view.update(cx, |view, cx| view.poll_worktrees(Instant::now(), cx));
-                            }
-                        }
                         shell.poll_work_overview(cx);
                     })
                     .is_err()
@@ -1495,7 +1486,7 @@ impl Shell {
         cx.notify();
         Ok(())
     }
-    fn sync_git_visibility(&self, enter: bool, cx: &mut Context<Self>) {
+    fn sync_git_visibility(&mut self, enter: bool, cx: &mut Context<Self>) {
         let visible = self
             .workspaces
             .iter()
@@ -1508,6 +1499,21 @@ impl Shell {
                         .get(&w.workspace.id)
                         .is_some_and(|file| file.changed.is_some())
             });
+        let active = self.active_workspace(cx);
+        for state in &self.workspaces {
+            if let Some(git) = state
+                .panes
+                .get(&format!("workspace-{}-git", state.workspace.layout_key))
+                .and_then(|pane| pane.read(cx).git.clone())
+            {
+                let shown = active == Some(state.workspace.id)
+                    && !state.store.regions.sidebar_collapsed
+                    && state.store.regions.sidebar_mode == SidebarMode::Git
+                    && !safe_mode::active(cx);
+                git.update(cx, |git, cx| git.set_visible(shown, cx));
+            }
+        }
+        self.sync_task_rail_worktrees(cx);
         let reviews: Vec<_> = self
             .workspaces
             .iter()

@@ -12,13 +12,10 @@ use gitterm_core::{
     session::{self, Target},
     task_commands::{
         SessionLaunch, TaskCreate, TaskCreateOrigin, TaskLaunchOrigin, TaskMutation,
-        TaskMutationAction, TaskMutationCommand, TaskMutationFacts, TaskPublish,
+        TaskMutationAction, TaskMutationCommand, TaskMutationFacts, TaskPublish, pr_base_branch,
+        suggested_task_branch, suggested_task_worktree_path,
     },
     task_host::TaskHost,
-    task_worktree::{
-        CleanupContext, inspect_cleanup, pr_base_branch, suggested_task_branch,
-        suggested_task_worktree_path,
-    },
     tasks::{
         CleanupInspection, CleanupRisk, HarnessConversationBackend, HarnessKind, StoppingBoundary,
         TaskCreatorKind, TaskLifecycle, TaskRecord, TaskStore, TaskWorktreeState,
@@ -167,6 +164,7 @@ pub(crate) struct Inputs {
     pub general_sessions: usize,
     /// Iced's `sidebar_panel_width() <= 160`.
     pub compact: bool,
+    pub rail_worktrees_stale: bool,
     /// The open task sessions in every workspace, in workspace then tab order
     /// (Iced `first_open_task_tab`).
     pub open_sessions: Vec<Target>,
@@ -179,7 +177,7 @@ pub(crate) struct Inputs {
     pub conversations: Vec<gitterm_core::task_commands::TaskConversationFact>,
     pub worktrees: Vec<RailWorktree>,
     pub delivery_probes:
-        std::collections::HashMap<String, gitterm_core::task_worktree::DeliveryDiscovery>,
+        std::collections::HashMap<String, gitterm_core::task_commands::DeliveryDiscovery>,
 }
 
 /// An open chat tab and the provider conversation it carries.
@@ -1156,6 +1154,7 @@ impl TaskPanel {
             cx.notify();
             return;
         };
+        #[cfg(test)]
         if !crate::pane::git_view::is_git_repo(session_repo) {
             self.notice = Some(format!(
                 "{} is not a Git repository",
@@ -1218,14 +1217,55 @@ impl TaskPanel {
                 cx.notify();
             }),
         );
-        // Iced reads the repository's local branches (a git read) when the
-        // form opens; until then the choices are `HEAD` and `Custom ref…`.
         let read = dir.clone();
+        let owner = cx
+            .try_global::<crate::work_sidebar::IcedWorkSource>()
+            .and_then(|source| source.owner.upgrade());
+        let rpc = owner.as_ref().and_then(|owner| {
+            let owner = owner.read(cx);
+            let workspace = owner.model.active()?;
+            let executor = owner.repo_executor()?;
+            Some((executor, owner.repo_scope(workspace, cx)))
+        });
         let branches = cx.spawn_in(window, async move |panel, cx| {
-            let branches = cx
-                .background_executor()
-                .spawn(async move { crate::pane::git_view::local_branches(&read) })
-                .await;
+            let branches = match rpc {
+                Some((executor, Ok(scope))) => executor
+                    .spawn(async move {
+                        use gitterm_core::remote::{protocol::v6::RepoListBranchesRequest, repo};
+                        let request = scope
+                            .request(RepoListBranchesRequest {
+                                workspace_uid: scope.workspace_uid.clone(),
+                                checkout: read.to_string_lossy().into_owned(),
+                            })
+                            .map_err(repo::message)?;
+                        let branches = scope
+                            .client()
+                            .await
+                            .map_err(repo::message)?
+                            .list_branches(request)
+                            .await
+                            .map_err(repo::message)?
+                            .into_inner()
+                            .branches;
+                        Ok(branches
+                            .into_iter()
+                            .map(|row| (row.name, row.current))
+                            .collect())
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result),
+                #[cfg(test)]
+                _ => {
+                    cx.background_executor()
+                        .spawn(async move { crate::pane::git_view::local_branches(&read) })
+                        .await
+                }
+                #[cfg(not(test))]
+                Some((_, Err(error))) => Err(error),
+                #[cfg(not(test))]
+                None => Err("Repository branches are unavailable".into()),
+            };
             _ = panel.update_in(cx, |panel, window, cx| {
                 panel.branches_loaded(branches, window, cx)
             });
@@ -1265,10 +1305,13 @@ impl TaskPanel {
         form.branches_loading = false;
         let (choices, preferred) = match branches {
             Ok(branches) => base_choices(&branches),
-            Err(_) => (
-                vec!["HEAD".to_owned(), CUSTOM_BASE.to_owned()],
-                "HEAD".to_owned(),
-            ),
+            Err(error) => {
+                form.error = Some(error);
+                (
+                    vec!["HEAD".to_owned(), CUSTOM_BASE.to_owned()],
+                    "HEAD".to_owned(),
+                )
+            }
         };
         let picked = form.base.read(cx).selected_value().cloned();
         let select = if !form.base_touched {
@@ -1333,56 +1376,77 @@ impl TaskPanel {
                 return;
             }
         };
-        let TaskMutationAction::InspectCleanup {
-            repository,
-            path,
-            branch,
-            base_commit,
-            process_running,
-            pull_request_url,
-            ..
-        } = &inspect
-        else {
+        let TaskMutationAction::InspectCleanup { path, .. } = &inspect else {
             return;
         };
-        let (repository, path, branch, base_commit) = (
-            repository.clone(),
-            path.clone(),
-            branch.clone(),
-            base_commit.clone(),
-        );
-        let context = CleanupContext {
-            process_running: *process_running,
-            pull_request_url: pull_request_url.clone(),
+        let path = path.clone();
+        let remote = owner.read(cx).mirror_link();
+        #[cfg(test)]
+        let (inspection, job) = if remote.is_err() {
+            use gitterm_core::task_worktree::{CleanupContext, inspect_cleanup};
+            let TaskMutationAction::InspectCleanup {
+                repository,
+                path,
+                branch,
+                base_commit,
+                process_running,
+                pull_request_url,
+                ..
+            } = &inspect
+            else {
+                return;
+            };
+            let (repository, path, branch, base_commit) = (
+                repository.clone(),
+                path.clone(),
+                branch.clone(),
+                base_commit.clone(),
+            );
+            let context = CleanupContext {
+                process_running: *process_running,
+                pull_request_url: pull_request_url.clone(),
+            };
+            let (inspection, job) =
+                match owner.read(cx).host().services().task_action(&inspect, None) {
+                    Err(denied) => (Some(Err(denied.notice().to_owned())), gpui::Task::ready(())),
+                    Ok(()) => {
+                        let (id, worktree) = (task_id.to_owned(), path.clone());
+                        let job = cx.spawn(async move |panel, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    inspect_cleanup(
+                                        &repository,
+                                        &worktree,
+                                        &branch,
+                                        &base_commit,
+                                        &context,
+                                    )
+                                    .map_err(|error| error.to_string())
+                                })
+                                .await;
+                            _ = panel.update(cx, |panel, cx| {
+                                if let Some(Modal::Delete {
+                                    task_id,
+                                    inspection,
+                                    ..
+                                }) = &mut panel.modal
+                                    && *task_id == id
+                                {
+                                    *inspection = Some(result);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                        (None, job)
+                    }
+                };
+            (inspection, job)
+        } else {
+            self.inspect_remote_task_worktree(task_id, &path, remote, cx)
         };
-        let (inspection, job) = match owner.read(cx).host().services().task_action(&inspect, None) {
-            Err(denied) => (Some(Err(denied.notice().to_owned())), gpui::Task::ready(())),
-            Ok(()) => {
-                let (id, worktree) = (task_id.to_owned(), path.clone());
-                let job = cx.spawn(async move |panel, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            inspect_cleanup(&repository, &worktree, &branch, &base_commit, &context)
-                                .map_err(|error| error.to_string())
-                        })
-                        .await;
-                    _ = panel.update(cx, |panel, cx| {
-                        if let Some(Modal::Delete {
-                            task_id,
-                            inspection,
-                            ..
-                        }) = &mut panel.modal
-                            && *task_id == id
-                        {
-                            *inspection = Some(result);
-                            cx.notify();
-                        }
-                    });
-                });
-                (None, job)
-            }
-        };
+        #[cfg(not(test))]
+        let (inspection, job) = self.inspect_remote_task_worktree(task_id, &path, remote, cx);
         self.modal = Some(Modal::Delete {
             task_id: task_id.to_owned(),
             path,
@@ -1391,6 +1455,48 @@ impl TaskPanel {
             _inspect: job,
         });
         cx.notify();
+    }
+
+    fn inspect_remote_task_worktree(
+        &self,
+        task_id: &str,
+        path: &Path,
+        link: Result<std::sync::Arc<dyn crate::local_agent::LocalAgentLink>, String>,
+        cx: &mut Context<Self>,
+    ) -> (Option<Result<CleanupInspection, String>>, gpui::Task<()>) {
+        use gitterm_core::remote::{client::HostAction, protocol::v6::InspectTaskWorktreeAction};
+        let link = match link {
+            Ok(link) => link,
+            Err(error) => return (Some(Err(error)), gpui::Task::ready(())),
+        };
+        let id = task_id.to_owned();
+        let request = InspectTaskWorktreeAction {
+            task_id: id.clone(),
+            expected_worktree: path.to_string_lossy().into_owned(),
+        };
+        let job = cx.spawn(async move |panel, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let value = link.host_action(HostAction::InspectTaskWorktree(request))?;
+                    serde_json::from_value(value)
+                        .map_err(|error| format!("Decode task worktree inspection: {error}"))
+                })
+                .await;
+            _ = panel.update(cx, |panel, cx| {
+                if let Some(Modal::Delete {
+                    task_id,
+                    inspection,
+                    ..
+                }) = &mut panel.modal
+                    && *task_id == id
+                {
+                    *inspection = Some(result);
+                    cx.notify();
+                }
+            });
+        });
+        (None, job)
     }
 
     /// Iced `TaskTabClose` on a running task session.
@@ -2305,7 +2411,15 @@ pub(crate) fn rail_view(
                 div()
                     .text_size(px(10.))
                     .text_color(muted(&p))
-                    .child(format!("WORKTREES · {}", unmanaged.len())),
+                    .child(format!(
+                        "WORKTREES · {}{}",
+                        unmanaged.len(),
+                        if inputs.rail_worktrees_stale {
+                            " · Stale"
+                        } else {
+                            ""
+                        }
+                    )),
             );
         }
         for row in unmanaged {
@@ -2332,7 +2446,7 @@ pub(crate) fn rail_view(
                 .flex_col()
                 .child(name)
                 .child(format!("{} · {status}", row.path.display()));
-            if !inputs.compact {
+            if !inputs.compact && !inputs.rail_worktrees_stale {
                 for (label, action) in [
                     (
                         "Adopt",
@@ -3916,6 +4030,7 @@ impl crate::Shell {
                 .filter(|session| self.session_task(session.id, cx).is_none())
                 .count(),
             compact: state.store.regions.sidebar_size() <= 160.,
+            rail_worktrees_stale: self.rail_worktree_revision.is_none(),
             open_sessions: targets
                 .into_iter()
                 .filter(|target| target.task_id.is_some())
@@ -3926,61 +4041,154 @@ impl crate::Shell {
 }
 
 impl crate::Shell {
-    pub(crate) fn poll_task_rail_worktrees(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.active_workspace(cx) else {
-            return;
-        };
-        let state = self.active(cx);
-        if state.store.regions.sidebar_collapsed
-            || state.store.regions.sidebar_mode != crate::layout::SidebarMode::Tasks
-        {
-            return;
-        }
-        let Some(root) = self.task_inputs(cx).location.dir().map(Path::to_path_buf) else {
-            return;
-        };
-        if self.rail_worktrees_loading
-            || self
-                .rail_worktrees_poll
-                .as_ref()
-                .is_some_and(|(previous, at)| {
-                    previous == &root && at.elapsed() < std::time::Duration::from_secs(15)
-                })
-        {
+    pub(crate) fn sync_task_rail_worktrees(&mut self, cx: &mut Context<Self>) {
+        let shown = self.active_workspace(cx).and_then(|workspace| {
+            let state = self.workspace(workspace);
+            let regions = &state.store.regions;
+            if regions.sidebar_collapsed
+                || regions.sidebar_mode != crate::layout::SidebarMode::Tasks
+                || crate::safe_mode::active(cx)
+            {
+                return None;
+            }
+            Some((workspace, self.data.terminal_cwd(workspace, cx)?))
+        });
+        if self.rail_worktrees_watch.as_ref().map(|(key, _, _)| key) == shown.as_ref() {
             return;
         }
-        self.rail_worktrees_loading = true;
-        self.rail_worktrees_poll = Some((root.clone(), std::time::Instant::now()));
-        cx.spawn(async move |shell, cx| {
-            let read_root = root.clone();
-            let rows = cx
-                .background_executor()
-                .spawn(async move { crate::pane::git_view::task_rail_snapshot(read_root) })
-                .await;
-            _ = shell.update(cx, |shell, cx| {
-                shell.rail_worktrees_loading = false;
-                match rows {
-                    Ok(rows) => {
-                        worktree_counts_loaded(
-                            rows.iter()
-                                .map(|row| (row.path.clone(), row.counts))
-                                .collect(),
-                            cx,
-                        );
-                        let next = Some((root, rows));
-                        if shell.rail_worktrees != next {
-                            shell.rail_worktrees = next;
-                            shell.chrome.invalidate_task_rail(cx);
+        self.rail_worktrees_watch = None;
+        self.rail_worktree_revision = None;
+        let Some((workspace, root)) = shown else {
+            return;
+        };
+        let owner = self.owner.read(cx);
+        let Ok(scope) = owner.repo_scope(workspace, cx) else {
+            return;
+        };
+        let Some(runtime) = owner.repo_executor() else {
+            return;
+        };
+        let (watch, mut incoming) = crate::repo_client::Watch::start(
+            runtime.handle(),
+            scope,
+            root.to_string_lossy().into_owned(),
+            vec![
+                gitterm_core::remote::protocol::v6::RepoField::Status,
+                gitterm_core::remote::protocol::v6::RepoField::Worktrees,
+            ],
+            false,
+        );
+        let path = root.clone();
+        let delivery = cx.spawn(async move |shell, cx| {
+            use gitterm_core::remote::protocol::v6::repo_checkout_event::Update;
+            let mut rows = std::collections::BTreeMap::new();
+            while let Some(update) = incoming.recv().await {
+                let event = match update {
+                    crate::repo_client::Update::Event(event)
+                        if !match event.update.as_ref() {
+                            Some(Update::Snapshot(snapshot)) => snapshot
+                                .worktrees
+                                .as_ref()
+                                .is_some_and(|rows| rows.error.is_some()),
+                            Some(Update::Delta(delta)) => delta
+                                .worktrees
+                                .as_ref()
+                                .is_some_and(|rows| rows.error.is_some()),
+                            None => false,
+                        } =>
+                    {
+                        event
+                    }
+                    _ => {
+                        _ = shell.update(cx, |shell, cx| {
+                            if shell.rail_worktree_revision.take().is_some() {
+                                shell.chrome.invalidate_task_rail(cx);
+                            }
+                        });
+                        continue;
+                    }
+                };
+                let revision = event.revision;
+                let mut changed = false;
+                match event.update {
+                    Some(Update::Snapshot(snapshot)) => {
+                        if let Some(worktrees) = snapshot.worktrees {
+                            rows = worktrees
+                                .worktrees
+                                .into_iter()
+                                .map(|row| (row.path.clone(), row))
+                                .collect();
+                            changed = true;
                         }
                     }
-                    Err(error) => eprintln!(
-                        "Read task rail worktrees for workspace {}: {error}",
-                        workspace.token()
-                    ),
+                    Some(Update::Delta(delta)) => {
+                        if let Some(worktrees) = delta.worktrees {
+                            for path in worktrees.removed_worktrees {
+                                rows.remove(&path);
+                            }
+                            rows.extend(
+                                worktrees
+                                    .worktrees
+                                    .into_iter()
+                                    .map(|row| (row.path.clone(), row)),
+                            );
+                            changed = true;
+                        }
+                    }
+                    None => continue,
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                let next = changed.then(|| {
+                    (
+                        path.clone(),
+                        rows.values().map(RailWorktree::from).collect::<Vec<_>>(),
+                    )
+                });
+                if shell
+                    .update(cx, |shell, cx| {
+                        let was_stale = shell.rail_worktree_revision.is_none();
+                        if changed || !was_stale {
+                            shell.rail_worktree_revision = Some(revision);
+                        }
+                        if let Some(next) = next
+                            && shell.rail_worktrees.as_ref() != Some(&next)
+                        {
+                            worktree_counts_loaded(
+                                next.1
+                                    .iter()
+                                    .map(|row| (row.path.clone(), row.counts))
+                                    .collect(),
+                                cx,
+                            );
+                            shell.rail_worktrees = Some(next);
+                            shell.chrome.invalidate_task_rail(cx);
+                        } else if changed && was_stale {
+                            shell.chrome.invalidate_task_rail(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.rail_worktrees_watch = Some(((workspace, root), watch, delivery));
+    }
+}
+
+impl From<&gitterm_core::remote::protocol::v6::RepoWorktreeRow> for RailWorktree {
+    fn from(row: &gitterm_core::remote::protocol::v6::RepoWorktreeRow) -> Self {
+        Self {
+            path: row.path.as_str().into(),
+            branch: row.branch.clone(),
+            current: row.current,
+            detached: row.detached,
+            prunable: row.prunable,
+            available: row.available,
+            counts: [
+                row.staged as usize,
+                row.unstaged as usize,
+                row.untracked as usize,
+            ],
+        }
     }
 }

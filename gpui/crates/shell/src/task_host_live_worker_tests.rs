@@ -1134,6 +1134,7 @@ fn tru274_w6a_ev267_worktree_snapshot_saves_task_change_counts(cx: &mut TestAppC
     std::fs::write(path.join("placeholder-untracked"), "untracked").unwrap();
     super::git(&path, &["add", "placeholder-staged"]);
     let (shell, vcx) = golive10_shell(&fixture, &owner, cx);
+    let (_repo_root, _agent) = crate::repo_client::attach_fixture_scope(vcx, &git.repo, &[&path]);
     shell.update(vcx, |s, cx| s.show_task_rail(cx));
     vcx.run_until_parked();
     vcx.executor().advance_clock(Duration::from_secs(5));
@@ -1299,6 +1300,7 @@ fn tru274_w6a_bg77_visible_task_rail_reads_unmanaged_worktrees(cx: &mut TestAppC
     golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
     let (host, _) = start(&fixture, cx);
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let (_repo_root, _agent) = crate::repo_client::attach_fixture_scope(vcx, &git.repo, &[&git.worktree]);
     shell.update(vcx, |s, cx| s.show_task_rail(cx));
     vcx.run_until_parked();
     vcx.executor().advance_clock(Duration::from_secs(5));

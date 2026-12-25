@@ -783,6 +783,12 @@ impl AgentTaskHost {
                                 let _ = reply.send(Err("Wait for this task's publish to finish before cleaning up its worktree".into()));
                             }
                             Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply),
+                            Some(Action::InspectTaskWorktree(action)) => match super::task_panel::inspect_worktree(&exec, &action.task_id, &action.expected_worktree) {
+                                Ok(job) => {
+                                    tokio::spawn(async move { let _ = reply.send(job.await); });
+                                }
+                                Err(error) => { let _ = reply.send(Err(error)); }
+                            },
                             _ => {
                                 let result = super::task_executor::action(&mut exec, action, conversation, &inputs, &mut runs).await;
                                 use super::task_executor::ActionResult;

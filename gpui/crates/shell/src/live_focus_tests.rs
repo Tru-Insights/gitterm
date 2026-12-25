@@ -42,7 +42,7 @@ fn golive_shell_startup_with_root_focuses_restored_chat_composer(cx: &mut TestAp
         // Match run: restore LocalData in Live mode, apply startup focus, then wrap in Root.
         let shell = cx.new(|cx| {
             let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, Some(store), cx));
-            let shell = crate::Shell::with_owner_settings(
+            let mut shell = crate::Shell::with_owner_settings(
                 std::rc::Rc::new(crate::data::LocalData(owner.clone())),
                 owner,
                 fixture.roots.root(),

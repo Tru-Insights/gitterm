@@ -1186,15 +1186,63 @@ impl ChatPane {
             return;
         }
         let cwd = self.saved.cwd.clone();
+        #[cfg(test)]
         let read = cx
             .background_executor()
             .spawn(async move { gitterm_core::delegations::current_head(&cwd) });
+        #[cfg(not(test))]
+        let read = {
+            let Some((workspace, _)) = self.tab_context else {
+                return;
+            };
+            let Some(owner) = cx
+                .try_global::<crate::work_sidebar::IcedWorkSource>()
+                .and_then(|source| source.owner.upgrade())
+            else {
+                return;
+            };
+            let owner = owner.read(cx);
+            let Ok(scope) = owner.repo_scope(workspace, cx) else {
+                return;
+            };
+            let Some(executor) = owner.repo_executor() else {
+                return;
+            };
+            executor.spawn(async move {
+                use gitterm_core::remote::{protocol::v6::RepoListBranchesRequest, repo};
+                let request = scope
+                    .request(RepoListBranchesRequest {
+                        workspace_uid: scope.workspace_uid.clone(),
+                        checkout: cwd.to_string_lossy().into_owned(),
+                    })
+                    .map_err(repo::message)?;
+                scope
+                    .client()
+                    .await
+                    .map_err(repo::message)?
+                    .list_branches(request)
+                    .await
+                    .map_err(repo::message)?
+                    .into_inner()
+                    .head
+                    .ok_or("The checkout has no HEAD".into())
+            })
+        };
         let view = self.view.downgrade();
-        self._head_load = Some(cx.spawn(async move |_, cx| match read.await {
-            Ok(head) => {
-                let _ = view.update(cx, |view, cx| view.set_checkout_head(Some(head), cx));
+        self._head_load = Some(cx.spawn(async move |_, cx| {
+            #[cfg(test)]
+            let result = read.await;
+            #[cfg(not(test))]
+            let result = read
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            match result {
+                Ok(head) => {
+                    let _ = view.update(cx, |view, cx| view.set_checkout_head(Some(head), cx));
+                }
+                Err(error) => eprintln!("[delegation] chat checkout: {error}"),
             }
-            Err(error) => eprintln!("[delegation] chat checkout: {error}"),
         }));
     }
 

@@ -737,6 +737,7 @@ message HostActionRequest {
     SetRoutingPinAction set_routing_pin = 12;
     IndexOlderChatsAction index_older_chats = 13;
     ReleaseWorkerFolderAction release_worker_folder = 14;
+    InspectTaskWorktreeAction inspect_task_worktree = 15;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -766,6 +767,7 @@ message PublishTaskAction {
   string expected_worktree = 3;
   string expected_branch = 4;
 }
+message InspectTaskWorktreeAction { string task_id = 1; string expected_worktree = 2; }
 message CleanupTaskWorktreeAction {
   string task_id = 1;
   string expected_worktree = 2;
@@ -1679,6 +1681,7 @@ message RepoListBranchesRequest {
 }
 message RepoListBranchesResponse {
   repeated RepoBranchRow branches = 1;
+  optional string head = 2;
 }
 message RepoWatchBranch {
   string checkout = 1;
