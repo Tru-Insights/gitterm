@@ -396,7 +396,7 @@ fn missing_branch(
         grants,
         is_repo: false,
         allow_linked,
-        saved_tab_path: None,
+        saved_tab_paths: Vec::new(),
         checkout,
         name: row.name,
     })

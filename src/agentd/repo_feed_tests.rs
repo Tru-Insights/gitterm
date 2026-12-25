@@ -878,7 +878,10 @@ async fn repo_feed_saved_external_tab_is_local_owner_only() {
     std::fs::write(other_repo.join("external.txt"), "fixture").unwrap();
     let document = serde_json::json!({"active_workspace":0,"workspaces":[{
         "workspace_uid":"fixture-saved-tab", "name":"Fixture", "abbrev":"F", "color":"blue", "dir":home,
-        "tabs":[{"dir":nested,"session_uid":"external-tab"}]
+        "tabs":[
+            {"dir":nested,"session_uid":"external-tab","catalog_tab_id":"nested-tab"},
+            {"dir":other_repo,"session_uid":"other-tab","catalog_tab_id":"root-tab"}
+        ]
     }]});
     std::fs::write(root.path().join("workspaces.json"), document.to_string()).unwrap();
     let identity = DesktopIdentity::new(root.path(), Arc::new(MemoryBinding::default()));
@@ -1016,6 +1019,45 @@ async fn repo_feed_saved_external_tab_is_local_owner_only() {
             error.message(),
             "Worktree actions need a workspace repository grant"
         );
+    }
+    // Closing the first tab must not end the status of another tab in the
+    // same checkout. Closing the last one must.
+    use tokio_stream::StreamExt as _;
+    let mut stream = repo
+        .watch_checkout(owner(&other_repo))
+        .await
+        .unwrap()
+        .into_inner();
+    timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let catalog = service.workspace_catalog().unwrap().writer();
+    for (tab, ends) in [("nested-tab", false), ("root-tab", true)] {
+        let current = catalog.snapshot().unwrap();
+        catalog
+            .mutate(
+                Some(current.catalog_id.clone()),
+                "fixture".into(),
+                format!("close-{tab}"),
+                current.revision,
+                gitterm_core::remote::catalog::Mutation::EditDesktopTabs {
+                    workspace_uid: "fixture-saved-tab".into(),
+                    upsert: Vec::new(),
+                    remove: vec![tab.into()],
+                    order: None,
+                },
+            )
+            .await
+            .unwrap();
+        let next = timeout(Duration::from_secs(1), stream.next()).await;
+        if ends {
+            let error = next.unwrap().unwrap().unwrap_err();
+            assert_eq!(error.code(), Code::PermissionDenied);
+        } else {
+            assert!(next.is_err(), "closing another tab ended the stream");
+        }
     }
     server.abort();
     service.task_host().unwrap().shutdown().await.unwrap();
