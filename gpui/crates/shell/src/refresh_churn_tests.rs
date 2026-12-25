@@ -301,7 +301,6 @@ fn refresh_churn_child() {
     let saved = &catalog.workspaces()[0];
     clear(&root, "git.log");
     clear(&root, "gh.log");
-    let (gpui_gh, iced_gh) = crate::pr_live::run_refresh_churn(&config, &root);
     // Production read() publishes a cheap saved-facts snapshot first, then
     // loads the index. Exercise both phases, including their command budget.
     IcedWorkData::read_with_progress(
@@ -419,7 +418,7 @@ fn refresh_churn_child() {
     );
     assert!(joins.len() <= 3, "per-worker git fan-out: {}", joins.len());
     assert!(
-        gpui_gh <= iced_gh,
-        "GPUI gh={gpui_gh} exceeds Iced={iced_gh}"
+        commands(&root, "gh.log").is_empty(),
+        "GPUI reads must not invoke the PR owner"
     );
 }

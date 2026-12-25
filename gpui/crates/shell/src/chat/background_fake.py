@@ -3,6 +3,7 @@
 import json, os, sys
 from pathlib import Path
 Path('launch.json').write_text(json.dumps({'argv': sys.argv[1:]}))
+turn = 0
 for line in sys.stdin:
     message = json.loads(line)
     if message.get('type') == 'control_request':
@@ -11,10 +12,11 @@ for line in sys.stdin:
             response['response'] = {'commands': [], 'models': [], 'permissionMode': 'default', 'hooks_applied': True}
         print(json.dumps({'type': 'control_response', 'response': response}), flush=True)
     elif message.get('type') == 'user':
+        turn += 1
         session = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--resume=')), 'placeholder-turn-chat')
         content = message['message']['content']
         def boundary(callback, event):
-            request_id = 'placeholder-' + callback
+            request_id = f'placeholder-{turn}-{callback}'
             print(json.dumps({'type': 'control_request', 'request_id': request_id, 'request': {'subtype': 'hook_callback', 'callback_id': callback, 'input': {'hook_event_name': event, 'session_id': session}}}), flush=True)
             for reply in sys.stdin:
                 response = json.loads(reply)

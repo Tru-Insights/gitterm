@@ -1136,6 +1136,22 @@ impl Render for FindSidebar {
             .overflow_y_scroll()
             .px(px(6.))
             .py(px(4.));
+        if state.filter().machine.is_none()
+            && matches!(
+                crate::workspace_config::ChatFactsSource::resolve(cx),
+                crate::workspace_config::ChatFactsSource::Preview
+            )
+        {
+            list = list.child(
+                div()
+                    .text_size(px(secondary))
+                    .text_color(rgb(p.muted))
+                    .child(format!(
+                        "Saved chat facts · {}",
+                        crate::workspace_config::PREVIEW_AGENT_UNAVAILABLE
+                    )),
+            );
+        }
         if !self.facts.open_sessions.is_empty() {
             list = list.child(
                 header(
@@ -3561,11 +3577,7 @@ impl crate::Shell {
                     let tasks = source
                         .as_ref()
                         .map(|source| crate::data::TaskSource::resolve(&source.config, cx));
-                    let live = cx.try_global::<crate::pr_live::LivePrs>().is_some()
-                        && crate::pr_live::LivePrs::local_fact_writes(cx);
-                    let desktop = cx
-                        .try_global::<crate::workspace_config::LiveWorkspaces>()
-                        .map(|live| live.0.clone());
+                    let facts = crate::workspace_config::ChatFactsSource::resolve(cx);
                     cx.spawn_in(window, async move |shell, cx| {
                         let result = cx
                             .background_executor()
@@ -3578,22 +3590,9 @@ impl crate::Shell {
                                 }
                                 let mut entries = crate::data::read_local_chat_index(&home);
                                 if let Some(source) = source {
-                                    if live {
-                                        let document = crate::workspace_config::live_read_document(
-                                            desktop.as_ref(),
-                                            &source.config,
-                                        )?;
-                                        crate::data::catch_up_workspace_index(
-                                            &source.config,
-                                            &document.workspaces,
-                                            &home,
-                                            &mut entries,
-                                        );
+                                    if let Err(error) = facts.attach(&mut entries) {
+                                        eprintln!("[chat-index] {error}");
                                     }
-                                    gitterm_core::chat_facts::attach_facts(
-                                        &mut entries,
-                                        &gitterm_core::chat_facts::facts_dir(&source.config),
-                                    );
                                     if let Some(tasks) = tasks {
                                         let tasks = tasks.load().map_err(|error| {
                                             format!("Read task links for chat index: {error}")

@@ -533,7 +533,7 @@ fn live_desktop_store_always_has_the_device_shard() {
 
 /// The client names every handoff it has cut over to.
 #[test]
-fn client_names_d_p_n_k_and_v() {
+fn client_names_stage4_and_stage6_handoffs() {
     use gitterm_core::stage4;
     assert_eq!(
         stage4::CLIENT_STORES,
@@ -543,6 +543,11 @@ fn client_names_d_p_n_k_and_v() {
             stage4::HANDOFF_CONNECTIONS,
             stage4::HANDOFF_WORK,
             stage4::HANDOFF_REVIEW_MARKS,
+            "r",
+            "f",
+            "l",
+            "b",
+            "q",
         ]
     );
 }

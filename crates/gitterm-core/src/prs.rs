@@ -2058,6 +2058,39 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime")]
+    #[tokio::test]
+    async fn stage6_poll_reads_unchanged() {
+        let mut client = FakePrClient {
+            head: "head-one".into(),
+            ..Default::default()
+        };
+        fetch_pr_using(
+            &PrKey::new("owner/repo", 53),
+            &PrSnapshot::default(),
+            &BTreeMap::new(),
+            Some("fixture-token"),
+            false,
+            &mut client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client.reads,
+            [
+                "repos/owner/repo/pulls/53",
+                "repos/owner/repo/commits/head-one/check-runs?per_page=100",
+                "repos/owner/repo/commits/head-one/status?per_page=100",
+                "repos/owner/repo/branches/main",
+                "repos/owner/repo/rules/branches/main",
+                "repos/owner/repo/pulls/53/reviews?per_page=100",
+                "repos/owner/repo/issues/53/comments?per_page=100",
+                "repos/owner/repo/pulls/53/comments?per_page=100",
+            ]
+        );
+        assert!(client.writes.is_empty());
+    }
+
     fn branch_answer(number: u64, head: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "number": number,

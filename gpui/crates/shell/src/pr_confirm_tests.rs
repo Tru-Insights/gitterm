@@ -374,20 +374,26 @@ fn gh_active_login_decides_own_pr_and_names_the_account(cx: &mut gpui::TestAppCo
 fn live_pr_cancel_does_nothing_and_confirm_executes(cx: &mut gpui::TestAppContext) {
     use gpui::AppContext;
     cx.background_executor.allow_parking();
-    let (dir, live, fake) = crate::pr_live::tests::fixture();
-    let path = gitterm_core::prs::WatchFile::path_in(dir.path());
-    let before = std::fs::read(&path).unwrap();
-    cx.update(|cx| cx.set_global(live));
+    let commands = cx.update(|cx| {
+        let (live, commands) =
+            crate::pr_live::LivePrs::fixture_commands(cx, serde_json::json!("Approved"));
+        cx.set_global(live);
+        commands
+    });
+    let mut watched = sidebar_with_prs().pull_requests[0].prs[1].clone();
+    watched.snapshot.core.as_mut().unwrap().head_sha = "fixture-head".into();
     let sidebar = cx.new(|_| crate::work_sidebar::tests::fixture(false));
     let prepare = |s: &mut crate::work_sidebar::WorkSidebar| {
-        s.confirm = Some(PrActionConfirm::open(
-            fake.watched.key.clone(),
+        let confirm = PrActionConfirm::open(
+            watched.key.clone(),
             ActionKind::Approve,
             [],
             &BTreeMap::new(),
-        ));
+        );
+        assert!(confirm.run_enabled());
+        s.confirm = Some(confirm);
         s.live_guard = Some(gitterm_core::work::pr_live::Guard::capture(
-            Some(&fake.watched),
+            Some(&watched),
             Some("reviewer"),
         ));
     };
@@ -397,8 +403,7 @@ fn live_pr_cancel_does_nothing_and_confirm_executes(cx: &mut gpui::TestAppContex
         s.confirm_run(cx);
     });
     cx.run_until_parked();
-    assert!(fake.writes.lock().unwrap().is_empty());
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(commands.try_recv().is_err());
     sidebar.update(cx, |s, cx| {
         prepare(s);
         s.confirm_run(cx);
@@ -410,6 +415,10 @@ fn live_pr_cancel_does_nothing_and_confirm_executes(cx: &mut gpui::TestAppContex
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert_eq!(fake.writes.lock().unwrap().len(), 1);
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        gitterm_core::work::pr_watch::Command::Confirm { confirm, .. } if confirm.key == watched.key
+    ));
+    assert!(commands.try_recv().is_err());
     assert!(!sidebar.read_with(cx, |s, _| s.confirm_open()));
 }

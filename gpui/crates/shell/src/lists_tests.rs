@@ -19,6 +19,27 @@ fn notice(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<String> {
     cx.read(|cx| shell.read(cx).owner.read(cx).error.clone())
 }
 
+fn project_agent_pr_fixture(
+    root: &std::path::Path,
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+) {
+    let source = root.join("iced");
+    let catalog = crate::workspace_config::IcedCatalog::read(&source).unwrap();
+    let projection = crate::workspace_bar::SavedFacts::read_from(
+        &source,
+        &catalog,
+        &Default::default(),
+        crate::workspace_bar::Colors::new(true),
+        &crate::data::TaskSource::iced(&source),
+    )
+    .unwrap();
+    shell.update(cx, |shell, cx| {
+        shell.saved_facts.replace(projection);
+        cx.notify();
+    });
+}
+
 #[gpui::test]
 fn ready_count_opens_iced_list_with_open_resume_close(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
@@ -26,7 +47,12 @@ fn ready_count_opens_iced_list_with_open_resume_close(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1600.), px(800.)));
     draw(cx);
     let before = files(root.path());
-    click(cx, "pstrip-ready");
+    let open_ready = |cx: &mut VisualTestContext| {
+        project_agent_pr_fixture(root.path(), &shell, cx);
+        draw(cx);
+        click(cx, "pstrip-ready");
+    };
+    open_ready(cx);
     cx.read(|cx| {
         let sheet = shell.read(cx).park_sheet.as_ref().expect("list open");
         let groups = sheet.read(cx).ready_groups().expect("ready content");
@@ -57,7 +83,7 @@ fn ready_count_opens_iced_list_with_open_resume_close(cx: &mut TestAppContext) {
     );
     cx.read(|cx| assert!(shell.read(cx).park_sheet.is_none()));
     // Open selects the live workspace (navigation only) and dismisses the list.
-    click(cx, "pstrip-ready");
+    open_ready(cx);
     click(cx, "ready-go-0");
     cx.read(|cx| {
         let shell = shell.read(cx);
@@ -65,10 +91,10 @@ fn ready_count_opens_iced_list_with_open_resume_close(cx: &mut TestAppContext) {
         assert_eq!(shell.active_workspace(cx), Some(WorkspaceId::fixture(2)));
     });
     // Close and Escape dismiss.
-    click(cx, "pstrip-ready");
+    open_ready(cx);
     click(cx, "ready-close");
     cx.read(|cx| assert!(shell.read(cx).park_sheet.is_none()));
-    click(cx, "pstrip-ready");
+    open_ready(cx);
     cx.simulate_keystrokes("escape");
     draw(cx);
     cx.read(|cx| assert!(shell.read(cx).park_sheet.is_none()));
@@ -92,6 +118,8 @@ fn parked_count_opens_iced_list_with_resume_done_and_notices(cx: &mut TestAppCon
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = fixture_catalog(cx, true);
     cx.simulate_resize(size(px(1600.), px(800.)));
+    draw(cx);
+    project_agent_pr_fixture(root.path(), &shell, cx);
     draw(cx);
     let before = files(root.path());
     click(cx, "pstrip-parked");

@@ -40,7 +40,6 @@ const START_LABEL: &str = "Start delegation";
 pub(crate) enum CodexRequest {
     Review(ReviewDelegationRequest),
     Consult(ConsultDelegationRequest),
-    Rerun(String),
 }
 
 type Outcome = Result<Box<CodexRunOutcome>, RunFailure>;
@@ -73,13 +72,6 @@ impl TaskHostOwner {
                 .review
                 .codex_model;
             let new = match request {
-                CodexRequest::Rerun(id) => {
-                    let chats = self.delivery_chats(cx);
-                    let delegation =
-                        self.host
-                            .chat_delegation(&chats, identity.target.tab_id, &id)?;
-                    gitterm_core::delegation_state::rerun(delegation, &identity.tab)
-                }
                 CodexRequest::Review(request) => gitterm_core::delegations::review_delegation(
                     &(&request).into(),
                     &identity.tab,
@@ -737,15 +729,14 @@ impl TaskHostOwner {
             .max_concurrent_reviews
     }
 
-    /// Live admission uses current observations; preview only reads the source file.
+    /// Policy for the local command adapter. Shipped launches use the agent.
     pub(super) fn policy(&self) -> PolicyNow {
-        use gitterm_core::plan_limits::{PlanLimitsFile, evaluate_policy};
-        let evaluation = if let Some(state) = &self.plan_limits {
-            state.evaluation_for_launch()
-        } else {
-            let file = PlanLimitsFile::load(&PlanLimitsFile::path_in(&self.iced_config));
-            evaluate_policy(&file, chrono::Utc::now().timestamp())
-        };
+        use gitterm_core::plan_limits::evaluate_policy;
+        #[cfg(test)]
+        let file = crate::task_host_tests::fixture_plan_limits(&self.iced_config);
+        #[cfg(not(test))]
+        let file = gitterm_core::plan_limits::PlanLimitsFile::default();
+        let evaluation = evaluate_policy(&file, chrono::Utc::now().timestamp());
         PolicyNow {
             report: evaluation.report.clone(),
             evaluation,

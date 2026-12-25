@@ -44,13 +44,9 @@
 //! started is delivered into the GPUI chat that requested it, through core's
 //! delivery reducer ([`delivery`]). Imported records are never delivered,
 //! and plain preview delivers nothing.
-#[path = "usage_limits.rs"]
-mod usage_limits;
 
 use anyhow::{Context as _, Result};
-use gitterm_browser::browser_mcp::{BrowserMcpConnection, BrowserMcpEndpoint};
 use gitterm_core::{
-    loopback::ListenerBind,
     preview::{
         Preview,
         service::{
@@ -64,9 +60,8 @@ use gitterm_core::{
     },
     task_host::{HostEffect, OpenSession, TaskHost},
     task_mcp::{
-        CreateTaskRequest, HandoffStatus, MergePlanSetRequest, TaskControlEnvelope,
-        TaskControlReceiver, TaskControlReply, TaskControlSender, TaskMcpConnection,
-        UpdateTaskHandoffRequest,
+        CreateTaskRequest, HandoffStatus, TaskControlEnvelope, TaskControlReceiver,
+        TaskControlReply, TaskControlSender, TaskMcpConnection, UpdateTaskHandoffRequest,
     },
     task_worktree::{PrepareTaskWorktreeRequest, PreparedTaskWorktree, ResolvedTaskPreparation},
     tasks::{StoppingBoundary, TaskLifecycle, TaskRecord, TaskStore},
@@ -97,6 +92,8 @@ pub(crate) type TerminalSpecHook =
 mod agent;
 #[path = "task_host_mirror.rs"]
 mod mirror;
+#[path = "task_host_preview.rs"]
+mod preview_child;
 
 #[path = "task_host_delegate.rs"]
 mod delegate;
@@ -113,8 +110,6 @@ mod runs;
 mod sessions;
 pub(crate) use sessions::chat_index_loaded;
 
-pub(crate) struct BrowserStopped(pub(crate) String);
-impl gpui::EventEmitter<BrowserStopped> for TaskHostOwner {}
 pub(crate) struct RunOutcomeRecorded;
 impl gpui::EventEmitter<RunOutcomeRecorded> for TaskHostOwner {}
 pub(crate) struct TaskNotice(pub(crate) String);
@@ -125,9 +120,6 @@ mod progress;
 mod watchdogs;
 #[cfg(test)]
 pub(crate) use delivery::delivery_chats as test_delivery_chats;
-pub(crate) use delivery::forward_turn_ends;
-#[cfg(test)]
-pub(crate) use delivery::{DELIVERY_POLL, SubmitHook};
 #[cfg(test)]
 pub(crate) use launch::with_preassigned_session_id as launch_session_id;
 pub(crate) use launch::{FinalWorkerClose, TerminalExited, TerminalLaunched, prepare_saved_codex};
@@ -359,11 +351,8 @@ pub(crate) enum Reseed {
 struct Servers {
     task_mcp: Option<TaskMcpConnection>,
     task_available: bool,
-    browser: Option<BrowserMcpConnection>,
-    browser_available: bool,
     log: gitterm_core::log_server::ServerState,
     jobs: Vec<tokio::task::JoinHandle<()>>,
-    limits_jobs: Vec<tokio::task::JoinHandle<()>>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -383,8 +372,6 @@ pub(crate) struct TaskPane {
 pub(crate) struct TaskHostOwner {
     host: TaskHost,
     task_read_only: bool,
-    #[cfg(test)]
-    ephemeral_listeners: bool,
     task_lock: Option<Arc<HostLock>>,
     mirror: Option<mirror::Mirror>,
     _mirror_poll: Option<Task<()>>,
@@ -428,13 +415,11 @@ pub(crate) struct TaskHostOwner {
     /// starts or settles only these; Live can explicitly relaunch saved workers.
     own_delegations: std::collections::HashMap<String, AuthorizedTargets>,
     /// Live observes and saves limits through Iced's shared state/jobs.
-    plan_limits: Option<gitterm_core::limits::PlanLimitsState>,
     /// Tasks this host created, plus saved tasks admitted at Live startup.
     /// Admission never imports process ownership or starts a session.
     own_tasks: std::collections::HashSet<String>,
     /// Finished results waiting for a closed chat, by its session uid, as of
     /// the last delivery tick; their log line repeats only when this changes.
-    pub(crate) delegation_waiting_counts: std::collections::HashMap<String, usize>,
     /// Launched terminals no pane has adopted yet, by task session.
     terminals: std::collections::HashMap<String, launch::HostTerminal>,
     /// Conversation ownership includes terminals already adopted by a pane.
@@ -462,16 +447,11 @@ pub(crate) struct TaskHostOwner {
     pub(crate) terminal_spec_hook: Option<TerminalSpecHook>,
     /// Replaces writing a delivery into its chat pane.
     #[cfg(test)]
-    pub(crate) submit_hook: Option<SubmitHook>,
-    #[cfg(test)]
     pub(crate) delivery_probe_result: Option<gitterm_core::task_worktree::DeliveryDiscovery>,
     _pump: Task<()>,
-    _browser_admission: Task<()>,
-    server_events: Vec<Task<()>>,
     _reseed: Option<Task<()>>,
     /// Live/fixture delivery tick; fixture mode also promotes its queue.
     /// None in plain Preview.
-    _deliver: Option<Task<()>>,
     _workers: Option<Task<()>>,
     /// Failed publications must finish their TERM/KILL grace even at quit.
     unpublished_stops: Vec<std::thread::JoinHandle<Result<(), String>>>,
@@ -509,11 +489,6 @@ impl TaskHostOwner {
         Err("The owning agent's workspace catalog is unavailable".into())
     }
 
-    /// Read the existing Live allowance state for the Usage rail projection.
-    pub(crate) fn chrome_plan_limits(&self) -> Option<&gitterm_core::plan_limits::PlanLimitsFile> {
-        self.plan_limits.as_ref().map(|state| state.file())
-    }
-
     /// Lock, seed, bind, then create the entity. Startup errors fail closed.
     #[cfg(test)]
     pub(crate) fn start(config: HostConfig, cx: &mut App) -> Result<Entity<Self>> {
@@ -533,10 +508,50 @@ impl TaskHostOwner {
         cx: &mut App,
     ) -> Result<Entity<Self>> {
         let startup = mirror::Startup {
-            decision: mirror::Decision::ReadOnly("Tasks require an isolated Preview agent".into()),
+            ephemeral: true,
+            decision: mirror::Decision::ReadOnly("Starting the Preview task agent".into()),
             ..Default::default()
         };
-        Self::start_with(config, Vec::new(), Some(lock), None, startup, cx)
+        let roots = config.roots.clone();
+        let source = config.iced_config.clone();
+        let owner = Self::start_with(config, Vec::new(), Some(lock), None, startup, cx)?;
+        if crate::safe_mode::active(cx) {
+            owner.update(cx, |owner, cx| {
+                owner.raise("Preview tasks are disabled in Safe Mode".into(), cx)
+            });
+            return Ok(owner);
+        }
+        let (supervisor, shutdown) = std::sync::mpsc::sync_channel(1);
+        cx.global::<crate::lifetime::Barrier>()
+            .register("preview-task-agent", move || match shutdown.recv() {
+                Ok(child) => preview_child::Child::finish(child),
+                Err(_) => Ok(()),
+            });
+        // Start on the background executor before quit can wait on the barrier.
+        let start = cx.background_executor().spawn(async move {
+            let (child, link) = preview_child::start(&roots, &source)?;
+            supervisor
+                .send(child)
+                .map_err(|_| anyhow::anyhow!("Preview is closing"))?;
+            Ok::<_, anyhow::Error>(link)
+        });
+        owner.update(cx, |_, cx| {
+            cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
+                let started = start.await;
+                _ = owner.update(cx, |owner, cx| match started {
+                    Ok(link) if !owner.is_shut_down() => {
+                        owner.mirror = mirror::Decision::Mirror(Arc::new(link)).into_mirror();
+                        owner._mirror_poll = owner.start_mirror_poll(None, cx);
+                    }
+                    Err(error) if !owner.is_shut_down() => {
+                        owner.raise(format!("Preview tasks: {error:#}"), cx)
+                    }
+                    _ => {}
+                });
+            })
+            .detach();
+        });
+        Ok(owner)
     }
 
     pub(crate) fn start_live(
@@ -550,11 +565,6 @@ impl TaskHostOwner {
             ..Default::default()
         };
         Self::start_with(config, Vec::new(), Some(lock), Some(services), startup, cx)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fixture_desktop(&self) -> gitterm_core::desktop_store::DesktopStore {
-        gitterm_core::desktop_store::DesktopStore::with_lock(self.lock.clone().unwrap()).unwrap()
     }
 
     #[cfg(test)]
@@ -606,7 +616,7 @@ impl TaskHostOwner {
         (
             self.mirror.is_some(),
             self.task_read_only,
-            self._deliver.is_some(),
+            false,
             self._workers.is_some(),
         )
     }
@@ -708,7 +718,10 @@ impl TaskHostOwner {
                 }
                 None => Arc::new(HostLock::acquire(roots.root())?),
             };
-            let (store, stamp) = if cfg!(test) && task_read_only {
+            #[cfg(not(test))]
+            let (store, stamp) = (TaskStore::empty_read_only(), None);
+            #[cfg(test)]
+            let (store, stamp) = if task_read_only {
                 (TaskStore::empty_read_only(), None)
             } else {
                 seed_copy(&roots, &iced_tasks)?
@@ -733,13 +746,6 @@ impl TaskHostOwner {
             .build()
             .context("create GPUI task host runtime")?;
         let (sender, commands) = ingress.open();
-        #[cfg(test)]
-        let html = gitterm_browser::browser_control::html_preview_runner_in(&services);
-        let (browser_admission, browser_requests) = std::sync::mpsc::channel::<(
-            String,
-            Option<u64>,
-            tokio::sync::oneshot::Sender<std::result::Result<u64, String>>,
-        )>();
         #[cfg(not(test))]
         let mirror_connection = None;
         #[cfg(test)]
@@ -768,68 +774,15 @@ impl TaskHostOwner {
                 stamp = source_stamp(&iced_tasks)?;
             }
         }
-        #[cfg(not(test))]
-        let (browser, browser_server) =
-            (None, None::<gitterm_browser::browser_mcp::BrowserMcpServer>);
         #[cfg(test)]
-        let (browser, browser_server) = if task_read_only {
-            (None, None)
-        } else {
-            let _entered = runtime.enter();
-            let (connection, server) = if live && !ephemeral_listeners {
-                gitterm_browser::browser_mcp::prepare_production_scoped(
-                    services.clone(),
-                    SERVER_VERSION,
-                )
-            } else {
-                gitterm_browser::browser_mcp::prepare_scoped(
-                    services.clone(),
-                    ListenerBind::LoopbackEphemeral,
-                    SERVER_VERSION,
-                )
-            }
-            .context("bind GPUI browser MCP")?;
-            (Some(connection), Some(server))
-        };
+        let (task_mcp, jobs) = crate::task_host_tests::start_rpc_fixture(
+            &services,
+            task_read_only,
+            sender.clone(),
+            &runtime,
+        )?;
         #[cfg(not(test))]
-        let (task_mcp, task_server) = (None, None::<gitterm_core::task_mcp::TaskMcpServer>);
-        #[cfg(test)]
-        let (task_mcp, task_server) = if task_read_only {
-            (None, None)
-        } else {
-            let (connection, server) = if live && !ephemeral_listeners {
-                gitterm_core::task_mcp::prepare(
-                    services.task_mcp().instance_id(),
-                    sender.clone(),
-                    html,
-                    SERVER_VERSION,
-                )
-            } else {
-                gitterm_core::task_mcp::prepare_on(
-                    ListenerBind::LoopbackEphemeral,
-                    services.task_mcp().token().to_string(),
-                    sender.clone(),
-                    html,
-                    SERVER_VERSION,
-                )
-            }
-            .context("bind GPUI task MCP")?;
-            (Some(connection), Some(server))
-        };
-        let browser_server = browser_server.map(|server| {
-            server.with_caller_admission(Arc::new(move |uid, generation| {
-                let sender = browser_admission.clone();
-                Box::pin(async move {
-                    let (reply, result) = tokio::sync::oneshot::channel();
-                    sender
-                        .send((uid, generation, reply))
-                        .map_err(|_| "Browser caller admission is closed".to_string())?;
-                    result
-                        .await
-                        .map_err(|_| "Browser caller admission stopped".to_string())?
-                })
-            }))
-        });
+        let (task_mcp, jobs) = (None, Vec::new());
         let log = gitterm_core::log_server::ServerState::new();
         // Establish the log listener before publishing the host or starting MCP
         // dispatch. Production retains its existing V6 port selection.
@@ -840,8 +793,7 @@ impl TaskHostOwner {
                 if live && !ephemeral_listeners {
                     gitterm_core::log_server::start_server(log, &instance).await;
                 } else if let Err(error) =
-                    gitterm_core::log_server::start_server_on(log, ListenerBind::LoopbackEphemeral)
-                        .await
+                    gitterm_core::log_server::start_ephemeral_server(log).await
                 {
                     eprintln!("preview log server: {error}");
                 }
@@ -871,24 +823,8 @@ impl TaskHostOwner {
             .await
             .context("bind GPUI log listener timed out")?
         })?;
-        let (task_stopped, task_result) = tokio::sync::oneshot::channel();
-        let (browser_stopped, browser_result) = tokio::sync::oneshot::channel();
-        let mut jobs = vec![log_job];
-        if let Some(task_server) = task_server {
-            jobs.push(runtime.spawn(async move {
-                let result = task_server.run().await.map_err(|error| error.to_string());
-                _ = task_stopped.send(result);
-            }));
-        }
-        if let Some(browser_server) = browser_server {
-            jobs.push(runtime.spawn(async move {
-                let result = browser_server
-                    .run()
-                    .await
-                    .map_err(|error| error.to_string());
-                _ = browser_stopped.send(result);
-            }));
-        }
+        let mut jobs = jobs;
+        jobs.insert(0, log_job);
         let (reap_reply, reaped) = std::sync::mpsc::channel();
         let barrier = cx.try_global::<crate::lifetime::Barrier>().cloned();
         let reaped = if let Some(barrier) = barrier {
@@ -911,9 +847,20 @@ impl TaskHostOwner {
             Default::default()
         };
         #[cfg(test)]
-        let mut host = TaskHost::new(Some(store), (*services).clone(), sender);
+        let mut host = TaskHost::new(
+            Some(store),
+            (*services).clone(),
+            sender,
+            services.state_root(),
+            services.state_root(),
+        );
         #[cfg(not(test))]
-        let mut host = TaskHost::read_only(Some(store), (*services).clone(), sender);
+        let mut host = TaskHost::read_only(
+            Some(store),
+            (*services).clone(),
+            sender,
+            services.state_root(),
+        );
         if live && !task_read_only && !crate::safe_mode::active(cx) {
             launch::restore_task_launch_queue(&mut host, &iced_config)?;
         }
@@ -923,36 +870,6 @@ impl TaskHostOwner {
             agent::AgentHost::recover(&host)?
         };
         Ok(cx.new(|cx| {
-            let mut server_events = Vec::new();
-            for (browser, result) in [(false, task_result), (true, browser_result)] {
-                if task_read_only {
-                    continue;
-                }
-                server_events.push(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                    let result = result
-                        .await
-                        .unwrap_or_else(|error| Err(format!("MCP server task stopped: {error}")));
-                    _ = owner.update(cx, |owner, cx| owner.server_stopped(browser, result, cx));
-                }));
-            }
-            let browser_admission = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                let mut poll = IngressPoll::default();
-                loop {
-                    match browser_requests.try_recv() {
-                        Ok((uid, expected, reply)) => {
-                            poll.activity();
-                            let result = owner
-                                .update(cx, |owner, cx| owner.caller_admission(&uid, expected, cx))
-                                .unwrap_or_else(|_| Err("Browser caller owner stopped".into()));
-                            let _ = reply.send(result);
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            cx.background_executor().timer(poll.empty_poll(false)).await;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-                    }
-                }
-            });
             let pump = cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                 let mut commands = commands;
                 while let Some(envelope) = commands.next().await {
@@ -990,8 +907,6 @@ impl TaskHostOwner {
             let mut owner = Self {
                 host,
                 task_read_only,
-                #[cfg(test)]
-                ephemeral_listeners,
                 task_lock: decision.take_lock(),
                 mirror: decision.into_mirror(),
                 _mirror_poll: None,
@@ -1003,8 +918,6 @@ impl TaskHostOwner {
                 folder_labels: std::collections::HashMap::new(),
                 roots,
                 workspace_catalog,
-                plan_limits: (live && !task_read_only)
-                    .then(|| gitterm_core::limits::PlanLimitsState::load(&iced_config)),
                 iced_config,
                 source: iced_tasks,
                 stamp,
@@ -1013,11 +926,8 @@ impl TaskHostOwner {
                 servers: Some(Servers {
                     task_mcp,
                     task_available: !task_read_only,
-                    browser,
-                    browser_available: true,
                     log,
                     jobs,
-                    limits_jobs: Vec::new(),
                     runtime,
                 }),
                 lock: Some(lock),
@@ -1031,7 +941,6 @@ impl TaskHostOwner {
                 runs: Default::default(),
                 own_delegations: Default::default(),
                 own_tasks,
-                delegation_waiting_counts: Default::default(),
                 terminals: Default::default(),
                 terminal_conversations: Default::default(),
                 launched: Default::default(),
@@ -1051,14 +960,9 @@ impl TaskHostOwner {
                 #[cfg(test)]
                 terminal_spec_hook: None,
                 #[cfg(test)]
-                submit_hook: None,
-                #[cfg(test)]
                 delivery_probe_result: None,
                 _pump: pump,
-                _browser_admission: browser_admission,
-                server_events,
                 _reseed: reseed,
-                _deliver: None,
                 _workers: None,
                 unpublished_stops: Vec::new(),
                 _quit: quit,
@@ -1090,29 +994,6 @@ impl TaskHostOwner {
             return;
         }
         let live = self.is_live();
-        self._deliver = (live || !self.fixtures.is_empty()).then(|| {
-            cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(delivery::DELIVERY_POLL)
-                        .await;
-                    // Iced's Tick closes final workers after delivery,
-                    // and starts queued launches.
-                    if owner
-                        .update(cx, |owner, cx| {
-                            owner.deliver_results(cx);
-                            if !owner.is_live() {
-                                owner.close_final_workers(cx);
-                                owner.promote_queued_tasks(cx);
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        });
         self._workers = live.then(|| {
             cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
                 loop {
@@ -1141,28 +1022,6 @@ impl TaskHostOwner {
         self.claude_mcp_tools(caller)
     }
 
-    #[cfg(unix)]
-    pub(crate) fn preview_claude_tools(
-        &self,
-        caller: &str,
-    ) -> gitterm_core::remote::preview_chat::PreviewTools {
-        use gitterm_core::remote::preview_chat::{PreviewTools, ToolEndpoint};
-        if self.is_live() {
-            return PreviewTools::default();
-        }
-        self.host.issue_caller(caller);
-        let descriptor =
-            |[(_, endpoint), (_, token)]: [(String, String); 2]| ToolEndpoint { endpoint, token };
-        PreviewTools {
-            task: self
-                .task_connection()
-                .map(|connection| descriptor(connection.terminal_environment(None))),
-            browser: self
-                .browser_connection()
-                .map(|connection| descriptor(connection.terminal_environment(None))),
-        }
-    }
-
     /// Construct allowed tools without granting authority to an agent pane.
     pub(crate) fn claude_mcp_tools(
         &self,
@@ -1173,9 +1032,6 @@ impl TaskHostOwner {
             if let Some(connection) = self.task_connection() {
                 tools.push(connection.claude_mcp_server(Some(caller)));
             }
-            if let Some(connection) = self.browser_connection() {
-                tools.push(connection.claude_mcp_server(Some(caller)));
-            }
             tools
         })
     }
@@ -1183,9 +1039,6 @@ impl TaskHostOwner {
     /// The chrome uses exactly the MCP host's context, engine and runtime.
     pub(crate) fn browser_host(&self) -> Option<crate::browser::Host> {
         let servers = self.servers.as_ref()?;
-        if !servers.browser_available {
-            return None;
-        }
         if let Some(mirror) = &self.mirror {
             return self.agent.linked().then(|| crate::browser::Host::Agent {
                 link: mirror.link.clone(),
@@ -1200,38 +1053,7 @@ impl TaskHostOwner {
                     .collect(),
             });
         }
-        #[cfg(test)]
-        if let Some(browser) = servers.browser.as_ref() {
-            return Some(crate::browser::Host::Local(crate::browser::LocalHost {
-                admission: browser.ui_admission(),
-                browser: browser.browser(),
-                engine: browser.engine(),
-                runtime: servers.runtime.handle().clone(),
-                services: Arc::new(self.host.services().clone()),
-            }));
-        }
         None
-    }
-
-    fn browser_connection(&self) -> Option<&BrowserMcpEndpoint> {
-        if let Some(mirror) = &self.mirror {
-            return self
-                .agent
-                .linked()
-                .then_some(mirror.browser.as_ref())
-                .flatten();
-        }
-        self.servers
-            .as_ref()
-            .filter(|s| s.browser_available)?
-            .browser
-            .as_deref()
-    }
-
-    pub(crate) fn browser_environment(&self, caller: &str) -> Vec<(String, String)> {
-        self.browser_connection().map_or_else(Vec::new, |browser| {
-            browser.terminal_environment(Some(caller)).into()
-        })
     }
 
     pub(crate) fn host(&self) -> &TaskHost {
@@ -1326,14 +1148,8 @@ impl TaskHostOwner {
     }
     #[cfg(test)]
     pub(crate) fn has_browser_listener(&self) -> bool {
-        self.servers.as_ref().is_some_and(|s| s.browser.is_some())
+        false
     }
-    #[cfg(test)]
-    pub(crate) fn browser_endpoint(&self) -> Option<String> {
-        self.browser_connection()
-            .map(|browser| browser.endpoint().into())
-    }
-
     /// The gate resolves targets from the store and the calling pane: its
     /// task, and its directory for `merge_plan_set`.
     fn execute(&mut self, envelope: TaskControlEnvelope, cx: &mut Context<Self>) {
@@ -1378,18 +1194,10 @@ impl TaskHostOwner {
         cx: &mut Context<Self>,
     ) {
         match effect {
-            // The plan-limits file is read on the background executor, which
-            // sends the reply, so the UI thread never waits on it.
-            HostEffect::PlanLimits { reply } if self.is_live() => {
-                reply.send(
-                    serde_json::to_value(self.policy().report)
-                        .map_err(|error| format!("cannot encode plan_limits result: {error}")),
-                );
-            }
-            HostEffect::PlanLimits { reply } => {
-                let iced_config = self.iced_config.clone();
-                cx.background_spawn(async move { reply.send(plan_limits(&iced_config)) })
-                    .detach();
+            HostEffect::PlanLimits { reply }
+            | HostEffect::MergePlanGet { reply, .. }
+            | HostEffect::MergePlanSet { reply, .. } => {
+                reply.send(Err("Use the agent-owned task service".into()));
             }
             HostEffect::HtmlRender {
                 reply,
@@ -1416,9 +1224,6 @@ impl TaskHostOwner {
             }
             // Iced adds the live worker card; the preview runs no workers.
             HostEffect::DelegationRecord { reply, record, .. } => reply.send(Ok(record)),
-            HostEffect::MergePlanGet { reply, caller } => {
-                self.merge_plan_get(reply, caller.as_deref(), cx)
-            }
             HostEffect::Create {
                 reply,
                 caller,
@@ -1440,11 +1245,6 @@ impl TaskHostOwner {
                 reply.send(self.turn_ended(&task_id, &session_id, label, cx));
                 cx.notify();
             }
-            HostEffect::MergePlanSet {
-                reply,
-                caller,
-                request,
-            } => reply.send(self.merge_plan_set(caller.as_deref(), request, label, cx)),
             HostEffect::RequestReview {
                 reply,
                 caller,
@@ -1720,82 +1520,6 @@ impl TaskHostOwner {
             "session_id": session_id,
             "waiting_for_input": hosted,
         }))
-    }
-
-    /// Iced's `merge_plan_set` for the caller's root chat, written to the
-    /// admitted Live root or the fixture preview's own merge-plan dir. The target is the caller
-    /// pane's directory. The write is synchronous, so no second set can
-    /// interleave with it as Iced's `plan_writes` guards against.
-    // shortcut: the plan file is written on the UI thread; move it to the
-    // background executor if plans grow large.
-    fn merge_plan_set(
-        &mut self,
-        caller: Option<&str>,
-        request: MergePlanSetRequest,
-        label: &'static str,
-        cx: &App,
-    ) -> Result<serde_json::Value, String> {
-        use gitterm_core::merge_plan::{self, MergePlan};
-        const TOOL: &str = "merge_plan_set";
-        let target: Vec<PathBuf> = caller
-            .and_then(|caller| {
-                self.caller_chats(cx)
-                    .into_iter()
-                    .find(|chat| chat.session_uid == caller)
-            })
-            .map(|chat| chat.cwd)
-            .into_iter()
-            .collect();
-        self.authorize_write(label, &target)?;
-        let (conversation, links) = self.caller_conversation(TOOL, caller, cx)?;
-        let live_prs = self
-            .is_live()
-            .then(|| cx.try_global::<crate::pr_live::LivePrs>().cloned())
-            .flatten();
-        let root = live_prs
-            .as_ref()
-            .map(|prs| prs.root_chat(&conversation, &links))
-            .unwrap_or_else(|| root_chat(&self.iced_config, &links, &conversation));
-        let entries = merge_plan::validate_entries(request.entries)?;
-        let dir = if self.is_live() {
-            merge_plan::plans_dir(self.host.services().state_root())
-        } else {
-            merge_plan::plans_dir(self.roots.root())
-        };
-        if !self.is_live() {
-            self.roots
-                .create_private_dir(&dir)
-                .map_err(|error| format!("the merge plan was not saved: {error}"))?;
-        }
-        let mut plan = merge_plan::load_plans(&dir)
-            .remove(&root)
-            .unwrap_or_else(|| MergePlan {
-                root_chat_id: root.clone(),
-                ..MergePlan::default()
-            });
-        let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let kept_holds = plan.replace_entries(entries, &stamp);
-        let file = merge_plan::plan_path(&dir, &root)?;
-        if !self.is_live() {
-            self.roots
-                .scoped(&file)
-                .map_err(|error| format!("the merge plan was not saved: {error}"))?;
-        }
-        merge_plan::write_plan(&dir, &plan)
-            .map_err(|error| format!("the merge plan was not saved: {error}"))?;
-        eprintln!(
-            "[merge-plan] {root}: plan set with {} PR(s)",
-            plan.entries.len()
-        );
-        if let Some(prs) = &live_prs {
-            prs.request_refresh();
-        }
-        let mut value = live_prs
-            .map(|prs| prs.merge_plan(&conversation, &links))
-            .unwrap_or_else(|| merge_plan_in(&self.iced_config, &dir, &links, &conversation));
-        value["kept_holds"] =
-            serde_json::Value::from(kept_holds.iter().map(|key| key.label()).collect::<Vec<_>>());
-        Ok(value)
     }
 
     /// `task_create` runs Iced's core reducer, resolution and preparation.
@@ -2159,84 +1883,6 @@ impl TaskHostOwner {
         )
     }
 
-    /// The caller's provider conversation and the store's chat links, as
-    /// the merge-plan tools resolve a root (Iced's `merge_plan_root`).
-    fn caller_conversation(
-        &self,
-        tool: &str,
-        caller: Option<&str>,
-        cx: &App,
-    ) -> Result<(String, Vec<gitterm_core::chat_facts::ChildLink>), String> {
-        let caller =
-            caller.ok_or_else(|| gitterm_core::task_mcp::missing_plan_caller_error(tool))?;
-        let chat = self.caller_chats(cx)
-            .into_iter()
-            .find(|chat| chat.session_uid == caller)
-            .ok_or_else(|| {
-                format!("{tool}: no GitTerm tab on this Mac has session {caller}; merge plans are for this Mac's chats")
-            })?;
-        let conversation = chat.conversation.ok_or_else(|| {
-            format!(
-                "{tool}: this tab has no conversation id yet; call it again after your first reply"
-            )
-        })?;
-        let workspaces = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .map_or(&[][..], |source| &source.workspaces[..]);
-        let links = self.host.store().as_ref().map_or_else(Vec::new, |store| {
-            crate::data::iced_chat_links(workspaces, store)
-        });
-        Ok((conversation, links))
-    }
-
-    /// Where merge plans are read: the preview's own dir in fixture mode,
-    /// where `merge_plan_set` writes them, else Iced's (only read).
-    fn plans_dir(&self) -> PathBuf {
-        let config = if self.fixtures.is_empty() {
-            &self.iced_config
-        } else {
-            self.roots.root()
-        };
-        gitterm_core::merge_plan::plans_dir(config)
-    }
-
-    /// Iced's `merge_plan_get`: the plan of the caller's root chat (caller
-    /// pane, its conversation, then the conversation's root through saved
-    /// facts and the store's links), with live PR state and the root's
-    /// unplanned PRs. The caller and links are resolved here; the plan,
-    /// watch and facts files are read on the background executor, which
-    /// sends the reply, so the UI thread never waits on them.
-    fn merge_plan_get(
-        &self,
-        reply: TaskControlReply,
-        caller: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let (conversation, links) = match self.caller_conversation("merge_plan_get", caller, cx) {
-            Ok(resolved) => resolved,
-            Err(error) => return reply.send(Err(error)),
-        };
-        if self.is_live()
-            && let Some(prs) = cx.try_global::<crate::pr_live::LivePrs>().cloned()
-        {
-            cx.background_spawn(async move {
-                reply.send(Ok(prs.merge_plan(&conversation, &links)));
-            })
-            .detach();
-            return;
-        }
-        let (iced_config, plans_dir) = (self.iced_config.clone(), self.plans_dir());
-        cx.background_spawn(async move {
-            reply.send(Ok(merge_plan_in(
-                &iced_config,
-                &plans_dir,
-                &links,
-                &conversation,
-            )));
-        })
-        .detach();
-    }
-
     /// Re-seeds when Iced's file changed and the host owns no in-flight work
     /// and none of its own writes (fixture mode), which a re-seed would
     /// discard. A failed refresh keeps the last snapshot and raises a notice.
@@ -2291,32 +1937,6 @@ impl TaskHostOwner {
                 Reseed::Failed
             }
         }
-    }
-
-    pub(crate) fn server_stopped(
-        &mut self,
-        browser: bool,
-        result: Result<(), String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(servers) = self.servers.as_mut() else {
-            return;
-        };
-        let error = result.err().unwrap_or_else(|| {
-            format!(
-                "GitTerm V6 {} MCP server stopped before application shutdown",
-                if browser { "browser" } else { "task" }
-            )
-        });
-        eprintln!("{error}");
-        if browser {
-            servers.browser_available = false;
-            cx.emit(BrowserStopped(error));
-        } else {
-            servers.task_available = false;
-            self.host.shutdown();
-        }
-        cx.notify();
     }
 
     fn raise(&mut self, notice: String, cx: &mut Context<Self>) {
@@ -2382,7 +2002,6 @@ impl TaskHostOwner {
             self.host.revoke_caller(uid);
         }
         self.agent = Default::default();
-        self.server_events.clear();
         for session in self.launched.keys() {
             self.host.revoke_caller(session);
         }
@@ -2396,10 +2015,8 @@ impl TaskHostOwner {
         }
         if let Some(Servers {
             task_mcp,
-            browser,
             log,
             jobs,
-            limits_jobs,
             runtime,
             ..
         }) = self.servers.take()
@@ -2417,19 +2034,6 @@ impl TaskHostOwner {
                 // completes. Production also has the shell's outer lock guard.
                 let retained_lock = lock;
                 let result = (|| -> Result<()> {
-                    // Save jobs include spawn_blocking writes. Join them before
-                    // releasing the lease, independent of UI completions.
-                    runtime.block_on(async {
-                        for job in limits_jobs {
-                            job.await.context("join plan-limit job")?;
-                        }
-                        Ok::<_, anyhow::Error>(())
-                    })?;
-                    if let Some(browser) = browser {
-                        runtime
-                            .block_on(browser.shutdown())
-                            .map_err(anyhow::Error::msg)?;
-                    }
                     runtime.block_on(async {
                         tokio::time::timeout(SERVER_DRAIN, async {
                             for job in jobs {
@@ -2610,17 +2214,6 @@ fn open_chats(cx: &App) -> Vec<OpenChat> {
         .collect()
 }
 
-/// Iced's `plan_limits` arm on Iced's plan-limits file, read as Usage reads it.
-pub(crate) fn plan_limits(iced_config: &Path) -> Result<serde_json::Value, String> {
-    use gitterm_core::plan_limits::{PlanLimitsFile, evaluate_policy};
-    let file = PlanLimitsFile::load(&PlanLimitsFile::path_in(iced_config));
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs() as i64);
-    serde_json::to_value(evaluate_policy(&file, now).report)
-        .map_err(|error| format!("cannot encode plan_limits result: {error}"))
-}
-
 /// Iced's `html_render` arm: a valid request from an open GPUI chat (every
 /// GPUI chat is a native Claude chat).
 pub(crate) fn html_render(
@@ -2694,65 +2287,6 @@ fn open_sessions(task: &gitterm_core::tasks::TaskRecord, panes: &[TaskPane]) -> 
         .filter(|pane| pane.task_id == task.task_id)
         .map(|pane| pane.session.clone())
         .collect()
-}
-
-/// Iced's `merge_plan_value` for the root of `conversation`, from Iced's
-/// files. Roots and PRs follow Iced's rules over a stand-in index built from
-/// the saved facts files (the preview has no transcript index). Iced also
-/// adds PRs its live tabs saw and its cached task-branch lookups; the
-/// preview has neither (no PR scan of GPUI turns, no `gh`), so
-/// `unplanned_prs` holds the root's saved chat facts PRs only.
-#[cfg(test)]
-pub(crate) fn merge_plan_for(
-    iced_config: &Path,
-    links: &[gitterm_core::chat_facts::ChildLink],
-    conversation: &str,
-) -> serde_json::Value {
-    let plans = gitterm_core::merge_plan::plans_dir(iced_config);
-    merge_plan_in(iced_config, &plans, links, conversation)
-}
-
-/// [`merge_plan_for`] with the plans read from `plans_dir`.
-pub(crate) fn merge_plan_in(
-    iced_config: &Path,
-    plans_dir: &Path,
-    links: &[gitterm_core::chat_facts::ChildLink],
-    conversation: &str,
-) -> serde_json::Value {
-    use gitterm_core::{chat_facts, merge_plan, prs};
-    let log = |message: &str| eprintln!("{message}");
-    let dir = chat_facts::facts_dir(iced_config);
-    let (index, root) = facts_root(&dir, links, conversation);
-    let plans = merge_plan::load_plans(plans_dir);
-    let watch = prs::WatchFile::load(&prs::WatchFile::path_in(iced_config));
-    let saved = chat_facts::load_root_prs(&dir, &index, links, &root, log);
-    let found = chat_facts::root_prs(&index, &root, &saved);
-    prs::merge_plan_value(&root, plans.get(&root), &watch, found)
-}
-
-/// The root chat of `conversation`, as [`merge_plan_in`] resolves it.
-fn root_chat(
-    iced_config: &Path,
-    links: &[gitterm_core::chat_facts::ChildLink],
-    conversation: &str,
-) -> String {
-    let dir = gitterm_core::chat_facts::facts_dir(iced_config);
-    facts_root(&dir, links, conversation).1
-}
-
-/// The saved facts index in `facts_dir` and the root of `conversation` in
-/// it, by Iced's rules.
-fn facts_root(
-    facts_dir: &Path,
-    links: &[gitterm_core::chat_facts::ChildLink],
-    conversation: &str,
-) -> (Vec<gitterm_core::chats::ChatIndexEntry>, String) {
-    use gitterm_core::chat_facts;
-    let log = |message: &str| eprintln!("{message}");
-    let mut index = chat_facts::saved_facts_index(facts_dir, links, log);
-    chat_facts::resolve_tree(&mut index, links);
-    let root = chat_facts::root_chat_of(&index, conversation, || links.to_vec());
-    (index, root)
 }
 
 #[cfg(test)]
@@ -2868,7 +2402,6 @@ mod live_tests {
             assert_eq!(owner.host.services().task_mcp().token(), token);
             assert!(!owner.host.services().is_preview());
             assert!(owner._reseed.is_none());
-            assert!(owner._deliver.is_some());
             assert!(owner.fixtures.is_empty());
             assert!(
                 owner

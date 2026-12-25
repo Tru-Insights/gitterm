@@ -199,12 +199,16 @@ fn fixture() -> (tempfile::TempDir, TestExecutor, DesktopSettings) {
         Some(store),
         ServiceContext::production(root.path(), "worker-tests").unwrap(),
         commands,
+        root.path(),
+        root.path(),
     );
     let mut executor = Executor::new(
         host,
         FakeTerminals::default(),
         Sink,
         Arc::new(Callers::default()),
+        root.path(),
+        root.path().join("worktrees"),
     );
     executor.initialize_workers().unwrap();
     let settings = DesktopSettings {
@@ -1142,6 +1146,8 @@ async fn agent_and_plain_launch_documents_match_the_shell_host_sequence() {
             Some(store),
             ServiceContext::production(reference.path(), "reference-host").unwrap(),
             commands,
+            reference.path(),
+            reference.path(),
         );
         let facts = executor.worker_launch_facts(&settings);
         let mut launch = request("first");

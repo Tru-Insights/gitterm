@@ -471,7 +471,10 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
                 if self.host.services().is_preview() {
                     self.fixture_worktree_root(repository_path, label)
                 } else {
-                    crate::task_host::saved_task_worktree_root(self.host.services().state_root())
+                    crate::task_host::create::resolve_task_worktree_root(
+                        self.host.desktop_root(),
+                        &self.default_worktree_root,
+                    )
                 }
             },
         )?;
@@ -881,7 +884,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             .as_ref()
             .map(|p| p.serial.lock().map_err(|_| "PR watch lock poisoned"))
             .transpose()?;
-        let config = self.host.services().state_root();
+        let config = self.host.work_root();
         let root = facts_root(&crate::chat_facts::facts_dir(config), &links, &conversation).1;
         let entries = merge_plan::validate_entries(request.entries)?;
         let dir = merge_plan::plans_dir(config);
@@ -928,7 +931,7 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
             return Ok(prs.merge_plan(&conversation, &links));
         }
         Ok(merge_plan_value(
-            self.host.services().state_root(),
+            self.host.work_root(),
             &links,
             &conversation,
         ))

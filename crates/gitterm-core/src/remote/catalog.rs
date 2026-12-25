@@ -546,8 +546,14 @@ fn catalog_error(operation: &str, status: tonic::Status) -> RemoteAgentClientErr
 }
 
 pub fn decode_document(wire: &CatalogDocument) -> Result<WorkspacesFile, RemoteAgentClientError> {
-    serde_json::from_slice(&wire.document_json)
-        .map_err(|error| RemoteAgentClientError::new(format!("decode workspace catalog: {error}")))
+    let decode_error =
+        |error| RemoteAgentClientError::new(format!("decode workspace catalog: {error}"));
+    let mut document: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&wire.document_json).map_err(decode_error)?;
+    // Handoff P keeps workspace selection in the device shard. Supply the
+    // legacy model's index only in this projection of the wire document.
+    document.entry("active_workspace").or_insert(0.into());
+    serde_json::from_value(serde_json::Value::Object(document)).map_err(decode_error)
 }
 
 #[cfg(test)]
@@ -558,6 +564,24 @@ mod tests {
 
     fn row(uid: &str, name: &str) -> serde_json::Value {
         json!({"workspace_uid": uid, "name": name, "abbrev": "WS", "dir": "/fixture", "color": "blue", "tabs": []})
+    }
+
+    #[test]
+    fn wire_catalog_accepts_retired_workspace_selection() {
+        let decode = |document: serde_json::Value| {
+            decode_document(&CatalogDocument {
+                document_json: serde_json::to_vec(&document).unwrap(),
+                ..Default::default()
+            })
+        };
+        let mut document = json!({"workspaces": [row("a", "first"), row("b", "second")]});
+        let projected = decode(document.clone()).unwrap();
+        assert_eq!(projected.active_workspace, 0);
+        assert_eq!(projected.workspaces.len(), 2);
+        document["active_workspace"] = json!(1);
+        assert_eq!(decode(document.clone()).unwrap().active_workspace, 1);
+        document["active_workspace"] = json!("invalid");
+        assert!(decode(document).is_err());
     }
 
     #[test]

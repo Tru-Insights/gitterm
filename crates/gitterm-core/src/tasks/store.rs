@@ -1,3 +1,4 @@
+use std::sync::Arc;
 #[path = "worker_recovery.rs"]
 mod worker_recovery;
 pub use worker_recovery::{WorkerRecoveryEvidence, WorkerRecoveryTarget};
@@ -49,10 +50,23 @@ impl fmt::Display for TaskStoreError {
 
 impl std::error::Error for TaskStoreError {}
 
+type CommitCallback = dyn Fn(&TaskStore, &[usize], &[usize]) + Send + Sync;
+
+#[derive(Clone)]
+struct CommitObserver(Arc<CommitCallback>);
+
+impl std::fmt::Debug for CommitObserver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CommitObserver")
+    }
+}
+
 #[derive(Debug)]
 pub struct TaskStore {
     path: PathBuf,
-    document: TaskStoreDocument,
+    document: Arc<TaskStoreDocument>,
+    commit_observer: Option<CommitObserver>,
+    pending_delivery_rows: Vec<usize>,
     // An accepted prompt must not be resent just because its receipt could not
     // be written. Any successful store commit also persists these receipts.
     delivery_ack_pending: bool,
@@ -128,7 +142,9 @@ impl TaskStore {
     fn from_document(path: PathBuf, document: TaskStoreDocument) -> Self {
         Self {
             path,
-            document,
+            document: Arc::new(document),
+            commit_observer: None,
+            pending_delivery_rows: Vec::new(),
             delivery_ack_pending: false,
             revision: next_revision(),
             read_only: false,
@@ -171,10 +187,49 @@ impl TaskStore {
             .find(|task| task.task_id == task_id)
     }
 
+    /// Share the committed state without copying or reopening tasks.json.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn shared_committed_view(&self) -> Arc<Self> {
+        Arc::new(Self {
+            path: self.path.clone(),
+            document: self.document.clone(),
+            commit_observer: None,
+            pending_delivery_rows: Vec::new(),
+            delivery_ack_pending: false,
+            revision: self.revision,
+            read_only: true,
+            #[cfg(test)]
+            write_count: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Slots are stable across commits: tasks and delegations are appended,
+    /// and existing records are replaced in place.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn observe_commits(
+        &mut self,
+        observer: impl Fn(&TaskStore, &[usize], &[usize]) + Send + Sync + 'static,
+    ) {
+        self.commit_observer = Some(CommitObserver(Arc::new(observer)));
+    }
+
+    fn publish_commit(&mut self, tasks: &[usize], delegations: &[usize]) {
+        if let Some(observer) = self.commit_observer.clone() {
+            let mut pending = std::mem::take(&mut self.pending_delivery_rows);
+            if pending.is_empty() {
+                (observer.0)(self, tasks, delegations);
+            } else {
+                pending.extend_from_slice(delegations);
+                (observer.0)(self, tasks, &pending);
+            }
+        }
+        self.pending_delivery_rows.clear();
+    }
+
     /// Called after preset migration, when no configured Gemini preset remains.
     /// Historical executions and conversations keep their original provider.
     pub fn migrate_queued_gemini_presets(&mut self) -> Result<(), TaskStoreError> {
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         let mut migrated = HashSet::new();
         let migrate = |harness: &mut Option<HarnessSelection>| {
             if let Some(HarnessSelection {
@@ -217,7 +272,7 @@ impl TaskStore {
                 }
             }
         }
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate, &[], &[])
     }
 
     pub fn insert(&mut self, task: TaskRecord) -> Result<(), TaskStoreError> {
@@ -228,9 +283,10 @@ impl TaskStore {
                 format!("task {} already exists", task.task_id),
             ));
         }
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
+        let index = candidate.tasks.len();
         candidate.tasks.push(task);
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate, &[index], &[])
     }
 
     pub fn replace(&mut self, task: TaskRecord) -> Result<(), TaskStoreError> {
@@ -243,7 +299,8 @@ impl TaskStore {
         if tasks.is_empty() {
             return Ok(());
         }
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
+        let mut changed = Vec::with_capacity(tasks.len());
         for task in tasks {
             let Some(index) = candidate
                 .tasks
@@ -260,8 +317,9 @@ impl TaskStore {
             validate_task_transition(previous, &task)
                 .map_err(|detail| TaskStoreError::new("replace", &self.path, detail))?;
             candidate.tasks[index] = task;
+            changed.push(index);
         }
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate, &changed, &[])
     }
 
     pub fn archive(&mut self, task_id: &str, timestamp: &str) -> Result<(), TaskStoreError> {
@@ -518,11 +576,12 @@ impl TaskStore {
         worker_report: Option<(&str, WorkerReportStatus)>,
     ) -> Result<(), TaskStoreError> {
         const OPERATION: &str = "update handoff in";
-        let mut candidate = self.document.clone();
-        let task = candidate
+        let mut candidate = self.document.as_ref().clone();
+        let (task_index, task) = candidate
             .tasks
             .iter_mut()
-            .find(|task| task.task_id == task_id)
+            .enumerate()
+            .find(|(_, task)| task.task_id == task_id)
             .ok_or_else(|| {
                 TaskStoreError::new(
                     OPERATION,
@@ -569,6 +628,7 @@ impl TaskStore {
             update_task_lifecycle(task, lifecycle, None, timestamp)
                 .map_err(|error| TaskStoreError::new(OPERATION, &self.path, error))?;
         }
+        let mut reported = None;
         if let Some((id, status)) = report {
             let (index, mut delegation) = self.delegation_for_update(OPERATION, id)?;
             if !matches!(&delegation.child, DelegationChild::TaskSession { task_id: child, .. } if child == task_id)
@@ -592,10 +652,11 @@ impl TaskStore {
             )
             .map_err(|error| TaskStoreError::new(OPERATION, &self.path, error))?;
             candidate.delegations[index] = delegation;
+            reported = Some(index);
         }
         task.handoff = Some(handoff);
         task.updated_at = timestamp.to_string();
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate, &[task_index], reported.as_slice())
     }
 
     pub fn begin_attempt(
@@ -685,13 +746,14 @@ impl TaskStore {
         if current == target && last_error.is_none() {
             return Ok(false);
         }
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         let task = &mut candidate.tasks[index];
         update_task_lifecycle(task, target, last_error, timestamp).map_err(|error| {
             TaskStoreError::new("record lifecycle signal in", &self.path, error)
         })?;
+        let mut changed = Vec::new();
         if current == TaskLifecycle::Queued && target == TaskLifecycle::Ready {
-            for delegation in &mut candidate.delegations {
+            for (row, delegation) in candidate.delegations.iter_mut().enumerate() {
                 if delegation
                     .status
                     .can_transition_to(&DelegationStatus::Cancelled)
@@ -702,6 +764,7 @@ impl TaskStore {
                     delegation.status = DelegationStatus::Cancelled;
                     delegation.worker_recovery_required = false;
                     delegation.updated_at = timestamp.to_string();
+                    changed.push(row);
                 }
             }
         }
@@ -710,7 +773,7 @@ impl TaskStore {
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "Queued worker could not start".into());
-            for delegation in &mut candidate.delegations {
+            for (row, delegation) in candidate.delegations.iter_mut().enumerate() {
                 if delegation.status.accepts_completion()
                     && matches!(&delegation.child, DelegationChild::TaskSession {
                         task_id: child, ..
@@ -720,11 +783,12 @@ impl TaskStore {
                         message: message.clone(),
                     };
                     delegation.updated_at = timestamp.to_string();
+                    changed.push(row);
                     delegation.record_worker_failure(timestamp);
                 }
             }
         }
-        self.commit_candidate(candidate)?;
+        self.commit_candidate(candidate, &[index], &changed)?;
         Ok(true)
     }
 
@@ -766,14 +830,14 @@ impl TaskStore {
         if progress_unchanged && changes_unchanged {
             return Ok(false);
         }
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         let task = &mut candidate.tasks[index];
         task.progress = Some(progress);
         if let Some(summary) = changes {
             task.changes = summary;
         }
         task.updated_at = timestamp.to_string();
-        self.commit_candidate(candidate)?;
+        self.commit_candidate(candidate, &[index], &[])?;
         Ok(true)
     }
 
@@ -805,14 +869,14 @@ impl TaskStore {
         if !current.attention.unread && !clear_reason {
             return Ok(false);
         }
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         let task = &mut candidate.tasks[index];
         task.attention.unread = false;
         if clear_reason {
             task.attention.reason = None;
         }
         task.updated_at = timestamp.to_string();
-        self.commit_candidate(candidate)?;
+        self.commit_candidate(candidate, &[index], &[])?;
         Ok(true)
     }
 
@@ -843,11 +907,11 @@ impl TaskStore {
         if current.attention.reason.is_none() && !current.attention.unread {
             return Ok(false);
         }
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         let task = &mut candidate.tasks[index];
         task.attention = TaskAttention::default();
         task.updated_at = timestamp.to_string();
-        self.commit_candidate(candidate)?;
+        self.commit_candidate(candidate, &[index], &[])?;
         Ok(true)
     }
 
@@ -867,7 +931,7 @@ impl TaskStore {
         timestamp: &str,
         reconcile_delegations: impl FnOnce(&mut TaskStoreDocument, &str) -> usize,
     ) -> Result<usize, TaskStoreError> {
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         let changed_delegations = reconcile_delegations(&mut candidate, timestamp);
         let mut reconciled = 0;
         for task in &mut candidate.tasks {
@@ -897,7 +961,9 @@ impl TaskStore {
             reconciled += 1;
         }
         if reconciled > 0 || changed_delegations > 0 {
-            self.commit_candidate(candidate)?;
+            let tasks: Vec<_> = (0..candidate.tasks.len()).collect();
+            let delegations: Vec<_> = (0..candidate.delegations.len()).collect();
+            self.commit_candidate(candidate, &tasks, &delegations)?;
         }
         Ok(reconciled)
     }
@@ -1021,20 +1087,23 @@ impl TaskStore {
                 ));
             }
         }
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
+        let mut changed = Vec::new();
         if let DelegationChild::TaskSession { task_id, .. } = &delegation.child {
-            for previous in &mut candidate.delegations {
+            for (row, previous) in candidate.delegations.iter_mut().enumerate() {
                 if previous.status == DelegationStatus::Blocked
                     && matches!(&previous.child, DelegationChild::TaskSession { task_id: child, .. } if child == task_id)
                 {
                     previous.status = DelegationStatus::Completed;
                     previous.superseded_by = Some(delegation.delegation_id.clone());
                     previous.updated_at = delegation.created_at.clone();
+                    changed.push(row);
                 }
             }
         }
+        changed.push(candidate.delegations.len());
         candidate.delegations.push(delegation);
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate, &[], &changed)
     }
 
     /// Moves a delegation through its non-terminal lifecycle. `Completed`
@@ -1215,11 +1284,12 @@ impl TaskStore {
     ) -> Result<Option<String>, TaskStoreError> {
         const OPERATION: &str = "publish guarded worker in";
         let error = |detail| TaskStoreError::new(OPERATION, &self.path, detail);
-        let mut candidate = self.document.clone();
-        let task = candidate
+        let mut candidate = self.document.as_ref().clone();
+        let (task_index, task) = candidate
             .tasks
             .iter_mut()
-            .find(|task| task.task_id == task_id)
+            .enumerate()
+            .find(|(_, task)| task.task_id == task_id)
             .ok_or_else(|| error(format!("task {task_id} does not exist")))?;
         let launches_agent = session.harness.is_some() || session.conversation.is_some();
         let session_id = session.task_session_id.clone();
@@ -1232,6 +1302,7 @@ impl TaskStore {
                 "task {task_id} already has worker session {session_id}"
             )));
         }
+        let mut delegation_row = None;
         let delegation_id = if let Some(previous) = previous {
             let old = self.delegation(previous)
                 .filter(|d| d.status == DelegationStatus::Interrupted && matches!(
@@ -1269,6 +1340,7 @@ impl TaskStore {
                 .transpose()
                 .map_err(error)?;
             let new_id = delegation.delegation_id.clone();
+            delegation_row = Some(candidate.delegations.len());
             candidate.delegations.push(delegation);
             Some(new_id)
         } else if let Some(id) = delegation_id {
@@ -1311,6 +1383,7 @@ impl TaskStore {
                 .map_err(error)?;
             delegation.updated_at = timestamp.to_string();
             candidate.delegations[index] = delegation;
+            delegation_row = Some(index);
             Some(id.to_string())
         } else {
             None
@@ -1332,7 +1405,7 @@ impl TaskStore {
                 active.session_ref.get_or_insert(session_id);
             }
         }
-        self.commit_candidate(candidate)?;
+        self.commit_candidate(candidate, &[task_index], delegation_row.as_slice())?;
         Ok(delegation_id)
     }
 
@@ -1362,11 +1435,12 @@ impl TaskStore {
         {
             return Ok(());
         }
-        let mut candidate = self.document.clone();
-        let task = candidate
+        let mut candidate = self.document.as_ref().clone();
+        let (task_index, task) = candidate
             .tasks
             .iter_mut()
-            .find(|task| task.task_id == task_id)
+            .enumerate()
+            .find(|(_, task)| task.task_id == task_id)
             .ok_or_else(|| error(format!("task {task_id} does not exist")))?;
         if !task.sessions.iter().any(|session| receipt.matches(session)) {
             return Err(error(format!(
@@ -1374,19 +1448,26 @@ impl TaskStore {
                 receipt.session_id
             )));
         }
-        let delegation = candidate.delegations.iter_mut().rev().find(|delegation| {
-            matches!(&delegation.child, DelegationChild::TaskSession {
+        let delegation =
+            candidate
+                .delegations
+                .iter_mut()
+                .enumerate()
+                .rev()
+                .find(|(_, delegation)| {
+                    matches!(&delegation.child, DelegationChild::TaskSession {
                 task_id: child, task_session_id: Some(id), ..
             } if child == task_id && id == &receipt.session_id)
-        });
+                });
+        let delegation_row = delegation.as_ref().map(|(row, _)| *row);
         worker_recovery::resolve_worker(
             task,
             Some(&receipt.session_id),
-            delegation,
+            delegation.map(|(_, record)| record),
             Some(receipt.disposition),
             timestamp,
         );
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate, &[task_index], delegation_row.as_slice())
     }
 
     /// Implementation delegations still open on `task_id` (a worker may
@@ -1484,9 +1565,9 @@ impl TaskStore {
         &mut self,
         delivery: AgentDelivery,
     ) -> Result<(), TaskStoreError> {
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         candidate.agent_outbox.push(delivery);
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate, &[], &[])
     }
 
     /// Terminal receipts and reservation removal share one atomic write.
@@ -1497,7 +1578,7 @@ impl TaskStore {
         accepted: bool,
         timestamp: &str,
     ) -> Result<(), TaskStoreError> {
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         let index = candidate
             .agent_outbox
             .iter()
@@ -1510,12 +1591,14 @@ impl TaskStore {
                 )
             })?;
         let delivery = candidate.agent_outbox.remove(index);
+        let mut changed = Vec::new();
         if accepted {
             for id in delivery.delegation_ids {
-                let delegation = candidate
+                let (row, delegation) = candidate
                     .delegations
                     .iter_mut()
-                    .find(|delegation| delegation.delegation_id == id)
+                    .enumerate()
+                    .find(|(_, delegation)| delegation.delegation_id == id)
                     .ok_or_else(|| {
                         TaskStoreError::new(
                             "finish agent delivery in",
@@ -1528,9 +1611,10 @@ impl TaskStore {
                     delegation.delivered_at = Some(timestamp.to_string());
                 }
                 delegation.updated_at = timestamp.to_string();
+                changed.push(row);
             }
         }
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate, &[], &changed)
     }
 
     /// Marks an accepted batch in memory, then persists it atomically. A write
@@ -1541,12 +1625,14 @@ impl TaskStore {
         timestamp: &str,
     ) -> Result<(), TaskStoreError> {
         const OPERATION: &str = "mark delegations delivered in";
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
+        let mut changed = Vec::with_capacity(delegation_ids.len());
         for id in delegation_ids {
-            let delegation = candidate
+            let (row, delegation) = candidate
                 .delegations
                 .iter_mut()
-                .find(|delegation| delegation.delegation_id == *id)
+                .enumerate()
+                .find(|(_, delegation)| delegation.delegation_id == *id)
                 .ok_or_else(|| {
                     TaskStoreError::new(
                         OPERATION,
@@ -1582,10 +1668,14 @@ impl TaskStore {
                 delegation.delivered_at = Some(timestamp.to_string());
             }
             delegation.updated_at = timestamp.to_string();
+            changed.push(row);
         }
         validate_document(&candidate)
             .map_err(|detail| TaskStoreError::new("validate", &self.path, detail))?;
-        self.document = candidate;
+        self.document = Arc::new(candidate);
+        if self.commit_observer.is_some() {
+            self.pending_delivery_rows.extend(changed);
+        }
         self.revision = next_revision();
         self.delivery_ack_pending = true;
         self.retry_delivery_acknowledgements()
@@ -1597,6 +1687,7 @@ impl TaskStore {
                 replace_file_atomically(temporary, destination)
             })?;
             self.delivery_ack_pending = false;
+            self.publish_commit(&[], &[]);
         }
         Ok(())
     }
@@ -1711,20 +1802,26 @@ impl TaskStore {
         index: usize,
         delegation: Delegation,
     ) -> Result<(), TaskStoreError> {
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         candidate.delegations[index] = delegation;
-        self.commit_candidate(candidate)
+        self.commit_candidate(candidate, &[], &[index])
     }
 
-    fn commit_candidate(&mut self, candidate: TaskStoreDocument) -> Result<(), TaskStoreError> {
+    fn commit_candidate(
+        &mut self,
+        candidate: TaskStoreDocument,
+        tasks: &[usize],
+        delegations: &[usize],
+    ) -> Result<(), TaskStoreError> {
         validate_document(&candidate)
             .map_err(|detail| TaskStoreError::new("validate", &self.path, detail))?;
         self.write_document_with(&candidate, |temporary, destination| {
             replace_file_atomically(temporary, destination)
         })?;
-        self.document = candidate;
+        self.document = Arc::new(candidate);
         self.revision = next_revision();
         self.delivery_ack_pending = false;
+        self.publish_commit(tasks, delegations);
         Ok(())
     }
 

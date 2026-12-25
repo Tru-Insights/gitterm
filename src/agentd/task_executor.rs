@@ -62,24 +62,36 @@ pub(super) type ActionRequest = (HostActionRequest, Option<TaskConversationFact>
 pub(super) struct LaunchInputs {
     root: PathBuf,
     home: PathBuf,
-    env: Vec<(String, String)>,
+    task_env: Vec<(String, String)>,
+    all_env: Vec<(String, String)>,
     notify: String,
+    task_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    browser_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl LaunchInputs {
     pub fn new(
         root: &Path,
         connection: &TaskMcpConnection,
         browser: &gitterm_browser::browser_mcp::BrowserMcpConnection,
+        task_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        browser_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, String> {
         let home = dirs::home_dir().ok_or("worker launch requires a home directory")?;
-        let mut env: Vec<_> = connection.terminal_environment(None).into();
-        env.extend(browser.terminal_environment(None));
+        let task_env: Vec<_> = connection.terminal_environment(None).into();
+        let mut all_env = task_env.clone();
+        all_env.extend(browser.terminal_environment(None));
         Ok(Self {
             root: root.into(),
             home,
-            env,
+            task_env,
+            all_env,
             notify: connection.notify_endpoint(),
+            task_ready,
+            browser_ready,
         })
+    }
+    fn workers_available(&self) -> bool {
+        self.task_ready.load(std::sync::atomic::Ordering::Acquire)
     }
     fn settings(&self) -> Result<DesktopSettings, String> {
         read_settings(&self.root)
@@ -93,7 +105,14 @@ impl LaunchInputs {
     ) -> LaunchContext<'a> {
         LaunchContext {
             settings,
-            env: &self.env,
+            env: if self
+                .browser_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                &self.all_env
+            } else {
+                &self.task_env
+            },
             notify_endpoint: &self.notify,
             home: &self.home,
             caller,
@@ -285,6 +304,18 @@ pub(super) async fn dispatch(
     inputs: &LaunchInputs,
     runs: &mut Runs,
 ) {
+    if !inputs.workers_available()
+        && matches!(
+            envelope.operation,
+            gitterm_core::task_mcp::TaskControlOperation::LaunchSession(_)
+                | gitterm_core::task_mcp::TaskControlOperation::DelegateTask(_)
+        )
+    {
+        envelope
+            .reply
+            .send(Err("Worker launch requires the agent task MCP".into()));
+        return;
+    }
     let caller_uid = envelope.caller.clone();
     let label = classify_operation(&envelope.operation).label;
     let worker = envelope.caller.as_deref().and_then(|uid| {
@@ -340,8 +371,8 @@ pub(super) async fn chat_state(exec: &mut AgentExecutor, state: ChatState) {
         exec.workers.plan_limits.observe_claude_rate_limit(&reading);
     }
     if state.turn_ended {
-        let result = read_settings(exec.host.services().state_root())
-            .map(|settings| settings.delegations.auto_tell);
+        let result =
+            read_settings(exec.host.desktop_root()).map(|settings| settings.delegations.auto_tell);
         match result {
             Ok(auto_tell) => report(exec.chat_turn_ended(&state.session_uid, auto_tell).await),
             Err(error) => report(Err(error)),
@@ -398,10 +429,12 @@ pub(super) async fn tick(exec: &mut AgentExecutor, inputs: &LaunchInputs, runs: 
     match inputs.settings() {
         Ok(settings) => {
             close_final(exec, settings.delegations.auto_tell).await;
-            report(
-                exec.promote_worker_queue(&inputs.context(&settings, None, runs.jobs.len()))
-                    .await,
-            );
+            if inputs.workers_available() {
+                report(
+                    exec.promote_worker_queue(&inputs.context(&settings, None, runs.jobs.len()))
+                        .await,
+                );
+            }
         }
         Err(error) => report(Err(error)),
     }
@@ -427,6 +460,9 @@ pub(super) async fn action(
             return Err("Worktree actions require the background runner".into())
         }
         Action::ResumeTaskWorker(action) => {
+            if !inputs.workers_available() {
+                return Err("Worker launch requires the agent task MCP".into());
+            }
             let settings = inputs.settings()?;
             let resumed = exec
                 .resume_worker(
@@ -483,6 +519,9 @@ pub(super) async fn action(
             dismissal.saved?;
         }
         Action::LaunchFromUi(action) => {
+            if !inputs.workers_available() {
+                return Err("Worker launch requires the agent task MCP".into());
+            }
             let settings = inputs.settings()?;
             return exec
                 .launch_worker(
@@ -567,4 +606,31 @@ pub(super) async fn action(
         }
     }
     Ok(ActionResult::Ready(json!({"ok":true})))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn stage6_auto_tell_reads_host_settings() {
+    let desktop = tempfile::tempdir().unwrap();
+    let mut stored = DesktopSettings::default();
+    stored.pr_watch.auto_tell = false;
+    stored.delegations.auto_tell = true;
+    std::fs::write(
+        desktop.path().join("settings.json"),
+        serde_json::to_vec(&stored).unwrap(),
+    )
+    .unwrap();
+    stored.pr_watch.auto_tell = true;
+    stored.delegations.auto_tell = false;
+    gitterm_core::host_view::publish(
+        desktop.path(),
+        gitterm_core::host_view::HostView {
+            settings: std::sync::Arc::new(stored),
+            guidelines: Default::default(),
+            profiles: None,
+        },
+    );
+    let settings = read_settings(desktop.path()).unwrap();
+    assert!(settings.pr_watch.auto_tell);
+    assert!(!settings.delegations.auto_tell);
 }

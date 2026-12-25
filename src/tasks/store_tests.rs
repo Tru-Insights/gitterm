@@ -82,7 +82,7 @@ fn failed_atomic_replace_keeps_the_prior_valid_file() {
     let mut store = TaskStore::load(&path).unwrap();
     store.insert(sample_task("task-1")).unwrap();
     let before = fs::read(&path).unwrap();
-    let mut candidate = store.document.clone();
+    let mut candidate = store.document.as_ref().clone();
     candidate.tasks[0].title = "Replacement title".to_string();
     let error = store
         .write_document_with(&candidate, |_temporary, _destination| {

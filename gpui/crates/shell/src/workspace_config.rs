@@ -1212,19 +1212,184 @@ pub(crate) fn live_desktop_store(
     gitterm_core::desktop_store::DesktopStore::with_lock(lock).map_err(anyhow::Error::msg)
 }
 
-/// Iced builds its index from harness transcripts, independently of its config
-/// override. Only the facts directory comes from the resolved Iced catalog.
-/// Both core operations are read-only; catch-up/backfill writers are never run.
-pub(crate) fn read_iced_chat_index(
-    config: &Path,
-    home: &Path,
-) -> Vec<gitterm_core::chats::ChatIndexEntry> {
-    let mut entries = crate::data::read_local_chat_index(home);
-    gitterm_core::chat_facts::attach_facts(
-        &mut entries,
-        &gitterm_core::chat_facts::facts_dir(config),
-    );
-    entries
+pub(crate) struct SavedChatFact {
+    pub facts: gitterm_core::chat_facts::ChatFacts,
+    pub path: std::path::PathBuf,
+    pub modified: std::time::SystemTime,
+}
+
+pub(crate) const PREVIEW_AGENT_UNAVAILABLE: &str = "Not available in Preview without the agent";
+
+pub(crate) enum ChatFactsSource {
+    Agent(Result<std::sync::Arc<dyn crate::local_agent::LocalAgentLink>, String>),
+    Preview,
+}
+
+#[cfg(test)]
+impl ChatFactsSource {
+    pub(crate) fn fixture(root: &Path) -> Self {
+        Self::Agent(Ok(std::sync::Arc::new(FixtureChatFacts(root.to_owned()))))
+    }
+}
+
+#[cfg(test)]
+struct FixtureChatFacts(PathBuf);
+
+#[cfg(test)]
+impl crate::local_agent::LocalAgentLink for FixtureChatFacts {
+    fn connect(
+        &self,
+        _: gitterm_core::remote::task_host_link::Hello,
+    ) -> Result<crate::local_agent::Connection, String> {
+        Err("Fixture only supports saved chat facts".into())
+    }
+
+    fn list_chat_facts(
+        &self,
+        ids: Vec<gitterm_core::remote::client::ChatFactId>,
+    ) -> Result<Vec<gitterm_core::remote::client::ChatFact>, String> {
+        use gitterm_core::{chat_facts, chats::ChatBackend, remote::client::ChatFact};
+        let dir = chat_facts::facts_dir(&self.0);
+        let mut rows = Vec::new();
+        for id in ids {
+            let backend =
+                ChatBackend::from_label(&id.provider).ok_or("Unknown fixture provider")?;
+            let path = chat_facts::facts_path(&dir, backend, &id.conversation_id)
+                .map_err(|error| error.to_string())?;
+            let Some(facts) = chat_facts::load_facts(&path).map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
+            let modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .map(chrono::DateTime::<chrono::Utc>::from);
+            rows.push(ChatFact {
+                chat_id: Some(id),
+                facts_json: serde_json::to_string(&facts).map_err(|error| error.to_string())?,
+                path: path.to_string_lossy().into_owned(),
+                modified_seconds: modified.map(|time| time.timestamp()),
+                modified_nanos: modified.map_or(0, |time| time.timestamp_subsec_nanos()),
+            });
+        }
+        Ok(rows)
+    }
+}
+
+impl ChatFactsSource {
+    pub fn resolve(cx: &gpui::App) -> Self {
+        if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() {
+            return Self::Agent(live.link());
+        }
+        if crate::chat::policy::is_live(cx) {
+            return Self::Agent(Err("Agent chat facts unavailable".into()));
+        }
+        Self::Preview
+    }
+
+    pub fn read(
+        &self,
+        ids: impl IntoIterator<Item = (gitterm_core::chats::ChatBackend, String)>,
+    ) -> Result<
+        std::collections::HashMap<(gitterm_core::chats::ChatBackend, String), SavedChatFact>,
+        String,
+    > {
+        use gitterm_core::{chat_facts, chats::ChatBackend, remote::client::ChatFactId};
+        use std::time::SystemTime;
+        let Self::Agent(link) = self else {
+            return Ok(Default::default());
+        };
+        let mut result = std::collections::HashMap::new();
+        let ids: std::collections::HashSet<_> = ids
+            .into_iter()
+            .filter(|(backend, id)| chat_facts::facts_path(Path::new(""), *backend, id).is_ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(result);
+        }
+        let rows = link.as_ref().map_err(Clone::clone)?.list_chat_facts(
+            ids.into_iter()
+                .map(|(backend, conversation_id)| ChatFactId {
+                    provider: backend.label().into(),
+                    conversation_id,
+                })
+                .collect(),
+        )?;
+        for row in rows {
+            let id = row.chat_id.ok_or("Agent facts omitted the chat ID")?;
+            let backend = ChatBackend::from_label(&id.provider)
+                .ok_or_else(|| format!("Unknown agent facts provider {}", id.provider))?;
+            let facts = serde_json::from_str(&row.facts_json).map_err(|error| {
+                format!("Read agent chat facts for {}: {error}", id.conversation_id)
+            })?;
+            result.insert(
+                (backend, id.conversation_id),
+                SavedChatFact {
+                    facts,
+                    path: row.path.into(),
+                    modified: row
+                        .modified_seconds
+                        .and_then(|seconds| {
+                            chrono::DateTime::from_timestamp(seconds, row.modified_nanos)
+                        })
+                        .map_or(SystemTime::UNIX_EPOCH, SystemTime::from),
+                },
+            );
+        }
+        Ok(result)
+    }
+
+    pub fn attach(
+        &self,
+        entries: &mut [gitterm_core::chats::ChatIndexEntry],
+    ) -> Result<(), String> {
+        let mut facts = self.read(
+            entries
+                .iter()
+                .map(|entry| (entry.backend, entry.id.clone())),
+        )?;
+        for entry in entries {
+            entry.facts = facts
+                .remove(&(entry.backend, entry.id.clone()))
+                .map(|row| row.facts);
+        }
+        Ok(())
+    }
+
+    pub fn read_tree(
+        &self,
+        roots: impl IntoIterator<Item = String>,
+    ) -> Result<
+        std::collections::HashMap<(gitterm_core::chats::ChatBackend, String), SavedChatFact>,
+        String,
+    > {
+        use gitterm_core::chats::ChatBackend;
+        let mut result = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut pending: Vec<_> = roots.into_iter().collect();
+        while !pending.is_empty() {
+            let ids = std::mem::take(&mut pending);
+            let rows = self.read(
+                ids.into_iter()
+                    .filter(|id| seen.insert(id.clone()))
+                    .flat_map(|id| {
+                        ChatBackend::ALL
+                            .into_iter()
+                            .map(move |backend| (backend, id.clone()))
+                    }),
+            )?;
+            for row in rows.values() {
+                pending.extend(
+                    row.facts
+                        .children
+                        .iter()
+                        .map(|child| child.session_id.clone()),
+                );
+            }
+            result.extend(rows);
+        }
+        Ok(result)
+    }
 }
 
 // Keep host-owned usage data opaque while parsing the shared settings schema.

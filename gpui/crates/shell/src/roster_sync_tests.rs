@@ -7,7 +7,6 @@ use std::cell::Cell;
 thread_local! {
     pub(super) static INPUT_CLONES: Cell<usize> = const { Cell::new(0) };
     pub(super) static PR_PARSES: Cell<usize> = const { Cell::new(0) };
-    pub(super) static PR_REFRESHES: Cell<usize> = const { Cell::new(0) };
     pub(super) static FACTS_APPLIED_WHILE_DIRTY: Cell<usize> = const { Cell::new(0) };
     pub(super) static FACTS_READS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SYNCS: Cell<usize> = const { Cell::new(0) };
@@ -185,7 +184,6 @@ pub(super) fn live_scale_fixture(
 }
 
 #[gpui::test]
-#[ignore = "wall clock measurement for release builds"]
 fn roster_sync_release_timing(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, shell, _, cx) = live_scale_fixture(cx);
@@ -198,7 +196,7 @@ fn roster_sync_release_timing(cx: &mut TestAppContext) {
             shell.sync_rosters(cx);
         }
         let ms = start.elapsed().as_secs_f64() * 1_000. / SYNCS_TO_TIME as f64;
-        eprintln!("TRU-303 release: {ms:.3} ms per sync ({SYNCS_TO_TIME} syncs)");
+        eprintln!("TRU-303 roster: {ms:.3} ms per sync ({SYNCS_TO_TIME} syncs)");
         assert_eq!(counts(), (before.0 + SYNCS_TO_TIME, before.1, before.2));
     });
 }

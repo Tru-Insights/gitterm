@@ -72,13 +72,8 @@ fn tru274_row58_restores_queued_launches_oldest_first_and_fails_missing_presets(
         saved.get("unsupported").unwrap().last_error.as_deref(),
         Some("Queued task has no supported terminal preset; select an agent to restart it")
     );
-    owner.update(cx, |owner, cx| owner.live_worker_tick(cx));
-    assert!(!fake.file("ready", 1).exists());
     fresh_limits(&fixture, false);
-    owner.update(cx, |owner, cx| {
-        owner.test_reset_plan_limits(&fixture.iced);
-        owner.live_worker_tick(cx);
-    });
+    owner.update(cx, |owner, cx| owner.live_worker_tick(cx));
     wait_until(cx, |_| fake.file("ready", 1).exists());
     owner.update(cx, |owner, cx| owner.quit(cx));
 }
@@ -309,111 +304,22 @@ fn tru274_row70_stable_prompt_reports_at_60_seconds_once(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn tru274_row68_held_runs_ignore_ticks_and_start_on_request_completion_dismissal(
-    cx: &mut TestAppContext,
-) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    if child("tru274_row68_held_runs_ignore_ticks_and_start_on_request_completion_dismissal") {
-        return;
-    }
-    let d = LiveDelivery::new(cx);
-    d.owner
-        .update(cx, |owner, _| owner.pause_live_worker_tick());
-    d.owner
-        .read_with(cx, |owner, _| owner.claude_mcp_servers(&d.parent));
-    std::fs::write(
-        d.fixture.iced.join("settings.json"),
-        serde_json::to_vec(&json!({"review":{"max_concurrent_reviews":1}})).unwrap(),
-    )
-    .unwrap();
-    let consult = |cx: &mut TestAppContext| {
-        dispatch_as(cx, &d.sender, TaskControlOperation::RequestConsult(req(json!({"brief":"Placeholder question", "checkout":d.git.repo, "model":"placeholder"}))), Some(&d.parent)).unwrap()["delegation_id"].as_str().unwrap().to_string()
-    };
-    let limits = |held, cx: &mut TestAppContext| {
-        fresh_limits(&d.fixture, held);
-        d.owner
-            .update(cx, |owner, _| owner.test_reset_plan_limits(&d.fixture.iced));
-    };
-    let ticks = |cx: &mut TestAppContext| {
-        for _ in 0..3 {
-            d.owner.update(cx, |owner, cx| owner.live_worker_tick(cx));
-            settle(cx);
-        }
-    };
-    limits(true, cx);
-    let held = consult(cx);
-    assert_eq!(d.record(&held, cx).status, DelegationStatus::Requested);
-    limits(false, cx);
-    ticks(cx);
-    assert_eq!(
-        d.record(&held, cx).status,
-        DelegationStatus::Requested,
-        "cleared limits never start paid runs on ticks"
-    );
-    // A new request admits the old request as well as the new one.
-    let requested = consult(cx);
-    wait_until(cx, |cx| {
-        d.record(&held, cx).status.is_final() && d.record(&requested, cx).status.is_final()
-    });
-    // Hold one fake process so completion is a separately observed event.
-    let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin/codex");
-    let gate = d._fake.trace.path().join("hold-exec");
-    let script = std::fs::read_to_string(&bin).unwrap().replace(
-        "  cat >",
-        &format!(
-            "  while [ -f '{}' ]; do /bin/sleep 0.02; done\n  cat >",
-            gate.display()
-        ),
-    );
-    std::fs::write(&bin, script).unwrap();
-    std::fs::write(&gate, "placeholder").unwrap();
-    let running = consult(cx);
-    wait_until(cx, |_| d._fake.file("ready", 3).exists());
-    limits(true, cx);
-    let completion = consult(cx);
-    limits(false, cx);
-    ticks(cx);
-    assert_eq!(
-        d.record(&completion, cx).status,
-        DelegationStatus::Requested
-    );
-    std::fs::remove_file(&gate).unwrap();
-    wait_until(cx, |cx| {
-        d.record(&running, cx).status.is_final() && d.record(&completion, cx).status.is_final()
-    });
-    limits(true, cx);
-    let dismissed_trigger = consult(cx);
-    let dismissed = consult(cx);
-    limits(false, cx);
-    ticks(cx);
-    assert_eq!(
-        d.record(&dismissed_trigger, cx).status,
-        DelegationStatus::Requested
-    );
-    d.action(
-        CardAction::Dismiss(gitterm_gpui_chat::interactions::DismissRequest {
-            id: dismissed,
-            label: "Cancel".into(),
-            active: true,
-        }),
-        cx,
-    );
-    wait_until(cx, |cx| d.record(&dismissed_trigger, cx).status.is_final());
-    d.stop(cx);
-}
-
-#[gpui::test]
 fn tru274_w2_row72_run_results_light_background_parent(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     if child("tru274_w2_row72_run_results_light_background_parent") {
         return;
     }
-    let d = LiveDelivery::new(cx);
-    d.chats.owner.update(cx, |owner, _| {
+    cx.background_executor.allow_parking();
+    let _fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    let (chats, parent) = open_live_caller(&fixture, &git, cx);
+    let (owner, sender) = start(&fixture, cx);
+    let pane = chats.owner.read_with(cx, |owner, _| owner.chats[&parent].clone());
+    chats.owner.update(cx, |owner, _| {
         owner.notifications = Some(crate::notifications::Notifications::new(Instant::now()));
     });
-    d.owner
-        .read_with(cx, |owner, _| owner.claude_mcp_servers(&d.parent));
+    owner
+        .read_with(cx, |owner, _| owner.claude_mcp_servers(&parent));
     for failed in [false, true] {
         if failed {
             let bin = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/bin/codex");
@@ -422,16 +328,16 @@ fn tru274_w2_row72_run_results_light_background_parent(cx: &mut TestAppContext) 
         for review in [false, true] {
             let op = if review {
                 TaskControlOperation::RequestReview(req(
-                    json!({"target":"uncommitted","checkout":d.git.repo,"model":"placeholder"}),
+                    json!({"target":"uncommitted","checkout":git.repo,"model":"placeholder"}),
                 ))
             } else {
                 TaskControlOperation::RequestConsult(req(
-                    json!({"brief":"Placeholder question","checkout":d.git.repo,"model":"placeholder"}),
+                    json!({"brief":"Placeholder question","checkout":git.repo,"model":"placeholder"}),
                 ))
             };
-            let result = dispatch_as(cx, &d.sender, op, Some(&d.parent)).unwrap();
+            let result = dispatch_as(cx, &sender, op, Some(&parent)).unwrap();
             let id = result["delegation_id"].as_str().unwrap();
-            wait_until(cx, |cx| d.record(id, cx).status.is_final());
+            wait_until(cx, |cx| owner.read_with(cx, |owner, _| owner.host().store().as_ref().unwrap().delegation(id).unwrap().status.is_final()));
             settle(cx);
             let kind = if review {
                 gitterm_core::tasks::DelegationKind::Review
@@ -444,23 +350,23 @@ fn tru274_w2_row72_run_results_light_background_parent(cx: &mut TestAppContext) 
                 gitterm_core::attention::AttentionReason::DelegationReady(kind)
             };
             assert_eq!(
-                d.pane(cx)
+                pane
                     .read_with(cx, |p, _| p.notification_attention.test_reason()),
                 Some(expected)
             );
             assert!(
-                TaskStore::load(d.fixture.source())
+                TaskStore::load(fixture.source())
                     .unwrap()
                     .delegation(id)
                     .unwrap()
                     .status
                     .is_final()
             );
-            d.pane(cx)
+            pane
                 .update(cx, |p, _| p.notification_attention.visit());
         }
     }
-    d.stop(cx);
+    owner.update(cx, |owner, _| owner.shutdown());
 }
 
 #[gpui::test]

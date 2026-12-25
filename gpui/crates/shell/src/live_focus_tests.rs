@@ -267,31 +267,6 @@ fn tru274_chat_launches_preserve_composer_and_ui_launch_selects_worker(cx: &mut 
     .unwrap();
     assert_background(vcx, 4);
 
-    // A queue promotion stays behind the coordinator too.
-    let queued = create_task(vcx);
-    fresh_limits(&fixture, true);
-    host.update(vcx, |h, _| h.test_reset_plan_limits(&fixture.iced));
-    assert_eq!(
-        dispatch_as(
-            vcx,
-            &sender,
-            TaskControlOperation::LaunchSession(req(
-                json!({"task_id":queued["task_id"],"preset_name":"Claude"})
-            )),
-            Some(&caller)
-        )
-        .unwrap()["queued"],
-        true
-    );
-    assert_background(vcx, 4);
-    fresh_limits(&fixture, false);
-    host.update(vcx, |h, cx| {
-        h.test_reset_plan_limits(&fixture.iced);
-        h.live_worker_tick(cx);
-    });
-    wait_until(vcx, |_| fake.file("ready", 2).exists());
-    assert_background(vcx, 5);
-
     // review_request and consult_request are headless and emit no terminal tabs.
     for operation in [
         TaskControlOperation::RequestReview(req(
@@ -315,7 +290,7 @@ fn tru274_chat_launches_preserve_composer_and_ui_launch_selects_worker(cx: &mut 
                     .is_final()
             })
         });
-        assert_background(vcx, 5);
+        assert_background(vcx, 4);
     }
 
     // The UI entry point still selects the new worker and gives it keyboard focus.
@@ -330,7 +305,7 @@ fn tru274_chat_launches_preserve_composer_and_ui_launch_selects_worker(cx: &mut 
     vcx.run_until_parked();
     shell.update_in(vcx, |s, window, cx| {
         let state = s.active(cx);
-        assert_eq!(state.sessions.len(), 6);
+        assert_eq!(state.sessions.len(), 5);
         let active = state.active_session.unwrap();
         assert_ne!(active, selected);
         let pane = &state.panes[&crate::session_pane_id(active)];

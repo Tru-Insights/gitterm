@@ -9,13 +9,6 @@ use crate::{
 use gitterm_browser::browser_control::{
     BrowserCaptureMode, BrowserEvidence, BrowserState, BrowserStatus, BrowserTelemetrySnapshot,
 };
-#[cfg(test)]
-use gitterm_browser::{
-    browser_control::{BrowserControlService, BrowserLaunchOptions},
-    browser_engine::BrowserEngine,
-};
-#[cfg(test)]
-use gitterm_core::preview::service::{BrowserAccess, ServiceContext};
 use gpui::{
     App, Context, FocusHandle, Image, ImageFormat, Window, div, img, prelude::*, px, rgb, rgba,
 };
@@ -23,71 +16,10 @@ use gpui_component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
 };
-#[cfg(test)]
-use std::collections::HashSet;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct LocalHost {
-    pub browser: BrowserControlService,
-    pub engine: BrowserEngine,
-    pub runtime: tokio::runtime::Handle,
-    pub services: Arc<ServiceContext>,
-    pub admission: gitterm_browser::browser_mcp::BrowserUiAdmission,
-}
-#[cfg(test)]
-impl LocalHost {
-    async fn action(&self, action: BrowserAction) -> Result<Option<BrowserStatus>, String> {
-        self.admission.run(self.perform_action(action)).await
-    }
-
-    async fn perform_action(&self, action: BrowserAction) -> Result<Option<BrowserStatus>, String> {
-        let (tool, access) = match action {
-            BrowserAction::Open => ("browser_open", BrowserAccess::Launch),
-            BrowserAction::Focus => ("browser_target_focus", BrowserAccess::Interact),
-            BrowserAction::Disconnect => ("browser_disconnect", BrowserAccess::Interact),
-            BrowserAction::Evidence => return Ok(None),
-        };
-        self.services
-            .browser(tool, access)
-            .map_err(|e| e.notice().to_string())?;
-        match action {
-            BrowserAction::Open => self
-                .browser
-                .launch(BrowserLaunchOptions::default())
-                .await
-                .map(Some)
-                .map_err(|e| format!("could not open managed browser: {e}")),
-            BrowserAction::Focus => self
-                .browser
-                .focus()
-                .await
-                .map(|_| None)
-                .map_err(|e| format!("could not focus managed browser: {e}")),
-            BrowserAction::Disconnect => {
-                tokio::time::timeout(Duration::from_secs(8), self.browser.disconnect())
-                    .await
-                    .map_err(|_| {
-                        "could not disconnect managed browser: operation timed out after 8 seconds"
-                            .to_string()
-                    })?
-                    .map_err(|e| format!("could not disconnect managed browser: {e}"))?;
-                self.browser
-                    .status()
-                    .await
-                    .map(Some)
-                    .map_err(|e| format!("could not refresh managed browser status: {e}"))
-            }
-            BrowserAction::Evidence => unreachable!(),
-        }
-    }
-}
 
 #[derive(Clone)]
 pub(crate) enum Host {
-    #[cfg(test)]
-    Local(LocalHost),
     Agent {
         link: Arc<dyn crate::local_agent::LocalAgentLink>,
         runtime: tokio::runtime::Handle,
@@ -99,15 +31,11 @@ pub(crate) enum Host {
 impl Host {
     fn generation(&self) -> u64 {
         match self {
-            #[cfg(test)]
-            Self::Local(_) => 0,
             Self::Agent { generation, .. } => *generation,
         }
     }
     fn runtime(&self) -> tokio::runtime::Handle {
         match self {
-            #[cfg(test)]
-            Self::Local(host) => host.runtime.clone(),
             Self::Agent { runtime, .. } => runtime.clone(),
         }
     }
@@ -116,8 +44,6 @@ impl Host {
         request: gitterm_browser::browser_mcp::BrowserUiRequest,
     ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
         let link = match self {
-            #[cfg(test)]
-            Self::Local(_) => unreachable!(),
             Self::Agent { link, .. } => link.clone(),
         };
         tokio::task::spawn_blocking(move || link.browser_ui(request))
@@ -125,10 +51,6 @@ impl Host {
             .map_err(|e| format!("Browser UI worker: {e}"))?
     }
     async fn action(&self, action: BrowserAction) -> Result<Option<BrowserStatus>, String> {
-        #[cfg(test)]
-        if let Self::Local(host) = self {
-            return host.action(action).await;
-        }
         use gitterm_browser::browser_mcp::BrowserUiRequest as R;
         let request = match action {
             BrowserAction::Open => R::Open,
@@ -151,38 +73,7 @@ impl Host {
         ),
         String,
     > {
-        #[cfg(test)]
-        if let Self::Local(host) = self {
-            return host
-                .admission
-                .run(async {
-                    let sync = if _previous != labels {
-                        let released: HashSet<_> = _previous
-                            .keys()
-                            .filter(|key| !labels.contains_key(*key))
-                            .cloned()
-                            .collect();
-                        async {
-                            host.engine.release_owners(&released).await?;
-                            host.browser.set_owner_labels(labels.clone()).await
-                        }
-                        .await
-                        .map_err(|e| format!("could not sync browser target owners: {e}"))
-                    } else {
-                        Ok(())
-                    };
-                    let status = host
-                        .browser
-                        .status()
-                        .await
-                        .map_err(|e| format!("could not refresh managed browser status: {e}"));
-                    Ok((sync, labels, status, host.browser.telemetry().await))
-                })
-                .await;
-        }
         let (callers, link_generation) = match self {
-            #[cfg(test)]
-            Self::Local(_) => unreachable!(),
             Self::Agent {
                 callers,
                 link_generation,
@@ -220,9 +111,9 @@ pub(crate) struct State {
     pub evidence_open: bool,
     focus: FocusHandle,
     return_focus: Option<FocusHandle>,
-    _telemetry: Option<gpui::Task<()>>,
 }
 impl State {
+    #[cfg(test)]
     pub(crate) fn server_stopped(&mut self, error: String) {
         self.available = false;
         self.status = None;
@@ -245,7 +136,6 @@ impl State {
             evidence_open: false,
             focus: cx.focus_handle(),
             return_focus: None,
-            _telemetry: None,
         }
     }
     fn source(&mut self, generation: u64) {
@@ -380,27 +270,11 @@ fn host(cx: &App) -> Option<Host> {
     cx.try_global::<GpuiTaskHost>()?.0.read(cx).browser_host()
 }
 
-/// Called before every local terminal launch, with that pane's fresh identity.
-/// Provider command rewriting uses Iced's helper; bearer stays in the env.
-pub(crate) fn terminal_environment(
-    launch: &mut gitterm_terminal::TerminalLaunch,
-    caller: &str,
-    cx: &App,
-) {
+/// Apply the Live shell integration before handing the launch to the local agent.
+pub(crate) fn terminal_environment(launch: &mut gitterm_terminal::TerminalLaunch, cx: &App) {
     let Some(host) = cx.try_global::<GpuiTaskHost>() else {
         return;
     };
-    let env = host.0.read(cx).browser_environment(caller);
-    if let Some((_, endpoint)) = env
-        .iter()
-        .find(|(k, _)| k == gitterm_browser::browser_mcp::BROWSER_MCP_URL_ENV)
-        && let Some(command) = &mut launch.startup_command
-    {
-        *command = gitterm_browser::browser_mcp::configure_browser_command(command, endpoint);
-    }
-    launch
-        .env
-        .extend(env.into_iter().map(|(k, v)| (k, Some(v))));
     // Live's interactive CLI launches also need Iced's shell integration
     // (including the Codex wrapper), not just startup-command rewriting.
     let owner = host.0.read(cx);
@@ -479,29 +353,6 @@ impl Shell {
             .collect()
     }
     pub(crate) fn start_browser_poll(&mut self, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        if let Some(Host::Local(host)) = host(cx) {
-            let browser = host.browser;
-            let mut changes = browser.telemetry_changes();
-            self.browser._telemetry =
-                Some(cx.spawn(async move |shell: gpui::WeakEntity<Self>, cx| {
-                    while changes.changed().await.is_ok() {
-                        let telemetry = browser.telemetry().await;
-                        if shell
-                            .update(cx, |shell, cx| {
-                                if self::host(cx).is_none() {
-                                    return;
-                                }
-                                shell.browser.telemetry(telemetry);
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }));
-        }
         cx.spawn(async move |shell: gpui::WeakEntity<Self>, cx| {
             loop {
                 let job = shell.update(cx, |shell, cx| {
@@ -886,17 +737,15 @@ mod tests {
             link_generation: "old-link".into(),
         };
         let mut replacement = old.clone();
-        if let Host::Agent {
+        let Host::Agent {
             link_generation,
             callers,
             generation,
             ..
-        } = &mut replacement
-        {
-            *link_generation = "new-link".into();
-            *callers = vec!["new-caller".into()];
-            *generation = 2;
-        }
+        } = &mut replacement;
+        *link_generation = "new-link".into();
+        *callers = vec!["new-caller".into()];
+        *generation = 2;
         // The old queued host is dispatched after its replacement is installed.
         assert!(
             replacement

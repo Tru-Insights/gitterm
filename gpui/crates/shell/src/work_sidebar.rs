@@ -356,6 +356,8 @@ pub struct WorkSidebar {
     previous_data: Option<crate::data::IcedWorkData>,
     pr_plans: HashMap<String, gitterm_core::merge_plan::MergePlan>,
     pr_accounts: BTreeMap<String, String>,
+    pr_revision: Option<u64>,
+    preview_service_notice: bool,
     issues: gitterm_core::issues::IssueTitlesFile,
     collapsed_issue_groups: Vec<gitterm_core::issues::IssueGroup>,
     loading: bool,
@@ -379,35 +381,10 @@ pub struct WorkSidebar {
     /// gh's active login, as Iced reads it with each PR poll (`gh api user`,
     /// core `prs::login_of`). A failed read keeps the last good value.
     active_login: Option<String>,
-    login_reading: bool,
-    /// The last read failure logged, so a repeating failure logs once.
-    login_error: Option<String>,
-    /// How the login is read; tests can never reach the real gh.
-    login_reader: LoginReader,
     refresh_running: bool,
     refresh_pending: std::sync::Arc<std::sync::Mutex<Option<PendingRefresh>>>,
     #[cfg(test)]
     refresh_probe: Option<std::sync::Arc<tests::RefreshProbe>>,
-}
-
-/// Reads gh's active login. Runs on a background thread.
-type LoginReader = std::sync::Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
-
-#[cfg(not(test))]
-fn default_login_reader() -> LoginReader {
-    std::sync::Arc::new(|| {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| format!("gh api user: {error}"))?
-            .block_on(gitterm_core::prs::login_of(None))
-    })
-}
-
-/// Tests never spawn a process; a test that needs a login sets its own reader.
-#[cfg(test)]
-fn default_login_reader() -> LoginReader {
-    std::sync::Arc::new(|| Err("login reader not set in tests".to_string()))
 }
 
 #[cfg(test)]
@@ -493,6 +470,8 @@ impl WorkSidebar {
             previous_data: None,
             pr_plans: HashMap::new(),
             pr_accounts: BTreeMap::new(),
+            pr_revision: None,
+            preview_service_notice: false,
             issues: Default::default(),
             collapsed_issue_groups: vec![],
             loading: false,
@@ -512,9 +491,6 @@ impl WorkSidebar {
             live_guard: None,
             confirm_focus: None,
             active_login: None,
-            login_reading: false,
-            login_error: None,
-            login_reader: default_login_reader(),
             refresh_running: false,
             refresh_pending: Default::default(),
             #[cfg(test)]
@@ -682,6 +658,9 @@ impl WorkSidebar {
                 self.load_refresh(false, cx);
             }
             return;
+        }
+        if visible && self.sync_live_prs(cx) {
+            cx.notify();
         }
         if visible && self.state.borrow().pane(self.workspace.id).is_none() {
             self.load(false, cx);
@@ -879,6 +858,11 @@ impl WorkSidebar {
         }
         let config = source.config.clone();
         let tasks = crate::data::TaskSource::resolve(&source.config, cx);
+        let facts_source = crate::workspace_config::ChatFactsSource::resolve(cx);
+        let facts_unavailable = matches!(
+            facts_source,
+            crate::workspace_config::ChatFactsSource::Preview
+        );
         let previous = self.previous_data.clone();
         let join_target = gitterm_core::workspace_config::WorkspaceTarget::of(&saved);
         let desktop = cx
@@ -938,16 +922,8 @@ impl WorkSidebar {
                 } else {
                     focus
                 };
-                let (plans, accounts) = if matches!(tasks, crate::data::TaskSource::Mirror(_)) {
-                    (Default::default(), Default::default())
-                } else {
-                    (
-                        gitterm_core::merge_plan::load_plans(&gitterm_core::merge_plan::plans_dir(
-                            &source.config,
-                        )),
-                        read_pr_accounts(&source.config),
-                    )
-                };
+                let plans: HashMap<String, gitterm_core::merge_plan::MergePlan> = HashMap::new();
+                let accounts: BTreeMap<String, String> = BTreeMap::new();
                 let result = crate::workspace_config::read_bound_row_from(
                     &source.config,
                     desktop_read.as_ref(),
@@ -963,6 +939,7 @@ impl WorkSidebar {
                         &saved,
                         focus.clone(),
                         previous.as_ref(),
+                        &facts_source,
                         |data| {
                             _ = sender.send((
                                 Ok(data.clone()),
@@ -1056,6 +1033,9 @@ impl WorkSidebar {
                             this.send_work_interest();
                             this.collapsed_issue_groups = data.collapsed_issue_groups;
                             this.error = None;
+                            this.preview_service_notice = this.workspace.local && facts_unavailable;
+                            this.pr_revision = None;
+                            this.sync_live_prs(cx);
                         }
                         Err(error) => {
                             let message = format!("Load Iced Work {}: {error:#}", config.display());
@@ -1077,64 +1057,10 @@ impl WorkSidebar {
                 if this.focus != requested_focus || this.catalog_generation != catalog_generation {
                     this.load(true, cx);
                 }
-                if this.needs_active_login() && cx.try_global::<crate::pr_live::LivePrs>().is_none()
-                {
-                    this.read_active_login(cx);
-                }
                 cx.notify();
             });
         })
         .detach();
-    }
-
-    /// Iced reads the login only inside a poll of PRs that no
-    /// `github_accounts` entry covers; those are the PRs that run as gh's
-    /// active account.
-    fn needs_active_login(&self) -> bool {
-        self.pull_requests.iter().any(|group| {
-            group.prs.iter().any(|pr| {
-                gitterm_core::prs::account_for(pr.key.owner(), &self.pr_accounts).is_none()
-            })
-        })
-    }
-
-    /// `gh api user` off the UI thread, once at a time.
-    fn read_active_login(&mut self, cx: &mut Context<Self>) {
-        if self.login_reading {
-            return;
-        }
-        self.login_reading = true;
-        let reader = self.login_reader.clone();
-        let read = cx.background_executor().spawn(async move { reader() });
-        cx.spawn(async move |view, cx| {
-            let result = read.await;
-            _ = view.update(cx, |this, cx| {
-                this.login_reading = false;
-                _ = this.apply_login_read(result);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Success sets the login; failure keeps the last one, as Iced's poll
-    /// only inserts on success, and logs a given message once.
-    fn apply_login_read(&mut self, result: Result<String, String>) -> bool {
-        match result {
-            Ok(login) => {
-                self.active_login = Some(login);
-                self.login_error = None;
-                false
-            }
-            Err(error) => {
-                let new = self.login_error.as_ref() != Some(&error);
-                if new {
-                    eprintln!("[pr-watch] gh's active account: not read: {error}");
-                    self.login_error = Some(error);
-                }
-                new
-            }
-        }
     }
 
     fn emit(&mut self, outcome: WorkSidebarOutcome, cx: &mut Context<Self>) {
@@ -1239,6 +1165,15 @@ impl WorkSidebar {
         let mut rows = vec![title];
         if let Some(error) = &self.error {
             rows.push(Row::text(error));
+        }
+        if self.preview_service_notice {
+            let mut row = Row::text(format!(
+                "Saved chat facts, pull requests and merge plans · {}",
+                crate::workspace_config::PREVIEW_AGENT_UNAVAILABLE
+            ));
+            row.quiet = true;
+            row.small = true;
+            rows.push(row);
         }
         if let Some(note) = self.notes_line() {
             let mut row = Row::text(note);
@@ -2201,16 +2136,9 @@ impl WorkSidebar {
             );
             return;
         };
-        let Some(store) = cx
-            .try_global::<crate::workspace_config::LiveWorkspaces>()
-            .cloned()
-        else {
-            self.notice("Live workspace persistence owner unavailable".into(), cx);
-            return;
-        };
         let work = cx
             .background_executor()
-            .spawn(async move { live.local_control(&store.0, control) });
+            .spawn(async move { live.local_control(control) });
         cx.spawn(async move |sidebar, cx| {
             let result = work.await;
             _ = sidebar.update(cx, |sidebar, cx| {
@@ -2459,13 +2387,13 @@ impl WorkSidebar {
                     return;
                 }
             };
-            let mut command = confirm.clone();
+            let command = confirm.clone();
             let key = command.key.clone();
             confirm.running = true;
             confirm.error = None;
             let job = cx
                 .background_executor()
-                .spawn(async move { live.confirm(&guard, &mut command) });
+                .spawn(async move { live.confirm(&guard, &command) });
             cx.spawn(async move |view, cx| {
                 let result = job.await;
                 _ = view.update(cx, |this, cx| {
@@ -2489,11 +2417,17 @@ impl WorkSidebar {
         self.notice(message, cx);
     }
 
-    fn sync_live_prs(&mut self, cx: &gpui::App) {
+    fn sync_live_prs(&mut self, cx: &gpui::App) -> bool {
         let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() else {
-            return;
+            return false;
         };
+        let revision = live.revision();
+        if self.pr_revision == Some(revision) {
+            return false;
+        }
+        self.pr_revision = Some(revision);
         live.read(|snapshot| {
+            let mut changed = false;
             let groups = self
                 .source
                 .as_ref()
@@ -2505,33 +2439,35 @@ impl WorkSidebar {
                 });
             if let Some(groups) = groups {
                 if self.pull_requests != *groups {
-                    self.pull_requests = groups.clone();
+                    self.pull_requests.clone_from(groups);
+                    changed = true;
                 }
-            } else if live.is_mirror() {
+            } else if !self.pull_requests.is_empty() {
                 self.pull_requests.clear();
-            }
-            for group in &mut self.pull_requests {
-                for pr in &mut group.prs {
-                    if let Some(watched) = snapshot.watch.prs.get(&pr.key.id())
-                        && pr != watched
-                    {
-                        *pr = watched.clone();
-                    }
-                }
+                changed = true;
             }
             if self.pr_plans != snapshot.plans {
-                self.pr_plans = snapshot.plans.clone();
+                self.pr_plans.clone_from(&snapshot.plans);
+                changed = true;
             }
             if self.pr_accounts != snapshot.accounts {
-                self.pr_accounts = snapshot.accounts.clone();
+                self.pr_accounts.clone_from(&snapshot.accounts);
+                changed = true;
             }
-            if let Some(login) = snapshot.logins.get(&None) {
+            if let Some(login) = snapshot.logins.get(&None)
+                && self.active_login.as_ref() != Some(login)
+            {
                 self.active_login = Some(login.clone());
+                changed = true;
             }
-            if let Some(error) = &snapshot.error {
+            if let Some(error) = &snapshot.error
+                && self.error.as_ref() != Some(error)
+            {
                 self.error = Some(error.clone());
+                changed = true;
             }
-        });
+            changed
+        })
     }
 
     fn review_pr(&mut self, key: gitterm_core::merge_plan::PrKey, cx: &mut Context<Self>) {
@@ -2918,13 +2854,6 @@ fn control_color(action: &Action, repo_row: bool, p: &crate::theme::Palette) -> 
 
 fn marker(expanded: bool) -> &'static str {
     if expanded { "▾" } else { "▸" }
-}
-
-fn read_pr_accounts(config: &std::path::Path) -> BTreeMap<String, String> {
-    crate::pr_live::read_accounts(config).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        BTreeMap::new()
-    })
 }
 
 impl EventEmitter<WorkSidebarOutcome> for WorkSidebar {}
@@ -3355,9 +3284,6 @@ mod pr_confirm_tests;
 #[cfg(test)]
 #[path = "work_sidebar_tests.rs"]
 pub(crate) mod tests;
-#[cfg(test)]
-#[path = "work_sidebar_login_tests.rs"]
-mod work_sidebar_login_tests;
 
 impl crate::Shell {
     fn repo_error(&self, error: String, cx: &mut Context<Self>) {

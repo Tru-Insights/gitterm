@@ -13,6 +13,8 @@ pub mod server;
 pub mod sessions;
 #[cfg(target_os = "macos")]
 pub mod stage4;
+#[cfg(target_os = "macos")]
+mod stage6;
 pub mod state_handoff;
 
 pub mod local_host;
@@ -25,6 +27,7 @@ pub mod worker_terminals;
 mod browser_host;
 mod keep_awake;
 mod mcp_credentials;
+mod pr_stream;
 mod pr_watch;
 pub mod task_host;
 

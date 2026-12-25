@@ -165,6 +165,7 @@ pub struct AgentSessionLaunch {
     pub cols: u16,
     pub rows: u16,
     pub adopt_codex_session_id: Option<String>,
+    pub local_browser: bool,
 }
 
 pub const MANAGED_TERMINAL_CAPABILITY: &str = "managed_terminal_uid";
@@ -231,6 +232,7 @@ pub fn agent_session_launch(
         cols: 120,
         rows: 32,
         adopt_codex_session_id: None,
+        local_browser: false,
     }
 }
 
@@ -402,6 +404,7 @@ mod tests {
                 cols: 120,
                 rows: 32,
                 adopt_codex_session_id: None,
+                local_browser: false,
             }
         );
         let claude = agent_session_launch(

@@ -28,6 +28,29 @@ impl Fixture {
 }
 #[tonic::async_trait]
 impl git_term_agent_server::GitTermAgent for Fixture {
+    type WatchPrsStream = tokio_stream::Empty<Result<WatchPrsEvent, Status>>;
+
+    async fn watch_prs(
+        &self,
+        _: Request<WatchPrsRequest>,
+    ) -> Result<Response<Self::WatchPrsStream>, Status> {
+        Err(Status::unimplemented("fixture predates PR deltas"))
+    }
+
+    async fn get_plan_limits(
+        &self,
+        _: Request<GetPlanLimitsRequest>,
+    ) -> Result<Response<GetPlanLimitsResponse>, Status> {
+        Err(Status::unimplemented("fixture predates plan limits"))
+    }
+
+    async fn list_chat_facts(
+        &self,
+        _: Request<ListChatFactsRequest>,
+    ) -> Result<Response<ListChatFactsResponse>, Status> {
+        Err(Status::unimplemented("fixture predates chat facts"))
+    }
+
     async fn browser_ui(
         &self,
         _: Request<BrowserUiRequest>,
@@ -114,6 +137,7 @@ impl git_term_agent_server::GitTermAgent for Fixture {
             task_host_error: String::new(),
             task_activity: self.task_activity,
             installation_id: String::new(),
+            subsystems: Vec::new(),
         }))
     }
     async fn list_dir(

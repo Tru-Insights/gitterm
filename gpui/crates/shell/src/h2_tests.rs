@@ -843,7 +843,7 @@ fn review_consult_shell_shortcuts_reject_in_preview_and_keep_the_draft(cx: &mut 
 }
 
 #[gpui::test]
-fn catalog_bar_renders_repos_folder_badge_plus_and_real_counts_read_only(cx: &mut TestAppContext) {
+fn preview_catalog_bar_shows_parked_counts_and_pr_state_unavailable(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = fixture_catalog(cx, true);
     cx.simulate_resize(size(px(1600.), px(800.)));
@@ -867,10 +867,17 @@ fn catalog_bar_renders_repos_folder_badge_plus_and_real_counts_read_only(cx: &mu
                 input.ready_news_count,
                 input.parked_count
             ),
-            (2, 2, 16)
+            (0, 0, 16)
         );
         assert_eq!(input.workspaces[0].attention().unwrap().count, 7);
-        assert!(input.workspaces[1].pr_news.is_some());
+        assert!(input.workspaces[1].pr_news.is_none());
+        assert!(
+            input
+                .facts_error
+                .unwrap()
+                .label
+                .contains(crate::workspace_config::PREVIEW_AGENT_UNAVAILABLE)
+        );
         assert_eq!(input.repo_machines.len(), 1);
         assert_eq!(input.repo_machines[0].name, "Fixture Mac");
     });
@@ -879,7 +886,6 @@ fn catalog_bar_renders_repos_folder_badge_plus_and_real_counts_read_only(cx: &mu
         "pstrip-workspace-1",
         "pstrip-new-work",
         "pstrip-all-workspaces",
-        "pstrip-ready",
         "pstrip-parked",
         "pstrip-terminal",
         "pstrip-browser",

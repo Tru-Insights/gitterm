@@ -878,7 +878,9 @@ fn agent_task_store_changes_invalidate_pr_inputs_without_watching_legacy_tasks()
     let store = agent.join("tasks.json");
     std::fs::write(&store, b"{}").unwrap();
     let inputs = Inputs::new(home);
-    inputs.register_task_store(&desktop, &store, false).unwrap();
+    inputs
+        .register_task_store(&desktop, Some(&store), false)
+        .unwrap();
 
     let workers = inputs.token(Domain::Workers).local;
     let discovery = inputs.token(Domain::Discovery).local;
