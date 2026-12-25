@@ -1,0 +1,167 @@
+// Loaded only into the headless GPUI audit child, never into the agent.
+// Record write-intent opens as well as namespace changes. An end-of-phase
+// directory diff would miss an unchanged rewrite, failed open or temp file.
+#include <dlfcn.h>
+#include <errno.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define INTERPOSE(replacement, original)                                      \
+    __attribute__((used, section("__DATA,__interpose")))                       \
+    static const struct { const void *new, *old; } hook_##replacement = {     \
+        (const void *)replacement, (const void *)original                     \
+    }
+
+static const char *const root_vars[] = {
+    "GITTERM_V6_CONFIG_DIR", "GITTERM_V6_AGENT_CONFIG_DIR", "GITTERM_GPUI_CONFIG_DIR"
+};
+
+__attribute__((constructor))
+static void ready(void) {
+    const char marker[] = "stage4-fs-ready\n";
+    (void)write(STDERR_FILENO, marker, sizeof(marker) - 1);
+}
+
+static void trace(const char *operation, int dir, const char *path) {
+    int saved = errno;
+    char absolute[PATH_MAX], parent[PATH_MAX];
+    if (path[0] != '/') {
+        if (dir == AT_FDCWD ? !getcwd(parent, sizeof(parent)) : fcntl(dir, F_GETPATH, parent) < 0)
+            goto done;
+        int count = snprintf(absolute, sizeof(absolute), "%s/%s", parent, path);
+        if (count < 0 || (size_t)count >= sizeof(absolute))
+            goto done;
+        path = absolute;
+    }
+    for (size_t root_index = 0; root_index < sizeof(root_vars) / sizeof(root_vars[0]); root_index++) {
+        const char *root = getenv(root_vars[root_index]);
+        if (!root)
+            continue;
+        size_t length = strlen(root);
+        if (strncmp(path, root, length) != 0 || (path[length] != '/' && path[length] != '\0'))
+            continue;
+        void *frames[24];
+        int count = backtrace(frames, sizeof(frames) / sizeof(frames[0]));
+        char record[8192];
+        int used = snprintf(record, sizeof(record), "stage4-fs\t%s\t%s\t", operation, path);
+        for (int i = 2; i < count && used < (int)sizeof(record) - 256; i++) {
+            Dl_info symbol;
+            if (dladdr(frames[i], &symbol)) {
+                const char *image = strrchr(symbol.dli_fname, '/');
+                size_t offset = (char *)frames[i] - (char *)symbol.dli_fbase;
+                used += snprintf(record + used, sizeof(record) - (size_t)used,
+                                 "%.80s+%zx %.95s; ", image ? image + 1 : symbol.dli_fname,
+                                 offset, symbol.dli_sname ? symbol.dli_sname : "?");
+            }
+        }
+        record[used++] = '\n';
+        if (write(STDERR_FILENO, record, (size_t)used) != used)
+            _exit(125);
+        break;
+    }
+done:
+    errno = saved;
+}
+
+static int write_open(int flags) {
+    return flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC);
+}
+
+#define OPEN(replace, original)                                               \
+    static int replace(const char *path, int flags, ...) {                     \
+        if (write_open(flags)) trace("open", AT_FDCWD, path);                 \
+        if (!(flags & O_CREAT)) return original(path, flags);                  \
+        va_list args;                                                         \
+        va_start(args, flags);                                                \
+        int mode = va_arg(args, int);                                         \
+        va_end(args);                                                         \
+        return original(path, flags, mode);                                   \
+    }                                                                         \
+    INTERPOSE(replace, original)
+
+#define OPENAT(replace, original)                                             \
+    static int replace(int dir, const char *path, int flags, ...) {            \
+        if (write_open(flags)) trace("open", dir, path);                      \
+        if (!(flags & O_CREAT)) return original(dir, path, flags);             \
+        va_list args;                                                         \
+        va_start(args, flags);                                                \
+        int mode = va_arg(args, int);                                         \
+        va_end(args);                                                         \
+        return original(dir, path, flags, mode);                              \
+    }                                                                         \
+    INTERPOSE(replace, original)
+
+OPEN(audit_open, open);
+OPENAT(audit_openat, openat);
+extern int open_nocancel(const char *, int, ...) __asm("_open$NOCANCEL");
+extern int openat_nocancel(int, const char *, int, ...) __asm("_openat$NOCANCEL");
+OPEN(audit_open_nocancel, open_nocancel);
+OPENAT(audit_openat_nocancel, openat_nocancel);
+
+static FILE *audit_fopen(const char *path, const char *mode) {
+    if (strpbrk(mode, "wa+")) trace("open", AT_FDCWD, path);
+    return fopen(path, mode);
+}
+INTERPOSE(audit_fopen, fopen);
+
+static int audit_rename(const char *src, const char *dst) {
+    trace("rename-from", AT_FDCWD, src);
+    trace("rename-to", AT_FDCWD, dst);
+    return rename(src, dst);
+}
+INTERPOSE(audit_rename, rename);
+
+static int audit_renameat(int from, const char *src, int to, const char *dst) {
+    trace("rename-from", from, src);
+    trace("rename-to", to, dst);
+    return renameat(from, src, to, dst);
+}
+INTERPOSE(audit_renameat, renameat);
+
+static int audit_unlink(const char *path) {
+    // A successful outbox removal after a replay is a deletion, not a write.
+    // Failed removals of absent paths carry no evidence of a mutation.
+    int result = unlink(path);
+    if (result == 0) trace("unlink", AT_FDCWD, path);
+    return result;
+}
+INTERPOSE(audit_unlink, unlink);
+
+static int audit_unlinkat(int dir, const char *path, int flags) {
+    int result = unlinkat(dir, path, flags);
+    if (result == 0) trace("unlink", dir, path);
+    return result;
+}
+INTERPOSE(audit_unlinkat, unlinkat);
+
+static int audit_truncate(const char *path, off_t length) {
+    trace("truncate", AT_FDCWD, path);
+    return truncate(path, length);
+}
+INTERPOSE(audit_truncate, truncate);
+
+static int audit_mkdir(const char *path, mode_t mode) {
+    int result = mkdir(path, mode);
+    if (result == 0) trace("mkdir", AT_FDCWD, path);
+    return result;
+}
+INTERPOSE(audit_mkdir, mkdir);
+
+static int audit_link(const char *src, const char *dst) {
+    trace("link-to", AT_FDCWD, dst);
+    return link(src, dst);
+}
+INTERPOSE(audit_link, link);
+
+static int audit_symlink(const char *target, const char *dst) {
+    trace("symlink-to", AT_FDCWD, dst);
+    return symlink(target, dst);
+}
+INTERPOSE(audit_symlink, symlink);

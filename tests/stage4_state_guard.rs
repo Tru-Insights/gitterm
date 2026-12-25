@@ -37,6 +37,14 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ),
     ("remember_live_source", "the live-source.json writer (I9)"),
     (
+        "settings::save_to",
+        "the historical settings writer (S2, S15)",
+    ),
+    (
+        "save_desktop_to_keeping",
+        "the historical settings writer (S2)",
+    ),
+    (
         "hold_source(",
         "the desktop .task-host.lock taken by the app (finding 4)",
     ),
@@ -73,11 +81,41 @@ const FORBIDDEN: &[(&str, &str)] = &[
 
 /// A function whose body holds one of these write calls and one of these
 /// file names writes that file itself.
-const WRITE_CALLS: [&str; 3] = ["fs::write", "write_atomically", "File::create"];
-const AGENT_FILES: [&str; 3] = ["settings.json", "layout-", "overview-focus.json"];
-/// The one sanctioned writer: the pre-D handover of the Live source, a
-/// no-op once the agent's floor names handoff D.
-const ALLOWED_WRITERS: [&str; 1] = ["remember_first_live_source"];
+const WRITE_CALLS: &[&str] = &[
+    "fs::write",
+    "write_atomically",
+    "replace_file_atomically",
+    "replace_layout(",
+    "File::create",
+    "OpenOptions::new",
+    "fs::rename",
+    "fs::remove_file",
+];
+const AGENT_FILES: &[&str] = &[
+    "settings.json",
+    "profiles.json",
+    "agent-guidelines.json",
+    "workspaces.json",
+    "local-workspaces.json",
+    "layout-",
+    "workspace-identities.json",
+    "overview-focus.json",
+    "live-activation.json",
+    "host-settings.json",
+    "host-settings.last-good.json",
+    "connections.json",
+    "stage4-floor.json",
+    "stage4-receipt-",
+    "stage4-presentation",
+    "presentation-seed",
+    "connection-credentials",
+    "review-marks",
+    "seed-claim.json",
+    "catalog-tabs.json",
+    "presentation-desktop.json",
+    "recovery-focus.json",
+    "presentation-outbox.json",
+];
 
 /// Production sources of the GPUI binary and every GPUI crate.
 fn gpui_sources() -> Vec<PathBuf> {
@@ -253,7 +291,7 @@ fn item_end(code: &str) -> Option<(usize, u8)> {
 }
 
 /// The production code of a file: comments blanked, and each
-/// `#[cfg(test)]` module, function or impl blanked (newlines kept).
+/// `#[cfg(test)]` module, function, impl or block blanked (newlines kept).
 fn production(text: &str) -> String {
     const MARK: &str = "#[cfg(test)]";
     let code = without_comments(text);
@@ -269,10 +307,13 @@ fn production(text: &str) -> String {
                 None => break,
             }
         }
-        let is_block = item
-            .split_whitespace()
-            .find(|word| !word.starts_with("pub") && !matches!(*word, "async" | "const" | "unsafe"))
-            .is_some_and(|word| matches!(word, "mod" | "fn") || word.starts_with("impl"));
+        let is_block = item.starts_with('{')
+            || item
+                .split_whitespace()
+                .find(|word| {
+                    !word.starts_with("pub") && !matches!(*word, "async" | "const" | "unsafe")
+                })
+                .is_some_and(|word| matches!(word, "mod" | "fn") || word.starts_with("impl"));
         let end = is_block
             .then(|| item_end(after))
             .flatten()
@@ -334,11 +375,17 @@ fn violations(path: &Path, code: &str) -> Vec<String> {
         }
     }
     for (name, line, body) in functions(code) {
-        if ALLOWED_WRITERS.contains(&name) || !WRITE_CALLS.iter().any(|call| body.contains(call)) {
+        if !WRITE_CALLS.iter().any(|call| body.contains(call)) {
             continue;
         }
         for file in AGENT_FILES {
-            if body.contains(file) {
+            if body.match_indices(file).any(|(at, _)| {
+                at == 0
+                    || !matches!(
+                        body.as_bytes()[at - 1],
+                        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'
+                    )
+            }) {
                 found.push(format!(
                     "{}:{line}: fn {name} writes {file}, which the agent holds",
                     path.display()
@@ -387,16 +434,20 @@ fn the_scan_catches_every_form_and_skips_comments_and_tests() {
         "fn a(r: &Path) { std::fs::write(r.join(\"settings.json\"), b\"{}\").unwrap(); }",
         "fn a(r: &Path, k: &str) {\n    let p = r.join(format!(\"layout-{k}.json\"));\n    write_atomically(&p, b\"{}\");\n}",
         "fn a(r: &Path) { std::fs::File::create(r.join(\"overview-focus.json\")).unwrap(); }",
+        "fn a(r: &Path) { gitterm_core::settings::save_to(r, &cfg).unwrap(); }",
+        "fn a(r: &Path) { std::fs::rename(tmp, r.join(\"live-activation.json\")).unwrap(); }",
+        "fn a(r: &Path) { OpenOptions::new().write(true).open(r.join(\"host-settings.json\")); }",
+        "fn remember_first_live_source(p: &Path) { write_atomically(p, b\"settings.json\"); }",
     ] {
         assert_eq!(caught(probe).len(), 1, "{probe}");
     }
     for clean in [
         "// s.edit_settings(|_| {});\nfn a() {}",
         "/* DesktopStore::open(r) { */ fn a() {}",
-        "fn remember_first_live_source(p: &Path) { write_atomically(p, b\"settings.json\"); }",
         "fn read(r: &Path) { std::fs::read(r.join(\"settings.json\")); }",
         "#[cfg(test)]\nmod tests {\n    fn a(s: &S) { s.edit_settings(|_| {}); }\n}",
         "#[cfg(test)]\npub(crate) fn reopened(r: &Path) {\n    std::fs::write(r.join(\"layout-1.json\"), b\"\").unwrap();\n}",
+        "fn a(r: &Path) {\n    let path = r.join(\"workspace-identities.json\");\n    #[cfg(test)]\n    { write_atomically(&path, b\"{}\"); }\n}",
         "#[cfg(test)]\n#[allow(dead_code, unused)]\nimpl S {\n    fn a(s: &S) { s.edit_settings(|_| {}); }\n}",
         // A brace in a comment does not end the test module early.
         "#[cfg(test)]\nmod tests {\n    // }\n    fn a(s: &S) { s.edit_settings(|_| {}); }\n}",
@@ -408,6 +459,50 @@ fn the_scan_catches_every_form_and_skips_comments_and_tests() {
         caught("enum T {\n    #[cfg(test)]\n    Fake(u8),\n}\nfn a(s: &S) { s.edit_settings(|_| {}); }")
             .len(),
         1
+    );
+}
+
+#[test]
+fn live_preference_and_outbox_writers_are_confined_to_their_boundaries() {
+    let shell = Path::new(env!("CARGO_MANIFEST_DIR")).join("gpui/crates/shell/src");
+    for path in gpui_sources() {
+        let code = production(&std::fs::read_to_string(&path).unwrap());
+        let calls = |token: &str| code.matches(token).count();
+        assert_eq!(
+            calls("live_selection_path("),
+            if path == shell.join("live.rs") { 3 } else { 0 },
+            "the pre-D path escaped its reader and migration writer in {}",
+            path.display()
+        );
+        assert_eq!(
+            calls(".flush_outbox("),
+            usize::from(path == shell.join("lib.rs")),
+            "the presentation outbox escaped the quit barrier in {}",
+            path.display()
+        );
+        assert_eq!(
+            calls("outbox::write("),
+            usize::from(path == shell.join("stage4_live.rs")),
+            "a second client outbox writer appeared in {}",
+            path.display()
+        );
+    }
+    let live = production(&std::fs::read_to_string(shell.join("live.rs")).unwrap());
+    let (_, _, writer) = functions(&live)
+        .into_iter()
+        .find(|(name, _, _)| *name == "remember_first_live_source")
+        .expect("pre-D Live source writer");
+    assert!(
+        writer
+            .trim_start_matches('{')
+            .trim_start()
+            .starts_with("if stage4_floor_names_desktop() {\n        return Ok(());\n    }"),
+        "the Live source writer must exit before I/O once D is active"
+    );
+    let startup = production(&std::fs::read_to_string(shell.join("lib.rs")).unwrap());
+    assert!(
+        startup.contains("barrier.register(\"stage4-presentation\", move || {\n                flushing.flush_outbox();"),
+        "the only disk outbox flush belongs to the quit barrier"
     );
 }
 
