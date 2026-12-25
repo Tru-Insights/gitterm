@@ -115,7 +115,7 @@ impl Local {
         .unwrap();
         let identity = services.identity.clone().unwrap();
         let service = GitTermAgentService::new("Local fixture".into())
-            .with_stage4_fixture(services, self.catalog.clone());
+            .with_stage4_fixture(services, Some(self.catalog.clone()));
         let task = tokio::spawn(async move {
             local_owner_server::serve(service, identity, Arc::new(LOCAL_TOKEN.into()), bound)
                 .await

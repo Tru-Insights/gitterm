@@ -360,21 +360,34 @@ pub(crate) fn connect(
             || !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
             || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)
             || !session.has_capability(stage4::CONNECTIONS_CAPABILITY);
-        let work_moved = if desktop_move {
+        let receipts = if desktop_move {
             session
                 .activate_desktop_state(&gpui)
                 .await
                 .map_err(connect_error)?
-                .iter()
-                .any(|receipt| receipt.handoff == stage4::HANDOFF_WORK)
         } else {
-            false
+            Vec::new()
         };
         let work_move = !session.has_capability(stage4::WORK_CAPABILITY);
-        if work_move && !work_moved {
+        if work_move
+            && !receipts
+                .iter()
+                .any(|receipt| receipt.handoff == stage4::HANDOFF_WORK)
+        {
             session.activate_work().await.map_err(connect_error)?;
         }
-        if desktop_move || work_move {
+        let marks_move = !session.has_capability(stage4::REVIEW_MARKS_CAPABILITY);
+        if marks_move
+            && !receipts
+                .iter()
+                .any(|receipt| receipt.handoff == stage4::HANDOFF_REVIEW_MARKS)
+        {
+            session
+                .activate_review_marks()
+                .await
+                .map_err(connect_error)?;
+        }
+        if desktop_move || work_move || marks_move {
             session.capabilities = session
                 .handshake()
                 .await

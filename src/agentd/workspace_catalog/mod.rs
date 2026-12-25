@@ -1,7 +1,7 @@
 //! Agent-owned workspace persistence. Clients exchange snapshots and intents
 //! with the service and never open the active catalog file.
 #[cfg(target_os = "macos")]
-mod admission;
+pub(super) mod admission;
 mod creation;
 mod desktop_edits;
 mod disk;

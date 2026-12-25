@@ -94,7 +94,7 @@ pub(in crate::agentd) fn check_source(
     saved: &HandoffReceipt,
     source: &DesktopSource,
 ) -> Result<()> {
-    if saved.source != source.root || saved.source_identity != source.identity {
+    if !source.is_recorded_in(saved) {
         return Err(bad(format!(
             "Handoff {} belongs to {}",
             saved.handoff,
@@ -578,7 +578,11 @@ pub(in crate::agentd) fn archive(lock: &StateLock, mut group: HandoffReceipt) ->
         return Ok(());
     }
     let source = &group.source;
-    state_handoff::verify_source_identity(source, group.source_identity, "the Stage 6 archive")?;
+    state_handoff::verify_source_identity(
+        source,
+        state_handoff::resume_identity(source, group.source_identity),
+        "the Stage 6 archive",
+    )?;
     if group.source_identity.is_none() {
         return Ok(());
     }

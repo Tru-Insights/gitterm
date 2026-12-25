@@ -115,6 +115,25 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn set_selection_color(
+        &mut self,
+        color: gitterm_core::settings::SelectionColor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if theme::selection_color(cx) == color {
+            return;
+        }
+        theme::set_selection_color(color, cx);
+        self.save_view_preferences(move |settings| settings.selection_color = color, cx);
+        let dark = gpui_component::Theme::global(cx).mode.is_dark();
+        self.content.update(cx, |content, cx| {
+            content.refresh_file_theme(dark, window, cx)
+        });
+        // A menu choice can show in any open text, so redraw the window once.
+        window.refresh();
+    }
+
     pub(super) fn refresh_view_appearance(&self, cx: &mut Context<Self>) {
         let colors = terminal_palette(cx);
         for state in &self.workspaces {

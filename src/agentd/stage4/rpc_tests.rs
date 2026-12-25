@@ -34,12 +34,26 @@ async fn fixture() -> Fixture {
 /// `settings` as the desktop `settings.json`; with `default_gpui`, an empty
 /// `gpui` directory beside the agent root is the agent's default GPUI root.
 pub(super) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture {
-    fixture_with_tasks(settings, default_gpui, None).await
+    fixture_with_document(
+        settings,
+        default_gpui,
+        |_| json!({"workspaces": [], "active_workspace": 0}),
+    )
+    .await
+}
+
+pub(super) async fn fixture_with_document(
+    settings: &[u8],
+    default_gpui: bool,
+    document: impl FnOnce(&std::path::Path) -> serde_json::Value,
+) -> Fixture {
+    fixture_with_tasks(settings, default_gpui, document, None).await
 }
 
 async fn fixture_with_tasks(
     settings: &[u8],
     default_gpui: bool,
+    document: impl FnOnce(&std::path::Path) -> serde_json::Value,
     tasks: Option<super::rpc::TaskOwner>,
 ) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
@@ -91,10 +105,7 @@ async fn fixture_with_tasks(
                 source_file: None,
                 replaces: None,
             },
-            json!({"workspaces": [], "active_workspace": 0})
-                .as_object()
-                .unwrap()
-                .clone(),
+            document(&base).as_object().unwrap().clone(),
         )
         .unwrap();
     }
@@ -117,7 +128,7 @@ async fn fixture_with_tasks(
     }
 }
 
-fn request<T>(message: T, owner: bool, proof: Option<&str>) -> Request<T> {
+pub(super) fn request<T>(message: T, owner: bool, proof: Option<&str>) -> Request<T> {
     let mut request = Request::new(message);
     if owner {
         request.extensions_mut().insert(LocalOwnerConnection {
@@ -467,13 +478,10 @@ async fn an_empty_default_gpui_root_activates_p() {
     assert!(receipts.iter().any(|receipt| {
         receipt.handoff == gitterm_core::stage4::HANDOFF_CONNECTIONS && receipt.state == "active"
     }));
-    assert!(!fixture
-        .services
-        .catalog
-        .snapshot()
-        .unwrap()
-        .document
-        .contains_key("active_workspace"));
+    let catalog = fixture.services.catalog.snapshot().unwrap();
+    assert!(!catalog.document.contains_key("active_workspace"));
+    assert!(catalog.phone_rows.is_ok());
+    assert!(catalog.task_workspaces.is_ok());
     let rpc = DevicePresentationRpc(fixture.services.clone());
     let get = || async {
         let snapshot = rpc
@@ -526,6 +534,7 @@ async fn combined_desktop_activation_drains_k_before_stage6() {
     let fixture = fixture_with_tasks(
         b"{}",
         true,
+        |_| json!({"workspaces": [], "active_workspace": 0}),
         Some(Arc::new(move || {
             transfer_attempted.store(true, Ordering::Release);
             None
@@ -538,6 +547,9 @@ async fn combined_desktop_activation_drains_k_before_stage6() {
     let mut headers = tonic::metadata::MetadataMap::new();
     headers.insert(stage4::STORES_HEADER, "d,p,n".parse().unwrap());
     host.floor().admit(&headers, Some(&older)).unwrap();
+    let before_marks = Arc::default();
+    headers.insert(stage4::STORES_HEADER, "d,p,n,k".parse().unwrap());
+    host.floor().admit(&headers, Some(&before_marks)).unwrap();
     let mut request = request(
         pb::ActivateDesktopStateRequest {
             gpui_root: gpui.to_string_lossy().into_owned(),
@@ -566,9 +578,23 @@ async fn combined_desktop_activation_drains_k_before_stage6() {
     assert!(!host.floor().is_active(stage4::HANDOFF_WORK));
     assert!(!attempted.load(Ordering::Acquire));
     drop(older);
+    let receipt_path = super::receipt::receipt_path(host.root(), stage4::HANDOFF_REVIEW_MARKS);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !receipt_path.is_file() {
+            assert!(!activating.is_finished(), "activation skipped the V drain");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("V did not stage its receipt");
+    assert!(host.floor().is_active(stage4::HANDOFF_WORK));
+    assert!(!host.floor().is_active(stage4::HANDOFF_REVIEW_MARKS));
+    assert!(!attempted.load(Ordering::Acquire));
+    drop(before_marks);
     let result = activating.await.unwrap().unwrap_err();
     assert_eq!(result.code(), Code::Unavailable);
     assert!(attempted.load(Ordering::Acquire));
     assert!(host.floor().is_active(stage4::HANDOFF_WORK));
+    assert!(host.floor().is_active(stage4::HANDOFF_REVIEW_MARKS));
     fixture.services.shutdown_work().await;
 }

@@ -25,6 +25,8 @@ pub const FLOOR_SCHEMA: u32 = 1;
 /// Held alongside the GPUI root lifetime lock by a Live build with no N
 /// writer. Before activation the agent identifies it by the open descriptor.
 pub const CONNECTIONS_CLIENT_LEASE: &str = ".stage4-n-client.lock";
+/// Held by a GPUI build with no legacy review marks writer.
+pub const REVIEW_MARKS_CLIENT_LEASE: &str = ".stage4-v-client.lock";
 
 /// The five handoffs, in activation order.
 pub const HANDOFF_DESKTOP_SETTINGS: &str = "d";
@@ -47,6 +49,7 @@ pub const CLIENT_STORES: &[&str] = &[
     HANDOFF_PRESENTATION,
     HANDOFF_CONNECTIONS,
     HANDOFF_WORK,
+    HANDOFF_REVIEW_MARKS,
     "r",
     "f",
     "l",

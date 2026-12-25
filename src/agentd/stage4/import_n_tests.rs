@@ -308,10 +308,14 @@ fn n_admission_gate_reopens_after_a_refusal() {
     floor.check(&old).unwrap();
 
     let sample = b"p1\0\nf7\0n/private/tmp/custom/.task-host.lock\0\nf8\0n/private/tmp/custom/.stage4-n-client.lock\0";
-    assert!(!crate::iced_retirement::old_gpui_lease_in_inventory(sample));
+    assert!(!crate::iced_retirement::old_gpui_lease_in_inventory(
+        sample,
+        gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE
+    ));
     let other = b"\np2\0\nf7\0n/private/tmp/another/.task-host.lock\0";
     assert!(crate::iced_retirement::old_gpui_lease_in_inventory(
-        &[sample.as_slice(), other].concat()
+        &[sample.as_slice(), other].concat(),
+        gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE,
     ));
 }
 
@@ -341,4 +345,68 @@ fn n_excludes_new_old_sessions_until_source_ownership_switches() {
         .unwrap_err()
         .message()
         .starts_with(stage4::UPDATE_APP));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stores_resume_after_a_restart_changed_the_device_number() {
+    use crate::agentd::workspace_catalog::Activation;
+
+    let f = Fixture::new(true);
+    f.save("Before");
+    let receipt = f.activate(&Map::new());
+    let Fixture {
+        dir: _dir,
+        source,
+        agent,
+        host,
+    } = f;
+    drop(host);
+    let (device, inode) = source.identity.unwrap();
+    let after_restart = |catalog: (u64, u64), connections: (u64, u64)| {
+        let lock = StateLock::acquire_named(&agent, "receipt-edit").unwrap();
+        let mut receipt = receipt.clone();
+        receipt.source_identity = Some(connections);
+        super::receipt::save(&lock, &receipt).unwrap();
+        let host = Stage4Host::open(&agent, Arc::new(Stage4Floor::load(&agent))).unwrap();
+        let resumed = host.resume(&DesktopSource::saved(&Activation {
+            source: source.root.clone(),
+            source_identity: Some(catalog),
+            backup: None,
+            source_file: None,
+            replaces: None,
+        }));
+        (host, resumed)
+    };
+    let (same, other) = ((device, inode), (device + 2, inode));
+    // The two records can come from different restarts.
+    for (catalog, connections) in [(other, other), (same, other), (other, same)] {
+        let (host, resumed) = after_restart(catalog, connections);
+        resumed.unwrap();
+        assert!(host.connections().unwrap().row("before").is_some());
+        assert!(host.fenced());
+        assert!(StateLock::acquire(&source.root).is_err());
+    }
+    let replaced = (device + 2, inode + 1);
+    for (catalog, connections) in [(replaced, other), (other, replaced)] {
+        let (host, resumed) = after_restart(catalog, connections);
+        assert!(resumed.is_err());
+        assert!(host.connections().is_none());
+    }
+}
+
+#[test]
+fn a_held_fence_serves_only_the_directory_it_was_taken_on() {
+    let f = Fixture::new(true);
+    f.save("Before");
+    let (device, inode) = f.source.identity.unwrap();
+    let elsewhere = DesktopSource {
+        root: f.source.root.clone(),
+        identity: Some((device + 2, inode)),
+    };
+    let wait = Duration::from_secs(1);
+    let refused = f.host.drain_n(&elsewhere, wait, |_| Ok(false)).err();
+    assert!(refused.unwrap().to_string().contains("no longer"));
+    assert!(!f.host.floor().is_active(HANDOFF_CONNECTIONS));
+    f.activate(&Map::new());
 }

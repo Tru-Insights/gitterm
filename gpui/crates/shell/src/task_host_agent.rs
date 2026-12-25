@@ -50,12 +50,14 @@ impl AgentHost {
         Ok(state)
     }
 
+    pub(super) fn connected(&self) -> bool {
+        self.commands
+            .as_ref()
+            .is_some_and(|sender| !sender.is_closed())
+    }
+
     pub(super) fn linked(&self) -> bool {
-        self.ready
-            && self
-                .commands
-                .as_ref()
-                .is_some_and(|sender| !sender.is_closed())
+        self.ready && self.connected()
     }
     pub(super) fn config(
         &self,
@@ -258,14 +260,7 @@ impl TaskHostOwner {
     }
 
     pub(crate) fn agent_event(&mut self, generation: u64, event: Event, cx: &mut Context<Self>) {
-        if generation != self.agent.generation
-            || !self
-                .agent
-                .commands
-                .as_ref()
-                .is_some_and(|sender| !sender.is_closed())
-            || self.is_shut_down()
-        {
+        if generation != self.agent.generation || !self.agent.connected() || self.is_shut_down() {
             return;
         }
         match event {

@@ -394,6 +394,11 @@ thread_local! {
 
 impl WorkSidebar {
     #[cfg(test)]
+    pub(crate) fn test_catalog_generation(&self) -> u64 {
+        self.catalog_generation
+    }
+
+    #[cfg(test)]
     pub(crate) fn workspace_label_and_locality(&self) -> (&str, bool) {
         (&self.workspace.name, self.workspace.local)
     }

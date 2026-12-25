@@ -223,6 +223,11 @@ impl ContentWindow {
             _popups: popups,
         }
     }
+    /// Whether `workspace` shows a file or Page over its sessions.
+    pub(crate) fn shows_viewer(&self, workspace: crate::WorkspaceId) -> bool {
+        self.visits.contains_key(&workspace)
+    }
+
     pub(crate) fn open(
         &mut self,
         id: String,
@@ -328,7 +333,7 @@ impl ContentWindow {
                 covers: [None; 3],
             },
         );
-        let font = crate::theme::font_sizes(cx).ui;
+        let look = super::TextLook::current(cx);
         // The root/path/theme travel with the job; never consult active workspace at completion.
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -336,9 +341,9 @@ impl ContentWindow {
                 .spawn(async move {
                     match remote {
                         Some(source) => {
-                            Document::remote_file(&source, &root.join(&relative), dark, font)
+                            Document::remote_file(&source, &root.join(&relative), dark, look)
                         }
-                        None => Document::local_file_with_font(&root, &relative, dark, font),
+                        None => Document::local_file_with_look(&root, &relative, dark, look),
                     }
                 })
                 .await;
@@ -637,7 +642,7 @@ impl ContentWindow {
     ) {
         let requests: Vec<_> = self
             .entries
-            .iter()
+            .iter_mut()
             .filter_map(|(id, entry)| {
                 let (root, relative, remote) = match &entry.source {
                     Source::Local { root, relative } => (root.clone(), relative.clone(), None),
@@ -648,6 +653,8 @@ impl ContentWindow {
                     } => (root.clone(), relative.clone(), Some(connection.clone())),
                     _ => return None,
                 };
+                // The file is unchanged, so make `open` render it again.
+                entry.dark = None;
                 let origin = entry.viewer.origin()?;
                 Some((
                     id.clone(),

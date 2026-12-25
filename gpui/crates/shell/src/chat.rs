@@ -355,7 +355,7 @@ pub(crate) struct RosterProjection {
     pub cards: Vec<gitterm_gpui_chat::delegation::DelegationCard>,
 }
 /// Only records used by this chat, plus each worker's effective live tab state.
-#[derive(Default, PartialEq)]
+#[derive(Default, Debug, PartialEq)]
 pub(crate) struct RosterInputs {
     pub ready: bool,
     pub tasks: Vec<gitterm_core::tasks::TaskRecord>,
@@ -363,6 +363,41 @@ pub(crate) struct RosterInputs {
     pub tabs: HashMap<String, gitterm_core::delegations::WorkerTab>,
 }
 impl RosterInputs {
+    pub fn changed(
+        previous: Option<&Self>,
+        workers: &[&gitterm_core::tasks::Delegation],
+        tasks: &[(usize, &gitterm_core::tasks::TaskRecord)],
+        tabs: HashMap<&str, gitterm_core::delegations::WorkerTab>,
+    ) -> Option<Self> {
+        if previous.is_some_and(|previous| {
+            previous.ready
+                && previous.workers.iter().eq(workers.iter().copied())
+                && previous
+                    .tasks
+                    .iter()
+                    .eq(tasks.iter().map(|(_, task)| *task))
+                && previous.tabs.len() == tabs.len()
+                && tabs
+                    .iter()
+                    .all(|(id, tab)| previous.tabs.get(*id) == Some(tab))
+        }) {
+            return None;
+        }
+        #[cfg(test)]
+        crate::roster_sync_tests::INPUT_CLONES
+            .set(crate::roster_sync_tests::INPUT_CLONES.get() + 1);
+        Some(Self {
+            ready: true,
+            workers: workers.iter().copied().cloned().collect(),
+            tasks: tasks.iter().map(|(_, task)| (*task).clone()).collect(),
+            tabs: tabs
+                .into_iter()
+                .map(|(id, tab)| (id.to_owned(), tab))
+                .collect(),
+        })
+    }
+
+    #[cfg(test)]
     pub fn new(
         tasks: &[gitterm_core::tasks::TaskRecord],
         workers: &[gitterm_core::tasks::Delegation],
@@ -1297,6 +1332,13 @@ impl ChatPane {
             working: self.is_working(),
         }
     }
+    pub(crate) fn roster_identity(&self) -> (&str, &str, Option<&str>) {
+        (
+            &self.controller.target.session_uid,
+            &self.saved.uid,
+            self.saved.session_id.as_deref(),
+        )
+    }
     pub(crate) fn matches_chat(&self, id: &str) -> bool {
         self.saved.uid == id || self.saved.session_id.as_deref() == Some(id)
     }
@@ -1306,6 +1348,11 @@ impl ChatPane {
     #[cfg(test)]
     pub(crate) fn probe_restore_uid(&mut self, uid: String) {
         self.controller.target.session_uid = uid;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_saved_session_id(&mut self, id: String) {
+        self.saved.session_id = Some(id);
     }
 
     /// Preview panes start without a task; host tests bind one to a task

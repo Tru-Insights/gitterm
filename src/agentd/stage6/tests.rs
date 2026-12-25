@@ -82,6 +82,33 @@ fn import_r_archives_sources() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn stage6_resumes_after_a_restart_changed_the_device_number() {
+    let fixture = Fixture::new();
+    let watch = br#"{"prs":{}}"#;
+    fs::write(fixture.source("pr-watch.json"), watch).unwrap();
+    let mut active = work::Pending::precopy(&fixture.lock, &fixture.source)
+        .unwrap()
+        .activate(&fixture.lock, &fixture.source, &fixture.floor)
+        .unwrap();
+    let (device, inode) = fixture.source.identity.unwrap();
+    active.source_identity = Some((device + 2, inode + 1));
+    receipt::save(&fixture.lock, &active).unwrap();
+    assert!(super::startup_roots(&fixture.source.root, fixture.lock.root()).is_err());
+    assert!(work::archive(&fixture.lock, active.clone()).is_err());
+    assert_eq!(fs::read(fixture.source("pr-watch.json")).unwrap(), watch);
+
+    active.source_identity = Some((device + 2, inode));
+    receipt::save(&fixture.lock, &active).unwrap();
+    let (root, _) = super::startup_roots(&fixture.source.root, fixture.lock.root()).unwrap();
+    assert_eq!(root, fixture.lock.root());
+    work::archive(&fixture.lock, active.clone()).unwrap();
+    let archive = fixture.source("stage6-archive").join(&active.id);
+    assert_eq!(fs::read(archive.join("pr-watch.json")).unwrap(), watch);
+    assert!(!fixture.source("pr-watch.json").exists());
+}
+
 #[test]
 fn rfl_waits_for_f() {
     let fixture = Fixture::new();

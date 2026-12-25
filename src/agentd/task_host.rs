@@ -1618,7 +1618,9 @@ fn activity_count<'a>(
 ) -> u64 {
     live_workers(workers)
         + runs as u64
-        + delegations.filter(|status| !status.is_final()).count() as u64
+        // A blocked or interrupted delegation is only a record; if its worker
+        // still runs, `workers` has counted it.
+        + delegations.filter(|status| status.is_active()).count() as u64
 }
 
 #[cfg(all(test, not(target_os = "macos")))]
@@ -2066,7 +2068,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_counts_live_fake_workers_runs_and_non_terminal_delegations() {
+    fn activity_counts_live_workers_runs_and_active_delegations() {
         use gitterm_core::tasks::DelegationStatus::*;
         let states = [
             Ok(WorkerState::Running),
@@ -2083,9 +2085,9 @@ mod tests {
                 message: "fixture".into(),
             },
         ];
-        assert_eq!(activity_count(states.into_iter(), 1, delegations.iter()), 6);
+        assert_eq!(activity_count(states.into_iter(), 1, delegations.iter()), 4);
         assert_eq!(
-            activity_count(std::iter::empty(), 0, [Completed, Cancelled].iter()),
+            activity_count(std::iter::empty(), 0, [Blocked, Interrupted].iter()),
             0
         );
         assert_eq!(

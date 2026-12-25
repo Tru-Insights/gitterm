@@ -617,7 +617,7 @@ active and leaves the decision to the agent; neither side counts files.
     So activation of K first waits, up to 30 s, until no local client session
     below the new floor is still connected. If one remains, activation is
     refused with "An older GitTerm is still connected; quit it and retry", and
-    the receipt stays `staged`. D, P and V end old sessions and proceed.
+    the receipt stays `staged`. D and P end old sessions and proceed.
   - **N waits for older connection writers (coordinator 12-16).** A slice-2
     Live GPUI can finish queued connection saves and submit more while its
     lifetime lease is held, including under an overridden GPUI root. N
@@ -628,6 +628,12 @@ active and leaves the decision to the agent; neither side counts files.
     applies the same check. The final source read follows the drain and
     runs while older clients are fenced. Once N activates, the historical
     connection and token files stay unchanged (§5).
+  - **V waits for older review marks writers.** The historical GPUI writes
+    review marks synchronously from the pane even after losing its agent
+    session. V closes admission to clients below its floor and checks both
+    admitted sessions and GPUI lifetime leases, including overridden roots.
+    A writer still present after 30 s leaves the receipt staged and the
+    source unread. Activation imports only after the drain.
   - A GPUI mounts Live, and with it every desktop writer (notes, issue poller,
     connect form, marks, layout), only after an accepted handshake. Slice 2
     also verifies that a Stage 3 GPUI with the agent down starts no
@@ -1016,6 +1022,75 @@ slice 4 PR. In the shipped code, any such failure shows in the notes status
     Quit the older app, retry, and confirm that it shows “Update app” with
     the agent both up and down. Reopen Work with the K build after an agent
     restart and verify its notes status and issue titles reconnect.
+
+**Slice 5 record (2026-12-17).**
+
+- Parent `02ca3d21fb5655ec2bb456087b65673eab6937f0`. The parent marks
+  writer runs from the review pane without an agent session. V uses the N
+  lifetime-lease probe and waits for sessions below `d,p,n,k,v`. It verifies
+  the catalog source again after the wait, snapshots the original bytes, and
+  publishes the active store after the floor and receipt are durable.
+- The canonical checkout path keys the shard on the owning host. V uses Stage
+  3's `legacy_host_views` and legacy SSH roots to take ambiguous or
+  other-host marks into laptop recovery, even where the same path would match
+  a broader local grant. Conflicting historical aliases also go to recovery.
+  Recent patch receipts survive reconnect, scoped to the principal and
+  checkout. A verified local desktop can still review owner-selected task
+  worktrees. The bearer must name the owning catalog and pass its current
+  checkout and file containment checks.
+- Live opens a checkout with Get and sends compare-and-set file changes,
+  including the existing prune of files no longer in the worktree diff.
+  GPUI queues these changes on the review worker and reloads after a save
+  conflict. Preview uses the in-memory review state for the open pane.
+  At 70 panes and 10,000 chat events, review marks do no work for chat,
+  terminal, or timer events. One toggle sends one file change, writes one
+  checkout shard off the UI thread, and publishes only to watchers of that
+  checkout. GPUI updates the initiating review pane.
+- The agent regression run exited 0 with five passed. Against the parent,
+  the retained tests ran in a scratch tree with the corresponding behavior
+  reverted. Root exited 101 with five failed. GPUI exited 101 with two
+  failed. Restoring the parent's GPUI writer also made the writer guard fail
+  with exit 101.
+
+  | Restored or reverted behavior | Failed regression |
+  |---|---|
+  | No historical marks imported | `import_v_checkout_keyed` |
+  | No stored marks returned to another device | `marks_shared_across_devices` |
+  | Bearer checkout grant bypassed | `marks_bearer_containment` |
+  | V omitted from the activation floor | `old_writers_fenced_v` |
+  | V proceeds while an older session or lease can write | `v_waits_for_old_sessions_and_disconnected_writers` |
+  | The toggle runs its write callback on the UI thread | `marks_toggle_off_ui_thread` |
+  | Viewed state ignores the live content ID | `content_change_invalidates` |
+  | Parent GPUI marks writer restored | `gpui_has_no_pre_cutover_writers` |
+
+- The root workspace build, root Clippy with and without Excalidraw, GPUI
+  Clippy, and formatting in both workspaces exited 0. The focused Stage 4
+  suite passed 91 tests with two ignored, the writer guard passed all five
+  tests, and the GPUI review suite passed all 35 tests. The 71-pane idle
+  redraw budget passed.
+- Implementation `9fe695a26ff5ead6a8e6f11624fb65b7b74169bf` passed the
+  pre-commit hooks, including the default root tests. The full GPUI run
+  passed outside the sandbox with 1,388 shell tests passed and one ignored.
+  The sandboxed run exited 101 on three image tests that use `sips`.
+  The full Excalidraw run outside the sandbox exited 101 on
+  `repeated_atomic_config_saves_never_restart_stream_or_dirty_unrelated_domains`,
+  which saw an extra native callback. Its isolated rerun and all five V
+  regressions with Excalidraw exited 0.
+- Coordinator live checks remain:
+  - On isolated laptop and mini installs, activate V with a fixture for two
+    local checkouts, a deleted file, a submodule, and a path belonging to the
+    other host. Check the shard, local recovery, and untouched source bytes.
+  - With an older `d,p,n,k` GPUI mounted, confirm the wait and refusal,
+    including a disconnected old process with an overridden GPUI root. Quit
+    it and retry. Verify the older launcher shows Update app with the agent
+    both up and down.
+  - Open the same checkout on two authorized devices, toggle and clear a
+    mark, and verify visibility on reopen. Edit a marked file and check
+    that it shows as changed since viewed. Check the other checkout stays
+    unmarked and the marks survive an owning-agent restart.
+  - Over the laptop relay, verify an admitted checkout on the mini and
+    denial for an unrelated or symlink-escaped path. Check that the laptop's
+    recovered marks never reach the mini.
 
 **Rollout and cutover.**
 

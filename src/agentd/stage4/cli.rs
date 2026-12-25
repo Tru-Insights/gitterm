@@ -117,15 +117,19 @@ pub async fn run(
         .await
         .map_err(|status| status.message().to_owned())?;
     let mut receipts = response.into_inner().receipts;
-    let handoff = gitterm_core::stage4::HANDOFF_WORK;
-    if !receipts.iter().any(|receipt| receipt.handoff == handoff) {
-        let work = client
-            .activate_store(pb::ActivateStoreRequest {
-                handoff: handoff.into(),
-            })
-            .await
-            .map_err(|status| status.message().to_owned())?;
-        receipts.push(work.into_inner());
+    for handoff in [
+        gitterm_core::stage4::HANDOFF_WORK,
+        gitterm_core::stage4::HANDOFF_REVIEW_MARKS,
+    ] {
+        if !receipts.iter().any(|receipt| receipt.handoff == handoff) {
+            let receipt = client
+                .activate_store(pb::ActivateStoreRequest {
+                    handoff: handoff.into(),
+                })
+                .await
+                .map_err(|status| status.message().to_owned())?;
+            receipts.push(receipt.into_inner());
+        }
     }
     Ok(receipts)
 }
