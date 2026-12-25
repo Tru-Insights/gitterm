@@ -224,6 +224,9 @@ pub struct SetOpen {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct OwnerWorkspaceEdit {
     pub workspaces: Vec<ChangedRow>,
+    /// The parking desktop's in-memory claim for a new Work workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_park_claim: Option<String>,
     pub closed: Vec<String>,
     pub order: Option<Vec<String>>,
     pub active_workspace: Option<usize>,

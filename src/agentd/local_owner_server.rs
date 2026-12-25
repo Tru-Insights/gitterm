@@ -264,11 +264,11 @@ pub async fn serve(
             connections_server::ConnectionsServer,
             device_presentation_server::DevicePresentationServer,
             host_settings_server::HostSettingsServer, repo_server::RepoServer,
-            stage4_activation_server::Stage4ActivationServer,
+            stage4_activation_server::Stage4ActivationServer, work_server::WorkServer,
             workspace_catalog_server::WorkspaceCatalogServer,
         };
         use super::stage4::rpc::{DevicePresentationRpc, HostSettingsRpc, Stage4ActivationRpc};
-        use super::stage4::{connections_rpc::ConnectionsRpc, relay::Relayed};
+        use super::stage4::{connections_rpc::ConnectionsRpc, relay::Relayed, work_rpc::WorkRpc};
         router
             .add_optional_service(repo.map(|repo| RepoServer::with_interceptor(repo, owner_only)))
             .add_optional_service(catalog.map(|catalog| {
@@ -289,6 +289,11 @@ pub async fn serve(
                     owner_only,
                 )
             }))
+            .add_optional_service(
+                stage4
+                    .clone()
+                    .map(|services| WorkServer::with_interceptor(WorkRpc(services), owner_only)),
+            )
             .add_optional_service(stage4.map(|services| {
                 Stage4ActivationServer::with_interceptor(Stage4ActivationRpc(services), owner_only)
             }))

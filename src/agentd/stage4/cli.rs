@@ -109,7 +109,15 @@ pub async fn run(
         })
         .await
         .map_err(|status| status.message().to_owned())?;
-    Ok(response.into_inner().receipts)
+    let mut receipts = response.into_inner().receipts;
+    let work = client
+        .activate_store(pb::ActivateStoreRequest {
+            handoff: gitterm_core::stage4::HANDOFF_WORK.into(),
+        })
+        .await
+        .map_err(|status| status.message().to_owned())?;
+    receipts.push(work.into_inner());
+    Ok(receipts)
 }
 
 #[cfg(test)]

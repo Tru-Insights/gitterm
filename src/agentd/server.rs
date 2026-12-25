@@ -3290,6 +3290,7 @@ pub async fn serve_at(
                 }
             })?;
         if let (Some(host), Some(catalog)) = (&stage4_host, &service.catalog) {
+            catalog.writer().install_work_host(host);
             let snapshot = catalog
                 .writer()
                 .snapshot()
@@ -3403,6 +3404,8 @@ pub async fn serve_at(
         },
         None => None,
     };
+    #[cfg(target_os = "macos")]
+    let stage4_shutdown = service.stage4.clone();
     let local_owner = {
         let (service, owner_token) = (service.clone(), Arc::new(own_token.clone()));
         let store_dir = config.store_dir.clone();
@@ -3447,6 +3450,12 @@ pub async fn serve_at(
     };
     reaper.abort();
     stopping.cancel();
+    #[cfg(target_os = "macos")]
+    if let Some(stage4) = stage4_shutdown {
+        stage4.shutdown_work().await;
+    } else if let Some(work) = stage4_host.and_then(|host| host.work()) {
+        work.shutdown().await;
+    }
     let retry = task_retry.await;
     terminals.shutdown_terminals();
     let acp_drained = shutdown_chats.shutdown_acp().await;
@@ -4780,6 +4789,7 @@ mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 snapshot.revision,
                 Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+                    work_park_claim: None,
                     workspaces,
                     closed: vec![],
                     order: None,

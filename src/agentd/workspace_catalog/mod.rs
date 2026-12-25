@@ -674,6 +674,29 @@ impl Catalog {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn work_park_folder(before: &Value, after: &Value, claims: bool) -> Option<PathBuf> {
+    if !row_is_open(before)
+        || row_is_open(after)
+        || before["dir"] != after["dir"]
+        || after["parked"].is_null() && after["done_at"].is_null()
+    {
+        return None;
+    }
+    let row: gitterm_core::workspace_config::WorkspaceConfig<String> =
+        serde_json::from_value(after.clone()).ok()?;
+    if row.is_legacy_remote()
+        || matches!(
+            row.location,
+            Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
+        )
+        || !gitterm_core::work::catalog::is_work(&row.chats, claims)
+    {
+        return None;
+    }
+    Some(PathBuf::from(row.dir))
+}
+
 fn row_is_open(row: &Value) -> bool {
     row["active"].as_bool().unwrap_or(true)
 }
@@ -743,11 +766,16 @@ enum Command {
     Selection(selection::Request),
 }
 
+#[cfg(target_os = "macos")]
+type WorkHost = Arc<std::sync::RwLock<std::sync::Weak<super::stage4::host::Stage4Host>>>;
+
 #[derive(Clone)]
 pub struct CatalogWriter {
     queue: mpsc::Sender<Command>,
     deltas: broadcast::Sender<Arc<Delta>>,
     published: watch::Receiver<Result<Arc<Snapshot>>>,
+    #[cfg(target_os = "macos")]
+    work_host: WorkHost,
 }
 
 impl CatalogWriter {
@@ -757,6 +785,10 @@ impl CatalogWriter {
         let (started, ready) = oneshot::channel();
         let (publish, published) = watch::channel(Err(CatalogError::Inactive));
         let publications = deltas.clone();
+        #[cfg(target_os = "macos")]
+        let work_host = WorkHost::default();
+        #[cfg(target_os = "macos")]
+        let work_writer = work_host.clone();
         std::thread::Builder::new()
             .name("workspace-catalog".into())
             .spawn(move || {
@@ -765,6 +797,11 @@ impl CatalogWriter {
                 match result {
                     Ok(lock) => {
                         let state = WriterState::load(&lock, publish);
+                        #[cfg(target_os = "macos")]
+                        let state = WriterState {
+                            work_host: work_writer,
+                            ..state
+                        };
                         if started.send(Ok(())).is_ok() {
                             run(&lock, receiver, publications, state);
                         }
@@ -780,7 +817,14 @@ impl CatalogWriter {
             queue,
             deltas,
             published,
+            #[cfg(target_os = "macos")]
+            work_host,
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_work_host(&self, host: &Arc<super::stage4::host::Stage4Host>) {
+        *self.work_host.write().expect("Work host slot") = Arc::downgrade(host);
     }
 
     /// Subscribe before fetching the snapshot, ignore already observed
@@ -964,6 +1008,10 @@ struct WriterState {
     pending_publication: Option<Option<Arc<Delta>>>,
     #[cfg(target_os = "macos")]
     recover_activation: bool,
+    #[cfg(target_os = "macos")]
+    work_host: WorkHost,
+    #[cfg(target_os = "macos")]
+    pending_work_parks: Vec<PathBuf>,
 }
 
 impl WriterState {
@@ -974,6 +1022,10 @@ impl WriterState {
             pending_publication: None,
             #[cfg(target_os = "macos")]
             recover_activation: false,
+            #[cfg(target_os = "macos")]
+            work_host: WorkHost::default(),
+            #[cfg(target_os = "macos")]
+            pending_work_parks: Vec::new(),
         };
         state.publish_snapshot(None);
         state
@@ -1029,6 +1081,11 @@ impl WriterState {
                 .expect("pending publication");
             self.publish_snapshot(delta.as_deref());
             publish(deltas, delta);
+            #[cfg(target_os = "macos")]
+            {
+                let parked = std::mem::take(&mut self.pending_work_parks);
+                self.request_work_commits(parked);
+            }
         }
         #[cfg(target_os = "macos")]
         if self.recover_activation {
@@ -1118,13 +1175,61 @@ impl WriterState {
         } = request;
         self.finish_pending(lock, deltas)?;
         let mut catalog = self.catalog.as_ref().map_err(Clone::clone)?.clone();
+        #[cfg(target_os = "macos")]
+        let park = principal == "local-owner"
+            && matches!(
+                operation,
+                Mutation::ParkWorkspace { .. } | Mutation::CommitOwnerEdit(_)
+            );
+        #[cfg(target_os = "macos")]
+        let work_park_claim = match &operation {
+            Mutation::CommitOwnerEdit(edit) if park => edit.work_park_claim.clone(),
+            _ => None,
+        };
         let (receipt, delta, write) =
             catalog.mutate(lock, catalog_id, principal, intent, expected, operation)?;
         let delta = delta.map(Arc::new);
         if write {
-            self.commit(lock, deltas, catalog, delta.clone())?;
+            #[cfg(target_os = "macos")]
+            let parked = if park {
+                let before = self.published.borrow();
+                delta
+                    .iter()
+                    .flat_map(|delta| &delta.rows)
+                    .filter_map(|row| {
+                        work_park_folder(
+                            before.as_ref().ok()?.workspace_row(&row.workspace_uid)?,
+                            &row.row,
+                            work_park_claim.as_deref() == Some(row.workspace_uid.as_str()),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let committed = self.commit(lock, deltas, catalog, delta.clone());
+            #[cfg(target_os = "macos")]
+            match &committed {
+                Ok(()) => self.request_work_commits(parked),
+                Err(CatalogError::Uncertain(_)) => self.pending_work_parks = parked,
+                Err(_) => {}
+            }
+            committed?;
         }
         Ok((receipt, delta))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn request_work_commits(&self, parked: Vec<PathBuf>) {
+        if parked.is_empty() {
+            return;
+        }
+        let host = self.work_host.read().expect("Work host slot").upgrade();
+        if let Some(work) = host.and_then(|host| host.work()) {
+            for dir in parked {
+                work.park(&dir);
+            }
+        }
     }
 
     fn commit(
