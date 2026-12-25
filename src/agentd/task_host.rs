@@ -1752,7 +1752,10 @@ mod tests {
                 .unwrap();
             assert_eq!(PlanLimitsFile::load(&limits_path).pin, Some(pin));
         }
-        assert_eq!(owner.task_store_path(), lease.path().join("tasks.json"));
+        assert_eq!(
+            owner.task_store_path(),
+            lease.path().canonicalize().unwrap().join("tasks.json")
+        );
         assert_eq!(owner.recordings_dir(), browser.path().join("recordings"));
         assert_eq!(
             owner.browser_connection().unwrap().engine().kind(),

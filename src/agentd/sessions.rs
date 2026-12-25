@@ -1946,7 +1946,12 @@ mod tests {
         let browser_url = format!("http://127.0.0.1:1/mcp?caller={uid}");
         let launch = AgentSessionLaunch {
             kind: "shell".into(),
-            cwd: root.path().to_string_lossy().into_owned(),
+            cwd: root
+                .path()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
