@@ -241,6 +241,8 @@ pub async fn serve(
     let stage4 = service.stage4();
     #[cfg(target_os = "macos")]
     let repo = service.repo_service();
+    #[cfg(target_os = "macos")]
+    let find = service.find_service(false);
     let builder = Server::builder()
         .http2_keepalive_interval(Some(super::server::KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(super::server::KEEPALIVE_TIMEOUT));
@@ -262,7 +264,7 @@ pub async fn serve(
     let router = {
         use super::protocol::v6::{
             connections_server::ConnectionsServer,
-            device_presentation_server::DevicePresentationServer,
+            device_presentation_server::DevicePresentationServer, find_server::FindServer,
             host_settings_server::HostSettingsServer, repo_server::RepoServer,
             review_marks_server::ReviewMarksServer,
             stage4_activation_server::Stage4ActivationServer, work_server::WorkServer,
@@ -272,6 +274,12 @@ pub async fn serve(
         use super::stage4::{connections_rpc::ConnectionsRpc, relay::Relayed, work_rpc::WorkRpc};
         router
             .add_optional_service(repo.map(|repo| RepoServer::with_interceptor(repo, owner_only)))
+            .add_optional_service(find.map(|find| {
+                Relayed::new(
+                    FindServer::with_interceptor(find, owner_only),
+                    stage4.clone(),
+                )
+            }))
             .add_optional_service(stage4.clone().map(|services| {
                 Relayed::new(
                     ReviewMarksServer::with_interceptor(

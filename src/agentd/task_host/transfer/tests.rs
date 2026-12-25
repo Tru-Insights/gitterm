@@ -69,7 +69,7 @@ impl Fixture {
         let (release, wait) = oneshot::channel();
         // Hold the join after stop_prs has removed and cancelled the real runtime.
         let mut slot = self.owner.pr_runtime.lock().unwrap();
-        let PrRuntime { cancel, job } = slot.take().unwrap();
+        let PrRuntime { cancel, job, find } = slot.take().unwrap();
         let stop = cancel.clone();
         let job = tokio::spawn(async move {
             stop.cancelled().await;
@@ -77,7 +77,7 @@ impl Fixture {
             let _ = wait.await;
             job.await.unwrap()
         });
-        *slot = Some(PrRuntime { cancel, job });
+        *slot = Some(PrRuntime { cancel, job, find });
         (stopping, release)
     }
 

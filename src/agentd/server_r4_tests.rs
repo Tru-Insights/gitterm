@@ -158,6 +158,8 @@ for line in sys.stdin:
         stage4_floor: None,
         #[cfg(target_os = "macos")]
         stage4: None,
+        #[cfg(target_os = "macos")]
+        ranking: None,
         task_status: Arc::default(),
         preview_session: None,
         desktop: None,

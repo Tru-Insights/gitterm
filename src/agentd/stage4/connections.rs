@@ -154,6 +154,10 @@ impl ConnectionsStore {
         &self.root
     }
 
+    pub(in crate::agentd) fn write_ranking_credential(&self, bytes: &[u8]) -> Result<()> {
+        credentials::write(&self.credentials, credentials::RANKING_ENTRY, bytes).map(|_| ())
+    }
+
     pub fn row(&self, id: &str) -> Option<Row> {
         self.data
             .read()

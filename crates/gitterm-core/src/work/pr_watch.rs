@@ -27,7 +27,7 @@ pub struct Snapshot {
     pub logins: BTreeMap<Option<String>, String>,
     pub groups: HashMap<String, Vec<PullRequestGroup>>,
     pub found: HashMap<String, Vec<PrRef>>,
-    pub index: Vec<crate::chats::ChatIndexEntry>,
+    pub index: Arc<Vec<crate::chats::ChatIndexEntry>>,
     pub links: Vec<chat_facts::ChildLink>,
     pub error: Option<String>,
     #[serde(skip)]
@@ -80,6 +80,7 @@ pub struct LivePrs {
     worker_wake: Arc<tokio::sync::Notify>,
     services: Arc<crate::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
+    find: Arc<crate::find::publication::Publication>,
     // Refreshes serialize only with each other, never with ingress.
     refresh_serial: Arc<Mutex<()>>,
     ingress: Arc<RwLock<()>>,
@@ -387,6 +388,7 @@ impl LivePrs {
             client,
             read_cache: Default::default(),
             snapshot: Default::default(),
+            find: Default::default(),
             serial: Default::default(),
             refresh_serial: Default::default(),
             ingress: Default::default(),
@@ -658,6 +660,9 @@ impl LivePrs {
     pub fn refresh(&self) -> Result<(), String> {
         self.read_cache
             .scope(|| self.refresh_cached(chrono::Utc::now()))
+    }
+    pub fn find_publication(&self) -> Arc<crate::find::publication::Publication> {
+        self.find.clone()
     }
     pub fn refresh_background(&self) -> Result<(), String> {
         self.refresh()
@@ -934,7 +939,7 @@ impl LivePrs {
                 discovery_cache.as_mut().unwrap().at = Instant::now();
                 None
             } else {
-                match self.discover(&mut snapshot, &index.entries, &mut inputs, now) {
+                match self.discover(&mut snapshot, &index, &mut inputs, now) {
                     Ok(discovered) => {
                         next_inputs = Some(inputs);
                         Some(discovered)
@@ -1220,7 +1225,7 @@ impl LivePrs {
     fn discover(
         &self,
         snapshot: &mut Snapshot,
-        index: &[crate::chats::ChatIndexEntry],
+        index: &crate::find::IndexSnapshot,
         inputs: &mut DiscoveryInputs,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::work::pr_discovery::Discovery, String> {
@@ -1251,6 +1256,7 @@ impl LivePrs {
         // for the next pass, rather than being acknowledged without a scan.
         let mut captured = std::mem::take(&mut inputs.transcripts);
         inputs.transcripts = index
+            .entries
             .iter()
             .filter(|entry| {
                 entry.backend == crate::chats::ChatBackend::Claude && owned.contains(&entry.id)
@@ -1275,14 +1281,24 @@ impl LivePrs {
             }
             self.complete_workers(worker_token);
         }
-        snapshot.index = read_pr_index(
+        snapshot.index = Arc::new(read_pr_index(
             &self.root,
             &workspaces,
             &links,
             self.home.as_deref(),
-            index,
+            &index.entries,
             &inputs.transcripts,
-        )?;
+        )?);
+        if let Some(home) = &self.home {
+            self.find.publish(
+                snapshot.index.clone(),
+                index,
+                home,
+                &workspaces,
+                &links,
+                store.tasks(),
+            );
+        }
         snapshot.links = links;
         snapshot.facts_revision += 1;
         snapshot.plans = merge_plan::load_plans(&merge_plan::plans_dir(&self.root));
@@ -1819,7 +1835,7 @@ impl LivePrs {
     ) -> serde_json::Value {
         let mut snapshot = self.snapshot();
         snapshot.links = links.to_vec();
-        snapshot.index = self.current_tree(links);
+        snapshot.index = Arc::new(self.current_tree(links));
         let root =
             chat_facts::root_chat_of(&snapshot.index, conversation, || snapshot.links.clone());
         let saved = chat_facts::load_root_prs(
@@ -2237,6 +2253,7 @@ impl LivePrs {
             },
         );
         if report.scanned > 0 {
+            self.find.reset_after_backfill();
             self.wake();
         }
         Ok(report)

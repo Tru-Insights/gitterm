@@ -8,6 +8,25 @@ use crate::agentd::protocol::v6 as pb;
 use crate::agentd::state_handoff::{self, HandoffError, Result};
 
 pub const DIR: &str = "connection-credentials";
+pub(crate) const RANKING_ENTRY: &str = "service:typesafe-ranking";
+
+/// Reserved service entries and their staged siblings are not desktop tokens.
+pub(crate) fn is_private_service_path(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        == Some(DIR)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name == RANKING_ENTRY
+                    || name
+                        .strip_prefix('.')
+                        .and_then(|name| name.strip_prefix(RANKING_ENTRY))
+                        .is_some_and(|suffix| suffix.starts_with('.'))
+            })
+}
 pub const REENTER: &str = "Re-enter token";
 pub const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -72,15 +91,24 @@ impl Credential {
         let bytes = match self {
             Self::Managed(name) => {
                 let path = managed_path(root, name)?;
+                if is_private_service_path(&path) {
+                    return None;
+                }
                 tokio::task::spawn_blocking(move || read_managed(&path))
                     .await
                     .ok()??
             }
             Self::File(path) => {
                 let path = path.clone();
-                tokio::task::spawn_blocking(move || read_token(&path.canonicalize().ok()?))
-                    .await
-                    .ok()??
+                tokio::task::spawn_blocking(move || {
+                    let path = path.canonicalize().ok()?;
+                    if is_private_service_path(&path) {
+                        return None;
+                    }
+                    read_token(&path)
+                })
+                .await
+                .ok()??
             }
             Self::Keychain(key) => {
                 bounded_keychain(KEYCHAIN_TIMEOUT, {
@@ -116,6 +144,24 @@ fn read_token(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
     Some(bytes)
+}
+
+/// Read an agent service's reserved entry without resolving file, Keychain
+/// or environment references from the desktop connection table.
+pub(crate) fn read_reserved<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    name: &str,
+) -> Result<Option<T>> {
+    use std::io::ErrorKind;
+    let path = managed_path(root, name)
+        .ok_or_else(|| HandoffError::Invalid("invalid service credential name".into()))?;
+    match std::fs::symlink_metadata(root.join(DIR)) {
+        Ok(meta) if meta.is_dir() => state_handoff::read_optional(&path),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        _ => Err(HandoffError::Io(
+            "could not open service credential directory".into(),
+        )),
+    }
 }
 
 pub fn lock_dir(root: &Path) -> Result<StateLock> {

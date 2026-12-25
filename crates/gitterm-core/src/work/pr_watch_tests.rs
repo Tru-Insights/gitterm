@@ -1736,3 +1736,102 @@ mod stage6_incremental {
         assert!(watch.prs.values().all(|pr| pr.snapshot.core.is_some()));
     }
 }
+
+// Inject epochs directly so a missed event and a burst are deterministic
+// across the native watcher implementations, without another watcher.
+fn find_scheduler_fixture() -> (
+    tempfile::TempDir,
+    LivePrs,
+    Arc<crate::find::SharedLocalIndex>,
+) {
+    let (root, mut live) = fixture();
+    let home = root.path().join("home");
+    for leaf in [
+        ".claude/projects/fixture",
+        ".codex/sessions",
+        ".pi/agent/sessions",
+    ] {
+        std::fs::create_dir_all(home.join(leaf)).unwrap();
+    }
+    live.home = Some(home.clone());
+    let owner = crate::find::shared_local_index(&home);
+    owner.retain_background().unwrap();
+    *live.background_owner.lock().unwrap() = Some(owner.clone());
+    live.refresh_background().unwrap();
+    live.refresh_background().unwrap();
+    (root, live, owner)
+}
+
+fn find_write_transcript(live: &LivePrs, id: &str, title: &str) {
+    std::fs::write(
+        live.home
+            .as_ref()
+            .unwrap()
+            .join(".claude/projects/fixture")
+            .join(format!("{id}.jsonl")),
+        serde_json::json!({
+            "type": "user", "cwd": live.root,
+            "message": {"role": "user", "content": title},
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn find_missed_watch_event_recovered_by_safety_walk() {
+    use crate::find::watch::INPUT_SAFETY_INTERVAL;
+    let (_root, live, owner) = find_scheduler_fixture();
+    let source = live.find_publication();
+    let mut changes = source.subscribe();
+    let before = changes.borrow_and_update().seq;
+    let walks = owner.passes_started();
+    find_write_transcript(&live, "missed", "Missed transcript event");
+    live.refresh_background().unwrap();
+    assert_eq!(owner.passes_started(), walks);
+    assert!(!changes.has_changed().unwrap());
+    owner.age_for_test(INPUT_SAFETY_INTERVAL);
+    live.refresh_background().unwrap();
+    assert_eq!(owner.passes_started(), walks + 1);
+    assert!(changes.has_changed().unwrap());
+    let after = changes.borrow_and_update();
+    assert_eq!(after.seq, before + 1);
+    assert_eq!(after.changes.len(), 1);
+    assert_eq!(after.changes[0].id, "claude:missed");
+    live.finish().unwrap();
+    assert!(owner.refresh().is_err());
+}
+
+#[test]
+fn find_burst_coalesced() {
+    use crate::find::watch::{Domain, INPUT_FLOOR};
+    let (_root, live, owner) = find_scheduler_fixture();
+    let source = live.find_publication();
+    let mut changes = source.subscribe();
+    let before = changes.borrow_and_update().seq;
+    let walks = owner.passes_started();
+    for n in 0..100 {
+        find_write_transcript(&live, "burst", &format!("burst event {n}"));
+        owner.inputs.dirty(Domain::Index, false);
+        owner.inputs.dirty(Domain::Discovery, false);
+        live.refresh_background().unwrap();
+        assert_eq!(owner.passes_started(), walks);
+        assert!(!changes.has_changed().unwrap());
+    }
+    owner.age_for_test(INPUT_FLOOR);
+    live.input_gates
+        .lock()
+        .unwrap()
+        .discovery
+        .age_for_test(INPUT_FLOOR);
+    live.refresh_background().unwrap();
+    assert_eq!(owner.passes_started(), walks + 1);
+    assert!(changes.has_changed().unwrap());
+    let after = changes.borrow_and_update().clone();
+    assert_eq!(after.seq, before + 1);
+    assert_eq!(after.changes.len(), 1);
+    assert_eq!(after.changes[0].id, "claude:burst");
+    live.refresh_background().unwrap();
+    assert!(!changes.has_changed().unwrap());
+    live.finish().unwrap();
+}

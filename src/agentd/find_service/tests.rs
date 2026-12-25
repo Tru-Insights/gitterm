@@ -1,0 +1,916 @@
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc as sync_channel,
+    },
+    time::{Duration, Instant},
+};
+
+use gitterm_core::{
+    find::{shared_local_index, SharedLocalIndex},
+    preview::service::ServiceContext,
+    remote::local_owner,
+    work::pr_watch::LivePrs,
+};
+use serde_json::json;
+use tokio_stream::StreamExt;
+use tonic::Code;
+
+use super::*;
+use crate::agentd::{
+    local_owner_server,
+    protocol::v6::{find_client::FindClient, git_term_agent_client::GitTermAgentClient},
+    stage4::rpc_tests::{fixture_with_document, request as device_request},
+};
+
+const KEY: &str = "synthetic-find-ranking-key";
+const SESSION: &str = "10000000-0000-4000-8000-000000000001";
+
+fn transcript(home: &Path, id: &str, cwd: &Path, text: &str) {
+    let project = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    let stamp = 1_750_000_000 + id.parse::<i64>().unwrap_or(100_000);
+    let timestamp = chrono::DateTime::from_timestamp(stamp, 0).unwrap();
+    std::fs::write(
+        project.join(format!("{id}.jsonl")),
+        format!(
+            "{}\n",
+            json!({
+                "type": "user", "cwd": cwd, "timestamp": timestamp,
+                "message": {"role": "user", "content": text},
+            })
+        ),
+    )
+    .unwrap();
+}
+
+fn workspace(cwd: &Path, uid: &str, id: &str) -> serde_json::Value {
+    json!({
+        "name": uid, "abbrev": "F", "color": "blue", "dir": cwd, "workspace_uid": uid,
+        "run_chats_in_agent": true,
+        "tabs": [{
+            "dir": cwd, "tab_kind": "agent", "agent_config": {"backend": "claude", "model": "fixture"},
+            "chat_session_id": id, "agent_local": true, "session_uid": SESSION,
+        }],
+    })
+}
+
+struct IndexFixture {
+    _temp: tempfile::TempDir,
+    path: PathBuf,
+    home: PathBuf,
+    cwd: PathBuf,
+    other: PathBuf,
+    owner: Arc<SharedLocalIndex>,
+    live: LivePrs,
+}
+
+impl IndexFixture {
+    fn new(count: usize) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let home = path.join("home");
+        let cwd = path.join("checkout");
+        let other = path.join("other");
+        for dir in [
+            &home,
+            &cwd,
+            &other,
+            &home.join(".codex/sessions"),
+            &home.join(".pi/agent/sessions"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for id in 0..count {
+            transcript(&home, &id.to_string(), &cwd, "orchard apples");
+        }
+        let catalog: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_value(json!({
+                "active_workspace": 0, "workspaces": [workspace(&cwd, "find-fixture", "0")],
+            }))
+            .unwrap();
+        let catalog = Arc::new(catalog);
+        let live = LivePrs::new(
+            path.clone(),
+            path.join("tasks.json"),
+            Arc::new(ServiceContext::production(&path, "find-fixture").unwrap()),
+            Some(home.clone()),
+            Arc::new(|| Err("the fixture has no GitHub client".into())),
+        )
+        .with_catalog_source(move || Ok(catalog.clone()));
+        std::fs::write(
+            path.join("tasks.json"),
+            serde_json::to_vec(&gitterm_core::tasks::TaskStoreDocument::default()).unwrap(),
+        )
+        .unwrap();
+        live.register_background().unwrap();
+        let owner = shared_local_index(&home);
+        let test = Self {
+            _temp: temp,
+            path,
+            home,
+            cwd,
+            other,
+            owner,
+            live,
+        };
+        test.refresh();
+        test
+    }
+
+    fn refresh(&self) {
+        // Discovery publishes Find even when its subsequent GitHub phase
+        // fails. The fixture never starts that external client.
+        let result = self.live.refresh_background();
+        if let Err(error) = result {
+            assert_eq!(error, "the fixture has no GitHub client");
+        }
+        assert!(self.live.find_publication().snapshot().seq > 0);
+    }
+
+    fn source(&self) -> Arc<Publication> {
+        self.live.find_publication()
+    }
+
+    async fn query(&self, request: pb::FindQueryRequest) -> Result<pb::FindQueryResponse, Status> {
+        query_on(
+            self.source(),
+            Query::decode(request)?,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+    }
+}
+
+impl Drop for IndexFixture {
+    fn drop(&mut self) {
+        let _ = self.live.finish();
+    }
+}
+
+#[tokio::test]
+async fn find_query_never_walks() {
+    let fixture = IndexFixture::new(3);
+    let generation = fixture.owner.snapshot().generation;
+    let walks = fixture.owner.passes_started();
+    transcript(&fixture.home, "4", &fixture.cwd, "unpublished transcript");
+    for _ in 0..100 {
+        let page = fixture
+            .query(pb::FindQueryRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page.entries.len(), 3);
+    }
+    assert_eq!(fixture.owner.snapshot().generation, generation);
+    assert_eq!(fixture.owner.passes_started(), walks);
+}
+
+#[tokio::test]
+async fn find_query_releases_mutex() {
+    let fixture = IndexFixture::new(3);
+    let source = fixture.source();
+    let old = source.snapshot().seq;
+    let (started, held) = tokio::sync::oneshot::channel();
+    let (release, waiting) = sync_channel::channel();
+    let mut started = Some(started);
+    let slow = tokio::spawn(query_on(
+        source.clone(),
+        Query::decode(pb::FindQueryRequest::default()).unwrap(),
+        CancellationToken::new(),
+        move |_| {
+            started.take().unwrap().send(()).unwrap();
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        },
+    ));
+    held.await.unwrap();
+    let home = fixture.home.clone();
+    let cwd = fixture.cwd.clone();
+    let live = fixture.live.clone();
+    let index = fixture.owner.clone();
+    let advanced = tokio::time::timeout(
+        Duration::from_secs(2),
+        blocking(move || {
+            transcript(&home, "4", &cwd, "new transcript");
+            live.request_refresh();
+            let _ = live.refresh_background();
+            assert!(index.claude_session_path("4").is_some());
+            Ok(live.find_publication().snapshot().seq)
+        }),
+    )
+    .await;
+    release.send(()).unwrap();
+    assert!(advanced.unwrap().unwrap() > old);
+    let page = slow.await.unwrap().unwrap();
+    assert_eq!(page.revision.unwrap().seq, old);
+    assert_eq!(page.entries.len(), 3);
+}
+
+#[tokio::test]
+async fn find_paged_large() {
+    let fixture = IndexFixture::new(10_000);
+    let source = fixture.source();
+    let snapshot = source.snapshot();
+    let old = revision(&source.epoch, snapshot.seq);
+    let mut cursor = None;
+    for index in 0..50 {
+        let result = fixture
+            .query(pb::FindQueryRequest {
+                page_size: 200,
+                cursor,
+                revision: Some(old.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.revision.as_ref(), Some(&old));
+        assert_eq!(result.entries.len(), 200);
+        assert_eq!(
+            result.entries[0].id,
+            format!("claude:{}", 9999 - 200 * index)
+        );
+        assert_eq!(
+            result.entries[199].id,
+            format!("claude:{}", 9800 - 200 * index)
+        );
+        cursor = result.next_cursor;
+    }
+    assert!(cursor.is_none());
+    let first = fixture
+        .query(pb::FindQueryRequest::default())
+        .await
+        .unwrap();
+    transcript(&fixture.home, "10000", &fixture.cwd, "orchard apples");
+    fixture.live.request_refresh();
+    fixture.refresh();
+    let status = fixture
+        .query(pb::FindQueryRequest {
+            cursor: first.next_cursor.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Aborted);
+    assert_eq!(
+        pb::FindRevision::decode(status.details()).unwrap().seq,
+        old.seq + 1
+    );
+    let held = page(
+        &snapshot,
+        &source.epoch,
+        Query::decode(pb::FindQueryRequest {
+            cursor: first.next_cursor,
+            ..Default::default()
+        })
+        .unwrap(),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(held.entries[0].id, "claude:9799");
+}
+
+#[tokio::test]
+async fn find_cursor_gap_reset() {
+    let fixture = IndexFixture::new(1);
+    let source = fixture.source();
+    let mut updates = source.subscribe();
+    let prior = revision(&source.epoch, updates.borrow_and_update().seq);
+    for number in 1..=2 {
+        transcript(
+            &fixture.home,
+            &number.to_string(),
+            &fixture.cwd,
+            "new transcript",
+        );
+        fixture.live.request_refresh();
+        fixture.refresh();
+    }
+    updates.changed().await.unwrap();
+    let current = updates.borrow_and_update().clone();
+    let update = watch_update(&current, &source.epoch, &Scope::Host, Some(&prior)).unwrap();
+    assert!(update.reset);
+    assert!(update.changed_ids.is_empty());
+    assert_eq!(update.revision.unwrap().seq, prior.seq + 2);
+    let foreign = revision("previous-agent", current.seq);
+    assert!(
+        watch_update(&current, &source.epoch, &Scope::Host, Some(&foreign))
+            .unwrap()
+            .reset
+    );
+}
+
+#[tokio::test]
+async fn find_watch_changed_ids_only() {
+    let fixture = IndexFixture::new(2);
+    let source = fixture.source();
+    let mut updates = source.subscribe();
+    let prior = revision(&source.epoch, updates.borrow_and_update().seq);
+    transcript(&fixture.home, "1", &fixture.cwd, "changed");
+    transcript(&fixture.home, "2", &fixture.other, "outside catalog");
+    fixture.live.request_refresh();
+    fixture.refresh();
+    updates.changed().await.unwrap();
+    let next = updates.borrow_and_update().clone();
+    let update = watch_update(
+        &next,
+        &source.epoch,
+        &Scope::Workspace("find-fixture".into()),
+        Some(&prior),
+    )
+    .unwrap();
+    assert_eq!(update.changed_ids, ["claude:1"]);
+    assert!(!update.reset);
+    let host = watch_update(&next, &source.epoch, &Scope::Host, Some(&prior)).unwrap();
+    assert_eq!(host.changed_ids, ["claude:1", "claude:2"]);
+    let checkout = watch_update(
+        &next,
+        &source.epoch,
+        &Scope::Checkout(fixture.other.clone()),
+        Some(&prior),
+    )
+    .unwrap();
+    assert_eq!(checkout.changed_ids, ["claude:2"]);
+    assert!(watch_update(
+        &next,
+        &source.epoch,
+        &Scope::Workspace("foreign".into()),
+        Some(&prior)
+    )
+    .is_none());
+    let alias = fixture.path.join("checkout-alias");
+    std::os::unix::fs::symlink(&fixture.other, &alias).unwrap();
+    let query = fixture
+        .query(pb::FindQueryRequest {
+            scope: Some(pb::FindScope {
+                partition: Some(pb::find_scope::Partition::Checkout(
+                    alias.to_string_lossy().into_owned(),
+                )),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(query.entries.is_empty());
+}
+
+#[tokio::test]
+async fn find_query_cancelled_stops_filter() {
+    let fixture = IndexFixture::new(2_001);
+    let (entered, first_chunk) = tokio::sync::oneshot::channel();
+    let (release, blocked) = sync_channel::channel();
+    let (stopped, ended) = sync_channel::channel();
+    struct Stop(sync_channel::Sender<()>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let stop = Stop(stopped);
+    let chunks = Arc::new(AtomicUsize::new(0));
+    let observed = chunks.clone();
+    let mut entered = Some(entered);
+    let query = tokio::spawn(query_on(
+        fixture.source(),
+        Query::decode(pb::FindQueryRequest {
+            text: "no match".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        CancellationToken::new(),
+        move |chunk| {
+            let _keep = &stop;
+            observed.fetch_add(1, Ordering::Relaxed);
+            if chunk == 0 {
+                entered.take().unwrap().send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        },
+    ));
+    first_chunk.await.unwrap();
+    query.abort();
+    assert!(query.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    ended.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(chunks.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn phone_listing_no_walk() {
+    use gitterm_core::remote::phone::{agent_host::AgentPhoneHost, PhoneHost};
+    let fixture = IndexFixture::new(1);
+    let workspace: gitterm_core::workspace_config::WorkspaceConfig<String> =
+        serde_json::from_value(workspace(&fixture.cwd, "find-fixture", "0")).unwrap();
+    let workspaces = Arc::from([workspace]);
+    let phone = AgentPhoneHost::new(
+        Arc::clone(&*GitTermAgentService::new("fixture".into()).find_chats()),
+        fixture.path.clone(),
+        fixture.path.clone(),
+        fixture.home.clone(),
+    )
+    .with_catalog_workspaces(move || Ok(Arc::clone(&workspaces)), |_| None);
+    let generation = fixture.owner.snapshot().generation;
+    // A request-driven refresh sees this file, fails and loses the listing.
+    let transcript_root = fixture.home.join(".claude/projects");
+    std::fs::rename(&transcript_root, fixture.home.join(".claude/saved")).unwrap();
+    std::fs::write(&transcript_root, "no walk").unwrap();
+    assert!(phone.listing().unwrap()["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["session_id"] == "0"));
+    assert_eq!(fixture.owner.snapshot().generation, generation);
+    assert!(phone.history("unadmitted").unwrap().is_none());
+}
+
+struct Desktop {
+    fixture: crate::agentd::stage4::rpc_tests::Fixture,
+    service: GitTermAgentService,
+    root: PathBuf,
+}
+
+impl Desktop {
+    async fn new() -> Self {
+        let fixture = fixture_with_document(b"{}", true, |base| {
+            json!({"active_workspace": 0, "workspaces": [workspace(&base.join("desktop"), "fixture", "fixture")]})
+        }).await;
+        fixture.services.activate(None, true).await.unwrap();
+        let root = fixture.services.host.root().to_owned();
+        let source = root.parent().unwrap().join("desktop");
+        let home = root.parent().unwrap().join("home");
+        let task_source = root.parent().unwrap().join("task-desktop");
+        std::fs::create_dir(&task_source).unwrap();
+        transcript(&home, "fixture", &source, "fixture transcript");
+        transcript(&home, "outside", &home, "outside the catalog");
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(source.clone())
+            .with_local_host(&root, "fixture-owner".into())
+            .unwrap()
+            .with_stage4_fixture(fixture.services.clone(), None)
+            .with_find_fixture(&task_source, &root, home);
+        Self {
+            fixture,
+            service,
+            root,
+        }
+    }
+
+    fn request<T>(&self, value: T, owner: bool) -> Request<T> {
+        let mut request = device_request(value, owner, Some(&self.fixture.proofs[0]));
+        request
+            .metadata_mut()
+            .insert("gitterm-stage7", "v1".parse().unwrap());
+        use gitterm_core::stage4;
+        request.metadata_mut().insert(
+            stage4::REQUEST_CAPABILITY,
+            stage4::REQUEST_VERSION.parse().unwrap(),
+        );
+        request.metadata_mut().insert(
+            stage4::STORES_HEADER,
+            stage4::stores_header_value(stage4::CLIENT_STORES)
+                .parse()
+                .unwrap(),
+        );
+
+        request
+    }
+
+    fn find(&self, shared: bool) -> FindService {
+        self.service.find_service(shared).unwrap()
+    }
+
+    async fn shutdown(&self) {
+        self.service.task_host().unwrap().shutdown().await.unwrap();
+    }
+
+    async fn tls(
+        &self,
+    ) -> (
+        tonic::transport::Channel,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        let bound = local_owner_server::bind(&self.root).await.unwrap();
+        let address = bound.local_addr().unwrap();
+        let service = self.service.clone();
+        let identity = self.fixture.services.identity.clone().unwrap();
+        let server = tokio::spawn(local_owner_server::serve(
+            service,
+            identity,
+            Arc::new("fixture-owner".into()),
+            bound,
+        ));
+        let channel = local_owner::channel(address, "fixture-owner".into(), None)
+            .await
+            .unwrap();
+        (channel, server)
+    }
+}
+
+fn set(id: &str, key: &str) -> pb::FindSetRankingKeyRequest {
+    pb::FindSetRankingKeyRequest {
+        request_id: id.into(),
+        operation: Some(pb::find_set_ranking_key_request::Operation::Key(key.into())),
+    }
+}
+
+#[tokio::test]
+async fn find_rank_owner_only() {
+    let test = Desktop::new().await;
+    let (channel, owner_server) = test.tls().await;
+    let mut client = FindClient::new(channel);
+    let result = client
+        .set_ranking_key(test.request(set("set", KEY), false))
+        .await
+        .unwrap();
+    assert!(result.into_inner().present);
+    // A local TCP peer with the same metadata is still a shared bearer.
+    assert_eq!(
+        test.find(true)
+            .rank(test.request(pb::FindRankRequest::default(), false))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        test.find(true)
+            .set_ranking_key(test.request(set("shared", KEY), false))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    // A phone/legacy caller without a verified local-device channel is denied.
+    assert_eq!(
+        test.find(false)
+            .rank(test.request(pb::FindRankRequest::default(), false))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let mut unauthenticated = Request::new(pb::FindRankRequest::default());
+    unauthenticated
+        .metadata_mut()
+        .insert("gitterm-stage7", "v1".parse().unwrap());
+    assert_eq!(
+        client.rank(unauthenticated).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    owner_server.abort();
+    test.shutdown().await;
+}
+
+#[tokio::test]
+async fn ranking_key_stored_redacted() {
+    use crate::agentd::protocol::v6::git_term_agent_server::GitTermAgent;
+    use pb::{find_set_ranking_key_request::Operation, ReadFileRequest};
+
+    let test = Desktop::new().await;
+    let find = test.find(false);
+    const CHILD: &str = "GITTERM_FIND_REDACTION_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let response = find
+            .rank(test.request(pb::FindRankRequest::default(), true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            response.ranking_unavailable,
+            pb::FindRankingUnavailable::KeyMissing as i32
+        );
+        test.shutdown().await;
+        return;
+    }
+    let module = module_path!().split_once("::").unwrap().1;
+    let child_test = format!("{module}::ranking_key_stored_redacted");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &child_test, "--nocapture"])
+        .env(CHILD, "1")
+        .env("TYPESAFE_API_KEY", KEY)
+        .output()
+        .unwrap();
+    // The child test starts with an empty agent store and a launch env fixture.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains(KEY));
+    assert!(!stderr.contains(KEY));
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}
+{stderr}"
+    );
+    let credentials = test
+        .root
+        .join("connections/connection-credentials/service:typesafe-ranking");
+    let request = set("test", KEY);
+    assert!(!format!("{request:?} {:?}", request.operation).contains(KEY));
+    let state = find
+        .set_ranking_key(test.request(request, true))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(state.state, "ready");
+    assert!(!format!("{state:?}").contains(KEY));
+    assert_eq!(
+        std::fs::metadata(&credentials)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(ranking::Ranking::open(test.fixture.services.host.clone())
+        .key()
+        .is_ok_and(|(_, key)| key == KEY));
+    let listing = test.fixture.services.host.connections().unwrap().snapshot();
+    assert!(!format!("{listing:?}").contains(KEY));
+    assert!(listing.rows.is_empty());
+    let referenced =
+        crate::agentd::stage4::connection_credentials::Credential::File(credentials.clone());
+    assert!(referenced.resolve(&test.root).await.is_none());
+    let listed = test
+        .service
+        .list_dir(Request::new(pb::ListDirRequest {
+            workspace_id: "fixture".into(),
+            root: test.root.to_string_lossy().into_owned(),
+            current_dir: credentials.parent().unwrap().to_string_lossy().into_owned(),
+            show_hidden: true,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listed
+        .entries
+        .iter()
+        .all(|entry| !entry.name.contains("typesafe-ranking")));
+    let error = find
+        .set_ranking_key(test.request(set("invalid", &format!("{KEY}\n")), true))
+        .await
+        .unwrap_err();
+    assert!(!format!("{error:?}").contains(KEY));
+    let download = ReadFileRequest {
+        workspace_id: "fixture".into(),
+        root: test.root.to_string_lossy().into_owned(),
+        path: credentials.to_string_lossy().into_owned(),
+        max_bytes: 0,
+    };
+    let error = test
+        .service
+        .read_file(Request::new(download))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), Code::PermissionDenied);
+    let cleared = find
+        .set_ranking_key(test.request(
+            pb::FindSetRankingKeyRequest {
+                request_id: "clear".into(),
+                operation: Some(Operation::Clear(true)),
+            },
+            true,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!cleared.present);
+    assert!(!std::fs::read_to_string(&credentials).unwrap().contains(KEY));
+    let replay = find
+        .set_ranking_key(test.request(set("test", KEY), true))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay, state);
+    assert!(matches!(
+        test.service.ranking().unwrap().key(),
+        Err(pb::FindRankingUnavailable::KeyMissing)
+    ));
+    test.shutdown().await;
+}
+
+#[tokio::test]
+async fn ranking_key_missing_visible() {
+    let test = Desktop::new().await;
+    let (channel, owner_server) = test.tls().await;
+    let mut agent = GitTermAgentClient::new(channel.clone());
+    let mut find = FindClient::new(channel);
+    let row = agent
+        .handshake(test.request(pb::HandshakeRequest::default(), false))
+        .await
+        .unwrap()
+        .into_inner()
+        .subsystems
+        .into_iter()
+        .find(|row| row.name == "ranking")
+        .unwrap();
+    assert!(!row.ready);
+    assert_eq!(row.reason, "key_missing");
+    let mut tasks = agent
+        .watch_tasks(test.request(pb::WatchTasksRequest { pr_deltas: true }, false))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(tasks
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .subsystems
+        .contains(&row));
+    let result = find
+        .rank(test.request(pb::FindRankRequest::default(), false))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        result.ranking_unavailable,
+        pb::FindRankingUnavailable::KeyMissing as i32
+    );
+    find.set_ranking_key(test.request(set("add", KEY), false))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if tasks
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .subsystems
+                .iter()
+                .any(|row| row.name == "ranking" && row.ready)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    owner_server.abort();
+    test.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "records isolated slice 3 costs"]
+async fn find_bench_10000() {
+    let fixture = IndexFixture::new(10_000);
+    let source = fixture.source();
+    let mut mutex = Vec::new();
+    let mut first = Vec::new();
+    let mut filter = Vec::new();
+    let mut concurrent = Vec::new();
+    async fn measure(fixture: &IndexFixture, times: &mut Vec<Duration>, text: &str) {
+        for _ in 0..100 {
+            let start = Instant::now();
+            let response = fixture
+                .query(pb::FindQueryRequest {
+                    text: text.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                response.entries.len(),
+                if text.is_empty() { 200 } else { 0 }
+            );
+            times.push(start.elapsed());
+        }
+    }
+    measure(&fixture, &mut first, "").await;
+    measure(&fixture, &mut filter, "substring absent").await;
+    for _ in 0..100 {
+        let start = Instant::now();
+        std::hint::black_box(source.snapshot());
+        mutex.push(start.elapsed());
+    }
+    let live = fixture.live.clone();
+    let home = fixture.home.clone();
+    let cwd = fixture.cwd.clone();
+    let before = source.snapshot().seq;
+    let publish = tokio::task::spawn_blocking(move || {
+        for n in 10_000..10_003 {
+            transcript(&home, &n.to_string(), &cwd, "concurrent update");
+            live.request_refresh();
+            let _ = live.refresh_background();
+        }
+    });
+    measure(&fixture, &mut concurrent, "substring absent").await;
+    publish.await.unwrap();
+    assert!(source.snapshot().seq > before);
+    let p95 = |mut samples: Vec<Duration>| {
+        samples.sort_unstable();
+        samples[94].as_secs_f64() * 1_000.0
+    };
+    eprintln!("Find 10000 entries p95 ms: first page {:.3}, full no-match {:.3}, concurrent no-match {:.3}, snapshot handle {:.6}",
+        p95(first), p95(filter), p95(concurrent), p95(mutex));
+}
+
+#[tokio::test]
+async fn find_shared_transport_and_relay_keep_host_scope() {
+    let test = Desktop::new().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let endpoint = format!("http://{address}");
+    let remote = tokio::spawn(crate::agentd::server::serve_address(
+        test.service.clone(),
+        Arc::new("fixture-shared".into()),
+        Arc::new("fixture-owner".into()),
+        address,
+    ));
+    let (channel, owner) = test.tls().await;
+    let connection = test
+        .fixture
+        .services
+        .host
+        .connections()
+        .unwrap()
+        .upsert(
+            "fixture",
+            pb::ConnectionUpsertRequest {
+                request_id: "fixture-find-relay".into(),
+                row: Some(pb::ConnectionRow {
+                    name: "Find upstream".into(),
+                    endpoint,
+                    ..Default::default()
+                }),
+                credential: Some(pb::connection_upsert_request::Credential::Token(
+                    "fixture-shared".into(),
+                )),
+            },
+        )
+        .unwrap()
+        .row
+        .unwrap()
+        .id;
+    let relay_request = |body| {
+        let mut request = test.request(body, false);
+        request.metadata_mut().insert(
+            gitterm_core::remote::metadata::CONNECTION,
+            connection.parse().unwrap(),
+        );
+        request
+    };
+    let mut relayed = FindClient::new(channel.clone());
+    let response = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match relayed
+                .query(relay_request(pb::FindQueryRequest::default()))
+                .await
+            {
+                Ok(page) => break page.into_inner(),
+                Err(status) if status.code() == Code::Unavailable => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(status) => panic!("relayed query failed: {status}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(response
+        .entries
+        .iter()
+        .any(|entry| entry.id == "claude:outside" && entry.workspace_uid.is_none()));
+    let known = response
+        .entries
+        .iter()
+        .find(|entry| entry.id == "claude:fixture")
+        .unwrap();
+    assert_eq!(known.session_uid.as_deref(), Some(SESSION));
+    let mut request = test.request(
+        pb::FindWatchOverviewRequest {
+            session_uids: vec![SESSION.into()],
+        },
+        false,
+    );
+    request.metadata_mut().insert(
+        gitterm_core::remote::metadata::CONNECTION,
+        connection.parse().unwrap(),
+    );
+    let mut overview = relayed.watch_overview(request).await.unwrap().into_inner();
+    let row = tokio::time::timeout(Duration::from_secs(5), overview.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.asked.as_deref(), Some("fixture transcript"));
+    assert!(!row.running);
+
+    let mut forbidden = test.request(set("relayed", KEY), false);
+    forbidden.metadata_mut().insert(
+        gitterm_core::remote::metadata::CONNECTION,
+        connection.parse().unwrap(),
+    );
+    assert_eq!(
+        relayed.set_ranking_key(forbidden).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    drop(overview);
+    remote.abort();
+    owner.abort();
+    test.shutdown().await;
+}

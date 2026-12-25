@@ -11,6 +11,21 @@ pub mod v6 {
     tonic::include_proto!("gitterm.agent.v6");
 }
 
+impl std::fmt::Debug for v6::FindSetRankingKeyRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FindSetRankingKeyRequest { [redacted] }")
+    }
+}
+
+impl std::fmt::Debug for v6::find_set_ranking_key_request::Operation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Key(_) => "Key([redacted])",
+            Self::Clear(_) => "Clear",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::v6::{ListWorkerSummariesRequest, ListWorkerSummariesResponse, WorkerSummary};

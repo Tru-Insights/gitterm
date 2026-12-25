@@ -104,6 +104,7 @@ fn stage4_proto_additive() {
         [
             "Connections",
             "DevicePresentation",
+            "Find",
             "HostSettings",
             "Repo",
             "ReviewMarks",

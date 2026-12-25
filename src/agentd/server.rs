@@ -105,6 +105,8 @@ pub struct GitTermAgentService {
     /// Stage 4 stores and services, served on the local-owner listener.
     #[cfg(target_os = "macos")]
     stage4: Option<Arc<super::stage4::rpc::Stage4Services>>,
+    #[cfg(target_os = "macos")]
+    ranking: Option<Arc<super::find_service::ranking::Ranking>>,
     task_status: Arc<RwLock<TaskHostStatus>>,
     preview_session: Option<PreviewSession>,
     /// Local desktop identity (TRU-150), served on the local-owner listener.
@@ -130,6 +132,45 @@ struct TaskHostStatus {
 }
 
 impl GitTermAgentService {
+    #[cfg(target_os = "macos")]
+    pub(super) fn find_service(&self, shared: bool) -> Option<super::find_service::FindService> {
+        (self.local.is_some() && self.preview_session.is_none())
+            .then(|| super::find_service::FindService::new(self.clone(), shared))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn ranking(&self) -> Option<Arc<super::find_service::ranking::Ranking>> {
+        self.ranking.clone()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_find_fixture(mut self, source: &Path, root: &Path, home: PathBuf) -> Self {
+        let local = &self.local.as_ref().unwrap().0;
+        local.install_workspace_catalog(self.stage4.as_ref().unwrap().catalog.clone());
+        self.ranking = Some(Arc::new(super::find_service::ranking::Ranking::open(
+            self.stage4.as_ref().unwrap().host.clone(),
+        )));
+        self.task_status.write().unwrap().owner = Some(
+            super::task_host::AgentTaskHost::start_find_fixture(source, root, home, local).unwrap(),
+        );
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn find_chats(&self) -> Arc<ClaudeChatRegistry> {
+        self.claude_chats.clone()
+    }
+
+    fn ranking_readiness(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<super::protocol::v6::SubsystemStatus>> {
+        #[cfg(target_os = "macos")]
+        if let Some(ranking) = &self.ranking {
+            return Some(ranking.readiness());
+        }
+        None
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn repo_service(&self) -> Option<super::repo_feed::RepoService> {
         (self.catalog.is_some() && self.preview_session.is_none())
@@ -179,6 +220,8 @@ impl GitTermAgentService {
             stage4_floor: None,
             #[cfg(target_os = "macos")]
             stage4: None,
+            #[cfg(target_os = "macos")]
+            ranking: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,
@@ -796,6 +839,9 @@ impl GitTermAgentService {
                 |host| host.readiness(),
             );
         result.push(self.phone_readiness().borrow().clone());
+        if let Some(ranking) = self.ranking_readiness() {
+            result.push(ranking.borrow().clone());
+        }
         result
     }
 
@@ -1094,6 +1140,7 @@ impl GitTermAgent for GitTermAgentService {
         Ok(Response::new(host.watch(
             request.into_inner().pr_deltas,
             self.phone_readiness(),
+            self.ranking_readiness(),
         )))
     }
 
@@ -1399,6 +1446,10 @@ impl GitTermAgent for GitTermAgentService {
             (status.owner.clone(), status.error.clone())
         };
         let owns_tasks = task_host.as_ref().is_some_and(|h| h.owns_tasks());
+        #[cfg(target_os = "macos")]
+        if self.local.is_some() && self.preview_session.is_none() && owns_tasks {
+            capabilities.push(super::find_service::CAPABILITY.into());
+        }
         if owns_tasks {
             capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
             capabilities.push("pr_watch".into());
@@ -1548,7 +1599,12 @@ impl GitTermAgent for GitTermAgentService {
                 let root = service.authorize_legacy_path(&request.workspace_id, &request.root)?;
                 request.root = root.to_string_lossy().into_owned();
             }
-            validate_read_file_request(&request)
+            let admitted = validate_read_file_request(&request)?;
+            #[cfg(target_os = "macos")]
+            if super::stage4::connection_credentials::is_private_service_path(&admitted.0) {
+                return Err(Status::permission_denied("service credential is private"));
+            }
+            Ok(admitted)
         })
         .await
         .map_err(|error| Status::internal(format!("admit remote file read: {error}")))??;
@@ -2909,7 +2965,7 @@ pub(super) async fn list_chats_under(home: PathBuf) -> Result<Response<ListChats
     Ok(Response::new(ListChatsResponse { chats }))
 }
 
-fn chat_entry_to_proto(entry: crate::chats::ChatIndexEntry) -> ChatEntry {
+pub(super) fn chat_entry_to_proto(entry: crate::chats::ChatIndexEntry) -> ChatEntry {
     ChatEntry {
         id: entry.id,
         backend: entry.backend.label().to_string(),
@@ -3180,6 +3236,11 @@ fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status>
         if !request.show_hidden && name.starts_with('.') {
             continue;
         }
+        let path = entry.path();
+        #[cfg(target_os = "macos")]
+        if super::stage4::connection_credentials::is_private_service_path(&path) {
+            continue;
+        }
         let file_type = entry.file_type().map_err(|err| {
             Status::internal(format!(
                 "could not inspect {}: {err}",
@@ -3187,7 +3248,6 @@ fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status>
             ))
         })?;
         let is_dir = file_type.is_dir();
-        let path = entry.path();
         let item = DirEntry {
             name,
             // A `.git` file (worktree/submodule) counts as well as a dir.
@@ -3568,6 +3628,15 @@ pub async fn serve_at(
         }
     }
     #[cfg(target_os = "macos")]
+    if let Some(host) = &stage4_host {
+        let host = host.clone();
+        service.ranking = Some(Arc::new(
+            tokio::task::spawn_blocking(move || super::find_service::ranking::Ranking::open(host))
+                .await
+                .map_err(|_| "open ranking credential store")?,
+        ));
+    }
+    #[cfg(target_os = "macos")]
     if let Some((catalog, (local, _))) = service.catalog.as_ref().zip(service.local.as_ref()) {
         local.install_workspace_catalog(catalog.writer());
         service.sessions.install_workspace_catalog(catalog.writer());
@@ -3824,6 +3893,11 @@ pub(super) async fn serve_address(
             Err(Status::unauthenticated("missing or invalid bearer token"))
         }
     };
+    #[cfg(target_os = "macos")]
+    let find = service.find_service(true).map(|find| {
+        let interceptor = bearer.clone();
+        super::protocol::v6::find_server::FindServer::with_interceptor(find, interceptor)
+    });
     let authenticated_service = GitTermAgentServer::with_interceptor(service, bearer.clone());
     let mut server = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
@@ -3832,7 +3906,8 @@ pub(super) async fn serve_address(
     #[cfg(target_os = "macos")]
     let router = router
         .add_optional_service(catalog)
-        .add_optional_service(repo);
+        .add_optional_service(repo)
+        .add_optional_service(find);
     #[cfg(target_os = "macos")]
     let router = router.add_optional_service(marks.map(|services| {
         super::protocol::v6::review_marks_server::ReviewMarksServer::with_interceptor(
@@ -4918,6 +4993,8 @@ mod tests {
             stage4_floor: None,
             #[cfg(target_os = "macos")]
             stage4: None,
+            #[cfg(target_os = "macos")]
+            ranking: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,
