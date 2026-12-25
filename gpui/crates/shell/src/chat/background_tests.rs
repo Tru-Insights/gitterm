@@ -558,54 +558,62 @@ fn ev216_new_chat_inherits_active_tab_directory(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-fn row16_live_facts_persist_core_store_child_links(cx: &mut gpui::TestAppContext) {
-    if isolated("row16_live_facts_persist_core_store_child_links") {
+fn row16_agent_facts_rpc_preserves_child_links(cx: &mut gpui::TestAppContext) {
+    if isolated("row16_agent_facts_rpc_preserves_child_links") {
         return;
     }
+    use gitterm_core::{
+        chat_facts::{ChatChild, ChatFacts, ChildKind},
+        remote::client::{ChatFactId, HostAction, PrWatchAction},
+        work::pr_watch::Command,
+    };
     let _cleanup = crate::test_app::Cleanup::new(cx);
     repo();
-    let (shell, host, cx) = shell(cx);
-    let pane = active(&shell, cx);
-    host.update(cx, |host, _| {
-        let delegation = serde_json::from_value(serde_json::json!({"delegation_id":"placeholder-review","kind":"review","parent":{"session_uid":"gpui-500-1","chat_session_id":"placeholder-turn-chat","workspace":"Placeholder","cwd":root().join("repo")},"child":{"runner":"codex_review","thread_id":"placeholder-child"},"brief":"Placeholder review brief","status":{"state":"running"},"created_at":"2026-11-29T00:00:00Z","updated_at":"2026-11-29T00:00:00Z"})).unwrap();
-        host.host_mut().store_mut().as_mut().unwrap().insert_delegation(delegation).unwrap();
+    let (shell, _host, cx) = shell(cx);
+    let agent = cx.read(|cx| {
+        let fixture = &cx
+            .global::<super::agent_fixture::AgentFixtureOwner>()
+            ._process;
+        crate::remote_client::fixture_backend(fixture.config.clone())
     });
-    pane.update(cx, |pane, cx| {
-        // Admit a live-facts save in Iced too; a fresh conversation has no
-        // history catch-up to trigger an otherwise empty write.
-        assert_eq!(
-            pane.dispatch(
-                ChatIntent::Send {
-                    text: "first turn ACME-12".into(),
-                    images: vec![]
-                },
-                cx
-            )
-            .state,
-            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
-        )
-    });
-    let path = gitterm_core::chat_facts::facts_path(
-        &gitterm_core::chat_facts::facts_dir(&root().join("config")),
-        gitterm_core::chats::ChatBackend::Claude,
-        "placeholder-turn-chat",
-    )
-    .unwrap();
-    wait(cx, |cx| {
-        pane.read_with(cx, |p, _| p.saved.session_id.is_some() && !p.is_working())
-    });
-    let shutdown = pane.read_with(cx, |p, _| p.shutdown.clone());
-    shutdown.drain().unwrap();
-    let facts = gitterm_core::chat_facts::load_facts(&path)
-        .unwrap()
+    let child = ChatChild {
+        extra: Default::default(),
+        session_id: "placeholder-child".into(),
+        kind: ChildKind::Review,
+        delegation_id: Some("placeholder-review".into()),
+        task_id: None,
+        title: Some("Placeholder review brief".into()),
+    };
+    let command = Command::FlushFacts {
+        chat: "placeholder-turn-chat".into(),
+        pending: Box::default(),
+        children: vec![child.clone()],
+        transcript: None,
+        home: None,
+        repos: vec![],
+    };
+    let runtime = executor();
+    runtime
+        .block_on(agent.host_action(HostAction::PrWatch(PrWatchAction {
+            command_json: serde_json::to_string(&command).unwrap(),
+        })))
         .unwrap();
-    assert_eq!(facts.children.len(), 1);
-    assert_eq!(facts.children[0].session_id, "placeholder-child");
+    let rows = runtime
+        .block_on(agent.list_chat_facts(vec![ChatFactId {
+            provider: "claude".into(),
+            conversation_id: "placeholder-turn-chat".into(),
+        }]))
+        .unwrap();
+    let [row] = rows.facts.as_slice() else {
+        panic!("Expected the agent to return the saved chat facts");
+    };
     assert_eq!(
-        facts.children[0].title.as_deref(),
-        Some("Placeholder review brief")
+        serde_json::from_str::<ChatFacts>(&row.facts_json)
+            .unwrap()
+            .children,
+        [child]
     );
-    pane.update(cx, |pane, cx| pane.close(cx));
+    active(&shell, cx).update(cx, |pane, cx| pane.close(cx));
 }
 
 fn legacy_ref(repo: &Path) {
@@ -752,75 +760,6 @@ fn f1_park_stop_preserves_snapshots(cx: &mut gpui::TestAppContext) {
         1,
         "Park-Stop must retain snapshots"
     );
-}
-
-#[gpui::test]
-fn f2_facts_write_completes_across_runtime_generations(cx: &mut gpui::TestAppContext) {
-    if isolated("f2_facts_write_completes_across_runtime_generations") {
-        return;
-    }
-    let _cleanup = crate::test_app::Cleanup::new(cx);
-    repo();
-    let (shell, _host, cx) = shell(cx);
-    let pane = active(&shell, cx);
-    let shutdown = pane.read_with(cx, |p, _| p.shutdown.clone());
-    let (release, gate) = std::sync::mpsc::channel();
-    shutdown.sender.send(ShutdownCommand::Wait(gate)).unwrap();
-    pane.update(cx, |p, cx| {
-        p.saved.session_id = Some("placeholder-old".into());
-        p.live_tab.as_mut().unwrap().tab.chat_session_id = p.saved.session_id.clone();
-        p.controller.chat_facts.observe_user_text("OLD-12");
-        p.flush_chat_facts(true, None, cx);
-        let old = p.controller.source.clone();
-        p.controller.source = p
-            .controller
-            .adapter
-            .begin_runtime(p.controller.target.clone());
-        p.saved.session_id = Some("placeholder-new".into());
-        p.live_tab.as_mut().unwrap().tab.chat_session_id = p.saved.session_id.clone();
-        p.controller.chat_facts.observe_user_text("NEW-34");
-        p.receive_runtime_event(
-            &old,
-            RuntimeEvent::Harness(HarnessEvent::TextDelta("stale".into())),
-            cx,
-        );
-        p.flush_chat_facts(true, None, cx);
-    });
-    release.send(()).unwrap();
-    shutdown.drain().unwrap();
-    let path = |id| {
-        gitterm_core::chat_facts::facts_path(
-            &gitterm_core::chat_facts::facts_dir(&root().join("config")),
-            gitterm_core::chats::ChatBackend::Claude,
-            id,
-        )
-        .unwrap()
-    };
-    wait(cx, |_| path("placeholder-new").exists());
-    shutdown.drain().unwrap();
-    assert_eq!(
-        gitterm_core::chat_facts::load_facts(&path("placeholder-old"))
-            .unwrap()
-            .unwrap()
-            .issue_keys,
-        vec!["OLD-12"]
-    );
-    assert_eq!(
-        gitterm_core::chat_facts::load_facts(&path("placeholder-new"))
-            .unwrap()
-            .unwrap()
-            .issue_keys,
-        vec!["NEW-34"]
-    );
-    pane.update(cx, |p, cx| {
-        p.controller.chat_facts.observe_user_text("NEXT-56");
-        p.flush_chat_facts(true, None, cx);
-    });
-    wait(cx, |_| {
-        gitterm_core::chat_facts::load_facts(&path("placeholder-new"))
-            .unwrap()
-            .is_some_and(|facts| facts.issue_keys.contains(&"NEXT-56".into()))
-    });
 }
 
 #[gpui::test]

@@ -397,6 +397,22 @@ impl ServiceContext {
     pub fn is_preview(&self) -> bool {
         !matches!(self.mode, Mode::Production)
     }
+
+    #[cfg(feature = "agent-host")]
+    pub(crate) fn fixture_roots(&self) -> &[PathBuf] {
+        match &self.mode {
+            Mode::FixtureLaunch { fixtures, .. } => fixtures,
+            Mode::Preview(_) | Mode::Production => &[],
+        }
+    }
+
+    #[cfg(feature = "agent-host")]
+    pub(crate) fn preview_scope(&self) -> Option<Arc<Preview>> {
+        match &self.mode {
+            Mode::Preview(preview) | Mode::FixtureLaunch { preview, .. } => Some(preview.clone()),
+            Mode::Production => None,
+        }
+    }
     pub fn state_root(&self) -> &Path {
         &self.root
     }
@@ -406,7 +422,11 @@ impl ServiceContext {
     /// The same relative name as production's `browser-profile`, so cutover
     /// changes only the root. In preview it is checked to stay inside it.
     pub fn browser_profile_dir(&self) -> io::Result<PathBuf> {
-        let dir = self.root.join("browser-profile");
+        self.browser_profile_dir_at(&self.root)
+    }
+
+    pub fn browser_profile_dir_at(&self, browser_root: &Path) -> io::Result<PathBuf> {
+        let dir = browser_root.join("browser-profile");
         match &self.mode {
             Mode::Preview(preview) | Mode::FixtureLaunch { preview, .. } => preview.scoped(&dir),
             Mode::Production => Ok(dir),

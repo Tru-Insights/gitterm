@@ -13,21 +13,28 @@ pub(super) fn owned_rows(snapshot: &Snapshot) -> Result<Vec<WorkspaceConfig<Stri
 }
 
 fn rows(snapshot: &Snapshot) -> Result<Vec<WorkspaceConfig<String>>> {
-    let document: WorkspacesFile<String> =
-        serde_json::from_value(Value::Object(snapshot.document.clone())).map_err(|error| {
+    let document: WorkspacesFile<String> = serde_json::from_value(projection_document(snapshot))
+        .map_err(|error| {
             CatalogError::Invalid(format!("decode workspace catalog rows: {error}"))
         })?;
     Ok(document.workspaces)
 }
 
 pub(super) fn task_workspaces(snapshot: &Snapshot) -> Result<WorkspacesFile> {
-    let mut file =
-        serde_json::from_value::<WorkspacesFile>(Value::Object(snapshot.document.clone()))
-            .map_err(|error| {
-                CatalogError::Invalid(format!("decode workspace settings: {error}"))
-            })?;
+    let mut file = serde_json::from_value::<WorkspacesFile>(projection_document(snapshot))
+        .map_err(|error| CatalogError::Invalid(format!("decode workspace settings: {error}")))?;
     file.normalize_repos();
     Ok(file)
+}
+
+fn projection_document(snapshot: &Snapshot) -> Value {
+    let mut document = snapshot.document.clone();
+    // P stores selection in the device shard. These projections only use the
+    // workspaces and repos, but the legacy WorkspacesFile decoder needs an index.
+    document
+        .entry("active_workspace")
+        .or_insert_with(|| Value::from(0));
+    Value::Object(document)
 }
 
 fn is_local(row: &WorkspaceConfig<String>) -> bool {

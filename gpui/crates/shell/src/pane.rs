@@ -214,9 +214,7 @@ impl Pane {
                     ..Default::default()
                 };
                 let mut launch = launch;
-                if let Some(target) = &session {
-                    crate::browser::terminal_environment(&mut launch, &target.session_uid, cx);
-                }
+                crate::browser::terminal_environment(&mut launch, cx);
                 // Headless fixtures must not run host rc/session-restore scripts.
                 #[cfg(test)]
                 let launch = TerminalLaunch {
@@ -304,6 +302,7 @@ impl Pane {
                                     | PaneKind::BottomTerminal(_, Some((_, true)))
                             ),
                             catalog_workspace,
+                            crate::chat::policy::is_live(cx),
                         )
                         .map(|source| {
                             PlainTerminalStart::Agent(terminal_setup::local_pty(source, cx))

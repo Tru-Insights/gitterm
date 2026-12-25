@@ -303,7 +303,7 @@ fn run_output_url_matches_iced_patterns() {
 }
 
 #[gpui::test]
-fn usage_limits_filters_and_pin_are_read_only(cx: &mut TestAppContext) {
+fn preview_usage_keeps_filters_and_shows_plan_limits_unavailable(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     use gitterm_core::plan_limits::{PlanLimitsFile, Provider, RoutingPin};
     let (root, shell, cx) = fixture(cx);
@@ -321,7 +321,15 @@ fn usage_limits_filters_and_pin_are_read_only(cx: &mut TestAppContext) {
     dispatch(app_menus::UsageViewToggle, cx);
     let page = cx.read(|cx| {
         let shell = shell.read(cx);
-        assert_eq!(shell.usage_input.plan_limits.pin, Some(pin));
+        assert!(shell.usage_input.plan_limits.pin.is_none());
+        assert!(
+            shell
+                .usage_page
+                .read(cx)
+                .display_lines()
+                .iter()
+                .any(|line| { line == crate::workspace_config::PREVIEW_AGENT_UNAVAILABLE })
+        );
         shell.usage_page.clone()
     });
     for intent in [

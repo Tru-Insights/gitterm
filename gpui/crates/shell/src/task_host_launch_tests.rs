@@ -1355,7 +1355,7 @@ fn fixture_claude_trust_written_to_pinned_config(cx: &mut TestAppContext) {
 /// Advances the fixture tick (delivery and queue promotion) until `done`.
 fn tick_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
     wait_until(cx, |cx| {
-        cx.executor().advance_clock(crate::task_host::DELIVERY_POLL);
+        cx.executor().advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
         done(cx)
     });
@@ -1388,7 +1388,7 @@ fn queued_launch_promoted_when_a_slot_frees(cx: &mut TestAppContext) {
     let queued = launches.launch(&waiting, Some("Codex"), cx).unwrap();
     assert_eq!(queued["queued"], true, "{queued}");
     // The slot is held: a tick starts nothing.
-    cx.executor().advance_clock(crate::task_host::DELIVERY_POLL);
+    cx.executor().advance_clock(Duration::from_millis(250));
     cx.run_until_parked();
     assert_eq!(launches.agent.runs(), 1);
     assert_eq!(
@@ -1397,7 +1397,13 @@ fn queued_launch_promoted_when_a_slot_frees(cx: &mut TestAppContext) {
     );
     // The running session's child exits, freeing the slot.
     launches.kill(1);
-    tick_until(cx, |_| launches.agent.started(2));
+    tick_until(cx, |cx| {
+        launches
+            .runs
+            .owner
+            .update(cx, |owner, cx| owner.test_promote_queued_tasks(cx));
+        launches.agent.started(2)
+    });
     let task = stored_task(&launches.runs.owner, &waiting, cx);
     assert_eq!(task.lifecycle, TaskLifecycle::Running);
     assert_eq!(task.sessions.len(), 1);

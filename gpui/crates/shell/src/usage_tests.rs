@@ -163,6 +163,21 @@ fn fixture_input() -> UsageInput {
 }
 
 #[test]
+fn preview_usage_shows_agent_unavailability_without_limits_or_pin_controls() {
+    let mut input = fixture_input();
+    input.limits_unavailable = true;
+    let lines = UsagePage::from_input(input).display_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == crate::workspace_config::PREVIEW_AGENT_UNAVAILABLE)
+    );
+    assert!(!lines.iter().any(|line| line.starts_with("Send work to ")));
+    assert!(!lines.iter().any(|line| line.contains("12%")));
+    assert!(lines.iter().any(|line| line == "Usage"));
+}
+
+#[test]
 fn usage_shows_the_saved_pin_when_a_limit_hold_overrides_it() {
     let mut input = fixture_input();
     input.plan_limits.pin = Some(RoutingPin {

@@ -50,14 +50,54 @@ fn local(agent: &Path) -> Arc<LocalHost> {
     LocalHost::new(&chats, agent, "fixture".into()).unwrap()
 }
 
+#[tokio::test]
+async fn no_tokens_to_client() {
+    use super::super::protocol::v6::{task_host_event::Message, TaskHostHello};
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let (_held, task, browser) = reserve_ports();
+    write_config(
+        agent.path(),
+        task.local_addr().unwrap(),
+        browser.local_addr().unwrap(),
+    );
+    drop((task, browser));
+    let local = local(agent.path());
+    let owner = AgentTaskHost::start(
+        desktop.path(),
+        agent.path(),
+        Arc::new(SessionManager::default()),
+        &local,
+    )
+    .unwrap();
+    let (send, mut events) = mpsc::unbounded_channel();
+    let _link = local.register(TaskHostHello::default(), send).unwrap();
+    local.snapshot();
+    let Some(Message::ReplayDone(replay)) = events.recv().await.unwrap().unwrap().message else {
+        panic!("a fresh local link should start with replay, without credentials");
+    };
+    assert!(!replay.link_generation.is_empty());
+    local.set_task_host_error("fixture failure".into());
+    local.set_task_host_error(String::new());
+    for expected in ["fixture failure", ""] {
+        assert!(matches!(events.try_recv().unwrap().unwrap().message,
+            Some(Message::TaskHostErrorChanged(error)) if error == expected));
+    }
+    assert!(events.try_recv().is_err());
+    owner.shutdown().await.unwrap();
+}
+
 fn endpoints(owner: &AgentTaskHost) -> (String, String, String, String) {
     let connection = owner.connection.lock().unwrap();
     let task = connection.as_ref().unwrap();
     (
         task.endpoint().into(),
         task.terminal_environment(None)[1].1.clone(),
-        owner.browser.connection.endpoint().into(),
-        owner.browser.connection.terminal_environment(None)[1]
+        owner.browser_connection().unwrap().endpoint().into(),
+        owner
+            .browser_connection()
+            .unwrap()
+            .terminal_environment(None)[1]
             .1
             .clone(),
     )
@@ -290,17 +330,18 @@ async fn tru150_fixed_endpoints_and_credentials_survive_two_host_starts() {
         .unwrap();
     local.snapshot();
     let event = rx.recv().await.unwrap().unwrap();
-    let Some(super::super::protocol::v6::task_host_event::Message::TaskMcp(mcp)) = event.message
+    let Some(super::super::protocol::v6::task_host_event::Message::ReplayDone(replay)) =
+        event.message
     else {
-        panic!("expected endpoints")
+        panic!("first link event must be replay without MCP credentials")
     };
     local.ready().unwrap();
     local
-        .set_browser_callers(&["closed".into()], &mcp.link_generation)
+        .set_browser_callers(&["closed".into()], &replay.link_generation)
         .unwrap();
     assert!(local.browser_terminal_caller("closed"));
     local
-        .set_browser_callers(&[], &mcp.link_generation)
+        .set_browser_callers(&[], &replay.link_generation)
         .unwrap();
     for caller in ["unregistered", "closed"] {
         let browser_url = format!("{}?caller={caller}", before.2);
@@ -320,7 +361,7 @@ async fn tru150_fixed_endpoints_and_credentials_survive_two_host_starts() {
 }
 
 #[tokio::test]
-async fn tru150_either_occupied_port_refuses_without_recovery_or_partial_server() {
+async fn stage6_either_occupied_port_leaves_the_other_service_running() {
     for browser_busy in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let agent = tempfile::tempdir().unwrap();
@@ -328,38 +369,46 @@ async fn tru150_either_occupied_port_refuses_without_recovery_or_partial_server(
         let task = task_port.local_addr().unwrap();
         let browser = browser_port.local_addr().unwrap();
         write_config(agent.path(), task, browser);
-        let (busy_addr, busy, available) = if browser_busy {
-            (browser, browser_port, task_port)
+        let (name, busy_addr, busy, available) = if browser_busy {
+            ("browser_mcp", browser, browser_port, task_port)
         } else {
-            (task, task_port, browser_port)
+            ("task_mcp", task, task_port, browser_port)
         };
         let os_error = TcpListener::bind(busy_addr).unwrap_err().to_string();
         let local = local(agent.path());
-        let start = || {
-            AgentTaskHost::start(
-                root.path(),
-                agent.path(),
-                Arc::new(SessionManager::default()),
-                &local,
-            )
-        };
         drop(available);
-        let error = start().map(drop).unwrap_err().to_string();
-        assert!(error.contains(&busy_addr.to_string()), "{error}");
-        assert!(error.contains(&os_error), "{error}");
-        assert!(!local.owns_tasks());
-        assert!(!agent.path().join(CRASH_MARKER).exists());
-        assert!(!root.path().join("tasks.json").exists());
+        let host = AgentTaskHost::start(
+            root.path(),
+            agent.path(),
+            Arc::new(SessionManager::default()),
+            &local,
+        )
+        .unwrap();
+        let statuses = host.readiness();
+        let failure = statuses.iter().find(|status| status.name == name).unwrap();
+        assert_eq!(failure.reason, "port_in_use");
+        assert!(failure.error.contains(&busy_addr.to_string()));
+        assert!(failure.error.contains(&os_error));
+        assert!(statuses
+            .iter()
+            .filter(|status| status.name != name)
+            .all(|status| status.ready));
+        assert_eq!(local.owns_tasks(), browser_busy);
         assert!(StateLock::try_acquire(root.path(), TASK_LOCK_FILE)
             .unwrap()
-            .is_some());
-        if browser_busy {
-            assert!(TcpListener::bind(task).is_ok());
-        }
+            .is_none());
+
         drop(busy);
-        let retry = start().unwrap();
-        assert_eq!(endpoints(&retry).0, format!("http://{task}/mcp"));
-        assert_eq!(endpoints(&retry).2, format!("http://{browser}/mcp"));
-        retry.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while host.readiness().iter().any(|status| !status.ready) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(local.owns_tasks());
+        assert_eq!(endpoints(&host).0, format!("http://{task}/mcp"));
+        assert_eq!(endpoints(&host).2, format!("http://{browser}/mcp"));
+        host.shutdown().await.unwrap();
     }
 }

@@ -1,7 +1,10 @@
 //! Task-host link to the local agent. Preview has its own isolated agent.
 #[path = "agent_lifecycle.rs"]
 pub(crate) mod lifecycle;
-use gitterm_core::{harness::claude::ClaudeSessionConfig, remote::config::RemoteAgentConfig};
+use gitterm_core::{
+    harness::claude::ClaudeSessionConfig,
+    remote::{client::RemoteAgentBackend, config::RemoteAgentConfig},
+};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -80,6 +83,25 @@ impl Drop for WorkerEvents {
     }
 }
 pub(crate) trait LocalAgentLink: Send + Sync {
+    fn watch_prs(
+        &self,
+        _after: Option<gitterm_core::remote::client::PrRevision>,
+    ) -> Result<mpsc::Receiver<Result<gitterm_core::remote::client::WatchPrsEvent, String>>, String>
+    {
+        Err("Update the GitTerm agent to watch pull requests".into())
+    }
+    fn list_chat_facts(
+        &self,
+        _ids: Vec<gitterm_core::remote::client::ChatFactId>,
+    ) -> Result<Vec<gitterm_core::remote::client::ChatFact>, String> {
+        Err("Agent chat facts unavailable".into())
+    }
+    fn snapshot_checkouts(&self) -> Result<Vec<String>, String> {
+        Err("Agent snapshot checkout paths unavailable".into())
+    }
+    fn plan_limits(&self) -> Result<gitterm_core::plan_limits::PlanLimitsFile, String> {
+        Err("Agent plan limits unavailable".into())
+    }
     fn phone_host(
         &self,
         _enabled: Option<bool>,
@@ -295,6 +317,95 @@ impl LocalAgentLink for SystemLink {
     }
 }
 impl LocalAgentLink for TransportLink {
+    fn watch_prs(
+        &self,
+        after: Option<gitterm_core::remote::client::PrRevision>,
+    ) -> Result<mpsc::Receiver<Result<gitterm_core::remote::client::WatchPrsEvent, String>>, String>
+    {
+        let backend = system_backend()?;
+        let (send, receive) = mpsc::channel(4);
+        std::thread::Builder::new()
+            .name("gitterm-pr-watch".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match result {
+                    Ok(runtime) => runtime.block_on(async {
+                        let result = async {
+                            let mut stream =
+                                tokio::time::timeout(REQUEST_TIMEOUT, backend.watch_prs(after))
+                                    .await
+                                    .map_err(|_| "Watch PRs timed out".to_string())?
+                                    .map_err(|error| error.to_string())?;
+                            loop {
+                                let message = tokio::select! {
+                                    _ = send.closed() => return Ok(()),
+                                    message = stream.message() => message,
+                                };
+                                let event = message
+                                    .map_err(|error| error.to_string())?
+                                    .ok_or("Agent PR stream ended")?;
+                                if send.send(Ok(event)).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        .await;
+                        if let Err(error) = result {
+                            _ = send.send(Err(error)).await;
+                        }
+                    }),
+                    Err(error) => {
+                        _ = send.blocking_send(Err(error.to_string()));
+                    }
+                }
+            })
+            .map_err(|error| format!("Start PR watch: {error}"))?;
+        Ok(receive)
+    }
+    fn snapshot_checkouts(&self) -> Result<Vec<String>, String> {
+        system_call(|backend| {
+            Box::pin(async move {
+                backend
+                    .snapshot_checkouts()
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        })
+    }
+    fn list_chat_facts(
+        &self,
+        ids: Vec<gitterm_core::remote::client::ChatFactId>,
+    ) -> Result<Vec<gitterm_core::remote::client::ChatFact>, String> {
+        system_call(move |backend| {
+            Box::pin(async move {
+                let mut facts = Vec::new();
+                for batch in ids.chunks(500) {
+                    facts.extend(
+                        backend
+                            .list_chat_facts(batch.to_vec())
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .facts,
+                    );
+                }
+                Ok(facts)
+            })
+        })
+    }
+    fn plan_limits(&self) -> Result<gitterm_core::plan_limits::PlanLimitsFile, String> {
+        system_call(|backend| {
+            Box::pin(async move {
+                let response = backend
+                    .get_plan_limits()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                serde_json::from_str(&response.file_json)
+                    .map_err(|error| format!("Read agent plan limits: {error}"))
+            })
+        })
+    }
     fn phone_host(
         &self,
         enabled: Option<bool>,
@@ -374,16 +485,7 @@ impl LocalAgentLink for TransportLink {
         &self,
         request: gitterm_core::remote::client::TaskControlRequest,
     ) -> Result<serde_json::Value, String> {
-        system_call(move |backend| {
-            Box::pin(async move {
-                let result = backend
-                    .task_control(request)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                serde_json::from_str(&result.result_json)
-                    .map_err(|e| format!("Decode agent task control: {e}"))
-            })
-        })
+        task_control_at(system_backend()?, request)
     }
     fn browser_ui(
         &self,
@@ -402,60 +504,103 @@ impl LocalAgentLink for TransportLink {
         })
     }
     fn watch_tasks(&self) -> Result<WorkerEvents, String> {
-        let backend = system_backend()?;
-        let (send, receive) = std::sync::mpsc::channel();
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let running = alive.clone();
-        std::thread::Builder::new()
-            .name("gitterm-task-watch".into())
-            .spawn(move || {
-                let result = (|| {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| e.to_string())?;
-                    runtime.block_on(async {
-                        let mut stream = tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
-                            backend.watch_tasks(),
-                        )
-                        .await
-                        .map_err(|_| "Watch tasks timed out".to_string())?
-                        .map_err(|e| e.to_string())?;
-                        while running.load(std::sync::atomic::Ordering::Relaxed) {
-                            // Poll receiver lifetime even when the stream is idle.
-                            match tokio::time::timeout(
-                                std::time::Duration::from_secs(1),
-                                stream.message(),
-                            )
-                            .await
-                            {
-                                Err(_) => {}
-                                Ok(Ok(Some(event))) => {
-                                    if send.send(Ok(event)).is_err() {
-                                        return Ok(());
-                                    }
-                                }
-                                Ok(Ok(None)) => return Err("Agent task watch ended".into()),
-                                Ok(Err(error)) => return Err(format!("Watch tasks: {error}")),
-                            }
-                        }
-                        Ok(())
-                    })
-                })();
-                if let Err(error) = result {
-                    let _ = send.send(Err(error));
-                }
-            })
-            .map_err(|e| format!("Start task watch: {e}"))?;
-        Ok(WorkerEvents {
-            receiver: receive,
-            alive,
-        })
+        watch_agent_tasks(system_backend()?)
     }
     fn connect(&self, hello: Hello) -> Result<Connection, String> {
         connect_system(system_agent()?, hello).map_err(|e| e.to_string())
     }
+}
+
+pub(crate) struct PreviewTaskLink {
+    pub(crate) agent: RemoteAgentConfig,
+    pub(crate) backend: RemoteAgentBackend,
+}
+
+impl LocalAgentLink for PreviewTaskLink {
+    fn connect(&self, hello: Hello) -> Result<Connection, String> {
+        connect_agent(self.agent.clone(), self.backend.clone(), hello).map_err(|e| e.to_string())
+    }
+
+    fn task_control(
+        &self,
+        request: gitterm_core::remote::client::TaskControlRequest,
+    ) -> Result<serde_json::Value, String> {
+        task_control_at(self.backend.clone(), request)
+    }
+
+    fn watch_tasks(&self) -> Result<WorkerEvents, String> {
+        watch_agent_tasks(self.backend.clone())
+    }
+}
+
+fn task_control_at(
+    backend: gitterm_core::remote::client::RemoteAgentBackend,
+    request: gitterm_core::remote::client::TaskControlRequest,
+) -> Result<serde_json::Value, String> {
+    agent_call(backend, Some(REQUEST_TIMEOUT), move |backend| {
+        Box::pin(async move {
+            let result = backend
+                .task_control(request)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::from_str(&result.result_json)
+                .map_err(|e| format!("Decode agent task control: {e}"))
+        })
+    })
+}
+
+fn watch_agent_tasks(
+    backend: gitterm_core::remote::client::RemoteAgentBackend,
+) -> Result<WorkerEvents, String> {
+    let (send, receive) = std::sync::mpsc::channel();
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let running = alive.clone();
+    std::thread::Builder::new()
+        .name("gitterm-task-watch".into())
+        .spawn(move || {
+            let result = (|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                runtime.block_on(async {
+                    let mut stream = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        backend.watch_tasks_with_pr_deltas(true),
+                    )
+                    .await
+                    .map_err(|_| "Watch tasks timed out".to_string())?
+                    .map_err(|e| e.to_string())?;
+                    while running.load(std::sync::atomic::Ordering::Relaxed) {
+                        // Poll receiver lifetime even when the stream is idle.
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            stream.message(),
+                        )
+                        .await
+                        {
+                            Err(_) => {}
+                            Ok(Ok(Some(event))) => {
+                                if send.send(Ok(event)).is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            Ok(Ok(None)) => return Err("Agent task watch ended".into()),
+                            Ok(Err(error)) => return Err(format!("Watch tasks: {error}")),
+                        }
+                    }
+                    Ok(())
+                })
+            })();
+            if let Err(error) = result {
+                let _ = send.send(Err(error));
+            }
+        })
+        .map_err(|e| format!("Start task watch: {e}"))?;
+    Ok(WorkerEvents {
+        receiver: receive,
+        alive,
+    })
 }
 
 pub(super) const AGENT_ROOT_ENV: &str = "GITTERM_V6_AGENT_CONFIG_DIR";
@@ -503,7 +648,16 @@ fn system_call_with_timeout<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T, String> {
-    let backend = system_backend()?;
+    agent_call(system_backend()?, timeout, call)
+}
+
+fn agent_call<T: Send + 'static>(
+    backend: gitterm_core::remote::client::RemoteAgentBackend,
+    timeout: Option<std::time::Duration>,
+    call: impl FnOnce(gitterm_core::remote::client::RemoteAgentBackend) -> SystemFuture<T>
+    + Send
+    + 'static,
+) -> Result<T, String> {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -524,6 +678,15 @@ fn system_call_with_timeout<T: Send + 'static>(
 }
 
 fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, LinkError> {
+    let backend = local_backend(agent.clone()).map_err(LinkError::Other)?;
+    connect_agent(agent, backend, hello)
+}
+
+fn connect_agent(
+    agent: RemoteAgentConfig,
+    backend: RemoteAgentBackend,
+    hello: Hello,
+) -> Result<Connection, LinkError> {
     let (started, result) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("gitterm-local-agent-link".into())
@@ -541,13 +704,6 @@ fn connect_system(agent: RemoteAgentConfig, hello: Hello) -> Result<Connection, 
                 }
             };
             runtime.block_on(async move {
-                let backend = match local_backend(agent.clone()) {
-                    Ok(backend) => backend,
-                    Err(error) => {
-                        let _ = started.send(Err(LinkError::Other(error)));
-                        return;
-                    }
-                };
                 let connected = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
                     gitterm_core::remote::task_host_link::connect(&backend, hello),

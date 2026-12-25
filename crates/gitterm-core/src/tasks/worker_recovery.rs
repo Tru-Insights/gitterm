@@ -466,7 +466,7 @@ impl TaskStore {
             return Ok(0);
         }
 
-        let mut candidate = self.document.clone();
+        let mut candidate = self.document.as_ref().clone();
         let delegate_indices = candidate
             .delegations
             .iter()
@@ -476,12 +476,15 @@ impl TaskStore {
         if migrate {
             candidate.worker_recovery_version = Some(MIGRATION);
         }
+        let mut changed_delegations = Vec::new();
         for index in queue_flags {
+            changed_delegations.push(index);
             let delegation = &mut candidate.delegations[index];
             delegation.worker_recovery_required = false;
             delegation.updated_at = timestamp.to_string();
         }
         for index in other_interrupted {
+            changed_delegations.push(index);
             let delegation = &mut candidate.delegations[index];
             delegation.status = DelegationStatus::Interrupted;
             delegation.updated_at = timestamp.to_string();
@@ -492,7 +495,10 @@ impl TaskStore {
                 .delegation_id
                 .as_ref()
                 .and_then(|id| delegate_indices.get(id))
-                .map(|&index| &mut candidate.delegations[index]);
+                .map(|&index| {
+                    changed_delegations.push(index);
+                    &mut candidate.delegations[index]
+                });
             match evidence {
                 WorkerRecoveryEvidence::Fenced(reason) => {
                     let fence = target.fence(reason.clone());
@@ -530,7 +536,8 @@ impl TaskStore {
             before_migration()
                 .map_err(|detail| TaskStoreError::new(OPERATION, &self.path, detail))?;
         }
-        self.commit_candidate(candidate)?;
+        let tasks: Vec<_> = changes.iter().map(|(index, _, _)| *index).collect();
+        self.commit_candidate(candidate, &tasks, &changed_delegations)?;
         Ok(changes.len())
     }
 }
@@ -828,11 +835,12 @@ impl TaskStore {
             }
         }
 
-        let mut candidate = self.document.clone();
-        let task = candidate
+        let mut candidate = self.document.as_ref().clone();
+        let (task_row, task) = candidate
             .tasks
             .iter_mut()
-            .find(|task| task.task_id == task_id)
+            .enumerate()
+            .find(|(_, task)| task.task_id == task_id)
             .expect("attested task exists in candidate");
         task.worker_recovery_fences
             .retain(|fence| fence != expected);
@@ -848,17 +856,19 @@ impl TaskStore {
             candidate
                 .delegations
                 .iter_mut()
-                .find(|delegation| delegation.delegation_id == *id)
+                .enumerate()
+                .find(|(_, delegation)| delegation.delegation_id == *id)
         });
+        let delegation_row = delegation.as_ref().map(|(row, _)| *row);
         resolve_worker(
             task,
             expected.session_id.as_deref(),
-            delegation,
+            delegation.map(|(_, record)| record),
             None,
             timestamp,
         );
         task.updated_at = timestamp.to_string();
-        self.commit_candidate(candidate)?;
+        self.commit_candidate(candidate, &[task_row], delegation_row.as_slice())?;
         Ok(true)
     }
 }

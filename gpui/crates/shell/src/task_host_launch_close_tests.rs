@@ -158,52 +158,6 @@ fn a_blocked_worker_pane_needs_the_user_until_typed_into(cx: &mut TestAppContext
     launches.kill(1);
 }
 
-/// Gap 3, Iced's `close_final_workers` on the Tick after delivery: a
-/// worker's final session closes once its result went out (here its
-/// requesting chat is not open, so it is never sent automatically); its
-/// pane closes, its child is reaped and its task ends Completed. Before
-/// the worker reports, the tick closes nothing.
-#[gpui::test]
-fn a_final_worker_pane_closes_after_its_result_went_out(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    let launches = Launches::start(cx);
-    let task = launches.create(cx);
-    launches.runs.owner.update(cx, |owner, _| {
-        owner.own_worker(worker_delegation("worker", &task, "gone"))
-    });
-    let config = tempfile::tempdir().unwrap();
-    let (shell, vcx, session) = adopted_in(&launches, &task, config.path(), true, cx);
-    let (pid, descendant) = (launches.agent.pid(1), launches.agent.descendant(1));
-    vcx.executor()
-        .advance_clock(crate::task_host::DELIVERY_POLL);
-    vcx.run_until_parked();
-    assert!(session_holding(&shell, &session, vcx).is_some());
-    // Iced's `FinalWorkerStopped` keeps another active tab and the selection.
-    let general = session_tasks(&shell, vcx)[0].0;
-    shell.update_in(vcx, |shell, window, cx| {
-        shell.strip_outcome(
-            crate::session_strip::Outcome::SelectSession(general),
-            window,
-            cx,
-        )
-    });
-
-    report(&launches, &task, &session, "done", vcx);
-    tick_until(vcx, |cx| session_holding(&shell, &session, cx).is_none());
-    assert_eq!(landed(&shell, vcx), (Some(general), true));
-    assert_eq!(vcx.read(|cx| shell.read(cx).selected_task.clone()), None);
-    wait_until(vcx, |_| !exists(&pid) && !exists(&descendant));
-    assert_eq!(
-        launches.saved().get(&task).unwrap().lifecycle,
-        TaskLifecycle::Completed
-    );
-    let tracked = launches
-        .runs
-        .owner
-        .read_with(vcx, |owner, _| owner.launched_live(&session));
-    assert_eq!(tracked, None);
-}
-
 /// Launches a plain terminal session of `task` and waits for its pane.
 fn open(
     launches: &Launches,

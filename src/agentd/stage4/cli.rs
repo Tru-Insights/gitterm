@@ -98,15 +98,22 @@ pub async fn run(
         .await
         .map_err(|error| format!("connect to the agent: {error}"))?;
     let mut client = pb::stage4_activation_client::Stage4ActivationClient::new(channel);
+    let mut request = tonic::Request::new(pb::ActivateDesktopStateRequest {
+        gpui_root: options
+            .gpui_root
+            .map(|root| root.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        files: vec![],
+        confirmed: options.confirmed,
+    });
+    request.metadata_mut().insert(
+        gitterm_core::stage4::STORES_HEADER,
+        gitterm_core::stage4::stores_header_value(gitterm_core::stage4::CLIENT_STORES)
+            .parse()
+            .expect("handoff names are valid ASCII metadata"),
+    );
     let response = client
-        .activate_desktop_state(pb::ActivateDesktopStateRequest {
-            gpui_root: options
-                .gpui_root
-                .map(|root| root.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            files: vec![],
-            confirmed: options.confirmed,
-        })
+        .activate_desktop_state(request)
         .await
         .map_err(|status| status.message().to_owned())?;
     let mut receipts = response.into_inner().receipts;
@@ -114,13 +121,15 @@ pub async fn run(
         gitterm_core::stage4::HANDOFF_WORK,
         gitterm_core::stage4::HANDOFF_REVIEW_MARKS,
     ] {
-        let receipt = client
-            .activate_store(pb::ActivateStoreRequest {
-                handoff: handoff.into(),
-            })
-            .await
-            .map_err(|status| status.message().to_owned())?;
-        receipts.push(receipt.into_inner());
+        if !receipts.iter().any(|receipt| receipt.handoff == handoff) {
+            let receipt = client
+                .activate_store(pb::ActivateStoreRequest {
+                    handoff: handoff.into(),
+                })
+                .await
+                .map_err(|status| status.message().to_owned())?;
+            receipts.push(receipt.into_inner());
+        }
     }
     Ok(receipts)
 }

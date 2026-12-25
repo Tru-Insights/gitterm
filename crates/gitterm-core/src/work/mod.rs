@@ -19,6 +19,9 @@ pub mod pr_created;
 pub mod worktrees;
 
 #[cfg(feature = "runtime")]
+mod pr_task_inputs;
+
+#[cfg(feature = "runtime")]
 pub mod pr_watch;
 
 #[cfg(any(feature = "agent-host", all(test, feature = "runtime")))]

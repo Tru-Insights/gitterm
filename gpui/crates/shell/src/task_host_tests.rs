@@ -22,6 +22,40 @@ use std::{
 
 const LOCK_CHILD_ENV: &str = "GITTERM_B4_LOCK_CHILD_ROOT";
 
+/// Limit readings supplied by the task RPC fixture.
+pub(crate) fn fixture_plan_limits(source: &Path) -> gitterm_core::plan_limits::PlanLimitsFile {
+    use gitterm_core::plan_limits::PlanLimitsFile;
+    PlanLimitsFile::load(&PlanLimitsFile::path_in(source))
+}
+
+/// Test agent endpoint for fixtures that exercise worker launch and task
+/// commands against the fixture's in-memory ingress. Always uses an OS port.
+pub(crate) fn start_rpc_fixture(
+    services: &gitterm_core::preview::service::ServiceContext,
+    read_only: bool,
+    commands: gitterm_core::task_mcp::TaskControlSender,
+    runtime: &tokio::runtime::Runtime,
+) -> anyhow::Result<(
+    Option<gitterm_core::task_mcp::TaskMcpConnection>,
+    Vec<tokio::task::JoinHandle<()>>,
+)> {
+    if read_only {
+        return Ok((None, Vec::new()));
+    }
+    let (connection, server) = gitterm_core::task_mcp::prepare_on(
+        gitterm_core::loopback::ListenerBind::LoopbackEphemeral,
+        services.task_mcp().token().to_owned(),
+        commands,
+        gitterm_browser::browser_control::html_preview_runner_in(services),
+        env!("CARGO_PKG_VERSION"),
+    )?;
+    let job = runtime.spawn(async move {
+        if let Err(error) = server.run().await {
+            eprintln!("Task RPC fixture stopped: {error}");
+        }
+    });
+    Ok((Some(connection), vec![job]))
+}
 #[test]
 fn ingress_poll_backs_off_while_idle_and_resets_on_activity() {
     let mut poll = IngressPoll::default();
@@ -251,30 +285,6 @@ impl McpClient {
             serde_json::from_str(json).unwrap_or_else(|error| panic!("{error}: {body:?}"));
         response["result"].clone()
     }
-    fn call_pumping(
-        &self,
-        cx: &mut TestAppContext,
-        tool: &str,
-        arguments: serde_json::Value,
-    ) -> serde_json::Value {
-        let client = self.clone();
-        let tool = tool.to_owned();
-        let (sender, received) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(client.call(&tool, arguments));
-        });
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            cx.run_until_parked();
-            if let Ok(value) = received.try_recv() {
-                return value;
-            }
-            assert!(Instant::now() < deadline, "browser did not answer");
-            std::thread::sleep(Duration::from_millis(10));
-            cx.background_executor
-                .advance_clock(Duration::from_millis(10));
-        }
-    }
     fn post(&self, body: serde_json::Value) -> (String, String) {
         let body = body.to_string();
         let mut stream = std::net::TcpStream::connect(&self.address).unwrap();
@@ -323,140 +333,6 @@ fn dechunk(mut body: &str) -> String {
     out
 }
 
-/// The native Live chat descriptor and CLI environment both come from the
-/// admitted production host. A browser write reaches MCP without launching
-/// Chrome (disconnecting an owner with no targets is a successful write).
-#[gpui::test]
-fn live_browser_chat_write_and_cli_descriptors_use_the_host_context(cx: &mut TestAppContext) {
-    use gitterm_core::{
-        preview::service::ServiceContext,
-        task_commands::mcp_protocol::{BROWSER_MCP_TOKEN_ENV, BROWSER_MCP_URL_ENV},
-    };
-    cx.background_executor.allow_parking();
-    let fixture = Fixture::new();
-    fixture.write_iced(vec![], vec![]);
-    let services = Arc::new(
-        ServiceContext::production(&fixture.iced, "fixture-live-browser")
-            .unwrap()
-            .for_gpui_live(),
-    );
-    let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
-    let (config, _) = fixture.config();
-    let owner = cx
-        .update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx))
-        .unwrap();
-    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(owner.clone())));
-    let descriptors = owner.read_with(cx, |host, _| host.claude_mcp_servers("fixture-live-chat"));
-    let browser = &descriptors[1];
-    let env = |key: &str| {
-        browser
-            .env
-            .iter()
-            .find(|(name, _)| name == key)
-            .unwrap()
-            .1
-            .clone()
-    };
-    assert!(env(BROWSER_MCP_URL_ENV).ends_with("?caller=fixture-live-chat"));
-    assert!(
-        !browser
-            .config
-            .to_string()
-            .contains(&env(BROWSER_MCP_TOKEN_ENV))
-    );
-    let client = McpClient::connect(&env(BROWSER_MCP_URL_ENV), &env(BROWSER_MCP_TOKEN_ENV));
-    let result = client.call_pumping(cx, "browser_disconnect", serde_json::json!({}));
-    assert_eq!(result["isError"], false, "{result}");
-    let status = client.call_pumping(cx, "browser_status", serde_json::json!({}));
-    assert_eq!(
-        status["structuredContent"]["profile_dir"],
-        fixture
-            .iced
-            .join("browser-profile")
-            .to_string_lossy()
-            .as_ref()
-    );
-    cx.update(|cx| {
-        let mut launch = gitterm_terminal::TerminalLaunch {
-            cwd: Some(fixture.iced.clone()),
-            startup_command: Some("claude --fixture".into()),
-            ..Default::default()
-        };
-        crate::browser::terminal_environment(&mut launch, "fixture-live-cli", cx);
-        assert!(
-            launch.env[BROWSER_MCP_URL_ENV]
-                .as_ref()
-                .unwrap()
-                .ends_with("?caller=fixture-live-cli")
-        );
-        assert_eq!(
-            launch.env[BROWSER_MCP_TOKEN_ENV].as_ref().unwrap(),
-            &env(BROWSER_MCP_TOKEN_ENV)
-        );
-        assert!(launch.startup_command.is_none());
-        assert!(
-            launch.env["GITTERM_STARTUP_CMD"]
-                .as_ref()
-                .unwrap()
-                .contains("gitterm_browser")
-        );
-        assert!(!launch.args.join(" ").contains(&env(BROWSER_MCP_TOKEN_ENV)));
-    });
-    owner.update(cx, |host, _| host.shutdown());
-    assert!(!fixture.iced.join("browser-profile").exists());
-}
-
-/// H5b B7: the host's browser server, reached as a chat reaches it (its
-/// descriptor's caller URL and token), serves reads and refuses launches in
-/// its dispatch; its profile is the preview root's.
-#[gpui::test]
-fn host_browser_serves_reads_and_refuses_launch(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    use gitterm_core::{
-        preview::service::preview_notice,
-        task_commands::mcp_protocol::{BROWSER_MCP_TOKEN_ENV, BROWSER_MCP_URL_ENV},
-    };
-    cx.background_executor.allow_parking();
-    let fixture = Fixture::new();
-    fixture.write_iced(vec![], vec![]);
-    let (owner, _) = fixture.start(cx);
-    let servers = owner.read_with(cx, |owner, _| owner.claude_mcp_servers("chat-b7"));
-    assert_eq!(servers.len(), 2);
-    let env = |key: &str| {
-        servers[1]
-            .env
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.clone())
-            .unwrap()
-    };
-    let client = McpClient::connect(&env(BROWSER_MCP_URL_ENV), &env(BROWSER_MCP_TOKEN_ENV));
-    let status = client.call_pumping(cx, "browser_status", serde_json::json!({}));
-    assert_ne!(status["isError"], true, "{status}");
-    assert_eq!(status["structuredContent"]["state"], "stopped", "{status}");
-    let profile = PathBuf::from(
-        status["structuredContent"]["profile_dir"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no profile_dir: {status}")),
-    );
-    assert_eq!(profile, fixture.roots.root().join("browser-profile"));
-    for tool in [
-        "browser_open",
-        "browser_navigate",
-        "browser_network_capture",
-    ] {
-        let result = client.call_pumping(cx, tool, serde_json::json!({}));
-        assert_eq!(result["isError"], true, "{tool}: {result}");
-        assert_eq!(
-            result["content"][0]["text"],
-            preview_notice(tool).as_str(),
-            "{tool}"
-        );
-    }
-    assert!(!profile.exists(), "nothing created the profile");
-    owner.update(cx, |owner, _| owner.shutdown());
-}
-
 #[gpui::test]
 fn gpui_host_lists_seeded_tasks(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
@@ -470,12 +346,11 @@ fn gpui_host_lists_seeded_tasks(cx: &mut TestAppContext) {
         vec![],
     );
     let (owner, _) = fixture.start(cx);
-    let (endpoint, token, browser, store_path, state_root) = owner.read_with(cx, |owner, _| {
+    let (endpoint, token, store_path, state_root) = owner.read_with(cx, |owner, _| {
         let host = owner.host();
         (
             owner.task_endpoint().unwrap(),
             host.services().task_mcp().token().to_string(),
-            owner.browser_endpoint().unwrap(),
             host.store().as_ref().unwrap().path().to_path_buf(),
             host.services().state_root().to_path_buf(),
         )
@@ -483,9 +358,7 @@ fn gpui_host_lists_seeded_tasks(cx: &mut TestAppContext) {
     // The host's store and state root are the preview tree.
     assert_eq!(store_path, fixture.copy());
     assert_eq!(state_root, fixture.roots.root());
-    for endpoint in [&endpoint, &browser] {
-        assert!(endpoint.starts_with("http://127.0.0.1:"), "{endpoint}");
-    }
+    assert!(endpoint.starts_with("http://127.0.0.1:"), "{endpoint}");
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let client = McpClient::connect(&endpoint, &token);
@@ -583,6 +456,7 @@ fn shell_lifetime_holds_host_lock_beyond_quit_and_reaper(cx: &mut TestAppContext
         .update(|cx| TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx))
         .unwrap();
     let servers = owner.read_with(&app, |owner, _| owner.server_tasks());
+    cx.run_until_parked();
     app.quit();
     assert!(HostLock::acquire(fixture.roots.root()).is_err());
     lifetime.finish().unwrap();
@@ -1115,7 +989,12 @@ fn every_write_tool_answers_preview_notice(cx: &mut TestAppContext) {
             .build()
             .unwrap()
             .block_on(pending);
-        assert_eq!(answer, Err(preview_notice(label)), "{label}");
+        let refusal = if label == "merge_plan_set" {
+            "Use the agent-owned task service".into()
+        } else {
+            preview_notice(label)
+        };
+        assert_eq!(answer, Err(refusal), "{label}");
     }
     cx.run_until_parked();
     // Nothing written in either tree, nothing queued, admitted or started.
@@ -1182,28 +1061,9 @@ fn reads_work_in_preview(cx: &mut TestAppContext) {
         })
     );
 
-    // plan_limits: Iced's policy report on Iced's (here empty) file.
-    let before_limits = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let limits = dispatch(cx, &sender, Op::PlanLimits).unwrap();
-    let file = gitterm_core::plan_limits::PlanLimitsFile::load(
-        &gitterm_core::plan_limits::PlanLimitsFile::path_in(&fixture.iced),
-    );
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    // An empty policy starts routing at the request's current Unix second.
-    // Validate that timestamp, then evaluate the expected shape at the same
-    // instant so crossing a second boundary cannot change the comparison.
-    let since = limits["routing"]["since"].as_i64().unwrap();
-    assert!((before_limits..=now).contains(&since), "{limits}");
     assert_eq!(
-        limits,
-        serde_json::to_value(gitterm_core::plan_limits::evaluate_policy(&file, since).report)
-            .unwrap()
+        dispatch(cx, &sender, Op::PlanLimits),
+        Err("Use the agent-owned task service".into())
     );
 
     // delegation_get: the stored record, with no live worker card.
@@ -1225,84 +1085,15 @@ fn reads_work_in_preview(cx: &mut TestAppContext) {
     let listed = dispatch(cx, &sender, Op::ListDelegations(req(json!({})))).unwrap();
     assert!(listed.is_object(), "{listed}");
 
-    // merge_plan_get: Iced's shape for a root with no plan or PRs.
     assert_eq!(
-        dispatch_as(cx, &sender, Op::MergePlanGet, Some(&caller)).unwrap(),
-        json!({
-            "root_chat_id": "root-chat",
-            "updated_at": null,
-            "source": null,
-            "next": null,
-            "entries": [],
-            "unplanned_prs": [],
-        })
-    );
-    // Iced's errors: no caller, a caller that is no open chat, and a chat
-    // with no conversation yet.
-    assert_eq!(
-        dispatch_as(cx, &sender, Op::MergePlanGet, None),
-        Err(gitterm_core::task_mcp::missing_plan_caller_error(
-            "merge_plan_get"
-        ))
-    );
-    assert_eq!(
-        dispatch_as(cx, &sender, Op::MergePlanGet, Some("closed")),
-        Err("merge_plan_get: no GitTerm tab on this Mac has session closed; merge plans are for this Mac's chats".into())
-    );
-    let fresh = chats.open(&fixture, None, cx);
-    assert_eq!(
-        dispatch_as(cx, &sender, Op::MergePlanGet, Some(&fresh)),
-        Err("merge_plan_get: this tab has no conversation id yet; call it again after your first reply".into())
+        dispatch_as(cx, &sender, Op::MergePlanGet, Some(&caller)),
+        Err("Use the agent-owned task service".into())
     );
 }
 
-/// `merge_plan_get` resolves its caller on the UI thread, then reads the
-/// plan, watch and facts files on the background executor, which answers:
-/// when the arm returns, the reply is not there yet; once the background
-/// work runs it is Iced's value for the same files.
+/// Task-list preset names come from the background read of the settings.
 #[gpui::test]
-fn reads_do_not_touch_disk_on_the_ui_thread(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    use gitterm_core::{task_host::HostEffect, task_mcp::TaskControlOperation as Op};
-    use std::task::Poll;
-    cx.background_executor.allow_parking();
-    let fixture = Fixture::new();
-    fixture.write_iced(vec![], vec![]);
-    let chats = Chats::new(&fixture, cx);
-    let caller = chats.open(&fixture, Some("root-chat"), cx);
-    let (owner, _sender) = fixture.start(cx);
-    let (commands, mut receiver) = command_channel();
-    let mut pending = commands
-        .enqueue(Op::MergePlanGet, Some(caller.clone()))
-        .unwrap();
-    let envelope = receiver.try_recv().unwrap();
-    let effect = HostEffect::MergePlanGet {
-        reply: envelope.reply,
-        caller: envelope.caller,
-    };
-    let mut poll = || {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        std::pin::Pin::new(&mut pending).poll(&mut context)
-    };
-    owner.update(cx, |owner, cx| {
-        owner.execute_effect(effect, "merge_plan_get", cx)
-    });
-    assert!(poll().is_pending(), "the arm answered on the UI thread");
-    cx.run_until_parked();
-    let Poll::Ready(reply) = poll() else {
-        panic!("the background read did not answer");
-    };
-    assert_eq!(
-        reply.unwrap(),
-        crate::task_host::merge_plan_for(&fixture.iced, &[], "root-chat")
-    );
-}
-
-/// `plan_limits` and the task list's preset names are read on the
-/// background executor too: the arm answers nothing until it runs, and
-/// the answer is the synchronous functions' on the same files.
-#[gpui::test]
-fn plan_limits_and_preset_reads_leave_the_ui_thread(cx: &mut TestAppContext) {
+fn preset_reads_leave_the_ui_thread(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     use gitterm_core::task_mcp::TaskControlOperation as Op;
     use std::task::Poll;
@@ -1312,18 +1103,11 @@ fn plan_limits_and_preset_reads_leave_the_ui_thread(cx: &mut TestAppContext) {
     let (owner, _sender) = fixture.start(cx);
     let presets = crate::task_host::preset_names(&fixture.iced);
     assert!(!presets.is_empty(), "the fixture has Iced presets");
-    let expected = [
-        (
-            "plan_limits",
-            Op::PlanLimits,
-            crate::task_host::plan_limits(&fixture.iced).unwrap(),
-        ),
-        (
-            "task_list",
-            Op::List(req(serde_json::json!({}))),
-            serde_json::json!({"tasks": [], "available_presets": presets}),
-        ),
-    ];
+    let expected = [(
+        "task_list",
+        Op::List(req(serde_json::json!({}))),
+        serde_json::json!({"tasks": [], "available_presets": presets}),
+    )];
     let (commands, mut receiver) = command_channel();
     for (label, operation, expected) in expected {
         let mut pending = commands.enqueue(operation, None).unwrap();
@@ -1388,7 +1172,7 @@ fn html_render_requires_open_gpui_chat(cx: &mut TestAppContext) {
 /// (a worker's conversation resolves to its coordinator's root through the
 /// store), in Iced's full response shape.
 #[gpui::test]
-fn merge_plan_scoped_to_root_chat(cx: &mut TestAppContext) {
+fn preview_does_not_read_historical_merge_plans(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     use gitterm_core::{
         chat_facts,
@@ -1479,95 +1263,10 @@ fn merge_plan_scoped_to_root_chat(cx: &mut TestAppContext) {
     let root_b = chats.open(&fixture, Some("root-b"), cx);
     let (_owner, sender) = fixture.start(cx);
 
-    let live_one = json!({
-        "title": "One", "state": "open", "head": "feat-one", "base": "main",
-        "checks": "no checks", "failing_checks": [], "required_checks_passed": false,
-        "review": "no review", "conflicting": false,
-        "checked_at": "2026-11-20T11:00:00Z", "error": null,
-    });
-    let expected_a = json!({
-        "root_chat_id": "root-a",
-        "updated_at": "2026-11-20T10:00:00Z",
-        "source": null,
-        "next": "acme/api#1",
-        "entries": [
-            {
-                "position": 1, "unordered_reason": null, "pr": "acme/api#1", "repo": "acme/api",
-                "number": 1, "url": "https://github.com/acme/api/pull/1", "step": null, "after": [],
-                "stacked_on": null, "hold": null, "method": "merge", "note": null,
-                "status": "next", "waits_for": [], "live": live_one,
-            },
-            {
-                "position": 2, "unordered_reason": null, "pr": "acme/api#2", "repo": "acme/api",
-                "number": 2, "url": "https://github.com/acme/api/pull/2", "step": null,
-                "after": ["acme/api#1"], "stacked_on": null, "hold": null, "method": "merge",
-                "note": "after one", "status": "unknown", "waits_for": [],
-                "live": {"checked_at": "2026-11-20T11:00:00Z", "error": "rate limited"},
-            },
-        ],
-        "unplanned_prs": [
-            {"pr": "acme/api#3", "repo": "acme/api", "number": 3, "url": "https://github.com/acme/api/pull/3", "live": null},
-            {"pr": "acme/api#4", "repo": "acme/api", "number": 4, "url": "https://github.com/acme/api/pull/4", "live": null},
-        ],
-    });
-    let expected_b = json!({
-        "root_chat_id": "root-b",
-        "updated_at": "2026-11-20T10:00:00Z",
-        "source": null,
-        "next": null,
-        "entries": [{
-            "position": 1, "unordered_reason": null, "pr": "acme/web#5", "repo": "acme/web",
-            "number": 5, "url": "https://github.com/acme/web/pull/5", "step": null, "after": [],
-            "stacked_on": null, "hold": "waiting", "method": "merge", "note": null,
-            "status": "unknown", "waits_for": [], "live": null,
-        }],
-        "unplanned_prs": [
-            {"pr": "acme/web#6", "repo": "acme/web", "number": 6, "url": "https://github.com/acme/web/pull/6", "live": null},
-        ],
-    });
-    let get = |caller: &str, cx: &mut TestAppContext| {
-        dispatch_as(cx, &sender, Op::MergePlanGet, Some(caller)).unwrap()
-    };
-    assert_eq!(get(&root_a, cx), expected_a);
-    assert_eq!(get(&worker_a, cx), expected_a);
-    assert_eq!(get(&root_b, cx), expected_b);
-}
-
-/// A worker whose parent names it only in a saved facts file (no store
-/// link) resolves to that parent's root, as Iced's index ancestry does, and
-/// a PR both chats saved is listed once, at its first occurrence.
-#[test]
-fn merge_plan_root_through_facts_only_link_and_prs_once() {
-    use gitterm_core::{chat_facts, chats::ChatBackend};
-    use serde_json::json;
-    let iced = tempfile::tempdir().unwrap();
-    let facts_dir = chat_facts::facts_dir(iced.path());
-    std::fs::create_dir_all(&facts_dir).unwrap();
-    let pr = |n: u64| json!({"repo": "acme/api", "number": n, "url": format!("https://github.com/acme/api/pull/{n}")});
-    let write = |backend, chat: &str, facts: serde_json::Value| {
-        std::fs::write(
-            chat_facts::facts_path(&facts_dir, backend, chat).unwrap(),
-            serde_json::to_vec(&facts).unwrap(),
-        )
-        .unwrap();
-    };
-    write(
-        ChatBackend::Claude,
-        "coord",
-        json!({"children": [{"session_id": "worker", "kind": "worker"}], "prs": [pr(7)]}),
-    );
-    write(ChatBackend::Codex, "worker", json!({"prs": [pr(7), pr(8)]}));
-    let unplanned = |n: u64| {
-        json!({"pr": format!("acme/api#{n}"), "repo": "acme/api", "number": n,
-               "url": format!("https://github.com/acme/api/pull/{n}"), "live": null})
-    };
-    for caller in ["worker", "coord"] {
-        let value = crate::task_host::merge_plan_for(iced.path(), &[], caller);
-        assert_eq!(value["root_chat_id"], json!("coord"), "{caller}: {value}");
+    for caller in [&root_a, &worker_a, &root_b] {
         assert_eq!(
-            value["unplanned_prs"],
-            json!([unplanned(7), unplanned(8)]),
-            "{caller}: {value}"
+            dispatch_as(cx, &sender, Op::MergePlanGet, Some(caller)),
+            Err("Use the agent-owned task service".into())
         );
     }
 }
@@ -2020,7 +1719,12 @@ fn plain_preview_still_refuses_all_writes(cx: &mut TestAppContext) {
             .build()
             .unwrap()
             .block_on(pending);
-        assert_eq!(answer, Err(preview_notice(label)), "{label}");
+        let refusal = if label == "merge_plan_set" {
+            "Use the agent-owned task service".into()
+        } else {
+            preview_notice(label)
+        };
+        assert_eq!(answer, Err(refusal), "{label}");
     }
     cx.run_until_parked();
     assert_eq!(tree(&fixture.iced), iced_before);
@@ -2035,7 +1739,7 @@ fn plain_preview_still_refuses_all_writes(cx: &mut TestAppContext) {
 
 #[cfg(unix)]
 #[gpui::test]
-fn merge_plan_set_writes_preview_state_only(cx: &mut TestAppContext) {
+fn preview_fixture_leaves_merge_plan_writes_to_the_agent(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     use gitterm_core::{
         merge_plan::{self, MergePlan},
@@ -2062,35 +1766,12 @@ fn merge_plan_set_writes_preview_state_only(cx: &mut TestAppContext) {
         {"repo": "acme/api", "number": 1},
         {"repo": "acme/api", "number": 2, "after": ["acme/api#1"]},
     ]})));
-    let value = dispatch_as(cx, &sender, set, Some(&caller)).unwrap();
-    assert_eq!(value["root_chat_id"], "root-a", "{value}");
-    assert_eq!(value["kept_holds"], json!([]), "{value}");
-    let prs: Vec<_> = value["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["pr"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(prs, ["acme/api#1", "acme/api#2"]);
-    // The file is the preview's; Iced's dir is unchanged.
-    let preview_plans = merge_plan::plans_dir(fixture.roots.root());
-    let saved = merge_plan::load_plans(&preview_plans);
-    assert_eq!(saved["root-a"].entries.len(), 2);
-    assert_eq!(tree(&fixture.iced), iced_before);
-    // merge_plan_get reads the plan the preview wrote.
-    let got = dispatch_as(cx, &sender, Op::MergePlanGet, Some(&caller)).unwrap();
-    assert_eq!(got["entries"], value["entries"]);
-    // Iced's validation and caller errors still apply.
-    let invalid = Op::MergePlanSet(req(json!({"entries": [
-        {"repo": "acme/api", "number": 1}, {"repo": "acme/api", "number": 1},
-    ]})));
-    assert!(dispatch_as(cx, &sender, invalid, Some(&caller)).is_err());
     assert_eq!(
-        merge_plan::load_plans(&preview_plans)["root-a"]
-            .entries
-            .len(),
-        2
+        dispatch_as(cx, &sender, set, Some(&caller)),
+        Err("Use the agent-owned task service".into())
     );
+    assert_eq!(tree(&fixture.iced), iced_before);
+    assert!(!merge_plan::plans_dir(fixture.roots.root()).exists());
 }
 
 /// The prepared worktree is replaced by a link out of the fixture before
@@ -3127,8 +2808,10 @@ mod delivery_tests;
 #[cfg(unix)]
 mod live_writes {
     use super::*;
+
     use gitterm_core::{preview::service::ServiceContext, tasks::TaskStore};
     use serde_json::json;
+    use std::{cell::RefCell, rc::Rc};
 
     const CHILD: &str = "GITTERM_LIVE_WRITE_TEST";
 
@@ -3167,6 +2850,7 @@ mod live_writes {
                 generation,
                 Event::ReplayDone {
                     task_host_error: String::new(),
+                    link_generation: String::new(),
                 },
                 cx,
             );
@@ -3290,7 +2974,7 @@ mod live_writes {
             owner
                 .read_with(cx, |owner, _| owner.claude_mcp_servers("caller"))
                 .len(),
-            2
+            1
         );
         (owner, sender)
     }
@@ -3799,7 +3483,7 @@ mod live_writes {
                 &sender,
                 TaskControlOperation::MergePlanSet(req(json!({"entries": []})))
             ),
-            Err("merge_plan_set: no GitTerm tab on this Mac has session caller; merge plans are for this Mac's chats".into())
+            Err("Use the agent-owned task service".into())
         );
         assert!(!gitterm_core::merge_plan::plans_dir(&fixture.iced).exists());
         owner.read_with(cx, |owner, _| {
@@ -3859,127 +3543,4 @@ mod live_writes {
     include!("terminal_key_tests.rs");
     include!("busy_queue_tests.rs");
     include!("w6b_host_tests.rs");
-}
-
-#[gpui::test]
-fn live_pr_mcp_set_get_preserves_full_response_and_uses_live_root(cx: &mut TestAppContext) {
-    use gitterm_core::{
-        merge_plan::{self, PrKey, PrRef, PrState},
-        preview::service::ServiceContext,
-        prs::{PullCore, WatchFile, WatchedPr},
-        task_mcp::TaskControlOperation as Op,
-    };
-    use serde_json::json;
-    cx.background_executor.allow_parking();
-    let fixture = Fixture::new();
-    fixture.write_iced(vec![], vec![]);
-    std::fs::create_dir(fixture.roots.root()).unwrap();
-    let chats = Chats::new(&fixture, cx);
-    let caller = chats.open(&fixture, Some("root"), cx);
-    let mut watched = WatchedPr::new(PrKey::new("owner/repo", 53));
-    watched.snapshot.core = Some(PullCore {
-        title: "Example change".into(),
-        state: Some(PrState::Open),
-        head_sha: "head-one".into(),
-        ..Default::default()
-    });
-    let watch = WatchFile {
-        prs: [(watched.key.id(), watched)].into(),
-    };
-    watch.save(&WatchFile::path_in(&fixture.iced)).unwrap();
-    let live = crate::pr_live::LivePrs::with_client(
-        &fixture.iced,
-        Default::default(),
-        Arc::new(|| Err("no GitHub calls in this test".into())),
-    );
-    live.note_live_prs(
-        "root",
-        &[PrRef {
-            extra: Default::default(),
-            repo: "owner/repo".into(),
-            number: 54,
-            url: "https://github.com/owner/repo/pull/54".into(),
-        }],
-    )
-    .unwrap();
-    cx.update(|cx| cx.set_global(live));
-    let lock = Arc::new(HostLock::acquire(&fixture.iced).unwrap());
-    let services = Arc::new(
-        ServiceContext::production(&fixture.iced, "example")
-            .unwrap()
-            .for_gpui_live(),
-    );
-    let (config, sender) = fixture.config();
-    let owner = cx
-        .update(|cx| TaskHostOwner::start_live_for_test(config, lock, services, cx))
-        .unwrap();
-    let set = dispatch_as(
-        cx,
-        &sender,
-        Op::MergePlanSet(req(
-            json!({"entries":[{"repo":"owner/repo","number":53,"step":1,"method":"squash"}]}),
-        )),
-        Some(&caller),
-    )
-    .unwrap();
-    assert_eq!(set["kept_holds"], json!([]));
-    assert_eq!(set["next"], "owner/repo#53");
-    assert_eq!(
-        set["entries"][0]["live"],
-        gitterm_core::prs::pr_live_value(watch.prs.get("owner/repo#53"))
-    );
-    assert_eq!(set["unplanned_prs"][0]["number"], 54);
-    assert_eq!(
-        merge_plan::load_plans(&merge_plan::plans_dir(&fixture.iced))["root"]
-            .entries
-            .len(),
-        1
-    );
-    assert!(!merge_plan::plans_dir(fixture.roots.root()).exists());
-    let get = dispatch_as(cx, &sender, Op::MergePlanGet, Some(&caller)).unwrap();
-    let mut expected = set;
-    expected.as_object_mut().unwrap().remove("kept_holds");
-    assert_eq!(get, expected);
-    owner.update(cx, |owner, _| owner.shutdown());
-}
-
-#[gpui::test]
-fn tru274_w6a_bg54_ev69_task_server_exit_settles_ingress_and_clears_tools(cx: &mut TestAppContext) {
-    let _cleanup = crate::test_app::Cleanup::new(cx);
-    cx.background_executor.allow_parking();
-    let fixture = Fixture::new();
-    fixture.write_iced(vec![], vec![]);
-    let (owner, sender) = fixture.start(cx);
-    let jobs = owner.read_with(cx, |owner, _| owner.server_tasks());
-    jobs[1].abort();
-    wait_until(cx, |cx| {
-        owner.read_with(cx, |o, _| o.task_endpoint().is_none())
-    });
-    assert!(
-        sender
-            .enqueue(TaskControlOperation::PlanLimits, None)
-            .is_err()
-    );
-    owner.read_with(cx, |owner, _| {
-        assert_eq!(owner.claude_mcp_servers("placeholder").len(), 1)
-    });
-    owner.update(cx, |owner, _| owner.shutdown());
-}
-
-#[gpui::test]
-fn tru274_w6a_bg102_ev373_browser_server_exit_removes_availability(cx: &mut TestAppContext) {
-    let _cleanup = crate::test_app::Cleanup::new(cx);
-    cx.background_executor.allow_parking();
-    let fixture = Fixture::new();
-    fixture.write_iced(vec![], vec![]);
-    let (owner, _) = fixture.start(cx);
-    owner.read_with(cx, |o, _| o.server_tasks())[2].abort();
-    wait_until(cx, |cx| {
-        owner.read_with(cx, |o, _| o.browser_endpoint().is_none())
-    });
-    owner.read_with(cx, |owner, _| {
-        assert!(owner.browser_host().is_none());
-        assert_eq!(owner.claude_mcp_servers("placeholder").len(), 1);
-    });
-    owner.update(cx, |owner, _| owner.shutdown());
 }

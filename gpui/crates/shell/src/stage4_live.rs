@@ -331,7 +331,7 @@ pub(crate) fn connect(
     );
     let gpui = gpui_root.to_path_buf();
     let session = runtime.block_on(async {
-        let session = tokio::time::timeout(
+        let mut session = tokio::time::timeout(
             CONNECT_TIMEOUT,
             client::open(&agent, vault, stage4::CLIENT_STORES, trust_new, &label),
         )
@@ -347,27 +347,42 @@ pub(crate) fn connect(
         // it; another root needs the owner's confirmation), so the app
         // offers it whenever P is not active. Nothing of this app writes
         // while it runs (nothing is mounted).
-        let mut session = session;
-        let desktop_move = !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
+        let needs_stage6_transfer = session.has_capability(stage4::STAGE6_TRANSFER_CAPABILITY)
+            && (!session.has_capability(stage4::WORK_DATA_MOVED_CAPABILITY)
+                || !session.has_capability(stage4::BROWSER_DATA_MOVED_CAPABILITY)
+                || !session.has_capability(stage4::PANE_RECEIPTS_MOVED_CAPABILITY));
+        let desktop_move = needs_stage6_transfer
+            || !session.has_capability(stage4::HOST_SETTINGS_CAPABILITY)
             || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)
             || !session.has_capability(stage4::CONNECTIONS_CAPABILITY);
-        if desktop_move {
+        let receipts = if desktop_move {
             session
                 .activate_desktop_state(&gpui)
                 .await
-                .map_err(connect_error)?;
-        }
-        if !session.has_capability(stage4::WORK_CAPABILITY) {
+                .map_err(connect_error)?
+        } else {
+            Vec::new()
+        };
+        let work_move = !session.has_capability(stage4::WORK_CAPABILITY);
+        if work_move
+            && !receipts
+                .iter()
+                .any(|receipt| receipt.handoff == stage4::HANDOFF_WORK)
+        {
             session.activate_work().await.map_err(connect_error)?;
         }
-        let move_marks = !session.has_capability(stage4::REVIEW_MARKS_CAPABILITY);
-        if move_marks {
+        let marks_move = !session.has_capability(stage4::REVIEW_MARKS_CAPABILITY);
+        if marks_move
+            && !receipts
+                .iter()
+                .any(|receipt| receipt.handoff == stage4::HANDOFF_REVIEW_MARKS)
+        {
             session
                 .activate_review_marks()
                 .await
                 .map_err(connect_error)?;
         }
-        if desktop_move || !session.has_capability(stage4::WORK_CAPABILITY) || move_marks {
+        if desktop_move || work_move || marks_move {
             session.capabilities = session
                 .handshake()
                 .await
@@ -430,7 +445,7 @@ impl MovingSettings {
             return;
         }
         self.running = true;
-        self.message = "Moving this Mac's settings to its agent…".into();
+        self.message = "Moving this Mac's settings, PR and chat data to its agent…".into();
         let source = self.source.clone();
         let task = cx
             .background_executor()

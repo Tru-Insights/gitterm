@@ -1399,7 +1399,7 @@ fn shell_hookup_reports_chat_identity_and_actual_working_state(cx: &mut gpui::Te
 }
 
 #[gpui::test]
-fn received_turn_end_preserves_rate_limit_observation(cx: &mut gpui::TestAppContext) {
+fn received_turn_end_notifies_after_the_pane_is_idle(cx: &mut gpui::TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     cx.update(gpui_component::init);
     let (dir, preview) = fixture();
@@ -1415,8 +1415,8 @@ fn received_turn_end_preserves_rate_limit_observation(cx: &mut gpui::TestAppCont
     let readings = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     cx.update(|_, cx| {
         let readings = readings.clone();
-        cx.subscribe(&pane, move |_, event: &TurnEnded, _| {
-            readings.borrow_mut().push(event.0.clone());
+        cx.subscribe(&pane, move |_, _: &TurnEnded, _| {
+            readings.borrow_mut().push(());
         })
         .detach();
     });
@@ -1446,7 +1446,7 @@ fn received_turn_end_preserves_rate_limit_observation(cx: &mut gpui::TestAppCont
         );
         assert!(!pane.is_working());
     });
-    assert_eq!(*readings.borrow(), vec![Some(reading)]);
+    assert_eq!(*readings.borrow(), vec![()]);
 }
 
 #[tokio::test]
@@ -1708,209 +1708,6 @@ fn preview_argv(mcp: &[String]) -> Vec<String> {
     .collect()
 }
 
-/// A running preview task host on the fixture's preview root (Iced's store
-/// stands in under the protected production root and is absent).
-fn start_host(
-    cx: &mut gpui::TestAppContext,
-    dir: &Path,
-    preview: &Arc<Preview>,
-) -> gpui::Entity<crate::task_host::TaskHostOwner> {
-    let (sender, receiver) = gitterm_core::task_commands::runtime::command_channel();
-    let config = crate::task_host::HostConfig {
-        roots: preview.clone(),
-        iced_config: dir.join("production"),
-        ingress: crate::task_host::Ingress::Channel(sender, receiver),
-    };
-    let owner = cx
-        .update(|cx| crate::task_host::TaskHostOwner::start(config, cx))
-        .unwrap();
-    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(owner.clone())));
-    owner
-}
-
-/// A chat launched against the running host, as `ChatPane::new` does it.
-struct HostedLaunch {
-    caller: String,
-    task_endpoint: String,
-    task_token: String,
-    browser_endpoint: String,
-    browser_token: String,
-    args: Vec<String>,
-    env: serde_json::Map<String, serde_json::Value>,
-    fixed: std::collections::BTreeMap<String, String>,
-}
-fn hosted_launch(cx: &mut gpui::TestAppContext) -> HostedLaunch {
-    use gitterm_core::task_commands::mcp_protocol::{BROWSER_MCP_TOKEN_ENV, BROWSER_MCP_URL_ENV};
-    use gitterm_core::task_mcp::{TASK_MCP_TOKEN_ENV, TASK_MCP_URL_ENV};
-    cx.background_executor.allow_parking();
-    let (dir, preview) = fixture();
-    let owner = start_host(cx, dir.path(), &preview);
-    let (task_endpoint, browser_endpoint) = owner.read_with(cx, |owner, _| {
-        (
-            owner.task_endpoint().unwrap(),
-            owner.browser_endpoint().unwrap(),
-        )
-    });
-    let caller = Controller::new().target.session_uid;
-    let servers = cx.update(|cx| mcp_servers(&caller, cx));
-    let [task, browser] = &servers[..] else {
-        panic!("expected the task and browser servers: {servers:?}");
-    };
-    let token = |server: &gitterm_core::harness::claude::ClaudeMcpServer, env: &str| {
-        let token = server
-            .env
-            .iter()
-            .find(|(key, _)| key == env)
-            .map(|(_, value)| value.clone())
-            .unwrap();
-        assert!(!token.is_empty());
-        token
-    };
-    let (task_token, browser_token) = (
-        token(task, TASK_MCP_TOKEN_ENV),
-        token(browser, BROWSER_MCP_TOKEN_ENV),
-    );
-    assert_ne!(task_token, browser_token);
-    assert_eq!(task.public_env, [TASK_MCP_URL_ENV]);
-    assert_eq!(browser.public_env, [BROWSER_MCP_URL_ENV]);
-    let fixed = Provider::fixture(preview.clone(), Path::new("/fake/claude"))
-        .unwrap()
-        .spec
-        .environment()
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.to_str().unwrap().to_owned(),
-                v.to_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    let (args, env) = recorded_launch(dir.path(), preview, servers);
-    owner.update(cx, |owner, _| owner.shutdown());
-    HostedLaunch {
-        caller,
-        task_endpoint,
-        task_token,
-        browser_endpoint,
-        browser_token,
-        args,
-        env,
-        fixed,
-    }
-}
-
-#[gpui::test]
-fn chat_argv_has_configs_not_token(cx: &mut gpui::TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    use gitterm_browser::browser_mcp::BROWSER_TOOL_ACCESS;
-    use gitterm_core::preview::service::BrowserAccess;
-    let launch = hosted_launch(cx);
-    let tasks = serde_json::json!({"mcpServers": {"gitterm_tasks": {
-        "type": "http",
-        "url": format!("{}?caller={}", launch.task_endpoint, launch.caller),
-        "headers": {"Authorization": "Bearer ${GITTERM_V6_TASK_MCP_TOKEN}"},
-    }}});
-    let browser = serde_json::json!({"mcpServers": {"gitterm_browser": {
-        "type": "http",
-        "url": format!("{}?caller={}", launch.browser_endpoint, launch.caller),
-        "headers": {"Authorization": "Bearer ${GITTERM_V6_BROWSER_MCP_TOKEN}"},
-    }}});
-    // Only the read tools are pre-approved; the server refuses the rest.
-    let browser_reads = BROWSER_TOOL_ACCESS
-        .iter()
-        .filter(|(_, access)| *access == BrowserAccess::Read)
-        .map(|(tool, _)| format!("mcp__gitterm_browser__{tool}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    // One config and one allow entry per server are added; the fence, the
-    // default permission mode and every other flag stay as they were.
-    assert_eq!(
-        launch.args,
-        preview_argv(&[
-            format!("--mcp-config={tasks}"),
-            "--allowedTools=mcp__gitterm_tasks".into(),
-            format!("--mcp-config={browser}"),
-            format!("--allowedTools={browser_reads}"),
-        ])
-    );
-    for token in [&launch.task_token, &launch.browser_token] {
-        assert!(launch.args.iter().all(|arg| !arg.contains(token.as_str())));
-    }
-}
-
-#[gpui::test]
-fn chat_env_has_token_and_caller_url(cx: &mut gpui::TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    let launch = hosted_launch(cx);
-    assert_eq!(
-        launch.env["GITTERM_V6_TASK_MCP_TOKEN"],
-        launch.task_token.as_str()
-    );
-    assert_eq!(
-        launch.env["GITTERM_V6_TASK_MCP_URL"],
-        format!("{}?caller={}", launch.task_endpoint, launch.caller).as_str()
-    );
-    assert_eq!(
-        launch.env["GITTERM_V6_BROWSER_MCP_TOKEN"],
-        launch.browser_token.as_str()
-    );
-    assert_eq!(
-        launch.env["GITTERM_V6_BROWSER_MCP_URL"],
-        format!("{}?caller={}", launch.browser_endpoint, launch.caller).as_str()
-    );
-    // The isolated HOME/config/temp environment is unchanged; each MCP
-    // server adds exactly its two keys. The child process itself may add
-    // LC_CTYPE (Python's locale coercion) and __CF_USER_TEXT_ENCODING
-    // (macOS CoreFoundation); neither comes from the launch.
-    for (key, value) in &launch.fixed {
-        assert_eq!(launch.env[key], value.as_str(), "{key}");
-    }
-    let mut added: Vec<_> = launch
-        .env
-        .keys()
-        .filter(|key| {
-            !launch.fixed.contains_key(*key)
-                && !["LC_CTYPE", "__CF_USER_TEXT_ENCODING"].contains(&key.as_str())
-        })
-        .collect();
-    added.sort();
-    assert_eq!(
-        added,
-        [
-            "GITTERM_V6_BROWSER_MCP_TOKEN",
-            "GITTERM_V6_BROWSER_MCP_URL",
-            "GITTERM_V6_TASK_MCP_TOKEN",
-            "GITTERM_V6_TASK_MCP_URL",
-        ]
-    );
-}
-
-#[gpui::test]
-fn chat_caller_is_target_uid(cx: &mut gpui::TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    let launch = hosted_launch(cx);
-    let configs: Vec<serde_json::Value> = launch
-        .args
-        .iter()
-        .filter_map(|arg| arg.strip_prefix("--mcp-config="))
-        .map(|config| serde_json::from_str(config).unwrap())
-        .collect();
-    assert_eq!(configs.len(), 2);
-    let urls = [
-        configs[0]["mcpServers"]["gitterm_tasks"]["url"].as_str(),
-        configs[1]["mcpServers"]["gitterm_browser"]["url"].as_str(),
-        launch.env["GITTERM_V6_TASK_MCP_URL"].as_str(),
-        launch.env["GITTERM_V6_BROWSER_MCP_URL"].as_str(),
-    ];
-    for url in urls {
-        let query = url.unwrap().split_once('?').map(|(_, query)| query);
-        assert_eq!(
-            gitterm_core::task_mcp::caller_from_query(query).as_deref(),
-            Some(launch.caller.as_str())
-        );
-    }
-}
-
 #[gpui::test]
 fn chat_without_host_launches_without_mcp(cx: &mut gpui::TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
@@ -1955,46 +1752,4 @@ fn message_ids_are_fresh_uuids_even_for_the_same_chat_after_a_restart() {
     for id in [&first, &again] {
         assert!(uuid::Uuid::parse_str(id).is_ok(), "{id} is not a UUID");
     }
-}
-
-#[gpui::test]
-fn facts_capture_uses_the_leased_task_host(cx: &mut gpui::TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    cx.background_executor.allow_parking();
-    cx.update(gpui_component::init);
-    let (dir, preview) = fixture();
-    let owner = start_host(cx, dir.path(), &preview);
-    let services = gitterm_core::preview::service::ServiceContext::production(
-        &dir.path().join("live"),
-        "facts-test",
-    )
-    .unwrap();
-    let saved = SavedChat {
-        uid: "facts-caller".into(),
-        cwd: dir.path().into(),
-        provider: preview.provider(),
-        session_id: Some("facts-chat".into()),
-        records: vec![],
-    };
-    let (pane, _) = cx.add_window_view(|window, cx| {
-        let mut pane = ChatPane::history(RuntimeShutdown::new(), saved, window, cx);
-        pane.controller.live = true;
-        pane.live_tab = Some(resume::LiveTab {
-            services,
-            workspace_name: "Facts".into(),
-            workspace_uid: None,
-            workspace_dir: dir.path().display().to_string(),
-            location: None,
-            legacy_session: None,
-            tab: resume::tab(dir.path(), "facts-caller".into(), Some("facts-chat".into())),
-        });
-        pane.controller.chat_facts.request_catch_up();
-        pane
-    });
-    owner.update(cx, |owner, cx| {
-        pane.update(cx, |pane, cx| {
-            // This capture also runs synchronously after a delivery prompt.
-            assert!(pane.chat_facts_job(true, Some(owner), cx).is_some());
-        });
-    });
 }

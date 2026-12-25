@@ -1351,10 +1351,10 @@ impl crate::Shell {
     }
 
     fn load_iced_strip_titles(&self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
-        let Some(catalog) = self.owner.read(cx).iced_catalog() else {
+        if self.owner.read(cx).iced_catalog().is_none() {
             return;
-        };
-        let config = catalog.source.clone();
+        }
+        let facts_source = crate::workspace_config::ChatFactsSource::resolve(cx);
         let mut bindings = vec![];
         let mut conversations = vec![];
         for state in &self.workspaces {
@@ -1409,9 +1409,9 @@ impl crate::Shell {
         cx.spawn_in(window, async move |shell, cx| {
             let titles = cx
                 .background_executor()
-                .spawn(
-                    async move { read_iced_strip_titles(&config, home.as_deref(), &conversations) },
-                )
+                .spawn(async move {
+                    read_iced_strip_titles(&facts_source, home.as_deref(), &conversations)
+                })
                 .await;
             _ = shell.update_in(cx, |shell, _, cx| {
                 for (workspace, id, pane, previous, conversation) in bindings {
@@ -1673,13 +1673,13 @@ fn chat_delegation_times(
 /// Use Iced's index rules (generated title, summary/first real user message),
 /// even for tabs whose history has never been opened or cannot be imported.
 fn read_iced_strip_titles(
-    config: &std::path::Path,
+    source: &crate::workspace_config::ChatFactsSource,
     home: Option<&std::path::Path>,
     conversations: &[String],
 ) -> std::collections::HashMap<String, String> {
     use gitterm_core::{chat_facts, chats::ChatBackend};
     let entries = home
-        .map(|home| crate::workspace_config::read_iced_chat_index(config, home))
+        .map(crate::data::read_local_chat_index)
         .unwrap_or_default();
     let mut titles = std::collections::HashMap::new();
     let mut add_children = |facts: &chat_facts::ChatFacts| {
@@ -1696,22 +1696,31 @@ fn read_iced_strip_titles(
             }
         }
     };
-    for facts in entries.iter().filter_map(|entry| entry.facts.as_ref()) {
-        add_children(facts);
-    }
-    // Facts can name children whose transcript is absent. A facts file has no
-    // title for its own chat; never mistake issue keys or a UUID for that title.
-    for conversation in conversations {
-        for backend in [ChatBackend::Claude, ChatBackend::Pi, ChatBackend::Codex] {
-            let facts =
-                chat_facts::facts_path(&chat_facts::facts_dir(config), backend, conversation)
-                    .and_then(|path| chat_facts::load_facts(&path));
-            match facts {
-                Ok(Some(facts)) => add_children(&facts),
-                Ok(None) => {}
-                Err(error) => eprintln!("[strip-titles] {error}"),
+    // A facts file can also name a child whose transcript is absent.
+    let ids = entries
+        .iter()
+        .map(|entry| (entry.backend, entry.id.clone()))
+        .chain(conversations.iter().flat_map(|id| {
+            ChatBackend::ALL
+                .into_iter()
+                .map(move |backend| (backend, id.clone()))
+        }));
+    match source.read(ids) {
+        Ok(rows) => {
+            for entry in &entries {
+                if let Some(row) = rows.get(&(entry.backend, entry.id.clone())) {
+                    add_children(&row.facts);
+                }
+            }
+            for id in conversations {
+                for backend in [ChatBackend::Claude, ChatBackend::Pi, ChatBackend::Codex] {
+                    if let Some(row) = rows.get(&(backend, id.clone())) {
+                        add_children(&row.facts);
+                    }
+                }
             }
         }
+        Err(error) => eprintln!("[strip-titles] {error}"),
     }
     // A conversation's own indexed title wins over a parent's recorded brief.
     for entry in entries {
@@ -2028,8 +2037,7 @@ impl crate::Shell {
         use gpui::AppContext as _;
         let target = view.read(cx).target();
         let title = view.read(cx).backend_label();
-        self._subscriptions
-            .push(crate::task_host::forward_turn_ends(&view, cx));
+
         let id = existing.unwrap_or_else(crate::SessionId::allocate);
         view.update(cx, |view, cx| view.bind_tab_context(workspace, id, cx));
         self.owner.update(cx, |owner, cx| {
@@ -3814,7 +3822,11 @@ mod tests {
                     .filter_map(|tab| tab.chat_session_id.clone()),
             )
             .collect();
-        let titles = read_iced_strip_titles(&config, Some(&home), &conversations);
+        let titles = read_iced_strip_titles(
+            &crate::workspace_config::ChatFactsSource::fixture(&config),
+            Some(&home),
+            &conversations,
+        );
         assert_eq!(titles["saved"], "Saved generated title");
         assert_eq!(titles["summary"], "Summary title");
         assert_eq!(titles["first"], "First real question");

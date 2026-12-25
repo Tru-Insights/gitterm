@@ -44,12 +44,17 @@ pub(crate) fn fixture() -> (tempfile::TempDir, LivePrs) {
     std::fs::write(root.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Example","dir":root,"abbrev":"E","color":"blue","tabs":[],"chats":["root"]}]}).to_string()).unwrap();
     let plan: MergePlan = serde_json::from_value(serde_json::json!({"root_chat_id":"root","entries":[{"repo":"owner/repo","number":53,"step":1}]})).unwrap();
     merge_plan::write_plan(&merge_plan::plans_dir(root), &plan).unwrap();
-    let services = Arc::new(
-        crate::preview::service::ServiceContext::production(root, "pr-watch-test").unwrap(),
-    );
     let catalog_path = root.join("workspaces.json");
-    let live = LivePrs::new(services, None, Arc::new(|| Ok(Box::new(FakeGh))))
-        .with_catalog_source(move || read_fixture_catalog(&catalog_path));
+    let live = LivePrs::new(
+        root.into(),
+        crate::tasks::TaskStore::path_for_config_root(root),
+        Arc::new(
+            crate::preview::service::ServiceContext::production(root, "pr-watch-test").unwrap(),
+        ),
+        None,
+        Arc::new(|| Ok(Box::new(FakeGh))),
+    )
+    .with_catalog_source(move || read_fixture_catalog(&catalog_path));
     (dir, live)
 }
 pub(crate) fn news(live: &LivePrs, key: &str) {
@@ -389,9 +394,11 @@ fn serialized_confirmation_replays_recorded_result_after_agent_restart() {
         live.command(serde_json::from_str(&json).unwrap()).unwrap(),
         first
     );
+    let root = live.root.clone();
+    let task_store_path = live.task_store_path.clone();
     let services = live.services.clone();
     drop(live);
-    let restarted = LivePrs::new(services, None, client);
+    let restarted = LivePrs::new(root, task_store_path, services, None, client);
     assert_eq!(
         restarted
             .command(serde_json::from_str(&json).unwrap())
@@ -1303,6 +1310,191 @@ fn source_safety_is_not_postponed_by_recent_config_validation() {
 }
 
 #[test]
+fn stage6_parked_and_cli_catch_up_runs_in_agent_discovery() {
+    use crate::chats::ChatBackend;
+    let (root, mut live) = fixture();
+    let home = root.path().join("home");
+    let project = home.join(".claude/projects/closed");
+    std::fs::create_dir_all(&project).unwrap();
+    let lines = [
+        serde_json::json!({"type":"user","cwd":root.path(),"message":{"role":"user","content":"Closed workspace"}}),
+        serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"create","name":"Bash","input":{"command":"gh pr create --fill"}}]}}),
+        serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"create","content":"https://github.com/owner/repo/pull/82"}]}}),
+    ];
+    let transcript = lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for id in ["closed", "cli", "unowned"] {
+        std::fs::write(project.join(format!("{id}.jsonl")), &transcript).unwrap();
+    }
+    crate::atomic_file::write_atomically(
+        &root.path().join("workspaces.json"),
+        serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Closed","dir":root.path(),
+            "active":false,"abbrev":"C","color":"blue","tabs":[],"chats":["closed"]},
+            {"name":"Open","dir":root.path(),"active":true,"abbrev":"O","color":"blue",
+            "tabs":[],"chats":["cli"]}]})
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    live.home = Some(home);
+    live.register_background().unwrap();
+    live.refresh_background().unwrap();
+    let dir = chat_facts::facts_dir(root.path());
+    for id in ["closed", "cli"] {
+        let path = chat_facts::facts_path(&dir, ChatBackend::Claude, id).unwrap();
+        let facts = chat_facts::load_facts(&path).unwrap().unwrap();
+        assert_eq!(facts.prs[0].number, 82);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+    }
+    assert!(
+        !chat_facts::facts_path(&dir, ChatBackend::Claude, "unowned")
+            .unwrap()
+            .exists()
+    );
+    live.finish().unwrap();
+}
+
+#[test]
+fn tru274_rereview_f1_worker_pr_keeps_coordinator_transcript_stale() {
+    use crate::tasks::*;
+    let (dir, live) = fixture();
+    let home = dir.path().join("home");
+    let transcript = home.join(".claude/projects/example/worker-chat.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, concat!(
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"create\",\"input\":{\"command\":\"gh pr create\"}}]}}\n",
+        "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"create\",\"content\":\"https://github.com/example/docs/pull/20\"}]}}\n"
+    )).unwrap();
+    let facts = chat_facts::facts_path(
+        &chat_facts::facts_dir(dir.path()),
+        crate::chats::ChatBackend::Claude,
+        "parent-chat",
+    )
+    .unwrap();
+    let coordinator = transcript.with_file_name("parent-chat.jsonl");
+    let checkout = dir.path().join("example-checkout");
+    let plan = checkout.join("notes/plan.md");
+    std::fs::create_dir_all(&checkout).unwrap();
+    assert!(crate::git_status::git_command()
+        .args(["init", "--quiet"])
+        .current_dir(&checkout)
+        .status()
+        .unwrap()
+        .success());
+    let lines = [
+        serde_json::json!({"type":"user","message":{"content":"Implement TEST-42"}}),
+        serde_json::json!({"type":"assistant","timestamp":"2026-11-29T09:00:00Z",
+            "message":{"content":[{"type":"tool_use","id":"write-plan","name":"Write",
+                "input":{"file_path":plan}}]}}),
+    ];
+    std::fs::write(
+        &coordinator,
+        lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    // Ensure the fixture transcript predates the PR-only facts write.
+    std::fs::File::options()
+        .write(true)
+        .open(&coordinator)
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        )
+        .unwrap();
+    let at = "2026-11-29T10:00:00Z";
+    let mut worker = Delegation::new_requested(
+        NewDelegation {
+            kind: DelegationKind::Implement,
+            parent: DelegationParent {
+                session_uid: "example-tab".into(),
+                chat_session_id: Some("parent-chat".into()),
+                workspace: "Example".into(),
+                cwd: dir.path().into(),
+            },
+            child: DelegationChild::TaskSession {
+                task_id: "example-task".into(),
+                task_session_id: None,
+                conversation: Some(HarnessConversationRef {
+                    backend: HarnessConversationBackend::Claude,
+                    session_id: "worker-chat".into(),
+                }),
+                preset_name: None,
+                model: None,
+                role: None,
+            },
+            brief: "Example worker".into(),
+            target: None,
+            previous: None,
+            options: Default::default(),
+        },
+        at,
+    );
+    worker.status = DelegationStatus::Completed;
+    worker.result = Some(DelegationResult {
+        handoff: Some(TaskHandoff {
+            summary: "Example result".into(),
+            decisions: vec![],
+            next_steps: vec![],
+            blockers: vec![],
+            updated_by_session_id: None,
+            updated_at: at.into(),
+        }),
+        ..Default::default()
+    });
+    let document = TaskStoreDocument {
+        delegations: vec![worker.clone()],
+        ..Default::default()
+    };
+    let tasks = dir.path().join("tasks.json");
+    std::fs::write(&tasks, serde_json::to_vec(&document).unwrap()).unwrap();
+    let store = TaskStore::load(tasks).unwrap();
+    live.scan_workers(&store, &[], &home, at.parse().unwrap());
+    let recorded = chat_facts::load_facts(&facts).unwrap().unwrap();
+    assert_eq!(recorded.prs[0].key().id(), "example/docs#20");
+    assert!(dir
+        .path()
+        .join("worker-pr-scans")
+        .join(&worker.delegation_id)
+        .is_file());
+    std::fs::write(transcript, b"invalid transcript").unwrap();
+    live.scan_workers(&store, &[], &home, at.parse().unwrap());
+    assert_eq!(chat_facts::load_facts(&facts).unwrap().unwrap(), recorded);
+    chat_facts::runtime::flush_live(
+        facts.parent().unwrap(),
+        crate::chats::ChatBackend::Claude,
+        "parent-chat",
+        chat_facts::runtime::RawFacts::default(),
+        vec![],
+        Some(&coordinator),
+        chat_facts::runtime::FactPaths {
+            home: Some(&home),
+            repos: &[],
+        },
+    )
+    .unwrap();
+    let caught = chat_facts::load_facts(&facts).unwrap().unwrap();
+    assert_eq!(caught.issue_keys, ["TEST-42"]);
+    assert_eq!(caught.documents, [plan]);
+    assert_eq!(caught.checkouts.len(), 1);
+    assert_eq!(caught.checkouts[0].dir, checkout.canonicalize().unwrap());
+    assert_eq!(caught.checkouts[0].edits, 1);
+    assert!(caught.backfilled && caught.documents_backfilled);
+    assert_eq!(caught.prs, recorded.prs);
+    assert_eq!(caught.live_created_prs, recorded.live_created_prs);
+    live.finish().unwrap();
+}
+
+#[test]
 fn corrupt_facts_and_empty_plan_do_not_block_healthy_pr_discovery() {
     let (root, live) = background_fixture();
     let home = live.home.as_ref().unwrap();
@@ -1432,10 +1624,13 @@ fn discovery_and_worker_admission_stamp_the_agent_task_store() {
     }
     let path = agent.join("tasks.json");
     std::fs::write(&path, b"{}").unwrap();
-    let services =
-        Arc::new(crate::preview::service::ServiceContext::production(&desktop, "stamps").unwrap());
-    let live = LivePrs::new(services, Some(home), Arc::new(|| Ok(Box::new(FakeGh))))
-        .with_task_store_path(path.clone());
+    let live = LivePrs::new(
+        desktop.clone(),
+        path.clone(),
+        Arc::new(crate::preview::service::ServiceContext::production(&desktop, "stamps").unwrap()),
+        Some(home),
+        Arc::new(|| Ok(Box::new(FakeGh))),
+    );
     live.register_background().unwrap();
     let (_, before) = live.admit_workers().unwrap();
     let before = before.unwrap();
@@ -1454,4 +1649,90 @@ fn read_fixture_catalog(
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     file.normalize_repos();
     Ok(Arc::new(file))
+}
+
+mod stage6_incremental {
+    use super::*;
+    use crate::tasks::*;
+    use std::path::PathBuf;
+
+    include!("../../../../src/tasks/test_support.rs");
+
+    fn committed_fixture() -> (tempfile::TempDir, LivePrs, TaskStore) {
+        let (root, mut live) = fixture();
+        let home = root.path().join("home");
+        for directory in [".claude/projects", ".codex/sessions", ".pi/agent/sessions"] {
+            std::fs::create_dir_all(home.join(directory)).unwrap();
+        }
+        live.home = Some(home);
+        let mut store = TaskStore::load(&live.task_store_path).unwrap();
+        live.use_committed_tasks(&mut store);
+        live.register_background().unwrap();
+        live.refresh_background().unwrap();
+        live.refresh_background().unwrap();
+        live.poll_worker_jobs().unwrap();
+        (root, live, store)
+    }
+
+    #[test]
+    fn stage6_pr_owner_reads_no_task_file() {
+        let (_root, live, mut store) = committed_fixture();
+        let path = store.path().to_path_buf();
+        let mut task = sample_task("incremental");
+        store.insert(task.clone()).unwrap();
+        for commit in 0..100 {
+            task.title = format!("Task progress {commit}");
+            store.replace(task.clone()).unwrap();
+            live.poll_worker_jobs().unwrap();
+        }
+        let (_, current) = live.committed_tasks().unwrap();
+        assert_eq!(current.revision(), store.revision());
+        assert_eq!(
+            current.get("incremental").unwrap().title,
+            "Task progress 99"
+        );
+
+        // Independently force discovery and worker admission. An accidental
+        // fallback to the file fails even if it would otherwise hit a read cache.
+        std::fs::write(&path, "invalid task file").unwrap();
+        live.catalog_changed();
+        live.poll_worker_jobs().unwrap();
+        live.refresh_background().unwrap();
+        assert!(!live.read_cache.counts().contains_key(&path));
+        assert_eq!(live.input_gates.lock().unwrap().worker_reads, 0);
+        live.finish().unwrap();
+    }
+
+    #[test]
+    fn stage6_idle_pr_owner_no_listing() {
+        use crate::find::watch::INPUT_SAFETY_INTERVAL;
+        let (_root, live, _store) = committed_fixture();
+        let index = crate::find::shared_local_index(live.home.as_deref().unwrap());
+        let initial = live.input_gates.lock().unwrap().directory_listings;
+        for _ in 0..10 {
+            index.age_for_test(INPUT_SAFETY_INTERVAL);
+            live.refresh_background().unwrap();
+            live.poll_worker_jobs().unwrap();
+        }
+        assert_eq!(live.input_gates.lock().unwrap().directory_listings, initial);
+        live.finish().unwrap();
+    }
+
+    #[test]
+    fn stage6_one_watch_write_per_round() {
+        let (root, live) = fixture();
+        let plan: MergePlan = serde_json::from_value(serde_json::json!({
+            "root_chat_id": "root",
+            "entries": (1..=20).map(|number| serde_json::json!({
+                "repo": "owner/repo", "number": number, "step": number,
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        merge_plan::write_plan(&merge_plan::plans_dir(root.path()), &plan).unwrap();
+        live.refresh().unwrap();
+        assert_eq!(live.poll_saves.load(Ordering::Relaxed), 1);
+        let watch = prs::WatchFile::load(&prs::WatchFile::path_in(root.path()));
+        assert_eq!(watch.prs.len(), 20);
+        assert!(watch.prs.values().all(|pr| pr.snapshot.core.is_some()));
+    }
 }

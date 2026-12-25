@@ -126,6 +126,7 @@ fn fixture_before_lease(
                     generation,
                     local_agent::Event::ReplayDone {
                         task_host_error: String::new(),
+                        link_generation: String::new(),
                     },
                     cx,
                 );
@@ -976,6 +977,7 @@ fn live_claude_first_send_launches_once_under_the_pinned_service(cx: &mut TestAp
                 generation,
                 local_agent::Event::ReplayDone {
                     task_host_error: String::new(),
+                    link_generation: String::new(),
                 },
                 cx,
             );

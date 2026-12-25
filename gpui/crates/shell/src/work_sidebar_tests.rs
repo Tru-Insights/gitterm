@@ -816,7 +816,7 @@ fn w19a_w20_plan_merge_and_hold_controls_match_iced_placement_and_only_notice(
         r#"{"EXAMPLE":" fixture "}"#,
     )
     .unwrap();
-    fixture.pr_accounts = read_pr_accounts(root.path());
+    fixture.pr_accounts = gitterm_core::work::pr_watch::read_accounts(root.path()).unwrap();
     fixture.pr_plans.insert("root".into(), serde_json::from_value(serde_json::json!({"root_chat_id":"root", "entries":[{"repo":"example/gitterm","number":1,"step":1},{"repo":"example/gitterm","number":2,"step":2,"hold":"wait for release"}]})).unwrap());
     fixture.pull_requests.push(PullRequestGroup {
         root: "root".into(),
@@ -2415,7 +2415,6 @@ fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_chec
     });
     facts.issue_keys = vec!["TEST-42".into()];
     std::fs::write(facts_path, serde_json::to_vec(&facts).unwrap()).unwrap();
-    let mut watch = gitterm_core::prs::WatchFile::default();
     let mut pr = gitterm_core::prs::WatchedPr::new(gitterm_core::merge_plan::PrKey::new(
         "example/project",
         42,
@@ -2426,12 +2425,6 @@ fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_chec
         mergeable: Some(false),
         ..Default::default()
     });
-    watch.prs.insert(pr.key.id(), pr);
-    std::fs::write(
-        gitterm_core::prs::WatchFile::path_in(&fixture.config),
-        serde_json::to_vec(&watch).unwrap(),
-    )
-    .unwrap();
     // Preserve the full persisted task/delegation wire shape, not a rows-only mock.
     let store = TaskStore::load(fixture.config.join("tasks.json")).unwrap();
     assert_eq!(store.tasks().len(), 2);
@@ -2472,7 +2465,12 @@ fn realistic_catalog_partial_index_publishes_repos_chats_docs_before_branch_chec
                 assert!(branches.iter().all(|branch| branch.status.is_none()));
             }
             let mut sidebar = WorkSidebar::new(data.facts.clone(), state);
-            sidebar.pull_requests = data.pull_requests.clone();
+            assert_eq!(data.pull_requests[0].prs[0].key, pr.key);
+            sidebar.pull_requests = vec![PullRequestGroup {
+                root: data.pull_requests[0].root.clone(),
+                title: data.pull_requests[0].title.clone(),
+                prs: vec![pr.clone()],
+            }];
             sidebar.apply_work(crate::work_client::Update::Issue(
                 "TEST-42".into(),
                 gitterm_core::issues::CachedIssue {
@@ -3268,7 +3266,6 @@ impl IcedFixture {
             &Default::default(),
             crate::workspace_bar::Colors::new(true),
             tasks,
-            None,
         )
         .unwrap();
         let roster = crate::data::RosterFacts::read(&catalog, tasks).unwrap();
@@ -4070,7 +4067,6 @@ fn remaining_work_pr_controls_live_save_iced_fields_and_preview_refuses(
         .save(&prs::WatchFile::path_in(root.path()))
         .unwrap();
     merge_plan::write_plan(&merge_plan::plans_dir(root.path()), &view.pr_plans["root"]).unwrap();
-    let plan_path = merge_plan::plan_path(&merge_plan::plans_dir(root.path()), "root").unwrap();
     let before = tree_snapshot(root.path());
     let (sidebar, cx) = cx.add_window_view(|_, _| view);
     for control in [
@@ -4091,54 +4087,32 @@ fn remaining_work_pr_controls_live_save_iced_fields_and_preview_refuses(
     }
     assert_eq!(tree_snapshot(root.path()), before);
     let store = DesktopStore::open(root.path()).unwrap();
-    let live = crate::pr_live::LivePrs::with_client(
-        root.path(),
-        crate::pr_live::Snapshot::default(),
-        std::sync::Arc::new(|| Err("No network in test".into())),
-    );
-    cx.update(|_, cx| {
+    let before = tree_snapshot(root.path());
+    let commands = cx.update(|_, cx| {
+        let (live, commands) =
+            crate::pr_live::LivePrs::fixture_commands(cx, serde_json::Value::Null);
         cx.set_global(crate::workspace_config::LiveWorkspaces(store));
         cx.set_global(live);
+        commands
     });
-    sidebar.update(cx, |s, cx| {
-        s.local_pr_control(
-            pr_actions::LocalControl::ClearHold {
-                root: "root".into(),
-                key: merge_plan::PrKey::new("example/gitterm", 2),
-            },
-            cx,
-        )
-    });
-    cx.run_until_parked();
-    let saved: merge_plan::MergePlan =
-        serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
-    let mut iced = sidebar.read_with(cx, |s, _| s.pr_plans.clone());
-    // Shared Iced reducer, with exactly the clock saved by the Live dispatch.
-    iced.get_mut("root").unwrap().entries[1].hold = Some("wait".into());
-    pr_actions::clear_hold(
-        &mut iced,
-        &HashSet::new(),
-        "root",
-        &merge_plan::PrKey::new("example/gitterm", 2),
-        &saved.updated_at,
-    )
-    .unwrap();
-    assert_eq!(saved, iced["root"]);
-    sidebar.update(cx, |s, cx| {
-        s.local_pr_control(
-            pr_actions::LocalControl::DismissNews {
-                pr: "example/gitterm#2".into(),
-                news: "notice".into(),
-            },
-            cx,
-        )
-    });
-    cx.run_until_parked();
-    pr_actions::dismiss_news(&mut expected, "example/gitterm#2", "notice");
-    assert_eq!(
-        prs::WatchFile::load(&prs::WatchFile::path_in(root.path())),
-        expected
-    );
+    for control in [
+        pr_actions::LocalControl::ClearHold {
+            root: "root".into(),
+            key: merge_plan::PrKey::new("example/gitterm", 2),
+        },
+        pr_actions::LocalControl::DismissNews {
+            pr: "example/gitterm#2".into(),
+            news: "notice".into(),
+        },
+    ] {
+        sidebar.update(cx, |s, cx| s.local_pr_control(control.clone(), cx));
+        cx.run_until_parked();
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            gitterm_core::work::pr_watch::Command::Control(sent) if sent == control
+        ));
+    }
+    assert_eq!(tree_snapshot(root.path()), before);
 }
 
 #[gpui::test]
@@ -4238,7 +4212,7 @@ fn tru274_review_f3_notes_failures_show_above_prs_only_in_covered_work(
         sidebar.pull_requests = vec![PullRequestGroup {
             root: "recent".into(),
             title: "Example".into(),
-            prs: vec![crate::pr_live::tests::fixture().2.watched],
+            prs: vec![super::pr_confirm_tests::sidebar_with_prs().pull_requests[0].prs[0].clone()],
         }];
         sidebar
     });
@@ -4425,16 +4399,24 @@ fn w6b_review_f2_visible_poll_uses_snapshot_and_explicit_load_retries_tasks(
 }
 
 #[gpui::test]
-fn w6b_ev292_open_pr_row_requests_debounced_immediate_refresh(cx: &mut gpui::TestAppContext) {
+fn w6b_ev292_open_pr_row_requests_agent_refresh(cx: &mut gpui::TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     cx.update(gpui_component::init);
-    let (_root, live, _) = crate::pr_live::tests::fixture();
-    cx.update(|cx| cx.set_global(live.clone()));
+    let commands = cx.update(|cx| {
+        let (live, commands) =
+            crate::pr_live::LivePrs::fixture_commands(cx, serde_json::Value::Null);
+        cx.set_global(live);
+        commands
+    });
     let (view, cx) = cx.add_window_view(|_, _| fixture(true));
     view.update_in(cx, |view, window, cx| {
         view.dispatch(Action::Toggle(Fold::Pr("owner/repo#53".into())), window, cx)
     });
-    assert!(live.test_due_pr("owner/repo#53"));
+    cx.run_until_parked();
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        gitterm_core::work::pr_watch::Command::RowOpened(id) if id == "owner/repo#53"
+    ));
 }
 
 #[gpui::test]

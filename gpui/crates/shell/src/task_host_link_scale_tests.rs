@@ -206,8 +206,7 @@ fn real_link_scale(cx: &mut gpui::TestAppContext) {
             }
         });
         if acceptance && ready.is_some() && !action_started {
-            let action = owner.read_with(cx, |owner, cx| {
-                let panes = owner.pane_chat_snapshot(cx);
+            let action = owner.read_with(cx, |owner, _| {
                 let delegation = owner
                     .host
                     .store()
@@ -218,12 +217,12 @@ fn real_link_scale(cx: &mut gpui::TestAppContext) {
                     .find(|d| {
                         !d.is_delivered()
                             && d.result.is_some()
-                            && panes
-                                .chats
-                                .iter()
-                                .any(|p| p.session_uid == d.parent.session_uid && !p.remote)
+                            && owner
+                                .agent
+                                .registrations
+                                .contains_key(&d.parent.session_uid)
                     })
-                    .expect("copied local pane must have a pending finished result");
+                    .expect("fixture agent chat must have a pending finished result");
                 gitterm_core::remote::client::HostAction::SendDelegation(
                     gitterm_core::remote::client::SendDelegationAction {
                         session_uid: delegation.parent.session_uid.clone(),

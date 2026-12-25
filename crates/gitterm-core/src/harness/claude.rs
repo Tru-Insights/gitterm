@@ -205,16 +205,16 @@ impl std::fmt::Debug for ClaudeMcpServer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ClaudeSnapshots {
-    pub facts_dir: PathBuf,
+    pub facts_dir: crate::turn_snapshots::FactsDirectory,
     pub checkout_grants: Option<std::collections::BTreeSet<PathBuf>>,
 }
 
 impl From<PathBuf> for ClaudeSnapshots {
     fn from(facts_dir: PathBuf) -> Self {
         Self {
-            facts_dir,
+            facts_dir: crate::turn_snapshots::FactsDirectory::Fixed(facts_dir),
             checkout_grants: None,
         }
     }

@@ -110,6 +110,7 @@ impl Local {
             persisted.identity.clone(),
             persisted.catalog.clone(),
             persisted.default_gpui_root.clone(),
+            None,
         )
         .unwrap();
         let identity = services.identity.clone().unwrap();

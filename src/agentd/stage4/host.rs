@@ -54,7 +54,7 @@ impl DesktopSource {
 
     /// Whether `receipt` was written for this root, allowing for a restart
     /// that renumbered its device.
-    fn is_recorded_in(&self, receipt: &HandoffReceipt) -> bool {
+    pub(in crate::agentd) fn is_recorded_in(&self, receipt: &HandoffReceipt) -> bool {
         self.root == receipt.source
             && self.identity
                 == state_handoff::resume_identity(&receipt.source, receipt.source_identity)
@@ -170,6 +170,11 @@ impl Stage4Host {
     /// The settings writer queue; store writes run on it.
     pub fn jobs(&self) -> &StoreWriter {
         &self.jobs
+    }
+
+    pub(crate) fn stage6_writer(&self, source: &DesktopSource) -> Result<&StateLock> {
+        self.hold_fence(source)?;
+        Ok(&self.writer)
     }
 
     /// The host settings store, while handoff D is active and served.

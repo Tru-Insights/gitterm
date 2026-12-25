@@ -36,15 +36,29 @@ fn stage4_proto_additive() {
     let after = agent_file(CURRENT);
     assert_eq!(before.package, after.package);
     assert_eq!(before.options, after.options);
-    // Every earlier message, with its fields, numbers, types, oneofs and
-    // nested types, is unchanged.
+    // Preserve earlier fields and message structure across later additive stages.
     for message in &before.message_type {
         let current = after
             .message_type
             .iter()
             .find(|candidate| candidate.name == message.name)
             .unwrap_or_else(|| panic!("message {} was removed", message.name()));
-        assert_eq!(message, current, "message {} changed", message.name());
+        let mut current = current.clone();
+        let stage6_field = match message.name() {
+            "HandshakeResponse" => Some((10, "subsystems")),
+            "WatchTasksRequest" => Some((1, "pr_deltas")),
+            "WatchTasksEvent" => Some((6, "subsystems")),
+            "StartSessionRequest" => Some((10, "local_browser")),
+            "TaskHostEvent" => Some((10, "task_host_error_changed")),
+            "ReplayDone" => Some((2, "link_generation")),
+            _ => None,
+        };
+        if let Some((number, name)) = stage6_field {
+            current
+                .field
+                .retain(|field| (field.number(), field.name()) != (number, name));
+        }
+        assert_eq!(message, &current, "message {} changed", message.name());
     }
     for kind in &before.enum_type {
         let current = after
@@ -135,6 +149,7 @@ fn old_handshake_response_decodes_unchanged() {
             task_activity: 3,
             task_host_error: "busy".into(),
             installation_id: "installation".into(),
+            subsystems: Vec::new(),
         }
     );
     assert_eq!(decoded.encode_to_vec(), bytes);

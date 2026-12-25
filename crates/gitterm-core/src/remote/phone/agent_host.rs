@@ -9,7 +9,6 @@ use super::{
 use crate::{
     chat::types::AgentBackendConfig,
     chats::ChatIndexEntry,
-    desktop_store::{read_settings, LoadState},
     harness::remote_chat::RemoteClaudeChatStart,
     workspace_config::{WorkspaceConfig, WorkspaceTabConfig},
 };
@@ -200,7 +199,7 @@ fn resolve_saved_claude(
 
 pub struct AgentPhoneHost {
     chats: Arc<ClaudeChatRegistry>,
-    recordings: PathBuf,
+    recordings: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     workspace_root: PathBuf,
     transcript_home: PathBuf,
     settings: Option<AgentPhoneSettings>,
@@ -431,12 +430,21 @@ fn exposed_row(workspace: &WorkspaceConfig<String>, all_local: bool) -> Value {
 }
 
 fn host_chat_defaults(root: &Path) -> crate::settings::ChatDefaults {
-    match read_settings(root) {
-        LoadState::Valid(settings) => settings.chat,
-        LoadState::Missing => Default::default(),
-        LoadState::Refused(error) => {
-            eprintln!("[phone] launch settings refused: {error}");
-            Default::default()
+    #[cfg(target_os = "macos")]
+    {
+        crate::host_view::current(root)
+            .map_or_else(Default::default, |view| view.settings.chat.clone())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use crate::desktop_store::{read_settings, LoadState};
+        match read_settings(root) {
+            LoadState::Valid(settings) => settings.chat,
+            LoadState::Missing => Default::default(),
+            LoadState::Refused(error) => {
+                eprintln!("[phone] launch settings refused: {error}");
+                Default::default()
+            }
         }
     }
 }
@@ -455,9 +463,23 @@ impl AgentPhoneHost {
         workspace_root: PathBuf,
         transcript_home: PathBuf,
     ) -> Self {
+        Self::with_recordings_source(
+            chats,
+            move || Some(recordings.clone()),
+            workspace_root,
+            transcript_home,
+        )
+    }
+
+    pub fn with_recordings_source(
+        chats: Arc<ClaudeChatRegistry>,
+        recordings: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
+        workspace_root: PathBuf,
+        transcript_home: PathBuf,
+    ) -> Self {
         Self {
             chats,
-            recordings,
+            recordings: Box::new(recordings),
             workspace_root,
             transcript_home,
             settings: None,
@@ -645,7 +667,7 @@ fn locate_transcript(home: &Path, session: &str) -> Result<Option<PathBuf>, Stri
 
 impl PhoneHost for AgentPhoneHost {
     fn recordings_dir(&self) -> Option<PathBuf> {
-        Some(self.recordings.clone())
+        (self.recordings)()
     }
 
     fn listing(&self) -> Result<Value, String> {
@@ -890,6 +912,67 @@ pub(super) mod tests {
     }
 
     use crate::{chat::types::HarnessCommand, harness::claude::ClaudeSessionConfig};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stage6_phone_start_uses_host_settings() {
+        let desktop = tempfile::tempdir().unwrap();
+        std::fs::write(
+            desktop.path().join("settings.json"),
+            br#"{"chat":{"default_model":"sonnet"}}"#,
+        )
+        .unwrap();
+        let phones = PhoneRegistry::load(desktop.path()).unwrap();
+        let phone = PhoneInfo {
+            id: "paired".into(),
+            name: "fixture".into(),
+            scope: super::super::phones::PhoneScope::Act,
+            chat_start_grant: true,
+            created_unix_secs: 0,
+            last_seen_unix_secs: 0,
+        };
+        let workspace = serde_json::from_value(json!({
+            "name": "fixture", "dir": desktop.path(), "abbrev": "F", "color": "blue", "tabs": []
+        }))
+        .unwrap();
+        let start = PhoneStart {
+            workspace: "fixture",
+            pairing: "paired",
+            session_uid: uuid::Uuid::new_v4().to_string(),
+            selection: StartSelection::Inherit(Default::default()),
+            root: desktop.path(),
+            catalog_source: None,
+            phones: &phones,
+            auto_mode: &|| false,
+        };
+        let defaults = crate::settings::ChatDefaults::default().new_chat_selection();
+        assert_eq!(
+            start
+                .resolve(&phone, &workspace, false)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some(defaults.model.as_str())
+        );
+        let mut settings = crate::settings::DesktopSettings::default();
+        settings.chat.default_model = "haiku".into();
+        crate::host_view::publish(
+            desktop.path(),
+            crate::host_view::HostView {
+                settings: Arc::new(settings),
+                guidelines: Default::default(),
+                profiles: None,
+            },
+        );
+        assert_eq!(
+            start
+                .resolve(&phone, &workspace, false)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("haiku")
+        );
+    }
 
     #[test]
     fn running_locator_chooses_newest_duplicate_and_rejects_traversal() {

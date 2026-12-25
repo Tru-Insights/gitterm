@@ -454,7 +454,7 @@ pub(super) fn start_live_claimed(
             config
                 .snapshot_facts_dir
                 .as_ref()
-                .map(|snapshots| snapshots.facts_dir.clone()),
+                .map(|snapshots| snapshots.facts_dir.path()),
             dirs::home_dir(),
         )
         .with_close_token(close);
@@ -666,6 +666,7 @@ pub(super) fn live_provider_root() -> Result<PathBuf> {
 
 /// Iced's session-existence check and LiveFacts catch-up use the same provider
 /// projects. Directory discovery only; callers run this off the UI thread.
+#[cfg(test)]
 pub(super) fn live_transcript_path(id: &str) -> Result<Option<PathBuf>> {
     ensure!(
         !id.is_empty()
