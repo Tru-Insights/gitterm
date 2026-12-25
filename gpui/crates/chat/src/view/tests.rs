@@ -1435,6 +1435,7 @@ fn iced_footer_chip_order_and_host_roster_render_below_input(cx: &mut TestAppCon
         );
     });
     draw(cx);
+    click(cx, "chat-roster-toggle");
     let selectors = [
         "composer-review",
         "composer-model",
@@ -1449,12 +1450,13 @@ fn iced_footer_chip_order_and_host_roster_render_below_input(cx: &mut TestAppCon
     }
     assert!(cx.debug_bounds("chat-activity").is_none());
     let send = cx.debug_bounds("composer-send").unwrap();
+    let input = cx.debug_bounds("composer-input").unwrap();
     let worker = cx
         .debug_bounds("roster-worker-1")
         .expect("host-fed worker rendered");
 
-    assert!(send.origin.y < bounds[0].origin.y);
-    assert!(bounds[0].origin.y < worker.origin.y);
+    assert!(send.origin.y >= input.origin.y && send.bottom() <= input.bottom());
+    assert!(worker.origin.y < cx.debug_bounds("chat-footer").unwrap().origin.y);
     let intents = std::rc::Rc::new(std::cell::Cell::new(0));
     let captured = intents.clone();
     chat.update_in(cx, |view, _, cx| {
@@ -1509,6 +1511,7 @@ fn roster_click_and_dismiss_emit_typed_outcomes_and_dismissal_survives_refresh(
     };
     chat.update_in(cx, |view, _, cx| view.set_roster(vec![row.clone()], cx));
     draw(cx);
+    click(cx, "chat-roster-toggle");
     let bounds = cx.debug_bounds("roster-worker").unwrap();
     cx.simulate_click(
         bounds.origin + gpui::point(px(20.), px(8.)),
@@ -1547,6 +1550,280 @@ fn roster_click_and_dismiss_emit_typed_outcomes_and_dismissal_survives_refresh(
     chat.update_in(cx, |view, _, cx| view.set_roster(vec![row], cx));
     draw(cx);
     assert!(cx.debug_bounds("roster-worker").is_none());
+}
+
+fn roster_entry(id: &str, state: roster::WorkerState) -> roster::RosterEntry {
+    roster::RosterEntry {
+        id: id.into(),
+        name: id.into(),
+        model: String::new(),
+        checkout: String::new(),
+        activity: String::new(),
+        state,
+        started_at_ms: Some(0),
+        ended_at_ms: Some(1_000),
+        duration_ms: None,
+        tokens: None,
+        sequence: 0,
+    }
+}
+
+#[gpui::test]
+fn compact_roster_overlay_keeps_footer_fixed_and_hides_only_safe_done_rows(
+    cx: &mut TestAppContext,
+) {
+    let (chat, cx) = setup(vec![], cx);
+    chat.update_in(cx, |view, _, cx| {
+        view.set_roster(
+            vec![roster_entry("running", roster::WorkerState::Running)],
+            cx,
+        );
+    });
+    draw(cx);
+    let footer = cx.debug_bounds("chat-footer").unwrap();
+    let input = cx.debug_bounds("composer-input").unwrap();
+    let controls = cx.debug_bounds("composer-controls").unwrap();
+    // The bottom border is one pixel beyond the footer's eight pixels of padding.
+    assert_eq!(footer.bottom() - controls.bottom(), px(9.));
+    assert_eq!(
+        footer.size.height,
+        controls.bottom() - footer.top() + px(9.)
+    );
+    click(cx, "chat-roster-toggle");
+    assert_eq!(cx.debug_bounds("chat-footer").unwrap(), footer);
+    assert_eq!(cx.debug_bounds("composer-input").unwrap(), input);
+    assert!(cx.debug_bounds("chat-roster").is_some());
+    let list = cx.debug_bounds("chat-roster").unwrap();
+    let running = cx.debug_bounds("roster-running").unwrap().center();
+    cx.simulate_click(running, gpui::Modifiers::none());
+    draw(cx);
+    assert!(chat.read_with(cx, |view, _| view.roster_open));
+    assert_eq!(cx.debug_bounds("chat-roster").unwrap(), list);
+
+    let mut many = vec![
+        roster_entry("done", roster::WorkerState::Done),
+        roster_entry("failed", roster::WorkerState::Failed),
+        roster_entry("blocked", roster::WorkerState::Blocked),
+        roster_entry("live", roster::WorkerState::Running),
+        roster_entry("cx:parent", roster::WorkerState::Done),
+        roster_entry("cx:parent:child", roster::WorkerState::Running),
+    ];
+    many.extend(
+        (0..14).map(|index| roster_entry(&format!("queued-{index}"), roster::WorkerState::Queued)),
+    );
+    chat.update_in(cx, |view, _, cx| view.set_roster(many, cx));
+    draw(cx);
+    assert_eq!(
+        cx.debug_bounds("chat-footer").unwrap().size.height,
+        footer.size.height
+    );
+    click(cx, "roster-hide-finished");
+    chat.read_with(cx, |view, _| {
+        assert!(view.roster_hidden.contains("done"));
+        assert!(!view.roster_hidden.contains("failed"));
+        assert!(!view.roster_hidden.contains("blocked"));
+        assert!(!view.roster_hidden.contains("live"));
+        assert!(!view.roster_hidden.contains("cx:parent"));
+        assert!(!view.roster_hidden.contains("cx:parent:child"));
+        assert!(view.roster_open);
+    });
+}
+
+fn transcript_offset(chat: &Entity<ChatView>, cx: &mut VisualTestContext) -> gpui::ListOffset {
+    chat.read_with(cx, |view, cx| view.scroller.read(cx).logical_scroll_top())
+}
+
+#[gpui::test]
+fn roster_header_blocks_transcript_click_and_wheel(cx: &mut TestAppContext) {
+    let records = (0..25)
+        .map(|index| Record {
+            at_ms: Some(index * 1_000),
+            entry: Entry::UserPrompt("line\n".repeat(24)),
+        })
+        .collect();
+    let (chat, cx) = setup(records, cx);
+    cx.simulate_resize(size(px(1100.), px(900.)));
+    let mut rows = vec![roster_entry("dlg:late-page", roster::WorkerState::Done)];
+    rows.extend(
+        (0..19).map(|index| roster_entry(&format!("agent-{index}"), roster::WorkerState::Done)),
+    );
+    let card = late_page_card();
+    chat.update(cx, |view, cx| {
+        view.set_delegations(vec![card], cx);
+        view.set_roster(rows, cx);
+        view.scroller
+            .update(cx, |state, cx| state.scroll_to_item(0, cx));
+    });
+    draw(cx);
+    click(cx, "chat-roster-toggle");
+    draw(cx);
+
+    let read_card = |cx: &mut VisualTestContext| {
+        chat.read_with(cx, |view, cx| {
+            view.row_views[1].as_ref().unwrap().read(cx).open
+        })
+    };
+    let card_id = chat.read_with(cx, |view, _| view.model.rows[1].id);
+    let selector = Box::leak(format!("delegation-fold-{card_id}").into_boxed_str());
+    // Line up the transcript's fold control with a blank part of the overlay header.
+    let overlay = cx.debug_bounds("chat-roster").unwrap();
+    let hide = cx.debug_bounds("roster-hide-finished").unwrap();
+    let position = gpui::point(overlay.center().x, hide.center().y);
+    let offset = cx.debug_bounds(selector).unwrap().center().y - position.y;
+    assert!(offset > px(0.));
+    chat.update(cx, |view, cx| {
+        view.scroller.update(cx, |state, cx| {
+            state.scroll_to_offset(
+                gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: offset,
+                },
+                cx,
+            )
+        });
+    });
+    draw(cx);
+    assert!(cx.debug_bounds(selector).unwrap().contains(&position));
+    let before = read_card(cx);
+    let anchor = transcript_offset(&chat, cx);
+    cx.simulate_click(position, gpui::Modifiers::none());
+    draw(cx);
+    assert_eq!(
+        read_card(cx),
+        before,
+        "overlay header must swallow the click"
+    );
+    let wheel = gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(40.))),
+        ..Default::default()
+    };
+    cx.simulate_event(wheel.clone());
+    draw(cx);
+    assert_eq!(
+        transcript_offset(&chat, cx),
+        anchor,
+        "wheel must stay in the roster"
+    );
+    click(cx, "chat-roster-toggle");
+    draw(cx);
+    assert_eq!(transcript_offset(&chat, cx), anchor);
+    cx.simulate_click(position, gpui::Modifiers::none());
+    draw(cx);
+    assert_ne!(
+        read_card(cx),
+        before,
+        "the same click reaches the transcript without the overlay"
+    );
+    let anchor = transcript_offset(&chat, cx);
+    cx.simulate_event(wheel);
+    draw(cx);
+    assert_ne!(
+        transcript_offset(&chat, cx),
+        anchor,
+        "the same wheel event scrolls the transcript"
+    );
+}
+
+#[gpui::test]
+fn roster_reveals_first_middle_and_last_cards_above_the_open_list(cx: &mut TestAppContext) {
+    let records = (0..190)
+        .map(|index| Record {
+            at_ms: Some(index * 1_000),
+            entry: Entry::UserPrompt(format!("Message {index}")),
+        })
+        .collect();
+    let (chat, cx) = setup(records, cx);
+    cx.simulate_resize(size(px(1100.), px(850.)));
+    let cards: Vec<_> = (0..20)
+        .map(|index| {
+            let mut card = crate::delegation::tests::with_findings();
+            card.delegation.delegation_id = index.to_string();
+            card.delegation.created_at =
+                format!("1970-01-01T00:{:02}:{:02}.500Z", index / 6, index % 6 * 10);
+            card
+        })
+        .collect();
+    // Put the three sampled entries within the visible part of the capped roster.
+    let rows = [0, 10, 19]
+        .into_iter()
+        .chain((1..19).filter(|index| *index != 10))
+        .map(|index| roster_entry(&format!("dlg:{index}"), roster::WorkerState::Done))
+        .collect();
+    chat.update(cx, |view, cx| {
+        view.set_delegations(cards, cx);
+        view.set_roster(rows, cx);
+    });
+    draw(cx);
+    let tail = transcript_offset(&chat, cx);
+    click(cx, "chat-roster-toggle");
+    draw(cx);
+    assert_eq!(transcript_offset(&chat, cx), tail);
+    for (index, selector, short) in [
+        (0, "roster-dlg:0", false),
+        (10, "roster-dlg:10", false),
+        (19, "roster-dlg:19", false),
+        (19, "roster-dlg:19", true),
+    ] {
+        if short {
+            cx.simulate_resize(size(px(1100.), px(520.)));
+            chat.update_in(cx, |view, window, cx| {
+                view.composer.update(cx, |input, cx| {
+                    input.set_value("draft line\n".repeat(20), window, cx)
+                });
+            });
+            draw(cx);
+        }
+        let overlay = cx.debug_bounds("chat-roster").unwrap();
+        assert!(overlay.size.height <= px(if short { 520. } else { 850. }) * 0.45);
+        let card_id = chat.read_with(cx, |view, _| {
+            let id = format!("dlg:{index}");
+            let (row_index, row) = view
+                .model
+                .rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.roster_id.as_deref() == Some(&id))
+                .unwrap();
+            if index == 19 {
+                assert_eq!(
+                    row_index + 1,
+                    view.model.rows.len(),
+                    "last card must be at the tail"
+                );
+            }
+            row.id
+        });
+        let target = cx.debug_bounds(selector).unwrap();
+        assert!(
+            overlay.contains(&target.center()),
+            "card {index} row {target:?} outside roster {overlay:?} (short={short})"
+        );
+        click(cx, selector);
+        draw(cx);
+        let header = cx
+            .debug_bounds(Box::leak(
+                format!("delegation-fold-{card_id}").into_boxed_str(),
+            ))
+            .unwrap_or_else(|| panic!("card {index} header missing (short={short})"));
+        let second_line = cx
+            .debug_bounds(Box::leak(
+                format!("delegation-line-{card_id}-1").into_boxed_str(),
+            ))
+            .unwrap();
+        let transcript = cx.debug_bounds("chat-transcript").unwrap();
+        assert!(
+            header.top() >= transcript.top() && second_line.bottom() <= overlay.top(),
+            "card {index}: header={header:?}, second line={second_line:?}, overlay={overlay:?}"
+        );
+        let offset = transcript_offset(&chat, cx);
+        click(cx, "chat-roster-toggle");
+        draw(cx);
+        assert_eq!(transcript_offset(&chat, cx), offset);
+        click(cx, "chat-roster-toggle");
+        draw(cx);
+        assert_eq!(transcript_offset(&chat, cx), offset);
+    }
 }
 
 #[gpui::test]
@@ -1589,7 +1866,7 @@ fn slash_click_fills_without_sending_and_caret_before_end_hides_menu(cx: &mut Te
     let composer = cx.debug_bounds("composer-input").unwrap();
     // Click beyond the draft on the text area's first line.
     cx.simulate_click(
-        composer.origin + gpui::point(composer.size.width - px(20.), composer.size.height / 2.),
+        composer.origin + gpui::point(composer.size.width - px(180.), composer.size.height / 2.),
         gpui::Modifiers::none(),
     );
     draw(cx);
@@ -2051,8 +2328,17 @@ fn review_submit_emits_typed_outcome_without_sending_chat_or_clearing_draft(
 ) {
     use crate::review::*;
     let (chat, cx) = setup(vec![], cx);
-    cx.simulate_resize(size(px(1200.), px(900.)));
+    cx.simulate_resize(size(px(420.), px(900.)));
+    let sends = Rc::new(std::cell::Cell::new(0));
+    let captured_sends = sends.clone();
     chat.update_in(cx, |view, window, cx| {
+        view.set_intent_callback(
+            Rc::new(move |_, _| {
+                captured_sends.set(captured_sends.get() + 1);
+                Receipt::rejected("synthetic")
+            }),
+            cx,
+        );
         view.set_backend(gitterm_core::chat::types::AgentBackend::Claude, cx);
         view.composer
             .update(cx, |input, cx| input.set_value("chat draft", window, cx));
@@ -2081,9 +2367,28 @@ fn review_submit_emits_typed_outcome_without_sending_chat_or_clearing_draft(
     assert_eq!(outcomes.borrow().len(), 1);
 
     let button = cx.debug_bounds("review-submit").unwrap().center();
+    let submit_bounds = cx.debug_bounds("review-submit").unwrap();
+    let input_bounds = cx.debug_bounds("composer-input").unwrap();
+    let panel_bounds = cx.debug_bounds("review-composer").unwrap();
+    let chip_bounds = cx.debug_bounds("composer-review").unwrap();
+    assert_eq!(chip_bounds.top() - panel_bounds.bottom(), px(6.));
+    assert!(
+        panel_bounds.bottom() > input_bounds.top(),
+        "panel overlaps the input"
+    );
+    let send = cx.debug_bounds("composer-send").unwrap();
+    assert!(
+        send.contains(&button),
+        "review submit {button:?} must overlap Send {send:?}"
+    );
     cx.simulate_click(button, gpui::Modifiers::none());
     draw(cx);
-    assert_eq!(outcomes.borrow().len(), 2);
+    assert_eq!(
+        outcomes.borrow().len(),
+        2,
+        "submit={submit_bounds:?} input={input_bounds:?} panel={panel_bounds:?}"
+    );
+    assert_eq!(sends.get(), 0);
     let expected = ReviewOutcome::Submit {
         kind: ReviewKind::Review,
         scope: ReviewScope {
@@ -2571,6 +2876,13 @@ fn install_card(
 }
 fn click_selector(selector: String, cx: &mut VisualTestContext) {
     let selector = Box::leak(selector.into_boxed_str());
+    if selector.starts_with("roster-") && cx.debug_bounds(selector).is_none() {
+        let toggle = cx
+            .debug_bounds("chat-roster-toggle")
+            .expect("roster summary");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::none());
+        draw(cx);
+    }
     let bounds = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing {selector}"));
@@ -2709,6 +3021,13 @@ fn h24_roster_reveals_unfolds_flashes_card_without_worker_navigation(cx: &mut Te
     });
     draw(cx);
     click_selector("roster-dlg:review-1".into(), cx);
+    assert!(chat.read_with(cx, |view, _| view.roster_open));
+    let card = cx.debug_bounds("delegation-card-0").expect("revealed card");
+    let roster = cx.debug_bounds("chat-roster").expect("open roster overlay");
+    assert!(
+        card.bottom() <= roster.origin.y || card.origin.y >= roster.bottom(),
+        "revealed card {card:?} is covered by roster {roster:?}"
+    );
     chat.read_with(cx, |view, cx| {
         assert_eq!(view.flashed_row, Some(0));
         assert!(view.row_views[0].as_ref().unwrap().read(cx).open);
@@ -4348,6 +4667,8 @@ fn composer_worker_rows_stay_inside_composer(cx: &mut TestAppContext) {
             cx,
         );
     });
+    draw(cx);
+    click(cx, "chat-roster-toggle");
     for width in [900., 600.] {
         cx.simulate_resize(size(px(width), px(900.)));
         draw(cx);
@@ -4364,8 +4685,8 @@ fn composer_worker_rows_stay_inside_composer(cx: &mut TestAppContext) {
                     .debug_bounds(selector)
                     .unwrap_or_else(|| panic!("missing {selector}"));
                 assert!(
-                    right(inner) <= right(footer) + 0.5,
-                    "{selector} {inner:?} runs past the composer {footer:?} at {width}"
+                    right(inner) <= right(footer) + 0.5 && inner.origin.y < footer.origin.y,
+                    "{selector} {inner:?} does not stay in the overlay above the composer {footer:?} at {width}"
                 );
             }
         }

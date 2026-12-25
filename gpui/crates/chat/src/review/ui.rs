@@ -219,6 +219,7 @@ impl ReviewComposer {
             .w(px(340.))
             .max_h(px(600.))
             .overflow_y_scroll()
+            .occlude()
             .px(px(12.))
             .py(px(10.))
             .bg(rgb(palette.alt))

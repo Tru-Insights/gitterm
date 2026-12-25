@@ -76,7 +76,9 @@ pub(super) fn turns(count: usize, tools: usize) -> Vec<Record> {
 /// the list clamped the reader's place in it: a jump.
 #[gpui::test]
 fn rows_drawn_in_one_frame_keep_their_views(cx: &mut TestAppContext) {
-    let (chat, cx) = setup(turns(4, 60), cx);
+    // Leave enough closed turns after the reply to place it at the top of the
+    // taller transcript without the list backfilling from the end.
+    let (chat, cx) = setup(turns(6, 60), cx);
     cx.simulate_resize(size(px(900.), px(700.)));
     draw(cx);
     let (answer, fold) = chat.read_with(cx, |view, _| {
@@ -98,6 +100,12 @@ fn rows_drawn_in_one_frame_keep_their_views(cx: &mut TestAppContext) {
             view.row_views[answer].as_ref().map(|row| row.entity_id())
         })
     };
+    let top_item = |cx: &mut VisualTestContext| {
+        chat.read_with(cx, |view, cx| {
+            view.scroller.read(cx).logical_scroll_top().item_ix
+        })
+    };
+    assert_eq!(top_item(cx), answer);
     let kept = view_of(cx);
     assert!(kept.is_some());
     let id = chat.read_with(cx, |view, _| view.model.rows[fold].id);
@@ -108,6 +116,7 @@ fn rows_drawn_in_one_frame_keep_their_views(cx: &mut TestAppContext) {
         assert_eq!(view_of(cx), kept, "the reply's row view was rebuilt");
     }
     click(&selector, cx);
+    assert_eq!(top_item(cx), answer);
     assert_eq!(view_of(cx), kept, "the reply's row view was rebuilt");
     assert_eq!(top(&selector, cx), before, "the clicked fold moved");
 }

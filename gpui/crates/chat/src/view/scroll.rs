@@ -9,6 +9,7 @@ const AT_BOTTOM: f32 = 40.;
 
 pub struct TranscriptScrollerState {
     list: ListState,
+    roster_reveal_padding: Pixels,
     /// Iced's `follow` while the list stands short of the bottom: the reader
     /// is within 40px of it, opened a disclosure at the tail, or sent a
     /// prompt. Latest stays hidden and the next output scrolls to the bottom.
@@ -35,6 +36,7 @@ impl TranscriptScrollerState {
         });
         Self {
             list,
+            roster_reveal_padding: px(0.),
             held: false,
             watch: false,
             searching: false,
@@ -56,6 +58,7 @@ impl TranscriptScrollerState {
         }
         // Scrolling back to the very bottom resumes the list's own tail mode.
         if self.list.is_scrolled_to_end() == Some(true) {
+            self.roster_reveal_padding = px(0.);
             self.list.set_follow_mode(FollowMode::Tail);
         }
         if let Some(distance) = self.distance_to_end() {
@@ -128,6 +131,7 @@ impl TranscriptScrollerState {
     /// the bottom and follows again.
     pub(crate) fn follow_output(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.held) && !self.searching {
+            self.roster_reveal_padding = px(0.);
             self.watch = false;
             self.list.set_follow_mode(FollowMode::Tail);
             cx.notify();
@@ -149,6 +153,7 @@ impl TranscriptScrollerState {
     pub fn reset(&mut self, count: usize, cx: &mut Context<Self>) {
         self.held = false;
         self.watch = false;
+        self.roster_reveal_padding = px(0.);
         self.list.reset(count);
         self.list.set_follow_mode(FollowMode::Tail);
         cx.notify();
@@ -207,15 +212,23 @@ impl TranscriptScrollerState {
         );
         true
     }
-    pub fn reveal_item(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.held = false;
-        self.list.set_follow_mode(FollowMode::Normal);
-        self.list.scroll_to_reveal_item(index);
-        cx.notify();
+    pub(super) fn reveal_roster_item(
+        &mut self,
+        index: usize,
+        overlay_top: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = self.list.viewport_bounds();
+        // Let the tail scroll clear of the overlay. Keep this range when the
+        // roster closes so a reader at the tail keeps the same anchor.
+        self.roster_reveal_padding = (viewport.bottom() - overlay_top + px(4.))
+            .clamp(px(0.), (viewport.size.height - px(1.)).max(px(0.)));
+        self.scroll_to_item(index, cx);
     }
     /// Latest. While find shows, Iced scrolls to the bottom but keeps
     /// `follow` false, so output does not move the view until find closes.
     pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
+        self.roster_reveal_padding = px(0.);
         self.held = false;
         self.watch = false;
         if self.searching {
@@ -269,7 +282,9 @@ pub enum ScrollKey {
 }
 impl ChatView {
     pub(super) fn messages(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let state = self.scroller.read(cx).list.clone();
+        let scroller = self.scroller.read(cx);
+        let padding = scroller.roster_reveal_padding;
+        let state = scroller.list.clone();
         let count = state.item_count();
         let owner = cx.entity().downgrade();
         let hidden = self
@@ -316,7 +331,7 @@ impl ChatView {
                         .w_full()
                         .px(px(14.))
                         .when(index == 0, |row| row.pt(px(12.)))
-                        .when(index + 1 == count, |row| row.pb(px(12.)))
+                        .when(index + 1 == count, |row| row.pb(px(12.) + padding))
                         .child(child)
                         .into_any_element()
                 })

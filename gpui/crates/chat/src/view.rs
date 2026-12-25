@@ -184,6 +184,8 @@ pub struct ChatView {
     slash_scroll: gpui::ScrollHandle,
     roster: Vec<roster::RosterEntry>,
     roster_clocks: HashMap<String, Entity<roster::Clock>>,
+    roster_open: bool,
+    roster_scroll: gpui::ScrollHandle,
     transcript_surface: Entity<TranscriptSurface>,
     visual_placements: visual::VisualPlacements,
     external_runs: std::collections::BTreeMap<String, gitterm_core::chat::external::RunView>,
@@ -282,7 +284,7 @@ impl ChatView {
         )];
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(2, 8)
+                .auto_grow(1, 8)
                 .submit_on_enter(true)
                 .placeholder(crate::composer::ComposerState::default().placeholder(false))
         });
@@ -370,6 +372,8 @@ impl ChatView {
             slash_scroll: gpui::ScrollHandle::new(),
             roster: vec![],
             roster_clocks: HashMap::new(),
+            roster_open: false,
+            roster_scroll: gpui::ScrollHandle::new(),
             transcript_surface,
             visual_placements: Default::default(),
             external_runs: Default::default(),
@@ -497,6 +501,10 @@ impl ChatView {
         }
         self.roster = rows;
         self.refresh_external_roster();
+        if roster::visible_counts(&self.roster, &self.roster_hidden).total() == 0 {
+            self.roster_open = false;
+            self.roster_clocks.clear();
+        }
         self.sync_activity_tick(cx);
         Self::notify_transcript(cx);
     }
@@ -564,14 +572,48 @@ impl ChatView {
         }
         match &outcome {
             roster::RosterOutcome::Dismiss { id } => {
-                self.roster_hidden.insert(id.clone());
-                self.sync_activity_tick(cx);
+                self.dismiss_roster_row(id);
+                self.finish_roster_dismissal(cx);
             }
             roster::RosterOutcome::Open { id } => self.reveal_roster(id, window, cx),
             _ => unreachable!(),
         }
         cx.emit(outcome);
         Self::notify_transcript(cx);
+    }
+
+    fn dismiss_roster_row(&mut self, id: &str) {
+        self.roster_hidden.insert(id.to_owned());
+    }
+
+    fn finish_roster_dismissal(&mut self, cx: &mut Context<Self>) {
+        if roster::visible_counts(&self.roster, &self.roster_hidden).total() == 0 {
+            self.roster_open = false;
+            self.roster_clocks.clear();
+        }
+        self.sync_activity_tick(cx);
+    }
+
+    pub(crate) fn toggle_roster(&mut self, cx: &mut Context<Self>) {
+        self.roster_open = !self.roster_open;
+        if !self.roster_open {
+            self.roster_clocks.clear();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn hide_finished_roster(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<_> = roster::hideable_finished(&self.roster, &self.roster_hidden)
+            .map(str::to_owned)
+            .collect();
+        if !ids.is_empty() {
+            for id in ids {
+                self.dismiss_roster_row(&id);
+                cx.emit(roster::RosterOutcome::Dismiss { id });
+            }
+            self.finish_roster_dismissal(cx);
+            Self::notify_transcript(cx);
+        }
     }
 
     /// Iced's `__reviewNote`: a warning note in the transcript saying why an
@@ -2150,6 +2192,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
         let palette = self.appearance.palette();
+        let roster_counts = roster::visible_counts(&self.roster, &self.roster_hidden);
         // `set_read_only` has no window; the placeholder follows it here.
         let placeholder = self
             .composer_state
@@ -2349,6 +2392,7 @@ impl Render for ChatView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .relative()
                     .child(if self.timed_cards.is_empty() {
                         self.transcript_surface
                             .clone()
@@ -2359,7 +2403,33 @@ impl Render for ChatView {
                         // Preserve its paints until it has its own row boundary.
                         self.transcript_surface.clone().into_any_element()
                     })
-                    .child(self.visual_placements.replay()),
+                    .child(self.visual_placements.replay())
+                    .children((self.roster_open && roster_counts.total() > 0).then(|| {
+                        div()
+                            .absolute()
+                            // Six pixels above the footer across the eight-pixel gap.
+                            .bottom(px(-2.))
+                            .left_0()
+                            .right_0()
+                            .mx_auto()
+                            .when_some(self.column_width(), |overlay, width| {
+                                overlay.max_w(px(width))
+                            })
+                            // A short pane or a grown composer still leaves room above the roster.
+                            .h(gpui::relative(0.55))
+                            .max_h(window.viewport_size().height * 0.45)
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .child(roster::render(
+                                &self.roster,
+                                &self.roster_hidden,
+                                self.appearance,
+                                &self.roster_scroll,
+                                &mut self.roster_clocks,
+                                cx,
+                            ))
+                    })),
             )
             .child(
                 div()
@@ -2375,6 +2445,7 @@ impl Render for ChatView {
                     .px(px(8.))
                     .pt(px(6.))
                     .pb(px(8.))
+                    .relative()
                     .bg(rgb(palette.footer))
                     .border_1()
                     .border_color(rgb(palette.border))
@@ -2383,9 +2454,24 @@ impl Render for ChatView {
                     // Iced shows no activity until a turn runs, and a
                     // read-only chat never runs one: no `Ready` there.
                     .children(
-                        self.composer_state
-                            .activity_visible()
-                            .then(|| self.composer_state.render_activity(self.appearance)),
+                        (self.composer_state.activity_visible() || roster_counts.total() > 0).then(
+                            || {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .w_full()
+                                    .children(self.composer_state.activity_visible().then(|| {
+                                        self.composer_state.render_activity(self.appearance)
+                                    }))
+                                    .children(roster::render_summary(
+                                        roster_counts,
+                                        self.roster_open,
+                                        self.appearance,
+                                        cx,
+                                    ))
+                            },
+                        ),
                     )
                     .child(self.pending_panel(window, cx))
                     // Iced's `#read-only-note`, above the composer.
@@ -2433,14 +2519,6 @@ impl Render for ChatView {
                         &self.slash_scroll,
                         self.appearance,
                         window,
-                        cx,
-                    ))
-                    .child(roster::render(
-                        &self.roster,
-                        &self.roster_hidden,
-                        crate::composer::now_ms(),
-                        self.appearance,
-                        &mut self.roster_clocks,
                         cx,
                     )),
             );
