@@ -103,11 +103,8 @@ pub(super) async fn review(
             break;
         }
         let (patches, lines, bytes) = job(move || {
-            if let Err(error) = checkout::validate_file(&root, &file) {
-                if error.code() != tonic::Code::PermissionDenied {
-                    return Err(error);
-                }
-                // A status entry may name a symlink leaving the checkout.
+            if checkout::validate_file(&root, &file).is_err() {
+                // An unsafe or unresolvable path affects only this file.
                 // Keep its row without opening any part of the target.
                 return Ok((
                     vec![pb::RepoReviewPatch {

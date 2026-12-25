@@ -776,10 +776,10 @@ The notifier and title classifiers stay in core.
   using the reserved path. Removal finishes through the driver and the
   same request ID replays its receipt. Awaiting removal inside the driver
   previously held all of those commands behind it.
-- `repo_feed_review_marks_escaping_symlink_and_continues` receives a
-  truncated row with an empty patch for the escaping link, followed by
-  the ordinary file's patch. The escaping entry previously terminated the
-  stream with a containment error.
+- `repo_feed_review_marks_escaping_symlink_and_continues` receives
+  truncated rows with empty patches for both a resolvable and an
+  unresolvable escaping link, followed by the ordinary file's patch.
+  Previously a containment or path resolution error ended the stream.
 - `repo_feed_kills_hung_git_and_allows_reconnect` runs a stub Git that hangs
   in status. It checks that the feed terminates within its deadline, the
   Git process exits, and reconnecting after Git recovers works. The

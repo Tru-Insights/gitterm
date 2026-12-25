@@ -410,6 +410,9 @@ async fn repo_feed_review_marks_escaping_symlink_and_continues() {
     let outside = fixture._temp.path().join("outside.txt");
     std::fs::write(&outside, "outside content").unwrap();
     std::os::unix::fs::symlink(&outside, fixture.checkout.join("a-escape")).unwrap();
+    let outside_loop = fixture._temp.path().join("outside-loop");
+    std::os::unix::fs::symlink("outside-loop", &outside_loop).unwrap();
+    std::os::unix::fs::symlink(outside_loop, fixture.checkout.join("b-loop")).unwrap();
     std::fs::write(fixture.checkout.join("z-safe.txt"), "inside content\n").unwrap();
     let mut checkout = fixture.watch().await;
     let revision = event(&mut checkout).await.revision;
@@ -434,11 +437,13 @@ async fn repo_feed_review_marks_escaping_symlink_and_continues() {
     })
     .await
     .unwrap();
-    assert_eq!(patches.len(), 2);
-    assert_eq!(patches[0].path, "a-escape");
-    assert!(patches[0].truncated && patches[0].patch.is_empty());
-    assert_eq!(patches[1].path, "z-safe.txt");
-    assert!(patches[1].patch.contains("inside content"));
+    assert_eq!(patches.len(), 3);
+    for (patch, path) in patches.iter().zip(["a-escape", "b-loop"]) {
+        assert_eq!(patch.path, path);
+        assert!(patch.truncated && patch.patch.is_empty());
+    }
+    assert_eq!(patches[2].path, "z-safe.txt");
+    assert!(patches[2].patch.contains("inside content"));
 }
 
 #[tokio::test]
