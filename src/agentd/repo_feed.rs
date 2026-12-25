@@ -524,8 +524,19 @@ impl Repo for RepoService {
                 });
             }
             let root = scope.repo()?;
-            let (branches, remote_refs) =
-                wire::branches(root).map_err(Status::failed_precondition)?;
+            if request.head_only {
+                let head = git2::Repository::open(root)
+                    .ok()
+                    .and_then(|repo| repo.head().ok()?.target().map(|head| head.to_string()));
+                return Ok(pb::RepoListBranchesResponse {
+                    head,
+                    is_git_repo: Some(true),
+                    checkout: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                });
+            }
+            let (branches, remote_refs) = wire::branches(root, request.include_remote_refs)
+                .map_err(Status::failed_precondition)?;
             let head = branches
                 .iter()
                 .find(|row| row.current)
@@ -536,7 +547,7 @@ impl Repo for RepoService {
                 head,
                 remote_refs,
                 is_git_repo: Some(true),
-                worktree_topology: None,
+                ..Default::default()
             })
         })
         .await?;

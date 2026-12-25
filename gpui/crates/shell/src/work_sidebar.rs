@@ -690,6 +690,17 @@ impl WorkSidebar {
             .map_or(0, |pane| pane.branches.len())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_has_branch_snapshot(&self) -> bool {
+        self.repo_snapshot_received
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_branch_generation(&self) -> Option<u64> {
+        self.repo_watch.as_ref()?;
+        self.repo_scope_generation
+    }
+
     fn sync_repo_watch(&mut self, cx: &mut Context<Self>) {
         if !self.repo_visible || crate::safe_mode::active(cx) {
             self.repo_watch = None;
@@ -3748,7 +3759,6 @@ impl crate::Shell {
         self.owner.update(cx, |owner, cx| {
             owner.apply_desktop_ack(root, acknowledgement, cx)
         });
-        self.work_catalog_saved(cx);
     }
 
     pub(super) fn work_catalog_saved(&mut self, cx: &mut Context<Self>) {

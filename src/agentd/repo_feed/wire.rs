@@ -208,8 +208,11 @@ impl Git {
     }
 }
 
-pub(super) fn branches(root: &Path) -> Result<(Vec<RepoBranchRow>, Vec<String>), String> {
-    read_branch_refs(&Git::default(), root, true)
+pub(super) fn branches(
+    root: &Path,
+    include_remote_refs: bool,
+) -> Result<(Vec<RepoBranchRow>, Vec<String>), String> {
+    read_branch_refs(&Git::default(), root, include_remote_refs)
 }
 
 fn read_branches(git: &Git, root: &Path) -> Result<Vec<RepoBranchRow>, String> {

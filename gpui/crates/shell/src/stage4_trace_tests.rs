@@ -261,7 +261,7 @@ fn run_audit(scenario: &str) -> Trace {
         "abbrev": "A", "color": "blue",
     })];
     if scenario.starts_with("repo-launch-") {
-        rows = vec![repo_launch_tests::seed(root, &roots)];
+        rows = vec![repo_launch_tests::seed(root, &roots, scenario)];
     } else if scenario.starts_with("repo-") {
         let output = Command::new("/usr/bin/git")
             .args(["init", "-q", "-b", "fixture"])
@@ -279,6 +279,14 @@ fn run_audit(scenario: &str) -> Trace {
         fs::create_dir(&second).unwrap();
         rows[0]["tabs"] =
             serde_json::json!([{"dir": roots.checkout, "session_uid":"fixture-first"}]);
+        if matches!(scenario, "repo-hidden-work" | "repo-tab-churn") {
+            rows[0]["tabs"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "dir": roots.checkout, "session_uid":"fixture-git"
+                }));
+        }
         rows.push(serde_json::json!({
             "name": "Inactive checkout", "dir": second, "tabs": [{"dir": second, "session_uid":"fixture-second"}],
             "abbrev": "B", "color": "blue",
@@ -315,6 +323,15 @@ fn run_audit(scenario: &str) -> Trace {
             rows[0]["tabs"].as_array_mut().unwrap().push(
                 serde_json::json!({"dir":nested,"repo_dir":linked,"session_uid":"fixture-adopted"}),
             );
+            rows[1]["tabs"] = serde_json::json!([
+                {"dir":linked,"repo_dir":linked,"session_uid":"fixture-parked"}
+            ]);
+            let dormant = root.join("dormant");
+            fs::create_dir(&dormant).unwrap();
+            rows.push(serde_json::json!({
+                "name":"Dormant", "abbrev":"D", "color":"blue", "dir":dormant, "active":false,
+                "tabs":[{"dir":linked,"repo_dir":linked,"session_uid":"fixture-dormant"}]
+            }));
         }
         if scenario == "repo-failed-tab" {
             rows[0]["tabs"]
@@ -324,7 +341,7 @@ fn run_audit(scenario: &str) -> Trace {
                     "dir":root.join("missing-checkout"), "session_uid":"fixture-failed"
                 }));
         }
-        if scenario == "repo-edits" {
+        if matches!(scenario, "repo-edits" | "repo-tab-churn") {
             let bin = root.join("bin");
             fs::create_dir(&bin).unwrap();
             let git = bin.join("git");
@@ -508,6 +525,11 @@ fn selecting_tab_with_failed_repo_watch_displays_its_error() {
 #[test]
 fn work_repo_twenty_chat_edits_do_not_restart_agent_git() {
     assert_clean(&run_audit("repo-edits"));
+}
+
+#[test]
+fn tab_edits_keep_the_shown_work_feed_and_retry_an_external_checkout() {
+    assert_clean(&run_audit("repo-tab-churn"));
 }
 
 #[test]
@@ -1022,6 +1044,38 @@ fn repo_audit(
                         view.begin_operation(&path, false, cx).unwrap()
                     })
                 });
+                let store = cx.read(|cx| cx.global::<workspace_config::LiveWorkspaces>().0.clone());
+                let ack = store
+                    .try_edit_workspaces(|file| {
+                        let parked = file
+                            .workspaces
+                            .iter_mut()
+                            .find(|row| row.name == "Inactive checkout")
+                            .unwrap();
+                        parked.active = false;
+                        Ok(())
+                    })
+                    .wait_ordered()
+                    .unwrap();
+                cx.update(|cx| {
+                    shell.update(cx, |shell, cx| {
+                        let mounted = shell
+                            .workspaces
+                            .iter_mut()
+                            .find(|state| state.workspace.name == "Inactive checkout")
+                            .unwrap();
+                        assert!(!mounted.panes.is_empty());
+                        mounted.parked = Some(park::Parked {
+                            info: gitterm_core::park::Info::new(
+                                "Fixture",
+                                chrono::Utc::now().to_rfc3339(),
+                            ),
+                            running: true,
+                            done: false,
+                        });
+                        shell.repo_document_saved(store.root(), ack, cx);
+                    })
+                });
                 window
                     .update(&mut cx, |_, window, cx| {
                         shell.update(cx, |shell, cx| {
@@ -1089,13 +1143,20 @@ fn repo_audit(
                     cx.run_until_parked();
                     cx.read(|cx| {
                         let owner = owner.read(cx);
-                        let saved = owner.iced_workspace(first).unwrap();
+                        let catalog = owner.iced_catalog().unwrap();
                         let panes = shell.read(cx).task_panes(cx);
                         !owner.workspace_save_pending
-                            && ["fixture-adopted", "fixture-legacy-terminal"]
-                                .into_iter()
-                                .all(|uid| {
-                                    saved.tabs.iter().any(|tab| {
+                            && [
+                                "fixture-adopted",
+                                "fixture-legacy-terminal",
+                                "fixture-parked",
+                            ]
+                            .into_iter()
+                            .all(|uid| {
+                                catalog
+                                    .all()
+                                    .flat_map(|(_, workspace)| &workspace.tabs)
+                                    .any(|tab| {
                                         tab.session_uid.as_deref() == Some(uid)
                                             && tab.task_id.is_some()
                                             && tab.task_session_id.is_some()
@@ -1105,6 +1166,13 @@ fn repo_audit(
                                                         == tab.task_session_id
                                             })
                                     })
+                            })
+                            && catalog
+                                .all()
+                                .flat_map(|(_, workspace)| &workspace.tabs)
+                                .any(|tab| {
+                                    tab.session_uid.as_deref() == Some("fixture-dormant")
+                                        && tab.task_id.is_none()
                                 })
                     })
                 });
@@ -1214,7 +1282,7 @@ fn repo_audit(
                 cx.read(|cx| owner.read(cx).repo_agent_stream().is_some_and(&subscribed))
             });
         }
-        "repo-hidden-work" | "repo-edits" => {
+        "repo-hidden-work" | "repo-edits" | "repo-tab-churn" => {
             window
                 .update(&mut cx, |_, window, cx| {
                     shell.update(cx, |shell, cx| {
@@ -1242,6 +1310,10 @@ fn repo_audit(
             });
             use gitterm_core::work::summary::{BranchCandidate, Ownership, WorkSummary};
             let view = cx.read(|cx| shell.read(cx).work_sidebars[&first].clone());
+            wait_for("initial Work load", || {
+                cx.run_until_parked();
+                cx.read(|cx| view.read(cx).initial_load_complete())
+            });
             let mut summary = WorkSummary {
                 candidates: vec![BranchCandidate {
                     repo: Some(roots.checkout.to_path_buf()),
@@ -1309,14 +1381,200 @@ fn repo_audit(
                 std::thread::sleep(Duration::from_millis(250));
                 assert_eq!(count(), first, "chat edits restarted branch collection");
             }
+            if scenario == "repo-tab-churn" {
+                let count = || {
+                    fs::read_to_string(temporary.join("work-branch-launches"))
+                        .unwrap()
+                        .lines()
+                        .count()
+                };
+                let before = count();
+                assert!(before > 0);
+                let active = cx.read(|cx| shell.read(cx).workspace(first).active_session.unwrap());
+                let original_stream =
+                    cx.read(|cx| owner.read(cx).repo_agent_stream().unwrap().to_owned());
+                let store = cx.read(|cx| cx.global::<workspace_config::LiveWorkspaces>().0.clone());
+                let publish = |ack, cx: &mut TestAppContext| {
+                    cx.update(|cx| {
+                        owner.update(cx, |owner, cx| {
+                            owner.apply_desktop_ack(store.root(), ack, cx)
+                        })
+                    });
+                    cx.run_until_parked();
+                    cx.read(|cx| {
+                        assert!(
+                            view.read(cx).fixture_has_branch_snapshot(),
+                            "a tab edit reset Work's branch rows"
+                        );
+                        assert!(
+                            view.read(cx).initial_load_complete(),
+                            "a tab edit put Work back into its reading state"
+                        );
+                        assert_eq!(view.read(cx).fixture_branch_count(), 1);
+                    });
+                };
+                let checkout = roots.checkout.clone();
+                publish(
+                    store
+                        .try_edit_workspaces(move |file| {
+                            let tabs = &mut file.workspaces[0].tabs;
+                            let mut tab = tabs[0].clone();
+                            tab.extra
+                                .remove(gitterm_core::remote::catalog::CATALOG_TAB_ID);
+                            tab.session_uid = Some("fixture-opened".into());
+                            tab.dir = checkout.to_string_lossy().into_owned();
+                            tabs.push(tab);
+                            Ok(())
+                        })
+                        .wait_ordered()
+                        .unwrap(),
+                    &mut cx,
+                );
+                publish(
+                    store
+                        .try_edit_workspaces(|file| {
+                            file.workspaces[0].tabs.swap(0, 1);
+                            Ok(())
+                        })
+                        .wait_ordered()
+                        .unwrap(),
+                    &mut cx,
+                );
+                publish(
+                    store
+                        .try_edit_workspaces(|file| {
+                            file.workspaces[0]
+                                .tabs
+                                .retain(|tab| tab.session_uid.as_deref() != Some("fixture-opened"));
+                            Ok(())
+                        })
+                        .wait_ordered()
+                        .unwrap(),
+                    &mut cx,
+                );
+                let inside = roots.checkout.join("nested");
+                fs::create_dir(&inside).unwrap();
+                let terminal_cd = |directory: &Path, cx: &mut TestAppContext| {
+                    let pane = cx.read(|cx| {
+                        shell.read(cx).workspace(first).panes[&session_pane_id(active)].clone()
+                    });
+                    cx.update(|cx| {
+                        pane.update(cx, |pane, cx| {
+                            pane.terminal_directory_changed(directory, cx)
+                        })
+                    });
+                };
+                let saved_cwd = |directory: PathBuf| {
+                    store
+                        .try_edit_workspaces(move |file| {
+                            file.workspaces[0]
+                                .tabs
+                                .iter_mut()
+                                .find(|tab| tab.session_uid.as_deref() == Some("fixture-first"))
+                                .unwrap()
+                                .dir = directory.to_string_lossy().into_owned();
+                            Ok(())
+                        })
+                        .wait_ordered()
+                        .unwrap()
+                };
+                terminal_cd(&inside, &mut cx);
+                publish(saved_cwd(inside.clone()), &mut cx);
+                let external = temporary.join("external");
+                fs::create_dir(&external).unwrap();
+                assert!(
+                    Command::new("/usr/bin/git")
+                        .args(["init", "-qb", "external"])
+                        .current_dir(&external)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                fs::write(external.join("external.txt"), b"outside").unwrap();
+                // This second cd is deliberately withheld from the saved catalog.
+                // The initial request must fail and the acknowledged folder must reopen it.
+                wait_for("same-checkout directory change resolved", || {
+                    cx.run_until_parked();
+                    cx.read(|cx| {
+                        let tab = &owner.read(cx).model.session_contexts[&active];
+                        tab.cwd == inside && tab.repo == roots.checkout
+                    })
+                });
+                assert_eq!(
+                    cx.read(|cx| owner.read(cx).repo_agent_stream().unwrap().to_owned()),
+                    original_stream
+                );
+                terminal_cd(&external, &mut cx);
+                wait_for(
+                    "external checkout refused before its folder is saved",
+                    || {
+                        cx.run_until_parked();
+                        status(&mut cx).error.is_some()
+                    },
+                );
+                publish(saved_cwd(external), &mut cx);
+                wait_for("external checkout status after its folder is saved", || {
+                    cx.run_until_parked();
+                    let status = status(&mut cx);
+                    status.error.is_none()
+                        && status.files.iter().any(|file| file.path == "external.txt")
+                });
+                assert_eq!(
+                    count(),
+                    before,
+                    "a tab edit restarted agent branch collection"
+                );
+                let generation = cx.read(|cx| view.read(cx).fixture_branch_generation().unwrap());
+                let new_grant = temporary.join("grant-for-work");
+                fs::create_dir(&new_grant).unwrap();
+                let ack = store
+                    .try_edit_workspaces(move |file| {
+                        file.workspaces[0]
+                            .repos
+                            .push(new_grant.to_string_lossy().into_owned());
+                        Ok(())
+                    })
+                    .wait_ordered()
+                    .unwrap();
+                cx.update(|cx| {
+                    owner.update(cx, |owner, cx| {
+                        owner.apply_desktop_ack(store.root(), ack, cx)
+                    })
+                });
+                wait_for("Work branch snapshot under the new catalog scope", || {
+                    cx.run_until_parked();
+                    cx.read(|cx| {
+                        let view = view.read(cx);
+                        view.fixture_branch_generation().is_some_and(|next| {
+                            next != generation && next == owner.read(cx).repo_scope_generation
+                        }) && view.fixture_has_branch_snapshot()
+                    })
+                });
+            }
             cx.update(|cx| {
                 shell.update(cx, |shell, cx| {
                     if scenario == "repo-hidden-work" {
-                        shell.show_agent_sidebar(first, true, cx);
+                        let next = shell
+                            .workspace(first)
+                            .sessions
+                            .iter()
+                            .find(|tab| Some(tab.id) != shell.workspace(first).active_session)
+                            .unwrap()
+                            .id;
+                        shell
+                            .workspace_mut_for_context(first)
+                            .store
+                            .regions
+                            .session_modes
+                            .insert(next, SidebarMode::Git);
+                        shell.activate_session_context(first, next, cx);
+                        assert_eq!(
+                            shell.workspace(first).store.regions.sidebar_mode,
+                            SidebarMode::Git
+                        );
                     } else {
                         shell.update_regions(|regions| regions.sidebar_collapsed = true, cx);
                     }
-                    shell.sync_work_watch(cx);
                     assert!(!shell.work_sidebars[&first].read(cx).has_branch_feed());
                 });
             });
@@ -1343,6 +1601,54 @@ fn repo_audit(
                         })
                 })
             });
+            if scenario == "repo-tab-churn" {
+                cx.update(|cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.update_regions(
+                            |regions| {
+                                regions.sidebar_mode = SidebarMode::Tasks;
+                                regions.sidebar_collapsed = false;
+                            },
+                            cx,
+                        );
+                    })
+                });
+                // Drive the view until its agent snapshot identifies the stream.
+                let mut old = None;
+                wait_for("Tasks rail snapshot", || {
+                    cx.run_until_parked();
+                    old = cx.read(|cx| shell.read(cx).rail_worktrees_agent_stream_id.clone());
+                    old.as_deref().is_some_and(&subscribed)
+                });
+                let old = old.unwrap();
+                let new_grant = temporary.join("grant-for-tasks");
+                fs::create_dir(&new_grant).unwrap();
+                let store = cx.read(|cx| cx.global::<workspace_config::LiveWorkspaces>().0.clone());
+                let ack = store
+                    .try_edit_workspaces(move |file| {
+                        file.workspaces[0]
+                            .repos
+                            .push(new_grant.to_string_lossy().into_owned());
+                        Ok(())
+                    })
+                    .wait_ordered()
+                    .unwrap();
+                cx.update(|cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.repo_document_saved(store.root(), ack, cx)
+                    })
+                });
+                wait_for("Tasks rail reopened under the new catalog scope", || {
+                    cx.run_until_parked();
+                    cx.read(|cx| {
+                        shell
+                            .read(cx)
+                            .rail_worktrees_agent_stream_id
+                            .as_deref()
+                            .is_some_and(|id| id != old && subscribed(id))
+                    }) && !subscribed(&old)
+                });
+            }
         }
         "repo-recovery" => {
             drop(fixture);

@@ -1211,9 +1211,9 @@ impl TaskPanel {
                         use gitterm_core::remote::{protocol::v6::RepoListBranchesRequest, repo};
                         let request = scope
                             .request(RepoListBranchesRequest {
-                                worktree_topology: false,
                                 workspace_uid: scope.workspace_uid.clone(),
                                 checkout: read.to_string_lossy().into_owned(),
+                                ..Default::default()
                             })
                             .map_err(repo::message)?;
                         let branches = scope
@@ -3858,6 +3858,10 @@ impl crate::Shell {
         }
         self.rail_worktrees_watch = None;
         self.rail_worktree_revision = None;
+        #[cfg(test)]
+        {
+            self.rail_worktrees_agent_stream_id = None;
+        }
         let Some((workspace, root, scope_generation)) = shown else {
             return;
         };
@@ -3908,6 +3912,8 @@ impl crate::Shell {
                         continue;
                     }
                 };
+                #[cfg(test)]
+                let agent_stream_id = event.stream_id.clone();
                 let revision = event.revision;
                 let mut changed = false;
                 match event.update {
@@ -3945,6 +3951,10 @@ impl crate::Shell {
                 });
                 if shell
                     .update(cx, |shell, cx| {
+                        #[cfg(test)]
+                        {
+                            shell.rail_worktrees_agent_stream_id = Some(agent_stream_id);
+                        }
                         let was_stale = shell.rail_worktree_revision.is_none();
                         if changed || !was_stale {
                             shell.rail_worktree_revision = Some(revision);

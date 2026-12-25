@@ -202,6 +202,7 @@ async fn load_worktrees(
             workspace_uid: scope.workspace_uid.clone(),
             checkout: checkout.clone(),
             worktree_topology: true,
+            ..Default::default()
         })?)
         .await?
         .into_inner();

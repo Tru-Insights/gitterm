@@ -13,10 +13,11 @@ fn git(directory: &Path, args: &[&str]) {
     assert!(output.status.success(), "fixture git {args:?}: {output:?}");
 }
 
-pub(super) fn seed(root: &Path, roots: &Roots) -> serde_json::Value {
+pub(super) fn seed(root: &Path, roots: &Roots, scenario: &str) -> serde_json::Value {
     let mut repositories = Vec::new();
     let mut checkouts = Vec::new();
-    for repo in 0..8 {
+    let refresh = scenario == "repo-launch-work-refresh";
+    for repo in 0..if refresh { 20 } else { 8 } {
         let directory = if repo == 0 {
             roots.checkout.clone()
         } else {
@@ -38,8 +39,16 @@ pub(super) fn seed(root: &Path, roots: &Roots) -> serde_json::Value {
             ],
         );
         repositories.push(directory.clone());
-        checkouts.push((directory.clone(), directory.clone()));
-        for branch in 0..(if repo < 4 { 12 } else { 11 }) {
+        if !refresh {
+            checkouts.push((directory.clone(), directory.clone()));
+        }
+        for branch in 0..if refresh {
+            1
+        } else if repo < 4 {
+            12
+        } else {
+            11
+        } {
             let path = root.join(format!("worktree-{repo}-{branch}"));
             git(
                 &directory,
@@ -54,7 +63,7 @@ pub(super) fn seed(root: &Path, roots: &Roots) -> serde_json::Value {
             checkouts.push((directory.clone(), path));
         }
     }
-    assert_eq!(checkouts.len(), 100);
+    assert_eq!(checkouts.len(), if refresh { 20 } else { 100 });
     fs::write(
         root.join("checkouts.json"),
         serde_json::to_vec(&checkouts).unwrap(),
@@ -81,6 +90,32 @@ pub(super) fn seed(root: &Path, roots: &Roots) -> serde_json::Value {
     .unwrap();
     fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
     serde_json::json!({"name":"Fixture", "dir":roots.checkout, "repos":repositories, "tabs":tabs, "abbrev":"F", "color":"blue"})
+}
+
+#[test]
+fn visible_refresh_branch_launch_budget() {
+    let trace = run_audit("repo-launch-work-refresh");
+    assert_clean(&trace);
+    let launches = trace.git_launches.unwrap();
+    let bound = 7 * 20 * 3 + 3 * 20 * 2;
+    eprintln!("Visible Work refresh used {launches} Git launches in three minutes (limit {bound})");
+    assert!(
+        launches > 0 && launches <= bound,
+        "visible branch refresh: {launches} Git launches, limit {bound}"
+    );
+}
+
+#[test]
+#[ignore = "isolated launch measurement on the same fixture as the per-minute benchmark"]
+fn repo_launches_on_tab_changes() {
+    for mode in ["work-tab-open", "work-cd"] {
+        let trace = run_audit(&format!("repo-launch-{mode}"));
+        assert_clean(&trace);
+        eprintln!(
+            "Repo Git launches · {mode} · {}",
+            trace.git_launches.unwrap()
+        );
+    }
 }
 
 #[test]
@@ -112,6 +147,8 @@ pub(super) fn measure(roots: &Roots, root: &Path, vault: &MemoryVault, scenario:
     phase("ordinary use");
     let mode = scenario.strip_prefix("repo-launch-").unwrap();
     let work = mode.starts_with("work");
+    let refresh = mode == "work-refresh";
+    let tab_change = matches!(mode, "work-tab-open" | "work-cd");
     let (shell, view) = window
         .update(&mut cx, |root, window, cx| {
             let shell = root.view().clone().downcast::<Shell>().unwrap();
@@ -136,11 +173,9 @@ pub(super) fn measure(roots: &Roots, root: &Path, vault: &MemoryVault, scenario:
         .unwrap();
     let checkouts: Vec<(PathBuf, PathBuf)> =
         serde_json::from_slice(&fs::read(root.join("checkouts.json")).unwrap()).unwrap();
-    let repos = checkouts
-        .iter()
-        .filter(|(repo, checkout)| repo == checkout)
-        .map(|(repo, _)| repo.clone())
-        .collect();
+    let mut repos: Vec<_> = checkouts.iter().map(|(repo, _)| repo.clone()).collect();
+    repos.sort_unstable();
+    repos.dedup();
     let mut summary = WorkSummary {
         key_repos: repos,
         candidates: checkouts
@@ -168,9 +203,10 @@ pub(super) fn measure(roots: &Roots, root: &Path, vault: &MemoryVault, scenario:
                 view.accept_fixture_summary(summary.clone(), cx)
             })
         });
-        wait_for("benchmark initial 100 branch rows", || {
+        let expected = summary.candidates.len();
+        wait_for("benchmark initial branch rows", || {
             cx.run_until_parked();
-            cx.read(|cx| view.read(cx).fixture_branch_count() == 100)
+            cx.read(|cx| view.read(cx).fixture_branch_count() == expected)
         });
     }
     let count = || {
@@ -179,11 +215,61 @@ pub(super) fn measure(roots: &Roots, root: &Path, vault: &MemoryVault, scenario:
             .lines()
             .count()
     };
+    if tab_change {
+        let cd = mode == "work-cd";
+        let store = cx.read(|cx| cx.global::<workspace_config::LiveWorkspaces>().0.clone());
+        let folder = roots.checkout.join("new-cwd");
+        fs::create_dir(&folder).unwrap();
+        cx.run_until_parked();
+        let before = count();
+        if cd {
+            cx.update(|cx| {
+                shell.update(cx, |shell, cx| {
+                    let state = shell.active(cx);
+                    let session = state.active_session.unwrap();
+                    state.panes[&session_pane_id(session)]
+                        .update(cx, |pane, cx| pane.terminal_directory_changed(&folder, cx));
+                })
+            });
+        }
+        let ack = store
+            .try_edit_workspaces(move |file| {
+                let tabs = &mut file.workspaces[0].tabs;
+                if cd {
+                    tabs[0].dir = folder.to_string_lossy().into_owned();
+                } else {
+                    let mut tab = tabs[0].clone();
+                    tab.extra
+                        .remove(gitterm_core::remote::catalog::CATALOG_TAB_ID);
+                    tab.session_uid = Some("fixture-added-tab".into());
+                    tabs.push(tab);
+                }
+                Ok(())
+            })
+            .wait_ordered()
+            .unwrap();
+        let owner = cx.read(|cx| shell.read(cx).owner.clone());
+        cx.update(|cx| {
+            owner.update(cx, |owner, cx| {
+                owner.apply_desktop_ack(store.root(), ack, cx)
+            })
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        eprintln!("stage7-git-launches\t{}", count() - before);
+        phase("quit");
+        drop(shell);
+        quit(cx);
+        return;
+    }
     let start = Instant::now();
     let mut previous = start;
-    let mut first = None;
+    let mut first = refresh.then(&count);
     let mut next_edit = 161;
-    while start.elapsed().as_secs() < 220 {
+    while start.elapsed().as_secs() < if refresh { 180 } else { 220 } {
         let now = Instant::now();
         let elapsed = start.elapsed().as_secs();
         cx.executor().advance_clock(now.duration_since(previous));

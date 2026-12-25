@@ -105,12 +105,13 @@ impl Shell {
             }
         }
         let state = self.workspace_mut_for_context(workspace);
+        let previous_mode = state.store.regions.sidebar_mode;
         if let Some(previous) = previous {
             state
                 .store
                 .regions
                 .session_modes
-                .insert(previous, state.store.regions.sidebar_mode);
+                .insert(previous, previous_mode);
         }
         state.store.regions.sidebar_mode = state
             .store
@@ -119,6 +120,7 @@ impl Shell {
             .get(&id)
             .copied()
             .unwrap_or_default();
+        let mode_changed = previous_mode != state.store.regions.sidebar_mode;
         let pane = state.panes.get(&crate::session_pane_id(id)).cloned();
         let saved_tab = pane
             .as_ref()
@@ -218,6 +220,9 @@ impl Shell {
                 owner.reviews.insert(workspace, review);
                 owner.reload_review(workspace, cx);
             });
+        }
+        if mode_changed {
+            self.sync_work_watch(cx);
         }
     }
 

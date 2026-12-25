@@ -1003,13 +1003,14 @@ impl IcedCatalog {
         let saved = self.get(workspace)?;
         let tab = saved.tabs.get(self.tab_index(workspace, session)?)?;
         let checkout = Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir));
+        let home = Path::new(&saved.dir);
         let repo = saved
             .repos
             .iter()
-            .chain(std::iter::once(&saved.dir))
             .map(Path::new)
-            .filter(|repo| checkout.starts_with(repo))
+            .filter(|repo| checkout.starts_with(repo) && (tab.repo_dir.is_none() || *repo != home))
             .max_by_key(|repo| repo.components().count())
+            .or_else(|| (tab.repo_dir.is_none() && checkout.starts_with(home)).then_some(home))
             .unwrap_or(checkout);
         repo.file_name()?.to_str()
     }
@@ -4119,12 +4120,13 @@ mod runtime_identity_tests {
         file.workspaces[0].tabs[0].dir = "/fixture/work/nested".into();
         let nested = IcedCatalog::from_document_after(path, file.clone(), Some(&before), None);
         assert_eq!(nested.tab_checkout_name(workspace, tabs[0]), Some("work"));
-        file.workspaces[0].tabs[0].repo_dir = Some("/fixture/checkout".into());
+        file.workspaces[0].tabs[0].dir = "/fixture/work/new-repo/sub".into();
+        file.workspaces[0].tabs[0].repo_dir = Some("/fixture/work/new-repo".into());
         let next = IcedCatalog::from_document_after(path, file, Some(&before), None);
         assert_eq!(next.active, Some(workspace));
         assert_eq!(next.tab_ids(workspace), tabs);
         assert_eq!(next.get(workspace).unwrap().name, "After");
-        assert_eq!(next.tab_checkout_name(workspace, tabs[0]), Some("checkout"));
+        assert_eq!(next.tab_checkout_name(workspace, tabs[0]), Some("new-repo"));
     }
 
     #[test]

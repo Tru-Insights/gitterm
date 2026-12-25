@@ -773,24 +773,49 @@ impl WorkspaceOwner {
         for (&workspace, callers) in &self.mounted_callers {
             catalog.bind_mounted_tabs(workspace, callers);
         }
-        let repo_scope_changed = self.model.active().is_some_and(|id| {
-            match (self.iced_workspace(id), catalog.get(id)) {
+        let active = self.model.active();
+        let repo_scope_changed =
+            active.is_some_and(|id| match (self.iced_workspace(id), catalog.get(id)) {
                 (Some(old), Some(next)) => {
                     old.workspace_uid != next.workspace_uid
                         || old.dir != next.dir
                         || old.repos != next.repos
                         || old.location != next.location
                         || old.remote_session != next.remote_session
-                        || !old
-                            .tabs
-                            .iter()
-                            .map(|tab| (&tab.dir, &tab.repo_dir))
-                            .eq(next.tabs.iter().map(|tab| (&tab.dir, &tab.repo_dir)))
                 }
                 _ => true,
-            }
-        });
+            });
+        let status_grant_changed = !repo_scope_changed
+            && (|| {
+                let id = active?;
+                let checkout = self.repo_selected.as_ref()?;
+                let session = *self.model.active_sessions.get(&id)?;
+                let next = catalog.get(id)?;
+                let old_tab = self.iced_tab(id, session);
+                let next_tab = catalog
+                    .tab_index(id, session)
+                    .and_then(|index| next.tabs.get(index));
+                if old_tab.map(|tab| (&tab.dir, &tab.repo_dir))
+                    == next_tab.map(|tab| (&tab.dir, &tab.repo_dir))
+                {
+                    return None;
+                }
+                // Only status follows a tab into a checkout outside the workspace
+                // grants. The catalog can acknowledge its new folder after the
+                // first status request has already been refused.
+                Some(
+                    !std::iter::once(&next.dir)
+                        .chain(&next.repos)
+                        .any(|dir| checkout.starts_with(dir)),
+                )
+            })()
+            .unwrap_or(false);
         let mut renamed = Vec::new();
+        let mut work_catalog_changed = self.iced_catalog().is_none_or(|old| {
+            old.source != catalog.source
+                || old.repos != catalog.repos
+                || old.claims != catalog.claims
+        });
         let changed_files: std::collections::HashSet<_> = self
             .model
             .workspaces
@@ -816,14 +841,44 @@ impl WorkspaceOwner {
                                 }
                             }
                         }
-                        old.dir != new.dir
+                        let files_changed = old.dir != new.dir
                             || old.location != new.location
                             || old.repos != new.repos
                             || old.home != new.home
-                            || old.chats != new.chats
+                            || old.chats != new.chats;
+                        work_catalog_changed = work_catalog_changed
+                            || files_changed
+                            || old.workspace_uid != new.workspace_uid
+                            || old.name != new.name
+                            || old.active != new.active
+                            || old.remote_session != new.remote_session
+                            || old.repos_added != new.repos_added
+                            || old.repos_removed != new.repos_removed
+                            || old.collapsed_issue_groups != new.collapsed_issue_groups
+                            || {
+                                let old_chats = old.tabs.iter().filter_map(|tab| {
+                                    Some((
+                                        tab.session_uid.as_deref(),
+                                        tab.chat_session_id.as_deref()?,
+                                    ))
+                                });
+                                let new_chats = new.tabs.iter().filter_map(|tab| {
+                                    Some((
+                                        tab.session_uid.as_deref(),
+                                        tab.chat_session_id.as_deref()?,
+                                    ))
+                                });
+                                !old_chats.clone().eq(new_chats.clone())
+                                    && old_chats.collect::<std::collections::HashSet<_>>()
+                                        != new_chats.collect()
+                            };
+                        files_changed
                     }
                     (None, None) => false,
-                    _ => true,
+                    _ => {
+                        work_catalog_changed = true;
+                        true
+                    }
                 };
                 changed.then_some(state.id)
             })
@@ -872,12 +927,18 @@ impl WorkspaceOwner {
         }
         if repo_scope_changed {
             self.refresh_repo_scope(cx);
+        } else if status_grant_changed {
+            if let Some(checkout) = self.repo_selected.take() {
+                self.repo_watches.remove(&checkout);
+            }
+            self.sync_repo_status(cx);
         }
         cx.emit(CatalogPublished {
             mount_new,
             changed_files,
             renamed,
             repo_scope_changed,
+            work_catalog_changed,
         });
     }
 
@@ -1336,9 +1397,81 @@ impl WorkspaceOwner {
         }
         tab.terminal_dir = Some(cwd.clone());
         tab.cwd = cwd.clone();
-        tab.repo = cwd;
+        tab.repo = cwd.clone();
         if self.model.active_sessions.get(&workspace) == Some(&session) {
             let root = tab.panel_root();
+            if self.repo_workspace == Some(workspace)
+                && root == cwd
+                && self.repo_selected.as_ref().is_some_and(|selected| {
+                    self.repo_watches.get(selected).is_some_and(|watch| {
+                        watch.state.is_git_repo
+                            && watch.revision.is_some()
+                            && (cwd.starts_with(&watch.root) || cwd.starts_with(selected))
+                    })
+                })
+                && let Some(executor) = self.executor.as_ref()
+                && let Ok(scope) = self.repo_scope(workspace, cx)
+            {
+                let directory = cwd.to_string_lossy().into_owned();
+                let discovery = executor.spawn(async move {
+                    let request = scope
+                        .request(pb::RepoListBranchesRequest {
+                            workspace_uid: scope.workspace_uid.clone(),
+                            checkout: directory,
+                            head_only: true,
+                            ..Default::default()
+                        })
+                        .ok()?;
+                    scope
+                        .client()
+                        .await
+                        .ok()?
+                        .list_branches(request)
+                        .await
+                        .ok()?
+                        .into_inner()
+                        .checkout
+                        .map(PathBuf::from)
+                });
+                let request = self
+                    .files
+                    .entry(workspace)
+                    .or_default()
+                    .refresh(workspace, cwd.clone());
+                self.run_file_job(request, cx);
+                cx.spawn(async move |owner, cx| {
+                    let checkout = discovery.await.ok().flatten();
+                    _ = owner.update(cx, |owner, cx| {
+                        let still_selected = owner.model.active() == Some(workspace)
+                            && owner.model.active_sessions.get(&workspace) == Some(&session);
+                        let existing = owner.repo_selected.as_ref().filter(|selected| {
+                            owner.repo_watches.get(*selected).is_some_and(|watch| {
+                                watch.revision.is_some() && checkout.as_ref() == Some(&watch.root)
+                            })
+                        });
+                        let Some(tab) = owner.model.session_contexts.get_mut(&session) else {
+                            return;
+                        };
+                        if tab.cwd != cwd || tab.panel_root() != root {
+                            return;
+                        }
+                        if let Some(selected) = existing.filter(|_| still_selected) {
+                            tab.repo.clone_from(selected);
+                        } else if still_selected {
+                            owner.dispatch(
+                                Intent::ContextChanged { workspace, root },
+                                Instant::now(),
+                                cx,
+                            );
+                        } else {
+                            owner.model.invalidate_session_status(session);
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
             self.dispatch(
                 Intent::ContextChanged { workspace, root },
                 Instant::now(),
@@ -2319,6 +2452,7 @@ pub(crate) struct CatalogPublished {
     pub changed_files: std::collections::HashSet<crate::WorkspaceId>,
     pub renamed: Vec<(crate::WorkspaceId, String)>,
     pub repo_scope_changed: bool,
+    pub work_catalog_changed: bool,
 }
 impl EventEmitter<CatalogPublished> for WorkspaceOwner {}
 impl EventEmitter<RepoStatusChanged> for WorkspaceOwner {}

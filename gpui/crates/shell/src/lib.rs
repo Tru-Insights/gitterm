@@ -238,6 +238,8 @@ pub struct Shell {
     rail_worktrees: Option<(std::path::PathBuf, Vec<task_panel::RailWorktree>)>,
     rail_worktrees_watch: Option<RailWorktreeWatch>,
     rail_worktree_revision: Option<u64>,
+    #[cfg(test)]
+    rail_worktrees_agent_stream_id: Option<String>,
     terminal_mirror: Option<gpui::Task<()>>,
     plans_open: bool,
     plans_content: Entity<content::window::ContentWindow>,
@@ -641,7 +643,7 @@ impl Shell {
                     }
                 }
                 shell.sync_machine_menus(cx);
-                shell.refresh_saved_facts_if_catalog_changed(cx);
+                shell.refresh_saved_facts_if_catalog_changed(event.work_catalog_changed, cx);
                 if event.repo_scope_changed {
                     shell.sync_git_visibility(false, cx);
                 }
@@ -872,6 +874,8 @@ impl Shell {
             rail_worktrees: None,
             rail_worktrees_watch: None,
             rail_worktree_revision: None,
+            #[cfg(test)]
+            rail_worktrees_agent_stream_id: None,
             terminal_mirror: None,
             plans_open: false,
             plans_content,
@@ -3601,7 +3605,11 @@ impl Shell {
             more_open: self.bar_menu == Some(workspace_bar::Menu::More),
         }
     }
-    fn refresh_saved_facts_if_catalog_changed(&mut self, cx: &mut Context<Self>) {
+    fn refresh_saved_facts_if_catalog_changed(
+        &mut self,
+        work_catalog_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_repo_snapshot(cx);
         if safe_mode::active(cx) {
             return;
@@ -3614,7 +3622,7 @@ impl Shell {
         if key != self.saved_facts_catalog_key {
             // A read already running only takes this key when it reruns.
             self.saved_facts_catalog_key = key;
-            if cx.try_global::<work_sidebar::IcedWorkSource>().is_some() {
+            if work_catalog_changed && cx.try_global::<work_sidebar::IcedWorkSource>().is_some() {
                 self.work_catalog_saved(cx);
             }
             self.refresh_saved_facts(cx);

@@ -142,9 +142,14 @@ impl WorktreeActions {
                 before_git();
             }
             match action {
-                Action::Adopt(_) => {
-                    adopted_task(&root, &fresh.name, &worktree, &fresh.writer).map(Some)
-                }
+                Action::Adopt(adopt) => adopted_task(
+                    &root,
+                    &fresh.name,
+                    &worktree,
+                    &fresh.writer,
+                    &adopt.mounted_parked_tab_ids,
+                )
+                .map(Some),
                 Action::Remove(_) => {
                     task_worktree::remove_unmanaged_worktree_blocking(&root, &worktree, force)
                         .map(|()| None)
@@ -326,6 +331,7 @@ fn adopted_task(
     workspace: &str,
     worktree: &Path,
     writer: &super::CatalogWriter,
+    mounted_parked_tab_ids: &[String],
 ) -> Result<Adoption, Status> {
     let resolution = task_worktree::resolve_worktree_adoption_blocking(&AdoptWorktreeRequest {
         repository_path: root.into(),
@@ -353,14 +359,15 @@ fn adopted_task(
     let snapshot = writer
         .snapshot()
         .map_err(super::workspace_catalog::rpc::status)?;
+    let mounted_parked: std::collections::HashSet<_> =
+        mounted_parked_tab_ids.iter().map(String::as_str).collect();
     let mut tabs = Vec::new();
     for workspace in snapshot.document["workspaces"]
         .as_array()
         .into_iter()
         .flatten()
     {
-        if !workspace["active"].as_bool().unwrap_or(true)
-            || !workspace["remote_session"].is_null()
+        if !workspace["remote_session"].is_null()
             || !workspace["location"].is_null() && workspace["location"]["kind"] != "local"
         {
             continue;
@@ -368,7 +375,18 @@ fn adopted_task(
         let Some(workspace_uid) = workspace["workspace_uid"].as_str() else {
             continue;
         };
+        let open = workspace["active"].as_bool().unwrap_or(true);
+        if !open && mounted_parked.is_empty() {
+            continue;
+        }
         for tab in workspace["tabs"].as_array().into_iter().flatten() {
+            let Some(catalog_tab_id) = tab[gitterm_core::remote::catalog::CATALOG_TAB_ID].as_str()
+            else {
+                continue;
+            };
+            if !open && !mounted_parked.contains(catalog_tab_id) {
+                continue;
+            }
             if !tab["task_id"].is_null()
                 || ![&tab["dir"], &tab["repo_dir"]].into_iter().any(|dir| {
                     dir.as_str().is_some_and(|dir| {
@@ -378,10 +396,6 @@ fn adopted_task(
             {
                 continue;
             }
-            let Some(catalog_tab_id) = tab[gitterm_core::remote::catalog::CATALOG_TAB_ID].as_str()
-            else {
-                continue;
-            };
             let task_session_id = TaskRecord::fresh_id();
             let session_uid = tab["session_uid"]
                 .as_str()

@@ -1535,7 +1535,7 @@ impl crate::Shell {
             }
             let revision = revision.ok_or("Worktree data is stale")?;
             let operation = match action {
-                GitAction::AdoptWorktree(_) => Action::Adopt(pb::RepoAdoptWorktree {}),
+                GitAction::AdoptWorktree(_) => Action::Adopt(pb::RepoAdoptWorktree::default()),
                 GitAction::RemoveWorktree { force, .. } => Action::Remove(pb::RepoRemoveWorktree {
                     force: *force,
                     revision,
@@ -1545,7 +1545,7 @@ impl crate::Shell {
             Ok((scope, operation))
         });
         let removing = matches!(action, GitAction::RemoveWorktree { .. });
-        let (scope, operation) = match result {
+        let (scope, mut operation) = match result {
             Ok(request) => request,
             Err(error) => {
                 view.update(cx, |view, cx| {
@@ -1571,6 +1571,17 @@ impl crate::Shell {
         let promotion = if legacy.is_empty() {
             None
         } else {
+            if self.owner.read(cx).workspace_save_pending {
+                view.update(cx, |view, cx| {
+                    view.finish_operation(
+                        &path,
+                        Err("A workspace save is in progress".into()),
+                        false,
+                        cx,
+                    )
+                });
+                return;
+            }
             let candidates = legacy
                 .iter()
                 .map(|row| (row.workspace_target.clone(), row.tab.clone()))
@@ -1610,6 +1621,30 @@ impl crate::Shell {
                     return;
                 }
             }
+            if let Action::Adopt(adopt) = &mut operation {
+                let _ = shell.update(cx, |shell, cx| {
+                    use gitterm_core::remote::catalog::CATALOG_TAB_ID;
+                    let owner = shell.owner.read(cx);
+                    for state in shell
+                        .workspaces
+                        .iter()
+                        .filter(|state| state.parked.is_some())
+                    {
+                        for session in &state.sessions {
+                            if state
+                                .panes
+                                .contains_key(&crate::session_pane_id(session.id))
+                                && let Some(id) = owner
+                                    .iced_tab(state.workspace.id, session.id)
+                                    .and_then(|tab| tab.extra.get(CATALOG_TAB_ID))
+                                    .and_then(serde_json::Value::as_str)
+                            {
+                                adopt.mounted_parked_tab_ids.push(id.to_owned());
+                            }
+                        }
+                    }
+                });
+            }
             let worker = runtime.spawn(async move {
                 use gitterm_core::remote::repo;
                 let mut client = scope.client().await.map_err(repo::message)?;
@@ -1638,34 +1673,41 @@ impl crate::Shell {
                         .task_id
                         .ok_or("Adoption receipt omitted its task ID");
                     let anchors = receipt.adopted_tabs;
-                    let attached: std::collections::HashSet<_> = anchors
-                        .iter()
-                        .map(|tab| tab.catalog_tab_id.clone())
-                        .collect();
-                    let _ = shell.update(cx, |shell, cx| {
-                        shell
-                            .owner
-                            .update(cx, |owner, _| owner.workspace_save_pending = true);
-                    });
+                    let owns_save = shell
+                        .update(cx, |shell, cx| {
+                            shell.owner.update(cx, |owner, _| {
+                                if owner.workspace_save_pending {
+                                    return false;
+                                }
+                                owner.workspace_save_pending = true;
+                                true
+                            })
+                        })
+                        .unwrap_or(false);
                     let target = path.clone();
                     let store = desktop.clone();
+                    // The agent has already saved the task. Queue the attachment
+                    // behind any existing catalog edit without taking its flag.
                     let save = cx.background_executor().spawn(async move {
                         let task_id = task_id?;
                         store
-                            .try_edit_workspaces(move |file| {
-                                attach_adopted_tabs(file, &target, &task_id, &anchors)
-                            })
+                            .transact_workspaces_with(
+                                move |file| attach_adopted_tabs(file, &target, &task_id, &anchors),
+                                |file, attached| (file.clone(), attached),
+                            )
                             .wait_ordered()
                     });
                     let result = save.await;
                     let _ = shell.update(cx, |shell, cx| {
-                        if let Ok(ack) = &result {
-                            shell.repo_document_saved(desktop.root(), ack.clone(), cx);
-                            shell.bind_adopted_panes(&attached, cx);
+                        if let Ok((order, (file, attached))) = &result {
+                            shell.repo_document_saved(desktop.root(), (*order, file.clone()), cx);
+                            shell.bind_adopted_panes(attached, cx);
                         }
-                        shell
-                            .owner
-                            .update(cx, |owner, cx| owner.finish_workspace_save(cx));
+                        if owns_save {
+                            shell
+                                .owner
+                                .update(cx, |owner, cx| owner.finish_workspace_save(cx));
+                        }
                     });
                     result
                         .map(|_| ())
@@ -1900,13 +1942,14 @@ fn attach_adopted_tabs(
     worktree: &std::path::Path,
     task_id: &str,
     anchors: &[pb::RepoAdoptedTab],
-) -> Result<(), String> {
+) -> Result<std::collections::HashSet<String>, String> {
     use gitterm_core::remote::catalog::CATALOG_TAB_ID;
     let worktree = worktree
         .canonicalize()
         .map_err(|error| format!("Resolve adopted worktree: {error}"))?;
+    let mut attached = std::collections::HashSet::new();
     for anchor in anchors {
-        let tab = file
+        let Some(tab) = file
             .workspaces
             .iter_mut()
             .find(|workspace| workspace.workspace_uid.as_ref() == Some(&anchor.workspace_uid))
@@ -1918,7 +1961,9 @@ fn attach_adopted_tabs(
                         == Some(anchor.catalog_tab_id.as_str())
                 })
             })
-            .ok_or("Adopted session is no longer in the workspace catalog")?;
+        else {
+            continue;
+        };
         let in_worktree = std::iter::once(&tab.dir)
             .chain(tab.repo_dir.as_ref())
             .any(|dir| {
@@ -1932,14 +1977,19 @@ fn attach_adopted_tabs(
                 .session_uid
                 .as_ref()
                 .is_some_and(|uid| uid != &anchor.session_uid)
+            || tab
+                .task_session_id
+                .as_ref()
+                .is_some_and(|id| id != &anchor.task_session_id)
         {
-            return Err("Adopted session changed while attaching its task".into());
+            continue;
         }
         tab.session_uid = Some(anchor.session_uid.clone());
         tab.task_id = Some(task_id.to_owned());
         tab.task_session_id = Some(anchor.task_session_id.clone());
+        attached.insert(anchor.catalog_tab_id.clone());
     }
-    Ok(())
+    Ok(attached)
 }
 
 #[cfg(test)]
@@ -1947,6 +1997,46 @@ mod action_tests {
     use super::*;
     use ::core::prelude::v1::test;
     use gpui::TestAppContext;
+
+    #[test]
+    fn adoption_attaches_tabs_that_survive_the_request() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let mut file: gitterm_core::workspace_config::WorkspacesFile =
+            serde_json::from_value(serde_json::json!({
+                "active_workspace": 0, "workspaces": [{
+                    "workspace_uid": "fixture-workspace", "name": "Fixture",
+                    "abbrev": "F", "color": "blue", "dir": root.path(),
+                    "tabs": [
+                        {"dir": worktree, "catalog_tab_id": "closed"},
+                        {"dir": worktree, "catalog_tab_id": "kept"},
+                        {"dir": worktree, "catalog_tab_id": "changed"}
+                    ]
+                }]
+            }))
+            .unwrap();
+        let anchors = ["closed", "kept", "changed"].map(|id| pb::RepoAdoptedTab {
+            workspace_uid: "fixture-workspace".into(),
+            catalog_tab_id: id.into(),
+            session_uid: format!("session-{id}"),
+            task_session_id: format!("task-session-{id}"),
+        });
+        let tabs = &mut file.workspaces[0].tabs;
+        tabs.remove(0);
+        tabs[1].session_uid = Some("replacement".into());
+        assert_eq!(
+            attach_adopted_tabs(&mut file, &worktree, "fixture-task", &anchors).unwrap(),
+            ["kept".into()].into()
+        );
+        let tabs = &file.workspaces[0].tabs;
+        assert_eq!(tabs[0].task_id.as_deref(), Some("fixture-task"));
+        assert_eq!(
+            tabs[0].task_session_id.as_deref(),
+            Some("task-session-kept")
+        );
+        assert_eq!(tabs[1].task_id, None);
+    }
 
     #[test]
     fn live_open_uses_the_saved_tab_identity_without_duplicate_restoration() {

@@ -355,8 +355,8 @@ fn refresh_churn_child() {
     let joins = commands(&root, "git.log");
     eprintln!("churn repo joins git={} for 800 workers", joins.len());
 
-    // Keep the Iced reducer cadence as a comparison. GPUI leaves branch
-    // refreshes to the agent feed, so these desktop ticks execute no Git.
+    // Keep the Iced reducer cadence as a comparison. The visible launch
+    // budget is exercised against the real Repo branch feed.
     for visible in [false, true] {
         clear(&root, "git.log");
         let mut state = State::default();
@@ -401,12 +401,13 @@ fn refresh_churn_child() {
             }
         }
         let counts = commands(&root, "git.log");
-        let bound = if visible { 7 * 20 * 3 + 3 * 20 * 2 } else { 0 };
         eprintln!(
-            "churn visible={visible} rounds={rounds} git={} Iced bound={bound}",
+            "churn visible={visible} rounds={rounds} desktop git={}",
             counts.len()
         );
-        assert!(counts.len() <= bound);
+        if !visible {
+            assert!(counts.is_empty());
+        }
         assert_eq!(rounds, if visible { 7 } else { 3 });
     }
     assert_eq!(
