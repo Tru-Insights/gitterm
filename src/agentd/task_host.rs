@@ -314,6 +314,8 @@ fn mcp_status(snapshots: &watch::Sender<WatchTasksEvent>, status: SubsystemStatu
 
 pub struct AgentTaskHost {
     #[cfg(target_os = "macos")]
+    worker_index: Arc<super::server::worker_summaries::watch::WorkerIndex>,
+    #[cfg(target_os = "macos")]
     attention: Option<Arc<super::attention_service::AttentionHub>>,
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
     prs: RwLock<Arc<gitterm_core::work::pr_watch::LivePrs>>,
@@ -653,6 +655,27 @@ impl AgentTaskHost {
                 });
             }
         }
+        #[cfg(target_os = "macos")]
+        let worker_index = {
+            let store = executor
+                .host
+                .store_mut()
+                .as_mut()
+                .expect("task store loaded");
+            let index = super::server::worker_summaries::watch::WorkerIndex::new(store);
+            let observed = Arc::downgrade(&index);
+            store.add_commit_observer(move |store, tasks, delegations| {
+                if let Some(index) = observed.upgrade() {
+                    index.update(
+                        store,
+                        tasks.iter().copied(),
+                        delegations.iter().copied(),
+                        false,
+                    );
+                }
+            });
+            index
+        };
         let prs = Arc::new(prs);
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
@@ -717,6 +740,8 @@ impl AgentTaskHost {
             local.install_tasks(Some(task_descriptor.clone()));
         }
         let owner = Arc::new(Self {
+            #[cfg(target_os = "macos")]
+            worker_index,
             #[cfg(target_os = "macos")]
             attention,
             executor: executor.clone(),
@@ -1034,6 +1059,16 @@ impl AgentTaskHost {
 
     pub fn recordings_dir(&self) -> PathBuf {
         self.browser_root.read().unwrap().join("recordings")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn worker_index(&self) -> &Arc<super::server::worker_summaries::watch::WorkerIndex> {
+        &self.worker_index
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn worker_index_stopped(&self) -> tokio_util::sync::CancellationToken {
+        self.stopped.clone()
     }
 
     pub(super) fn task_store_path(&self) -> PathBuf {

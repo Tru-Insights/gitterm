@@ -603,25 +603,9 @@ async fn repo_feed_shared_cannot_remove_worktrees() {
     assert_eq!(result.code(), tonic::Code::PermissionDenied);
 }
 
-#[tokio::test]
-async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path() {
-    use super::super::{
-        device_identity::{DesktopIdentity, MemoryBinding, OwnerProof},
-        local_owner_server::LocalOwnerConnection,
-    };
-    use gitterm_core::{
-        remote::local_owner::{device_proof, DEVICE_METADATA},
-        task_mcp::{CreateTaskRequest, ListTasksRequest, TaskControlOperation},
-    };
-    use pb::{repo_server::Repo, repo_worktree_action_request::Action};
-
-    let mut fixture = Fixture::new().await;
-    fixture.worktrees(&["trees/removable"]);
-    let worktree = fixture.checkout.join("trees/removable");
-    let mut checkout = fixture.watch().await;
-    let revision = event(&mut checkout).await.revision;
-    let agent_state = tempfile::tempdir().unwrap();
-    let agent_root = agent_state.path();
+fn fixture_worktree_owner(fixture: &Fixture, agent_root: &Path) -> (GitTermAgentService, String) {
+    use super::super::device_identity::{DesktopIdentity, MemoryBinding, OwnerProof};
+    use gitterm_core::remote::local_owner::device_proof;
     let identity = DesktopIdentity::new(agent_root, Arc::new(MemoryBinding::default()));
     let secret = [17; 32];
     let owner = identity
@@ -646,25 +630,85 @@ async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path()
         .0
         .install_workspace_catalog(service.workspace_catalog().unwrap().writer());
     let service = service.with_task_host(agent_root).unwrap();
-    let host = service.task_host().unwrap();
-    let repo = service.repo_service().unwrap();
-    let request = |id: &str, action| {
-        let mut request = shared(pb::RepoWorktreeActionRequest {
-            request_id: id.into(),
-            workspace_uid: "repo-fixture".into(),
-            checkout: fixture.checkout.to_string_lossy().into_owned(),
-            worktree: worktree.to_string_lossy().into_owned(),
-            action: Some(action),
-        });
-        request.extensions_mut().insert(LocalOwnerConnection {
+    (service, proof)
+}
+
+fn owner_worktree_request(
+    fixture: &Fixture,
+    worktree: &Path,
+    proof: &str,
+    id: &str,
+    action: pb::repo_worktree_action_request::Action,
+) -> Request<pb::RepoWorktreeActionRequest> {
+    let mut request = shared(pb::RepoWorktreeActionRequest {
+        request_id: id.into(),
+        workspace_uid: "repo-fixture".into(),
+        checkout: fixture.checkout.to_string_lossy().into_owned(),
+        worktree: worktree.to_string_lossy().into_owned(),
+        action: Some(action),
+    });
+    request
+        .extensions_mut()
+        .insert(super::super::local_owner_server::LocalOwnerConnection {
             peer: "127.0.0.1:12345".parse().unwrap(),
             stores: Default::default(),
         });
-        request
-            .metadata_mut()
-            .insert(DEVICE_METADATA, proof.parse().unwrap());
-        request
-    };
+    request.metadata_mut().insert(
+        gitterm_core::remote::local_owner::DEVICE_METADATA,
+        proof.parse().unwrap(),
+    );
+    request
+}
+
+#[tokio::test]
+async fn stale_destructive_request_refused() {
+    use pb::{repo_server::Repo, repo_worktree_action_request::Action};
+    let mut fixture = Fixture::new().await;
+    fixture.worktrees(&["trees/removable"]);
+    let worktree = fixture.checkout.join("trees/removable");
+    let mut checkout = fixture.watch().await;
+    let first = event(&mut checkout).await;
+    std::fs::write(fixture.checkout.join("advance.txt"), "advance revision").unwrap();
+    fixture.wake(first.stream_id).await;
+    let latest = event(&mut checkout).await;
+    let agent_state = tempfile::tempdir().unwrap();
+    let (service, proof) = fixture_worktree_owner(&fixture, agent_state.path());
+    let error = service
+        .repo_service()
+        .unwrap()
+        .worktree_action(owner_worktree_request(
+            &fixture,
+            &worktree,
+            &proof,
+            "stale-remove",
+            Action::Remove(pb::RepoRemoveWorktree {
+                revision: first.revision,
+                force: false,
+            }),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Aborted);
+    assert!(error.message().contains(&latest.revision.to_string()));
+    assert!(worktree.is_dir());
+    service.task_host().unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path() {
+    use gitterm_core::task_mcp::{CreateTaskRequest, ListTasksRequest, TaskControlOperation};
+    use pb::{repo_server::Repo, repo_worktree_action_request::Action};
+
+    let mut fixture = Fixture::new().await;
+    fixture.worktrees(&["trees/removable"]);
+    let worktree = fixture.checkout.join("trees/removable");
+    let mut checkout = fixture.watch().await;
+    let revision = event(&mut checkout).await.revision;
+    let agent_state = tempfile::tempdir().unwrap();
+    let (service, proof) = fixture_worktree_owner(&fixture, agent_state.path());
+    let host = service.task_host().unwrap();
+    let repo = service.repo_service().unwrap();
+    let request = |id, action| owner_worktree_request(&fixture, &worktree, &proof, id, action);
     let (started, worker_ready) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::channel();
     *service.repo_feeds().before_worktree_git.lock().unwrap() = Some(Box::new(move || {

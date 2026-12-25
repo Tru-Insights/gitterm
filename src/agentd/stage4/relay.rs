@@ -2,7 +2,7 @@
 //! listener. HTTP bodies and trailers flow through the two HTTP/2 streams.
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use gitterm_core::remote::metadata::{self, AUTHORIZATION, CONNECTION};
@@ -14,16 +14,78 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Status};
 
 use super::connection_credentials::REENTER;
+use super::connections::{ConnectionsStore, Target};
+use crate::agentd::{protocol::v6 as pb, stage7_stream::Journal};
+
+mod compat;
+mod health;
 use super::rpc::Stage4Services;
 use crate::agentd::device_identity::DeviceSignal;
 use crate::agentd::local_owner_server::owner_proof;
+pub(in crate::agentd) use health::{HostsRpc, CAPABILITY as HOSTS_CAPABILITY};
 
 pub const STREAM_LIMIT: usize = 256;
 
-#[derive(Default)]
 pub struct Relay {
-    channels: Mutex<HashMap<String, (String, Channel)>>,
+    channels: Mutex<HashMap<String, ChannelEntry>>,
+    health: Arc<Mutex<Journal<String, pb::HostConnectionHealth>>>,
+    epoch: String,
+    compat: compat::Feeds,
     streams: Arc<Mutex<HashMap<String, (usize, bool)>>>,
+}
+
+impl Default for Relay {
+    fn default() -> Self {
+        Self {
+            channels: Mutex::default(),
+            health: Arc::default(),
+            epoch: uuid::Uuid::new_v4().to_string(),
+            compat: compat::Feeds::default(),
+            streams: Arc::default(),
+        }
+    }
+}
+
+struct ChannelEntry {
+    link: Arc<health::Link>,
+    current: Weak<Transport>,
+    // Keep Stage 4's existing transport lifetime for its callers. Stage 7
+    // alone holds the same channel only through its active stream leases.
+    legacy: Option<Arc<Transport>>,
+}
+
+struct Transport {
+    channel: Channel,
+    link: Arc<health::Link>,
+}
+
+#[derive(Clone)]
+struct Remote {
+    transport: Arc<Transport>,
+    bearer: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    header: http::HeaderValue,
+    token: String,
+}
+
+impl Remote {
+    fn agent(&self) -> pb::git_term_agent_client::GitTermAgentClient<Channel> {
+        pb::git_term_agent_client::GitTermAgentClient::new(self.transport.channel.clone())
+    }
+
+    fn request<T>(&self, message: T) -> Request<T> {
+        let mut request = Request::new(message);
+        let metadata = request.metadata_mut();
+        metadata.insert(AUTHORIZATION, self.bearer.clone());
+        metadata.insert(
+            metadata::WORKSPACE_CAPABILITY,
+            gitterm_core::remote::catalog::CAPABILITY
+                .parse()
+                .expect("static capability"),
+        );
+        metadata.insert(metadata::STAGE7_CAPABILITY, "v1".parse().unwrap());
+        request.set_timeout(Duration::from_secs(10));
+        request
+    }
 }
 
 struct Slot {
@@ -49,31 +111,152 @@ fn unavailable() -> Status {
 
 #[allow(clippy::result_large_err)]
 impl Relay {
-    pub fn channel(&self, id: &str, endpoint: &str) -> Result<Channel, Status> {
+    fn link(&self, id: &str, target: &Target, retain: bool) -> Result<Arc<Transport>, Status> {
         let mut channels = self.channels.lock().expect("relay channels poisoned");
-        if let Some((old, channel)) = channels.get(id) {
-            if old == endpoint {
-                return Ok(channel.clone());
-            }
+        if target.changed.is_cancelled() {
+            return Err(changed_connection());
         }
-        let config = Endpoint::from_shared(endpoint.to_owned())
-            .map_err(|_| unavailable())?
+        let mut retain = retain;
+        let old_link = channels.get_mut(id).and_then(|entry| {
+            retain |= entry.legacy.is_some();
+            Arc::ptr_eq(&entry.link.changed, &target.changed).then_some(entry)
+        });
+        let link = if let Some(entry) = old_link {
+            if let Some(transport) = entry.current.upgrade() {
+                if retain && entry.legacy.is_none() {
+                    entry.legacy = Some(transport.clone());
+                }
+                return Ok(transport);
+            }
+            entry.link.clone()
+        } else {
+            Arc::new(health::Link::new(
+                id.into(),
+                self.health.clone(),
+                target.changed.clone(),
+            ))
+        };
+        let endpoint = &target.endpoint;
+        let mut config = match Endpoint::from_shared(endpoint.to_owned()) {
+            Ok(config) => config,
+            Err(_) => {
+                link.lost("Invalid remote endpoint");
+                return Err(unavailable());
+            }
+        };
+        if endpoint.starts_with("https://") {
+            config = match config.tls_config(ClientTlsConfig::new().with_enabled_roots()) {
+                Ok(config) => config,
+                Err(_) => {
+                    link.lost("Invalid remote TLS configuration");
+                    return Err(unavailable());
+                }
+            };
+        }
+        let config = config
             .connect_timeout(Duration::from_secs(5))
             .initial_connection_window_size(metadata::RELAY_CONNECTION_WINDOW)
             .initial_stream_window_size(metadata::RELAY_STREAM_WINDOW)
             .http2_keep_alive_interval(Duration::from_secs(20))
             .keep_alive_timeout(Duration::from_secs(20))
             .keep_alive_while_idle(true);
-        let config = if endpoint.starts_with("https://") {
-            config
-                .tls_config(ClientTlsConfig::new().with_enabled_roots())
-                .map_err(|_| unavailable())?
-        } else {
-            config
+        let channel = config.connect_with_connector_lazy(health::Connector::new(&link));
+        link.connecting();
+        let transport = Arc::new(Transport {
+            channel,
+            link: link.clone(),
+        });
+        channels.insert(
+            id.into(),
+            ChannelEntry {
+                link,
+                current: Arc::downgrade(&transport),
+                legacy: retain.then(|| transport.clone()),
+            },
+        );
+        Ok(transport)
+    }
+
+    fn remote<'a>(
+        &'a self,
+        store: &'a ConnectionsStore,
+        id: &'a str,
+        retain: bool,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Remote, Status>> + Send + 'a>> {
+        Box::pin(async move {
+            let target = store
+                .target(id)
+                .ok_or_else(|| Status::not_found("Connection is unavailable"))?;
+            self.resolve(store, id, target, retain).await
+        })
+    }
+
+    async fn resolve(
+        &self,
+        store: &ConnectionsStore,
+        id: &str,
+        target: Target,
+        retain: bool,
+    ) -> Result<Remote, Status> {
+        let transport = self.link(id, &target, retain)?;
+        let token = tokio::select! {
+            biased;
+            _ = target.changed.cancelled() => return Err(changed_connection()),
+            token = target.credential.resolve(store.root()) => token,
         };
-        let channel = config.connect_lazy();
-        channels.insert(id.into(), (endpoint.into(), channel.clone()));
-        Ok(channel)
+        let Some(token) = token else {
+            transport.link.lost(REENTER);
+            if !target.credential_failed {
+                let id = id.to_owned();
+                let store = store.clone();
+                store
+                    .jobs
+                    .clone()
+                    .run(move || store.record_test(&id, target.revision, None, true))
+                    .await
+                    .map_err(super::rpc::writer_status)?
+                    .map_err(super::rpc::handoff_status)?;
+            }
+            return Err(Status::failed_precondition(REENTER));
+        };
+        let mut bearer = format!("Bearer {token}")
+            .parse::<tonic::metadata::MetadataValue<_>>()
+            .map_err(|_| Status::failed_precondition(REENTER))?;
+        bearer.set_sensitive(true);
+        let mut header = http::HeaderValue::from_bytes(bearer.as_bytes())
+            .map_err(|_| Status::failed_precondition(REENTER))?;
+        header.set_sensitive(true);
+        Ok(Remote {
+            transport,
+            bearer,
+            header,
+            token,
+        })
+    }
+
+    pub(super) async fn test_connection(
+        &self,
+        store: &ConnectionsStore,
+        id: &str,
+    ) -> Result<(String, String), Status> {
+        let remote = self.remote(store, id, true).await?;
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            remote
+                .agent()
+                .handshake(remote.request(pb::HandshakeRequest {
+                    protocol_version: gitterm_core::remote::client::PROTOCOL_VERSION,
+                    client_name: "GitTerm V6 desktop".into(),
+                    client_version: env!("CARGO_PKG_VERSION").into(),
+                })),
+        )
+        .await
+        .map_err(|_| unavailable())??
+        .into_inner();
+        Ok((
+            response.agent_name.replace(&remote.token, "[redacted]"),
+            response.agent_version.replace(&remote.token, "[redacted]"),
+        ))
     }
 
     fn slot(&self, device: &str) -> Result<Slot, Status> {
@@ -142,6 +325,7 @@ where
 pub const AGENT_SERVICE: &str = "gitterm.agent.v6.GitTermAgent";
 pub const CATALOG_SERVICE: &str = "gitterm.agent.v6.WorkspaceCatalog";
 const ATTENTION_SERVICE: &str = "gitterm.agent.v6.Attention";
+const REPO_SERVICE: &str = "gitterm.agent.v6.Repo";
 const FIND_SERVICE: &str = "gitterm.agent.v6.Find";
 const MARKS_SERVICE: &str = "gitterm.agent.v6.ReviewMarks";
 
@@ -153,7 +337,12 @@ fn is_stream(path: &str) -> Option<bool> {
     }
     match service {
         AGENT_SERVICE => match method {
-            "WatchTasks" | "ReadFile" | "AttachTerminal" | "ClaudeChat" | "AcpChat" => Some(true),
+            "WatchTasks"
+            | "WatchWorkerSummaries"
+            | "ReadFile"
+            | "AttachTerminal"
+            | "ClaudeChat"
+            | "AcpChat" => Some(true),
             "Handshake"
             | "ListWorkspaces"
             | "ListWorkerSummaries"
@@ -176,6 +365,11 @@ fn is_stream(path: &str) -> Option<bool> {
         ATTENTION_SERVICE => match method {
             "Watch" => Some(true),
             "SetFront" | "SetNotify" | "Visit" | "Ack" => Some(false),
+            _ => None,
+        },
+        REPO_SERVICE => match method {
+            "WatchCheckout" | "WatchBranches" | "Review" => Some(true),
+            "SetDemand" | "GetDiff" | "AggregateReview" | "ListBranches" => Some(false),
             _ => None,
         },
         FIND_SERVICE => match method {
@@ -223,7 +417,15 @@ pub async fn watch_device<T: Send>(
 }
 
 #[allow(clippy::result_large_err)] // Preserve gRPC status codes across the relay boundary.
-async fn forward(
+fn forward(
+    services: Arc<Stage4Services>,
+    request: http::Request<BoxBody>,
+) -> BoxFuture<http::Response<BoxBody>, Status> {
+    Box::pin(forward_request(services, request))
+}
+
+#[allow(clippy::result_large_err)] // Preserve gRPC status codes across the relay boundary.
+async fn forward_request(
     services: Arc<Stage4Services>,
     request: http::Request<BoxBody>,
 ) -> Result<http::Response<BoxBody>, Status> {
@@ -261,43 +463,64 @@ async fn forward(
         .host
         .connections()
         .ok_or_else(|| Status::unavailable("Connections have not moved"))?;
-    let (endpoint, credential, revision, credential_failed) = store
-        .target(id.as_ref())
-        .ok_or_else(|| Status::not_found("Connection is unavailable"))?;
-    let mut channel = services.relay.channel(id.as_ref(), &endpoint)?;
     let slot = if stream {
         Some(services.relay.slot(&device)?)
     } else {
         None
     };
-    let mut ended = Box::pin(async move {
+    let opted_in = parts
+        .headers
+        .get(metadata::STAGE7_CAPABILITY)
+        .map(http::HeaderValue::as_bytes)
+        == Some(b"v1");
+    let method = compat::Method::from_path(parts.uri.path())
+        .filter(|method| opted_in || method.requires_metadata());
+    let mut device_ended = Box::pin(async move {
         let _ = revocation.changed().await;
     });
-    let token = tokio::select! {
-        _ = &mut ended => return Err(revoked()),
-        token = credential.resolve(store.root()) => token,
+    let remote = tokio::select! {
+        biased;
+        _ = &mut device_ended => return Err(revoked()),
+        remote = services.relay.remote(&store, id.as_ref(), method.is_none()) => remote?,
     };
-    let Some(token) = token else {
-        if !credential_failed {
-            let id = id.into_owned();
-            let jobs = store.jobs.clone();
-            jobs.run(move || store.record_test(&id, revision, None, true))
-                .await
-                .map_err(super::rpc::writer_status)?
-                .map_err(super::rpc::handoff_status)?;
+    let target = remote
+        .transport
+        .link
+        .changed
+        .as_ref()
+        .clone()
+        .cancelled_owned();
+    let mut ended: Pin<Box<dyn std::future::Future<Output = Status> + Send>> =
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = &mut device_ended => revoked(),
+                _ = target => changed_connection(),
+            }
+        });
+    let fallback = if let Some(method) = method {
+        if method.requires_metadata() && !opted_in {
+            return Err(Status::failed_precondition(
+                "Stage 7 requires gitterm-stage7: v1",
+            ));
         }
-        return Err(Status::failed_precondition(REENTER));
+        let hello = tokio::select! {
+            biased;
+            status = &mut ended => return Err(status),
+            hello = remote.transport.link.hello(&remote) => hello?,
+        };
+        method.fallback(&hello)?
+    } else {
+        None
     };
+    let mut channel = remote.transport.channel.clone();
     let mut headers = http::HeaderMap::new();
     for (name, value) in &parts.headers {
         if metadata::FORWARD.contains(&name.as_str()) {
             headers.append(name.clone(), value.clone());
         }
     }
-    let mut bearer = http::HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| Status::failed_precondition(REENTER))?;
-    bearer.set_sensitive(true);
-    headers.insert(AUTHORIZATION, bearer);
+    headers.insert(AUTHORIZATION, remote.header.clone());
     parts.headers = headers;
     let cancellation = tokio_util::sync::CancellationToken::new();
     let cancel = cancellation.clone().drop_guard();
@@ -310,22 +533,31 @@ async fn forward(
         body
     };
     let mut response = tokio::select! {
-        _ = &mut ended => return Err(revoked()),
+        status = &mut ended => return Err(status),
         response = async {
+            if let Some(fallback) = fallback {
+                return Ok(services.relay.compat.serve(fallback, device, remote.clone(), http::Request::from_parts(parts, body)).await);
+            }
             std::future::poll_fn(|cx| channel.poll_ready(cx)).await.map_err(|_| unavailable())?;
             channel.call(http::Request::from_parts(parts, body)).await.map_err(|_| unavailable())
         } => response?,
     };
+    let token = remote.token;
     redact_headers(response.headers_mut(), token.as_bytes());
     Ok(response.map(|body| {
         boxed(RelayBody {
             body,
-            ended,
-            _slot: slot,
+            ended: Some(ended),
+            slot,
             token,
-            _cancel: cancel,
+            cancel: Some(cancel),
+            transport: Some(remote.transport),
         })
     }))
+}
+
+fn changed_connection() -> Status {
+    Status::unavailable("Remote connection credentials changed")
 }
 
 fn revoked() -> Status {
@@ -389,10 +621,11 @@ impl Body for RequestBody {
 
 struct RelayBody {
     body: BoxBody,
-    ended: Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-    _slot: Option<Slot>,
+    ended: Option<Pin<Box<dyn std::future::Future<Output = Status> + Send>>>,
+    slot: Option<Slot>,
     token: String,
-    _cancel: tokio_util::sync::DropGuard,
+    cancel: Option<tokio_util::sync::DropGuard>,
+    transport: Option<Arc<Transport>>,
 }
 
 impl Body for RelayBody {
@@ -403,8 +636,21 @@ impl Body for RelayBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        if self.ended.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Some(Err(revoked())));
+        let Some(ended) = self.ended.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if let Poll::Ready(status) = ended.as_mut().poll(cx) {
+            self.ended = None;
+            self.body = tonic::body::empty_body();
+            self.slot.take();
+            self.cancel.take();
+            self.transport.take();
+            let mut trailers = http::HeaderMap::new();
+            return Poll::Ready(Some(
+                status
+                    .add_header(&mut trailers)
+                    .map(|()| Frame::trailers(trailers)),
+            ));
         }
         match Pin::new(&mut self.body).poll_frame(cx) {
             Poll::Ready(Some(Ok(mut frame))) => {
@@ -427,5 +673,36 @@ impl Body for RelayBody {
 
     fn is_end_stream(&self) -> bool {
         self.body.is_end_stream()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stage7_transport_is_released_without_losing_host_identity() {
+        let relay = Relay::default();
+        let target = Target {
+            endpoint: "http://127.0.0.1:1".into(),
+            credential: Default::default(),
+            revision: 1,
+            credential_failed: false,
+            changed: Arc::default(),
+        };
+        let first = relay.link("fixture", &target, false).unwrap();
+        let second = relay.link("fixture", &target, false).unwrap();
+        let weak = Arc::downgrade(&first);
+        let generation = first.link.generation;
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        drop(second);
+        assert!(weak.upgrade().is_none());
+        let legacy = relay.link("fixture", &target, true).unwrap();
+        assert_eq!(legacy.link.generation, generation);
+        let weak = Arc::downgrade(&legacy);
+        drop(legacy);
+        assert!(weak.upgrade().is_some());
     }
 }

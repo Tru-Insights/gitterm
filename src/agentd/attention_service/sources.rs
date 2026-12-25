@@ -584,3 +584,185 @@ fn terminal_projection(
         ..Default::default()
     }
 }
+
+impl AttentionHub {
+    /// The relay checked the selected connection, device and older host's
+    /// workspace grants before supplying these legacy observations.
+    pub(in crate::agentd) fn remote_watch(
+        self: &Arc<Self>,
+        device: String,
+        request: pb::AttentionWatchRequest,
+    ) -> Result<crate::agentd::stage7_stream::Stream<pb::AttentionWatchEvent>, Status> {
+        validate_id(&request.viewer_id)?;
+        let key = ViewerKey {
+            principal: Principal::Owner(device),
+            id: request.viewer_id.clone(),
+        };
+        Ok(self.watch(key, request, Time::now())?.into_stream(None))
+    }
+
+    pub(in crate::agentd) fn remote_front(
+        &self,
+        device: String,
+        request: pb::AttentionSetFrontRequest,
+    ) -> Result<pb::AttentionReceipt, Status> {
+        validate_id(&request.viewer_id)?;
+        validate_id(&request.request_id)?;
+        for id in request
+            .workspace_uid
+            .iter()
+            .chain(&request.session_uid)
+            .chain(&request.task_id)
+        {
+            validate_id(id)?;
+        }
+        let mut state = self.state.lock().unwrap();
+        let principal = Principal::Owner(device);
+        if state.received(&principal, Mutation::Front, &request.request_id) {
+            return Ok(pb::AttentionReceipt {});
+        }
+        let key = ViewerKey {
+            principal: principal.clone(),
+            id: request.viewer_id,
+        };
+        active_viewer(&mut state, &key)?.front = Front {
+            workspace: request.workspace_uid,
+            session: request.session_uid,
+            task: request.task_id,
+        };
+        state.record(principal, Mutation::Front, request.request_id);
+        Ok(pb::AttentionReceipt {})
+    }
+
+    pub(in crate::agentd) fn remote_notify(
+        &self,
+        device: String,
+        request: pb::AttentionSetNotifyRequest,
+    ) -> Result<pb::AttentionReceipt, Status> {
+        let key = ViewerKey {
+            principal: Principal::Owner(device),
+            id: request.viewer_id,
+        };
+        self.mutate_viewer(key, Mutation::Notify, request.request_id, |viewer| {
+            viewer.set_notify(request.enabled)
+        })
+        .map(Response::into_inner)
+    }
+
+    pub(in crate::agentd) fn remote_ack(
+        &self,
+        device: String,
+        request: pb::AttentionAckRequest,
+    ) -> Result<pb::AttentionReceipt, Status> {
+        if request.notice_ids.len() > QUEUE {
+            return Err(Status::invalid_argument("too many Attention notice IDs"));
+        }
+        for id in &request.notice_ids {
+            validate_id(id)?;
+        }
+        let ids: HashSet<_> = request.notice_ids.into_iter().collect();
+        let key = ViewerKey {
+            principal: Principal::Owner(device),
+            id: request.viewer_id,
+        };
+        self.mutate_viewer(key, Mutation::Ack, request.request_id, |viewer| {
+            viewer
+                .notices
+                .retain(|entry| !ids.contains(&entry.notice.notice_id));
+            false
+        })
+        .map(Response::into_inner)
+    }
+
+    pub(in crate::agentd) fn remote_observations(
+        &self,
+        catalog: Arc<Snapshot>,
+        chats: Vec<pb::ClaudeChatInfo>,
+        workers: impl Iterator<Item = (String, pb::WorkerSummary)>,
+    ) {
+        let now = Time::now();
+        let mut state = self.state.lock().unwrap();
+        let mut next = HashMap::new();
+        let names: HashMap<_, _> = catalog
+            .row_positions
+            .keys()
+            .filter_map(|uid| Some((catalog.workspace_row(uid)?["name"].as_str()?, uid.as_str())))
+            .collect();
+        for chat in chats {
+            let Some(&workspace) = names.get(chat.workspace.as_str()) else {
+                continue;
+            };
+            if chat.session_uid.is_empty() {
+                continue;
+            }
+            let state = pb::ClaudeChatState::try_from(chat.state);
+            let awaiting = state == Ok(pb::ClaudeChatState::AwaitingInput);
+            next.insert(
+                TargetId::Session(chat.session_uid),
+                Projection {
+                    workspace: workspace.into(),
+                    title: chat.workspace,
+                    running: state == Ok(pb::ClaudeChatState::TurnRunning),
+                    pending: u32::from(awaiting),
+                    reason: awaiting.then_some(AttentionReason::HumanInputRequired),
+                    ..Default::default()
+                },
+            );
+        }
+        for (workspace, row) in workers.filter(|(_, row)| row.needs_input) {
+            if row.delegation_status == "blocked" && !row.parent_session_uid.is_empty() {
+                let kind = match row.delegation_kind.as_str() {
+                    "Review" | "review" => DelegationKind::Review,
+                    "Consult" | "consult" => DelegationKind::Consult,
+                    _ => DelegationKind::Implement,
+                };
+                let parent = next
+                    .entry(TargetId::Session(row.parent_session_uid))
+                    .or_insert_with(|| Projection {
+                        workspace: workspace.clone(),
+                        title: row.title.clone(),
+                        ..Default::default()
+                    });
+                if parent.workspace == workspace && parent.reason.is_none() {
+                    parent.reason = Some(AttentionReason::DelegationBlocked(kind));
+                }
+            } else if !row.task_id.is_empty() {
+                next.insert(
+                    TargetId::Task(row.task_id),
+                    Projection {
+                        workspace,
+                        title: row.title,
+                        running: row.state == "running",
+                        reason: Some(AttentionReason::HumanInputRequired),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        // Publish removals against the previous grants before replacing them.
+        let removed: Vec<_> = state
+            .rows
+            .keys()
+            .filter(|id| !next.contains_key(*id))
+            .cloned()
+            .collect();
+        let mut changed = false;
+        for id in removed {
+            changed |= self.set_row(&mut state, id, None, now);
+        }
+        *self.remote_catalog.write().unwrap() = Some(catalog);
+        for (id, mut row) in next {
+            if row.reason.is_some() {
+                row.since = state
+                    .rows
+                    .get(&id)
+                    .filter(|old| old.reason == row.reason)
+                    .map_or(now.millis, |old| old.since);
+            }
+            changed |= self.set_row(&mut state, id, Some(row), now);
+        }
+        if changed {
+            self.observe(&mut state, now);
+        }
+    }
+}

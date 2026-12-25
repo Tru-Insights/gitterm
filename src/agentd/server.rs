@@ -38,7 +38,7 @@ use gitterm_core::remote::phone::agent_host::workspace_cwd;
 #[cfg(unix)]
 mod preview_tasks;
 #[path = "worker_summaries.rs"]
-mod worker_summaries;
+pub(super) mod worker_summaries;
 #[cfg(unix)]
 pub use preview_tasks::serve as serve_preview_tasks;
 
@@ -1494,6 +1494,10 @@ impl GitTermAgent for GitTermAgentService {
         if self.attention_service(!local_owner).is_some() {
             capabilities.push(super::attention_service::CAPABILITY.into());
         }
+        #[cfg(target_os = "macos")]
+        if owns_tasks && self.catalog.is_some() && self.preview_session.is_none() {
+            capabilities.push(worker_summaries::watch::CAPABILITY.into());
+        }
         if owns_tasks {
             capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
             capabilities.push("pr_watch".into());
@@ -1550,6 +1554,9 @@ impl GitTermAgent for GitTermAgentService {
         if proven {
             if let Some(stage4) = &self.stage4 {
                 capabilities.extend(stage4.capabilities());
+                if stage4.host.connections().is_some() {
+                    capabilities.push(super::stage4::relay::HOSTS_CAPABILITY.into());
+                }
             }
         } else if self
             .stage4
@@ -1603,6 +1610,44 @@ impl GitTermAgent for GitTermAgentService {
         .await
         .map_err(|_| Status::internal("worker summary read failed"))??;
         Ok(Response::new(response))
+    }
+
+    type WatchWorkerSummariesStream = std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<
+                    Item = Result<super::protocol::v6::WatchWorkerSummariesEvent, Status>,
+                > + Send,
+        >,
+    >;
+
+    async fn watch_worker_summaries(
+        &self,
+        request: Request<super::protocol::v6::WatchWorkerSummariesRequest>,
+    ) -> Result<Response<Self::WatchWorkerSummariesStream>, Status> {
+        #[cfg(target_os = "macos")]
+        {
+            if self.preview_session.is_some() {
+                return Err(Status::unimplemented(
+                    "worker summaries are unavailable in Preview",
+                ));
+            }
+            if super::local_owner_server::owner_proof(&request).is_none() && self.is_local(&request)
+            {
+                return Err(Status::permission_denied(
+                    "a verified desktop device is required",
+                ));
+            }
+            worker_summaries::watch::watch(self, request)
+                .await
+                .map(|stream| Response::new(stream.into_inner()))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = request;
+            Err(Status::unimplemented(
+                "worker summary watches require a host catalog",
+            ))
+        }
     }
 
     #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.

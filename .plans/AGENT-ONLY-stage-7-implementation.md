@@ -975,6 +975,65 @@ the older-host fallback, the presentation half of `mute_is_per_client`,
 `bundle_denied_state_visible`, and `bundle_authorization_survives_two_installs`
 on the signed gate bundle.
 
+### 5.5 Slice 5 agent half (12-25)
+
+`GitTermAgent.WatchWorkerSummaries` uses the host's existing worker row and
+provenance checks. Workers are selected by catalog workspace UID. A worker
+cursor is bound to the selected grants, and a gap or scope change requires a
+fresh snapshot. The task owner seeds a narrow index once, then uses the
+committed task and delegation slots. A commit that changes no worker row
+publishes nothing. The reverse index follows a task update to its associated
+delegation rows and wakes only the affected workspace partitions.
+
+Seeding is one pass through the tasks and 2,800 delegations in the real 28 MB
+store, retaining worker summaries and provenance instead of copying task
+documents or serializing the store. A commit processes its changed slots and
+the delegation slots linked to changed task summaries. An ordinary one-row
+commit touches one partition and no unrelated subscriber. A subscriber
+projects only its selected snapshot or the rows in a retained delta.
+Provenance checks and wire projection run on a blocking worker. The event
+cost is independent of 70 open panes and the length of a 10,000-event chat.
+
+`Hosts.Watch` watches connection IDs from the Stage 4 store, and health and
+handshake data from the same relay channel used by remote calls. It does a
+demand-driven handshake, watches transport loss, retains the last capabilities
+when a host goes offline, and publishes credential changes under the same ID.
+Renaming a connection leaves its stream and channel attached. Clients
+reopen ended streams after a disconnect or credential change and keep their
+last visible data until a fresh snapshot arrives.
+
+Older hosts share one demanded worker poll per connection. Attention holds
+that worker demand for its own lifetime and polls the older chat listing at
+the 3 s cadence. Its observations use the existing per-viewer notifier.
+Viewer focus, notice acknowledgement and mute are local bookkeeping. An
+older host's worktree actions, branch/worktree inventory, Find and Attention
+Visit require an update. Legacy Git status polls use the existing status
+reducer and the remote host's existing checkout admission for the requested
+workspace. Pre-catalog hosts can supply Catalog Watch rows through
+`ListWorkspaces`. A previously sleeping connection does no compatibility
+work until a stream subscribes, and last unsubscribe cancels the feed.
+A channel opened solely by Stage 7 is released on last close. Calls already
+using the Stage 4 relay keep its existing channel lifetime.
+
+| RPC | Verified local owner | Shared desktop bearer on host | Paired phone |
+|---|---|---|---|
+| `GitTermAgent.WatchWorkerSummaries` | Admitted workspace UIDs, including through the Stage 4 relay | Admitted workspace UIDs on this host | Denied |
+| `Hosts.Watch` | Connection health on the local-owner listener | Service absent, including on loopback | Service absent |
+| `Catalog.Watch` legacy adapter | Selected connection, admitted legacy workspace rows | Existing Catalog access | Denied |
+| `Repo.WatchCheckout` / `SetDemand` legacy adapter | Selected connection, admitted checkout, demand scoped to the opening device | Existing Repo access | Denied |
+| `Attention.Watch` / `SetFront` / `SetNotify` / `Ack` legacy adapter | Selected connection, viewer scoped to the verified device | Existing Attention access | Denied |
+| `Find.Query` / `Find.Watch` / `Find.WatchOverview` relay | Selected connection, requires `find_v1` | Existing Find access | Denied |
+
+The Stage 4 cap applies to compatibility streams as well as forwarded ones.
+Stage 6's local-owner-only `WatchPrs` keeps its existing admission.
+
+**Desktop cutover checks.** Run `remote_views_hidden_no_streams`,
+`task_mirror_no_poll_sleep` and the 71-pane idle redraw budget. Check stale
+marking and write disablement across remote loss and rename, the Update agent
+view for Find, and that re-pairing reconnects views under the same host ID.
+Repeat `laptop_notified_for_hidden_mini_workspace` against an older agent and
+run the current- and older-host cases of `agent_idle_cpu_budget` at the audit.
+
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else

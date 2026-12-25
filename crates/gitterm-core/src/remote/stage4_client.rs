@@ -468,6 +468,21 @@ impl Stage4Session {
         )
     }
 
+    pub async fn watch_hosts(
+        &self,
+        from: Option<pb::Stage7Cursor>,
+    ) -> Result<tonic::Streaming<pb::HostsWatchEvent>, Stage4Error> {
+        let mut request = self.request(pb::HostsWatchRequest { from });
+        request.metadata_mut().insert(
+            super::metadata::STAGE7_CAPABILITY,
+            tonic::metadata::MetadataValue::from_static("v1"),
+        );
+        Ok(pb::hosts_client::HostsClient::new(self.channel.clone())
+            .watch(request)
+            .await?
+            .into_inner())
+    }
+
     pub async fn upsert_connection(
         &self,
         request: pb::ConnectionUpsertRequest,

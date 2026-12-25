@@ -9,7 +9,6 @@ pub(super) use tests::bench_hub;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    pin::Pin,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -426,6 +425,7 @@ pub(super) struct AttentionHub {
     epoch: String,
     state: Mutex<State>,
     catalog: OnceLock<CatalogWriter>,
+    remote_catalog: std::sync::RwLock<Option<Arc<Snapshot>>>,
     stop_catalog: CancellationToken,
 }
 
@@ -435,6 +435,7 @@ impl Default for AttentionHub {
             epoch: Uuid::new_v4().to_string(),
             state: Mutex::default(),
             catalog: OnceLock::new(),
+            remote_catalog: std::sync::RwLock::default(),
             stop_catalog: CancellationToken::new(),
         }
     }
@@ -465,6 +466,43 @@ struct Watch {
     initial: Vec<pb::AttentionWatchEvent>,
     events: mpsc::Receiver<pb::AttentionWatchEvent>,
     ended: oneshot::Receiver<WatchEnd>,
+}
+
+impl Watch {
+    fn into_stream(
+        self,
+        signal: Option<watch::Receiver<DeviceSignal>>,
+    ) -> super::stage7_stream::Stream<pb::AttentionWatchEvent> {
+        let Self {
+            lease,
+            initial,
+            events,
+            ended,
+        } = self;
+        let initial = initial.into_iter();
+        let stream = futures_util::stream::unfold(
+            Some((lease, initial, events, ended, signal)),
+            |state| async move {
+                let (lease, mut initial, mut events, mut ended, mut signal) = state?;
+                let next = tokio::select! {
+                    biased;
+                    _ = revoked(&mut signal) => return None,
+                    end = &mut ended => return match end {
+                        Ok(WatchEnd::Replaced) => Some((Err(Status::aborted("viewer replaced")), None)),
+                        _ => None,
+                    },
+                    next = async {
+                        match initial.next() {
+                            Some(event) => Some(event),
+                            None => events.recv().await,
+                        }
+                    } => next,
+                };
+                next.map(|event| (Ok(event), Some((lease, initial, events, ended, signal))))
+            },
+        );
+        super::stage7_stream::Stream::new(stream)
+    }
 }
 
 struct Lease {
@@ -583,6 +621,7 @@ impl AttentionHub {
         self.catalog
             .get()
             .and_then(|writer| writer.snapshot().ok())
+            .or_else(|| self.remote_catalog.read().unwrap().clone())
             .ok_or_else(|| Status::unavailable("Attention catalog is unavailable"))
     }
 
@@ -813,8 +852,7 @@ async fn revoked(signal: &mut Option<watch::Receiver<DeviceSignal>>) {
 
 #[tonic::async_trait]
 impl Attention for AttentionService {
-    type WatchStream =
-        Pin<Box<dyn futures_util::Stream<Item = Result<pb::AttentionWatchEvent, Status>> + Send>>;
+    type WatchStream = super::stage7_stream::Stream<pb::AttentionWatchEvent>;
 
     async fn watch(
         &self,
@@ -834,35 +872,11 @@ impl Attention for AttentionService {
                     .map_err(|_| Status::internal("Attention task snapshot worker failed"))?;
             }
         }
-        let Watch {
-            lease,
-            initial,
-            events,
-            ended,
-        } = self.hub.watch(key, request, Time::now())?;
-        let initial = initial.into_iter();
-        let stream = futures_util::stream::unfold(
-            Some((lease, initial, events, ended, signal)),
-            |state| async move {
-                let (lease, mut initial, mut events, mut ended, mut signal) = state?;
-                let next = tokio::select! {
-                    biased;
-                    _ = revoked(&mut signal) => return None,
-                    end = &mut ended => return match end {
-                        Ok(WatchEnd::Replaced) => Some((Err(Status::aborted("viewer replaced")), None)),
-                        _ => None,
-                    },
-                    next = async {
-                        match initial.next() {
-                            Some(event) => Some(event),
-                            None => events.recv().await,
-                        }
-                    } => next,
-                };
-                next.map(|event| (Ok(event), Some((lease, initial, events, ended, signal))))
-            },
-        );
-        Ok(Response::new(Box::pin(stream)))
+        Ok(Response::new(
+            self.hub
+                .watch(key, request, Time::now())?
+                .into_stream(signal),
+        ))
     }
 
     async fn set_front(

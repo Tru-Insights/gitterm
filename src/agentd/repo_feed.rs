@@ -5,7 +5,7 @@ pub(super) mod actions;
 mod branches;
 pub(super) mod checkout;
 mod reads;
-mod wire;
+pub(super) mod wire;
 
 use std::{
     collections::BTreeSet,

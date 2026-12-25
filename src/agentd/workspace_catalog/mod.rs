@@ -9,7 +9,7 @@ mod disk;
 pub mod import;
 #[cfg(target_os = "macos")]
 mod managed_folder;
-mod projection;
+pub(super) mod projection;
 mod repo_command;
 #[cfg(target_os = "macos")]
 pub mod rpc;

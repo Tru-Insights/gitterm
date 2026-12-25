@@ -267,15 +267,23 @@ pub async fn serve(
         use super::protocol::v6::{
             attention_server::AttentionServer, connections_server::ConnectionsServer,
             device_presentation_server::DevicePresentationServer, find_server::FindServer,
-            host_settings_server::HostSettingsServer, repo_server::RepoServer,
-            review_marks_server::ReviewMarksServer,
+            host_settings_server::HostSettingsServer, hosts_server::HostsServer,
+            repo_server::RepoServer, review_marks_server::ReviewMarksServer,
             stage4_activation_server::Stage4ActivationServer, work_server::WorkServer,
             workspace_catalog_server::WorkspaceCatalogServer,
         };
         use super::stage4::rpc::{DevicePresentationRpc, HostSettingsRpc, Stage4ActivationRpc};
         use super::stage4::{connections_rpc::ConnectionsRpc, relay::Relayed, work_rpc::WorkRpc};
         router
-            .add_optional_service(repo.map(|repo| RepoServer::with_interceptor(repo, owner_only)))
+            .add_optional_service(repo.map(|repo| {
+                Relayed::new(
+                    RepoServer::with_interceptor(repo, owner_only),
+                    stage4.clone(),
+                )
+            }))
+            .add_optional_service(stage4.clone().map(|services| {
+                HostsServer::with_interceptor(super::stage4::relay::HostsRpc(services), owner_only)
+            }))
             .add_optional_service(find.map(|find| {
                 Relayed::new(
                     FindServer::with_interceptor(find, owner_only),

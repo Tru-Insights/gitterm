@@ -1217,6 +1217,7 @@ dependencies = [
  "gitterm-core",
  "http-body 1.0.1",
  "hyper 0.14.32",
+ "hyper-util",
  "libc",
  "objc2",
  "plist",

@@ -38,7 +38,7 @@ fn file_status(file: &GitFileStatus) -> pb::GitFileStatus {
     }
 }
 
-pub(super) fn status(status: &RepoStatus, workspace_uid: &str) -> GitStatusResponse {
+pub(in crate::agentd) fn status(status: &RepoStatus, workspace_uid: &str) -> GitStatusResponse {
     GitStatusResponse {
         workspace_id: workspace_uid.into(),
         root: status.root.to_string_lossy().into_owned(),
@@ -59,7 +59,10 @@ pub(super) fn groups(status: &RepoStatus) -> [(Group, &[GitFileStatus]); 3] {
     ]
 }
 
-pub(super) fn status_delta(old: &RepoStatus, new: &RepoStatus) -> Option<RepoStatusDelta> {
+pub(in crate::agentd) fn status_delta(
+    old: &RepoStatus,
+    new: &RepoStatus,
+) -> Option<RepoStatusDelta> {
     if old == new {
         return None;
     }

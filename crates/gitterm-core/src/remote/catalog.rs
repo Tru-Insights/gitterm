@@ -461,6 +461,21 @@ impl RemoteAgentBackend {
     ) -> Result<tonic::Streaming<CatalogWatchEvent>, RemoteAgentClientError> {
         let mut request = Request::new(CatalogSnapshotRequest {});
         self.authorize(&mut request)?;
+        self.open_catalog_watch(request).await
+    }
+
+    pub async fn watch_catalog_stage7(
+        &self,
+    ) -> Result<tonic::Streaming<CatalogWatchEvent>, RemoteAgentClientError> {
+        let mut request = Request::new(CatalogSnapshotRequest {});
+        self.authorize_stage7(&mut request)?;
+        self.open_catalog_watch(request).await
+    }
+
+    async fn open_catalog_watch(
+        &self,
+        request: Request<CatalogSnapshotRequest>,
+    ) -> Result<tonic::Streaming<CatalogWatchEvent>, RemoteAgentClientError> {
         WorkspaceCatalogClient::new(self.stream_channel(None).await?)
             .watch(request)
             .await

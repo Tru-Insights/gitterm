@@ -8,6 +8,7 @@ service GitTermAgent {
   // Enabled local host workspaces, capability "workspaces".
   rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
   rpc ListWorkerSummaries(ListWorkerSummariesRequest) returns (ListWorkerSummariesResponse);
+  rpc WatchWorkerSummaries(WatchWorkerSummariesRequest) returns (stream WatchWorkerSummariesEvent);
   // P3 contracts, capability "task_host" (not advertised until implemented).
   rpc TaskControl(TaskControlRequest) returns (TaskControlResponse);
   rpc HostAction(HostActionRequest) returns (HostActionResponse);
@@ -972,6 +973,63 @@ message ListWorkerSummariesResponse {
   // Single-name callers keep the original response shape.
   repeated WorkerSummary workers = 1;
   repeated WorkspaceWorkerSummaries groups = 2;
+}
+
+message Stage7Cursor {
+  string agent_epoch = 1;
+  uint64 seq = 2;
+  // Opaque binding to a scoped subscription. Echo the cursor as received.
+  string scope = 3;
+}
+
+message WatchWorkerSummariesRequest {
+  repeated string workspace_uids = 1;
+  Stage7Cursor from = 2;
+}
+
+message WorkerSummaryChange {
+  string workspace_uid = 1;
+  // Opaque row identity, stable within the stream epoch. An absent row removes it.
+  string row_id = 2;
+  WorkerSummary row = 3;
+}
+
+message WatchWorkerSummariesEvent {
+  Stage7Cursor cursor = 1;
+  bool snapshot = 2;
+  bool reset = 3;
+  repeated WorkerSummaryChange rows = 4;
+}
+
+// Local owner only. The connection ID survives rename and credential changes.
+service Hosts {
+  rpc Watch(HostsWatchRequest) returns (stream HostsWatchEvent);
+}
+
+message HostsWatchRequest {
+  Stage7Cursor from = 1;
+}
+
+enum HostConnectionState {
+  HOST_CONNECTION_STATE_UNSPECIFIED = 0;
+  HOST_CONNECTION_STATE_CONNECTING = 1;
+  HOST_CONNECTION_STATE_CONNECTED = 2;
+  HOST_CONNECTION_STATE_UNAVAILABLE = 3;
+}
+
+message HostConnectionHealth {
+  string connection_id = 1;
+  HostConnectionState state = 2;
+  repeated string capabilities = 3;
+  string agent_version = 4;
+  string last_error = 5;
+}
+
+message HostsWatchEvent {
+  Stage7Cursor cursor = 1;
+  bool snapshot = 2;
+  bool reset = 3;
+  repeated HostConnectionHealth rows = 4;
 }
 
 // Absent enabled reads current state. Only the local operator can change it.

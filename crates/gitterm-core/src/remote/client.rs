@@ -1025,6 +1025,26 @@ impl RemoteAgentBackend {
             .groups)
     }
 
+    pub async fn watch_worker_summaries(
+        &self,
+        workspace_uids: Vec<String>,
+        from: Option<super::protocol::v6::Stage7Cursor>,
+    ) -> Result<
+        tonic::Streaming<super::protocol::v6::WatchWorkerSummariesEvent>,
+        RemoteAgentClientError,
+    > {
+        let mut request = Request::new(super::protocol::v6::WatchWorkerSummariesRequest {
+            workspace_uids,
+            from,
+        });
+        self.authorize_stage7(&mut request)?;
+        GitTermAgentClient::new(self.stream_channel(None).await?)
+            .watch_worker_summaries(request)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|error| rpc_failed("watch_worker_summaries", error))
+    }
+
     pub async fn list_sessions(
         &self,
         workspace_id: String,
@@ -1636,6 +1656,18 @@ impl RemoteAgentBackend {
         request.metadata_mut().insert(
             super::catalog::REQUEST_CAPABILITY,
             tonic::metadata::MetadataValue::from_static(super::catalog::CAPABILITY),
+        );
+        Ok(())
+    }
+
+    pub fn authorize_stage7<T>(
+        &self,
+        request: &mut Request<T>,
+    ) -> Result<(), RemoteAgentClientError> {
+        self.authorize(request)?;
+        request.metadata_mut().insert(
+            super::metadata::STAGE7_CAPABILITY,
+            tonic::metadata::MetadataValue::from_static("v1"),
         );
         Ok(())
     }
