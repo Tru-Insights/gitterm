@@ -358,15 +358,13 @@ impl LocalHost {
                     ));
                 }
                 if let Some(chat) = chats.get(&id) {
-                    self.admit_task_progress(record);
                     drop(records);
                     drop(link);
-                    return chat
-                        .attach_acp(after, generation, true)
-                        .map(|attachment| OpenAcp::Live(Box::new(attachment)))
-                        .ok_or_else(|| {
-                            Status::unavailable("ACP provider is exiting; retry the same chat")
-                        });
+                    let attachment = chat.attach_acp(after, generation, true).ok_or_else(|| {
+                        Status::unavailable("ACP provider is exiting; retry the same chat")
+                    })?;
+                    self.admit_registered_task_chat(&id);
+                    return Ok(OpenAcp::Live(Box::new(attachment)));
                 }
                 if acp.unresolved {
                     return Err(Status::failed_precondition(RETRY_START_NOTE));
@@ -1074,6 +1072,11 @@ impl ChatEventWatcher for AcpWatcher {
             }));
         }
         if exited {
+            if !host.task_progress_chat_ready(chat_id) {
+                // Serialize removal with a concurrent registration or reopen.
+                let _records = host.records.lock().expect("registry poisoned");
+                host.task_progress.forget_chat(chat_id);
+            }
             host.unregistered(self.uid.clone());
         }
     }

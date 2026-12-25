@@ -557,7 +557,9 @@ impl AgentTaskHost {
         } else {
             AgentWorkerTerminals::with_guard(sessions, agent_root)?
         };
-        let progress = Arc::new(progress::Inbox::new());
+        let progress = local.task_progress().clone();
+        #[cfg(target_os = "macos")]
+        progress.install_runtime();
         if !preview {
             terminals.install_progress(progress.clone());
         }
@@ -644,6 +646,7 @@ impl AgentTaskHost {
         if let Some(store) = executor.host.store_mut().as_mut() {
             prs.use_committed_tasks(store);
             if !preview {
+                progress.reset_tasks();
                 progress.task_commits(store, 0..store.tasks().len());
                 let progress = progress.clone();
                 store.add_commit_observer(move |store, tasks, _| {
@@ -1416,6 +1419,21 @@ impl AgentTaskHost {
         self.executor.lock().await
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) async fn update_test_task_store<T>(
+        &self,
+        update: impl FnOnce(&mut TaskStore) -> T,
+    ) -> T {
+        let mut executor = self.executor.lock().await;
+        update(
+            executor
+                .host
+                .store_mut()
+                .as_mut()
+                .expect("fixture task store"),
+        )
+    }
+
     #[cfg(target_os = "macos")]
     #[allow(clippy::result_large_err)] // Preserve the RPC status at the blocking boundary.
     pub(super) fn set_attention_front(
@@ -1452,12 +1470,6 @@ impl AgentTaskHost {
         Ok(())
     }
 
-    pub(super) fn admit_chat_progress(&self, chat_id: &str, session: &str) {
-        if !self.stopped.is_cancelled() {
-            self.progress.admit_chat(chat_id, session);
-        }
-    }
-
     pub(super) fn observe_chat_progress(
         &self,
         chat_id: &str,
@@ -1466,10 +1478,6 @@ impl AgentTaskHost {
         if !self.stopped.is_cancelled() {
             self.progress.chat(chat_id, event);
         }
-    }
-
-    pub(super) fn discard_chat_progress(&self, chat_id: &str) {
-        self.progress.discard_chat(chat_id);
     }
 
     #[cfg(target_os = "macos")]

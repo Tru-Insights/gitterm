@@ -20,6 +20,8 @@ use tokio::{
 };
 
 use crate::agentd::protocol::v6::{TaskProgressRow, TaskProgressUpdate};
+#[cfg(target_os = "macos")]
+use crate::agentd::workspace_catalog::{CatalogWriter, Delta, Snapshot};
 
 const INTERVAL: Duration = Duration::from_secs(5);
 const BUFFERED_BATCHES: usize = 16;
@@ -28,18 +30,33 @@ pub(in crate::agentd) struct Inbox {
     state: RwLock<State>,
     ready: Notify,
     #[cfg(target_os = "macos")]
-    runtime: tokio::runtime::Handle,
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     updates: broadcast::Sender<Arc<TaskProgressUpdate>>,
     #[cfg(target_os = "macos")]
     feeds: std::sync::OnceLock<std::sync::Weak<crate::agentd::repo_feed::checkout::Feeds>>,
 }
 
 impl Inbox {
+    #[cfg(test)]
     pub(in crate::agentd) fn new() -> Self {
+        let inbox = Self::default();
+        #[cfg(target_os = "macos")]
+        inbox.install_runtime();
+        inbox
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_runtime(&self) {
+        self.runtime.get_or_init(tokio::runtime::Handle::current);
+    }
+}
+
+impl Default for Inbox {
+    fn default() -> Self {
         Self {
             state: RwLock::default(),
             #[cfg(target_os = "macos")]
-            runtime: tokio::runtime::Handle::current(),
+            runtime: Default::default(),
             ready: Notify::new(),
             updates: broadcast::channel(BUFFERED_BATCHES).0,
             #[cfg(target_os = "macos")]
@@ -52,6 +69,10 @@ impl Inbox {
 struct State {
     sessions: HashMap<String, Session>,
     chats: HashMap<String, Chat>,
+    admitted: HashMap<String, Admission>,
+    admitted_by_session: HashMap<String, Vec<String>>,
+    #[cfg(target_os = "macos")]
+    admitted_by_workspace: HashMap<String, BTreeSet<String>>,
     #[cfg(target_os = "macos")]
     checkouts: HashMap<PathBuf, Vec<usize>>,
     tasks: HashMap<usize, Task>,
@@ -59,6 +80,14 @@ struct State {
     published: HashMap<String, TaskProgressRow>,
     removed: BTreeSet<String>,
     deadline: Option<Instant>,
+}
+
+struct Admission {
+    session: String,
+    #[cfg(target_os = "macos")]
+    tab: String,
+    #[cfg(target_os = "macos")]
+    workspace: Option<String>,
 }
 
 struct Session {
@@ -183,6 +212,96 @@ impl State {
                 chat_id: None,
             },
         );
+        self.bind_admitted(session);
+    }
+
+    fn bind_admitted(&mut self, session: &str) {
+        let Some(entry) = self.sessions.get_mut(session) else {
+            return;
+        };
+        let chat_id = self
+            .admitted_by_session
+            .get(session)
+            .and_then(|ids| ids.last());
+        if entry.chat_id.as_ref() == chat_id {
+            return;
+        }
+        if let Some(previous) = entry.chat_id.take() {
+            self.chats.remove(&previous);
+        }
+        if let Some(chat_id) = chat_id {
+            entry.chat_id = Some(chat_id.clone());
+            self.chats.insert(
+                chat_id.clone(),
+                Chat {
+                    session: session.to_owned(),
+                    slot: entry.slot,
+                    capture: ChatProgress::default(),
+                },
+            );
+        }
+    }
+
+    fn remove_admitted_session(&mut self, chat_id: &str, session: &str) {
+        if let Some(ids) = self.admitted_by_session.get_mut(session) {
+            ids.retain(|id| id != chat_id);
+            if ids.is_empty() {
+                self.admitted_by_session.remove(session);
+            }
+        }
+        self.bind_admitted(session);
+    }
+
+    fn insert_admitted_session(&mut self, chat_id: &str, session: &str) {
+        self.admitted_by_session
+            .entry(session.to_owned())
+            .or_default()
+            .push(chat_id.to_owned());
+        self.bind_admitted(session);
+    }
+
+    fn forget_admission(&mut self, chat_id: &str) {
+        let Some(admission) = self.admitted.remove(chat_id) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(workspace) = admission.workspace {
+            if let Some(ids) = self.admitted_by_workspace.get_mut(&workspace) {
+                ids.remove(chat_id);
+                if ids.is_empty() {
+                    self.admitted_by_workspace.remove(&workspace);
+                }
+            }
+        }
+        self.remove_admitted_session(chat_id, &admission.session);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn rebind_workspace(&mut self, snapshot: Option<&Snapshot>, workspace: &str) {
+        let Some(chats) = self.admitted_by_workspace.get(workspace) else {
+            return;
+        };
+        let bindings: HashMap<_, _> = snapshot
+            .into_iter()
+            .flat_map(|snapshot| snapshot.task_tab_sessions(workspace))
+            .collect();
+        let changes: Vec<_> = chats
+            .iter()
+            .filter_map(|id| {
+                let admission = &self.admitted[id];
+                let session = bindings
+                    .get(admission.tab.as_str())
+                    .copied()
+                    .unwrap_or(&admission.tab);
+                (session != admission.session).then(|| (id.clone(), session.to_owned()))
+            })
+            .collect();
+        for (id, session) in changes {
+            let admission = self.admitted.get_mut(&id).expect("admitted chat");
+            let previous = std::mem::replace(&mut admission.session, session.clone());
+            self.remove_admitted_session(&id, &previous);
+            self.insert_admitted_session(&id, &session);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -218,6 +337,17 @@ impl State {
 }
 
 impl Inbox {
+    pub(super) fn reset_tasks(&self) {
+        let mut state = self.state.write().unwrap();
+        let previous = std::mem::take(&mut *state);
+        state.admitted = previous.admitted;
+        state.admitted_by_session = previous.admitted_by_session;
+        #[cfg(target_os = "macos")]
+        {
+            state.admitted_by_workspace = previous.admitted_by_workspace;
+        }
+    }
+
     pub(super) fn task_commits(
         self: &Arc<Self>,
         store: &TaskStore,
@@ -334,16 +464,19 @@ impl Inbox {
             let inbox = Arc::downgrade(self);
             // A saved worktree may use a symlink spelling. Resolve it once when
             // registered so it can match the canonical checkout of a Repo feed.
-            self.runtime.spawn_blocking(move || {
-                for (slot, saved) in resolve {
-                    if let Ok(root) = saved.canonicalize() {
-                        if root != saved {
-                            let Some(inbox) = inbox.upgrade() else { break };
-                            inbox.resolved_checkout(slot, &saved, root);
+            self.runtime
+                .get()
+                .expect("task host runtime")
+                .spawn_blocking(move || {
+                    for (slot, saved) in resolve {
+                        if let Ok(root) = saved.canonicalize() {
+                            if root != saved {
+                                let Some(inbox) = inbox.upgrade() else { break };
+                                inbox.resolved_checkout(slot, &saved, root);
+                            }
                         }
                     }
-                }
-            });
+                });
         }
     }
 
@@ -374,26 +507,84 @@ impl Inbox {
         }
     }
 
-    pub(super) fn admit_chat(&self, chat_id: &str, session: &str) {
+    pub(in crate::agentd) fn admit_chat(
+        &self,
+        chat_id: &str,
+        tab: &str,
+        #[cfg(target_os = "macos")] workspace: Option<&str>,
+        #[cfg(target_os = "macos")] catalog: Option<&CatalogWriter>,
+    ) {
         let mut state = self.state.write().unwrap();
-        let Some(entry) = state.sessions.get_mut(session) else {
-            return;
+        #[cfg(target_os = "macos")]
+        let snapshot = catalog.and_then(|catalog| catalog.snapshot().ok());
+        #[cfg(target_os = "macos")]
+        let session = workspace
+            .zip(snapshot.as_deref())
+            .and_then(|(workspace, snapshot)| {
+                snapshot
+                    .task_tab_sessions(workspace)
+                    .find_map(|(uid, session)| (uid == tab).then_some(session))
+            })
+            .unwrap_or(tab);
+        #[cfg(not(target_os = "macos"))]
+        let session = tab;
+        if let Some(old) = state.admitted.get(chat_id) {
+            if old.session == session {
+                #[cfg(not(target_os = "macos"))]
+                return;
+                #[cfg(target_os = "macos")]
+                if old.workspace.as_deref() == workspace && old.tab == tab {
+                    return;
+                }
+            }
+            state.forget_admission(chat_id);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(workspace) = workspace {
+            state
+                .admitted_by_workspace
+                .entry(workspace.to_owned())
+                .or_default()
+                .insert(chat_id.to_owned());
+        }
+        let admission = Admission {
+            session: session.to_owned(),
+            #[cfg(target_os = "macos")]
+            tab: tab.to_owned(),
+            #[cfg(target_os = "macos")]
+            workspace: workspace.map(str::to_owned),
         };
-        if entry.chat_id.as_deref() == Some(chat_id) {
+        state.admitted.insert(chat_id.to_owned(), admission);
+        state.insert_admitted_session(chat_id, session);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::agentd) fn catalog_changed(
+        &self,
+        snapshot: impl FnOnce() -> Option<Arc<Snapshot>>,
+        delta: Option<&Delta>,
+    ) {
+        if delta.is_some_and(|delta| delta.rows.is_empty() && delta.removed.is_empty()) {
             return;
         }
-        let slot = entry.slot;
-        if let Some(previous) = entry.chat_id.replace(chat_id.to_owned()) {
-            state.chats.remove(&previous);
+        let mut state = self.state.write().unwrap();
+        if state.admitted_by_workspace.is_empty() {
+            return;
         }
-        state.chats.insert(
-            chat_id.to_owned(),
-            Chat {
-                session: session.to_owned(),
-                slot,
-                capture: ChatProgress::default(),
-            },
-        );
+        let snapshot = snapshot();
+        if let Some(delta) = delta {
+            for changed in &delta.rows {
+                state.rebind_workspace(snapshot.as_deref(), &changed.workspace_uid);
+            }
+            for workspace in &delta.removed {
+                state.rebind_workspace(snapshot.as_deref(), workspace);
+            }
+        } else {
+            let workspaces: Vec<_> = state.admitted_by_workspace.keys().cloned().collect();
+            for workspace in workspaces {
+                state.rebind_workspace(snapshot.as_deref(), &workspace);
+            }
+        }
     }
 
     pub(super) fn chat(&self, chat_id: &str, event: &HarnessEvent) {
@@ -435,11 +626,19 @@ impl Inbox {
         }
     }
 
-    pub(super) fn discard_chat(&self, chat_id: &str) {
+    pub(in crate::agentd) fn discard_chat(&self, chat_id: &str) {
         let mut state = self.state.write().unwrap();
-        let Some(Chat { session, slot, .. }) = state.chats.remove(chat_id) else {
+        let binding = state
+            .chats
+            .get(chat_id)
+            .map(|chat| (chat.session.clone(), chat.slot));
+        state.forget_admission(chat_id);
+        let Some((session, slot)) = binding else {
             return;
         };
+        if state.admitted_by_session.contains_key(&session) {
+            return;
+        }
         state.remove_session(&session, slot);
         let task = state.tasks.get_mut(&slot).expect("registered task");
         task.sessions.retain(|id| id != &session);
@@ -450,6 +649,15 @@ impl Inbox {
             state.drop_row(task);
         }
         self.arm(&mut state);
+    }
+
+    pub(in crate::agentd) fn forget_chat(&self, chat_id: &str) {
+        self.state.write().unwrap().forget_admission(chat_id);
+    }
+
+    #[cfg(test)]
+    pub(in crate::agentd) fn test_chat_is_admitted(&self, chat_id: &str) -> bool {
+        self.state.read().unwrap().admitted.contains_key(chat_id)
     }
 
     fn record(&self, session: &str, update: impl FnOnce(&mut Task) -> bool) {
@@ -686,7 +894,14 @@ pub(in crate::agentd) mod tests {
         assert_eq!(inbox.state.read().unwrap().deadline, None);
         let revision = store.revision();
         let bytes = std::fs::read(store.path()).unwrap();
-        inbox.admit_chat("chat-b", "session-b");
+        inbox.admit_chat(
+            "chat-b",
+            "session-b",
+            #[cfg(target_os = "macos")]
+            None,
+            #[cfg(target_os = "macos")]
+            None,
+        );
         inbox.chat(
             "chat-b",
             &HarnessEvent::TextDelta(" Fixture reply \n".into()),
@@ -757,7 +972,14 @@ pub(in crate::agentd) mod tests {
             slow.try_recv(),
             Err(broadcast::error::TryRecvError::Lagged(_))
         ));
-        inbox.admit_chat("chat-a", "session-a");
+        inbox.admit_chat(
+            "chat-a",
+            "session-a",
+            #[cfg(target_os = "macos")]
+            None,
+            #[cfg(target_os = "macos")]
+            None,
+        );
         inbox.discard_chat("chat-a");
         let (reset, mut next) = inbox.subscribe();
         assert!(reset.replace && reset.rows.is_empty());
