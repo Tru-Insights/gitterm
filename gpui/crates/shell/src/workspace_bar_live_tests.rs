@@ -218,7 +218,7 @@ fn workspace_bar_live_hide_show_saves_iced_collapsed_group(cx: &mut TestAppConte
         shell.read_with(cx, |shell, cx| {
             let input = shell.bar_input(cx);
             assert_eq!(input.repos_on_bar, checked);
-            assert_eq!(input.workspace_actions(true)[3].0, expected_label);
+            assert_eq!(input.workspace_actions(true)[4].0, expected_label);
         });
         menu_action(&shell, &expected_label, cx);
         let mut expected = before.clone();

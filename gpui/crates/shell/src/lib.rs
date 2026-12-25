@@ -4154,7 +4154,6 @@ impl Shell {
                 _ = weak.update(cx, |shell, cx| {
                     use workspace_bar::Outcome as O;
                     match outcome {
-                        O::NewWork => shell.open_recent_work_sheet(window, cx),
                         O::OpenSettings(id) => shell.open_settings_sheet(id, window, cx),
                         O::OpenReady => shell.open_ready_list(window, cx),
                         O::OpenParked => shell.open_parked_list(window, cx),

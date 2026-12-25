@@ -56,14 +56,9 @@ impl NewWorkSheet {
         self.error = None;
     }
 
-    /// The Recent row: up to [`NEW_WORK_RECENT_REPOS`] of `recent` not
-    /// picked yet.
-    pub fn recent_shortcuts(&self) -> Vec<&PathBuf> {
-        self.recent
-            .iter()
-            .filter(|dir| !self.repos.contains(dir))
-            .take(NEW_WORK_RECENT_REPOS)
-            .collect()
+    /// The same recent repos stay available as toggles after they are picked.
+    pub fn recent_shortcuts(&self) -> &[PathBuf] {
+        &self.recent[..self.recent.len().min(NEW_WORK_RECENT_REPOS)]
     }
 }
 
@@ -125,16 +120,28 @@ pub fn existing_work_matches<'a>(work: &'a [ExistingWork], name: &str) -> Vec<&'
 /// Whether some existing work is called `name` (ignoring case and extra
 /// spaces): Create then makes another, with a numbered folder.
 pub fn existing_work_named(work: &[ExistingWork], name: &str) -> bool {
-    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    !name.is_empty()
-        && work.iter().any(|item| {
-            item.name
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase()
-                == name.to_lowercase()
-        })
+    let matches = WorkNameMatch::new(name);
+    work.iter().any(|item| matches.matches(&item.name))
+}
+
+/// The normalized exact-name match used to offer existing work before creation.
+pub struct WorkNameMatch(String);
+
+impl WorkNameMatch {
+    pub fn new(name: &str) -> Self {
+        Self(normalized_work_name(name))
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        !self.0.is_empty() && normalized_work_name(name) == self.0
+    }
+}
+
+fn normalized_work_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// The repos among `candidates` (most recently used first) the New
