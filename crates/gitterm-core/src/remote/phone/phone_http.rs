@@ -1006,6 +1006,14 @@ pub fn chats_listing_from_index(
     running: Vec<super::claude_chats::ChatInfo>,
     index: &[crate::chats::ChatIndexEntry],
 ) -> (Vec<Value>, Vec<Value>) {
+    chats_listing_with_repo(running, index, repo_name_for)
+}
+
+pub(super) fn chats_listing_with_repo(
+    running: Vec<super::claude_chats::ChatInfo>,
+    index: &[crate::chats::ChatIndexEntry],
+    repo_name: impl Fn(&std::path::Path) -> String,
+) -> (Vec<Value>, Vec<Value>) {
     let by_session = |session: &str| index.iter().find(|entry| entry.id == session);
     let mut running_rows: Vec<(u64, Value)> = running
         .into_iter()
@@ -1014,7 +1022,7 @@ pub fn chats_listing_from_index(
             let entry = session.and_then(by_session);
             let repo = match entry {
                 Some(entry) => entry.group_name(),
-                None => repo_name_for(std::path::Path::new(&chat.cwd)),
+                None => repo_name(std::path::Path::new(&chat.cwd)),
             };
             let row = json!({
                 "backend": if chat.is_acp { "acp" } else { "claude" },

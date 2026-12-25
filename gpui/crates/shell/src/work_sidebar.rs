@@ -2331,9 +2331,11 @@ impl WorkSidebar {
         if self.confirm.as_ref().is_some_and(|c| c.running) {
             return;
         }
-        self.sync_live_prs(cx);
+        if self.sync_live_prs(cx) {
+            cx.notify();
+        }
+        // The offline row already says why; a notice would outlive the outage.
         if self.prs_offline {
-            self.notice(PR_STALE.into(), cx);
             return;
         }
         self.live_guard = cx.try_global::<crate::pr_live::LivePrs>().map(|_| {

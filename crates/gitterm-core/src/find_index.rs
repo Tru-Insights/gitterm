@@ -10,7 +10,43 @@ use std::{
 pub struct IndexSnapshot {
     pub generation: u64,
     pub entries: Arc<Vec<ChatIndexEntry>>,
+    claude: Arc<HashMap<String, usize>>,
+    checkout_roots: Arc<HashMap<PathBuf, PathBuf>>,
+    checkout_revision: u64,
 }
+impl IndexSnapshot {
+    fn new(generation: u64, entries: Vec<ChatIndexEntry>, index: &LocalIndex) -> Self {
+        let mut claude = HashMap::new();
+        let mut checkout_roots = HashMap::new();
+        // Newest first, including when multiple transcripts share an ID.
+        for (position, entry) in entries.iter().enumerate() {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                checkout_roots.entry(entry.cwd.clone())
+            {
+                slot.insert(index.checkout_path(&entry.cwd).to_owned());
+            }
+            if entry.backend == ChatBackend::Claude {
+                claude.entry(entry.id.clone()).or_insert(position);
+            }
+        }
+        Self {
+            generation,
+            entries: Arc::new(entries),
+            claude: Arc::new(claude),
+            checkout_roots: Arc::new(checkout_roots),
+            checkout_revision: index.checkout_revision(),
+        }
+    }
+
+    pub fn checkout_root<'a>(&'a self, cwd: &'a Path) -> &'a Path {
+        self.checkout_roots.get(cwd).map_or(cwd, PathBuf::as_path)
+    }
+
+    pub fn claude_entry(&self, id: &str) -> Option<&ChatIndexEntry> {
+        self.claude.get(id).map(|&position| &self.entries[position])
+    }
+}
+
 #[derive(Default)]
 struct State {
     index: Option<LocalIndex>,
@@ -21,7 +57,6 @@ struct State {
     requests: u64,
     clear_roots: bool,
     snapshot: IndexSnapshot,
-    paths: HashMap<String, PathBuf>,
     gate: super::watch::Gate,
     stopped: bool,
     background_consumers: usize,
@@ -51,14 +86,20 @@ impl SharedLocalIndex {
             .expect("Invalidate local index: lock poisoned")
             .clear_roots = true;
     }
-    /// No filesystem walk; only use after the caller checks current authority.
-    pub fn claude_session_path(&self, session: &str) -> Option<PathBuf> {
+    /// Read the last publication without triggering or waiting for a walk.
+    pub fn snapshot(&self) -> IndexSnapshot {
         self.state
             .lock()
-            .expect("Read session path: lock poisoned")
-            .paths
-            .get(session)
-            .cloned()
+            .expect("Read local index: lock poisoned")
+            .snapshot
+            .clone()
+    }
+
+    /// No filesystem walk; only use after the caller checks current authority.
+    pub fn claude_session_path(&self, session: &str) -> Option<PathBuf> {
+        self.snapshot()
+            .claude_entry(session)
+            .map(|entry| entry.path.clone())
     }
     pub fn refresh(&self) -> Result<IndexSnapshot, String> {
         self.refresh_impl(
@@ -251,11 +292,18 @@ impl SharedLocalIndex {
         if std::mem::take(&mut state.clear_roots) {
             index.clear_repo_roots();
         }
+        let prior = state.snapshot.clone();
         drop(state);
         // Wake all waiters even on a worker panic, so they can retry instead of
         // waiting forever. Never publish an empty substitute for a failed walk.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            walk(&mut index, &self.home)
+            let entries = walk(&mut index, &self.home)?;
+            Ok::<_, String>(
+                (prior.generation == 0
+                    || prior.checkout_revision != index.checkout_revision()
+                    || *prior.entries != entries)
+                    .then(|| IndexSnapshot::new(prior.generation + 1, entries, &index)),
+            )
         }));
         let mut state = self
             .state
@@ -266,23 +314,10 @@ impl SharedLocalIndex {
         state.index = Some(index);
         state.running = false;
         match result {
-            Ok(Ok(entries)) if !state.stopped => {
-                if state.snapshot.generation == 0 || *state.snapshot.entries != entries {
-                    let mut paths = HashMap::new();
-                    // The index is newest first. Duplicate IDs choose that same file.
-                    for entry in &entries {
-                        if entry.backend == ChatBackend::Claude {
-                            paths
-                                .entry(entry.id.clone())
-                                .or_insert_with(|| entry.path.clone());
-                        }
-                    }
-                    state.paths = paths;
+            Ok(Ok(next)) if !state.stopped => {
+                if let Some(next) = next {
                     self.inputs.index_published();
-                    state.snapshot = IndexSnapshot {
-                        generation: state.snapshot.generation + 1,
-                        entries: Arc::new(entries),
-                    };
+                    state.snapshot = next;
                 }
                 state.completed = pass;
                 state.gate.complete(token);
@@ -329,8 +364,8 @@ impl SharedLocalIndex {
     pub(crate) fn age_for_test(&self, age: std::time::Duration) {
         self.state.lock().unwrap().gate.age_for_test(age);
     }
-    #[cfg(test)]
-    pub(crate) fn passes_started(&self) -> u64 {
+    /// Count actual walk starts, including an in-flight walk.
+    pub fn passes_started(&self) -> u64 {
         self.state.lock().unwrap().started
     }
     pub fn counts(&self) -> super::index::RefreshCounts {

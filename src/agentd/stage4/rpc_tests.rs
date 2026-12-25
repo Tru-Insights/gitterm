@@ -17,10 +17,10 @@ use crate::agentd::protocol::v6::device_presentation_server::DevicePresentation;
 use crate::agentd::protocol::v6::host_settings_server::HostSettings;
 use gitterm_core::remote::local_owner::{device_proof, DEVICE_METADATA};
 
-pub(super) struct Fixture {
-    pub(super) _dir: tempfile::TempDir,
-    pub(super) services: Arc<Stage4Services>,
-    pub(super) proofs: Vec<String>,
+pub(in crate::agentd) struct Fixture {
+    pub(in crate::agentd) _dir: tempfile::TempDir,
+    pub(in crate::agentd) services: Arc<Stage4Services>,
+    pub(in crate::agentd) proofs: Vec<String>,
 }
 
 async fn fixture() -> Fixture {
@@ -33,7 +33,7 @@ async fn fixture() -> Fixture {
 
 /// `settings` as the desktop `settings.json`; with `default_gpui`, an empty
 /// `gpui` directory beside the agent root is the agent's default GPUI root.
-pub(super) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture {
+pub(in crate::agentd) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture {
     fixture_with_document(
         settings,
         default_gpui,
@@ -42,7 +42,7 @@ pub(super) async fn fixture_with(settings: &[u8], default_gpui: bool) -> Fixture
     .await
 }
 
-pub(super) async fn fixture_with_document(
+pub(in crate::agentd) async fn fixture_with_document(
     settings: &[u8],
     default_gpui: bool,
     document: impl FnOnce(&std::path::Path) -> serde_json::Value,
@@ -128,7 +128,7 @@ async fn fixture_with_tasks(
     }
 }
 
-pub(super) fn request<T>(message: T, owner: bool, proof: Option<&str>) -> Request<T> {
+pub(in crate::agentd) fn request<T>(message: T, owner: bool, proof: Option<&str>) -> Request<T> {
     let mut request = Request::new(message);
     if owner {
         request.extensions_mut().insert(LocalOwnerConnection {

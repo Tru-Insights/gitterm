@@ -842,7 +842,8 @@ impl Shell {
                     shell
                         .usage_page
                         .update(cx, |page, cx| page.set_pin_offline(offline, cx));
-                } else if let Some(id) = shell.active_workspace(cx) {
+                }
+                if let Some(id) = shell.active_workspace(cx) {
                     let regions = &shell.workspace(id).store.regions;
                     if !regions.sidebar_collapsed {
                         match regions.sidebar_mode {

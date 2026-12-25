@@ -802,6 +802,95 @@ The notifier and title classifiers stay in core.
   recovery, sweep-row retention, and deleted-checkout teardown on the same
   feeds that exercise those behaviors.
 
+### 5.3 Slice 3 record (12-25)
+
+Slice 3 resumes on `f2f60e14b6e7f240e39f7ddfaf111ade361e4da9`. The Stage 4
+credential store and Stage 6 subsystem readiness prerequisite are both
+present on this base, which supersedes the slice 0 implementation gate
+for this slice.
+
+| Contract | Reference at `f2f60e14` |
+|---|---|
+| Single owner, background registration and permanent last release | `C/find_index.rs:63-143,348-355` |
+| Native epoch, five-second floor and 60-second recovery | `C/find_watch.rs:14-16,76-127`, `C/work/pr_watch.rs:633-649,678-709`, `A/pr_watch.rs:11-44,141-168` |
+| Joined facts and task links | `C/work/pr_watch.rs:1223-1305,2051-2065,2082-2113`, `A/server.rs:1138-1211` |
+| Phone listing, recent-history authority and running fallback | `C/remote/phone/agent_host.rs:601-657,673-738`, `C/remote/phone/phone_http.rs:950-1069,1246-1261` |
+| Existing ranking and overview request inputs | `S/find_sidebar.rs:656-834,4009-4098` |
+| Stage 4 credential writer and active store | `A/stage4/connection_credentials.rs:121-138`, `A/stage4/host.rs:297-309`, `A/state_handoff.rs:214-251` |
+| Stage 6 readiness transport | `proto/gitterm/agent/v6/agent.proto:87,786-791,897`, `A/server.rs:788-800,1475-1479`, `A/task_host.rs:1100-1187` |
+| Existing full-host listing | `A/server.rs:1729-1736,2894-2936` |
+
+- The PR discovery pass publishes the joined rows, task links and workspace
+  and checkout partitions. Query clones the publication handle and filters
+  on a blocking worker, checking cancellation every 1,000 candidates. A
+  query already in flight keeps its original rows. A new request carrying
+  an obsolete cursor gets `Aborted` with the current revision.
+- Watch coalesces one pending publication per stream. It sends scoped
+  changed IDs for a consecutive publication, and a reset when the client
+  skips a publication or changes agent epoch. Phone recents and non-running
+  history read the existing published index. Running history keeps the
+  transcript lookup fallback.
+- The Stage 4 Connections store writes `service:typesafe-ranking` with its
+  existing 0600 atomic writer. An inactive Connections store leaves the
+  ranking row at `key_missing`. Setting the key requires the active handoff
+  and a verified local-owner TLS channel. The relay forwards Query, Watch
+  and WatchOverview using the shared bearer. The ranking calls stay local
+  to the verified owner.
+- At 70 panes the index has the same registered owner and safety schedule.
+  An unchanged safety pass emits no publication. With zero subscribers
+  there are no Find requests, overview timers or watch delta calculations.
+  At an index publication, partition construction is proportional to the
+  rows and their scope memberships. Each page encodes up to 200 rows and a
+  host text query may inspect the full 10,000-row snapshot. A 10,000-event
+  chat adds no per-event Find work. Overview reads only requested
+  transcripts on blocking workers, reusing the previous Claude tail
+  offset within each visible stream.
+
+The isolated `find_bench_10000` fixture, with 100 samples per case, measured
+agent-side p95 of **0.155 ms** for an unfiltered 200-row page, **2.048 ms**
+for a full no-match filter, **2.252 ms** while updates were being published,
+and **0.084 µs** for taking the snapshot handle. These readings include
+blocking-worker dispatch for the page cases. The gate-machine and relay
+latency comparisons remain in slice 4.
+
+The slice tests ran with `TMPDIR` under the macOS `/tmp` symlink and
+exited 0:
+
+- `find_query_never_walks` checks zero walks across 100 queries with an
+  unpublished transcript on disk. `find_query_releases_mutex` pauses
+  filtering while an index update and path admission lookup finish.
+- `find_paged_large` reads 50 ordered pages, checks an in-flight snapshot
+  across publication and requires a typed stale-cursor error for the next
+  request. `find_query_cancelled_stops_filter` observes at most one
+  1,000-entry chunk after dropping the query.
+- `find_cursor_gap_reset` exercises skipped revisions and restart epochs.
+  `find_watch_changed_ids_only` checks host and scoped invalidations.
+  `find_missed_watch_event_recovered_by_safety_walk` and
+  `find_burst_coalesced` exercise one safety publication and one update for
+  100 transcript events through the existing gate.
+- `phone_listing_no_walk` returns the published recent row even when a
+  request-triggered walk would fail. `find_rank_owner_only` checks verified
+  TLS owner access and rejects shared and unproven callers.
+  `ranking_key_stored_redacted` checks the 0600 entry, idempotent retries,
+  the listing and file-read boundaries, and a fixture key supplied only
+  in a child launch environment. `ranking_key_missing_visible` checks
+  Handshake, WatchTasks and the typed Rank response.
+- `find_shared_transport_and_relay_keep_host_scope` reads a chat outside
+  the catalog and a requested overview through the relay, then verifies the
+  relay refuses a key write. `find_overview_refuses_transcript_symlinks_outside_home`
+  checks that a transcript link cannot escape the existing home boundary.
+
+The prerequisite checks `list_is_redacted` and
+`stage6_subsystem_bind_error_scoped` each exited 0. The known watcher
+flake `repeated_atomic_config_saves_never_restart_stream_or_dirty_unrelated_domains`
+also exited 0 when run alone. Root and GPUI formatting, Clippy with
+`-D warnings`, the fixture-agent build and both full suites exited 0.
+GPUI used this tree's rebuilt fixture agent. The isolated 71-pane budget
+exited 0 with 20 attention pulses, two base clock ticks and 22 raw spine
+renders over ten idle seconds. The two initial Repo timing failures and
+the Stage 6 transfer timeout passed in isolation and in the full root
+rerun.
+
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else

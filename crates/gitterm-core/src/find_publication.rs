@@ -1,0 +1,304 @@
+//! The Find projection of the existing PR discovery pass. The joined entries
+//! share their allocation with PR discovery. Reads take only an Arc.
+use crate::{
+    chat_facts::ChildLink, chats::ChatIndexEntry, find::IndexSnapshot,
+    remote::config::WorkspaceLocationConfig, workspace_config::WorkspaceConfig,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Scope {
+    Host,
+    Workspace(String),
+    Checkout(PathBuf),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Links {
+    pub workspace_uid: Option<String>,
+    pub session_uid: Option<String>,
+    pub task_ids: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Row {
+    pub id: String,
+    pub links: Links,
+    scopes: Vec<Scope>,
+}
+
+pub struct Change {
+    pub id: String,
+    scopes: Vec<Scope>,
+}
+
+impl Change {
+    pub fn in_scope(&self, scope: &Scope) -> bool {
+        *scope == Scope::Host || self.scopes.contains(scope)
+    }
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub seq: u64,
+    pub previous_seq: u64,
+    pub entries: Arc<Vec<ChatIndexEntry>>,
+    pub rows: Vec<Row>,
+    pub changes: Vec<Change>,
+    pub reset: bool,
+    pub transcript_home: PathBuf,
+    partitions: HashMap<Scope, Vec<usize>>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_session: HashMap<String, usize>,
+}
+
+impl Snapshot {
+    pub fn partition(&self, scope: &Scope) -> &[usize] {
+        self.partitions.get(scope).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&ChatIndexEntry> {
+        self.by_id
+            .get(id)
+            .map(|positions| &self.entries[positions[0]])
+    }
+
+    pub fn by_session(&self, uid: &str) -> Option<&ChatIndexEntry> {
+        self.by_session
+            .get(uid)
+            .map(|&position| &self.entries[position])
+    }
+}
+
+pub struct Publication {
+    pub epoch: String,
+    updates: watch::Sender<Arc<Snapshot>>,
+    reset_requested: AtomicBool,
+}
+
+impl Default for Publication {
+    fn default() -> Self {
+        Self {
+            epoch: uuid::Uuid::new_v4().to_string(),
+            updates: watch::channel(Arc::new(Snapshot::default())).0,
+            reset_requested: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Publication {
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.updates.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
+        self.updates.subscribe()
+    }
+
+    #[cfg(any(feature = "agent-host", test))]
+    pub(crate) fn reset_after_backfill(&self) {
+        self.reset_requested.store(true, Ordering::Release);
+    }
+
+    /// Called by the serialized discovery owner, after attaching facts.
+    pub(crate) fn publish(
+        &self,
+        entries: Arc<Vec<ChatIndexEntry>>,
+        index: &IndexSnapshot,
+        home: &Path,
+        workspaces: &[WorkspaceConfig],
+        links: &[ChildLink],
+        tasks: &[crate::tasks::TaskRecord],
+    ) {
+        let previous = self.snapshot();
+        let mut next = partition(entries, index, workspaces, links, tasks);
+        next.transcript_home = home.to_owned();
+        let reset = self.reset_requested.swap(false, Ordering::AcqRel);
+        if !reset
+            && previous.seq != 0
+            && previous.rows == next.rows
+            && previous.entries[..previous.rows.len()] == next.entries[..next.rows.len()]
+        {
+            return;
+        }
+        next.previous_seq = previous.seq;
+        next.seq = previous.seq + 1;
+        // A new subscriber that raced publication gets a reset, as does one
+        // that skipped an update. No delta work without a subscriber.
+        if !reset && self.updates.receiver_count() > 0 {
+            next.changes = changes(&previous, &next);
+        } else {
+            next.reset = true;
+        }
+        self.updates.send_replace(Arc::new(next));
+    }
+}
+
+fn partition(
+    entries: Arc<Vec<ChatIndexEntry>>,
+    index: &IndexSnapshot,
+    workspaces: &[WorkspaceConfig],
+    links: &[ChildLink],
+    records: &[crate::tasks::TaskRecord],
+) -> Snapshot {
+    let mut owners = HashMap::new();
+    let mut tabs = HashMap::new();
+    let mut folders: HashMap<PathBuf, Vec<&str>> = HashMap::new();
+    let mut tasks: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for w in workspaces {
+        if w.remote_session.is_some()
+            || !matches!(
+                w.location,
+                None | Some(WorkspaceLocationConfig::Local { .. })
+            )
+        {
+            continue;
+        }
+        let Some(uid) = w.workspace_uid.as_deref() else {
+            continue;
+        };
+        for id in &w.chats {
+            owners.entry(id.as_str()).or_insert(uid);
+        }
+        for tab in &w.tabs {
+            if let Some(id) = tab.chat_session_id.as_deref() {
+                tabs.entry(id).or_insert((uid, tab.session_uid.as_deref()));
+                if let Some(task) = tab.task_id.as_deref() {
+                    tasks.entry(id).or_default().insert(task);
+                }
+            }
+        }
+        for dir in std::iter::once(&w.dir).chain(&w.repos) {
+            let path = Path::new(dir);
+            folders.entry(path.to_owned()).or_default().push(uid);
+        }
+    }
+    for link in links {
+        if let Some(task) = link.child.task_id.as_deref() {
+            tasks
+                .entry(link.child.session_id.as_str())
+                .or_default()
+                .insert(task);
+            tasks.entry(link.parent.as_str()).or_default().insert(task);
+        }
+    }
+    let mut session_tasks: HashMap<_, BTreeSet<_>> = HashMap::new();
+    for task in records {
+        for conversation in task
+            .sessions
+            .iter()
+            .filter_map(|session| session.conversation.as_ref())
+        {
+            use crate::{chats::ChatBackend, tasks::HarnessConversationBackend as Backend};
+            let backend = match conversation.backend {
+                Backend::Claude => ChatBackend::Claude,
+                Backend::Codex => ChatBackend::Codex,
+                Backend::Pi => ChatBackend::Pi,
+            };
+            session_tasks
+                .entry((backend, conversation.session_id.as_str()))
+                .or_default()
+                .insert(task.task_id.as_str());
+        }
+    }
+    let indexed_count = index.entries.len();
+    let mut next = Snapshot::default();
+    next.partitions
+        .insert(Scope::Host, (0..indexed_count).collect());
+    for (position, entry) in entries[..indexed_count].iter().enumerate() {
+        let id = entry.id.as_str();
+        let tab = tabs.get(id).copied();
+        let owner = owners
+            .get(id)
+            .copied()
+            .or_else(|| tab.map(|(workspace, _)| workspace))
+            .or_else(|| owners.get(entry.root_id.as_deref()?).copied());
+        let mut workspace_ids = BTreeSet::new();
+        workspace_ids.extend(owner);
+        for dir in entry
+            .cwd
+            .ancestors()
+            .chain(entry.repo_root.iter().flat_map(|root| root.ancestors()))
+        {
+            if let Some(uids) = folders.get(dir) {
+                workspace_ids.extend(uids.iter().copied());
+            }
+        }
+        let task_ids: BTreeSet<_> = tasks
+            .get(id)
+            .into_iter()
+            .flatten()
+            .chain(
+                session_tasks
+                    .get(&(entry.backend, id))
+                    .into_iter()
+                    .flatten(),
+            )
+            .copied()
+            .collect();
+        let links = Links {
+            workspace_uid: owner
+                .or_else(|| workspace_ids.first().copied())
+                .map(str::to_owned),
+            session_uid: tab.and_then(|(_, session)| session).map(str::to_owned),
+            task_ids: task_ids.into_iter().map(str::to_owned).collect(),
+        };
+        let mut scopes: Vec<_> = workspace_ids
+            .into_iter()
+            .map(|uid| Scope::Workspace(uid.to_owned()))
+            .collect();
+        let checkout = index.checkout_root(&entry.cwd);
+        scopes.push(Scope::Checkout(checkout.to_owned()));
+        for scope in &scopes {
+            next.partitions
+                .entry(scope.clone())
+                .or_default()
+                .push(position);
+        }
+        let id = format!("{}:{}", entry.backend.label(), id);
+        next.by_id.entry(id.clone()).or_default().push(position);
+        if let Some(uid) = &links.session_uid {
+            next.by_session.entry(uid.clone()).or_insert(position);
+        }
+        next.rows.push(Row { id, links, scopes });
+    }
+    next.entries = entries;
+    next
+}
+
+fn changes(previous: &Snapshot, next: &Snapshot) -> Vec<Change> {
+    let mut changed = BTreeMap::<&str, Vec<Scope>>::new();
+    for (before, after) in [(previous, next), (next, previous)] {
+        for (id, positions) in &before.by_id {
+            let unchanged = after.by_id.get(id).is_some_and(|other| {
+                positions.len() == other.len()
+                    && positions.iter().zip(other).all(|(&a, &b)| {
+                        before.rows[a] == after.rows[b] && before.entries[a] == after.entries[b]
+                    })
+            });
+            if !unchanged {
+                let scopes = changed.entry(id).or_default();
+                for scope in positions.iter().flat_map(|&i| &before.rows[i].scopes) {
+                    if !scopes.contains(scope) {
+                        scopes.push(scope.clone());
+                    }
+                }
+            }
+        }
+    }
+    changed
+        .into_iter()
+        .map(|(id, scopes)| Change {
+            id: id.to_owned(),
+            scopes,
+        })
+        .collect()
+}

@@ -345,14 +345,14 @@ mod tests {
         };
         let mut snapshot = Snapshot::default();
         snapshot.facts_revision = 1;
-        snapshot.index = vec![
+        snapshot.index = Arc::new(vec![
             entry(ChatBackend::Claude, "TRU-150"),
             entry(ChatBackend::Codex, "TRU-151"),
-        ];
+        ]);
         stream.publish(&snapshot).unwrap();
         let initial = stream.pending(None, 20);
         snapshot.facts_revision += 1;
-        snapshot.index[1]
+        Arc::make_mut(&mut snapshot.index)[1]
             .facts
             .as_mut()
             .unwrap()

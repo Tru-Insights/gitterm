@@ -99,6 +99,20 @@ fn stage6_open_pr_confirmation_stays_visible_and_disables_submission(
         sidebar.rows().iter().any(|row| row.label == PR_STALE)
     }));
     assert!(commands.try_recv().is_err());
+
+    // Opening another panel while offline leaves nothing behind after recovery.
+    let before = sidebar.read_with(cx, |sidebar, _| sidebar.error.clone());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let key = sidebar.confirm.take().unwrap().key;
+        sidebar.open_confirm(
+            key,
+            gitterm_core::work::pr_actions::ActionKind::Approve,
+            window,
+            cx,
+        );
+        assert!(!sidebar.confirm_open());
+        assert_eq!(sidebar.error, before);
+    });
 }
 
 #[gpui::test]

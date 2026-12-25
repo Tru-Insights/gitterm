@@ -1737,3 +1737,115 @@ message RepoWorktreeReceipt {
   string request_id = 1;
   optional string task_id = 2;
 }
+
+// Stage 7, slice 3. Requires gitterm-stage7: v1.
+service Find {
+  rpc Query(FindQueryRequest) returns (FindQueryResponse);
+  rpc Watch(FindWatchRequest) returns (stream FindWatchEvent);
+  rpc WatchOverview(FindWatchOverviewRequest) returns (stream FindOverviewEvent);
+  rpc Rank(FindRankRequest) returns (FindRankResponse);
+  rpc SetRankingKey(FindSetRankingKeyRequest) returns (FindRankingState);
+}
+
+message FindScope {
+  oneof partition {
+    bool host = 1;
+    string workspace_uid = 2;
+    string checkout = 3;
+  }
+}
+
+message FindRevision {
+  string agent_epoch = 1;
+  uint64 seq = 2;
+}
+
+message FindCursor {
+  FindRevision revision = 1;
+  uint64 next_position = 2;
+}
+
+message FindEntry {
+  // Backend-qualified ID. Use this ID for invalidations and ranking.
+  string id = 1;
+  ChatEntry chat = 2;
+  optional string latest = 3;
+  optional string facts_json = 4;
+  optional string root_id = 5;
+  optional string workspace_uid = 6;
+  optional string session_uid = 7;
+  repeated string task_ids = 8;
+}
+
+message FindQueryRequest {
+  FindScope scope = 1;
+  string text = 2;
+  repeated string backends = 3;
+  uint32 page_size = 4;
+  FindCursor cursor = 5;
+  FindRevision revision = 6;
+}
+
+message FindQueryResponse {
+  FindRevision revision = 1;
+  repeated FindEntry entries = 2;
+  FindCursor next_cursor = 3;
+}
+
+message FindWatchRequest {
+  FindScope scope = 1;
+  FindRevision from = 2;
+}
+
+message FindWatchEvent {
+  FindRevision revision = 1;
+  repeated string changed_ids = 2;
+  bool reset = 3;
+}
+
+message FindWatchOverviewRequest {
+  repeated string session_uids = 1;
+}
+
+message FindOverviewEvent {
+  string session_uid = 1;
+  bool running = 2;
+  string state = 3;
+  optional string asked = 4;
+  optional string reply = 5;
+  uint32 todos_done = 6;
+  uint32 todos_total = 7;
+  uint32 files = 8;
+}
+
+message FindRankRequest {
+  string text = 1;
+  repeated string candidate_ids = 2;
+}
+
+enum FindRankingUnavailable {
+  FIND_RANKING_UNAVAILABLE_UNSPECIFIED = 0;
+  FIND_RANKING_UNAVAILABLE_KEY_MISSING = 1;
+  FIND_RANKING_UNAVAILABLE_REJECTED = 2;
+  FIND_RANKING_UNAVAILABLE_TIMEOUT = 3;
+  FIND_RANKING_UNAVAILABLE_ERROR = 4;
+}
+
+message FindRankResponse {
+  repeated string ordered_ids = 1;
+  FindRankingUnavailable ranking_unavailable = 2;
+  bool confident = 3;
+}
+
+message FindSetRankingKeyRequest {
+  string request_id = 1;
+  oneof operation {
+    string key = 2;
+    bool clear = 3;
+  }
+}
+
+message FindRankingState {
+  bool present = 1;
+  string state = 2;
+}

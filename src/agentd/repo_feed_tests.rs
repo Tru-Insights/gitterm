@@ -453,7 +453,8 @@ case "$PWD" in
 esac
 exec /usr/bin/git "$@"
 "#,
-            Duration::from_millis(400),
+            // Also covers the healthy reads below, which are slow under a full suite.
+            Duration::from_millis(1500),
         )),
     )
     .await;

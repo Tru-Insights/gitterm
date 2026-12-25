@@ -341,6 +341,8 @@ pub struct AgentTaskHost {
 }
 
 struct PrRuntime {
+    #[cfg(target_os = "macos")]
+    find: Arc<gitterm_core::find::publication::Publication>,
     cancel: tokio_util::sync::CancellationToken,
     job: tokio::task::JoinHandle<Result<(), String>>,
 }
@@ -392,6 +394,24 @@ impl AgentTaskHost {
             local,
             None,
             pr_home(),
+        )
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn start_find_fixture(
+        source: &Path,
+        root: &Path,
+        home: PathBuf,
+        local: &Arc<LocalHost>,
+    ) -> Result<Arc<Self>, TaskHostStartError> {
+        Self::start_with_roots(
+            source,
+            root,
+            (source, source),
+            Arc::new(SessionManager::default()),
+            local,
+            None,
+            Some(home),
         )
     }
 
@@ -930,12 +950,28 @@ impl AgentTaskHost {
         self.snapshots.borrow().subsystems.clone()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn find_source(
+        &self,
+    ) -> Option<(
+        Arc<gitterm_core::find::publication::Publication>,
+        tokio_util::sync::CancellationToken,
+    )> {
+        self.pr_runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|runtime| (runtime.find.clone(), runtime.cancel.clone()))
+    }
+
     fn prs(&self) -> Arc<gitterm_core::work::pr_watch::LivePrs> {
         self.prs.read().unwrap().clone()
     }
 
     fn launch_prs(&self, live: Arc<gitterm_core::work::pr_watch::LivePrs>, settings_root: PathBuf) {
         let cancel = self.stopped.child_token();
+        #[cfg(target_os = "macos")]
+        let find = live.find_publication();
         let job = tokio::spawn(super::pr_watch::run(
             live,
             self.local.clone(),
@@ -944,7 +980,12 @@ impl AgentTaskHost {
             settings_root,
             self.prs_stream.clone(),
         ));
-        *self.pr_runtime.lock().unwrap() = Some(PrRuntime { cancel, job });
+        *self.pr_runtime.lock().unwrap() = Some(PrRuntime {
+            #[cfg(target_os = "macos")]
+            find,
+            cancel,
+            job,
+        });
     }
 
     pub(super) fn browser_connection(
@@ -1101,6 +1142,7 @@ impl AgentTaskHost {
         &self,
         pr_deltas: bool,
         mut phone: watch::Receiver<SubsystemStatus>,
+        mut ranking: Option<watch::Receiver<SubsystemStatus>>,
     ) -> tokio_stream::wrappers::ReceiverStream<Result<WatchTasksEvent, Status>> {
         let mut legacy = (!pr_deltas).then(|| {
             let receiver = self.legacy_prs.subscribe();
@@ -1125,6 +1167,9 @@ impl AgentTaskHost {
                     });
                     let mut readiness = event.subsystems.clone();
                     readiness.push(phone.borrow_and_update().clone());
+                    if let Some(ranking) = &mut ranking {
+                        readiness.push(ranking.borrow_and_update().clone());
+                    }
                     let legacy_json = legacy.as_mut().and_then(|receiver| {
                         let next = receiver.borrow_and_update();
                         let next = next.as_ref()?;
@@ -1174,6 +1219,9 @@ impl AgentTaskHost {
                     result = snapshots.changed() => if result.is_err() { break; },
                     result = async { legacy.as_mut().expect("legacy subscription").changed().await }, if legacy.is_some() => {
                         if result.is_err() { legacy = None; }
+                    },
+                    result = async { ranking.as_mut().expect("ranking subscription").changed().await }, if ranking.is_some() => {
+                        if result.is_err() { ranking = None; }
                     },
                     result = phone.changed(), if !phone_closed => {
                         phone_closed = result.is_err();
