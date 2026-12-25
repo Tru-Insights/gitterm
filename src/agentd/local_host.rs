@@ -498,16 +498,24 @@ impl LocalHost {
         *self.task_owner.write().unwrap() = Arc::downgrade(owner);
     }
 
+    // Only a local-owner admission can bind a registered chat to a task session.
+    fn admit_task_progress(&self, record: &Record) {
+        if record.phone_start.is_none() && !record.tools_rejected {
+            if let Some(owner) = self.task_owner.read().unwrap().upgrade() {
+                owner.admit_chat_progress(&record.chat_id, &record.start.session_uid);
+            }
+        }
+    }
+
     fn observe_task_progress(&self, chat_id: &str, event: &HarnessEvent) {
-        let Some(owner) = self.task_owner.read().unwrap().upgrade() else {
-            return;
-        };
-        let records = self.records.lock().unwrap();
-        if let Some(record) = records
-            .get(chat_id)
-            .filter(|record| record.phone_start.is_none() && !record.tools_rejected)
-        {
-            owner.observe_chat_progress(&record.start.session_uid, event);
+        if let Some(owner) = self.task_owner.read().unwrap().upgrade() {
+            owner.observe_chat_progress(chat_id, event);
+        }
+    }
+
+    fn discard_task_progress(&self, chat_id: &str) {
+        if let Some(owner) = self.task_owner.read().unwrap().upgrade() {
+            owner.discard_chat_progress(chat_id);
         }
     }
 
@@ -993,6 +1001,9 @@ impl LocalHost {
                 if let (Some(chat), Some(snapshots)) = (chats.get(&id), snapshots) {
                     chat.set_snapshots(snapshots);
                 }
+                if local {
+                    self.admit_registered_task_chat(&id);
+                }
                 return chats
                     .open_reserved(&id, after, true, launch)
                     .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
@@ -1093,6 +1104,9 @@ impl LocalHost {
         let attachment = chats
             .open_reserved(&id, after, false, false)
             .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))?;
+        if local {
+            self.admit_task_progress(&records[&id]);
+        }
         drop(records);
         drop(link);
         if launch {
@@ -1131,6 +1145,12 @@ impl LocalHost {
             chat.set_legacy_resume_reason(None);
         }
         Ok(())
+    }
+
+    pub(super) fn admit_registered_task_chat(&self, chat_id: &str) {
+        if let Some(record) = self.records.lock().unwrap().get(chat_id) {
+            self.admit_task_progress(record);
+        }
     }
 
     pub(super) fn durable_start(&self, chat_id: &str) -> Option<RemoteClaudeChatStart> {
@@ -1613,6 +1633,9 @@ impl LocalHost {
         } else {
             None
         };
+        if local && wake.is_none() && write_error.is_none() {
+            self.admit_task_progress(&records[&chat_id]);
+        }
         drop(records);
         drop(link);
         if let Some(error) = write_error {
@@ -1865,12 +1888,10 @@ impl LocalHost {
             // the next agent start launches the chat with tools again.
             record.start.gitterm_tools = false;
             record.tools_rejected = true;
+            self.discard_task_progress(&id);
         }
         drop(records);
         if without_tools {
-            if let Some(owner) = self.task_owner.read().unwrap().upgrade() {
-                owner.discard_chat_progress(uid);
-            }
             self.update_pr_recipient(uid, None);
         }
         if let Some(chat) = self.chats.upgrade().and_then(|chats| chats.get(&id)) {
@@ -1880,11 +1901,6 @@ impl LocalHost {
     }
 
     fn emit(&self, message: task_host_event::Message) {
-        if let task_host_event::Message::ChatClosed(chat) = &message {
-            if let Some(owner) = self.task_owner.read().unwrap().upgrade() {
-                owner.discard_chat_progress(&chat.session_uid);
-            }
-        }
         #[cfg(target_os = "macos")]
         if let (Some(attention), task_host_event::Message::ChatClosed(chat)) =
             (self.attention(), &message)
@@ -2480,6 +2496,7 @@ impl ChatEventWatcher for LocalHost {
             rows.insert(chat_id.into(), record);
             return Err(error);
         }
+        self.discard_task_progress(chat_id);
         drop(rows);
         self.emit(task_host_event::Message::ChatClosed(
             super::protocol::v6::ChatClosed {
@@ -4793,7 +4810,7 @@ mod tests {
             task_host::{progress::tests::fixture, AgentTaskHost},
         };
         use gitterm_core::{
-            chat::types::{ItemKind, RuntimeRequestKind},
+            chat::types::{ItemKind, RuntimeRequestKind, TurnStatus},
             tasks::TaskStore,
         };
         use tokio_stream::StreamExt;
@@ -4808,6 +4825,9 @@ mod tests {
         let path = lease.path().join("tasks.json");
         let mut store = TaskStore::load(&path).unwrap();
         fixture(&mut store, task_id, &chat_start.session_uid);
+        let mut remote_start = chat_start.clone();
+        remote_start.session_uid = "10000000-0000-4000-8000-000000000002".into();
+        fixture(&mut store, "fixture-remote-task", &remote_start.session_uid);
         drop(store);
         let owner = AgentTaskHost::start(
             desktop.path(),
@@ -4817,7 +4837,9 @@ mod tests {
         )
         .unwrap();
         chats.add_watcher(local.clone());
-        let _attachment = local.start(chat_start, None, true).unwrap();
+        // The RPC passes false for a remote principal, even for a validated tools start.
+        let remote = local.start(remote_start, None, false).unwrap();
+        let attachment = local.start(chat_start, None, true).unwrap();
         let (_phone, phone) = tokio::sync::watch::channel(SubsystemStatus::default());
         let options = WatchTasksRequest {
             pr_deltas: true,
@@ -4827,10 +4849,18 @@ mod tests {
         let initial = watch.next().await.unwrap().unwrap();
         assert!(initial.task_progress.unwrap().rows.is_empty());
         let bytes = std::fs::read(&path).unwrap();
+        remote
+            .chat
+            .ingest(&HarnessEvent::TextDelta("Remote text".into()));
+        remote
+            .chat
+            .ingest(&HarnessEvent::ThinkingDelta("Remote thinking".into()));
+
         let events = [
             (
                 HarnessEvent::ThinkingDelta("Thinking text".into()),
-                "Thinking",
+                Some("Thinking"),
+                None,
             ),
             (
                 HarnessEvent::ItemStarted {
@@ -4840,11 +4870,18 @@ mod tests {
                         input: json!({}),
                     },
                 },
-                "Running Bash",
+                Some("Running Bash"),
+                None,
             ),
             (
-                HarnessEvent::TextDelta("\n  Latest line  \n ignored".into()),
-                "Responding",
+                HarnessEvent::TextDelta("\n  Latest".into()),
+                Some("Responding"),
+                Some("Latest"),
+            ),
+            (
+                HarnessEvent::TextDelta(" line  \n ignored".into()),
+                Some("Responding"),
+                Some("Latest line"),
             ),
             (
                 HarnessEvent::RuntimeRequest {
@@ -4854,11 +4891,63 @@ mod tests {
                         questions: json!([]),
                     },
                 },
-                "Waiting for approval",
+                Some("Waiting for approval"),
+                Some("Latest line"),
+            ),
+            (
+                HarnessEvent::RuntimeRequestResolved {
+                    request_id: "request-1".into(),
+                },
+                None,
+                Some("Latest line"),
+            ),
+            (
+                HarnessEvent::TurnStarted {
+                    session_id: None,
+                    model: None,
+                },
+                None,
+                Some("Latest line"),
+            ),
+            (
+                HarnessEvent::TextDelta("New reply".into()),
+                Some("Responding"),
+                Some("New reply"),
+            ),
+            (
+                HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Completed,
+                    usage: json!({}),
+                    cost_usd: None,
+                    rate_limit: None,
+                },
+                None,
+                Some("New reply"),
             ),
         ];
-        for (input, phase) in events {
-            event(&state, input);
+        for (input, phase, line) in events {
+            match input {
+                HarnessEvent::TextDelta(_) => {
+                    std::thread::scope(|scope| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let records = local.records.lock().unwrap();
+                        let chat = &attachment.chat;
+                        scope.spawn(move || {
+                            chat.ingest(&input);
+                            let _ = tx.send(());
+                        });
+                        let read = rx.recv_timeout(Duration::from_secs(2));
+                        drop(records);
+                        read.expect("task text delta waited for the registry lock");
+                    });
+                }
+                HarnessEvent::TurnStarted { .. } => {
+                    attachment.chat.ingest(&input);
+                    // Resetting message assembly doesn't change the visible row.
+                    continue;
+                }
+                _ => event(&state, input),
+            }
             let row = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let batch = watch.next().await.unwrap().unwrap();
@@ -4866,6 +4955,11 @@ mod tests {
                         assert_eq!(batch.revision, 0);
                         assert_eq!(batch.store_revision, 0);
                         assert!(batch.store_path.is_empty() && batch.workers.is_empty());
+                        assert_eq!(
+                            progress.rows.len(),
+                            1,
+                            "remote chat must not publish task progress"
+                        );
                         break progress.rows.into_iter().next().unwrap();
                     }
                 }
@@ -4873,15 +4967,13 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(row.task_id, task_id);
-            assert_eq!(row.phase.as_deref(), Some(phase));
+            assert_eq!(row.phase.as_deref(), phase);
+            assert_eq!(row.line.as_deref(), line);
             assert!(row
                 .last_activity_at
                 .as_ref()
                 .unwrap()
                 .ends_with(":00+00:00"));
-            if matches!(phase, "Responding" | "Waiting for approval") {
-                assert_eq!(row.line.as_deref(), Some("Latest line"));
-            }
         }
         assert_eq!(bytes, std::fs::read(&path).unwrap());
         let mut reconnected = owner.watch(options, phone, None);
@@ -4894,10 +4986,8 @@ mod tests {
             .unwrap();
         assert!(replay.replace);
         assert_eq!(replay.rows.len(), 1);
-        assert_eq!(
-            replay.rows[0].phase.as_deref(),
-            Some("Waiting for approval")
-        );
+        assert_eq!(replay.rows[0].phase, None);
+        assert_eq!(replay.rows[0].line.as_deref(), Some("New reply"));
         owner.shutdown().await.unwrap();
     }
 

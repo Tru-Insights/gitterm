@@ -270,6 +270,9 @@ impl LocalHost {
                 eprintln!("[ACP] prune closed registry entries: {error}");
             }
         }
+        if changed {
+            self.discard_task_progress(chat_id);
+        }
         drop(records);
         if !changed {
             return Ok(());
@@ -355,6 +358,7 @@ impl LocalHost {
                     ));
                 }
                 if let Some(chat) = chats.get(&id) {
+                    self.admit_task_progress(record);
                     drop(records);
                     drop(link);
                     return chat
@@ -616,6 +620,7 @@ impl LocalHost {
                 return Err(Status::failed_precondition(error));
             }
         };
+        self.admit_task_progress(&records[&id]);
         drop(records);
         drop(link);
         self.registered(&id);

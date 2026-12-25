@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use gitterm_core::{
     chat::types::HarnessEvent,
     tasks::{
-        progress::{observe_chat, terminal_line},
+        progress::{terminal_line, ChatProgress},
         ExecutorTarget, TaskLifecycle, TaskProgress, TaskRecord, TaskStore,
     },
 };
@@ -25,17 +25,21 @@ const INTERVAL: Duration = Duration::from_secs(5);
 const BUFFERED_BATCHES: usize = 16;
 
 pub(in crate::agentd) struct Inbox {
-    state: Mutex<State>,
+    state: RwLock<State>,
     ready: Notify,
+    #[cfg(target_os = "macos")]
+    runtime: tokio::runtime::Handle,
     updates: broadcast::Sender<Arc<TaskProgressUpdate>>,
     #[cfg(target_os = "macos")]
     feeds: std::sync::OnceLock<std::sync::Weak<crate::agentd::repo_feed::checkout::Feeds>>,
 }
 
-impl Default for Inbox {
-    fn default() -> Self {
+impl Inbox {
+    pub(in crate::agentd) fn new() -> Self {
         Self {
-            state: Mutex::default(),
+            state: RwLock::default(),
+            #[cfg(target_os = "macos")]
+            runtime: tokio::runtime::Handle::current(),
             ready: Notify::new(),
             updates: broadcast::channel(BUFFERED_BATCHES).0,
             #[cfg(target_os = "macos")]
@@ -46,7 +50,8 @@ impl Default for Inbox {
 
 #[derive(Default)]
 struct State {
-    sessions: HashMap<String, usize>,
+    sessions: HashMap<String, Session>,
+    chats: HashMap<String, Chat>,
     #[cfg(target_os = "macos")]
     checkouts: HashMap<PathBuf, Vec<usize>>,
     tasks: HashMap<usize, Task>,
@@ -54,6 +59,17 @@ struct State {
     published: HashMap<String, TaskProgressRow>,
     removed: BTreeSet<String>,
     deadline: Option<Instant>,
+}
+
+struct Session {
+    slot: usize,
+    chat_id: Option<String>,
+}
+
+struct Chat {
+    session: String,
+    slot: usize,
+    capture: ChatProgress,
 }
 
 struct Task {
@@ -66,8 +82,7 @@ struct Task {
     saved_checkout: Option<PathBuf>,
     progress: TaskProgress,
     activity_minute: Option<i64>,
-    counts: (u32, u32),
-    observed_counts: bool,
+    counts: Option<(u32, u32)>,
     queued: Option<usize>,
 }
 
@@ -89,8 +104,7 @@ impl Task {
             saved_checkout: None,
             activity_minute,
             progress,
-            counts: (record.changes.changed, record.changes.staged),
-            observed_counts: false,
+            counts: None,
             queued: None,
         }
     }
@@ -110,13 +124,12 @@ impl Task {
     }
 
     #[cfg(target_os = "macos")]
-    fn observe_counts(&mut self, status: [usize; 3]) -> bool {
-        let next = gitterm_core::tasks::progress::counts(status);
+    fn observe_counts(&mut self, status: Option<[usize; 3]>) -> bool {
+        let next = status.map(gitterm_core::tasks::progress::counts);
         if self.counts == next {
             return false;
         }
         self.counts = next;
-        self.observed_counts = true;
         true
     }
 
@@ -133,13 +146,45 @@ impl Task {
             phase: self.progress.phase.clone(),
             line: self.progress.last_update_line.clone(),
             last_activity_at: self.progress.last_activity_at.clone(),
-            changed: self.observed_counts.then_some(self.counts.0),
-            staged: self.observed_counts.then_some(self.counts.1),
+            changed: self.counts.map(|counts| counts.0),
+            staged: self.counts.map(|counts| counts.1),
         }
     }
 }
 
 impl State {
+    fn remove_session(&mut self, session: &str, slot: usize) {
+        if self
+            .sessions
+            .get(session)
+            .is_some_and(|entry| entry.slot == slot)
+        {
+            if let Some(chat_id) = self
+                .sessions
+                .remove(session)
+                .and_then(|entry| entry.chat_id)
+            {
+                self.chats.remove(&chat_id);
+            }
+        }
+    }
+
+    fn register_session(&mut self, session: &str, slot: usize) {
+        if let Some(entry) = self.sessions.get(session) {
+            if entry.slot == slot {
+                return;
+            }
+            self.remove_session(session, entry.slot);
+        }
+        self.sessions.insert(
+            session.to_owned(),
+            Session {
+                slot,
+                chat_id: None,
+            },
+        );
+    }
+
     #[cfg(target_os = "macos")]
     fn unregister_checkout(&mut self, index: usize, path: Option<&Path>) {
         if let Some(path) = path {
@@ -180,18 +225,18 @@ impl Inbox {
     ) {
         #[cfg(target_os = "macos")]
         let mut resolve = Vec::new();
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.write().unwrap();
         for index in changed {
             let old = state.tasks.remove(&index);
+            #[cfg(target_os = "macos")]
             if let Some(old) = &old {
-                for session in &old.sessions {
-                    state.sessions.remove(session);
-                }
-                #[cfg(target_os = "macos")]
                 state.unregister_checkout(index, old.checkout.as_deref());
             }
             let Some(record) = store.tasks().get(index) else {
                 if let Some(old) = old {
+                    for session in &old.sessions {
+                        state.remove_session(session, index);
+                    }
                     state.drop_row(old);
                 }
                 continue;
@@ -205,6 +250,9 @@ impl Inbox {
             });
             let Some(attempt) = attempt else {
                 if let Some(old) = old {
+                    for session in &old.sessions {
+                        state.remove_session(session, index);
+                    }
                     state.drop_row(old);
                 }
                 continue;
@@ -220,9 +268,6 @@ impl Inbox {
                 })
                 .map(|session| session.task_session_id.clone())
                 .collect();
-            for session in &sessions {
-                state.sessions.insert(session.clone(), index);
-            }
             #[allow(unused_mut)]
             let mut task = match old {
                 Some(mut old)
@@ -230,16 +275,30 @@ impl Inbox {
                         && old.attempt == *attempt
                         && (old.sessions.is_empty() || !sessions.is_empty()) =>
                 {
+                    if old.sessions != sessions {
+                        let retained: std::collections::HashSet<_> = sessions.iter().collect();
+                        for session in &old.sessions {
+                            if !retained.contains(session) {
+                                state.remove_session(session, index);
+                            }
+                        }
+                    }
                     old.sessions = sessions;
                     old
                 }
                 old => {
                     if let Some(old) = old {
+                        for session in &old.sessions {
+                            state.remove_session(session, index);
+                        }
                         state.drop_row(old);
                     }
                     Task::new(record, attempt.clone(), sessions)
                 }
             };
+            for session in &task.sessions {
+                state.register_session(session, index);
+            }
             #[cfg(target_os = "macos")]
             {
                 use gitterm_core::tasks::TaskWorktreeState;
@@ -249,21 +308,19 @@ impl Inbox {
                 if task.saved_checkout.as_ref() != path {
                     task.saved_checkout = path.cloned();
                     task.checkout = path.cloned();
-                    task.counts = (record.changes.changed, record.changes.staged);
-                    if std::mem::take(&mut task.observed_counts) {
-                        task.queue(index, &mut state.dirty);
-                    }
                     if let Some(path) = &task.checkout {
                         resolve.push((index, path.clone()));
                     }
                 }
                 if let Some(path) = &task.checkout {
                     state.checkouts.entry(path.clone()).or_default().push(index);
-                    if let Some(status) = self.existing_counts(path) {
-                        if task.observe_counts(status) {
-                            task.queue(index, &mut state.dirty);
-                        }
-                    }
+                }
+                if task.observe_counts(
+                    task.checkout
+                        .as_deref()
+                        .and_then(|path| self.existing_counts(path)),
+                ) {
+                    task.queue(index, &mut state.dirty);
                 }
             }
             state.tasks.insert(index, task);
@@ -277,7 +334,7 @@ impl Inbox {
             let inbox = Arc::downgrade(self);
             // A saved worktree may use a symlink spelling. Resolve it once when
             // registered so it can match the canonical checkout of a Repo feed.
-            tokio::task::spawn_blocking(move || {
+            self.runtime.spawn_blocking(move || {
                 for (slot, saved) in resolve {
                     if let Ok(root) = saved.canonicalize() {
                         if root != saved {
@@ -297,7 +354,7 @@ impl Inbox {
 
     #[cfg(target_os = "macos")]
     fn resolved_checkout(&self, slot: usize, saved: &Path, root: PathBuf) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.write().unwrap();
         if !state
             .tasks
             .get(&slot)
@@ -311,17 +368,55 @@ impl Inbox {
         let State { tasks, dirty, .. } = &mut *state;
         let task = tasks.get_mut(&slot).expect("registered checkout");
         task.checkout = Some(root);
-        if counts.is_some_and(|status| task.observe_counts(status)) {
+        if task.observe_counts(counts) {
             task.queue(slot, dirty);
             self.arm(&mut state);
         }
     }
 
-    pub(in crate::agentd) fn chat(&self, session: &str, event: &HarnessEvent) {
-        self.record(session, |task| {
-            let activity = task.activity(Utc::now());
-            observe_chat(&mut task.progress, event) || activity
-        });
+    pub(super) fn admit_chat(&self, chat_id: &str, session: &str) {
+        let mut state = self.state.write().unwrap();
+        let Some(entry) = state.sessions.get_mut(session) else {
+            return;
+        };
+        if entry.chat_id.as_deref() == Some(chat_id) {
+            return;
+        }
+        let slot = entry.slot;
+        if let Some(previous) = entry.chat_id.replace(chat_id.to_owned()) {
+            state.chats.remove(&previous);
+        }
+        state.chats.insert(
+            chat_id.to_owned(),
+            Chat {
+                session: session.to_owned(),
+                slot,
+                capture: ChatProgress::default(),
+            },
+        );
+    }
+
+    pub(super) fn chat(&self, chat_id: &str, event: &HarnessEvent) {
+        // Most chat events have no task. They only need a shared lookup in memory.
+        if !self.state.read().unwrap().chats.contains_key(chat_id) {
+            return;
+        }
+        let mut state = self.state.write().unwrap();
+        let State {
+            chats,
+            tasks,
+            dirty,
+            ..
+        } = &mut *state;
+        let Some(chat) = chats.get_mut(chat_id) else {
+            return;
+        };
+        let task = tasks.get_mut(&chat.slot).expect("registered task chat");
+        let activity = task.activity(Utc::now());
+        if chat.capture.observe(&mut task.progress, event) || activity {
+            task.queue(chat.slot, dirty);
+            self.arm(&mut state);
+        }
     }
 
     pub(in crate::agentd) fn output(&self, session: &str) {
@@ -340,13 +435,14 @@ impl Inbox {
         }
     }
 
-    pub(super) fn discard(&self, session: &str) {
-        let mut state = self.state.lock().unwrap();
-        let Some(slot) = state.sessions.remove(session) else {
+    pub(super) fn discard_chat(&self, chat_id: &str) {
+        let mut state = self.state.write().unwrap();
+        let Some(Chat { session, slot, .. }) = state.chats.remove(chat_id) else {
             return;
         };
+        state.remove_session(&session, slot);
         let task = state.tasks.get_mut(&slot).expect("registered task");
-        task.sessions.retain(|id| id != session);
+        task.sessions.retain(|id| id != &session);
         if task.sessions.is_empty() {
             let task = state.tasks.remove(&slot).expect("registered task");
             #[cfg(target_os = "macos")]
@@ -357,10 +453,11 @@ impl Inbox {
     }
 
     fn record(&self, session: &str, update: impl FnOnce(&mut Task) -> bool) {
-        let mut state = self.state.lock().unwrap();
-        let Some(&slot) = state.sessions.get(session) else {
+        let mut state = self.state.write().unwrap();
+        let Some(Session { slot, .. }) = state.sessions.get(session) else {
             return;
         };
+        let slot = *slot;
         let State { tasks, dirty, .. } = &mut *state;
         let task = tasks.get_mut(&slot).expect("registered task");
         if update(task) {
@@ -376,25 +473,23 @@ impl Inbox {
     ) {
         let _ = self.feeds.set(Arc::downgrade(feeds));
         feeds.install_progress(self);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.write().unwrap();
         let State { tasks, dirty, .. } = &mut *state;
         for (index, task) in tasks {
-            if let Some(status) = task
+            let counts = task
                 .checkout
                 .as_deref()
-                .and_then(|path| feeds.progress_counts(path))
-            {
-                if task.observe_counts(status) {
-                    task.queue(*index, dirty);
-                }
+                .and_then(|path| feeds.progress_counts(path));
+            if task.observe_counts(counts) {
+                task.queue(*index, dirty);
             }
         }
         self.arm(&mut state);
     }
 
     #[cfg(target_os = "macos")]
-    pub(in crate::agentd) fn repo_status(&self, path: &Path, status: [usize; 3]) {
-        let mut state = self.state.lock().unwrap();
+    pub(in crate::agentd) fn repo_status_changed(&self, path: &Path) {
+        let mut state = self.state.write().unwrap();
         let State {
             checkouts,
             tasks,
@@ -402,14 +497,15 @@ impl Inbox {
             ..
         } = &mut *state;
         if let Some(slots) = checkouts.get(path) {
+            let counts = self.existing_counts(path);
             for slot in slots {
                 let task = tasks.get_mut(slot).expect("registered checkout");
-                if task.observe_counts(status) {
+                if task.observe_counts(counts) {
                     task.queue(*slot, dirty);
                 }
             }
+            self.arm(&mut state);
         }
-        self.arm(&mut state);
     }
 
     fn arm(&self, state: &mut State) {
@@ -425,7 +521,7 @@ impl Inbox {
 
     pub(super) async fn wait(&self) {
         loop {
-            let deadline = self.state.lock().unwrap().deadline;
+            let deadline = self.state.read().unwrap().deadline;
             if let Some(deadline) = deadline {
                 tokio::select! {
                     _ = self.ready.notified() => {}
@@ -438,7 +534,7 @@ impl Inbox {
     }
 
     pub(super) fn flush(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.write().unwrap();
         if state
             .deadline
             .is_none_or(|deadline| deadline > Instant::now())
@@ -477,7 +573,7 @@ impl Inbox {
         TaskProgressUpdate,
         broadcast::Receiver<Arc<TaskProgressUpdate>>,
     ) {
-        let state = self.state.lock().unwrap();
+        let state = self.state.read().unwrap();
         (state.snapshot(), self.updates.subscribe())
     }
 }
@@ -583,19 +679,21 @@ pub(in crate::agentd) mod tests {
         let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
         fixture(&mut store, "fixture-a", "session-a");
         fixture(&mut store, "fixture-b", "session-b");
-        let inbox = Arc::new(Inbox::default());
+        let inbox = Arc::new(Inbox::new());
         inbox.task_commits(&store, [0, 1]);
         let (initial, mut updates) = inbox.subscribe();
         assert!(initial.replace && initial.rows.is_empty());
-        assert_eq!(inbox.state.lock().unwrap().deadline, None);
+        assert_eq!(inbox.state.read().unwrap().deadline, None);
         let revision = store.revision();
         let bytes = std::fs::read(store.path()).unwrap();
+        inbox.admit_chat("chat-b", "session-b");
+        inbox.chat(
+            "chat-b",
+            &HarnessEvent::TextDelta(" Fixture reply \n".into()),
+        );
         for _ in 0..100 {
             inbox.output("session-a");
-            inbox.chat(
-                "session-b",
-                &HarnessEvent::TextDelta(" Fixture reply ".into()),
-            );
+            inbox.chat("chat-b", &HarnessEvent::TextDelta("ignored".into()));
         }
         tokio::time::advance(Duration::from_secs(4)).await;
         inbox.flush();
@@ -618,10 +716,10 @@ pub(in crate::agentd) mod tests {
             .ends_with(":00+00:00"));
         assert_eq!(store.revision(), revision);
         assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
-        assert_eq!(inbox.state.lock().unwrap().deadline, None);
+        assert_eq!(inbox.state.read().unwrap().deadline, None);
         assert_eq!(inbox.subscribe().0.rows.len(), 2);
         inbox.title("session-b", "Fixture reply");
-        assert_eq!(inbox.state.lock().unwrap().deadline, None);
+        assert_eq!(inbox.state.read().unwrap().deadline, None);
 
         inbox.title("session-a", "Unpublished worker update");
         inbox.title("session-b", "Unpublished chat update");
@@ -629,7 +727,7 @@ pub(in crate::agentd) mod tests {
             .record_lifecycle_signal("fixture-a", TaskLifecycle::Completed, None, STAMP)
             .unwrap();
         inbox.task_commits(&store, [0]);
-        inbox.discard("session-b");
+        inbox.discard_chat("chat-b");
         inbox.output("session-b");
         assert!(inbox.subscribe().0.rows.is_empty());
         inbox.wait().await;
@@ -639,7 +737,7 @@ pub(in crate::agentd) mod tests {
         let mut removed = batch.removed_task_ids.clone();
         removed.sort();
         assert_eq!(removed, ["fixture-a", "fixture-b"]);
-        assert_eq!(inbox.state.lock().unwrap().deadline, None);
+        assert_eq!(inbox.state.read().unwrap().deadline, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -647,7 +745,7 @@ pub(in crate::agentd) mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
         fixture(&mut store, "fixture-a", "session-a");
-        let inbox = Arc::new(Inbox::default());
+        let inbox = Arc::new(Inbox::new());
         inbox.task_commits(&store, [0]);
         let (_, mut slow) = inbox.subscribe();
         for batch in 0..=BUFFERED_BATCHES {
@@ -659,7 +757,8 @@ pub(in crate::agentd) mod tests {
             slow.try_recv(),
             Err(broadcast::error::TryRecvError::Lagged(_))
         ));
-        inbox.discard("session-a");
+        inbox.admit_chat("chat-a", "session-a");
+        inbox.discard_chat("chat-a");
         let (reset, mut next) = inbox.subscribe();
         assert!(reset.replace && reset.rows.is_empty());
         inbox.wait().await;
@@ -720,7 +819,7 @@ pub(in crate::agentd) mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut store = TaskStore::load(root.path().join("tasks.json")).unwrap();
         fixture(&mut store, "fixture-a", "session-a");
-        let inbox = Arc::new(Inbox::default());
+        let inbox = Arc::new(Inbox::new());
         inbox.task_commits(&store, [0]);
         let (_, mut updates) = inbox.subscribe();
         let sessions = SessionManager::default();
@@ -765,8 +864,17 @@ pub(in crate::agentd) mod tests {
             .unwrap()
             .ends_with(":00+00:00"));
 
+        // Backdate the observation so any accidental resize activity queues a row.
+        inbox
+            .state
+            .write()
+            .unwrap()
+            .tasks
+            .get_mut(&0)
+            .unwrap()
+            .activity_minute = Some(Utc::now().timestamp().div_euclid(60) - 1);
         sessions.resize(&worker.session_id, 59, 19).unwrap();
-        assert_eq!(inbox.state.lock().unwrap().deadline, None);
+        assert_eq!(inbox.state.read().unwrap().deadline, None);
         sessions.write_input(&worker.session_id, b"end\n").unwrap();
         exits.recv().await.unwrap();
     }

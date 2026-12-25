@@ -229,16 +229,19 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
   results and checks for one failure log, zero receipt save errors, unchanged
   store bytes, and zero task-host notifications.
 - **Task overview observations.** The agent collects progress for active
-  local tasks from live chat events, the existing PTY title and output path,
-  and status from an already-running Repo feed. It sends changed rows in
+  local tasks from chats admitted for the task, the existing PTY title and
+  output path, and status from an already-running Repo feed. Chat deltas
+  bypass the durable registry lock. The Repo counts revert to saved values
+  when the feed ends or its last viewer leaves. The agent sends changed rows in
   at most one batch per five seconds, with no timer while idle. A new or
   lagged WatchTasks subscriber gets a replacement. Ten representative
   running tasks use 1,463 bytes of protobuf per batch, plus the 5-byte gRPC
   message header. Progress is in memory and does not change the store revision
   or wake its observers. The desktop keeps rows beside the task mirror and
-  invalidates only the affected mounted task detail. The live-scale budget
-  covers zero store loads, roster syncs, worker visits, projections and facts
-  reads, and zero draws while the detail is hidden.
+  invalidates only the affected mounted task detail. At live scale, a visible
+  progress update renders the detail once and incurs one GPUI Shell root
+  render, with zero sidebar renders, store loads, roster syncs, worker visits,
+  projections or facts reads. Hidden and unrelated details incur zero draws.
 - **Stage 6 gap.** The old standalone GPUI PR scan and watcher cited by the
   inventory survive in test-only paths
   (`S/pr_live.rs:131-240,557-601,2561-2590`). Live still accepts full

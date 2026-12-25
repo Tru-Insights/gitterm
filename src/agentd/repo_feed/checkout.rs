@@ -292,8 +292,9 @@ impl Feeds {
             })
             .clone();
         registry.streams.insert(id.clone(), root);
-        {
+        let reused_snapshot = {
             let mut state = feed.state.lock().unwrap();
+            let reused_snapshot = state.viewers.is_empty() && state.snapshot.is_some();
             state.focused += usize::from(focused);
             state.worktrees += usize::from(fields.worktrees);
             if fields.worktrees
@@ -315,6 +316,11 @@ impl Feeds {
                     pending: Demand::default(),
                 },
             );
+            reused_snapshot
+        };
+        drop(registry);
+        if reused_snapshot {
+            self.progress_status_changed(&feed.root);
         }
         feed.wake.notify_one();
         let updates = feed.published.subscribe();
@@ -408,6 +414,15 @@ impl Feeds {
         *self.progress.write().unwrap() = Arc::downgrade(progress);
     }
 
+    fn progress_status_changed(&self, root: &Path) {
+        // Call outside the feed locks. The inbox reads current status so a
+        // publish racing an unsubscribe cannot bring retired counts back.
+        let progress = self.progress.read().unwrap().upgrade();
+        if let Some(progress) = progress {
+            progress.repo_status_changed(root);
+        }
+    }
+
     pub fn status_at(&self, root: &Path, revision: u64) -> Result<Arc<RepoStatus>, Status> {
         let registry = self.registry.lock().unwrap();
         let feed = registry.feeds.get(root).ok_or_else(|| wire::stale(0))?;
@@ -439,12 +454,19 @@ impl Drop for Subscription {
         registry.streams.remove(&self.id);
         let mut state = self.feed.state.lock().unwrap();
         state.pending.remove(&self.id);
-        if let Some(viewer) = state.viewers.remove(&self.id) {
+        let removed = state.viewers.remove(&self.id);
+        let last_viewer = removed.is_some() && state.viewers.is_empty();
+        if let Some(viewer) = removed {
             state.focused -= usize::from(viewer.focused);
             state.worktrees -= usize::from(viewer.fields.worktrees);
             if let Some(sweep) = state.sweep.as_ref().filter(|_| state.worktrees == 0) {
                 sweep.cancel();
             }
+        }
+        drop(state);
+        drop(registry);
+        if last_viewer {
+            self.registry.progress_status_changed(&self.feed.root);
         }
         self.feed.wake.notify_one();
     }
@@ -690,6 +712,9 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
                             state.streams.remove(viewer);
                         }
                         feed.published.send_replace(u64::MAX);
+                        drop(feed_state);
+                        drop(state);
+                        registry.progress_status_changed(&feed.root);
                         break;
                     }
                     reducer = retry_reducer;
@@ -844,21 +869,10 @@ impl CheckoutFeed {
                 delta: Arc::new(delta),
             });
         }
-        let counts = &state.snapshot.as_ref().expect("published snapshot").status;
-        let counts = (status_revision == revision
-            && counts.is_git_repo
-            && !state.viewers.is_empty())
-        .then(|| {
-            [
-                counts.staged.len(),
-                counts.unstaged.len(),
-                counts.untracked.len(),
-            ]
-        });
         self.published.send_replace(revision);
         drop(state);
-        if let Some((counts, progress)) = counts.zip(registry.progress.read().unwrap().upgrade()) {
-            progress.repo_status(&self.root, counts);
+        if status_revision == revision {
+            registry.progress_status_changed(&self.root);
         }
     }
 }
@@ -925,8 +939,13 @@ mod tests {
         let alias = tasks.path().join("checkout-alias");
         std::os::unix::fs::symlink(root, &alias).unwrap();
         let mut store = TaskStore::load(tasks.path().join("tasks.json")).unwrap();
-        let inbox = Arc::new(Inbox::default());
-        tests::register_repo_fixture(&inbox, &mut store, alias);
+        let inbox = Arc::new(Inbox::new());
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| tests::register_repo_fixture(&inbox, &mut store, alias))
+                .join()
+                .unwrap();
+        });
         tests::install_repo_feed(&inbox, &feeds);
         let mut status = (*feeds.current(root).unwrap().status).clone();
         status.untracked.push(GitFileStatus {
@@ -966,6 +985,12 @@ mod tests {
         );
         let row = tests::repo_progress_row(&inbox).await;
         assert_eq!((row.changed, row.staged), (Some(1), Some(1)));
+
+        let root = root.clone();
+        drop(sub);
+        assert!(feeds.progress_counts(&root).is_none());
+        let row = tests::repo_progress_row(&inbox).await;
+        assert_eq!((row.changed, row.staged), (None, None));
         assert_eq!(feeds.collects.load(Ordering::Relaxed), before);
     }
 

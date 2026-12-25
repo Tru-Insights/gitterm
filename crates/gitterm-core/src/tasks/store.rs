@@ -213,7 +213,7 @@ impl TaskStore {
         self.commit_observer = Some(CommitObserver(Arc::new(observer)));
     }
 
-    #[cfg(all(feature = "agent-host", target_os = "macos"))]
+    #[cfg(feature = "agent-host")]
     pub fn add_commit_observer(
         &mut self,
         observer: impl Fn(&TaskStore, &[usize], &[usize]) + Send + Sync + 'static,

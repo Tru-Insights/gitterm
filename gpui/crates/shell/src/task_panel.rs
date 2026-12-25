@@ -679,8 +679,7 @@ impl ProgressDetails {
 
     fn rows(&self, live: Option<&TaskProgressRow>) -> Vec<(&'static str, String)> {
         let phase = live
-            .and_then(|row| row.phase.as_deref())
-            .or(self.progress.phase.as_deref())
+            .map_or(self.progress.phase.as_deref(), |row| row.phase.as_deref())
             .unwrap_or(match self.lifecycle {
                 TaskLifecycle::Preparing => "Preparing",
                 TaskLifecycle::Queued => "Queued",

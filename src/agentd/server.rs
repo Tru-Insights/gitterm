@@ -2284,6 +2284,9 @@ impl GitTermAgent for GitTermAgentService {
                             if let Some(root) = root {
                                 host.admit_legacy_resume(&id, root)?;
                             }
+                            if local {
+                                host.admit_registered_task_chat(&id);
+                            }
                             if let (Some(chat), Some(snapshots)) =
                                 (service.claude_chats.get(&id), snapshots)
                             {

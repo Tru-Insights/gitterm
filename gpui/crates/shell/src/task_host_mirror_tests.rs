@@ -1239,11 +1239,16 @@ fn task_progress_snapshot_does_not_refresh_rosters(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(PROGRESS_RENDERS.get() > before.2, "the task detail must be mounted");
-    let before = (counts(), SIDEBAR_RENDERS.get(), PROGRESS_RENDERS.get());
+    let before = (counts(), SHELL_RENDERS.get(), SIDEBAR_RENDERS.get(), PROGRESS_RENDERS.get());
     send(cx, task_id, "Responding");
     assert_eq!(counts(), before.0, "task progress must leave unrelated views idle");
-    assert_eq!(SIDEBAR_RENDERS.get(), before.1);
-    assert!(PROGRESS_RENDERS.get() > before.2);
+    // GPUI always renders the window root and marks ancestors of a dirty view.
+    assert_eq!(
+        [SHELL_RENDERS.get() - before.1, SIDEBAR_RENDERS.get() - before.2,
+            PROGRESS_RENDERS.get() - before.3],
+        [1, 0, 1],
+        "visible progress redraws [shell, sidebar, detail]",
+    );
     let before = (counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get());
     send(cx, "placeholder-task-1", "Thinking");
     assert_eq!((counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get()), before,

@@ -557,7 +557,7 @@ impl AgentTaskHost {
         } else {
             AgentWorkerTerminals::with_guard(sessions, agent_root)?
         };
-        let progress = Arc::new(progress::Inbox::default());
+        let progress = Arc::new(progress::Inbox::new());
         if !preview {
             terminals.install_progress(progress.clone());
         }
@@ -1452,18 +1452,24 @@ impl AgentTaskHost {
         Ok(())
     }
 
-    pub(super) fn observe_chat_progress(
-        &self,
-        session: &str,
-        event: &gitterm_core::chat::types::HarnessEvent,
-    ) {
+    pub(super) fn admit_chat_progress(&self, chat_id: &str, session: &str) {
         if !self.stopped.is_cancelled() {
-            self.progress.chat(session, event);
+            self.progress.admit_chat(chat_id, session);
         }
     }
 
-    pub(super) fn discard_chat_progress(&self, session: &str) {
-        self.progress.discard(session);
+    pub(super) fn observe_chat_progress(
+        &self,
+        chat_id: &str,
+        event: &gitterm_core::chat::types::HarnessEvent,
+    ) {
+        if !self.stopped.is_cancelled() {
+            self.progress.chat(chat_id, event);
+        }
+    }
+
+    pub(super) fn discard_chat_progress(&self, chat_id: &str) {
+        self.progress.discard_chat(chat_id);
     }
 
     #[cfg(target_os = "macos")]
