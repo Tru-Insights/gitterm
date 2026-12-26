@@ -927,7 +927,7 @@ impl RemoteAgentBackend {
             page_size: 0,
         });
         self.authorize(&mut request)?;
-        GitTermAgentClient::new(connect_channel(&self.config.endpoint).await?)
+        GitTermAgentClient::new(self.stream_channel(None).await?)
             .watch_prs(request)
             .await
             .map(|result| result.into_inner())
@@ -939,7 +939,7 @@ impl RemoteAgentBackend {
     ) -> Result<super::protocol::v6::GetPlanLimitsResponse, RemoteAgentClientError> {
         let mut request = Request::new(super::protocol::v6::GetPlanLimitsRequest {});
         self.authorize(&mut request)?;
-        GitTermAgentClient::new(connect_channel(&self.config.endpoint).await?)
+        GitTermAgentClient::new(self.channel().await?)
             .get_plan_limits(request)
             .await
             .map(|result| result.into_inner())
@@ -972,7 +972,7 @@ impl RemoteAgentBackend {
     ) -> Result<super::protocol::v6::ListChatFactsResponse, RemoteAgentClientError> {
         let mut request = Request::new(query);
         self.authorize(&mut request)?;
-        let channel = connect_channel(&self.config.endpoint).await?;
+        let channel = self.channel().await?;
         GitTermAgentClient::new(channel)
             .list_chat_facts(request)
             .await
