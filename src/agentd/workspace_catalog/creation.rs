@@ -278,6 +278,9 @@ fn prepare_tab<C>(
         return Err(CatalogError::Target);
     }
     tab.dir = cwd.to_str().ok_or(CatalogError::Target)?.to_owned();
+    if tab.repo_dir.as_deref() == Some("") {
+        tab.repo_dir = Some(tab.dir.clone());
+    }
     if tab.session_uid.is_none() && (tab.agent_config.is_some() || tab.startup_command.is_some()) {
         tab.session_uid = Some(uuid::Uuid::new_v4().to_string());
     }

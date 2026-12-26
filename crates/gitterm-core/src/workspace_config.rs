@@ -315,6 +315,24 @@ pub struct ParkedInfo {
 }
 
 impl<C> WorkspaceConfig<C> {
+    /// Repair tabs saved with the empty local directory placeholder used at creation.
+    pub fn repair_local_tab_directories(&mut self) {
+        if !local_workspace(self) {
+            return;
+        }
+        for tab in &mut self.tabs {
+            if tab.repo_dir.as_ref().is_some_and(|dir| !dir.is_empty()) {
+                continue;
+            }
+            if tab.dir.is_empty() {
+                tab.dir.clone_from(&self.dir);
+            }
+            if let Some(repo_dir) = &mut tab.repo_dir {
+                repo_dir.clone_from(&tab.dir);
+            }
+        }
+    }
+
     /// On the Parked list: closed and not done.
     pub fn is_parked(&self) -> bool {
         crate::work::catalog::is_parked(self.active, self.done_at.as_deref())
@@ -604,6 +622,7 @@ impl<C> WorkspacesFile<C> {
             .collect();
         for idx in order {
             let ws = &mut self.workspaces[idx];
+            ws.repair_local_tab_directories();
             let home = ws.home_dir().to_string();
             ws.home = Some(home.clone());
             ws.repos.retain(|dir| *dir != home);
@@ -1147,16 +1166,25 @@ pub fn document_roots(workspace: &Path) -> (PathBuf, PathBuf) {
     (workspace.join(".plans"), workspace.join("docs"))
 }
 
-/// Creates Iced's numbered ~/Work/<slug> folder. Nothing is created on cancel.
-pub fn create_work_folder(base: &Path, name: &str) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(base)?;
+/// Candidate paths in the order used when creating a named workspace.
+pub fn work_folder_candidates<'a>(
+    base: &'a Path,
+    name: &str,
+) -> impl Iterator<Item = PathBuf> + 'a {
     let slug = crate::work::summary::work_folder_slug(name);
-    for n in 1u32.. {
-        let dir = if n == 1 {
+    (1u32..).map(move |n| {
+        if n == 1 {
             base.join(&slug)
         } else {
             base.join(format!("{slug}-{n}"))
-        };
+        }
+    })
+}
+
+/// Creates Iced's numbered ~/Work/<slug> folder. Nothing is created on cancel.
+pub fn create_work_folder(base: &Path, name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    for dir in work_folder_candidates(base, name) {
         match std::fs::create_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1572,6 +1600,38 @@ mod desktop_session_tests;
 #[cfg(test)]
 mod initial_workspace_tests {
     use super::*;
+
+    #[test]
+    fn empty_tab_directories_are_repaired_only_on_local_workspaces() {
+        let mut file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [
+                {"name":"Local", "abbrev":"L", "color":"blue", "dir":"/fixture/local",
+                 "tabs":[{"dir":"", "repo_dir":""}, {"dir":"/fixture/repo", "repo_dir":""}]},
+                {"name":"Agent", "abbrev":"A", "color":"green", "dir":"/srv/project",
+                 "location":{"kind":"remote_agent", "remote_id":"fixture", "workspace_id":"project", "root":"/srv/project"},
+                 "tabs":[{"dir":"", "repo_dir":""}]},
+                {"name":"SSH", "abbrev":"S", "color":"pink", "dir":"/fixture/stand-in",
+                 "remote_session":{"label":"Fixture", "host_name":"fixture", "ssh_target":"fixture",
+                                   "identity_file":"", "session_name":"work", "remote_dir":"/srv/work"},
+                 "tabs":[{"dir":"", "repo_dir":""}]}
+            ]
+        }))
+        .unwrap();
+        file.normalize_repos();
+        for (tab, folder) in file.workspaces[0]
+            .tabs
+            .iter()
+            .zip(["/fixture/local", "/fixture/repo"])
+        {
+            assert_eq!(tab.dir, folder);
+            assert_eq!(tab.repo_dir.as_deref(), Some(folder));
+        }
+        for row in &file.workspaces[1..] {
+            assert_eq!(row.tabs[0].dir, "");
+            assert_eq!(row.tabs[0].repo_dir.as_deref(), Some(""));
+        }
+    }
 
     #[test]
     fn empty_start_workspace_matches_iced_cwd_name_color_and_terminal() {
