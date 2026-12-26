@@ -183,7 +183,8 @@ pub fn sync_index_repos<'a>(
     let workspaces = workspaces.filter(|(_, workspace, claimed)| {
         workspace.active
             && workspace.parked.is_none()
-            && !workspace.is_legacy_remote()
+            && workspace.done_at.is_none()
+            && workspace.remote_session.is_none()
             && !matches!(
                 workspace.location,
                 Some(WorkspaceLocationConfig::RemoteAgent { .. })
@@ -220,11 +221,8 @@ pub fn sync_index_repos<'a>(
         let delegated = delegation_targets_with(&chats, tasks.delegations(), |id| {
             worker_repos.get(id).copied()
         });
-        let candidates: Vec<_> =
-            auto_repo_candidates_from_facts(&chats, &workers, &task_worktrees, &delegated)
-                .into_iter()
-                .filter(|dir| dir.is_dir())
-                .collect();
+        let candidates =
+            auto_repo_candidates_from_facts(&chats, &workers, &task_worktrees, &delegated);
         if candidates.is_empty() {
             continue;
         }
@@ -245,6 +243,7 @@ pub fn sync_index_repos<'a>(
             &[],
             &removed,
         );
+        let joined: Vec<_> = joined.into_iter().filter(|dir| dir.is_dir()).collect();
         if !joined.is_empty() {
             joins.push((position, joined));
         }

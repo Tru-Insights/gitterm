@@ -468,7 +468,7 @@ impl crate::Shell {
                 }
                 Ok(Some(save)) => {
                     self.owner
-                        .update(cx, |owner, _| owner.workspace_save_pending = true);
+                        .update(cx, |owner, _| owner.begin_workspace_save());
                     let work = cx.background_executor().spawn(async move {
                         crate::workspace_config::LiveWorkspaceSaved::wait_close(save)
                     });
@@ -2289,7 +2289,7 @@ impl crate::Shell {
         };
         self.remote.mirrors.invalidate();
         self.owner
-            .update(cx, |owner, _| owner.workspace_save_pending = true);
+            .update(cx, |owner, _| owner.begin_workspace_save());
         let folder_session = match &action {
             crate::workspace_config::LiveWorkspaceAction::LocalFolder {
                 new_workspace: false,

@@ -16,7 +16,10 @@ use gitterm_core::runtime::{StatusOutcome, StatusRuntime};
 use gpui::*;
 use std::{
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -58,6 +61,7 @@ pub struct WorkspaceOwner {
     /// which every catalog publication replaces.
     host_notices: std::collections::BTreeMap<String, HostNotice>,
     pub(crate) workspace_save_pending: bool,
+    pub(crate) workspace_save_generation: Arc<AtomicU64>,
     pub(crate) chat_shutdown: Arc<crate::chat::RuntimeShutdown>,
     _chat_quit: Subscription,
     mounted_callers: std::collections::HashMap<
@@ -434,6 +438,7 @@ impl WorkspaceOwner {
             workspace_recovery_notice: None,
             host_notices: Default::default(),
             workspace_save_pending: false,
+            workspace_save_generation: Arc::default(),
             chats: Default::default(),
             mounted_callers: Default::default(),
             chat_shutdown,
@@ -669,6 +674,18 @@ impl WorkspaceOwner {
     fn clear_workspace_rename(&mut self, cx: &mut Context<Self>) {
         self.pending_rename = None;
         self.finish_workspace_save(cx);
+    }
+
+    pub(crate) fn begin_workspace_save(&mut self) {
+        self.invalidate_workspace_chat_reads();
+        self.workspace_save_pending = true;
+    }
+
+    pub(crate) fn invalidate_workspace_chat_reads(&self) {
+        // The desktop store can reject queued reads across a save even if
+        // the foreground has already received its completion.
+        self.workspace_save_generation
+            .fetch_add(1, Ordering::SeqCst);
     }
 
     /// Every workspace save ends here: the notify lets Shell apply a pick the

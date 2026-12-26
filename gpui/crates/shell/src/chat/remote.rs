@@ -238,6 +238,14 @@ impl ChatPane {
             return;
         }
         if let Some(tab) = &mut self.live_tab {
+            if !local
+                && let Some(owner) = cx
+                    .try_global::<crate::work_sidebar::IcedWorkSource>()
+                    .and_then(|source| source.owner.upgrade())
+            {
+                // This handle is saved without the workspace editor's pending flag.
+                owner.read(cx).invalidate_workspace_chat_reads();
+            }
             tab.tab.extra.remove("agent_chat_ended");
             tab.tab
                 .extra

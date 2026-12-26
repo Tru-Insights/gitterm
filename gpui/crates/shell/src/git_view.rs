@@ -1588,7 +1588,7 @@ impl crate::Shell {
                 .collect();
             let path = path.clone();
             self.owner
-                .update(cx, |owner, _| owner.workspace_save_pending = true);
+                .update(cx, |owner, _| owner.begin_workspace_save());
             let receipt = desktop
                 .try_edit_workspaces(move |file| promote_adoption_tabs(file, &path, candidates));
             Some(
@@ -1679,7 +1679,7 @@ impl crate::Shell {
                                 if owner.workspace_save_pending {
                                     return false;
                                 }
-                                owner.workspace_save_pending = true;
+                                owner.begin_workspace_save();
                                 true
                             })
                         })

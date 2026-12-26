@@ -2233,7 +2233,7 @@ impl Shell {
             .flatten();
         if !selection {
             self.owner
-                .update(cx, |owner, _| owner.workspace_save_pending = true);
+                .update(cx, |owner, _| owner.begin_workspace_save());
         }
         let saved = cx.background_executor().spawn(async move {
             let file = receipt.wait_ordered();

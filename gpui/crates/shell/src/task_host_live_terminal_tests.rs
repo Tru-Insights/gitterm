@@ -523,7 +523,7 @@ fn golive10_review_f2_pending_save_refuses_preset_before_spawn(cx: &mut TestAppC
         });
         shell
             .owner
-            .update(cx, |owner, _| owner.workspace_save_pending = true);
+            .update(cx, |owner, _| owner.begin_workspace_save());
         shell.launch_agent_preset(0, window, cx);
         assert_eq!(*spawns.borrow(), 0, "no child before save admission");
         assert_eq!(shell.active(cx).sessions.len(), 1);

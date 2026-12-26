@@ -1231,6 +1231,10 @@ impl IcedWorkData {
         if local {
             let previous =
                 previous.filter(|before| before.facts.id == id && before.facts.dir == facts.dir);
+            let auto_added = saved
+                .extra
+                .get(gitterm_core::workspace_config::REPOS_AUTO_ADDED)
+                .and_then(serde_json::Value::as_array);
             for dir in &saved.repos {
                 let path = PathBuf::from(dir);
                 let run_command = document
@@ -1240,6 +1244,9 @@ impl IcedWorkData {
                     .and_then(|r| r.run_command.clone());
                 if previous.is_some_and(|before| {
                     path != facts.home
+                        && auto_added.is_some_and(|repos| {
+                            repos.iter().any(|repo| repo.as_str() == Some(dir))
+                        })
                         && !saved.repos_added.contains(dir)
                         && !before.facts.repos.iter().any(|repo| repo.dir == path)
                 }) {

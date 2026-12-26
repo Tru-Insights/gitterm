@@ -97,44 +97,179 @@ pub(super) async fn join_index_repos(
     stopped: tokio_util::sync::CancellationToken,
 ) {
     let Some(catalog) = catalog else { return };
-    let mut index = live.find_publication().subscribe_repo_inputs();
-    let mut claims = catalog.work_inputs().claims.subscribe();
-    let mut index_version = 0;
-    let mut claim_version = 0;
+    let index = live.find_publication().subscribe_repo_inputs();
+    let tasks = live.subscribe_repo_task_inputs();
+    drive_repo_joins(catalog, index, tasks, stopped, move |work| {
+        let tasks = live
+            .tasks_for_repo_join()
+            .map_err(|error| format!("read tasks for repo discovery: {error}"))?;
+        work.discover(&tasks)
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+use super::workspace_catalog::{repo_join, CatalogError, CatalogWriter, Snapshot};
+#[cfg(target_os = "macos")]
+use gitterm_core::{find::publication::RepoInput, tasks::TaskStore};
+#[cfg(target_os = "macos")]
+use tokio::{
+    sync::{oneshot, watch},
+    time::Instant,
+};
+#[cfg(target_os = "macos")]
+use tokio_util::sync::CancellationToken;
+
+#[cfg(target_os = "macos")]
+pub(super) struct RepoWork {
+    snapshot: Arc<Snapshot>,
+    requests: repo_join::Requests,
+    index: RepoInput,
+    all: bool,
+    recover: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl RepoWork {
+    pub(super) fn discover(self, tasks: &TaskStore) -> Result<repo_join::Discovery, String> {
+        repo_join::Discovery::run(
+            &self.snapshot,
+            self.requests,
+            self.all,
+            &self.index.entries,
+            tasks,
+            self.recover,
+        )
+        .map_err(|error| format!("discover workspace repos: {error:?}"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn drive_repo_joins(
+    catalog: CatalogWriter,
+    mut index: watch::Receiver<Option<RepoInput>>,
+    mut tasks: watch::Receiver<u64>,
+    stopped: CancellationToken,
+    discover: impl Fn(RepoWork) -> Result<repo_join::Discovery, String> + Clone + Send + 'static,
+) {
+    const FIRST_RETRY: Duration = Duration::from_secs(5);
+    const MAX_RETRY: Duration = Duration::from_secs(300);
+    let mut requests = catalog.work_inputs().subscribe();
+    let mut processed = None;
+    let mut recovery = false;
+    let mut retry = None;
+    let mut delay = FIRST_RETRY;
+    let mut last_error = None;
     loop {
         if stopped.is_cancelled() {
             return;
         }
         let input = index.borrow_and_update().clone();
-        let claim = *claims.borrow_and_update();
-        if let Some(input) =
-            input.filter(|input| input.version != index_version || claim != claim_version)
-        {
-            let all = input.version != index_version;
-            index_version = input.version;
-            claim_version = claim;
-            let source = live.clone();
-            match tokio::task::spawn_blocking(move || source.tasks_for_repo_join()).await {
-                Ok(Ok(tasks)) if !stopped.is_cancelled() => {
-                    match catalog.join_index_repos(input.entries, tasks, all).await {
-                        Ok(processed) => claim_version = processed,
-                        Err(error) => {
-                            eprintln!("[workspace catalog] join repos from chats: {error:?}")
+        let task_version = *tasks.borrow_and_update();
+        let pending = requests.borrow_and_update().clone();
+        if let Some(input) = input {
+            let key = (input.version, task_version, pending.version);
+            if processed != Some(key) {
+                let all = processed.is_none_or(|(index, tasks, _)| {
+                    (index, tasks) != (input.version, task_version)
+                });
+                let result = match catalog.snapshot() {
+                    Ok(snapshot) => {
+                        let work = RepoWork {
+                            snapshot,
+                            requests: pending,
+                            index: input,
+                            all,
+                            recover: recovery,
+                        };
+                        let Some(found) =
+                            probe_repos(&catalog, &stopped, work, discover.clone()).await
+                        else {
+                            return;
+                        };
+                        match found {
+                            Ok(found) => tokio::select! {
+                                biased;
+                                _ = stopped.cancelled() => return,
+                                applied = catalog.apply_repo_join(found) => {
+                                    recovery = matches!(applied, Err(CatalogError::Uncertain(_))) || (recovery && applied.is_err());
+                                    applied.map_err(|error| format!("apply workspace repo discovery: {error:?}"))
+                                }
+                            },
+                            Err(error) => Err(error),
                         }
                     }
+                    Err(CatalogError::Inactive) => Ok(true),
+                    Err(error) => Err(format!("read workspace catalog: {error:?}")),
+                };
+                match result {
+                    Ok(true) => {
+                        processed = Some(key);
+                        delay = FIRST_RETRY;
+                        retry = None;
+                        last_error = None;
+                    }
+                    Ok(false) => continue,
+                    Err(error) => {
+                        if last_error.as_ref() != Some(&error) {
+                            eprintln!("[workspace catalog] {error}");
+                            last_error = Some(error);
+                        }
+                        retry = Some(Instant::now() + delay);
+                        delay = (delay * 2).min(MAX_RETRY);
+                    }
                 }
-                Ok(Ok(_)) => return,
-                Ok(Err(error)) => {
-                    eprintln!("[workspace catalog] read tasks for repo discovery: {error}")
-                }
-                Err(error) => eprintln!("[workspace catalog] load repo discovery inputs: {error}"),
             }
         }
         tokio::select! {
+            biased;
             _ = stopped.cancelled() => return,
             changed = index.changed() => if changed.is_err() { return; },
-            changed = claims.changed() => if changed.is_err() { return; },
+            changed = tasks.changed() => if changed.is_err() { return; },
+            changed = requests.changed() => if changed.is_err() { return; },
+            _ = async { tokio::time::sleep_until(retry.expect("retry armed")).await }, if retry.is_some() => {},
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_repos(
+    catalog: &CatalogWriter,
+    stopped: &CancellationToken,
+    work: RepoWork,
+    discover: impl FnOnce(RepoWork) -> Result<repo_join::Discovery, String> + Send + 'static,
+) -> Option<Result<repo_join::Discovery, String>> {
+    let guard = tokio::select! {
+        biased;
+        _ = stopped.cancelled() => return None,
+        guard = catalog.work_inputs().discovery.clone().lock_owned() => guard,
+    };
+    let (send, mut receive) = oneshot::channel();
+    // A filesystem probe can hang indefinitely. Keep it out of Tokio's
+    // blocking pool so even runtime shutdown can leave it behind.
+    if let Err(error) = std::thread::Builder::new()
+        .name("workspace-repo-discovery".into())
+        .spawn(move || {
+            let found = discover(work);
+            drop(guard);
+            let _ = send.send(found);
+        })
+    {
+        return Some(Err(format!("start repo discovery worker: {error}")));
+    }
+    let receive_error = |_| Err("repo discovery worker stopped before replying".into());
+    tokio::select! {
+        biased;
+        _ = stopped.cancelled() => return None,
+        result = &mut receive => return Some(result.unwrap_or_else(receive_error)),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => {
+            eprintln!("[workspace catalog] repo discovery is waiting on a blocking probe");
+        }
+    }
+    tokio::select! {
+        biased;
+        _ = stopped.cancelled() => None,
+        result = receive => Some(result.unwrap_or_else(receive_error)),
     }
 }
 

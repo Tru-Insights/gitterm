@@ -2,7 +2,10 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::SystemTime};
 
 use gitterm_core::{
     git_diff::{self, DiffRequest},
-    git_facts::{base_candidates, choose_nearest, measure_bases, run_git_lines, GIT_TIMEOUT},
+    git_facts::{
+        base_candidates, choose_nearest, measure_bases, run_git_lines, BaseCandidate, BaseChoice,
+        BaseSource, GIT_TIMEOUT,
+    },
     review::{
         budget, collect,
         model::{CommitRange, LineOp, ReviewLoad, ReviewSource, ReviewTarget},
@@ -402,7 +405,127 @@ fn missing_branch(
     })
 }
 
-pub(super) async fn branch_status(branch: &pb::RepoWatchBranch) -> RepoWorkBranch {
+/// Everything a base measurement depends on: the refs asked about and the
+/// commits they and HEAD name.
+#[derive(PartialEq, Eq)]
+pub(super) struct BaseKey {
+    head: git2::Oid,
+    candidates: Vec<(BaseCandidate, Option<git2::Oid>)>,
+}
+
+/// One branch's last base measurement, reused while its key is unchanged.
+pub(super) type MeasuredBase = Option<(BaseKey, Option<(BaseChoice, (u32, u32))>)>;
+
+/// Whether `git replace` is in use. A git2 ref listing would copy every packed
+/// ref to answer this. `None` when it cannot be read.
+fn has_replacements(common: &std::path::Path) -> Option<bool> {
+    fn found<T>(read: std::io::Result<T>, test: impl Fn(T) -> bool) -> Option<bool> {
+        match read {
+            Ok(value) => Some(test(value)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
+    }
+    let loose = found(std::fs::read_dir(common.join("refs/replace")), |mut dir| {
+        dir.next().is_some()
+    })?;
+    let needle = b" refs/replace/";
+    let packed = found(std::fs::read(common.join("packed-refs")), |text| {
+        text.windows(needle.len()).any(|part| part == needle)
+    })?;
+    Some(loose || packed)
+}
+
+/// Reads the key without launching git. `None` when the counts could change
+/// while the key does not (shallow, replaced or grafted history), or git2
+/// cannot read the repository; the caller then measures every time.
+fn base_key(root: &std::path::Path, candidates: &[BaseCandidate]) -> Option<BaseKey> {
+    // Opened afresh: a kept handle may serve old packed refs.
+    let repo = git2::Repository::open(root).ok()?;
+    // `Repository::is_shallow` looks in a linked worktree's own folder, but
+    // git keeps the file in the shared one.
+    let common = match std::fs::read_to_string(repo.path().join("commondir")) {
+        Ok(shared) => repo.path().join(shared.trim_end_matches(['\r', '\n'])),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => repo.path().to_path_buf(),
+        Err(_) => return None,
+    };
+    let absent = |path: &str| common.join(path).try_exists().is_ok_and(|exists| !exists);
+    if !absent("shallow") || !absent("info/grafts") || has_replacements(&common)? {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let id = match repo.refname_to_id(&candidate.refname) {
+            Ok(id) => Some(id),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+            Err(_) => return None,
+        };
+        ids.push((candidate.clone(), id));
+    }
+    Some(BaseKey {
+        head: repo.refname_to_id("HEAD").ok()?,
+        candidates: ids,
+    })
+}
+
+async fn read_base_key(root: &std::path::Path, candidates: &[BaseCandidate]) -> Option<BaseKey> {
+    let (root, candidates) = (root.to_path_buf(), candidates.to_vec());
+    job(move || Ok(base_key(&root, &candidates)))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Whether the task's base is covered by the key: a ref in the candidate list,
+/// or a full commit id. An abbreviation or expression could come to mean
+/// another commit, and a base that was not measured may have timed out.
+fn task_base_settled(
+    task_base: Option<&str>,
+    candidates: &[BaseCandidate],
+    measured: &std::collections::HashMap<String, (u32, u32)>,
+) -> bool {
+    let Some(base) = task_base.map(str::trim).filter(|base| !base.is_empty()) else {
+        return true;
+    };
+    let full_id =
+        matches!(base.len(), 40 | 64) && base.bytes().all(|byte| byte.is_ascii_hexdigit());
+    candidates.iter().any(|candidate| {
+        candidate.source == BaseSource::Task
+            && measured.contains_key(&candidate.refname)
+            && (candidate.refname.starts_with("refs/") || full_id)
+    })
+}
+
+async fn nearest_base(
+    root: &std::path::Path,
+    task_base: Option<&str>,
+    mut candidates: Vec<BaseCandidate>,
+    last: &mut MeasuredBase,
+) -> Result<Option<(BaseChoice, (u32, u32))>, String> {
+    let asked = candidates.clone();
+    let key = read_base_key(root, &asked).await;
+    if let (Some(key), Some((known, base))) = (&key, &*last) {
+        if key == known {
+            return Ok(base.clone());
+        }
+    }
+    *last = None;
+    let measured = measure_bases(root, &mut candidates, &mut 0).await?;
+    let base = choose_nearest(&candidates, &measured);
+    // A ref that moved while git ran leaves it unclear which commits were
+    // counted, even if it has since moved back.
+    if let Some(key) = key.filter(|_| task_base_settled(task_base, &candidates, &measured)) {
+        if read_base_key(root, &asked).await.as_ref() == Some(&key) {
+            *last = Some((key, base.clone()));
+        }
+    }
+    Ok(base)
+}
+
+pub(super) async fn branch_status(
+    branch: &pb::RepoWatchBranch,
+    last: &mut MeasuredBase,
+) -> RepoWorkBranch {
     let root = std::path::Path::new(&branch.checkout);
     let stamp = job({
         let root = root.to_path_buf();
@@ -446,21 +569,18 @@ pub(super) async fn branch_status(branch: &pb::RepoWatchBranch) -> RepoWorkBranc
         |line| counts.observe(line, STATUS_COUNT_CAP),
     )
     .await;
-    let mut candidates = base_candidates(
-        branch.task_base.as_deref(),
-        counts.head.as_deref(),
-        counts.upstream.as_deref(),
-    );
-    let measured = if status.is_ok() {
-        measure_bases(root, &mut candidates, &mut 0).await
+    let base = if status.is_ok() {
+        let candidates = base_candidates(
+            branch.task_base.as_deref(),
+            counts.head.as_deref(),
+            counts.upstream.as_deref(),
+        );
+        nearest_base(root, branch.task_base.as_deref(), candidates, last).await
     } else {
-        Ok(Default::default())
+        Ok(None)
     };
-    let base = measured
-        .as_ref()
-        .ok()
-        .and_then(|values| choose_nearest(&candidates, values));
-    let error = status.as_ref().err().or(measured.as_ref().err()).cloned();
+    let error = status.as_ref().err().or(base.as_ref().err()).cloned();
+    let base = base.ok().flatten();
     RepoWorkBranch {
         checkout: branch.checkout.clone(),
         head: counts.head,
@@ -492,4 +612,174 @@ fn unix_millis(time: SystemTime) -> Option<i64> {
         .as_millis()
         .try_into()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(root: &Path) {
+        git(root, &["commit", "-qm", "change", "--allow-empty"]);
+    }
+
+    /// `main`, and a linked worktree `work` one commit ahead of it.
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().canonicalize().unwrap().join("main");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-qb", "main"]);
+        commit(&main);
+        let work = main.parent().unwrap().join("work");
+        git(
+            &main,
+            &["worktree", "add", "-qb", "feature", work.to_str().unwrap()],
+        );
+        commit(&work);
+        (temp, main, work)
+    }
+
+    fn watch(root: &Path, task_base: Option<&str>) -> pb::RepoWatchBranch {
+        pb::RepoWatchBranch {
+            checkout: root.to_string_lossy().into_owned(),
+            task_base: task_base.map(str::to_owned),
+        }
+    }
+
+    /// Replaces the stored counts, so a row that shows them was not measured.
+    fn plant(last: &mut MeasuredBase) {
+        last.as_mut().expect("stored").1.as_mut().expect("a base").1 = (77, 77);
+    }
+
+    /// Reads the row. True when it came from the planted counts; a measured
+    /// row must equal one read with nothing stored.
+    async fn reused(branch: &pb::RepoWatchBranch, last: &mut MeasuredBase) -> bool {
+        let row = branch_status(branch, last).await;
+        let planted = row
+            .base_ab
+            .as_ref()
+            .is_some_and(|counts| (counts.ahead, counts.behind) == (77, 77));
+        if !planted {
+            let fresh = branch_status(branch, &mut None).await;
+            assert_eq!((row.base, row.base_ab), (fresh.base, fresh.base_ab));
+        }
+        planted
+    }
+
+    #[tokio::test]
+    async fn base_counts_are_measured_again_only_when_a_commit_moves() {
+        let (_temp, main, work) = fixture();
+        let branch = watch(&work, None);
+        let mut last = None;
+        assert!(!reused(&branch, &mut last).await);
+        plant(&mut last);
+        assert!(reused(&branch, &mut last).await);
+        // Edits, other branches and packing move nothing this row compares.
+        std::fs::write(work.join("edited"), "text").unwrap();
+        git(&main, &["branch", "unrelated"]);
+        git(&main, &["pack-refs", "--all"]);
+        assert!(reused(&branch, &mut last).await);
+        let steps: [(&str, &dyn Fn()); 7] = [
+            ("base moved after packing", &|| commit(&main)),
+            ("HEAD moved", &|| commit(&work)),
+            ("a nearer base appeared", &|| {
+                git(&work, &["update-ref", "refs/heads/develop", "HEAD"]);
+            }),
+            ("that base went away", &|| {
+                git(&work, &["update-ref", "-d", "refs/heads/develop"]);
+            }),
+            ("branch switched at the same commit", &|| {
+                git(&work, &["switch", "-qc", "develop"]);
+            }),
+            ("tracking ref set", &|| {
+                git(&work, &["branch", "-q", "--set-upstream-to=unrelated"]);
+                git(&work, &["config", "branch.develop.remote", "origin"]);
+                git(
+                    &work,
+                    &["update-ref", "refs/remotes/origin/unrelated", "unrelated"],
+                );
+                git(
+                    &work,
+                    &[
+                        "config",
+                        "remote.origin.fetch",
+                        "+refs/heads/*:refs/remotes/origin/*",
+                    ],
+                );
+            }),
+            ("detached and moved", &|| {
+                git(&work, &["switch", "-q", "--detach", "HEAD~1"]);
+            }),
+        ];
+        for (what, step) in steps {
+            step();
+            assert!(!reused(&branch, &mut last).await, "{what}");
+            plant(&mut last);
+            assert!(reused(&branch, &mut last).await, "{what}, then still");
+        }
+    }
+
+    #[tokio::test]
+    async fn task_bases_are_stored_only_when_they_cannot_change_meaning() {
+        let (_temp, main, work) = fixture();
+        let id = git(&main, &["rev-parse", "HEAD"]);
+        for base in ["main", "refs/heads/main", id.as_str()] {
+            let branch = watch(&work, Some(base));
+            let mut last = None;
+            assert!(!reused(&branch, &mut last).await);
+            plant(&mut last);
+            assert!(reused(&branch, &mut last).await, "{base}");
+        }
+        for base in ["main~0", &id[..8], "missing"] {
+            let mut last = None;
+            assert!(!reused(&watch(&work, Some(base)), &mut last).await);
+            assert!(last.is_none(), "{base} stored");
+        }
+    }
+
+    #[tokio::test]
+    async fn history_that_can_change_under_the_same_commits_is_not_stored() {
+        let (_temp, main, work) = fixture();
+        let branch = watch(&work, None);
+        let mut last = None;
+        reused(&branch, &mut last).await;
+        plant(&mut last);
+        let tip = git(&main, &["rev-parse", "main"]);
+        let other = git(&main, &["commit-tree", "-m", "other", "main^{tree}"]);
+        git(&main, &["replace", &tip, &other]);
+        assert!(!reused(&branch, &mut last).await);
+        assert!(last.is_none(), "replaced history stored");
+        git(&main, &["pack-refs", "--all"]);
+        reused(&branch, &mut last).await;
+        assert!(last.is_none(), "packed replacement missed");
+        git(&main, &["replace", "-d", &tip]);
+        for file in ["shallow", "info/grafts"] {
+            reused(&branch, &mut last).await;
+            plant(&mut last);
+            let path = main.join(".git").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{}\n", git(&main, &["rev-parse", "main"]))).unwrap();
+            assert!(!reused(&branch, &mut last).await, "{file}");
+            assert!(last.is_none(), "{file} stored");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 }

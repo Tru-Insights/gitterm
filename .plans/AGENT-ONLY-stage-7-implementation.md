@@ -1570,35 +1570,58 @@ The direct comparison measured 173.709 ms and 3.764 ms respectively.
 The concurrent 10,000-entry publication fixture measured 2.321 ms p95
 for the no-match scan versus 2.256 ms without publication.
 
-The agent reconciles repos after Find publishes changed chat facts or paths.
-The desktop sends `claims_new_chats` on the owner write that creates the
-claim. When Find has already published, that write also schedules a
-join for the claimed workspace. Owned chats determine their workspace's
-scope. A claimed workspace with no owned chats uses its folder and the
-descendants of chats rooted there. The writer checks eligibility and
-manual removals on the same catalog revision it commits. Each successful
-join publishes an ordinary catalog delta to desktops and triggers zero
-follow-up index passes.
+The agent reconciles repos when Find publishes changed checkout inputs, a
+catalog activates or is replaced, or a committed task or delegation changes
+the inputs used for repo attribution. Task and delegation updates compare
+those inputs in the committed slots. Status and handoff updates alone do
+not schedule a join. Changing the chats, visibility, folder or removal list
+of an open local workspace queues that workspace. The desktop sends
+`claims_new_chats` with the owner write, including when publication must
+finish after a retry. Owned chats determine scope. A claimed workspace
+without owned chats includes descendants of chats rooted in its folder.
 
-The event loop picks up the latest publication and claim versions with
-shared references. It schedules one blocking join at a time. A
-publication with the same chat facts and paths schedules no join.
-The writer checks at most the eligible workspaces against the shared
-index, with one task ID lookup table per run. At 70 open panes, a join
-still makes a single catalog write for the changed workspaces. The
-desktop displays the new repos through its catalog subscription.
+One detached blocking worker at a time reads the published catalog, Find
+entries and committed tasks. It folds linked worktrees, resolves checkout
+identities and detects run commands. A blocked probe leaves the catalog
+writer and PR watcher free, logs once after five seconds, and does not hold
+up agent shutdown. Pending workspaces and the claim state are captured when
+the run starts. Changes while it runs stay pending for another pass. Reads
+and saves retry starting at five seconds and doubling up to five minutes.
+Fresh input replaces the waiting retry. A folder that appears later is
+picked up on the next relevant change.
 
-On the laptop, the shared `refresh_churn_start_and_three_minutes` fixture
-measured 60.1 ms with the default temporary directory and 59.0 ms with
-`TMPDIR=/tmp` to derive the joins for 10,000 chats, 20 eligible workspaces
-and 800 tasks. All candidates were already listed. Each pass launched zero
-Git processes and required zero catalog writes. The fixture also measured
-61 startup Git launches against the existing limit of 101.
+The writer checks the catalog and workspace identities, current eligibility,
+chats, folder, removal list and claim state before applying a result. Tab
+metadata revisions do not invalidate those inputs. A concurrent checkout
+edit that introduces an unresolved alias sends the work back to discovery.
+The writer keeps repo settings and manual removals and saves once for a
+batch of additions. A result without additions uses no writer command
+during normal operation. A save emits the ordinary catalog change for PR
+discovery and Find. Its index pass can cause at most one additional join,
+which saves and signals nothing. The catalog records which workspace repos
+came from discovery so Work can display the automatic-add notice.
 
-Both isolated Find benchmarks exited 0 after the repo join moved to the
-agent. Local owner TLS p95 was 2.067 ms to open and 2.249 ms for a
-no-match keystroke with wider counts. The 10,000-entry fixture measured
-1.626 ms p95 during publication and 1.636 ms without publication.
+The workspace writer publishes paths without probing them. Normalization
+needed for legacy repo settings runs in the task publish and backfill
+workers. Repo discovery scans the shared entries without copying the index.
+A full pass visits eligible workspaces, with one task lookup table for all
+of them. A workspace-only pass scans for that workspace. The save and its
+catalog delta affect only rows that gained repos, including with 70 panes
+open.
+
+The isolated 10,000-chat, 20-workspace, 800-task fixture measured
+60–71 ms for full discovery and 4–9 ms for one workspace. Discovery with
+no additions sent no writer command. The writer spent 35–114 ms on a save,
+including filesystem persistence and publication. The real Find publication test
+counted one initial discovery and zero after the resulting index pass,
+zero over 60 simulated seconds of a streaming chat, and zero over 60
+simulated seconds of worker status and task handoff updates. Both Find
+benchmarks passed. Local TLS p95 measured 2.785 ms to open and 3.116 ms
+for a no-match scan. The 10,000-entry fixture measured 2.119 ms during
+publication and 2.122 ms without it.
+
+The independent R4 plan review approved this split and the input, claim
+and retry rules. The coordinator arranges the independent diff review.
 
 The closing round distinguishes a live history reload before the first
 transcript entry from a saved chat whose transcript is missing. The former
@@ -1765,7 +1788,7 @@ Notifications and mirror views consume the desktop's single `Hosts.Watch`.
 A change to `attention_close_v1` ends the prior relay source. The client
 keeps the last busy rows through the transition. An unknown Attention event
 advances the cursor. Live terminal title state is retained through a gap
-between removal and insertion, and is released on terminal exit. ACP
+between removal and insertion, and is released on explicit stop or exit. ACP
 registry closes use the same durable close log as Claude.
 
 With 71 panes and three hosts, a one-session Attention delta looks up just
@@ -1774,6 +1797,49 @@ transcript reads or pane scans. Only chrome that shows a changed marker
 invalidates. An unknown row schedules at most one in-flight read on that
 host. A matched close saves device views off the foreground executor and
 detaches the indexed pane after publication.
+
+The closing round checks three revisions on an adoption snapshot: the
+mirror scope, the host connection and the desktop workspace save. A pending
+save prevents new reads. The desktop checks the sample before submitting the
+edit and the store checks it when the edit reaches the serial queue. A
+stale sample restores its scopes so save completion can read again. A
+failed read keeps its scopes until another event for that host or its
+reconnect. A failed write can also retry at save completion. A newly
+registered remote chat handle advances the
+save revision before its background write. The desktop resolves closes
+received during adoption after the write publishes. Reconciliation uses that host's
+current `ListClaudeChats` close set, capped at 1,000 UIDs, to remove
+adopted tabs without a catalog tab ID. A tab for an ended conversation
+remains resumable. The agent filters expired close records in memory and
+persists the prune on the next recorded close.
+
+**Decision H.** A paired-device workspace edit that removes a terminal
+from one mirror row and inserts it in another can send **two commits**.
+`commit_host_edits` submits a separate `EditDesktopTabs` for each changed
+row (`crates/gitterm-core/src/desktop_store/device_views.rs:616` and
+`:640`). A host-local multi-row edit goes through one `CommitOwnerEdit`
+(`crates/gitterm-core/src/desktop_store/catalog_owner.rs:310`), and the
+dedicated `MoveTab` RPC also commits both rows together
+(`src/agentd/workspace_catalog/mod.rs:540`). GPUI's explicit cross-workspace
+transfer action is for conversations (`gpui/crates/shell/src/work_sidebar.rs:4038`).
+Attention retains terminal titles through the two-revision case. On a
+permanent desktop close the pane stops the terminal
+(`gpui/crates/shell/src/sessions.rs:524`), and the agent releases the retained
+state when it handles the stop, before the terminal exit arrives
+(`src/agentd/sessions.rs:1293`). A row deletion by itself can represent the
+first half of a move.
+
+The mirrors guard scans both GPUI source trees. It checks timer construction
+in `loop`, `while` and `for` bodies and follows named calls from timed
+loops to known mirror snapshots. Its callsite exceptions cover the
+TaskHost stream initialization and drain deadlines, stream backoff,
+event-driven demand deadlines, animation clocks, existing local sampling
+and finite catalog batches. Outside loop bodies, `schedule_cwd_save`
+debounces terminal directory writes and `retry_mirror_projection` schedules
+one retry after a catalog projection error. The visible Find overview sample is tracked
+separately in Slice 4. Indirect calls through function values, aliases,
+ambiguous names, macro-generated loops and cadence implemented outside a
+lexical timer loop require diff review.
 
 The default and Excalidraw root suites, the full GPUI workspace suite,
 both root all-target Clippy variants and GPUI all-target Clippy on Rust
@@ -1998,6 +2064,11 @@ changes.
     An agent restart forgets it. The claim expires when the workspace owns its first
     chat, parks, closes or is deleted. v6 kept the claim in the app's
     memory. Claims do not enter the workspace document.
+13. **Repo discovery follows the saved repo entry.** A second workspace that
+    shares a home folder but has no saved repo entry no longer inherits the
+    first one's environment. Discovery runs one folder probe at a time, so a
+    folder that never answers holds up later repo joins until the agent
+    restarts. It never holds up a save.
 
 Kept as v6: status reducer constants; no git file watchers; Find coverage
 (Claude, Codex, Pi), order and matching; the watcher floor and 60 s safety

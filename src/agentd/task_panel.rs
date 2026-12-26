@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::task::{Id, JoinSet};
 
@@ -445,11 +446,12 @@ impl Publishes {
             .store()
             .as_ref()
             .ok_or("GitTerm's task store is unavailable")?;
-        let file = exec
+        let mut file = exec
             .callers
             .workspace_document()
             .ok_or("workspace catalog unavailable")??;
-        let account = gitterm_core::task_host::task_workspace_gh_account(&file, store, &task_id)?;
+        let store = store.shared_committed_view();
+        let publish_task_id = task_id.clone();
         let (path, branch, base, title, body) = (
             path.clone(),
             branch.clone(),
@@ -458,25 +460,35 @@ impl Publishes {
             body.clone(),
         );
         // Tokio waits for spawn_blocking work when the agent runtime exits.
-        // The publish thread holds only git inputs and cannot persist task data.
+        // The publish thread holds read-only inputs and cannot persist task data.
         let (send, result) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("task-publish".into())
             .spawn(move || {
-                let published = match publish {
-                    TaskPublish::PushBranch => {
-                        task_worktree::push_task_branch_blocking(&path, &branch, account.as_deref())
+                let published = (|| {
+                    Arc::make_mut(&mut file).normalize_repos();
+                    let account = gitterm_core::task_host::task_workspace_gh_account(
+                        &file,
+                        &store,
+                        &publish_task_id,
+                    )?;
+                    match publish {
+                        TaskPublish::PushBranch => task_worktree::push_task_branch_blocking(
+                            &path,
+                            &branch,
+                            account.as_deref(),
+                        ),
+                        TaskPublish::OpenDraftPr => task_worktree::open_task_draft_pr_blocking(
+                            &path,
+                            &branch,
+                            &base,
+                            &title,
+                            &body,
+                            account.as_deref(),
+                        ),
                     }
-                    TaskPublish::OpenDraftPr => task_worktree::open_task_draft_pr_blocking(
-                        &path,
-                        &branch,
-                        &base,
-                        &title,
-                        &body,
-                        account.as_deref(),
-                    ),
-                }
-                .map_err(|error| error.to_string());
+                    .map_err(|error| error.to_string())
+                })();
                 let _ = send.send(published);
             })
             .map_err(|error| format!("Start task publish: {error}"))?;

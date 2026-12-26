@@ -17,6 +17,10 @@ use gitterm_core::remote::{
 
 /// Conversation id and agent chat id pairs, from the complete running list.
 pub type RunningChatList = Vec<(String, String)>;
+pub(crate) type AdoptionSnapshot = (
+    Vec<gitterm_core::remote::client::RunningClaudeChat>,
+    Vec<String>,
+);
 pub(crate) type RemoteRead<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>;
 
@@ -225,16 +229,12 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<Vec<gitterm_core::remote::client::RunningClaudeChat>, String> {
         Err("Remote running chats unavailable".into())
     }
-    fn live_chats_for_adoption(
-        &self,
-        remote: &RemoteAgentConfig,
-    ) -> RemoteRead<Vec<gitterm_core::remote::client::RunningClaudeChat>> {
+    fn live_chats_for_adoption(&self, remote: &RemoteAgentConfig) -> RemoteRead<AdoptionSnapshot> {
         let backend = self.backend(remote);
         Box::pin(async move {
             backend?
                 .claude_chat_snapshot()
                 .await
-                .map(|(chats, _)| chats)
                 .map_err(|error| error.to_string())
         })
     }

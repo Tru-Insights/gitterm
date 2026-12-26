@@ -191,7 +191,7 @@ fn same_repo_inputs(before: &[ChatIndexEntry], after: &[ChatIndexEntry]) -> bool
             && before.cwd == after.cwd
             && before.repo_root == after.repo_root
             && before.root_id == after.root_id
-            && before.facts == after.facts
+            && same_repo_facts(before.facts.as_ref(), after.facts.as_ref())
     }
     let Some((old, new)) = before
         .iter()
@@ -215,6 +215,51 @@ fn same_repo_inputs(before: &[ChatIndexEntry], after: &[ChatIndexEntry]) -> bool
                 .remove(&identity(entry))
                 .is_some_and(|prior| same(prior, entry))
         })
+}
+
+fn same_repo_facts(
+    before: Option<&crate::chat_facts::ChatFacts>,
+    after: Option<&crate::chat_facts::ChatFacts>,
+) -> bool {
+    use crate::chat_facts::{ChatFacts, ChildKind};
+    fn touches(facts: &ChatFacts) -> impl Iterator<Item = &std::path::PathBuf> {
+        facts
+            .repos_touched
+            .iter()
+            .filter(|repo| repo.edits > 0)
+            .map(|repo| &repo.dir)
+    }
+    fn checkouts(
+        facts: &ChatFacts,
+    ) -> impl Iterator<Item = (&std::path::PathBuf, &std::path::PathBuf, bool)> {
+        facts
+            .checkouts
+            .iter()
+            .map(|checkout| (&checkout.dir, &checkout.repo, checkout.edits > 0))
+    }
+    fn workers(facts: &ChatFacts) -> impl Iterator<Item = &str> {
+        facts
+            .children
+            .iter()
+            .filter(|child| child.kind == ChildKind::Worker)
+            .filter_map(|child| child.task_id.as_deref())
+    }
+    before
+        .into_iter()
+        .flat_map(touches)
+        .eq(after.into_iter().flat_map(touches))
+        && before
+            .into_iter()
+            .flat_map(checkouts)
+            .eq(after.into_iter().flat_map(checkouts))
+        && before
+            .into_iter()
+            .flat_map(workers)
+            .eq(after.into_iter().flat_map(workers))
+        && before
+            .into_iter()
+            .flat_map(|facts| &facts.repo_work)
+            .eq(after.into_iter().flat_map(|facts| &facts.repo_work))
 }
 
 fn partition(

@@ -466,7 +466,8 @@ async fn managed_creation_replays_the_row_and_initial_tab_receipt() {
     };
     let intent = uuid::Uuid::new_v4().to_string();
     let mut notices = writer.subscribe();
-    let claims = writer.work_inputs().claims.subscribe();
+    let claims = writer.work_inputs().subscribe();
+    let before_claim = claims.borrow().version;
     let create = || {
         writer.mutate(
             Some(first.catalog_id.clone()),
@@ -478,7 +479,7 @@ async fn managed_creation_replays_the_row_and_initial_tab_receipt() {
     };
     let receipt = create().await.unwrap();
     assert_eq!(create().await.unwrap(), receipt);
-    assert_eq!(*claims.borrow(), 1);
+    assert_eq!(claims.borrow().version, before_claim + 1);
     let delta = notices.try_recv().unwrap();
     assert_eq!(delta.rows.len(), 1);
     let row = &delta.rows[0].row;

@@ -581,26 +581,22 @@ impl LocalHost {
     /// durable intents before restoring the registry.
     pub fn closed_session_uids(&self) -> Vec<String> {
         let records = self.records.lock().expect("registry poisoned");
-        let mut closed = self.closed.lock().expect("requested closes poisoned");
-        let mut next = closed.clone();
-        if prune_closed(&mut next, close_time()) {
-            match write_closed(&self.closed_path, &next) {
-                Ok(()) => *closed = next,
-                Err(error) => eprintln!("[agent] prune requested chat closes: {error}"),
-            }
-        }
+        let closed = self.closed.lock().expect("requested closes poisoned");
         if closed.is_empty() {
             return Vec::new();
         }
+        let now = close_time();
         let live: std::collections::HashSet<_> = records
             .values()
             .filter(|record| record.has_live_uid())
             .map(|record| record.start.session_uid.as_str())
             .collect();
         closed
-            .keys()
-            .filter(|uid| !live.contains(uid.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(uid, at)| {
+                now.saturating_sub(**at) <= CLOSE_RETENTION_SECS && !live.contains(uid.as_str())
+            })
+            .map(|(uid, _)| uid.clone())
             .collect()
     }
 
@@ -4014,6 +4010,34 @@ mod tests {
                 "retain pre-close-patch stop semantics"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn close_snapshot_filters_expired_entries_without_persisting_until_a_close() {
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let mut closed = HashMap::from([
+            (
+                "fixture-expired".into(),
+                close_time() - CLOSE_RETENTION_SECS - 1,
+            ),
+            ("fixture-current".into(), close_time()),
+        ]);
+        write_closed(&host.closed_path, &closed).unwrap();
+        host.closed.lock().unwrap().clone_from(&closed);
+        let bytes = std::fs::read(&host.closed_path).unwrap();
+
+        assert_eq!(host.closed_session_uids(), ["fixture-current"]);
+        assert_eq!(std::fs::read(&host.closed_path).unwrap(), bytes);
+
+        assert!(host.record_tab_close("fixture-new").unwrap());
+        closed.remove("fixture-expired");
+        let saved: HashMap<String, u64> =
+            serde_json::from_slice(&std::fs::read(&host.closed_path).unwrap()).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved.get("fixture-current"), closed.get("fixture-current"));
+        assert!(saved.contains_key("fixture-new"));
     }
 
     #[tokio::test]
