@@ -121,11 +121,6 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "review popover context",
     ),
     (
-        "shell/src/remote_shell.rs",
-        "launch::restored_terminal_paths",
-        "terminal restore paths",
-    ),
-    (
         "shell/src/chat/background.rs",
         "turn_snapshots::maintain_projected_cancellable",
         "turn snapshot maintenance",

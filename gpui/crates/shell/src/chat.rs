@@ -11,7 +11,6 @@ pub(crate) use acp::host_attention as acp_host_attention;
 pub(crate) use acp::live_acp_catalog;
 mod checkout;
 mod controls;
-mod external;
 #[cfg(test)]
 mod fence;
 #[cfg(test)]
@@ -560,7 +559,6 @@ pub(crate) struct ChatPane {
     /// The cards' ids and states when the checkout's HEAD was last read.
     head_read_for: Vec<(String, String)>,
     _head_load: Option<gpui::Task<()>>,
-    _external_watch: Option<gpui::Task<()>>,
     _release: gpui::Subscription,
     _roster_subscription: gpui::Subscription,
     _delegation_subscription: gpui::Subscription,
@@ -796,7 +794,6 @@ impl ChatPane {
             held: Default::default(),
             head_read_for: vec![],
             _head_load: None,
-            _external_watch: None,
             _release: cx.on_release(|pane, cx| pane.quit_runtime(cx)),
             _roster_subscription: roster_subscription,
             _delegation_subscription: delegation_subscription,
@@ -1203,7 +1200,6 @@ impl ChatPane {
             held: Default::default(),
             head_read_for: vec![],
             _head_load: None,
-            _external_watch: None,
             _release: cx.on_release(|pane, cx| pane.quit_runtime(cx)),
             _roster_subscription: roster_subscription,
             _delegation_subscription: delegation_subscription,
@@ -1953,7 +1949,6 @@ impl ChatPane {
         #[cfg(not(unix))]
         let waiting_for_preview = false;
         self.controller.runtime = Some(runtime);
-        self.watch_external_runs(cx);
         self.controller.just_spawned = self.controller.live;
         if self.controller.remote
             || (self.controller.live

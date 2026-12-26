@@ -2919,9 +2919,10 @@ impl Shell {
             {
                 continue;
             }
+            let saved_dir = PathBuf::from(&tab.dir);
             let is_local_shell =
-                !remote_agent && tab.startup_command.is_none() && Path::new(&tab.dir).is_dir();
-            let paths = launch::restored_terminal_paths(!is_local_shell, &tab, dirs::home_dir());
+                !remote_agent && tab.startup_command.is_none() && saved_dir.is_dir();
+            let remote_display_cwd = || launch::attach_cwd(true, &saved_dir, dirs::home_dir());
             let result = if let Some((remote, id)) = catalog_session {
                 let terminal = crate::terminal_setup::remote_pty(
                     gitterm_terminal::AgentTerminalSource::Attach {
@@ -2932,7 +2933,7 @@ impl Shell {
                     self.remote.client.clone(),
                 );
                 host.update(cx, |host, cx| {
-                    host.open_remote_terminal(&tab, paths.cwd.clone(), terminal, cx)
+                    host.open_remote_terminal(&tab, remote_display_cwd(), terminal, cx)
                 })
             } else if is_local_shell {
                 host.update(cx, |host, cx| {
@@ -2975,7 +2976,7 @@ impl Shell {
                         *reattach = agent_uid;
                     }
                     host.update(cx, |host, cx| {
-                        host.open_remote_terminal(&tab, paths.cwd.clone(), terminal, cx)
+                        host.open_remote_terminal(&tab, remote_display_cwd(), terminal, cx)
                     })
                 })
             };
@@ -2987,7 +2988,7 @@ impl Shell {
                         self.adopt_terminal_view(&pane, view, launched.target, window, cx);
                         pane.update(cx, |pane, cx| {
                             pane.terminal_cwd = Some(launched.cwd);
-                            pane.terminal_saved_dir = Some(paths.current_dir);
+                            pane.terminal_saved_dir = Some(saved_dir);
                             pane.exited = false;
                             pane.startup_command = launched.startup_command;
                             pane.chat_session_id = launched.chat_session_id;
@@ -3009,7 +3010,7 @@ impl Shell {
                     pane.session = Some(target);
                     pane.startup_command = tab.startup_command;
                     pane.chat_session_id = tab.chat_session_id;
-                    pane.terminal_saved_dir = Some(paths.current_dir);
+                    pane.terminal_saved_dir = Some(saved_dir);
                     pane.exited = true;
                     pane.content = crate::pane::PaneContent::Error(format!(
                         "Restore remote terminal: {error}"

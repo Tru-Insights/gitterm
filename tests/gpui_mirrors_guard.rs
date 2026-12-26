@@ -123,7 +123,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     // Existing local process, browser telemetry, terminal and file sampling.
     ("shell/src/browser.rs", "start_browser_poll", "timer(Duration::from_secs(1))"),
     ("shell/src/chat/background.rs", "watch_chat_background", "timer(SNAPSHOT_SWEEP)"),
-    ("shell/src/chat/external.rs", "watch_external_runs", "timer(Duration::from_secs(5))"),
     ("shell/src/lib.rs", "with_owner_settings", "timer(std::time::Duration::from_secs(15))"),
     ("shell/src/lib.rs", "run_repo", "timer(std::time::Duration::from_secs(2))"),
     ("shell/src/lifetime.rs", "watch_signals", "timer(Duration::from_millis(200))"),
@@ -251,6 +250,7 @@ impl Guard {
                 let operation = match call.name.as_str() {
                     "interval" | "interval_at" | "start_mirror_poll" | "poll_mirrors"
                     | "IngressPoll" => "periodic mirror polling",
+                    "Libproc" | "watch_external_runs" => "desktop external-run discovery",
                     "new_current_thread" | "new_multi_thread" | "thread::Builder"
                         if source.mirror_module =>
                     {
@@ -345,6 +345,12 @@ impl<'ast> Visit<'ast> for Guard {
         }
         syn::visit::visit_path(self, path);
     }
+
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        if ident == "Libproc" || ident == "watch_external_runs" {
+            self.call(ident);
+        }
+    }
 }
 
 fn scan(path: &Path, guard: &mut Guard) {
@@ -411,6 +417,10 @@ fn gpui_mirrors_guard_rejects_planted_timer_and_snapshot_polls() {
         (
             "async fn mirror() { loop { tokio::select! { () = sleep(REFRESH) => {} } } }",
             "timer constructed",
+        ),
+        (
+            "use gitterm_core::codex_exec::Libproc as Processes;",
+            "desktop external-run discovery",
         ),
     ] {
         let mut guard = Guard::default();

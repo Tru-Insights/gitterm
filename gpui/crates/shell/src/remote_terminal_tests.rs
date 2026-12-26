@@ -342,6 +342,23 @@ fn golive19_live_agent_preset_cwd_and_restart_only_attach(cx: &mut TestAppContex
     assert!(specs.borrow().is_empty() && restored_specs.borrow().is_empty());
     restored_shell.read_with(vcx, |shell, cx| {
         assert_eq!(golive19_attached_terminals(shell.active(cx), cx), 3);
+        let home = dirs::home_dir().unwrap();
+        for pane in shell.active(cx).panes.values() {
+            let pane = pane.read(cx);
+            if pane
+                .startup_command
+                .as_deref()
+                .is_some_and(|command| command.contains(" attach --endpoint "))
+            {
+                assert_eq!(pane.terminal_cwd.as_deref(), Some(home.as_path()));
+                let target = pane.session.as_ref().unwrap();
+                let row = saved
+                    .iter()
+                    .find(|row| row.session_uid.as_deref() == Some(target.session_uid.as_str()))
+                    .unwrap();
+                assert_eq!(pane.terminal_saved_dir.as_deref(), Some(Path::new(&row.dir)));
+            }
+        }
     });
     let again = restored_shell.read_with(vcx, |shell, cx| {
         shell.live_workspace_tabs(shell.active(cx).runtime_uid, cx)
@@ -352,6 +369,80 @@ fn golive19_live_agent_preset_cwd_and_restart_only_attach(cx: &mut TestAppContex
     );
     golive19_stop(&restored_shell, vcx);
     restored_host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn terminal_restore_has_no_desktop_git_discovery(cx: &mut TestAppContext) {
+    if child("terminal_restore_has_no_desktop_git_discovery") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let (fixture, git) = fixture();
+    let nested = git.repo.join("nested");
+    let with_repo = nested.join("with-repo");
+    let missing = git.repo.join("missing");
+    let plain = git.root.join("plain");
+    std::fs::create_dir_all(&with_repo).unwrap();
+    std::fs::create_dir(&plain).unwrap();
+    let uid_nested = "pty-00000000-0000-4000-8000-000000000011";
+    let uid_with_repo = "pty-00000000-0000-4000-8000-000000000012";
+    let uid_plain = "pty-00000000-0000-4000-8000-000000000013";
+    let uid_missing = "pty-00000000-0000-4000-8000-000000000014";
+    review19_write(
+        &fixture,
+        &json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "name": "Fixture legacy", "abbrev": "FX", "dir": git.repo, "color": "blue",
+                "remote_session": {
+                    "label": "Fixture", "host_name": "fixture.invalid",
+                    "ssh_target": "fixture.invalid", "identity_file": "",
+                    "session_name": "fixture", "remote_dir": "/fixture/remote"
+                },
+                "tabs": [
+                    {"dir": nested, "session_uid": uid_nested},
+                    {"dir": with_repo, "repo_dir": git.repo, "session_uid": uid_with_repo},
+                    {"dir": plain, "session_uid": uid_plain},
+                    {"dir": missing, "repo_dir": git.repo, "session_uid": uid_missing}
+                ]
+            }]
+        }),
+    );
+    let (host, _) = golive19_start(&fixture, cx);
+    cx.update(|cx| cx.set_global(crate::terminal_setup::ExerciseAgentShell));
+    let (shell, vcx) = golive19_shell(&fixture, &host, cx);
+    shell.read_with(vcx, |shell, cx| {
+        let state = shell.active(cx);
+        for (uid, dir) in [
+            (uid_nested, nested.as_path()),
+            (uid_with_repo, with_repo.as_path()),
+            (uid_plain, plain.as_path()),
+            (uid_missing, missing.as_path()),
+        ] {
+            let pane = state
+                .panes
+                .values()
+                .map(|pane| pane.read(cx))
+                .find(|pane| {
+                    pane.session
+                        .as_ref()
+                        .is_some_and(|target| target.session_uid == uid)
+                })
+                .unwrap_or_else(|| panic!("restore lost session identity {uid}"));
+            assert_eq!(pane.terminal_saved_dir.as_deref(), Some(dir), "{uid}");
+            if uid == uid_missing {
+                assert!(matches!(pane.content, crate::pane::PaneContent::Error(_)));
+            } else {
+                assert_eq!(pane.terminal_cwd.as_deref(), Some(dir), "{uid}");
+                let crate::pane::PaneContent::Terminal(view) = &pane.content else {
+                    panic!("expected terminal {uid}");
+                };
+                assert!(view.read(cx).backend().child_pid().is_none());
+            }
+        }
+    });
+    golive19_stop(&shell, vcx);
+    host.update(vcx, |host, cx| host.quit(cx));
 }
 
 fn review19_document() -> serde_json::Value {
