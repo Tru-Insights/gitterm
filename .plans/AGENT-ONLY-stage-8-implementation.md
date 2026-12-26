@@ -917,7 +917,7 @@ shows the reason and repair actions for both.
   `current_exe()` descriptor. If they differ, the path no longer
   names the running image, so the process cannot report a matching
   hash or refresh the guard. If they match, SHA-256 that descriptor
-  once using the existing `sha2` crate.
+  once using the agent's existing `ring` digest implementation.
 
 **Repair and rollback.** An equal-version `RequestUpdate` repeats the
 verification and self-check, and repairs the plist and token permissions

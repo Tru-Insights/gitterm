@@ -4,7 +4,7 @@
 pub(super) mod admission;
 mod creation;
 mod desktop_edits;
-mod disk;
+pub(super) mod disk;
 #[cfg(target_os = "macos")]
 pub mod import;
 #[cfg(target_os = "macos")]

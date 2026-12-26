@@ -27,6 +27,8 @@ pub mod stage4;
 #[cfg(target_os = "macos")]
 mod stage6;
 pub mod state_handoff;
+#[cfg(target_os = "macos")]
+pub mod update;
 mod usage_report;
 
 pub mod local_host;

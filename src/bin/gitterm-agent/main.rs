@@ -57,6 +57,33 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             println!("{}", gitterm::agentd::config::AGENT_VERSION);
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        Some("--store-support") => {
+            if args.next().is_some() {
+                return Err("--store-support takes no arguments".into());
+            }
+            println!(
+                "{}",
+                serde_json::to_string(&gitterm::agentd::update::store_support())?
+            );
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("selfcheck") => {
+            let args: Vec<_> = args.collect();
+            let [root_flag, root, token_flag, token] = args.as_slice() else {
+                return Err("usage: selfcheck --root <root> --token-file <token>".into());
+            };
+            if root_flag != "--root" || token_flag != "--token-file" {
+                return Err("usage: selfcheck --root <root> --token-file <token>".into());
+            }
+            gitterm::agentd::update::selfcheck(
+                std::path::Path::new(root),
+                std::path::Path::new(token),
+            )
+            .await?;
+            Ok(())
+        }
         #[cfg(unix)]
         Some("install") => {
             if args.next().is_some() {

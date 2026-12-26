@@ -59,18 +59,30 @@ fn io_at(path: &Path, error: io::Error) -> CatalogError {
 }
 
 pub(super) fn load(lock: &StateLock) -> Result<Catalog> {
-    let path = lock.root().join(FILE_NAME);
-    let file = match open_regular(&path) {
+    load_file(&lock.root().join(FILE_NAME))
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::agentd) fn check_update_catalog(root: &Path) -> anyhow::Result<bool> {
+    match load_file(&root.join(FILE_NAME)) {
+        Ok(_) => Ok(true),
+        Err(CatalogError::Inactive) => Ok(false),
+        Err(error) => anyhow::bail!("open workspace catalog: {error:?}"),
+    }
+}
+
+fn load_file(path: &Path) -> Result<Catalog> {
+    let file = match open_regular(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return match fs::symlink_metadata(&path) {
+            return match fs::symlink_metadata(path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     Err(CatalogError::Inactive)
                 }
-                _ => Err(io_at(&path, error)),
+                _ => Err(io_at(path, error)),
             };
         }
-        Err(error) => return Err(io_at(&path, error)),
+        Err(error) => return Err(io_at(path, error)),
     };
     let catalog: Catalog = serde_json::from_reader(io::BufReader::new(file)).map_err(|error| {
         CatalogError::Invalid(format!(

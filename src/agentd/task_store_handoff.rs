@@ -37,6 +37,18 @@ struct SourceFence {
     destination: (u64, u64),
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn check_update_receipt(root: &Path) -> anyhow::Result<bool> {
+    let path = root.join(RECEIPT);
+    let saved: Option<Receipt> =
+        super::state_handoff::read_optional(&path).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let Some(saved) = saved else { return Ok(false) };
+    if saved.version != VERSION || saved.archive.as_deref().is_some_and(|path| path != ARCHIVE) {
+        anyhow::bail!("unsupported task handoff receipt {}", path.display());
+    }
+    Ok(saved.active)
+}
+
 impl TaskLeases {
     pub(super) fn destination(&self) -> &StateLock {
         &self.destination

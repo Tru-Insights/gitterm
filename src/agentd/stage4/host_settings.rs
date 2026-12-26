@@ -23,6 +23,17 @@ const RECEIPT_LIMIT: usize = 256;
 /// Group deltas a watcher may fall behind before it gets a reset.
 pub const WATCH_QUEUE: usize = 256;
 
+pub(in crate::agentd) fn check_update_store(path: &Path) -> anyhow::Result<()> {
+    use crate::agentd::state_handoff;
+    let (bytes, _) = state_handoff::read_source_file(path)
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .ok_or_else(|| anyhow::anyhow!("missing host settings store {}", path.display()))?;
+    let record = RecordFile::parse(path.into(), String::from_utf8(bytes)?)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    HostSnapshot::build(&record).map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
 /// What agent consumers and clients read.
 #[derive(Debug)]
 pub struct HostSnapshot {
