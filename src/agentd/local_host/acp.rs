@@ -48,6 +48,10 @@ fn legacy_origin_unknown() -> bool {
 }
 
 impl Registration {
+    pub(super) fn is_open(&self) -> bool {
+        !self.closed
+    }
+
     pub(super) fn is_closed(&self) -> bool {
         self.closed
     }
@@ -276,6 +280,10 @@ impl LocalHost {
         drop(records);
         if !changed {
             return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(attention) = self.attention() {
+            attention.close_chat(uid);
         }
         self.unregistered(uid.to_owned());
         self.emit(task_host_event::Message::ChatClosed(

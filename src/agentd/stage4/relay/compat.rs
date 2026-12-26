@@ -99,6 +99,10 @@ pub(super) enum Fallback {
 }
 
 impl Method {
+    pub fn is_attention_watch(&self) -> bool {
+        matches!(self, Self::Attention("Watch"))
+    }
+
     pub fn from_path(path: &str) -> Option<Self> {
         let (service, method) = path.strip_prefix('/')?.split_once('/')?;
         match (service, method) {
@@ -125,13 +129,15 @@ impl Method {
         use crate::agentd::{attention_service, find_service, repo_feed, server::worker_summaries};
         let fallback = match self {
             Self::Workers if !hello.has(worker_summaries::watch::CAPABILITY) => Fallback::Workers,
-            Self::Attention(method) if !hello.has(attention_service::CAPABILITY) => match *method {
-                "Watch" => Fallback::Attention,
-                "SetFront" => Fallback::AttentionFront,
-                "SetNotify" => Fallback::AttentionNotify,
-                "Ack" => Fallback::AttentionAck,
-                _ => return Err(update_agent()),
-            },
+            Self::Attention(method) if !hello.has(attention_service::CLOSE_CAPABILITY) => {
+                match *method {
+                    "Watch" => Fallback::Attention,
+                    "SetFront" => Fallback::AttentionFront,
+                    "SetNotify" => Fallback::AttentionNotify,
+                    "Ack" => Fallback::AttentionAck,
+                    _ => return Err(update_agent()),
+                }
+            }
             Self::Repo(method) if !hello.has(repo_feed::CAPABILITY) => match *method {
                 "WatchCheckout" => Fallback::Status,
                 "SetDemand" => Fallback::StatusDemand,

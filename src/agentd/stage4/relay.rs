@@ -607,6 +607,10 @@ async fn forward_request(
         .as_ref()
         .clone()
         .cancelled_owned();
+    let mut attention_source = method
+        .as_ref()
+        .filter(|method| method.is_attention_watch())
+        .map(|_| remote.transport.link.native_attention.subscribe());
     let mut ended: Pin<Box<dyn std::future::Future<Output = Status> + Send>> =
         Box::pin(async move {
             tokio::select! {
@@ -630,6 +634,19 @@ async fn forward_request(
     } else {
         None
     };
+    if let Some(source) = attention_source.as_mut() {
+        if *source.borrow_and_update() != fallback.is_none() {
+            return Err(Status::unavailable("Remote Attention source changed"));
+        }
+    }
+    if let Some(mut source) = attention_source {
+        ended = Box::pin(async move {
+            tokio::select! {
+                status = ended => status,
+                _ = source.changed() => Status::unavailable("Remote Attention source changed"),
+            }
+        });
+    }
     let mut headers = http::HeaderMap::new();
     for (name, value) in &parts.headers {
         if metadata::FORWARD.contains(&name.as_str()) {

@@ -259,9 +259,9 @@ impl AttentionHub {
                 continue;
             }
             let moves_now = added.contains_key(session);
-            // Chat moves can span two catalog saves. A terminal either moves
-            // in the same commit or closes without sending ChatClosed.
-            if chat_tab || moves_now {
+            // Keep state for a live terminal while its tab is between
+            // workspaces. The session's exit releases this retained state.
+            if chat_tab || moves_now || state.terminals.contains_key(session) {
                 state
                     .removed_catalog_chats
                     .insert(session.into(), workspace.into());
@@ -273,13 +273,18 @@ impl AttentionHub {
             }
         }
         for (session, workspace) in added {
-            if let Some(chat) = state
-                .removed_catalog_chats
-                .remove(session)
-                .and_then(|_| state.chats.get_mut(session))
-            {
+            if state.removed_catalog_chats.remove(session).is_none() {
+                continue;
+            }
+            let chat = state.chats.get_mut(session).map(|chat| {
                 chat.workspace = workspace.into();
-                let row = chat.project();
+                chat.project()
+            });
+            let terminal = state.terminals.get_mut(session).map(|terminal| {
+                terminal.workspace = workspace.into();
+                terminal.clone()
+            });
+            if let Some(row) = terminal.or(chat) {
                 observed |= self.set_row(
                     &mut state,
                     TargetId::Session(session.into()),
@@ -295,6 +300,14 @@ impl AttentionHub {
 
     pub(in crate::agentd) fn close_chat(&self, session: &str) {
         let mut state = self.state.lock().unwrap();
+        if self
+            .local_host
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|host| host.uid_is_registered(session))
+        {
+            return;
+        }
         let removed = state.removed_catalog_chats.remove(session).is_some();
         let tracked = state.chats.remove(session).is_some();
         // The runtime close can reach us before the catalog subscriber.
@@ -305,6 +318,7 @@ impl AttentionHub {
         if tracked && self.set_row(&mut state, TargetId::Session(session.into()), None, now) {
             self.observe(&mut state, now);
         }
+        self.publish_close(&mut state, session, now);
     }
 
     pub(super) fn visit(
@@ -376,9 +390,10 @@ impl AttentionHub {
         let now = Time::now();
         let id = TargetId::Session(session.into());
         if let Some(workspace) = workspace {
+            let before = state.terminals.get(session);
             let row = terminal_projection(
-                state.rows.get(&id),
-                workspace,
+                before,
+                before.map_or(workspace, |row| &row.workspace),
                 None,
                 fallback,
                 title.as_deref(),
@@ -386,6 +401,10 @@ impl AttentionHub {
                 false,
                 now,
             );
+            state.terminals.insert(session.into(), row.clone());
+            if state.removed_catalog_chats.contains_key(session) {
+                return;
+            }
             if self.set_row(&mut state, id, Some(row), now) {
                 self.observe(&mut state, now);
             }
@@ -409,6 +428,8 @@ impl AttentionHub {
                 worker.terminal = None;
                 worker.title_observed = false;
             }
+        } else if state.terminals.remove(session).is_some() {
+            state.removed_catalog_chats.remove(session);
         }
         if self.set_row(&mut state, TargetId::Session(session.into()), None, now) {
             self.observe(&mut state, now);
@@ -812,10 +833,17 @@ impl AttentionHub {
         &self,
         catalog: Arc<Snapshot>,
         chats: Vec<pb::ClaudeChatInfo>,
+        closed: HashSet<String>,
         workers: impl Iterator<Item = (String, pb::WorkerSummary)>,
     ) {
         let now = Time::now();
         let mut state = self.state.lock().unwrap();
+        let previous_closes = std::mem::replace(&mut state.legacy_closes, closed);
+        let new_closes: Vec<_> = state
+            .legacy_closes
+            .difference(&previous_closes)
+            .cloned()
+            .collect();
         let mut next = HashMap::new();
         let names: HashMap<_, _> = catalog
             .row_positions
@@ -897,6 +925,9 @@ impl AttentionHub {
         }
         if changed {
             self.observe(&mut state, now);
+        }
+        for uid in new_closes {
+            self.publish_close(&mut state, &uid, now);
         }
     }
 }

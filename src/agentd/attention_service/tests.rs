@@ -1537,6 +1537,57 @@ async fn a_tab_moved_in_two_catalog_revisions_keeps_pending_input() {
 }
 
 #[tokio::test]
+async fn live_terminal_keeps_its_title_through_two_catalog_revisions() {
+    const DESTINATION: &str = "fixture-terminal-destination";
+    let app = Desktop::new().await;
+    let mut old = (*app.hub.catalog().unwrap()).clone();
+    old.document["workspaces"][0]["tabs"][0]["tab_kind"] = "terminal".into();
+    let mut removed = old.clone();
+    let tabs = std::mem::replace(&mut removed.document["workspaces"][0]["tabs"], json!([]));
+    removed.document["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"workspace_uid": DESTINATION, "tabs": []}));
+    removed.index_workspace_rows();
+    let mut moved = removed.clone();
+    moved.document["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["tabs"] = tabs;
+    app.hub
+        .terminal_title(SESSION, Some(WS), "Fixture", Some("◐ Working".into()));
+    let mut viewer = app.watch(VIEWER, false, None, 0);
+
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    assert!(matches!(viewer.events.try_recv().unwrap().event,
+        Some(Event::RemovedSessionUid(uid)) if uid == SESSION));
+    assert!(
+        viewer.events.try_recv().is_err(),
+        "a move does not close a terminal"
+    );
+    let title = "◑ Still working";
+    app.hub
+        .terminal_title(SESSION, Some(WS), "Fixture", Some(title.into()));
+    assert!(app.hub.test_session(SESSION).is_none());
+
+    app.hub
+        .reconcile_catalog_chats(&removed, &moved, &HashSet::from([DESTINATION]), app.at(2));
+    let (row, pending_move) = {
+        let state = app.hub.state.lock().unwrap();
+        (
+            state.rows[&TargetId::Session(SESSION.into())].clone(),
+            state.removed_catalog_chats.contains_key(SESSION),
+        )
+    };
+    assert_eq!(row.workspace, DESTINATION);
+    assert!(row.running);
+    assert_eq!(row.title, "Still working");
+    assert!(!pending_move);
+}
+
+#[tokio::test]
 async fn a_delegation_completed_between_catalog_revisions_reaches_the_moved_parent() {
     let app = Desktop::new().await;
     let mut store = app.task_store();

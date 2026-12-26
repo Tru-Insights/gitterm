@@ -729,6 +729,16 @@ impl DesktopStore {
         )
     }
 
+    /// An event can lose its local target while a device edit is queued.
+    /// A missing target leaves both the host and device documents untouched.
+    pub fn project_device_views_if<T, U: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
+    ) -> Receipt<Option<U>> {
+        self.edit_workspaces_if(edit, publish, false)
+    }
+
     /// Make the committed row and its queue order available before any later
     /// transaction can publish an acknowledgement.
     pub fn transact_workspaces_with_order<T, U: Send + 'static>(
@@ -785,8 +795,17 @@ impl DesktopStore {
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
     ) -> Receipt<Option<U>> {
+        self.edit_workspaces_if(edit, publish, true)
+    }
+
+    fn edit_workspaces_if<T, U: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
+        host_tabs: bool,
+    ) -> Receipt<Option<U>> {
         self.submit(move |state, root, notices, _| {
-            let result = state.commit_workspaces(root, notices, edit, true, None)?;
+            let result = state.commit_workspaces(root, notices, edit, host_tabs, None)?;
             Ok(result.map(|result| {
                 let LoadState::Valid(file) = &state.workspaces.loaded else {
                     unreachable!()

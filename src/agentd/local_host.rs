@@ -59,6 +59,10 @@ struct PhoneStartRecord {
 }
 
 impl Record {
+    fn has_live_uid(&self) -> bool {
+        !self.is_phone_terminal() && self.acp.as_ref().is_none_or(|acp| acp.is_open())
+    }
+
     fn legacy_allowed_tools_set() -> bool {
         // Older rows do not record whether they came from a saved tab.
         true
@@ -585,15 +589,32 @@ impl LocalHost {
                 Err(error) => eprintln!("[agent] prune requested chat closes: {error}"),
             }
         }
+        if closed.is_empty() {
+            return Vec::new();
+        }
+        let live: std::collections::HashSet<_> = records
+            .values()
+            .filter(|record| record.has_live_uid())
+            .map(|record| record.start.session_uid.as_str())
+            .collect();
         closed
             .keys()
-            .filter(|uid| {
-                !records.values().any(|r| {
-                    r.acp.is_none() && &r.start.session_uid == *uid && !r.is_phone_terminal()
-                })
-            })
+            .filter(|uid| !live.contains(uid.as_str()))
             .cloned()
             .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn uid_is_registered(&self, uid: &str) -> bool {
+        self.records
+            .lock()
+            .expect("registry poisoned")
+            .values()
+            .any(|record| {
+                record.acp.is_none()
+                    && !record.is_phone_terminal()
+                    && record.start.session_uid == uid
+            })
     }
 
     pub(super) fn browser_terminal_caller(&self, uid: &str) -> bool {
@@ -1939,12 +1960,6 @@ impl LocalHost {
     }
 
     fn emit(&self, message: task_host_event::Message) {
-        #[cfg(target_os = "macos")]
-        if let (Some(attention), task_host_event::Message::ChatClosed(chat)) =
-            (self.attention(), &message)
-        {
-            attention.close_chat(&chat.session_uid);
-        }
         if let task_host_event::Message::ChatState(state) = &message {
             self.task_chat_state(state.clone());
         }
@@ -2539,6 +2554,10 @@ impl ChatEventWatcher for LocalHost {
         }
         self.discard_task_progress(chat_id);
         drop(rows);
+        #[cfg(target_os = "macos")]
+        if let Some(attention) = self.attention() {
+            attention.close_chat(&record.start.session_uid);
+        }
         self.emit(task_host_event::Message::ChatClosed(
             super::protocol::v6::ChatClosed {
                 session_uid: record.start.session_uid.clone(),

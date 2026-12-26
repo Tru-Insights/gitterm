@@ -944,9 +944,11 @@ that proves it fails:
 - **find:** no `find::shared_local_index`, `chats::load_preview`,
   `chat_facts::attach_facts`, `plan_limits::latest_codex_limits`,
   `api.typesafe.ai`, or provider transcript root literals.
-- **mirrors:** no `std::thread::Builder` or `Runtime` construction in
-  `remote_*.rs`; no timer loop in `remote_workspaces.rs`,
-  `task_host_mirror.rs` or `remote_catalog.rs`.
+- **mirrors:** no mirror-owned threads or runtimes, recurring timer or
+  unary snapshot loops in the remote view, host-health, Attention or
+  task-mirror code. A retry backoff and a one-shot readiness deadline can
+  wait without polling. A fixture rejects a loop that fetches a chat snapshot
+  on a fixed timer.
 - **attention:** no `NeedsYouNotifier`, `post_notification_script`,
   `post_needs_you_notification` or `osascript`.
 
@@ -1498,17 +1500,18 @@ delta drops that attempt and reopens from a snapshot. Projection errors
 keep the host notice and retry queued work on the same schedule without
 marking the stream stale.
 Changed catalog rows also hydrate non-active views of the visible host.
-The temporary chat sampler skips the host while workspace activation
-awaits worker summaries.
+Workspace activation awaits the first scoped worker stream snapshot with a
+three-second deadline before applying a queued close. The terminal launch
+handoff waits for the workspace save receipt without a timer.
 
-Closing a chat prompts for confirmation while its workspace's worker
-state is unknown. Cached worker rows still determine the close decision
-while the watch is loading.
+Closing a chat prompts for confirmation while its Attention or worker
+state is unknown. Cached Attention and worker rows remain available while
+a watch is reconnecting.
 
 `snapshot_then_failure_backs_off_until_a_quiet_stream_recovers` exercises
-the two gRPC watches through repeated snapshot failures, one outage
-notice per watch, quiet recovery and a prompt reconnect after the next
-loss.
+the two gRPC watches through repeated snapshot failures, prompt publication
+with a retry delay above three seconds, quiet recovery and a prompt
+reconnect after the next loss.
 
 A settled render compares borrowed host identity and workspace fields.
 It does no serialization or remote configuration cloning for existing
@@ -1537,24 +1540,45 @@ The older-host adapter diffs successful `ListClaudeChats` close sets and
 uses the same wire events. A failed poll contributes no sample. Only hosts
 with `attention_close_v1` use the native relayed stream.
 
-The desktop applies closes to matching open tabs on the reporting host and
-keeps pending closes through workspace saves and revision changes. A new
-Attention row for an unknown session in an open workspace triggers one
-coalesced tab-metadata request for that workspace, including when hidden.
-A repeated unknown UID waits for a row or catalog change before retrying.
-The compatibility feed supplies the metadata from its existing sample when
-the host lacks the tab-metadata RPC. Local close and suppression decisions
-still apply. Notifications use the same `Hosts.Watch` as the mirror views.
+The desktop uses an open-tab UID index per host for explicit closes. It
+queues closes received during a workspace save and resolves each UID after
+that save publishes. Duplicate delivery and unmatched UIDs cause no write.
+Desktop reconciliation commits only the device view. It detaches the
+mounted pane without sending a shutdown command back to the host.
 
-**Part 2 adoption contract pending.** The host admits a registered Claude
-chat before its catalog tab is committed. When that chat needs input and the
-view is hidden, `Attention.Watch` supplies the session and workspace UIDs.
-`ListDesktopTabs` has no tab to return, and the input request can remain
-unchanged. The v6 desktop adopted the running chat from `ListClaudeChats`
-using its workspace name, directory and live chat ID. The production-path
-fixture `live_chat_before_catalog_tab_has_attention_without_adoption_metadata`
-exercises all three reads. The cutover needs an approved source for the
-live adoption metadata in this case.
+For live adoption, the desktop reads `ListClaudeChats` through its owner
+relay once when an open workspace has an Attention row for an unknown UID,
+when a remote workspace becomes visible, or when its host reconnects.
+Native and older hosts use the same read. Requests coalesce per host.
+Hidden adoption installs a saved placeholder, so the bar can show the mark
+before the chat attaches. Local agent registration mounts its saved tab
+after publication, which preserves the sampler's local adoption behavior.
+Unchanged unknown rows wait for a row, catalog or connection change.
+`ListDesktopTabs` hydrates saved tabs of the visible workspace. Adoption
+retains v6's close and suppression rules. An admitted Claude chat that
+needs input before its catalog tab exists has a row and a live chat handle.
+The agent fixture reproduces that starting state. The desktop fixture
+adopts it while hidden and checks the needs-you mark and one request.
+
+Notifications and mirror views consume the desktop's single `Hosts.Watch`.
+A change to `attention_close_v1` ends the prior relay source. The client
+keeps the last busy rows through the transition. An unknown Attention event
+advances the cursor. Live terminal title state is retained through a gap
+between removal and insertion, and is released on terminal exit. ACP
+registry closes use the same durable close log as Claude.
+
+With 71 panes and three hosts, a one-session Attention delta looks up just
+the selected host, the row and its tab and workspace bindings. It makes no
+transcript reads or pane scans. Only chrome that shows a changed marker
+invalidates. An unknown row schedules at most one in-flight read on that
+host. A matched close saves device views off the foreground executor and
+detaches the indexed pane after publication.
+
+The default and Excalidraw root suites, the full GPUI workspace suite,
+both root all-target Clippy variants and GPUI all-target Clippy on Rust
+1.101.0 exited 0. The unchanged 71-pane Attention budget and the mirrors
+guard passed. The new mirror, Attention, close and relay fixtures ran
+against both macOS's standard temporary directory and `TMPDIR=/tmp`.
 
 On the coordinator's gate machine, run the 71-pane check with
 `RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test --manifest-path gpui/Cargo.toml -p gitterm-gpui-shell -j 3 idle_redraw_tests::big_workspace_attention_pulse_budget`.
@@ -1694,9 +1718,8 @@ Mounted Claude and ACP closes reach the Attention hub through
 `LocalHost::closing` and `LocalHost::close_acp` respectively. Their
 `ChatClosed` events retire live state, including when they arrive before
 catalog reconciliation. Terminal closes go through `Pane::stop_target`
-and terminal teardown. A catalog removal releases a terminal parent's retained
-delegation state. A chat catalog departure remains eligible for a move until
-the destination appears or the agent receives its explicit close.
+and terminal teardown. A catalog departure keeps the state of a live terminal
+or chat eligible for a move until the destination appears or the runtime ends.
 
 To reproduce the settings render without opening a native window:
 
@@ -1723,8 +1746,11 @@ changes.
    git are fetched only while it is on screen (v6: every 3 s from launch).
    Attention for every open remote workspace stays live for the client's
    lifetime, on screen or not, so the laptop still notifies for mini chats,
-   as v6 did; on an older host that is a 3 s attention poll, as v6. The
-   active workspace's status is still collected while the Git sidebar is
+   as v6 did; on an older host that is a 3 s attention poll, as v6.
+   An idle Claude chat started in a hidden workspace without an Attention
+   row no longer appears in that workspace's tab list within three seconds.
+   It is discovered when the workspace comes on screen or the host reconnects.
+   The active workspace's status is still collected while the Git sidebar is
    hidden, at v6's 15 s floor, as in v6.
 4. **Status cadence is per checkout across clients.** Two clients on one
    checkout share one collection at the fastest cadence either would get. A

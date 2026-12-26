@@ -1,7 +1,9 @@
 //! Host workspace discovery and persistent mirrors. Only explicit opens create workspaces.
+
+mod chats;
 use crate::{
     Shell, WorkspaceId,
-    remote_catalog::{WatchRetry, next_retry, snapshot_deadline},
+    remote_catalog::{WatchRetry, next_retry},
     remote_client::RemoteClient,
     workspace_config::{LiveWorkspaceSaved, LiveWorkspaces},
 };
@@ -80,73 +82,6 @@ impl WorkerRows {
     }
 }
 
-// One-shot activation reads through the relay before a just-opened workspace can close.
-fn read_worker_summaries(
-    client: &dyn crate::remote_client::RemoteClient,
-    remote: &RemoteAgentConfig,
-    capabilities: &[String],
-    catalog: &[AgentWorkspace],
-    names: HashSet<String>,
-) -> WorkerResults {
-    let mut names = names.into_iter().collect::<Vec<_>>();
-    names.sort();
-    let batch = capabilities.iter().any(|c| c == "worker_summaries_batch");
-    if !batch && !capabilities.iter().any(|c| c == "worker_summaries") {
-        return names.into_iter().map(|name| (name, Ok(vec![]))).collect();
-    }
-    let mut enabled = HashMap::new();
-    for host in catalog.iter() {
-        enabled
-            .entry(host.name.as_str())
-            .and_modify(|value| *value = false)
-            .or_insert(true);
-    }
-    let mut results = vec![];
-    let mut requested = vec![];
-    for name in names {
-        if enabled.get(name.as_str()) == Some(&true) {
-            requested.push(name);
-        } else {
-            // Retain the existing empty result for catalog-ineligible mirrors.
-            results.push((name, Ok(vec![])));
-        }
-    }
-    if requested.is_empty() {
-        return results;
-    }
-    if !batch {
-        results.extend(requested.into_iter().map(|name| {
-            let rows = client.list_worker_summaries(remote, name.clone());
-            (name, rows)
-        }));
-        return results;
-    }
-    let response = client
-        .list_worker_summaries_batch(remote, requested.clone())
-        .and_then(|groups| {
-            let mut by_name = HashMap::new();
-            for group in groups {
-                if by_name.insert(group.workspace, group.workers).is_some() {
-                    return Err("Host returned duplicate worker summary groups".into());
-                }
-            }
-            if by_name.len() != requested.len()
-                || requested.iter().any(|name| !by_name.contains_key(name))
-            {
-                return Err("Host returned incomplete worker summary groups".into());
-            }
-            Ok(by_name)
-        });
-    match response {
-        Ok(mut groups) => results.extend(requested.into_iter().map(|name| {
-            let rows = groups.remove(&name).expect("validated summary group");
-            (name, Ok(rows))
-        })),
-        Err(error) => results.extend(requested.into_iter().map(|name| (name, Err(error.clone())))),
-    }
-    results
-}
-
 type WorkerEvent = gitterm_core::remote::protocol::v6::WatchWorkerSummariesEvent;
 
 async fn watch_workers(
@@ -167,27 +102,22 @@ async fn watch_workers(
             result = open => result,
         };
         let mut first = true;
-        let mut pending = None;
         let error = match opened {
             Ok(mut stream) => loop {
                 let result = tokio::select! {
                     biased;
                     () = send.closed() => return,
-                    () = snapshot_deadline(&pending) => None,
-                    message = stream.message() => Some(message),
+                    message = stream.message() => message,
                 };
                 let event = match result {
-                    None => retry
-                        .release_snapshot(&mut pending)
-                        .expect("snapshot deadline"),
-                    Some(Ok(Some(event))) => {
+                    Ok(Some(event)) => {
                         if event.rows.iter().any(|edit| edit.workspace_uid != uid) {
                             break "Host worker stream returned another workspace".into();
                         }
                         event
                     }
-                    Some(Ok(None)) => break "Host worker stream closed".into(),
-                    Some(Err(error)) => {
+                    Ok(None) => break "Host worker stream closed".into(),
+                    Err(error) => {
                         break watch_rpc_failed("watch_worker_summaries", error).to_string();
                     }
                 };
@@ -196,14 +126,7 @@ async fn watch_workers(
                         break "Host worker watch did not start with a snapshot".into();
                     }
                     first = false;
-                    if let Some(deadline) = retry.recovery_deadline() {
-                        pending = Some((deadline, event));
-                        continue;
-                    }
-                } else if let Some(snapshot) = retry.release_snapshot(&mut pending)
-                    && send.send(Ok(snapshot)).await.is_err()
-                {
-                    return;
+                    retry.snapshot_opened();
                 }
                 if send.send(Ok(event)).await.is_err() {
                     return;
@@ -247,8 +170,20 @@ fn apply_worker_event(
     changed
 }
 
+pub(crate) struct LocalChatAdopted {
+    pub(crate) workspace: WorkspaceId,
+    pub(crate) uid: String,
+}
+impl gpui::EventEmitter<LocalChatAdopted> for crate::owner::WorkspaceOwner {}
+
 #[derive(Default)]
-struct ClosedChats(Vec<(Option<WorkerKey>, String)>);
+pub(crate) struct ClosedChats(Vec<(Option<MirrorClosedTab>, String)>);
+
+struct MirrorClosedTab {
+    host: WorkerKey,
+    workspace: WorkspaceId,
+    tab: crate::SessionId,
+}
 impl gpui::Global for ClosedChats {}
 
 fn remove_closed_tabs(workspace: &mut WorkspaceConfig, closed: &[String]) {
@@ -347,8 +282,9 @@ pub(crate) struct State {
     projection_retries: HashMap<String, ProjectionRetry>,
     migration_notices: HashMap<String, Vec<String>>,
     pending: HashSet<String>,
+    chat_changes: HashMap<String, chats::ChatChanges>,
+    visible_chat_workspace: Option<WorkspaceId>,
     workers: HashMap<WorkerKey, WorkerRows>,
-    busy_chats: HashSet<WorkerKey>,
     worker_errors: HashSet<WorkerKey>,
     worker_loading: Option<WorkerKey>,
     activating: HashMap<WorkerKey, (u64, Vec<gitterm_core::session::Target>)>,
@@ -394,9 +330,6 @@ impl State {
         workspace: &str,
         uid: &str,
     ) -> bool {
-        if self.busy_chats.contains(&worker_key(remote, uid)) {
-            return true;
-        }
         let key = worker_key(remote, workspace);
         if self.worker_errors.contains(&key) {
             return true;
@@ -443,6 +376,9 @@ impl State {
     }
 
     pub(crate) fn host_disconnected(&mut self, id: &str) {
+        if let Some(changes) = self.chat_changes.get_mut(id) {
+            changes.disconnected();
+        }
         self.catalog_watches.remove(id);
         self.projection_retries.remove(id);
         if self
@@ -457,6 +393,9 @@ impl State {
     }
 
     pub(crate) fn disconnect_all(&mut self) {
+        for changes in self.chat_changes.values_mut() {
+            changes.disconnected();
+        }
         self.catalog_watches.clear();
         self.projection_retries.clear();
         self.worker_loading = None;
@@ -725,6 +664,10 @@ fn reconcile(
             saved.extra.insert("agent_chat_ended".into(), true.into());
         }
     }
+    adopt_live_chats(workspace, chats);
+}
+
+fn adopt_live_chats(workspace: &mut WorkspaceConfig, chats: &[RunningClaudeChat]) {
     for chat in chats {
         if workspace
             .extra
@@ -932,6 +875,24 @@ pub(crate) fn hydrate_host_tabs(
         }
         visible.push(tab);
     }
+    // Live discovery can run before the host's saved tab commit.
+    let saved_uids: HashSet<_> = visible
+        .iter()
+        .filter_map(|tab| tab.session_uid.clone())
+        .collect();
+    visible.extend(
+        row.tabs
+            .iter()
+            .filter(|tab| {
+                tab.tab_kind.as_deref() == Some("agent")
+                    && !tab.extra.contains_key(CATALOG_TAB_ID)
+                    && tab
+                        .session_uid
+                        .as_ref()
+                        .is_some_and(|uid| !saved_uids.contains(uid))
+            })
+            .cloned(),
+    );
     let selected = row
         .active_tab
         .and_then(|index| row.tabs.get(index))
@@ -1067,39 +1028,19 @@ impl Shell {
             .collect();
         sheet.update(cx, |s, cx| s.set_remote_groups(groups, cx));
     }
-    pub(crate) fn start_mirror_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |shell, cx| {
-            loop {
-                if shell
-                    .update_in(cx, |s, w, cx| {
-                        s.poll_mirrors(w, cx);
-                        s.mount_adopted_chats(w, cx);
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-            }
-        })
-        .detach();
-    }
-    pub(crate) fn poll_mirrors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_mirrors(None, true, window, cx);
-    }
-
     pub(crate) fn sync_remote_view_streams(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace_shown = !(self.plans_open
+            || self.new_work_sheet.is_some()
+            || self.folder_picker().is_some()
+            || self.settings_sheet.is_some());
+        let active = workspace_shown.then(|| self.active_workspace(cx)).flatten();
+        self.mirror_chat_visible(active, window, cx);
         #[cfg(test)]
         if !self.has_fixture_host_health() && !self.remote.mirrors.fixture_view_streams {
             return;
         }
         use crate::remote_catalog::{Event, Position};
         let sheet_shown = self.new_work_sheet.is_some() && self.folder_picker().is_none();
-        let workspace_shown = !(self.plans_open
-            || self.new_work_sheet.is_some()
-            || self.folder_picker().is_some()
-            || self.settings_sheet.is_some());
-        let active = workspace_shown.then(|| self.active_workspace(cx)).flatten();
         let row = active.and_then(|id| self.owner.read(cx).iced_workspace(id));
         let catalog_row = row.and_then(|row| {
             let id = remote_id(row)?;
@@ -1184,7 +1125,7 @@ impl Shell {
             .cloned()
             .collect::<Vec<_>>();
         for id in ready {
-            self.project_mirrors(Some(&id), false, window, cx);
+            self.project_mirrors(&id, window, cx);
         }
         let Some(runtime) = self.owner.read(cx).repo_executor() else {
             return;
@@ -1294,6 +1235,7 @@ impl Shell {
                                                 .read(cx)
                                                 .notification_catalog_changed(Some(id.clone()));
                                             s.notify_host_catalog(&id, cx);
+                                            s.mirror_chat_scope_changed(&id, window, cx);
                                             let active = s
                                                 .remote
                                                 .mirrors
@@ -1308,7 +1250,7 @@ impl Shell {
                                         if snapshot && !s.remote.mirrors.migrated.contains(&id) {
                                             s.remote.mirrors.pending_migration.insert(id.clone());
                                         }
-                                        s.project_mirrors(Some(&id), false, window, cx);
+                                        s.project_mirrors(&id, window, cx);
                                     }
                                     Err(error) => {
                                         s.host_catalog_notice(&id, error.clone(), cx);
@@ -1523,19 +1465,13 @@ impl Shell {
             let _ = shell.update_in(cx, |shell, window, cx| {
                 if let Some(retry) = shell.remote.mirrors.projection_retries.get_mut(&id) {
                     retry.task = None;
-                    shell.project_mirrors(Some(&id), false, window, cx);
+                    shell.project_mirrors(&id, window, cx);
                 }
             });
         }));
     }
 
-    fn project_mirrors(
-        &mut self,
-        host: Option<&str>,
-        sample_chats: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn project_mirrors(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.live_chat_enabled(cx)
             || crate::safe_mode::active(cx)
             || self.owner.read(cx).workspace_save_pending
@@ -1552,7 +1488,7 @@ impl Shell {
             .remote
             .remotes
             .iter()
-            .filter(|remote| host.is_none_or(|host| remote.id == host))
+            .filter(|remote| remote.id == host)
             .cloned()
         {
             let Some(crate::remote_shell::Connection::Connected { capabilities }) =
@@ -1565,24 +1501,16 @@ impl Shell {
                 .any(|capability| capability == gitterm_core::remote::catalog::CAPABILITY);
             let catalog_pending = self.remote.mirrors.pending_migration.contains(&remote.id)
                 || self.remote.mirrors.dirty_tabs.contains_key(&remote.id);
-            if (sample_chats
-                && self
+            if !catalog_capable
+                || !catalog_pending
+                || !self.remote.mirrors.catalog_watches.contains_key(&remote.id)
+                || self.remote.mirrors.catalog_errors.contains_key(&remote.id)
+                || self
                     .remote
                     .mirrors
-                    .activating
-                    .keys()
-                    .any(|key| key.0 == remote.id))
-                || (!sample_chats
-                    && (!catalog_capable
-                        || !catalog_pending
-                        || !self.remote.mirrors.catalog_watches.contains_key(&remote.id)
-                        || self.remote.mirrors.catalog_errors.contains_key(&remote.id)
-                        || self
-                            .remote
-                            .mirrors
-                            .projection_retries
-                            .get(&remote.id)
-                            .is_some_and(|retry| retry.task.is_some())))
+                    .projection_retries
+                    .get(&remote.id)
+                    .is_some_and(|retry| retry.task.is_some())
                 || !self.remote.mirrors.pending.insert(remote.id.clone())
             {
                 continue;
@@ -1594,28 +1522,18 @@ impl Shell {
                 .get(&remote.id)
                 .and_then(|catalog| catalog.as_ref().ok())
                 .cloned();
-            let fresh_catalog = self.remote.mirrors.catalog_watches.contains_key(&remote.id)
-                && !self.remote.mirrors.catalog_errors.contains_key(&remote.id);
-
-            #[cfg(test)]
-            let fixture_catalog = !self.has_fixture_host_health() && catalog.is_none();
-            #[cfg(not(test))]
-            let fixture_catalog = false;
             let client = self.remote.client.clone();
             let store = cx.try_global::<LiveWorkspaces>().map(|s| s.0.clone());
             let agent_catalog = store
                 .as_ref()
                 .is_some_and(|store| store.uses_agent_catalog());
-            let dirty_tabs = if sample_chats {
-                HashSet::new()
-            } else {
-                self.remote
-                    .mirrors
-                    .dirty_tabs
-                    .remove(&remote.id)
-                    .unwrap_or_default()
-            };
-            let migrate = !sample_chats && self.remote.mirrors.pending_migration.remove(&remote.id);
+            let dirty_tabs = self
+                .remote
+                .mirrors
+                .dirty_tabs
+                .remove(&remote.id)
+                .unwrap_or_default();
+            let migrate = self.remote.mirrors.pending_migration.remove(&remote.id);
             let (open, closed_rows) = self
                 .owner
                 .read(cx)
@@ -1644,13 +1562,7 @@ impl Shell {
                     },
                     None => None,
                 };
-                let catalog = match catalog {
-                    Some(catalog) => catalog,
-                    None if fixture_catalog => Arc::new(client.list_workspaces(&request)?),
-                    None => Arc::default(),
-                };
-                #[cfg(test)]
-                let fresh_catalog = fresh_catalog || !agent_catalog;
+                let catalog = catalog.unwrap_or_default();
                 let (legacy, migration_notices) = match &known {
                     Some(file) if agent_catalog && migrate => {
                         let (views, errors) =
@@ -1690,30 +1602,6 @@ impl Shell {
                         }
                     }
                 }
-                let known = known
-                    .map(|file| {
-                        file.workspaces
-                            .iter()
-                            .filter(|w| remote_id(w) == Some(&request.id))
-                            .map(|w| (name(w).unwrap_or(&w.name).to_owned(), suppression_ids(w)))
-                            .collect::<HashMap<_, _>>()
-                    })
-                    .unwrap_or_default();
-                let (chats, closed) = if sample_chats {
-                    client.chat_snapshot(&request)?
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                let closed_copy = closed.clone();
-                let busy = chats
-                    .iter()
-                    .filter(|c| {
-                        c.state != gitterm_core::remote::client::RunningClaudeChatState::Idle
-                    })
-                    .map(|c| key(c).to_owned())
-                    .collect::<Vec<_>>();
-                let active: HashSet<String> = chats.iter().map(|c| key(c).to_owned()).collect();
-                let copy = catalog.clone();
                 let id = request.id.clone();
                 let view_host = request.clone();
                 let update = if let Some(store) = store {
@@ -1747,7 +1635,7 @@ impl Shell {
                                         && agent_catalog
                                         && remote_id(w) == Some(&id)
                                         && let Some(host) =
-                                            copy.iter().find(|host| host_view_matches(w, host))
+                                            catalog.iter().find(|host| host_view_matches(w, host))
                                     {
                                         hydrate_host_view(w, &view_host, host);
                                         if let Some(tabs) = host
@@ -1758,63 +1646,7 @@ impl Shell {
                                             hydrate_host_tabs(w, tabs);
                                         }
                                     }
-                                    if !sample_chats || remote_id(w) != Some(&id) || !detaches(w) {
-                                        continue;
-                                    }
-                                    remove_closed_tabs(w, &closed_copy);
-                                    let clearable = known
-                                        .get(name(w).unwrap_or(&w.name))
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    if let Some(n) = name(w)
-                                        && fresh_catalog
-                                    {
-                                        let catalog_key = w
-                                            .extra
-                                            .get(crate::local_agent::HOST_WORKSPACE_UID)
-                                            .and_then(serde_json::Value::as_str)
-                                            .unwrap_or(match &w.location {
-                                                Some(WorkspaceLocationConfig::RemoteAgent {
-                                                    workspace_id,
-                                                    ..
-                                                }) => workspace_id,
-                                                _ => n,
-                                            });
-                                        let host = unique(&copy, catalog_key)?;
-                                        let matching: Vec<_> = chats
-                                            .iter()
-                                            .filter(|c| c.workspace == host.name)
-                                            .cloned()
-                                            .collect();
-                                        reconcile(w, &matching, &active, &clearable, None);
-                                    } else {
-                                        let ids: HashSet<_> = w
-                                            .tabs
-                                            .iter()
-                                            .flat_map(|t| {
-                                                [
-                                                    t.session_uid.as_deref(),
-                                                    t.extra
-                                                        .get(crate::local_agent::CHAT_ID)
-                                                        .and_then(serde_json::Value::as_str),
-                                                ]
-                                                .into_iter()
-                                                .flatten()
-                                            })
-                                            .collect();
-                                        let matching = chats
-                                            .iter()
-                                            .filter(|c| {
-                                                ids.contains(key(c))
-                                                    || ids.contains(c.chat_id.as_str())
-                                            })
-                                            .cloned()
-                                            .collect::<Vec<_>>();
-                                        reconcile(w, &matching, &active, &clearable, None);
-                                    }
                                 }
-                                // A prior poll can commit while its UI publication is deferred.
-                                // Compare against the published mirror, rather than the starting file.
                                 let current = mirror_publication_rows(&id, file.workspaces.iter())?;
                                 Ok(current != previous)
                             },
@@ -1825,130 +1657,127 @@ impl Shell {
                 } else {
                     None
                 };
-                Ok::<_, String>((catalog, update, closed, busy, migration_notices))
+                Ok::<_, String>((update, migration_notices))
             });
             cx.spawn_in(window, async move |shell, cx| {
                 let result = job.await;
-                _ =
-                    shell.update_in(cx, |s, window, cx| {
-                        s.remote.mirrors.pending.remove(&remote.id);
-                        if s.remote
-                            .mirrors
-                            .revision
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                            != generation
-                        {
+                _ = shell.update_in(cx, |s, window, cx| {
+                    s.remote.mirrors.pending.remove(&remote.id);
+                    if s.remote
+                        .mirrors
+                        .revision
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != generation
+                    {
+                        if !retry_tabs.is_empty() {
+                            s.remote
+                                .mirrors
+                                .dirty_tabs
+                                .entry(remote.id.clone())
+                                .or_default()
+                                .extend(retry_tabs);
+                        }
+                        if migrate {
+                            s.remote.mirrors.pending_migration.insert(remote.id.clone());
+                        }
+                        return;
+                    }
+                    if !s.remote.remotes.contains(&remote) {
+                        return;
+                    }
+                    let error_prefix = format!("Host workspaces {}: ", remote.name);
+                    let mut changed = false;
+                    let mut mirror_changed = false;
+                    let succeeded = result.is_ok();
+                    match result {
+                        Ok((update, migration_notices)) => {
+                            s.remote.mirrors.projection_retries.remove(&remote.id);
+                            if let Some(notices) = migration_notices {
+                                if notices.is_empty() {
+                                    s.remote.mirrors.migrated.insert(remote.id.clone());
+                                    s.remote.mirrors.pending_migration.remove(&remote.id);
+                                }
+                                s.remote
+                                    .mirrors
+                                    .migration_notices
+                                    .insert(remote.id.clone(), notices);
+                            }
+                            let notice = s
+                                .remote
+                                .mirrors
+                                .migration_notices
+                                .get(&remote.id)
+                                .filter(|notices| !notices.is_empty())
+                                .map(|notices| format!("{error_prefix}{}", notices.join(". ")));
+                            if !s.remote.mirrors.projection_retries.contains_key(&remote.id) {
+                                changed |= s
+                                    .owner
+                                    .update(cx, |o, _| o.set_host_notice(&remote.id, notice));
+                            }
+                            if s.owner.read(cx).workspace_save_pending {
+                                return;
+                            }
+                            if let Some((root, document)) = update {
+                                mirror_changed = s.owner.update(cx, |owner, cx| {
+                                    owner.apply_desktop_ack(&root, document, cx)
+                                });
+                                changed |= mirror_changed;
+                            }
+                            let mirrors: Vec<_> = s
+                                .owner
+                                .read(cx)
+                                .iced_catalog()
+                                .into_iter()
+                                .flat_map(|catalog| {
+                                    catalog.open().filter(|(id, _)| !catalog.is_ambiguous(*id))
+                                })
+                                .filter(|(_, row)| {
+                                    remote_id(row) == Some(&remote.id) && detaches(row)
+                                })
+                                .map(|(id, _)| id)
+                                .collect();
+                            if mirror_changed || !agent_catalog {
+                                for id in mirrors {
+                                    s.mount_saved_mirror_tabs(id, window, cx);
+                                }
+                            }
+                        }
+                        Err(error) => {
                             if !retry_tabs.is_empty() {
-                                s.remote.mirrors.dirty_tabs.entry(remote.id.clone()).or_default().extend(retry_tabs);
+                                s.remote
+                                    .mirrors
+                                    .dirty_tabs
+                                    .entry(remote.id.clone())
+                                    .or_default()
+                                    .extend(retry_tabs);
                             }
                             if migrate {
                                 s.remote.mirrors.pending_migration.insert(remote.id.clone());
                             }
-                            return;
+                            let message = format!("{error_prefix}{error}");
+                            s.owner.update(cx, |o, cx| {
+                                if o.set_host_notice(&remote.id, Some(message)) {
+                                    cx.notify();
+                                }
+                            });
+                            s.retry_mirror_projection(remote.id.clone(), window, cx);
                         }
-                        if !s.remote.remotes.contains(&remote) {
-                            return;
-                        }
-                        let error_prefix = format!("Host workspaces {}: ", remote.name);
-                        let mut changed = false;
-                        let mut mirror_changed = false;
-                        let succeeded = result.is_ok();
-                        match result {
-                            Ok((catalog, update, closed, busy, migration_notices)) => {
-                                if !sample_chats {
-                                    s.remote.mirrors.projection_retries.remove(&remote.id);
-                                }
-                                if let Some(notices) = migration_notices {
-                                    if notices.is_empty() {
-                                        s.remote.mirrors.migrated.insert(remote.id.clone());
-                                        s.remote.mirrors.pending_migration.remove(&remote.id);
-                                    }
-                                    s.remote.mirrors.migration_notices.insert(remote.id.clone(), notices);
-                                }
-                                if sample_chats {
-                                    s.remote.mirrors.busy_chats.retain(|key| key.0 != remote.id);
-                                    s.remote.mirrors.busy_chats.extend(
-                                        busy.into_iter().map(|uid| worker_key(&remote, &uid))
-                                    );
-                                }
-                                let notice = s.remote.mirrors.migration_notices.get(&remote.id)
-                                    .filter(|notices| !notices.is_empty())
-                                    .map(|notices| format!("{error_prefix}{}", notices.join(". ")));
-                                if !s.remote.mirrors.projection_retries.contains_key(&remote.id) {
-                                    changed |= s.owner.update(cx, |o, _| o.set_host_notice(&remote.id, notice));
-                                }
-                                if fixture_catalog {
-                                    changed |= !matches!(s.remote.mirrors.catalogs.get(&remote.id), Some(Ok(old)) if old == &catalog);
-                                    s.remote.mirrors.catalogs.insert(remote.id.clone(), Ok(catalog));
-                                }
-                                if s.owner.read(cx).workspace_save_pending {
-                                    return;
-                                }
-                                if cx.try_global::<ClosedChats>().is_none() {
-                                    cx.set_global(ClosedChats::default());
-                                }
-                                cx.global_mut::<ClosedChats>().0.extend(
-                                    closed
-                                        .into_iter()
-                                        .map(|uid| (Some(worker_key(&remote, "")), uid)),
-                                );
-                                if let Some((root, document)) = update {
-                                    mirror_changed = s.owner.update(cx, |owner, cx| {
-                                        owner.apply_desktop_ack(&root, document, cx)
-                                    });
-                                    changed |= mirror_changed;
-                                }
-                                let mirrors: Vec<_> = s
-                                    .owner
-                                    .read(cx)
-                                    .iced_catalog()
-                                    .into_iter()
-                                    .flat_map(|catalog| {
-                                        catalog.open().filter(|(id, _)| !catalog.is_ambiguous(*id))
-                                    })
-                                    .filter(|(_, row)| {
-                                        remote_id(row) == Some(&remote.id) && detaches(row)
-                                    })
-                                    .map(|(id, _)| id)
-                                    .collect();
-                                if mirror_changed || !agent_catalog {
-                                    for id in mirrors {
-                                        s.mount_saved_mirror_tabs(id, window, cx);
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                if !retry_tabs.is_empty() {
-                                    s.remote.mirrors.dirty_tabs.entry(remote.id.clone()).or_default().extend(retry_tabs);
-                                }
-                                if migrate {
-                                    s.remote.mirrors.pending_migration.insert(remote.id.clone());
-                                }
-                                let message = format!("{error_prefix}{error}");
-                                s.owner.update(cx, |o, cx| {
-                                    if o.set_host_notice(&remote.id, Some(message)) {
-                                        cx.notify();
-                                    }
-                                });
-                                if !sample_chats {
-                                    s.retry_mirror_projection(remote.id.clone(), window, cx);
-                                }
-                                if fixture_catalog {
-                                    changed |= s.remote.mirrors.catalogs.get(&remote.id) != Some(&Err(error.clone()));
-                                    s.remote.mirrors.catalogs.insert(remote.id.clone(), Err(error));
-                                }
-                            }
-                        }
-                        if changed {
-                            s.refresh_find(window, cx);
-                            cx.notify();
-                        }
-                        if (succeeded || sample_chats) && (s.remote.mirrors.pending_migration.contains(&remote.id)
-                            || s.remote.mirrors.dirty_tabs.get(&remote.id).is_some_and(|uids| !uids.is_empty()))
-                        {
-                            s.project_mirrors(Some(&remote.id), false, window, cx);
-                        }
-                    });
+                    }
+                    if changed {
+                        s.refresh_find(window, cx);
+                        cx.notify();
+                    }
+                    if succeeded
+                        && (s.remote.mirrors.pending_migration.contains(&remote.id)
+                            || s.remote
+                                .mirrors
+                                .dirty_tabs
+                                .get(&remote.id)
+                                .is_some_and(|uids| !uids.is_empty()))
+                    {
+                        s.project_mirrors(&remote.id, window, cx);
+                    }
+                });
             })
             .detach();
         }
@@ -1989,7 +1818,21 @@ impl Shell {
         if !capabilities.iter().any(|c| c == "workspaces") {
             return;
         }
-        let capabilities = capabilities.clone();
+        let supported = capabilities.iter().any(|capability| {
+            matches!(
+                capability.as_str(),
+                "worker_summaries" | "worker_summaries_batch" | "worker_summaries_watch_v1"
+            )
+        });
+        let uid = workspace
+            .extra
+            .get(crate::local_agent::HOST_WORKSPACE_UID)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("legacy:{name}"));
+        let Some(runtime) = self.owner.read(cx).repo_executor() else {
+            return;
+        };
         let name = name.to_owned();
         let key = worker_key(&remote, &name);
         let revision = self
@@ -2001,22 +1844,21 @@ impl Shell {
             .mirrors
             .activating
             .insert(key.clone(), (revision, vec![]));
-        let client = self.remote.client.clone();
-        let request = remote.clone();
-        let job = cx.background_executor().spawn(async move {
-            match client.list_workspaces(&request) {
-                Ok(catalog) => read_worker_summaries(
-                    client.as_ref(),
-                    &request,
-                    &capabilities,
-                    &catalog,
-                    [name].into_iter().collect(),
-                ),
-                Err(error) => vec![(name, Err(error))],
-            }
+        let first = supported.then(|| self.remote.client.activation_workers(&remote, uid));
+        let job = runtime.spawn(async move {
+            let workers = if let Some(first) = first {
+                tokio::time::timeout(Duration::from_secs(3), first)
+                    .await
+                    .unwrap_or_else(|_| Err("Host worker readiness deadline elapsed".into()))
+            } else {
+                Ok(vec![])
+            };
+            vec![(name, workers)]
         });
         cx.spawn_in(window, async move |shell, cx| {
-            let results = job.await;
+            let results = job
+                .await
+                .unwrap_or_else(|error| vec![(key.1.clone(), Err(error.to_string()))]);
             _ = shell.update_in(cx, |s, window, cx| {
                 if !s
                     .remote
@@ -2611,10 +2453,32 @@ impl Shell {
         let agent_catalog = cx
             .try_global::<LiveWorkspaces>()
             .is_some_and(|live| live.0.uses_agent_catalog());
-        if agent_catalog && (remote_id(&saved).is_none() || self.active_workspace(cx) != Some(id)) {
+        if agent_catalog && remote_id(&saved).is_none() {
             return;
         }
         let imported = self.owner.read(cx).iced_sessions(id);
+        if remote_id(&saved).is_some() && self.active_workspace(cx) != Some(id) {
+            let mut added = false;
+            for (session, tab) in imported.iter().zip(&saved.tabs) {
+                if tab.tab_kind.as_deref() == Some("agent")
+                    && !self
+                        .workspace(id)
+                        .panes
+                        .contains_key(&crate::session_pane_id(session.id))
+                {
+                    match self.mount_remote_saved_session(id, session.id, window, cx) {
+                        Ok(()) => added = true,
+                        Err(error) => {
+                            self.bar_error(format!("Show saved host chat: {error:#}"), cx)
+                        }
+                    }
+                }
+            }
+            if added {
+                self.sync_notification_panes(cx);
+            }
+            return;
+        }
         for (i, tab) in saved.tabs.iter().enumerate() {
             if tab.tab_kind.as_deref() != Some("agent") {
                 if agent_catalog
@@ -2658,61 +2522,135 @@ impl Shell {
             self.restore_remote_terminals(id, &saved, window, cx);
         }
     }
-    fn mount_adopted_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn mount_local_adoption(
+        &mut self,
+        adoption: &LocalChatAdopted,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = adoption.workspace;
+        let owner = self.owner.read(cx);
+        if !self.live_chat_enabled(cx)
+            || owner.chats.contains_key(&adoption.uid)
+            || !self
+                .workspaces
+                .iter()
+                .any(|state| state.workspace.id == workspace && state.on_bar())
+        {
+            return;
+        }
+        let Some(catalog) = owner.iced_catalog() else {
+            return;
+        };
+        let Some(row) = catalog
+            .get(workspace)
+            .filter(|row| remote_id(row).is_none())
+        else {
+            return;
+        };
+        let Some((index, tab)) = row.tabs.iter().enumerate().find(|(_, tab)| {
+            tab.session_uid.as_ref() == Some(&adoption.uid) && crate::local_agent::is_agent_tab(tab)
+        }) else {
+            return;
+        };
+        let existing = catalog.tab_ids(workspace).get(index).copied().filter(|id| {
+            self.workspace(workspace)
+                .panes
+                .contains_key(&crate::session_pane_id(*id))
+        });
+        if let Err(error) =
+            self.mount_live_chat(workspace, tab.clone(), existing, false, window, cx)
+        {
+            self.owner.update(cx, |owner, cx| {
+                owner.error = Some(format!("Mount adopted local chat: {error:#}"));
+                cx.notify();
+            });
+        }
+    }
+
+    pub(crate) fn consume_closed_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.live_chat_enabled(cx) || self.owner.read(cx).workspace_save_pending {
             return;
         }
-        let closed = cx
+        if cx
             .try_global::<ClosedChats>()
-            .map(|c| c.0.clone())
-            .unwrap_or_default();
-        if !closed.is_empty() {
-            cx.global_mut::<ClosedChats>().0.clear();
-            let mut targets = vec![];
-            for state in &self.workspaces {
-                let remote = match self
-                    .owner
-                    .read(cx)
-                    .iced_workspace(state.workspace.id)
+            .is_none_or(|closed| closed.0.is_empty())
+        {
+            return;
+        }
+        let closed = std::mem::take(&mut cx.global_mut::<ClosedChats>().0);
+        for (tab, uid) in closed {
+            if let Some(MirrorClosedTab {
+                host,
+                workspace,
+                tab,
+            }) = tab
+            {
+                let owner = self.owner.read(cx);
+                let valid_host = owner
+                    .iced_workspace(workspace)
                     .and_then(remote_id)
-                {
-                    Some(id) => {
-                        let Some(remote) = self.remote.remotes.iter().find(|r| r.id == id) else {
-                            continue;
-                        };
-                        Some(worker_key(remote, ""))
-                    }
-                    None => None,
+                    .and_then(|id| self.remote.remotes.iter().find(|remote| remote.id == id))
+                    .is_some_and(|remote| matches_worker_key(&host, remote, ""));
+                if !valid_host {
+                    continue;
+                }
+                let Some(pane) = self
+                    .workspaces
+                    .iter()
+                    .find(|state| state.workspace.id == workspace)
+                    .and_then(|state| state.panes.get(&crate::session_pane_id(tab)))
+                    .cloned()
+                else {
+                    continue;
                 };
-                for pane in state.panes.values() {
-                    if let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content {
-                        let target = chat.read(cx).target();
-                        if closed
-                            .iter()
-                            .any(|(machine, uid)| machine == &remote && uid == &target.session_uid)
-                        {
-                            targets.push(target);
-                        }
+                let target = match &pane.read(cx).content {
+                    crate::pane::PaneContent::PreviewChat(chat) => Some(chat.read(cx).target()),
+                    crate::pane::PaneContent::IcedSession(_)
+                        if owner.iced_tab(workspace, tab).is_none() =>
+                    {
+                        Some(gitterm_core::session::Target {
+                            session_uid: uid.clone(),
+                            ..crate::sessions::fresh_target()
+                        })
                     }
+                    _ => None,
+                };
+                if let Some(target) = target.filter(|target| target.session_uid == uid) {
+                    pane.update(cx, |pane, _| {
+                        if matches!(pane.content, crate::pane::PaneContent::IcedSession(_)) {
+                            pane.session = Some(target.clone());
+                        }
+                    });
+                    self.remove_closed_chat(&target, Some((workspace, tab)), window, cx);
+                }
+            } else {
+                let targets: Vec<_> = self
+                    .workspaces
+                    .iter()
+                    .filter(|state| {
+                        self.owner
+                            .read(cx)
+                            .iced_workspace(state.workspace.id)
+                            .is_some_and(|row| remote_id(row).is_none())
+                    })
+                    .filter_map(|state| {
+                        let id = self
+                            .owner
+                            .read(cx)
+                            .mounted_caller(state.workspace.id, &uid)?;
+                        let pane = state.panes.get(&crate::session_pane_id(id))?.read(cx);
+                        let crate::pane::PaneContent::PreviewChat(chat) = &pane.content else {
+                            return None;
+                        };
+                        let target = chat.read(cx).target();
+                        (target.session_uid == uid).then_some((state.workspace.id, id, target))
+                    })
+                    .collect();
+                for (workspace, id, target) in targets {
+                    self.remove_closed_chat(&target, Some((workspace, id)), window, cx);
                 }
             }
-            for target in targets {
-                self.remove_closed_chat(&target, window, cx);
-            }
-        }
-        let ids: Vec<_> = self
-            .workspaces
-            .iter()
-            .filter(|w| w.on_bar())
-            .map(|w| w.workspace.id)
-            .filter(|id| {
-                self.owner.read(cx).iced_workspace(*id).is_some_and(|w| {
-                    detaches(w) || w.tabs.iter().any(crate::local_agent::is_agent_tab)
-                })
-            })
-            .collect();
-        for id in ids {
-            self.mount_saved_mirror_tabs(id, window, cx);
         }
     }
 }
@@ -2731,6 +2669,7 @@ pub(crate) fn adopt_registered(
     else {
         return;
     };
+    let uid = recipient.session_uid.clone();
     let recipient = recipient.clone();
     let receipt = store.transact_workspaces_with(
         move |file| adopt(file, &recipient),
@@ -2744,7 +2683,9 @@ pub(crate) fn adopt_registered(
         _ = owner.update(cx, |owner, cx| match result {
             Ok((order, Some(mut update))) => {
                 update.order = Some(order);
-                owner.publish_workspace(update, false, cx);
+                if let Some(workspace) = owner.publish_workspace(update, false, cx) {
+                    cx.emit(LocalChatAdopted { workspace, uid });
+                }
             }
             Ok((_, None)) => {}
             Err(error) => {
@@ -3493,7 +3434,7 @@ mod tests {
             Result<Vec<gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries>, String>,
         >,
         observations: std::sync::Mutex<Option<Vec<RunningClaudeChat>>>,
-        closed: std::sync::Mutex<Vec<String>>,
+        adoption_requests: std::sync::atomic::AtomicUsize,
         history_index: Vec<gitterm_core::chats::ChatIndexEntry>,
         stops: std::sync::Mutex<
             Vec<tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessCommand>>,
@@ -3623,14 +3564,33 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| vec![chat()]))
         }
-        fn chat_snapshot(
+        fn live_chats_for_adoption(
             &self,
             remote: &RemoteAgentConfig,
-        ) -> Result<(Vec<RunningClaudeChat>, Vec<String>), String> {
-            Ok((
-                self.overview_running_chats(remote)?,
-                self.closed.lock().unwrap().clone(),
-            ))
+        ) -> crate::remote_client::RemoteRead<Vec<RunningClaudeChat>> {
+            self.adoption_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let chats = self.overview_running_chats(remote);
+            Box::pin(async move { chats })
+        }
+        fn activation_workers(
+            &self,
+            _: &RemoteAgentConfig,
+            uid: String,
+        ) -> crate::remote_client::RemoteRead<Vec<WorkerSummary>> {
+            let workspace = uid.strip_prefix("legacy:").unwrap_or(&uid).to_owned();
+            self.summary_requests.lock().unwrap().push(vec![workspace]);
+            let gate = self.summary_gate.lock().unwrap().take();
+            let response = self.summary_response.clone().unwrap_or_else(|| Ok(vec![]));
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    tokio::task::spawn_blocking(move || gate.recv_timeout(Duration::from_secs(5)))
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| error.to_string())?;
+                }
+                response.map(|groups| groups.into_iter().flat_map(|group| group.workers).collect())
+            })
         }
         fn running_chats(
             &self,
@@ -3733,101 +3693,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    #[test]
-    fn old_host_summary_fallbacks_do_not_report_conservative_busy() {
-        let remote = remote();
-        let fake = Fake::default();
-        for capabilities in [vec!["worker_summaries".into()], vec![]] {
-            fake.summary_requests.lock().unwrap().clear();
-            let results = read_worker_summaries(
-                &fake,
-                &remote,
-                &capabilities,
-                &[host()],
-                ["Garden".into()].into_iter().collect(),
-            );
-            let mut state = State::default();
-            state.apply_workers(&remote, results);
-            assert!(!state.chat_is_working(&remote, "Garden", "idle-chat"));
-            assert!(state.worker_errors.is_empty());
-            assert_eq!(
-                fake.summary_requests.lock().unwrap().len(),
-                usize::from(!capabilities.is_empty())
-            );
-        }
-    }
-
-    #[test]
-    fn batch_names_are_deduplicated_and_ineligible_catalog_names_are_not_polled() {
-        let remote = remote();
-        let fake = Fake::default();
-        let mut disabled = host();
-        disabled.name = "Disabled".into();
-        disabled.agent_enabled = false;
-        let mut duplicate = host();
-        duplicate.name = "Duplicate".into();
-        let results = read_worker_summaries(
-            &fake,
-            &remote,
-            &["worker_summaries_batch".into()],
-            &[host(), disabled, duplicate.clone(), duplicate],
-            ["Garden", "Garden", "Missing", "Disabled", "Duplicate"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        );
-        let mut state = State::default();
-        state.apply_workers(&remote, results);
-        assert_eq!(
-            *fake.summary_requests.lock().unwrap(),
-            [vec!["Disabled".to_string(), "Garden".to_string()]]
-        );
-        assert!(!state.chat_is_working(&remote, "Garden", "idle-chat"));
-        for name in ["Missing", "Disabled", "Duplicate"] {
-            assert!(!state.chat_is_working(&remote, name, "idle-chat"));
-        }
-    }
-
-    #[test]
-    fn failed_incomplete_or_duplicate_batch_results_stay_conservative() {
-        use gitterm_core::remote::protocol::v6::WorkspaceWorkerSummaries;
-        let remote = remote();
-        let group = WorkspaceWorkerSummaries {
-            workspace: "Garden".into(),
-            workers: vec![],
-        };
-        for response in [
-            Err("fixture failure".into()),
-            Ok(vec![]),
-            Ok(vec![group.clone(), group]),
-            Ok(vec![WorkspaceWorkerSummaries {
-                workspace: "Unexpected".into(),
-                workers: vec![],
-            }]),
-        ] {
-            let fake = Fake {
-                summary_response: Some(response),
-                ..Default::default()
-            };
-            let results = read_worker_summaries(
-                &fake,
-                &remote,
-                &["worker_summaries_batch".into()],
-                &[host()],
-                ["Garden".into()].into_iter().collect(),
-            );
-            let mut state = State::default();
-            state
-                .workers
-                .insert(worker_key(&remote, "Garden"), WorkerRows::default());
-            state.apply_workers(&remote, results);
-            assert!(state.chat_is_working(&remote, "Garden", "idle-chat"));
-            assert_eq!(fake.summary_requests.lock().unwrap().len(), 1);
-        }
-    }
-
     #[gpui::test]
-    fn fifty_open_mirrors_chat_snapshot_does_no_worker_poll(cx: &mut gpui::TestAppContext) {
+    fn fifty_open_mirrors_adoption_does_no_worker_poll(cx: &mut gpui::TestAppContext) {
         let active = 50;
         let capabilities = vec!["workspaces".into(), "worker_summaries_batch".into()];
         let mut file = WorkspacesFile::default();
@@ -3872,10 +3739,16 @@ mod tests {
                 "mini".into(),
                 crate::remote_shell::Connection::Connected { capabilities },
             );
-            s.poll_mirrors(window, cx);
+            s.sync_remote_view_streams(window, cx);
         });
         settle(cx, |cx| {
-            shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+            shell.read_with(cx, |s, _| {
+                s.remote
+                    .mirrors
+                    .chat_changes
+                    .values()
+                    .all(|changes| changes.idle())
+            })
         });
         assert!(fake.summary_requests.lock().unwrap().is_empty());
         shell.update(cx, |s, _| {
@@ -3904,14 +3777,24 @@ mod tests {
                     count.set(count.get() + 1);
                 })
             });
-            shell.update_in(cx, |s, window, cx| s.poll_mirrors(window, cx));
+            shell.update_in(cx, |s, window, cx| {
+                let active = s.active_workspace(cx);
+                s.mirror_chat_visible(None, window, cx);
+                s.mirror_chat_visible(active, window, cx);
+            });
             settle(cx, |cx| {
-                shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+                shell.read_with(cx, |s, _| {
+                    s.remote
+                        .mirrors
+                        .chat_changes
+                        .values()
+                        .all(|changes| changes.idle())
+                })
             });
             assert_eq!(
                 publications.get(),
                 0,
-                "unchanged poll must not publish workspaces"
+                "empty adoption must not publish workspaces"
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);
             assert_eq!(
@@ -3981,12 +3864,13 @@ mod tests {
                 });
             }
             shell.read_with(cx, |s, _| assert_eq!(s.remote.mirrors.workers.len(), 48));
-            // Changed credentials or an invalidated revision fence old samples.
+            let before_after_parking = std::fs::read(&path).unwrap();
+            // A stale adoption result must not mutate the mirror.
             for credentials in [false, true] {
                 shell.update_in(cx, |s, window, cx| {
-                    s.remote.mirrors.catalogs.clear();
-                    s.poll_mirrors(window, cx);
-                    assert!(s.remote.mirrors.pending.contains("mini"));
+                    let active = s.active_workspace(cx);
+                    s.mirror_chat_visible(None, window, cx);
+                    s.mirror_chat_visible(active, window, cx);
                     if credentials {
                         s.remote.remotes[0].endpoint = "http://127.0.0.1:2".into();
                     } else {
@@ -3994,12 +3878,262 @@ mod tests {
                     }
                 });
                 settle(cx, |cx| {
-                    shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+                    shell.read_with(cx, |s, _| {
+                        s.remote
+                            .mirrors
+                            .chat_changes
+                            .values()
+                            .all(|changes| changes.idle())
+                    })
                 });
-                shell.read_with(cx, |s, _| assert!(s.remote.mirrors.catalogs.is_empty()));
+                assert_eq!(std::fs::read(&path).unwrap(), before_after_parking);
             }
         }
         assert!(fake.summary_requests.lock().unwrap().is_empty());
+        store.drain().wait().unwrap();
+    }
+
+    #[gpui::test]
+    fn live_chat_before_catalog_tab_is_adopted_and_marked_while_hidden(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gitterm_core::remote::protocol::v6::{self as pb, attention_watch_event::Event};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let remote = remote();
+        let host = host();
+        let mut started = chat();
+        started.claude_session_id = "fixture-headless-adoption".into();
+        let uid = started.session_uid.clone();
+        let mut file = WorkspacesFile::default();
+        open_mirror(&mut file, &remote, &host).unwrap();
+        let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |fixture| {
+            fixture["remote_agents"] = serde_json::json!([remote]);
+            fixture["workspaces"].as_array_mut().unwrap().truncate(1);
+            fixture["workspaces"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::to_value(&file.workspaces[0]).unwrap());
+            fixture["active_workspace"] = 0.into();
+        });
+        let state = root.path().join("iced");
+        let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+        cx.update(|_, cx| cx.set_global(LiveWorkspaces(store.clone())));
+        enable_live_mirrors(cx, &state);
+        let fake = Arc::new(Fake {
+            observations: std::sync::Mutex::new(Some(vec![])),
+            ..Default::default()
+        });
+        let (local, mirror) = shell.update(cx, |shell, cx| {
+            shell.set_remote_client(fake.clone());
+            shell.apply_host_health(
+                Some(host_health(
+                    pb::HostConnectionState::Connected,
+                    &["workspaces"],
+                )),
+                cx,
+            );
+            (
+                shell.workspaces[0].workspace.id,
+                shell.workspaces[1].workspace.id,
+            )
+        });
+        let wire = crate::notifications::tests::install_mirror_watch(&shell, &remote.id, cx);
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, _| {
+                shell
+                    .remote
+                    .mirrors
+                    .chat_changes
+                    .values()
+                    .all(|changes| changes.idle())
+            })
+        });
+
+        let reads = || fake.adoption_requests.load(Relaxed);
+        let before = reads();
+        *fake.observations.lock().unwrap() = Some(vec![started]);
+        let needs_input = |uid: String| {
+            Event::Session(pb::SessionAttention {
+                session_uid: uid,
+                workspace_uid: host.workspace_uid.clone().unwrap(),
+                reason: pb::SessionAttentionReason::HumanInputRequired.into(),
+                pending: 1,
+                ..Default::default()
+            })
+        };
+        wire.emit(needs_input(uid.clone()));
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, cx| {
+                shell
+                    .owner
+                    .read(cx)
+                    .iced_workspace(mirror)
+                    .unwrap()
+                    .tabs
+                    .len()
+                    == 1
+            })
+        });
+        assert_eq!(reads(), before + 1);
+        assert!(
+            fake.stops.lock().unwrap().is_empty(),
+            "hidden adoption must not attach a chat runtime"
+        );
+        shell.read_with(cx, |shell, cx| {
+            assert_eq!(shell.active_workspace(cx), Some(local));
+            assert!(shell.workspace(mirror).panes.values().any(|pane| {
+                matches!(
+                    pane.read(cx).content,
+                    crate::pane::PaneContent::IcedSession(_)
+                )
+            }));
+            assert!(shell.bar_input(cx).workspaces.iter().any(|chip| {
+                chip.id == mirror
+                    && chip.attention.as_ref().is_some_and(|mark| {
+                        mark.kind == crate::workspace_bar::AttentionKind::NeedsYou
+                    })
+            }));
+        });
+
+        let unknown = needs_input("fixture-unknown-session".into());
+        wire.emit(unknown.clone());
+        settle(cx, |cx| {
+            reads() == before + 2
+                && shell.read_with(cx, |shell, _| {
+                    shell
+                        .remote
+                        .mirrors
+                        .chat_changes
+                        .values()
+                        .all(|changes| changes.idle())
+                })
+        });
+        wire.emit(unknown);
+        wire.emit(Event::RemovedSessionUid(uid.clone()));
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, cx| {
+                shell
+                    .bar_input(cx)
+                    .workspaces
+                    .iter()
+                    .any(|chip| chip.id == mirror && chip.attention.is_none())
+            })
+        });
+        assert_eq!(
+            reads(),
+            before + 2,
+            "an unchanged unknown UID must not be fetched again"
+        );
+        shell.read_with(cx, |shell, cx| {
+            assert_eq!(
+                shell
+                    .owner
+                    .read(cx)
+                    .iced_workspace(mirror)
+                    .unwrap()
+                    .tabs
+                    .len(),
+                1
+            );
+        });
+        // The host closes while the other workspace is on screen and this
+        // device has a save pending. A row removal did not close the tab.
+        shell.update(cx, |shell, cx| {
+            shell
+                .owner
+                .update(cx, |owner, _| owner.workspace_save_pending = true);
+        });
+        wire.emit(Event::ClosedSessionUid(uid.clone()));
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, _| {
+                shell.remote.mirrors.chat_changes[&remote.id].has_pending_close(&uid)
+            })
+        });
+        shell.update(cx, |shell, cx| {
+            shell.remote.mirrors.invalidate();
+            shell
+                .owner
+                .update(cx, |owner, cx| owner.finish_workspace_save(cx));
+        });
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, cx| {
+                shell
+                    .owner
+                    .read(cx)
+                    .iced_workspace(mirror)
+                    .unwrap()
+                    .tabs
+                    .is_empty()
+            })
+        });
+        assert!(
+            fake.stops
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .all(|rx| rx.try_recv().is_err())
+        );
+        assert_eq!(reads(), before + 2);
+        let mut second = chat();
+        second.session_uid = "fixture-second-live-chat".into();
+        second.chat_id = "fixture-second-runtime".into();
+        second.claude_session_id = "fixture-second-adopted-conversation".into();
+        let second_uid = second.session_uid.clone();
+        *fake.observations.lock().unwrap() = Some(vec![second]);
+        wire.emit(needs_input(second_uid.clone()));
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, cx| {
+                shell
+                    .owner
+                    .read(cx)
+                    .iced_workspace(mirror)
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.session_uid.as_ref() == Some(&second_uid))
+            })
+        });
+        *fake.observations.lock().unwrap() = Some(vec![]);
+        wire.emit(Event::ClosedSessionUid(second_uid));
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, cx| {
+                shell
+                    .owner
+                    .read(cx)
+                    .iced_workspace(mirror)
+                    .unwrap()
+                    .tabs
+                    .is_empty()
+            })
+        });
+
+        let mut idle = chat();
+        idle.session_uid = "fixture-idle-live-chat".into();
+        idle.chat_id = "fixture-idle-runtime".into();
+        idle.claude_session_id = "fixture-idle-adopted-conversation".into();
+        let idle_uid = idle.session_uid.clone();
+        *fake.observations.lock().unwrap() = Some(vec![idle]);
+        let hidden_reads = reads();
+        cx.run_until_parked();
+        assert_eq!(reads(), hidden_reads);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.select_workspace_id(mirror, window, cx);
+            shell.sync_remote_view_streams(window, cx);
+        });
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, cx| {
+                shell
+                    .owner
+                    .read(cx)
+                    .iced_workspace(mirror)
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.session_uid.as_ref() == Some(&idle_uid))
+            })
+        });
+        assert_eq!(reads(), hidden_reads + 1);
         store.drain().wait().unwrap();
     }
 
@@ -4300,36 +4434,50 @@ mod tests {
         assert_opened(&mut attempts, prompt).await;
         assert!(first_failure.elapsed() >= Duration::from_secs(1));
 
-        // Give the server time to deliver the snapshot before failing this attempt.
-        sleep(Duration::from_millis(150)).await;
-        let second_failure = Instant::now();
-        link.send_replace(true);
-        assert_opened(&mut attempts, Duration::from_secs(5)).await;
-        assert!(second_failure.elapsed() >= Duration::from_secs(2));
         assert!(matches!(
-            catalog.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert!(matches!(
-            workers.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-
-        // The third stream stays quiet. Its one-shot health deadline releases
-        // the snapshot and resets the retry state without a second wire event.
-        let quiet = Duration::from_secs(7);
-        assert!(matches!(
-            timeout(quiet, catalog.recv()).await.unwrap(),
-            Some((3, Event::Snapshot { .. }))
+            timeout(prompt, catalog.recv()).await.unwrap(),
+            Some((2, Event::Snapshot { .. }))
         ));
         assert!(
-            timeout(quiet, workers.recv())
+            timeout(prompt, workers.recv())
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap()
                 .snapshot
         );
+
+        let second_failure = Instant::now();
+        link.send_replace(true);
+        assert!(matches!(
+            timeout(prompt, catalog.recv()).await.unwrap(),
+            Some((2, Event::Unavailable(_)))
+        ));
+        assert!(
+            timeout(prompt, workers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert_opened(&mut attempts, Duration::from_secs(5)).await;
+        assert!(second_failure.elapsed() >= Duration::from_secs(2));
+
+        // The third snapshot arrives even though the current retry delay is
+        // already longer than the publication deadline.
+        assert!(matches!(
+            timeout(prompt, catalog.recv()).await.unwrap(),
+            Some((3, Event::Snapshot { .. }))
+        ));
+        assert!(
+            timeout(prompt, workers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .snapshot
+        );
+        sleep(Duration::from_millis(4100)).await;
         link.send_replace(true);
         assert!(matches!(
             timeout(prompt, catalog.recv()).await.unwrap(),
@@ -4409,7 +4557,7 @@ mod tests {
                 .mirrors
                 .dirty_tabs
                 .insert(remote.id.clone(), HashSet::from([uid]));
-            s.project_mirrors(Some(&remote.id), false, window, cx);
+            s.project_mirrors(&remote.id, window, cx);
             assert!(
                 s.remote.mirrors.pending.contains("mini"),
                 "projection did not start"
@@ -4438,7 +4586,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn remote_views_hidden_no_catalog_or_worker_streams(cx: &mut gpui::TestAppContext) {
+    fn remote_views_hidden_no_streams(cx: &mut gpui::TestAppContext) {
         let mut file = WorkspacesFile::default();
         let index = open_mirror(&mut file, &remote(), &host()).unwrap();
         file.active_workspace = index;
@@ -4504,6 +4652,48 @@ mod tests {
             assert!(s.remote.mirrors.catalog_watches.is_empty());
             assert!(s.remote.mirrors.worker_watch.is_none());
         });
+        let attention = crate::notifications::tests::install_mirror_watch(&shell, "mini", cx);
+        attention.assert_one_watch();
+        attention.emit(crate::notifications::tests::watched_row(
+            "fixture-hidden-chat",
+        ));
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, cx| {
+                shell
+                    .owner
+                    .read(cx)
+                    .notifications
+                    .as_ref()
+                    .unwrap()
+                    .rows(Some("mini"))
+                    .and_then(|rows| rows.get("fixture-hidden-chat"))
+                    .is_some()
+            })
+        });
+        shell.update_in(cx, |shell, window, cx| {
+            let mirror = shell
+                .workspaces
+                .iter()
+                .find(|state| {
+                    shell
+                        .owner
+                        .read(cx)
+                        .iced_workspace(state.workspace.id)
+                        .and_then(remote_id)
+                        == Some("mini")
+                })
+                .unwrap()
+                .workspace
+                .id;
+            let target = shell.workspace(mirror).park_target(cx);
+            shell.park_intent(
+                Some(&target),
+                gitterm_core::park::Intent::Close(target.uid),
+                window,
+                cx,
+            );
+        });
+        settle(cx, |_| attention.watch_closed());
         store.drain().wait().unwrap();
     }
 
@@ -4666,6 +4856,7 @@ mod tests {
         settle(cx, |cx| {
             shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
         });
+        crate::notifications::tests::install_mirror_watch(&shell, "mini", cx);
         // Close from the save publication, before the held summary can finish.
         // Waiting for the headless executor to settle would release the race.
         let issued = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -4688,11 +4879,6 @@ mod tests {
                     }
                     closed.set(true);
                     assert!(!s.remote.mirrors.activating.is_empty());
-                    s.poll_mirrors(window, cx);
-                    assert!(
-                        !s.remote.mirrors.pending.contains("mini"),
-                        "a chat sample must wait for the activation read"
-                    );
                     s.close_target(&requested, window, cx);
                     assert!(
                         !prompt_context.has_pending_prompt(),
@@ -4747,7 +4933,7 @@ mod tests {
         settle(cx, |_| !fake.summary_requests.lock().unwrap().is_empty());
         assert_eq!(
             *fake.summary_requests.lock().unwrap(),
-            [vec!["Garden".to_string()]]
+            [vec![host().workspace_uid.unwrap()]]
         );
         if change_credentials {
             settle(cx, |cx| {
@@ -5162,8 +5348,13 @@ mod tests {
         study.dir = "/host/study".into();
         study.agent_enabled = false;
         shell.update_in(cx, |s, _, cx| {
+            let rows = vec![study, chores, orchard];
+            s.remote
+                .mirrors
+                .catalogs
+                .insert("mini".into(), Ok(Arc::new(rows.clone())));
             s.set_remote_client(std::sync::Arc::new(Fake {
-                catalog: Some(vec![study, chores, orchard]),
+                catalog: Some(rows),
                 ..Default::default()
             }));
             // Supersede the fixture's in-flight Offline startup handshake.
@@ -5334,7 +5525,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn root_open_find_close_and_poll_use_a_persistent_mirror(cx: &mut gpui::TestAppContext) {
+    fn root_open_find_and_close_use_a_persistent_mirror(cx: &mut gpui::TestAppContext) {
         let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
             file["remote_agents"] = serde_json::json!([remote()]);
             file["workspaces"] = serde_json::json!([{"name":"Mac Mini:remote","abbrev":"MM","dir":"/","color":"blue","location":{"kind":"remote_agent","remote_id":"mini","workspace_id":"/","root":"/"},"tabs":[]}]);
@@ -5382,7 +5573,7 @@ mod tests {
             )
             .unwrap();
         });
-        shell.update_in(cx, |s, window, cx| {
+        shell.update_in(cx, |s, _, cx| {
             s.set_remote_client(fake.clone());
             s.remote.connections.insert(
                 "mini".into(),
@@ -5398,7 +5589,10 @@ mod tests {
                 s.mirror_root(WorkspaceId::fixture(1), cx).as_deref(),
                 Some("mini")
             );
-            s.poll_mirrors(window, cx);
+            s.remote.mirrors.catalogs.insert(
+                "mini".into(),
+                Ok(Arc::new(fake.list_workspaces(&remote()).unwrap())),
+            );
         });
         settle(cx, |cx| {
             shell.read_with(cx, |s, _| s.remote.mirrors.catalogs.contains_key("mini"))
@@ -5432,13 +5626,30 @@ mod tests {
                 })
                 .unwrap()
         });
+        use gitterm_core::remote::protocol::v6::{self as pb, attention_watch_event::Event};
+        let wire = crate::notifications::tests::install_mirror_watch(&shell, "mini", cx);
+        let row = |running| {
+            Event::Session(pb::SessionAttention {
+                session_uid: target.session_uid.clone(),
+                workspace_uid: host().workspace_uid.unwrap(),
+                running,
+                ..Default::default()
+            })
+        };
         // Mirror state alone must warn, even before a live turn was replayed.
-        let mut busy = chat();
-        busy.state = gitterm_core::remote::client::RunningClaudeChatState::TurnRunning;
-        *fake.observations.lock().unwrap() = Some(vec![busy]);
-        shell.update_in(cx, |s, w, cx| s.poll_mirrors(w, cx));
+        wire.emit(row(true));
         settle(cx, |cx| {
-            shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+            shell.read_with(cx, |s, cx| {
+                s.owner
+                    .read(cx)
+                    .notification_session_running(mirror, &target.session_uid)
+            })
+        });
+        wire.fail_watch(tonic::Status::unavailable("fixture reconnect"));
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, cx| {
+                s.owner.read(cx).attention_status(mirror) == Some("Agent unavailable")
+            })
         });
         shell.update_in(cx, |s, w, cx| s.close_target(&target, w, cx));
         assert_eq!(cx.pending_prompt().unwrap().0, "Stop and close?");
@@ -5451,10 +5662,18 @@ mod tests {
                 .iter_mut()
                 .all(|rx| rx.try_recv().is_err())
         );
-        *fake.observations.lock().unwrap() = Some(vec![chat()]);
-        shell.update_in(cx, |s, w, cx| s.poll_mirrors(w, cx));
         settle(cx, |cx| {
-            shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+            shell.read_with(cx, |s, cx| {
+                s.owner.read(cx).attention_status(mirror).is_none()
+            })
+        });
+        wire.emit(row(false));
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, cx| {
+                !s.owner
+                    .read(cx)
+                    .notification_session_running(mirror, &target.session_uid)
+            })
         });
         shell.update_in(cx, |s, w, cx| {
             s.remote.mirrors.workers.insert(
@@ -5499,11 +5718,8 @@ mod tests {
         });
         assert_eq!(shutdowns, 1);
         *fake.observations.lock().unwrap() = Some(vec![]);
-        *fake.closed.lock().unwrap() = vec![target.session_uid.clone()];
-        shell.update_in(cx, |s, w, cx| s.poll_mirrors(w, cx));
-        settle(cx, |cx| {
-            shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
-        });
+        wire.emit(Event::ClosedSessionUid(target.session_uid.clone()));
+        cx.run_until_parked();
         let disk: WorkspacesFile =
             serde_json::from_slice(&std::fs::read(state.join("workspaces.json")).unwrap()).unwrap();
         let w = disk
@@ -5537,7 +5753,7 @@ mod tests {
             Some(target.session_uid.as_str())
         );
 
-        // Subsequent polls observe the resumed chat's fresh caller identity.
+        // Adoption receives the resumed chat's fresh caller identity.
         let mut resumed = chat();
         resumed.session_uid = w.tabs[0].session_uid.clone().unwrap();
         resumed.chat_id = "resumed-handle".into();
@@ -5575,7 +5791,7 @@ mod tests {
             .is_empty()
         );
 
-        // A committed poll discarded while another save is pending is republished.
+        // A completed adoption save whose publication was deferred is republished.
         settle(cx, |cx| {
             shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
         });
@@ -5613,7 +5829,7 @@ mod tests {
                 .len()),
             1
         );
-        shell.update_in(cx, |s, w, cx| {
+        shell.update_in(cx, |s, _, cx| {
             let Some(crate::remote_shell::Connection::Connected { capabilities }) =
                 s.remote.connections.get_mut("mini")
             else {
@@ -5621,10 +5837,16 @@ mod tests {
             };
             capabilities.push("worker_summaries".into());
             s.owner.update(cx, |o, cx| o.finish_workspace_save(cx));
-            s.poll_mirrors(w, cx);
+            wire.emit(Event::Session(pb::SessionAttention {
+                session_uid: second_uid.into(),
+                workspace_uid: host().workspace_uid.unwrap(),
+                ..Default::default()
+            }));
         });
         settle(cx, |cx| {
-            shell.read_with(cx, |s, _| s.remote.mirrors.pending.is_empty())
+            shell.read_with(cx, |s, cx| {
+                s.owner.read(cx).iced_workspace(mirror).unwrap().tabs.len() == 2
+            })
         });
         shell.read_with(cx, |s, cx| {
             assert_eq!(

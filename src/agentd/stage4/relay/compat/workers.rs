@@ -72,6 +72,15 @@ impl Workers {
         remote: Remote,
         request: pb::WatchWorkerSummariesRequest,
     ) -> Result<Stream<pb::WatchWorkerSummariesEvent>, Status> {
+        if !remote
+            .transport
+            .link
+            .hello(&remote)
+            .await?
+            .has("worker_summaries")
+        {
+            return Err(update_agent());
+        }
         crate::agentd::server::worker_summaries::watch::validate_selection(
             &request.workspace_uids,
         )?;
@@ -220,10 +229,11 @@ async fn run(feed: Arc<Feed<Selection, WorkerSample>>, remote: Remote) -> Result
                 batch
             } else {
                 let hello = remote.transport.link.hello(&remote).await?;
-                if !hello.has("worker_summaries") {
-                    return Err(update_agent());
-                }
-                *batch.insert(hello.has("worker_summaries_batch"))
+                *batch.insert(
+                    hello
+                        .has("worker_summaries")
+                        .then(|| hello.has("worker_summaries_batch")),
+                )
             };
             // Refresh admission on an expansion to an unknown workspace or
             // when the host rejects a formerly admitted name.
@@ -236,6 +246,14 @@ async fn run(feed: Arc<Feed<Selection, WorkerSample>>, remote: Remote) -> Result
                 workspaces = Arc::new(list(&remote).await?);
                 listed = true;
             }
+            let Some(batch) = batch else {
+                // Chat Attention still has a catalog scope on a host that
+                // predates worker summaries.
+                return Ok(workspaces
+                    .keys()
+                    .map(|uid| (uid.clone(), BTreeMap::new()))
+                    .collect());
+            };
             match collect(&remote, &requested, &workspaces, batch).await {
                 Err(status)
                     if matches!(

@@ -34,6 +34,7 @@ use super::{
 use pb::{attention_target::Target, attention_watch_event::Event};
 
 pub(super) const CAPABILITY: &str = "attention_v1";
+pub(super) const CLOSE_CAPABILITY: &str = "attention_close_v1";
 const WINDOW: Duration = Duration::from_secs(600);
 const QUEUE: usize = 256;
 const MAX_VIEWERS: usize = 16;
@@ -211,6 +212,7 @@ struct Viewer {
     front: Front,
     task_ack_pending: Option<Uuid>,
     notices: VecDeque<Retained>,
+    closes: VecDeque<(u64, String)>,
     connection: Option<Connection>,
     disconnected: Option<Instant>,
 }
@@ -228,6 +230,7 @@ impl Viewer {
             front: Front::default(),
             task_ack_pending: None,
             notices: VecDeque::new(),
+            closes: VecDeque::new(),
             connection: None,
             disconnected: None,
         }
@@ -274,6 +277,17 @@ impl Viewer {
         }
     }
 
+    fn close(&mut self, epoch: &str, uid: &str, now: Time) {
+        let frame = self.frame(epoch, Event::ClosedSessionUid(uid.to_owned()));
+        if self.closes.len() == QUEUE {
+            if let Some((seq, _)) = self.closes.pop_front() {
+                self.floor = self.floor.max(seq + 1);
+            }
+        }
+        self.closes.push_back((self.seq, uid.to_owned()));
+        self.send(frame, now);
+    }
+
     fn notice(
         &mut self,
         epoch: &str,
@@ -291,7 +305,7 @@ impl Viewer {
             .retain(|entry| now.monotonic.duration_since(entry.raised) < WINDOW);
         if self.notices.len() == QUEUE {
             if let Some(first) = self.notices.pop_front() {
-                self.floor = first.seq + 1;
+                self.floor = self.floor.max(first.seq + 1);
             }
         }
         self.notices.push_back(Retained {
@@ -355,11 +369,13 @@ struct State {
     task_workspaces: HashMap<String, String>,
     seeded_catalog: Option<String>,
     chats: HashMap<String, sources::Chat>,
+    terminals: HashMap<String, Projection>,
     removed_catalog_chats: HashMap<String, String>,
     closed_catalog_chats: HashSet<String>,
     workers: HashMap<String, sources::Worker>,
     delegation_status: HashMap<String, gitterm_core::tasks::DelegationStatus>,
     viewers: HashMap<ViewerKey, Viewer>,
+    legacy_closes: HashSet<String>,
     pending_front_edges: HashSet<Uuid>,
     receipts: HashSet<(Principal, Mutation, String)>,
     receipt_order: VecDeque<(Principal, Mutation, String)>,
@@ -440,6 +456,7 @@ pub(super) struct AttentionHub {
     epoch: String,
     state: Mutex<State>,
     catalog: OnceLock<CatalogWriter>,
+    local_host: OnceLock<std::sync::Weak<super::local_host::LocalHost>>,
     remote_catalog: std::sync::RwLock<Option<Arc<Snapshot>>>,
     stop_catalog: CancellationToken,
 }
@@ -450,6 +467,7 @@ impl Default for AttentionHub {
             epoch: Uuid::new_v4().to_string(),
             state: Mutex::default(),
             catalog: OnceLock::new(),
+            local_host: OnceLock::new(),
             remote_catalog: std::sync::RwLock::default(),
             stop_catalog: CancellationToken::new(),
         }
@@ -664,6 +682,17 @@ impl AttentionHub {
             .ok_or_else(|| Status::unavailable("Attention catalog is unavailable"))
     }
 
+    pub(super) fn install_close_source(&self, host: &Arc<super::local_host::LocalHost>) {
+        assert!(self.local_host.set(Arc::downgrade(host)).is_ok());
+    }
+
+    fn publish_close(&self, state: &mut State, uid: &str, now: Time) {
+        state.expire(now);
+        for viewer in state.viewers.values_mut() {
+            viewer.close(&self.epoch, uid, now);
+        }
+    }
+
     fn watch(
         self: &Arc<Self>,
         key: ViewerKey,
@@ -676,7 +705,21 @@ impl AttentionHub {
         if !state.viewers.contains_key(&key) && state.viewers.len() == MAX_VIEWERS {
             return Err(Status::resource_exhausted("Attention viewer limit reached"));
         }
-        let State { rows, viewers, .. } = &mut *state;
+        let State {
+            rows,
+            viewers,
+            legacy_closes,
+            ..
+        } = &mut *state;
+        let mut closed_session_uids = self
+            .local_host
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map_or_else(
+                || legacy_closes.iter().cloned().collect(),
+                |host| host.closed_session_uids(),
+            );
+        closed_session_uids.sort_unstable();
         let inputs = State::inputs(rows, &catalog);
         let viewer = viewers
             .entry(key.clone())
@@ -701,6 +744,7 @@ impl AttentionHub {
             } else {
                 viewer.floor = viewer.seq + 1;
                 viewer.notices.clear();
+                viewer.closes.clear();
             }
         }
         let enabled = viewer.set_notify(request.notify);
@@ -725,13 +769,31 @@ impl AttentionHub {
             })
             .collect();
         sessions.sort_unstable_by(|a, b| a.session_uid.cmp(&b.session_uid));
+        let replayed_closes = matching_cursor
+            .filter(|_| resume && !scoped)
+            .into_iter()
+            .flat_map(|cursor| {
+                viewer
+                    .closes
+                    .iter()
+                    .filter(move |(seq, _)| *seq > cursor.seq)
+            })
+            .filter(|(_, uid)| closed_session_uids.binary_search(uid).is_ok())
+            .map(|(_, uid)| uid.clone())
+            .collect::<Vec<_>>();
         let mut initial = vec![viewer.frame(
             &self.epoch,
             Event::Snapshot(pb::AttentionSnapshot {
                 sessions,
+                closed_session_uids,
                 reset: request.from.is_some() && (!resume || scoped),
             }),
         )];
+        initial.extend(
+            replayed_closes
+                .into_iter()
+                .map(|uid| viewer.frame(&self.epoch, Event::ClosedSessionUid(uid))),
+        );
         if resume && viewer.notify {
             let replay: Vec<_> = viewer
                 .notices
@@ -923,11 +985,11 @@ impl Attention for AttentionService {
                     .map_err(|_| Status::internal("Attention task snapshot worker failed"))?;
             }
         }
-        Ok(Response::new(
-            self.hub
-                .watch(key, request, Time::now())?
-                .into_stream(signal),
-        ))
+        let hub = self.hub.clone();
+        let watch = tokio::task::spawn_blocking(move || hub.watch(key, request, Time::now()))
+            .await
+            .map_err(|_| Status::internal("Attention snapshot worker failed"))??;
+        Ok(Response::new(watch.into_stream(signal)))
     }
 
     async fn set_front(

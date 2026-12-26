@@ -113,6 +113,9 @@ impl EventEmitter<LocalCatalogVisibilityChanged> for WorkspaceOwner {}
 pub(crate) struct LocalCatalogReconnected;
 impl EventEmitter<LocalCatalogReconnected> for WorkspaceOwner {}
 
+pub(crate) struct WorkspaceSaveFinished;
+impl EventEmitter<WorkspaceSaveFinished> for WorkspaceOwner {}
+
 pub(crate) enum BottomTabTarget {
     CatalogId(String),
     LegacyPath(PathBuf, usize),
@@ -515,6 +518,13 @@ impl WorkspaceOwner {
         callers.retain(|_, id| *id != session);
         callers.insert(uid, session);
     }
+    pub(crate) fn mounted_caller(
+        &self,
+        workspace: crate::WorkspaceId,
+        uid: &str,
+    ) -> Option<crate::SessionId> {
+        self.mounted_callers.get(&workspace)?.get(uid).copied()
+    }
     pub(crate) fn unbind_mounted_caller(&mut self, workspace: crate::WorkspaceId, uid: &str) {
         if let Some(callers) = self.mounted_callers.get_mut(&workspace) {
             callers.remove(uid);
@@ -665,6 +675,7 @@ impl WorkspaceOwner {
     /// user made while the save was running.
     pub(crate) fn finish_workspace_save(&mut self, cx: &mut Context<Self>) {
         self.workspace_save_pending = false;
+        cx.emit(WorkspaceSaveFinished);
         cx.notify();
     }
 

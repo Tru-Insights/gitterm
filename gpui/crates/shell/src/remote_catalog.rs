@@ -218,6 +218,7 @@ pub(crate) fn next_retry(delay: &mut Duration) -> Duration {
 pub(crate) struct WatchRetry {
     delay: Duration,
     last_error: Option<String>,
+    snapshot_at: Option<Instant>,
 }
 
 impl Default for WatchRetry {
@@ -225,22 +226,15 @@ impl Default for WatchRetry {
         Self {
             delay: MIN_RETRY,
             last_error: None,
+            snapshot_at: None,
         }
     }
 }
 
 impl WatchRetry {
-    pub(crate) fn recovery_deadline(&self) -> Option<Instant> {
-        // Keep the previous notice and rows until the new stream proves healthy.
-        self.last_error
-            .as_ref()
-            .map(|_| Instant::now() + self.delay)
-    }
-
-    pub(crate) fn release_snapshot<T>(&mut self, pending: &mut Option<(Instant, T)>) -> Option<T> {
-        let (_, snapshot) = pending.take()?;
-        *self = Self::default();
-        Some(snapshot)
+    pub(crate) fn snapshot_opened(&mut self) {
+        self.snapshot_at = Some(Instant::now());
+        self.last_error = None;
     }
 
     pub(crate) async fn wait<T>(
@@ -249,6 +243,13 @@ impl WatchRetry {
         error: String,
         unavailable: impl FnOnce(String) -> T,
     ) -> bool {
+        if self
+            .snapshot_at
+            .take()
+            .is_some_and(|at| at.elapsed() >= self.delay)
+        {
+            self.delay = MIN_RETRY;
+        }
         if self.last_error.as_ref() != Some(&error) {
             self.last_error = Some(error.clone());
             if send.send(unavailable(error)).await.is_err() {
@@ -259,13 +260,6 @@ impl WatchRetry {
             () = send.closed() => false,
             () = tokio::time::sleep(next_retry(&mut self.delay)) => true,
         }
-    }
-}
-
-pub(crate) async fn snapshot_deadline<T>(pending: &Option<(Instant, T)>) {
-    match pending {
-        Some((deadline, _)) => tokio::time::sleep_until(*deadline).await,
-        None => std::future::pending().await,
     }
 }
 
@@ -289,7 +283,6 @@ pub(crate) async fn subscribe(
             result = open => result,
         };
         let mut first = true;
-        let mut pending = None;
         let error = match result {
             Ok(mut stream) => loop {
                 let result = tokio::select! {
@@ -300,19 +293,15 @@ pub(crate) async fn subscribe(
                         Some(_) => continue,
                         None => return,
                     },
-                    () = snapshot_deadline(&pending) => None,
-                    event = stream.message() => Some(event),
+                    event = stream.message() => event,
                 };
                 let event = match result {
-                    None => retry
-                        .release_snapshot(&mut pending)
-                        .expect("snapshot deadline"),
-                    Some(Ok(Some(event))) => match decode(event) {
+                    Ok(Some(event)) => match decode(event) {
                         Ok(event) => event,
                         Err(error) => break error,
                     },
-                    Some(Ok(None)) => break "Host workspace stream closed".into(),
-                    Some(Err(error)) => {
+                    Ok(None) => break "Host workspace stream closed".into(),
+                    Err(error) => {
                         break watch_rpc_failed("watch workspace catalog", error).to_string();
                     }
                 };
@@ -321,14 +310,7 @@ pub(crate) async fn subscribe(
                         break "Host workspace watch did not start with a snapshot".into();
                     }
                     first = false;
-                    if let Some(deadline) = retry.recovery_deadline() {
-                        pending = Some((deadline, event));
-                        continue;
-                    }
-                } else if let Some(snapshot) = retry.release_snapshot(&mut pending)
-                    && send.send((generation, snapshot)).await.is_err()
-                {
-                    return;
+                    retry.snapshot_opened();
                 }
                 if send.send((generation, event)).await.is_err() {
                     return;

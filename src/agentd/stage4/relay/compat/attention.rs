@@ -57,6 +57,22 @@ async fn run(
     remote: Remote,
     summaries: WorkerLease,
 ) -> Result<(), Status> {
+    let mut source = remote.transport.link.native_attention.subscribe();
+    if *source.borrow_and_update() {
+        return Err(Status::unavailable("Remote Attention source changed"));
+    }
+    tokio::select! {
+        biased;
+        _ = source.changed() => Err(Status::unavailable("Remote Attention source changed")),
+        result = poll_legacy(feed, remote, summaries) => result,
+    }
+}
+
+async fn poll_legacy(
+    feed: Arc<Feed<(), ()>>,
+    remote: Remote,
+    summaries: WorkerLease,
+) -> Result<(), Status> {
     let mut workers = summaries.feed.samples.subscribe();
     let mut schedule = time::interval(INTERVAL);
     schedule.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -92,6 +108,7 @@ async fn run(
                 if sample.rows.len() != sample.workspaces.len() {
                     continue;
                 }
+                let closed = chats.closed_session_uids.iter().cloned().collect();
                 let chats = chats.chats.clone();
                 let sample = sample.clone();
                 let hub = remote.transport.link.attention.clone();
@@ -101,7 +118,7 @@ async fn run(
                     let rows = sample.rows.iter().flat_map(|(uid, rows)| {
                         rows.values().map(|row| (uid.clone(), row.clone()))
                     });
-                    hub.remote_observations(Arc::new(catalog), chats, rows);
+                    hub.remote_observations(Arc::new(catalog), chats, closed, rows);
                 })
                 .await
                 .map_err(|_| Status::internal("remote attention projection stopped"))?;

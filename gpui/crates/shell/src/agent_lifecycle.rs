@@ -73,6 +73,17 @@ impl System {
         })
     }
 }
+/// Bridge for synchronous unary RPC callers that already run in a background job.
+pub(crate) fn run_background_rpc<T>(
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map(|runtime| runtime.block_on(future))
+        .map_err(|error| format!("Start agent request runtime: {error}"))
+}
+
 impl Platform for System {
     fn probe(&self) -> Result<Status, String> {
         let agent = super::agent_under(&self.home)?;
@@ -85,12 +96,8 @@ impl Platform for System {
                 ..Default::default()
             });
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
         let backend = crate::local_agent::local_backend(agent)?;
-        let result = runtime.block_on(async {
+        let result = run_background_rpc(async {
             tokio::time::timeout(Duration::from_secs(5), async {
                 let (handshake, workers) = backend.handshake_with_task_activity().await?;
                 if handshake.protocol_version != gitterm_core::remote::client::PROTOCOL_VERSION
@@ -118,7 +125,7 @@ impl Platform for System {
                 })
             })
             .await
-        });
+        })?;
         match result {
             Ok(Ok(status)) => Ok(status),
             Err(_) => Ok(stopped_status(

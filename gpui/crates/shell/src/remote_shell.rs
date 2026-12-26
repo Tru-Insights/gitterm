@@ -1243,6 +1243,22 @@ impl Shell {
                     HostConnectionState::Connecting => Connection::Connecting,
                     _ => Connection::Unreachable,
                 };
+                if let Connection::Connected { capabilities } = &connection {
+                    let reconnected = !matches!(
+                        self.remote.connections.get(&id),
+                        Some(Connection::Connected { .. })
+                    );
+                    self.owner.update(cx, |owner, cx| {
+                        owner.notification_agent_version(
+                            Some(id.clone()),
+                            row.agent_version,
+                            capabilities.clone(),
+                        );
+                        if reconnected {
+                            owner.notification_remote_reconnected(id.clone(), cx);
+                        }
+                    });
+                }
                 if self.remote.connections.get(&id) != Some(&connection) {
                     if !matches!(connection, Connection::Connected { .. }) {
                         self.remote.mirrors.host_disconnected(&id);
@@ -2673,17 +2689,28 @@ impl Shell {
                 .await;
             let mut result = Some(result);
             loop {
-                let completed = shell.update_in(cx, |shell, window, cx| {
+                let wait = shell.update_in(cx, |shell, window, cx| {
                     // A closed/replaced workspace cannot receive this completion.
                     if !shell.workspaces.iter().any(|state| {
                         state.workspace.id == workspace
                             && state.runtime_uid == runtime_uid
                             && (state.on_bar() || state.parked.as_ref().is_some_and(|p| p.running))
                     }) {
-                        return true;
+                        return None;
                     }
-                    if shell.owner.read(cx).workspace_save_pending { return false; }
-                    let Some(result) = result.take() else { return true; };
+                    if shell.owner.read(cx).workspace_save_pending {
+                        let (finished, waiting) = tokio::sync::oneshot::channel();
+                        let mut finished = Some(finished);
+                        let subscription = cx.subscribe(&shell.owner,
+                            move |_, _, _: &crate::owner::WorkspaceSaveFinished, _| {
+                                if let Some(finished) = finished.take() {
+                                    _ = finished.send(());
+                                }
+                            },
+                        );
+                        return Some((waiting, subscription));
+                    }
+                    let result = result.take()?;
                     match result {
                         Ok((remote, start)) => {
                             if matches!(start, Start::RunningClaude) {
@@ -2697,7 +2724,7 @@ impl Shell {
                                         });
                                     }
                                 }
-                                return true;
+                                return None;
                             }
                             let owner_endpoint = remote.endpoint;
                             let Some(remote) = shell.fresh_remote_launch_config(&remote.id, cx)
@@ -2707,7 +2734,7 @@ impl Shell {
                                     owner.error = Some("The original remote agent configuration is unavailable".into());
                                     cx.notify();
                                 });
-                                return true;
+                                return None;
                             };
                             if shell.workspace(workspace).on_bar() {
                                 shell.select_workspace_id(workspace, window, cx);
@@ -2782,12 +2809,12 @@ impl Shell {
                             cx.notify();
                         }),
                     }
-                    true
-                }).unwrap_or(true);
-                if completed { break; }
-                // A second start may finish while the first tab is being saved.
-                // Wait for that receipt, then attach this already-started session.
-                cx.background_executor().timer(std::time::Duration::from_millis(10)).await;
+                    None
+                }).ok().flatten();
+                let Some((waiting, _subscription)) = wait else { break };
+                if waiting.await.is_err() {
+                    break;
+                }
             }
         })
         .detach();

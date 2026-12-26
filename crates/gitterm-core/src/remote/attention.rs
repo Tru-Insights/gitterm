@@ -171,10 +171,8 @@ impl Host {
         let read = async {
             let mut live = Some(live);
             while let Some(frame) = stream.message().await? {
-                let (Some(next), Some(event)) = (frame.cursor, frame.event) else {
-                    return Err(Status::data_loss(
-                        "Attention event is missing its cursor or payload",
-                    ));
+                let Some((next, event)) = attention_payload(frame, cursor)? else {
+                    continue;
                 };
                 let snapshot = matches!(event, Event::Snapshot(_));
                 tx.send(Update::Event(event))
@@ -311,6 +309,23 @@ impl Host {
         } else {
             Err(Status::unavailable("Attention acknowledgement failed"))
         }
+    }
+}
+
+#[allow(clippy::result_large_err)] // Preserve the gRPC stream error.
+fn attention_payload(
+    frame: pb::AttentionWatchEvent,
+    cursor: &mut Option<pb::AttentionCursor>,
+) -> Result<Option<(pb::AttentionCursor, Event)>, Status> {
+    let next = frame
+        .cursor
+        .ok_or_else(|| Status::data_loss("Attention event is missing its cursor"))?;
+    if let Some(event) = frame.event {
+        Ok(Some((next, event)))
+    } else {
+        // Protobuf skips oneof variants this client predates.
+        *cursor = Some(next);
+        Ok(None)
     }
 }
 
@@ -539,6 +554,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_attention_event_advances_cursor() {
+        use prost::Message;
+
+        let next = pb::AttentionCursor {
+            seq: 42,
+            ..Default::default()
+        };
+        let mut wire = pb::AttentionWatchEvent {
+            cursor: Some(next.clone()),
+            event: None,
+        }
+        .encode_to_vec();
+        wire.extend_from_slice(&[0x7a, 0x01, b'x']);
+        let unknown = pb::AttentionWatchEvent::decode(wire.as_slice()).unwrap();
+        let mut cursor = None;
+        assert!(attention_payload(unknown, &mut cursor).unwrap().is_none());
+        assert_eq!(cursor, Some(next));
+    }
+
+    #[test]
     fn attention_rows_report_only_the_sessions_that_changed() {
         let mut rows = Rows::default();
         let ids = |changes: Vec<RowChange>| {
@@ -561,6 +596,7 @@ mod tests {
         let snapshot = Event::Snapshot(pb::AttentionSnapshot {
             sessions: vec![row.clone(), other],
             reset: true,
+            ..Default::default()
         });
         assert_eq!(ids(rows.apply(snapshot)), ["two"]);
         assert_eq!(rows.get("one"), Some(&row));

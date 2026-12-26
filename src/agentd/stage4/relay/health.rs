@@ -49,6 +49,7 @@ pub(super) struct Link {
     pub socket_opened: Notify,
     down: watch::Sender<bool>,
     recovered: watch::Sender<()>,
+    pub native_attention: watch::Sender<bool>,
     probing: AtomicBool,
     probed: Arc<Notify>,
     pub changed: Arc<tokio_util::sync::CancellationToken>,
@@ -85,6 +86,7 @@ impl Link {
             socket_opened: Notify::new(),
             down: watch::channel(false).0,
             recovered: watch::channel(()).0,
+            native_attention: watch::channel(false).0,
             probing: AtomicBool::default(),
             probed: Arc::default(),
         }
@@ -205,6 +207,12 @@ impl Link {
         });
         let mut state = self.state.lock().unwrap();
         if state.socket_open {
+            let native = hello.has(crate::agentd::attention_service::CLOSE_CAPABILITY);
+            self.native_attention.send_if_modified(|previous| {
+                let changed = *previous != native;
+                *previous = native;
+                changed
+            });
             self.verified(&hello);
             state.hello = Some(hello.clone());
             self.probed.notify_waiters();

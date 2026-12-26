@@ -581,6 +581,35 @@ impl Shell {
                 shell.chrome.invalidate_attention(*changed, cx);
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &owner,
+            window,
+            |shell, _, event: &notifications::HostAttentionChanged, window, cx| {
+                shell.mirror_attention_changed(event, window, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &owner,
+            window,
+            |shell, _, event: &remote_workspaces::LocalChatAdopted, window, cx| {
+                shell.mount_local_adoption(event, window, cx);
+            },
+        ));
+        if cx.try_global::<remote_workspaces::ClosedChats>().is_none() {
+            cx.set_global(remote_workspaces::ClosedChats::default());
+        }
+        subscriptions.push(
+            cx.observe_global_in::<remote_workspaces::ClosedChats>(window, |shell, window, cx| {
+                shell.consume_closed_chats(window, cx)
+            }),
+        );
+        subscriptions.push(cx.subscribe_in(
+            &owner,
+            window,
+            |shell, _, _: &owner::WorkspaceSaveFinished, window, cx| {
+                shell.flush_mirror_chat_saves(window, cx);
+            },
+        ));
         subscriptions.push(cx.subscribe(
             &owner,
             |shell, _, event: &owner::RepoStatusChanged, cx| {
@@ -1094,7 +1123,6 @@ impl Shell {
         shell.load_active_iced_history(window, cx);
         shell.sync_acp_visibility(true, cx);
         shell.watch_chat_background(window, cx);
-        shell.start_mirror_poll(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
             theme::set_font_sizes(fonts, cx);
         }
@@ -1565,9 +1593,6 @@ impl Shell {
                     .any(|capability| capability == CAPABILITY);
                 _ = shell.update(cx, |shell, cx| {
                     if shell.owner.update(cx, |owner, cx| {
-                        if handshake.capabilities.iter().any(|cap| cap == "hosts_v1") {
-                            owner.watch_notification_hosts(session, cx);
-                        }
                         owner.notification_agent_version(
                             None,
                             handshake.agent_version,

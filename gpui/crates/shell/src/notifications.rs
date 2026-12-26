@@ -3,8 +3,8 @@
 //! `Notifications::rows` exposes the last Attention rows (running, reason,
 //! pending and waiting age), including during reconnect. Subscribe to
 //! `HostAttentionChanged` for per-host changes and removals. A missing row
-//! alone does not mean a chat closed. The owning catalog supplies open tab
-//! identities and closed-tab metadata, including for a hidden remote workspace.
+//! alone does not mean a chat closed. Explicit close events and the snapshot
+//! close set apply to this desktop's open tabs on the reporting host.
 #[cfg(test)]
 #[path = "notifications/fixtures_tests.rs"]
 mod fixtures;
@@ -59,14 +59,15 @@ type HostId = Option<String>;
 struct TabVisibility {
     active: Option<(WorkspaceId, Option<SessionId>)>,
     task: Option<String>,
-    bar: Vec<WorkspaceId>,
+    visible: Vec<(WorkspaceId, bool)>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Consumed by the host mirror cutover.
 pub(crate) struct HostAttentionChanged {
     pub(crate) host: Option<String>,
     pub(crate) changed: Vec<String>,
     pub(crate) removed: Vec<String>,
+    pub(crate) closed: Vec<String>,
+    pub(crate) reconnected: bool,
 }
 impl gpui::EventEmitter<HostAttentionChanged> for WorkspaceOwner {}
 
@@ -79,6 +80,7 @@ struct Host {
     tabs: HashMap<String, Tab>,
     pulsing: HashSet<String>,
     unavailable: Option<&'static str>,
+    ready: bool,
     active: bool,
     front: attention::Front,
     version: Option<(String, Vec<String>)>,
@@ -172,7 +174,6 @@ pub(crate) struct Notifications {
     pub(crate) enabled: bool,
     initialized: bool,
     settings_watch: Option<gpui::Task<()>>,
-    health_watch: Option<gpui::Task<()>>,
     presenter: Presenter,
     auth_revision: u64,
     authorization_in_progress: bool,
@@ -191,7 +192,6 @@ impl Notifications {
             enabled: false,
             initialized: false,
             settings_watch: None,
-            health_watch: None,
             presenter: Presenter::new(presenter::system_center()),
             auth_revision: 0,
             authorization_in_progress: false,
@@ -518,11 +518,13 @@ impl Shell {
             .iter()
             .find(|state| Some(state.workspace.id) == active)
             .map(|state| (state.workspace.id, state.active_session));
-        let bar = || {
+        let visible = || {
             self.workspaces
                 .iter()
-                .filter(|state| state.on_bar())
-                .map(|state| state.workspace.id)
+                .filter(|state| {
+                    state.on_bar() || state.parked.as_ref().is_some_and(|park| park.running)
+                })
+                .map(|state| (state.workspace.id, state.on_bar()))
         };
         if !refresh_bindings
             && notifications
@@ -531,7 +533,7 @@ impl Shell {
                 .is_some_and(|visibility| {
                     visibility.active == active_tab
                         && visibility.task == self.selected_task
-                        && bar().eq(visibility.bar.iter().copied())
+                        && visible().eq(visibility.visible.iter().copied())
                 })
         {
             return;
@@ -595,6 +597,12 @@ impl Shell {
                 continue;
             }
             let (host, workspace_uid) = workspace_host(saved);
+            if host.is_some()
+                && !state.on_bar()
+                && !state.parked.as_ref().is_some_and(|park| park.running)
+            {
+                continue;
+            }
             let host_tabs = tabs.entry(host.clone()).or_default();
             let is_active = active == Some(id);
             if is_active {
@@ -637,7 +645,7 @@ impl Shell {
         let tab_visibility = TabVisibility {
             active: active_tab,
             task: selected_task,
-            bar: bar().collect(),
+            visible: visible().collect(),
         };
         self.owner.update(cx, |owner, cx| {
             let state = owner.notifications.as_mut().unwrap();
@@ -680,6 +688,7 @@ impl Shell {
                             tabs: HashMap::new(),
                             pulsing: HashSet::new(),
                             unavailable: None,
+                            ready: false,
                             active: false,
                             front: attention::Front::default(),
                             version: None,
@@ -702,14 +711,6 @@ impl Shell {
                     host.front = next_front;
                 }
             }
-            if state.hosts.keys().all(Option::is_none) {
-                state.health_watch = None;
-            } else if let Some(session) = session
-                .as_ref()
-                .filter(|session| session.has_capability("hosts_v1"))
-            {
-                owner.watch_notification_hosts(session.clone(), cx);
-            }
             owner.sync_attention_pulse(cx);
         });
     }
@@ -722,64 +723,14 @@ impl Shell {
 }
 
 impl WorkspaceOwner {
-    pub(crate) fn watch_notification_hosts(
-        &mut self,
-        session: gitterm_core::remote::stage4_client::Stage4Session,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(executor) = self.repo_executor() else {
-            return;
-        };
-        let Some(state) = &mut self.notifications else {
-            return;
-        };
-        if state.health_watch.is_some() || state.hosts.keys().all(Option::is_none) {
-            return;
-        }
-        let (send, mut receive) = tokio::sync::mpsc::channel(8);
-        executor.spawn(async move {
-            let mut cursor = None;
-            loop {
-                let watching = async {
-                    let mut stream = session.watch_hosts(cursor.clone()).await?;
-                    while let Some(frame) = stream.message().await? {
-                        cursor = frame.cursor;
-                        if send.send(frame.rows).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok::<(), gitterm_core::remote::stage4_client::Stage4Error>(())
-                };
-                tokio::select! {
-                    _ = send.closed() => return,
-                    _ = watching => {}
-                }
-                tokio::select! {
-                    _ = send.closed() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                }
-            }
+    pub(crate) fn notification_remote_reconnected(&mut self, host: String, cx: &mut Context<Self>) {
+        cx.emit(HostAttentionChanged {
+            host: Some(host),
+            changed: Vec::new(),
+            removed: Vec::new(),
+            closed: Vec::new(),
+            reconnected: true,
         });
-        state.health_watch = Some(cx.spawn(async move |owner, cx| {
-            while let Some(rows) = receive.recv().await {
-                if owner
-                    .update(cx, |owner, _| {
-                        for row in rows {
-                            if row.state() == pb::HostConnectionState::Connected {
-                                owner.notification_agent_version(
-                                    Some(row.connection_id),
-                                    row.agent_version,
-                                    row.capabilities,
-                                );
-                            }
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
     }
 
     pub(crate) fn notification_agent_version(
@@ -847,6 +798,13 @@ impl WorkspaceOwner {
             .is_some_and(|host| host.unavailable == Some("Agent unavailable"))
     }
 
+    pub(crate) fn remote_attention_unknown(&self, host: &str) -> bool {
+        self.notifications
+            .as_ref()
+            .and_then(|state| state.hosts.get(&Some(host.to_owned())))
+            .is_none_or(|host| !host.ready || host.unavailable.is_some())
+    }
+
     pub(crate) fn notification_session_running(
         &self,
         workspace: crate::WorkspaceId,
@@ -858,7 +816,7 @@ impl WorkspaceOwner {
                 .as_ref()
                 .and_then(|state| state.rows(host.as_deref()))
                 .and_then(|rows| rows.get(session_uid))
-                .is_some_and(|row| row.running)
+                .is_some_and(|row| row.running || row.pending != 0)
         })
     }
 
@@ -1009,19 +967,26 @@ impl WorkspaceOwner {
                 }
             }
             Update::Event(event) => {
-                let recovered = matches!(event, Event::Snapshot(_))
-                    .then(|| host.unavailable.take())
-                    .flatten();
+                let snapshot = matches!(event, Event::Snapshot(_));
+                let recovered = snapshot.then(|| host.unavailable.take()).flatten();
+                host.ready |= snapshot;
+                let closed = match &event {
+                    Event::Snapshot(snapshot) => snapshot.closed_session_uids.clone(),
+                    Event::ClosedSessionUid(uid) => vec![uid.clone()],
+                    _ => Vec::new(),
+                };
                 let (mut chrome, changed, removed) = host.apply(event);
                 chrome.strip |= recovered.is_some() && host.active;
                 if key.is_none() && recovered == Some("Agent unavailable") {
                     cx.emit(NotificationPermissionChanged);
                 }
-                if !changed.is_empty() || !removed.is_empty() {
+                if !changed.is_empty() || !removed.is_empty() || !closed.is_empty() {
                     cx.emit(HostAttentionChanged {
                         host: key.clone(),
                         changed,
                         removed,
+                        closed,
+                        reconnected: false,
                     });
                 }
                 if chrome.spine || chrome.bar || chrome.strip {

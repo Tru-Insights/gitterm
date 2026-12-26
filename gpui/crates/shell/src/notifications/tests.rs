@@ -140,6 +140,7 @@ fn fixture(
                     tabs: HashMap::new(),
                     pulsing: HashSet::new(),
                     unavailable: None,
+                    ready: false,
                     active: false,
                     front: attention::Front::default(),
                     version: None,
@@ -550,6 +551,32 @@ fn shell_fixture(
     (root, shell, cx, local, mini, fake)
 }
 
+pub(crate) fn install_mirror_watch(
+    shell: &Entity<Shell>,
+    host: &str,
+    cx: &mut gpui::VisualTestContext,
+) -> Wire {
+    let local = Wire::default();
+    let wire = Wire::default();
+    cx.update(|_, cx| {
+        install_backends(cx, &local, None);
+        let hosts = cx.global_mut::<FixtureHosts>();
+        hosts
+            .backends
+            .insert(Some(host.into()), wire.bind(&hosts.runtime));
+    });
+    shell.update(cx, |shell, cx| {
+        shell.owner.update(cx, |owner, _| {
+            owner
+                .notifications
+                .get_or_insert_with(|| Notifications::new(Instant::now()));
+        });
+        shell.sync_notification_panes(cx);
+    });
+    wire.wait_for_front(cx);
+    wire
+}
+
 pub(crate) fn install_budget_watch(cx: &mut TestAppContext) -> Wire {
     let wire = Wire::default();
     cx.update(|cx| install_backends(cx, &wire, None));
@@ -559,6 +586,20 @@ pub(crate) fn install_budget_watch(cx: &mut TestAppContext) -> Wire {
 impl Wire {
     pub(crate) fn wait_for_front(&self, cx: &mut gpui::VisualTestContext) {
         settle(cx, || self.latest_front().is_some());
+    }
+
+    pub(crate) fn fail_watch(&self, error: Status) {
+        let state = self.0.lock().unwrap();
+        state.watchers.last().unwrap().try_send(Err(error)).unwrap();
+    }
+
+    pub(crate) fn watch_closed(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .watchers
+            .last()
+            .is_some_and(|watch| watch.is_closed())
     }
 
     pub(crate) fn assert_one_watch(&self) {
@@ -979,7 +1020,7 @@ fn waiting_age_advances_with_the_cached_attention_projection(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn attention_upgrade_and_clean_scope_reset_reuse_the_subscription(cx: &mut TestAppContext) {
+fn host_health_updates_mirrors_and_resumes_attention_after_upgrade(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx, _, mini, _) = shell_fixture(cx);
     let error = |status| {
@@ -1021,13 +1062,22 @@ fn attention_upgrade_and_clean_scope_reset_reuse_the_subscription(cx: &mut TestA
     });
     mini.0.lock().unwrap().unavailable = false;
     shell.update(cx, |shell, cx| {
-        shell.owner.update(cx, |owner, _| {
-            owner.notification_agent_version(
-                Some(MINI.into()),
-                "fixture-upgrade".into(),
-                vec!["attention_v1".into()],
-            );
-        })
+        shell.apply_host_health(
+            Some(pb::HostsWatchEvent {
+                rows: vec![pb::HostConnectionHealth {
+                    connection_id: MINI.into(),
+                    state: pb::HostConnectionState::Connected.into(),
+                    agent_version: "fixture-upgrade".into(),
+                    capabilities: vec!["attention_close_v1".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            cx,
+        );
+        assert!(matches!(shell.remote.connections.get(MINI),
+            Some(crate::remote_shell::Connection::Connected { capabilities })
+                if capabilities == &["attention_close_v1"]));
     });
     settle(cx, || statuses.borrow().len() == 2);
     assert_eq!(statuses.borrow().as_slice(), [Some("Update agent"), None]);

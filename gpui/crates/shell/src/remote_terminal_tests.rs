@@ -654,7 +654,7 @@ fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext)
         });
         shell
             .owner
-            .update(cx, |owner, _| owner.workspace_save_pending = false);
+            .update(cx, |owner, cx| owner.finish_workspace_save(cx));
         shell.select_bar_workspace(cx);
         id
     });
@@ -672,7 +672,6 @@ fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext)
         assert_ne!(shell.active(cx).workspace.id, workspace);
     });
     wait_until(vcx, |cx| {
-        cx.executor().advance_clock(Duration::from_millis(20));
         shell.read_with(cx, |shell, cx| golive19_attached_terminals(shell.workspace(workspace), cx) == 2
             && !shell.owner.read(cx).workspace_save_pending)
     });

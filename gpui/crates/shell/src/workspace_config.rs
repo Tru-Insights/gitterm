@@ -316,6 +316,7 @@ pub(crate) struct IcedCatalog {
     workspaces: std::sync::Arc<[WorkspaceConfig]>,
     closed: std::sync::Arc<[WorkspaceConfig]>,
     open_ids: Vec<WorkspaceId>,
+    remote_open: HashMap<String, OpenMirrors>,
     closed_ids: Vec<WorkspaceId>,
     rows: HashMap<WorkspaceId, CatalogRow>,
     unresolved: HashSet<WorkspaceId>,
@@ -324,6 +325,13 @@ pub(crate) struct IcedCatalog {
     order: Vec<WorkspaceId>,
     pub active: Option<WorkspaceId>,
     pub repos_on_bar: bool,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct OpenMirrors {
+    pub(crate) workspaces: Vec<WorkspaceId>,
+    pub(crate) by_uid: HashMap<String, Option<WorkspaceId>>,
+    pub(crate) tabs: HashMap<String, Vec<WorkspaceId>>,
 }
 
 #[derive(Clone)]
@@ -786,10 +794,35 @@ impl IcedCatalog {
         let mut ids = previous.map(|old| old.ids.clone()).unwrap_or_default();
         let mut rows = HashMap::new();
         let mut ordered = Vec::new();
+        let mut remote_open = HashMap::<String, OpenMirrors>::new();
         for (index, saved) in workspaces.iter().chain(&closed).enumerate() {
             let id = matches.remove(&index).unwrap_or_else(|| ids.allocate());
             let old = previous.and_then(|old| Some((old.get(id)?, old.rows.get(&id)?)));
             let open = index < open_count;
+            if open
+                && !ambiguous.contains(&index)
+                && crate::remote_workspaces::detaches(saved)
+                && let Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
+                    remote_id,
+                    workspace_id,
+                    ..
+                }) = &saved.location
+            {
+                let host = remote_open.entry(remote_id.clone()).or_default();
+                host.workspaces.push(id);
+                insert_unique(&mut host.by_uid, workspace_id.clone(), id);
+                if !saved
+                    .extra
+                    .contains_key(crate::local_agent::HOST_WORKSPACE_UID)
+                    && !workspace_id.starts_with("legacy:")
+                    && let Some(name) = crate::remote_workspaces::name(saved)
+                {
+                    insert_unique(&mut host.by_uid, format!("legacy:{name}"), id);
+                }
+                for uid in saved.tabs.iter().filter_map(|tab| tab.session_uid.as_ref()) {
+                    host.tabs.entry(uid.clone()).or_default().push(id);
+                }
+            }
             let tabs = reconcile_tabs(old, saved);
             let tab_indices = tabs
                 .iter()
@@ -839,6 +872,7 @@ impl IcedCatalog {
             workspaces: workspaces.into(),
             closed: closed.into(),
             open_ids: ordered,
+            remote_open,
             closed_ids,
             rows,
             unresolved,
@@ -958,6 +992,15 @@ impl IcedCatalog {
             &self.closed[row.index]
         })
     }
+    pub(crate) fn open_row_index(&self, id: WorkspaceId) -> Option<usize> {
+        let row = self.rows.get(&id)?;
+        row.open.then_some(row.index)
+    }
+
+    pub(crate) fn open_mirrors(&self, host: &str) -> Option<&OpenMirrors> {
+        self.remote_open.get(host)
+    }
+
     pub(crate) fn is_open(&self, id: WorkspaceId) -> bool {
         self.rows.get(&id).is_some_and(|row| row.open)
     }
