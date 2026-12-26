@@ -123,6 +123,16 @@ impl Credential {
         let token = token.trim();
         (!token.is_empty()).then(|| token.to_owned())
     }
+
+    pub fn matches_managed_token(&self, root: &Path, token: &str) -> bool {
+        let Self::Managed(name) = self else {
+            return false;
+        };
+        managed_path(root, name)
+            .filter(|path| !is_private_service_path(path))
+            .and_then(|path| read_managed(&path))
+            .is_some_and(|bytes| bytes == token.as_bytes())
+    }
 }
 
 fn managed_path(root: &Path, name: &str) -> Option<PathBuf> {

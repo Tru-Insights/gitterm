@@ -30,9 +30,10 @@ impl Attention {
         poll::next(&mut ready).await?;
         let stream = hub.remote_watch(device, request)?;
         Ok(Stream::new(futures_util::stream::unfold(
-            (lease, stream, ready),
-            |(lease, mut stream, mut ready)| async move {
+            Some((lease, stream, ready)),
+            |state| async move {
                 use futures_util::StreamExt;
+                let (lease, mut stream, mut ready) = state?;
                 tokio::select! {
                     biased;
                     change = ready.changed() => {
@@ -40,9 +41,9 @@ impl Attention {
                             Ok(()) => ready.borrow_and_update().as_ref().and_then(|sample| sample.as_ref().err()).cloned(),
                             Err(_) => Some(Status::unavailable("remote attention stopped")),
                         };
-                        status.map(|status| (Err(status), (lease, Stream::new(futures_util::stream::empty()), ready)))
+                        status.map(|status| (Err(status), None))
                     },
-                    event = stream.next() => event.map(|event| (event, (lease, stream, ready))),
+                    event = stream.next() => event.map(|event| (event, Some((lease, stream, ready)))),
                 }
             },
         )))
@@ -59,17 +60,25 @@ async fn run(
     let mut workers = summaries.feed.samples.subscribe();
     let mut schedule = time::interval(INTERVAL);
     schedule.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut delay = INTERVAL;
     let mut chats: Option<ChatResponse> = None;
-    let mut sample: Option<Arc<WorkerSample>> = None;
+    let mut sample: Option<Arc<WorkerSample>> = workers.borrow_and_update().clone().transpose()?;
     loop {
         let mut changed = false;
         tokio::select! {
             biased;
             _ = schedule.tick() => {
-                let row = remote.agent().list_claude_chats(remote.request(pb::ListClaudeChatsRequest {})).await?.into_inner();
-                if Some(&row) != chats.as_ref() {
-                    chats = Some(row);
-                    changed = true;
+                match remote.agent().list_claude_chats(remote.request(pb::ListClaudeChatsRequest {})).await {
+                    Ok(response) => {
+                        delay = INTERVAL;
+                        remote.verify_if_needed().await;
+                        let row = response.into_inner();
+                        if Some(&row) != chats.as_ref() {
+                            chats = Some(row);
+                            changed = true;
+                        }
+                    }
+                    Err(status) => retry_poll(&remote, status, &mut delay, &mut schedule)?,
                 }
             }
             update = workers.changed() => {
@@ -80,6 +89,9 @@ async fn run(
         }
         if changed {
             if let (Some(chats), Some(sample)) = (&chats, &sample) {
+                if sample.rows.len() != sample.workspaces.len() {
+                    continue;
+                }
                 let chats = chats.chats.clone();
                 let sample = sample.clone();
                 let hub = remote.transport.link.attention.clone();

@@ -8,6 +8,7 @@ use gitterm_core::remote::client::PROTOCOL_VERSION;
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use pb::HostConnectionState as State;
 use std::{
+    collections::BTreeSet,
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -17,17 +18,25 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::Notify,
+    sync::{watch, Notify},
+    time::{self, Instant},
 };
 use tonic::{Code, Response};
+use uuid::Uuid;
+
+use super::compat::poll::{Feed, Pollers};
 
 pub(in crate::agentd) const CAPABILITY: &str = "hosts_v1";
+pub(super) const OFFLINE: &str = "Remote agent is unavailable";
+const FIRST_RETRY: Duration = Duration::from_secs(1);
 pub(in crate::agentd) struct HostsRpc(pub Arc<Stage4Services>);
 type HealthRows = Arc<Mutex<Journal<String, pb::HostConnectionHealth>>>;
+pub(super) type Monitors = Pollers<Uuid, (), ()>;
 
 #[derive(Default)]
 struct LinkState {
     socket: u64,
+    socket_open: bool,
     hello: Option<Arc<Hello>>,
 }
 
@@ -37,6 +46,8 @@ pub(super) struct Link {
     id: String,
     rows: HealthRows,
     state: Mutex<LinkState>,
+    pub socket_opened: Notify,
+    down: watch::Sender<bool>,
     probing: AtomicBool,
     probed: Arc<Notify>,
     pub changed: Arc<tokio_util::sync::CancellationToken>,
@@ -70,6 +81,8 @@ impl Link {
             rows,
             changed,
             state: Mutex::default(),
+            socket_opened: Notify::new(),
+            down: watch::channel(false).0,
             probing: AtomicBool::default(),
             probed: Arc::default(),
         }
@@ -90,6 +103,15 @@ impl Link {
         row.state = state.into();
         row.last_error = error.into();
         Self::save(&mut journal, row);
+        self.set_down(state == State::Unavailable && error == OFFLINE);
+    }
+
+    fn set_down(&self, down: bool) {
+        self.down.send_if_modified(|previous| {
+            let changed = *previous != down;
+            *previous = down;
+            changed
+        });
     }
 
     fn save(
@@ -116,11 +138,13 @@ impl Link {
                 agent_version: hello.agent_version.clone(),
             },
         );
+        self.set_down(false);
     }
 
     pub fn connecting(&self) {
         let mut state = self.state.lock().unwrap();
         state.socket += 1;
+        state.socket_open = false;
         state.hello = None;
         self.publish(State::Connecting, "");
     }
@@ -131,23 +155,56 @@ impl Link {
         self.publish(State::Unavailable, error);
     }
 
+    pub fn try_probe(self: &Arc<Self>, refresh: bool) -> Option<Probe> {
+        let state = self.state.lock().unwrap();
+        (!self.changed.is_cancelled()
+            && (refresh || state.hello.is_none())
+            && !self.probing.swap(true, Ordering::AcqRel))
+        .then(|| Probe(self.clone()))
+    }
+
     #[allow(clippy::result_large_err)] // Preserve gRPC admission and transport status.
-    pub async fn hello(&self, remote: &Remote) -> Result<Arc<Hello>, Status> {
-        let _guard = loop {
+    pub async fn hello(self: &Arc<Self>, remote: &Remote) -> Result<Arc<Hello>, Status> {
+        loop {
             let notified = self.probed.clone().notified_owned();
             if let Some(hello) = self.state.lock().unwrap().hello.clone() {
                 return Ok(hello);
             }
-            if !self.probing.swap(true, Ordering::AcqRel) {
-                let guard = Probe(self);
-                if let Some(hello) = self.state.lock().unwrap().hello.clone() {
-                    return Ok(hello);
-                }
-                break guard;
+            if let Some(probe) = self.try_probe(false) {
+                return probe.run(remote).await;
+            }
+            if self.changed.is_cancelled() {
+                return Err(changed_connection());
             }
             notified.await;
-        };
-        self.publish(State::Connecting, "");
+        }
+    }
+
+    pub fn accept_hello(&self, response: &pb::HandshakeResponse, token: &str) -> Arc<Hello> {
+        let hello = Arc::new(Hello {
+            capabilities: response
+                .capabilities
+                .iter()
+                .filter(|value| !value.contains(token))
+                .cloned()
+                .collect(),
+            agent_version: response.agent_version.replace(token, "[redacted]"),
+        });
+        let mut state = self.state.lock().unwrap();
+        if state.socket_open {
+            self.verified(&hello);
+            state.hello = Some(hello.clone());
+            self.probed.notify_waiters();
+        }
+        hello
+    }
+}
+
+pub(super) struct Probe(Arc<Link>);
+
+impl Probe {
+    #[allow(clippy::result_large_err)] // Preserve the handshake's gRPC status.
+    pub async fn run(self, remote: &Remote) -> Result<Arc<Hello>, Status> {
         let response = tokio::time::timeout(
             Duration::from_secs(5),
             remote
@@ -164,32 +221,19 @@ impl Link {
             Ok(Err(err))
                 if matches!(err.code(), Code::Unauthenticated | Code::PermissionDenied) =>
             {
-                self.lost(REENTER);
+                self.0.lost(REENTER);
                 return Err(Status::unauthenticated(REENTER));
             }
             _ => {
-                self.lost("Remote agent is unavailable");
+                self.0.lost(OFFLINE);
                 return Err(unavailable());
             }
         };
-        let token = remote.token.as_str();
-        let hello = Arc::new(Hello {
-            capabilities: response
-                .capabilities
-                .into_iter()
-                .filter(|value| !value.contains(token))
-                .collect(),
-            agent_version: response.agent_version.replace(token, "[redacted]"),
-        });
-        let mut state = self.state.lock().unwrap();
-        self.verified(&hello);
-        state.hello = Some(hello.clone());
-        Ok(hello)
+        Ok(self.0.accept_hello(&response, &remote.token))
     }
 }
 
-struct Probe<'a>(&'a Link);
-impl Drop for Probe<'_> {
+impl Drop for Probe {
     fn drop(&mut self) {
         self.0.probing.store(false, Ordering::Release);
         self.0.probed.notify_waiters();
@@ -230,7 +274,7 @@ impl Service<http::Uri> for Connector {
                 Ok(io) => io.into_inner(),
                 Err(error) => {
                     if let Some(link) = link.upgrade() {
-                        link.lost("Remote agent is unavailable");
+                        link.lost(OFFLINE);
                     }
                     return Err(error.into());
                 }
@@ -238,6 +282,9 @@ impl Service<http::Uri> for Connector {
             let socket = link.upgrade().map_or(0, |link| {
                 let mut state = link.state.lock().unwrap();
                 state.socket += 1;
+                state.socket_open = true;
+                state.hello = None;
+                link.socket_opened.notify_waiters();
                 state.socket
             });
             Ok(TokioIo::new(Socket { tcp, link, socket }))
@@ -255,8 +302,9 @@ impl Drop for Socket {
         if let Some(link) = self.link.upgrade() {
             let mut state = link.state.lock().unwrap();
             if state.socket == self.socket {
+                state.socket_open = false;
                 state.hello = None;
-                link.publish(State::Unavailable, "Remote agent is unavailable");
+                link.publish(State::Unavailable, OFFLINE);
             }
         }
     }
@@ -302,6 +350,83 @@ impl AsyncWrite for Socket {
     }
 }
 
+#[allow(clippy::result_large_err)] // Uses the shared stream job's gRPC error type.
+async fn monitor(
+    feed: Arc<Feed<(), ()>>,
+    services: Arc<Stage4Services>,
+    store: Arc<ConnectionsStore>,
+    id: String,
+    target: Target,
+    link: Arc<Link>,
+) -> Result<(), Status> {
+    let mut viewers = feed.demand.subscribe();
+    let mut seen: BTreeSet<_> = viewers.borrow_and_update().keys().copied().collect();
+    let mut down = link.down.subscribe();
+    let work = async {
+        // Keep the channel for the watch, including between failed probes.
+        let _transport = services.relay.link(&id, &target, false).await?;
+        let mut retry = FIRST_RETRY;
+        let mut retry_at = None;
+        let mut probe = true;
+        let mut refresh = true;
+        loop {
+            if probe {
+                if let Ok(remote) = services.relay.remote(&store, &id, false).await {
+                    if Arc::ptr_eq(&remote.transport.link, &link) {
+                        if let Some(probe) = link.try_probe(refresh) {
+                            let _ = probe.run(&remote).await;
+                        } else {
+                            let _ = link.hello(&remote).await;
+                        }
+                    }
+                }
+                retry_at = if *down.borrow_and_update() {
+                    Some(Instant::now() + next_retry(&mut retry))
+                } else {
+                    retry = FIRST_RETRY;
+                    None
+                };
+                refresh = false;
+            }
+            probe = tokio::select! {
+                change = viewers.changed() => {
+                    if change.is_err() {
+                        return Ok(());
+                    }
+                    let next: BTreeSet<_> = viewers.borrow_and_update().keys().copied().collect();
+                    let opened = !next.is_subset(&seen);
+                    seen = next;
+                    refresh = opened;
+                    opened
+                }
+                _ = down.changed() => {
+                    if *down.borrow_and_update() {
+                        retry_at.get_or_insert_with(|| Instant::now() + next_retry(&mut retry));
+                    } else {
+                        retry_at = None;
+                        retry = FIRST_RETRY;
+                    }
+                    false
+                }
+                _ = async {
+                    match retry_at {
+                        Some(at) => time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    retry_at = None;
+                    *down.borrow()
+                }
+            };
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = link.changed.cancelled() => Ok(()),
+        result = work => result,
+    }
+}
+
 #[tonic::async_trait]
 impl pb::hosts_server::Hosts for HostsRpc {
     type WatchStream = Stream<pb::HostsWatchEvent>;
@@ -323,32 +448,36 @@ impl pb::hosts_server::Hosts for HostsRpc {
         tokio::spawn(async move {
             let epoch = &services.relay.epoch;
             let mut cursor = request.from;
-            let mut probes = futures_util::stream::FuturesUnordered::new();
-            let probe = |id: String| {
-                let services = &services;
-                let store = &store;
-                async move {
-                    if let Ok(remote) = services.relay.remote(store, &id, false).await {
-                        let _ = remote.transport.link.hello(&remote).await;
-                    }
-                }
-            };
             let mut seen = HashMap::new();
             let mut schedule = |id: String| {
-                let target = store.target(&id)?;
+                let Some(target) = store.target(&id) else {
+                    return;
+                };
                 if seen
                     .get(&id)
                     .is_some_and(|(last, _)| Arc::ptr_eq(last, &target.changed))
                 {
-                    return None;
+                    return;
                 }
-                let transport = services.relay.link(&id, &target, false).ok();
-                seen.insert(id.clone(), (target.changed.clone(), transport));
-                Some(probe(id))
+                let link = {
+                    let mut channels = services.relay.channels.lock().unwrap();
+                    let Ok(entry) = services.relay.entry(&mut channels, &id, &target) else {
+                        return;
+                    };
+                    entry.link.clone()
+                };
+                let changed = target.changed.clone();
+                let services = services.clone();
+                let store = store.clone();
+                let lease = services.relay.monitors.subscribe(link.generation, (), {
+                    let services = services.clone();
+                    let id = id.clone();
+                    move |feed| monitor(feed, services, store, id, target, link)
+                });
+                seen.insert(id, (changed, lease));
             };
             let work = async {
-                use futures_util::StreamExt;
-                probes.extend(store.ids().into_iter().filter_map(&mut schedule));
+                store.ids().into_iter().for_each(&mut schedule);
                 loop {
                     updates.borrow_and_update();
                     let event = {
@@ -393,12 +522,11 @@ impl pb::hosts_server::Hosts for HostsRpc {
                         continue;
                     }
                     tokio::select! {
-                        _ = probes.next(), if !probes.is_empty() => {},
                         _ = updates.changed() => {},
                         change = changes.recv() => match change {
-                            Ok(row) => probes.extend(schedule(row.id)),
+                            Ok(row) => schedule(row.id),
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                probes.extend(store.ids().into_iter().filter_map(&mut schedule));
+                                store.ids().into_iter().for_each(&mut schedule);
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                         }

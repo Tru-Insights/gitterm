@@ -10,16 +10,16 @@ use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
 type Entries<K, D, T> = Arc<Mutex<HashMap<K, Arc<Feed<D, T>>>>>;
-pub(super) type Sample<T> = Option<Result<Arc<T>, Status>>;
+pub(in crate::agentd::stage4::relay) type Sample<T> = Option<Result<Arc<T>, Status>>;
 
-pub(super) struct Pollers<K, D, T>(Entries<K, D, T>);
+pub(in crate::agentd::stage4::relay) struct Pollers<K, D, T>(Entries<K, D, T>);
 impl<K, D, T> Default for Pollers<K, D, T> {
     fn default() -> Self {
         Self(Arc::default())
     }
 }
 
-pub(super) struct Feed<D, T> {
+pub(in crate::agentd::stage4::relay) struct Feed<D, T> {
     pub cancel: CancellationToken,
     pub epoch: String,
     pub demand: watch::Sender<BTreeMap<uuid::Uuid, D>>,
@@ -38,7 +38,7 @@ impl<D, T: PartialEq> Feed<D, T> {
     }
 }
 
-pub(super) struct Lease<K: Eq + Hash, D, T> {
+pub(in crate::agentd::stage4::relay) struct Lease<K: Eq + Hash, D, T> {
     entries: Entries<K, D, T>,
     key: K,
     pub id: uuid::Uuid,

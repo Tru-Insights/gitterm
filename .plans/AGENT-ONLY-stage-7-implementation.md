@@ -996,15 +996,28 @@ cost is independent of 70 open panes and the length of a 10,000-event chat.
 
 `Hosts.Watch` watches connection IDs from the Stage 4 store, and health and
 handshake data from the same relay channel used by remote calls. It does a
-demand-driven handshake, watches transport loss, retains the last capabilities
-when a host goes offline, and publishes credential changes under the same ID.
-Renaming a connection leaves its stream and channel attached. Clients
+demand-driven handshake on watch open and after relay traffic reaches a new
+socket or succeeds while the row is unavailable, including legacy terminal
+traffic. It retains the last capabilities on loss. A down row has one shared
+retry while watched, starting at 1 s and doubling up to 60 s. The retry stops
+on recovery or the last watch closing. A host that rejects its credential
+waits for new traffic, a watch open or a credential change. Credential changes
+reattach under the same ID, which Stage 4 binds to its endpoint. A rename or
+re-save of the same managed token or credential reference leaves open streams
+attached.
+Socket-open events wake calls on that host that are still waiting for
+headers. Already-attached panes and chat histories are outside that path. A
+health change publishes one row to Hosts viewers. Clients
 reopen ended streams after a disconnect or credential change and keep their
 last visible data until a fresh snapshot arrives.
 
 Older hosts share one demanded worker poll per connection. Attention holds
 that worker demand for its own lifetime and polls the older chat listing at
-the 3 s cadence. Its observations use the existing per-viewer notifier.
+the 3 s cadence. It starts from the worker feed's current sample when one is
+already available. Transient worker or chat RPC failures keep the last rows
+and the open streams, mark the host unavailable, and back off from 3 s up
+to 60 s until success. Permission failures end the affected feed. Attention
+observations use the existing per-viewer notifier.
 Viewer focus, notice acknowledgement and mute are local bookkeeping. An
 older host's worktree actions, branch/worktree inventory, Find and Attention
 Visit require an update. Legacy Git status polls use the existing status
@@ -1013,7 +1026,9 @@ workspace. Pre-catalog hosts can supply Catalog Watch rows through
 `ListWorkspaces`. A previously sleeping connection does no compatibility
 work until a stream subscribes, and last unsubscribe cancels the feed.
 A channel opened solely by Stage 7 is released on last close. Calls already
-using the Stage 4 relay keep its existing channel lifetime.
+using the Stage 4 relay keep its existing channel lifetime. TLS setup uses a
+blocking worker and the relay reuses its configuration for the same target
+generation.
 
 | RPC | Verified local owner | Shared desktop bearer on host | Paired phone |
 |---|---|---|---|

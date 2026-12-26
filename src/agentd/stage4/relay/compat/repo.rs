@@ -255,6 +255,7 @@ async fn run(feed: Arc<StatusFeed>, remote: Remote, key: Checkout) -> Result<(),
         match command {
             Some(StatusCommand::CollectStatus { .. }) => {
                 let row = collect().await?;
+                remote.verify_if_needed().await;
                 let (next, rows) = tokio::task::spawn_blocking(move || {
                     let file = |file: pb::GitFileStatus| GitFileStatus {
                         path: file.path,

@@ -3,7 +3,7 @@
 #![allow(clippy::result_large_err)] // Return typed tonic errors through the relay.
 
 mod attention;
-mod poll;
+pub(super) mod poll;
 mod repo;
 mod workers;
 
@@ -20,6 +20,28 @@ use super::{health::Hello, *};
 use crate::agentd::stage7_stream::Stream;
 
 const INTERVAL: Duration = Duration::from_secs(3);
+
+fn retry_poll(
+    remote: &Remote,
+    status: Status,
+    delay: &mut Duration,
+    schedule: &mut tokio::time::Interval,
+) -> Result<(), Status> {
+    if !matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Unknown
+            | tonic::Code::Internal
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::Cancelled
+    ) {
+        return Err(status);
+    }
+    remote.transport.link.lost(health::OFFLINE);
+    schedule.reset_after(next_retry(delay));
+    Ok(())
+}
 
 pub(super) enum Method {
     Workers,

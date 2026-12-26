@@ -13,12 +13,12 @@ use gitterm_core::stage4::CLIENT_STORES;
 use http_body::Frame;
 use prost::{bytes::BufMut, Message};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify, RwLock};
 use tokio_stream::{Stream, StreamExt};
 use tonic::body::{boxed, BoxBody};
 use tonic::codegen::{http, Body, BoxFuture, Bytes, Context, Pin, Poll, Service};
 use tonic::server::NamedService;
-use tonic::transport::{Channel, Server};
+use tonic::transport::{Channel, Identity, Server, ServerTlsConfig};
 use tonic::{Code, Request, Status};
 
 use super::relay::{AGENT_SERVICE, CATALOG_SERVICE, STREAM_LIMIT};
@@ -29,7 +29,7 @@ use crate::agentd::server::GitTermAgentService;
 use crate::agentd::workspace_catalog::{import::ImportPaths, rpc::CatalogService};
 
 const LOCAL_TOKEN: &str = "synthetic-relay-owner";
-const REMOTE_TOKEN: &str = "synthetic-relay-upstream";
+pub(super) const REMOTE_TOKEN: &str = "synthetic-relay-upstream";
 const ROTATED_TOKEN: &str = "synthetic-rotated-upstream";
 const DEVICE: &str = metadata::DEVICE_METADATA;
 const CHUNK: usize = 64 * 1024;
@@ -100,6 +100,15 @@ impl Local {
     }
 
     async fn serve(&self) -> Running<std::net::SocketAddr> {
+        self.serve_with_services().await.0
+    }
+
+    async fn serve_with_services(
+        &self,
+    ) -> (
+        Running<std::net::SocketAddr>,
+        Arc<super::rpc::Stage4Services>,
+    ) {
         let bound = local_owner_server::bind(self.fixture.services.host.root())
             .await
             .unwrap();
@@ -118,14 +127,14 @@ impl Local {
         let service = GitTermAgentService::new("Local fixture".into())
             .with_local_host(self.fixture.services.host.root(), LOCAL_TOKEN.into())
             .unwrap()
-            .with_stage4_fixture(services, Some(self.catalog.clone()))
+            .with_stage4_fixture(services.clone(), Some(self.catalog.clone()))
             .with_attention_fixture(self.catalog.writer());
         let task = tokio::spawn(async move {
             local_owner_server::serve(service, identity, Arc::new(LOCAL_TOKEN.into()), bound)
                 .await
                 .unwrap()
         });
-        Running(address, task)
+        (Running(address, task), services)
     }
 
     async fn open(&self) -> Stage4Session {
@@ -151,6 +160,11 @@ struct Upstream {
     title_bench: Mutex<Option<TitleBench>>,
     modern: bool,
     paths: Mutex<Vec<String>>,
+    called: Notify,
+    worker_reads: RwLock<()>,
+    worker_error: Mutex<Option<Code>>,
+    chat_error: Mutex<Option<Code>>,
+    worker_changed: std::sync::atomic::AtomicBool,
     rotate: std::sync::atomic::AtomicBool,
     needs_input: std::sync::atomic::AtomicBool,
     shutdown: tokio_util::sync::CancellationToken,
@@ -166,6 +180,23 @@ impl Upstream {
         modern: bool,
     ) -> Running<(std::net::SocketAddr, Arc<Self>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::serve(listener, quiet, modern)
+    }
+
+    fn serve(
+        listener: TcpListener,
+        quiet: Duration,
+        modern: bool,
+    ) -> Running<(std::net::SocketAddr, Arc<Self>)> {
+        Self::serve_on(listener, quiet, modern, None)
+    }
+
+    fn serve_on(
+        listener: TcpListener,
+        quiet: Duration,
+        modern: bool,
+        tls: Option<Identity>,
+    ) -> Running<(std::net::SocketAddr, Arc<Self>)> {
         let address = listener.local_addr().unwrap();
         let state = Arc::new(Self {
             quiet,
@@ -176,13 +207,24 @@ impl Upstream {
             title_bench: Default::default(),
             modern,
             paths: Default::default(),
+            called: Default::default(),
+            worker_reads: Default::default(),
+            worker_error: Default::default(),
+            chat_error: Default::default(),
+            worker_changed: Default::default(),
             rotate: Default::default(),
             needs_input: Default::default(),
             shutdown: Default::default(),
         });
         let fixture = state.clone();
         let task = tokio::spawn(async move {
-            Server::builder()
+            let mut server = Server::builder();
+            if let Some(identity) = tls {
+                server = server
+                    .tls_config(ServerTlsConfig::new().identity(identity))
+                    .unwrap();
+            }
+            server
                 .initial_connection_window_size(metadata::RELAY_CONNECTION_WINDOW)
                 .initial_stream_window_size(metadata::RELAY_STREAM_WINDOW)
                 .max_concurrent_streams(Some(1024))
@@ -226,6 +268,7 @@ impl Upstream {
             self.seen.lock().unwrap().push(request.headers().clone());
             let path = request.uri().path();
             self.paths.lock().unwrap().push(path.into());
+            self.called.notify_waiters();
             let response = match path.rsplit('/').next().unwrap() {
                 "Handshake" => {
                     let message = pb::HandshakeResponse {
@@ -264,12 +307,21 @@ impl Upstream {
                     })))
                 }
                 "ListWorkerSummaries" => {
+                    let _allow = self.worker_reads.read().await;
+                    if let Some(code) = *self.worker_error.lock().unwrap() {
+                        return Ok(Status::new(code, "fixture worker error").into_http());
+                    }
                     response(tokio_stream::once(wire(&pb::ListWorkerSummariesResponse {
                         groups: vec![pb::WorkspaceWorkerSummaries {
                             workspace: "Fixture".into(),
                             workers: vec![pb::WorkerSummary {
                                 task_id: "fixture-task".into(),
-                                title: "Fixture worker".into(),
+                                title: if self.worker_changed.load(Relaxed) {
+                                    "Updated fixture worker"
+                                } else {
+                                    "Fixture worker"
+                                }
+                                .into(),
                                 ..Default::default()
                             }],
                         }],
@@ -277,6 +329,9 @@ impl Upstream {
                     })))
                 }
                 "ListClaudeChats" => {
+                    if let Some(code) = *self.chat_error.lock().unwrap() {
+                        return Ok(Status::new(code, "fixture chat error").into_http());
+                    }
                     response(tokio_stream::once(wire(&pb::ListClaudeChatsResponse {
                         chats: vec![pb::ClaudeChatInfo {
                             session_uid: "fixture-session".into(),
@@ -410,6 +465,33 @@ impl Upstream {
             Ok(response)
         })
     }
+
+    fn calls(&self, method: &str) -> usize {
+        self.paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.rsplit('/').next() == Some(method))
+            .count()
+    }
+
+    async fn wait_for_calls(&self, method: &str, count: usize) {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let called = self.called.notified();
+                if self.calls(method) >= count {
+                    return;
+                }
+                called.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {count} {method} calls"));
+    }
+}
+
+pub(super) fn serve_tls_fixture(listener: TcpListener, identity: Identity) -> impl Drop {
+    Upstream::serve_on(listener, Duration::from_secs(1), false, Some(identity))
 }
 
 struct PersistentPty {
@@ -771,7 +853,10 @@ async fn relay_strips_credentials() {
         .insert("fake-client-header", "discard".parse().unwrap());
     client.handshake(request).await.unwrap();
     let seen = upstream.0 .1.seen.lock().unwrap();
-    let headers = &seen[0];
+    let headers = seen
+        .iter()
+        .find(|headers| headers.contains_key(metadata::WORKSPACE_UID_SELECTOR))
+        .unwrap();
     assert_eq!(headers.get_all(AUTHORIZATION).iter().count(), 1);
     assert_eq!(headers[AUTHORIZATION], "Bearer synthetic-relay-upstream");
     assert_eq!(
@@ -1349,10 +1434,84 @@ async fn remote_rename_and_loss() {
 }
 
 #[tokio::test]
+async fn hosts_watch_recovers_a_host_that_was_down_when_opened() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let local = Local::new(address).await;
+    let serving = local.serve().await;
+    let mut hosts = pb::hosts_client::HostsClient::new(proven(serving.0).await);
+    let mut watch = hosts
+        .watch(health_request(Some(&local.fixture.proofs[0])))
+        .await
+        .unwrap()
+        .into_inner();
+    let down = health(&mut watch, pb::HostConnectionState::Unavailable).await;
+    let listener = TcpListener::bind(address).await.unwrap();
+    let _remote = Upstream::serve(listener, Duration::from_secs(1), false);
+    let up = health(&mut watch, pb::HostConnectionState::Connected).await;
+    assert_eq!(up.connection_id, down.connection_id);
+    assert_eq!(up.agent_version, "fixture-version");
+    assert!(up.last_error.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_terminal_traffic_probes_a_restarted_host() {
+    let mut remote = Upstream::start(Duration::from_secs(1)).await;
+    let address = remote.0 .0;
+    let local = Local::new(address).await;
+    let (serving, services) = local.serve_with_services().await;
+    let channel = proven(serving.0).await;
+    let proof = &local.fixture.proofs[0];
+    let mut hosts = pb::hosts_client::HostsClient::new(channel.clone());
+    let mut watch = hosts
+        .watch(health_request(Some(proof)))
+        .await
+        .unwrap()
+        .into_inner();
+    let up = health(&mut watch, pb::HostConnectionState::Connected).await;
+    remote.0 .1.shutdown.cancel();
+    (&mut remote.1).await.unwrap();
+    let down = health(&mut watch, pb::HostConnectionState::Unavailable).await;
+    assert_eq!(down.connection_id, up.connection_id);
+    drop(watch);
+    wait_for_transport_release(&services.relay).await;
+
+    let listener = TcpListener::bind(address).await.unwrap();
+    let remote = Upstream::serve(listener, Duration::from_secs(1), false);
+    let mut terminal = open_terminals(channel.clone(), proof, 1).await;
+    assert!(terminal[0].1.message().await.unwrap().is_some());
+    // Only legacy traffic can trigger this handshake. No stage 7 RPC or
+    // Hosts.Watch retry gets to the replacement server before the attach.
+    remote.0 .1.wait_for_calls("Handshake", 1).await;
+    let mut watch = hosts
+        .watch(health_request(Some(proof)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        health(&mut watch, pb::HostConnectionState::Connected)
+            .await
+            .connection_id,
+        up.connection_id,
+    );
+}
+
+async fn wait_for_transport_release(relay: &super::relay::Relay) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while relay.has_transport("fixture") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the final subscriber must release the stage 7 transport");
+}
+
+#[tokio::test]
 async fn credential_rotation_reattaches() {
     use std::sync::atomic::Ordering::Relaxed;
 
-    let remote = Upstream::start_kind(Duration::from_secs(1), true).await;
+    let remote = Upstream::start_kind(Duration::from_millis(25), true).await;
     let local = Local::new(remote.0 .0).await;
     let serving = local.serve().await;
     let channel = proven(serving.0).await;
@@ -1365,6 +1524,8 @@ async fn credential_rotation_reattaches() {
         .into_inner();
     let online = health(&mut watch, pb::HostConnectionState::Connected).await;
 
+    let mut terminals = open_terminals(channel.clone(), proof.unwrap(), 1).await;
+    assert!(terminals[0].1.message().await.unwrap().is_some());
     let mut agent = pb::git_term_agent_client::GitTermAgentClient::new(channel);
     let mut stream = agent
         .watch_worker_summaries(stage7(selected(worker_watch(), proof)))
@@ -1372,8 +1533,23 @@ async fn credential_rotation_reattaches() {
         .unwrap()
         .into_inner();
     assert!(stream.message().await.unwrap().unwrap().snapshot);
-    remote.0 .1.rotate.store(true, Relaxed);
     let store = local.fixture.services.host.connections().unwrap();
+    let original = store.target("fixture").unwrap();
+    store
+        .upsert(
+            "fixture",
+            pb::ConnectionUpsertRequest {
+                request_id: "resave".into(),
+                row: Some(store.row("fixture").unwrap().message("fixture")),
+                credential: Some(pb::connection_upsert_request::Credential::Token(
+                    REMOTE_TOKEN.into(),
+                )),
+            },
+        )
+        .unwrap();
+    assert!(!original.changed.is_cancelled());
+    assert!(terminals[0].1.message().await.unwrap().is_some());
+    remote.0 .1.rotate.store(true, Relaxed);
     let row = store.row("fixture").unwrap().message("fixture");
     store
         .upsert(
@@ -1392,6 +1568,18 @@ async fn credential_rotation_reattaches() {
         .unwrap()
         .unwrap_err();
     assert_eq!(ended.code(), Code::Unavailable);
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match terminals[0].1.message().await {
+                Ok(Some(_)) => {}
+                other => break other.unwrap_err(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ended.code(), Code::Unavailable);
+    assert!(original.changed.is_cancelled());
     let reattached = health(&mut watch, pb::HostConnectionState::Connected).await;
     assert_eq!(reattached.connection_id, online.connection_id);
     let mut stream = agent
@@ -1408,42 +1596,15 @@ async fn older_host_poll_only_while_subscribed() {
 
     let remote = Upstream::start(Duration::from_secs(1)).await;
     let local = Local::new(remote.0 .0).await;
-    let serving = local.serve().await;
+    let (serving, services) = local.serve_with_services().await;
     let channel = proven(serving.0).await;
     let proof = Some(local.fixture.proofs[0].as_str());
     let mut attention = pb::attention_client::AttentionClient::new(channel.clone());
     let mut agent = pb::git_term_agent_client::GitTermAgentClient::new(channel.clone());
     let mut repo = pb::repo_client::RepoClient::new(channel);
-    let calls = |method: &str| {
-        remote
-            .0
-             .1
-            .paths
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|path| path.ends_with(method))
-            .count()
-    };
-    assert_eq!(calls("/ListWorkerSummaries"), 0);
-    assert_eq!(calls("/ListClaudeChats"), 0);
-    let mut attention = attention
-        .watch(stage7(selected(
-            pb::AttentionWatchRequest {
-                viewer_id: "fixture-viewer".into(),
-                notify: true,
-                from: None,
-            },
-            proof,
-        )))
-        .await
-        .unwrap()
-        .into_inner();
-    let initial = attention.message().await.unwrap().unwrap();
-    assert!(matches!(
-        initial.event,
-        Some(pb::attention_watch_event::Event::Snapshot(_))
-    ));
+    let upstream = &remote.0 .1;
+    assert_eq!(upstream.calls("ListWorkerSummaries"), 0);
+    assert_eq!(upstream.calls("ListClaudeChats"), 0);
     let mut workers = agent
         .watch_worker_summaries(stage7(selected(worker_watch(), proof)))
         .await
@@ -1452,7 +1613,24 @@ async fn older_host_poll_only_while_subscribed() {
     let first = workers.message().await.unwrap().unwrap();
     assert!(first.snapshot);
     assert_eq!(first.rows.len(), 1);
-    assert_eq!(calls("/ListWorkerSummaries"), 1);
+    // The row remains unchanged. Until the gate opens, only a viewer using
+    // the existing worker feed can get its initial sample.
+    let gate = upstream.worker_reads.write().await;
+    let mut attention = attention
+        .watch(stage7(selected(attention_watch(), proof)))
+        .await
+        .unwrap()
+        .into_inner();
+    let initial = tokio::time::timeout(Duration::from_secs(5), attention.message())
+        .await
+        .expect("attention must start from the worker sample already in the feed")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        initial.event,
+        Some(pb::attention_watch_event::Event::Snapshot(_))
+    ));
+    drop(gate);
     let mut repo = repo
         .watch_checkout(stage7(selected(
             pb::RepoWatchCheckoutRequest {
@@ -1472,14 +1650,34 @@ async fn older_host_poll_only_while_subscribed() {
     ));
     drop(repo);
     drop(workers);
-    tokio::time::sleep(Duration::from_millis(6_200)).await;
-    assert_eq!(calls("/ListClaudeChats"), 3);
-    assert_eq!(calls("/ListWorkerSummaries"), 3);
-    assert_eq!(calls("/GitStatus"), 1);
-    remote.0 .1.needs_input.store(true, Relaxed);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let worker_polls = upstream.calls("ListWorkerSummaries");
+    let chat_polls = upstream.calls("ListClaudeChats");
+    upstream
+        .wait_for_calls("ListWorkerSummaries", worker_polls + 1)
+        .await;
+    // Let the viewer's five-second notification grace pass through actual
+    // polls before making an input edge.
+    upstream
+        .wait_for_calls("ListClaudeChats", chat_polls + 3)
+        .await;
+    upstream.needs_input.store(true, Relaxed);
+    input_notice(&mut attention).await;
+    drop(attention);
+    wait_for_transport_release(&services.relay).await;
+}
+
+fn attention_watch() -> pb::AttentionWatchRequest {
+    pb::AttentionWatchRequest {
+        viewer_id: "fixture-viewer".into(),
+        notify: true,
+        from: None,
+    }
+}
+
+async fn input_notice(stream: &mut tonic::Streaming<pb::AttentionWatchEvent>) {
+    tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let event = attention.message().await.unwrap().unwrap();
+            let event = stream.message().await.unwrap().unwrap();
             if let Some(pb::attention_watch_event::Event::Notice(notice)) = event.event {
                 assert_eq!(
                     notice.label,
@@ -1491,14 +1689,111 @@ async fn older_host_poll_only_while_subscribed() {
     })
     .await
     .unwrap();
-    drop(attention);
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let worker_polls = calls("/ListWorkerSummaries");
-    let chat_polls = calls("/ListClaudeChats");
-    tokio::time::sleep(Duration::from_millis(3_150)).await;
-    assert_eq!(calls("/ListClaudeChats"), chat_polls);
-    assert_eq!(calls("/ListWorkerSummaries"), worker_polls);
-    assert_eq!(calls("/GitStatus"), 1);
+}
+
+#[tokio::test]
+async fn later_worker_rpc_failure_preserves_the_feed_until_it_recovers() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let remote = Upstream::start(Duration::from_secs(1)).await;
+    let local = Local::new(remote.0 .0).await;
+    let serving = local.serve().await;
+    let channel = proven(serving.0).await;
+    let proof = Some(local.fixture.proofs[0].as_str());
+    let mut hosts = pb::hosts_client::HostsClient::new(channel.clone());
+    let mut watch = hosts
+        .watch(health_request(proof))
+        .await
+        .unwrap()
+        .into_inner();
+    health(&mut watch, pb::HostConnectionState::Connected).await;
+    let mut agent = pb::git_term_agent_client::GitTermAgentClient::new(channel);
+    let mut workers = agent
+        .watch_worker_summaries(stage7(selected(worker_watch(), proof)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(workers.message().await.unwrap().unwrap().snapshot);
+    let upstream = &remote.0 .1;
+    *upstream.worker_error.lock().unwrap() = Some(Code::Unavailable);
+    health(&mut watch, pb::HostConnectionState::Unavailable).await;
+    upstream.worker_changed.store(true, Relaxed);
+    *upstream.worker_error.lock().unwrap() = None;
+    let delta = tokio::time::timeout(Duration::from_secs(12), workers.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!delta.snapshot);
+    assert_eq!(
+        delta.rows[0].row.as_ref().unwrap().title,
+        "Updated fixture worker"
+    );
+
+    *upstream.worker_error.lock().unwrap() = Some(Code::PermissionDenied);
+    let denied = tokio::time::timeout(Duration::from_secs(12), workers.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn later_chat_rpc_failure_preserves_attention_until_it_recovers() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let remote = Upstream::start(Duration::from_secs(1)).await;
+    let local = Local::new(remote.0 .0).await;
+    let serving = local.serve().await;
+    let channel = proven(serving.0).await;
+    let proof = Some(local.fixture.proofs[0].as_str());
+    let mut hosts = pb::hosts_client::HostsClient::new(channel.clone());
+    let mut watch = hosts
+        .watch(health_request(proof))
+        .await
+        .unwrap()
+        .into_inner();
+    health(&mut watch, pb::HostConnectionState::Connected).await;
+    let mut attention = pb::attention_client::AttentionClient::new(channel)
+        .watch(stage7(selected(attention_watch(), proof)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        attention.message().await.unwrap().unwrap().event,
+        Some(pb::attention_watch_event::Event::Snapshot(_)),
+    ));
+    let upstream = &remote.0 .1;
+    *upstream.chat_error.lock().unwrap() = Some(Code::Unavailable);
+    health(&mut watch, pb::HostConnectionState::Unavailable).await;
+    upstream.needs_input.store(true, Relaxed);
+    *upstream.chat_error.lock().unwrap() = None;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let event = attention.message().await.unwrap().unwrap();
+            if let Some(pb::attention_watch_event::Event::Session(session)) = event.event {
+                assert_eq!(session.session_uid, "fixture-session");
+                assert_eq!(session.pending, 1);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the same attention stream must publish the recovered session");
+
+    *upstream.chat_error.lock().unwrap() = Some(Code::Unauthenticated);
+    let denied = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            match attention.message().await {
+                Err(status) => break status,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("attention ended without reporting the permission error"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(denied.code(), Code::Unauthenticated);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

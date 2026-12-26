@@ -190,15 +190,13 @@ fn worker_deltas(
 }
 
 async fn run(feed: Arc<Feed<Selection, WorkerSample>>, remote: Remote) -> Result<(), Status> {
-    let hello = remote.transport.link.hello(&remote).await?;
-    if !hello.has("worker_summaries") {
-        return Err(update_agent());
-    }
-    let batch = hello.has("worker_summaries_batch");
-    let mut workspaces = Arc::new(list(&remote).await?);
+    let mut batch = None;
+    let mut workspaces = Arc::new(Workspaces::new());
     let mut demand = feed.demand.subscribe();
     let mut schedule = time::interval(INTERVAL);
     schedule.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut delay = INTERVAL;
+    let mut listed = false;
     let mut previous = Demand {
         all: false,
         uids: BTreeSet::new(),
@@ -210,35 +208,57 @@ async fn run(feed: Arc<Feed<Selection, WorkerSample>>, remote: Remote) -> Result
             result = demand.changed() => {
                 if result.is_err() { return Ok(()); }
                 let next = Demand::read(&demand.borrow());
-                if !next.adds_to(&previous, &workspaces) {
+                if delay != INTERVAL || !next.adds_to(&previous, &workspaces) {
                     continue;
                 }
                 schedule.reset_at(Instant::now() + INTERVAL);
             }
         }
         let requested = Demand::read(&demand.borrow_and_update());
-        // Refresh admission on an expansion that refers to a new workspace,
-        // or when the host rejects a formerly admitted name.
-        if requested
-            .uids
-            .iter()
-            .any(|uid| !previous.uids.contains(uid) && !workspaces.contains_key(uid))
-        {
-            workspaces = Arc::new(list(&remote).await?);
-        }
-        let rows = match collect(&remote, &requested, &workspaces, batch).await {
-            Ok(rows) => rows,
-            Err(status)
-                if matches!(
-                    status.code(),
-                    tonic::Code::PermissionDenied | tonic::Code::NotFound
-                ) =>
+        let polled = async {
+            let batch = if let Some(batch) = batch {
+                batch
+            } else {
+                let hello = remote.transport.link.hello(&remote).await?;
+                if !hello.has("worker_summaries") {
+                    return Err(update_agent());
+                }
+                *batch.insert(hello.has("worker_summaries_batch"))
+            };
+            // Refresh admission on an expansion to an unknown workspace or
+            // when the host rejects a formerly admitted name.
+            if !listed
+                || requested
+                    .uids
+                    .iter()
+                    .any(|uid| !previous.uids.contains(uid) && !workspaces.contains_key(uid))
             {
                 workspaces = Arc::new(list(&remote).await?);
-                collect(&remote, &requested, &workspaces, batch).await?
+                listed = true;
             }
-            Err(status) => return Err(status),
+            match collect(&remote, &requested, &workspaces, batch).await {
+                Err(status)
+                    if matches!(
+                        status.code(),
+                        tonic::Code::PermissionDenied | tonic::Code::NotFound
+                    ) =>
+                {
+                    workspaces = Arc::new(list(&remote).await?);
+                    collect(&remote, &requested, &workspaces, batch).await
+                }
+                result => result,
+            }
+        }
+        .await;
+        let rows = match polled {
+            Ok(rows) => rows,
+            Err(status) => {
+                retry_poll(&remote, status, &mut delay, &mut schedule)?;
+                continue;
+            }
         };
+        delay = INTERVAL;
+        remote.verify_if_needed().await;
         let missing = requested
             .uids
             .iter()
@@ -395,7 +415,9 @@ impl Catalogs {
                 schedule.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 loop {
                     schedule.tick().await;
-                    feed.publish(list(&remote).await?);
+                    let workspaces = list(&remote).await?;
+                    remote.verify_if_needed().await;
+                    feed.publish(workspaces);
                 }
             },
         );

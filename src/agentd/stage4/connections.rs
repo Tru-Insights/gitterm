@@ -288,7 +288,6 @@ impl ConnectionsStore {
         if previous.is_some() && draft.revision == 0 {
             return Err(invalid(IDENTITY_CHANGED));
         }
-        let reattach = request.credential.is_some();
         let credential = match request.credential {
             Some(pb::connection_upsert_request::Credential::Token(token)) => {
                 let token = token.trim();
@@ -299,13 +298,18 @@ impl ConnectionsStore {
                 {
                     return Err(invalid("invalid connection token"));
                 }
-                // The row and its file become visible together on the row
-                // rename. A failed write cannot swap a live row's token.
-                credentials::write(
-                    &self.credentials,
-                    &uuid::Uuid::new_v4().to_string(),
-                    token.as_bytes(),
-                )?
+                if let Some(row) =
+                    previous.filter(|row| row.credential.matches_managed_token(&self.root, token))
+                {
+                    row.credential.clone()
+                } else {
+                    // The new file becomes visible to the relay with the row.
+                    credentials::write(
+                        &self.credentials,
+                        &uuid::Uuid::new_v4().to_string(),
+                        token.as_bytes(),
+                    )?
+                }
             }
             Some(pb::connection_upsert_request::Credential::TokenRef(reference)) => {
                 let credential = Credential::reference(&reference);
@@ -341,7 +345,7 @@ impl ConnectionsStore {
             },
         );
         let message = row.message(&id);
-        self.commit(data, message.clone(), reattach)?;
+        self.commit(data, message.clone())?;
         Ok(pb::ConnectionReceipt {
             request_id,
             row: Some(message),
@@ -375,17 +379,16 @@ impl ConnectionsStore {
         data.revision += 1;
         row.revision = data.revision;
         let message = row.message(id);
-        self.commit(data, message, false)
+        self.commit(data, message)
     }
 
-    fn commit(&self, data: Data, message: pb::ConnectionRow, reattach: bool) -> Result<()> {
+    fn commit(&self, data: Data, message: pb::ConnectionRow) -> Result<()> {
         state_handoff::persist(&self.lock, &self.root.join(FILE), &data)?;
         let mut current = self.data.write().expect("connections store poisoned");
         let before = current.rows.get(&message.id);
         let after = data.rows.get(&message.id);
-        if reattach
-            || before.map(|row| (&row.endpoint, &row.credential))
-                != after.map(|row| (&row.endpoint, &row.credential))
+        if before.map(|row| (&row.endpoint, &row.credential))
+            != after.map(|row| (&row.endpoint, &row.credential))
         {
             if let Some(target) = self.targets.lock().unwrap().remove(&message.id) {
                 target.cancel();
