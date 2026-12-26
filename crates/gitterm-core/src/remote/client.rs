@@ -1149,6 +1149,7 @@ impl RemoteAgentBackend {
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
         self.start_terminal_request(
             StartSessionRequest {
+                placement: None,
                 workspace_id,
                 cwd: launch.cwd,
                 kind: launch.kind,
@@ -1206,6 +1207,7 @@ impl RemoteAgentBackend {
         }
         self.start_terminal_request(
             StartSessionRequest {
+                placement: None,
                 workspace_id,
                 cwd: launch.cwd,
                 kind: launch.kind,
@@ -1277,6 +1279,7 @@ impl RemoteAgentBackend {
     ) -> Result<TerminalAttachment, RemoteAgentClientError> {
         self.attach_terminal_inner(
             AttachRequest {
+                placement: None,
                 session_id,
                 cols: cols.into(),
                 rows: rows.into(),
@@ -1298,6 +1301,7 @@ impl RemoteAgentBackend {
     ) -> Result<TerminalAttachment, RemoteAgentClientError> {
         self.attach_terminal_inner(
             AttachRequest {
+                placement: None,
                 session_id,
                 cols: 0,
                 rows: 0,

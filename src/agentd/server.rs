@@ -103,6 +103,8 @@ pub struct GitTermAgentService {
     health_root: Option<Arc<PathBuf>>,
     #[cfg(target_os = "macos")]
     artifacts: Option<Arc<artifacts::State>>,
+    #[cfg(target_os = "macos")]
+    terminal_logs: Option<Arc<super::terminal_logs::State>>,
     sessions: Arc<SessionManager>,
     claude_chats: Arc<ClaudeChatRegistry>,
     phone: Option<PhoneAccess>,
@@ -288,6 +290,8 @@ impl GitTermAgentService {
             health_root: None,
             #[cfg(target_os = "macos")]
             artifacts: None,
+            #[cfg(target_os = "macos")]
+            terminal_logs: None,
             sessions: Arc::new(SessionManager::default()),
             claude_chats: ClaudeChatRegistry::new(limits),
             phone: None,
@@ -386,10 +390,35 @@ impl GitTermAgentService {
             capabilities.push(artifacts::CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
+        if self.terminal_logs.is_some() {
+            capabilities.push(super::terminal_logs::CAPABILITY.into());
+        }
+        #[cfg(target_os = "macos")]
         if self.catalog.is_some() || self.preview_session.is_some() {
             capabilities.push(content::CAPABILITY.into());
         }
         capabilities
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_terminal_logs(
+        &mut self,
+    ) -> std::io::Result<Arc<super::terminal_logs::State>> {
+        let state = super::terminal_logs::State::new(self.sessions.clone())?;
+        self.terminal_logs = Some(state.clone());
+        Ok(state)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn terminal_log_service(
+        &self,
+        distinct_legacy_owner: bool,
+    ) -> Option<super::terminal_logs::LogsService> {
+        Some(super::terminal_logs::LogsService {
+            state: self.terminal_logs.clone()?,
+            agent: self.clone(),
+            distinct_legacy_owner,
+        })
     }
 
     /// Answer local-owner Handshakes with this installation's identity.
@@ -2248,6 +2277,7 @@ impl GitTermAgent for GitTermAgentService {
             None
         };
         let mut request = request.into_inner();
+        validate_terminal_placement(request.placement.as_ref())?;
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
         }
@@ -2368,16 +2398,22 @@ impl GitTermAgent for GitTermAgentService {
                 "This desktop terminal requires the local owner token",
             ));
         }
+        validate_terminal_placement(attach.placement.as_ref())?;
         let handle = session.clone();
         let handles = tokio::task::spawn_blocking(move || {
             if let Some(expected) = &attach.expected_launch {
                 handle.matches_launch(expected)?;
             }
-            handle.attach(
+            let attached = handle.attach(
                 attach.cols.min(u16::MAX as u32) as u16,
                 attach.rows.min(u16::MAX as u32) as u16,
                 attach.safe_replay && attach.live_from_start,
-            )
+            )?;
+            #[cfg(target_os = "macos")]
+            if let Some(placement) = attach.placement {
+                handle.set_log_placement(placement);
+            }
+            Ok::<_, String>(attached)
         })
         .await
         .map_err(|error| Status::internal(format!("attach terminal worker: {error}")))?
@@ -3414,6 +3450,23 @@ pub(super) fn chat_entry_to_proto(entry: crate::chats::ChatIndexEntry) -> ChatEn
     }
 }
 
+#[allow(clippy::result_large_err)] // Preserve the RPC validation status.
+fn validate_terminal_placement(
+    placement: Option<&super::protocol::v6::TerminalPlacement>,
+) -> Result<(), Status> {
+    use super::protocol::v6::TerminalArea;
+
+    if placement.is_some_and(|placement| {
+        !matches!(
+            TerminalArea::try_from(placement.area),
+            Ok(TerminalArea::Main | TerminalArea::Bottom)
+        ) || placement.tab_title.len() > 1024
+    }) {
+        return Err(Status::invalid_argument("invalid terminal placement"));
+    }
+    Ok(())
+}
+
 fn start_terminal_request<Lease>(
     sessions: &SessionManager,
     request: StartSessionRequest,
@@ -3466,9 +3519,10 @@ fn start_terminal_request<Lease>(
             &request.terminal_uid,
             catalog_workspace,
             browser_env,
+            request.placement,
         )
     } else if catalog_workspace {
-        sessions.start_catalog_terminal(request.workspace_id, launch)
+        sessions.start_catalog_terminal(request.workspace_id, launch, request.placement)
     } else {
         sessions.start_session(
             request.workspace_id,
@@ -4140,6 +4194,19 @@ pub async fn serve_at(
     });
     let stopping = tokio_util::sync::CancellationToken::new();
     let _stop_background = stopping.clone().drop_guard();
+    #[cfg(target_os = "macos")]
+    let terminal_logs =
+        stage4_host
+            .as_ref()
+            .and_then(|host| match service.install_terminal_logs() {
+                Ok(state) => Some(tokio::spawn(
+                    state.run(host.subscribe_to_host_settings(), stopping.clone()),
+                )),
+                Err(error) => {
+                    eprintln!("[terminal logs] initialize listener: {error}");
+                    None
+                }
+            });
     let maintenance = maintenance::spawn(
         task_service.clone(),
         maintenance_desktop,
@@ -4252,6 +4319,11 @@ pub async fn serve_at(
     reaper.abort();
     stopping.cancel();
     #[cfg(target_os = "macos")]
+    let logs_stopped = match terminal_logs {
+        Some(logs) => logs.await,
+        None => Ok(()),
+    };
+    #[cfg(target_os = "macos")]
     if let Some(stage4) = stage4_shutdown {
         stage4.shutdown_work().await;
     } else if let Some(work) = stage4_host.and_then(|host| host.work()) {
@@ -4268,6 +4340,8 @@ pub async fn serve_at(
     super::agent_logs::flush_errors().await;
     retry??;
     maintained??;
+    #[cfg(target_os = "macos")]
+    logs_stopped?;
     acp_drained?;
     served?;
 
@@ -4439,6 +4513,15 @@ fn bearer_router(
                 .max_decoding_message_size(artifacts::MESSAGE_LIMIT);
             tonic::service::interceptor::InterceptedService::new(server, bearer.clone())
         });
+    #[cfg(target_os = "macos")]
+    let logs = service
+        .terminal_log_service(distinct_legacy_owner)
+        .map(|logs| {
+            super::protocol::v6::terminal_logs_server::TerminalLogsServer::with_interceptor(
+                logs,
+                bearer.clone(),
+            )
+        });
     let authenticated_service = GitTermAgentServer::with_interceptor(service, bearer.clone());
     let mut server = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
@@ -4449,6 +4532,7 @@ fn bearer_router(
     #[cfg(target_os = "macos")]
     let router = router
         .add_optional_service(artifacts)
+        .add_optional_service(logs)
         .add_optional_service(catalog)
         .add_optional_service(repo)
         .add_optional_service(find)
@@ -4488,11 +4572,11 @@ pub fn is_authorized_metadata(metadata: &MetadataMap, expected_token: &str) -> b
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::protocol::v6::git_term_agent_client::GitTermAgentClient;
     use super::*;
 
-    pub(super) fn catalog_capable<T>(value: T) -> Request<T> {
+    pub(in crate::agentd) fn catalog_capable<T>(value: T) -> Request<T> {
         use gitterm_core::remote::catalog::{CAPABILITY, REQUEST_CAPABILITY};
         let mut request = Request::new(value);
         request
@@ -4501,7 +4585,7 @@ mod tests {
         request
     }
 
-    pub(super) async fn workspace_test_service(
+    pub(in crate::agentd) async fn workspace_test_service(
         service: GitTermAgentService,
         source: &Path,
     ) -> GitTermAgentService {
@@ -4680,6 +4764,7 @@ mod tests {
         let service = GitTermAgentService::new("fixture".into());
         let status = service
             .start_session(Request::new(StartSessionRequest {
+                placement: None,
                 terminal_uid: "pty-fixture".into(),
                 local_browser: true,
                 ..Default::default()
@@ -4709,6 +4794,7 @@ mod tests {
 
         let manager = SessionManager::default();
         let request = |terminal_uid: &str| StartSessionRequest {
+            placement: None,
             workspace_id: "ws".into(),
             cwd: root.to_string_lossy().into_owned(),
             kind: "codex".into(),
@@ -5680,6 +5766,8 @@ mod tests {
             health_root: None,
             #[cfg(target_os = "macos")]
             artifacts: None,
+            #[cfg(target_os = "macos")]
+            terminal_logs: None,
             sessions: Arc::new(SessionManager::default()),
             claude_chats: registry,
             phone: None,
@@ -6712,6 +6800,7 @@ mod tests {
             .unwrap_err();
         let terminal = service
             .start_session(catalog_capable(StartSessionRequest {
+                placement: None,
                 workspace_id: outside.clone(),
                 cwd: outside.clone(),
                 kind: "terminal".into(),

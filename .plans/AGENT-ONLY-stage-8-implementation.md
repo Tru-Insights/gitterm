@@ -368,11 +368,23 @@ size limit. The legacy agent service retains its existing limit.
   serves `/<token>/` (index) and `/<token>/s/<session_uid>` (one session).
   `token` is 32 random bytes per agent start, URL-safe base64. **The URL
   changes on every agent restart**, including each update, so a saved link
-  stops working. Pages are rendered **on request** from agent PTY
-  scrollback (1(d)), for main terminal sessions in catalog workspaces.
-  Bottom terminals stay excluded, as in v6. Each session page is capped at
-  its last 2 MB; the index lists names only. No export loop, no snapshot
-  copy. Turning the setting off closes the listener.
+  stops working. An additive optional placement on terminal launch and
+  attach declares main or bottom. A catalog terminal or task worker is listed
+  only with explicit main placement. A session with no placement stays out.
+  Titles use the task folder's name when present and the tab title otherwise.
+  GPUI publishes placement in slice 5 and keeps its own page until then.
+  The index lists names only. A session request copies its retained bytes and
+  replays them through a temporary terminal emulator on a blocking worker.
+  Resize records are applied at their byte offsets. If the start was evicted,
+  replay starts after the first line feed. If the first alternate-screen
+  toggle leaves that screen, replay starts on it. If no toggle was retained,
+  replay uses the session's tracked mode. Each page is capped at 2 MiB and
+  the emulator uses the scrollback setting (10,000 lines by default). A
+  notice appears when the byte ring, the history limit or the page cap drops
+  older output. One render per session and two total can run at once. Eight
+  more page requests may wait, then the listener returns 503. Turning off
+  mirroring closes the listener and releases the extra buffer capacity
+  immediately.
 - **Capability URL hardening:**
   - The token path segment is decoded to 32 bytes and compared in constant
     time, reusing the phone pairing's `constant_time_eq`
@@ -1028,12 +1040,23 @@ pane, sidebar or workspace bar observes it.
 | | v6 with **Mirror:on** | Stage 8 |
 |---|---|---|
 | Idle, nobody browsing | Every 15 s, export every main terminal in every workspace, hidden ones included: about 70 export jobs, up to the scrollback of each (around 1 MB at 10,000 lines), so up to roughly 70 MB of string copies per round | 0 work. The listener sits idle |
-| One page request | Reads the last snapshot | Renders one session's last ≤ 2 MB from its PTY scrollback, off the executor |
+| One page request | Reads the last snapshot | Copies ≤ 2 MiB of retained output and replays it off the executor with the recorded viewport changes. The page is capped at 2 MiB |
 | Index request | All snapshots | Session names only |
 
-No file is written per log event. The only log files are the agent's two
-launchd logs, written as lines; rotation costs one `stat` per hour. Repeated
-identical lines collapse per 60 s.
+Mirroring raises the retained byte cap to 2 MiB for each qualifying session.
+At 70 terminals that is 140 MiB of ring capacity while mirroring is on, plus a
+bounded resize timeline per terminal. There is no retained log emulator per
+session. A render holds at most 2 MiB of copied input and one temporary grid.
+Two renders can run at once. Replay bounds pathological viewport dimensions
+and grid size. With mirroring off, the 256 KiB detached tail and the existing
+attached limit apply. The reattach replay and the 1 MiB live backpressure
+limit are unchanged in either state. A settings change to off trims the
+rings once. Per output chunk, extra work while mirroring is on is bounded by
+the bytes appended and resize records evicted from the fixed-size timeline.
+
+No file is written per terminal log event. The agent's two launchd logs
+rotate on the hourly tick. Repeated identical agent diagnostic lines
+collapse per 60 s.
 
 ### 4.3 Content, artifacts and maintenance
 
@@ -1238,7 +1261,10 @@ log-server lines (§2.4).
   failure and cancel.
 - `terminal_logs_on_request`: pages only with the start's token, only from
   loopback, only while the setting is on; 2 MB cap; zero exports while idle;
-  a restart issues a new token and the old URL gets `404`.
+  a restart issues a new token and the old URL gets `404`. Exercise explicit
+  launch/attach placement, worker tabs, resize replay, truncated alternate
+  screens, retained history, immediate trim on toggle-off, unchanged
+  reattach/live limits and the bounded render queue.
 - `terminal_logs_hardening`: a wrong, short or one-byte-off token and an
   unknown path all return the same empty `404`; a foreign `Host` header gets
   `404`; `POST` gets `405` and `OPTIONS` gets no CORS headers; every
@@ -1503,9 +1529,11 @@ source and dependency test:
 5. **Terminal logs** are served by the agent on an OS-assigned port behind a
    per-start capability URL, opened from **Open terminal logs**. The fixed,
    unauthenticated 33030–34029 port band ends, so bookmarks break, and the
-   URL changes on every agent restart, updates included. Pages are rendered
-   on request and work with GPUI closed. Copy, Search and Refresh stay. The
-   plans/docs and `/file` HTTP routes are gone. The README is updated.
+   URL changes on every agent restart, updates included. Pages render the
+   current output on request, and work with GPUI closed. The desktop export
+   could be up to 15 s old. Copy, Search and Refresh stay. The plans/docs and
+   `/file` HTTP routes are gone. Each Mac's listener lists its own terminals.
+   The README is updated.
 6. **Open in browser** pages are written by the agent into its root and
    removed after 24 h, instead of piling up in `$TMPDIR`.
 7. **Open in editor runs the editor as the agent's child**, with the
@@ -1552,8 +1580,13 @@ source and dependency test:
     `PreviewAgent` needs a signed bundle (built by `scripts/bundle-gpui.sh`),
     and so does the compatibility spawn (`Contents/MacOS` beside the
     executable).
-18. **Terminal log pages are capped at each session's last 2 MB.** v6
-    served the whole last export.
+18. **Terminal log pages replay up to 2 MiB of raw PTY output.** v6
+    exported the desktop's configured scrollback grid. The agent uses
+    10,000 lines when the host has no saved scrollback setting. Right
+    after mirroring is enabled, there is at most 256 KiB of earlier
+    output. Normal-screen text from before a full-screen program is lost
+    once that program has written more than 2 MiB. Older output lost to the
+    ring, history limit or page cap is marked on the page.
 19. **`install-gpui.sh` exits non-zero when the agent update fails**
     (failed, rolled back or refused package), even though the GPUI install
     succeeded. Its last line says which part failed.

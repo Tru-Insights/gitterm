@@ -56,7 +56,8 @@ fn stage4_proto_additive() {
                 (8, "if_signature"),
             ],
             "ReadFileChunk" => &[(4, "signature"), (5, "unchanged")],
-            "StartSessionRequest" => &[(10, "local_browser")],
+            "StartSessionRequest" => &[(10, "local_browser"), (11, "placement")],
+            "AttachRequest" => &[(7, "placement")],
             "TaskHostEvent" => &[(10, "task_host_error_changed")],
             "ReplayDone" => &[(2, "link_generation")],
             "ClaudeChatServerMessage" => &[(5, "followed_checkout")],
@@ -121,6 +122,7 @@ fn stage4_proto_additive() {
             "Repo",
             "ReviewMarks",
             "Stage4Activation",
+            "TerminalLogs",
             "Work"
         ]
     );

@@ -38,12 +38,10 @@ for retirement and rollback details.
 
 ### Features Overview
 
-#### HTTP Log Server (localhost:33030-34029, optional)
-- View all terminal logs in your browser
-- Perfect text selection and copy
-- Live search
-- Auto-updates every 5 seconds
-- Disabled by default; toggle from the app menu/UI when needed
+#### Terminal Logs (optional)
+- Mirroring is off by default. Enable it and choose **Open terminal logs** to view main terminal output in your browser.
+- The agent renders current output on request, with Copy All, Search and Refresh.
+- The link is local to this Mac and changes whenever the agent restarts.
 
 #### File Viewer
 - Click any file to preview
@@ -142,8 +140,8 @@ scripts/bundle.sh
 V6 defaults to `~/.config/gitterm-v6`. Tests or temporary development
 instances can override that with an absolute `GITTERM_V6_CONFIG_DIR`; V5's
 `GITTERM_V5_CONFIG_DIR`, V4's `GITTERM_V4_CONFIG_DIR` and earlier `GITTERM_CONFIG_DIR` are intentionally
-ignored. The log server uses ports 33030-34029, the browser MCP reserves
-34030-35029, the task-control MCP uses 35030-36029, and the remote helper
+ignored. The agent's log server uses an OS-assigned localhost port, the browser MCP
+reserves 34030-35029, the task-control MCP uses 35030-36029, and the remote helper
 defaults to `127.0.0.1:8797`.
 
 ## License

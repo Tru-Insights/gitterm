@@ -100,6 +100,16 @@ service Artifacts {
   rpc PrepareImage(PrepareImageRequest) returns (PrepareImageResponse);
 }
 
+service TerminalLogs {
+  rpc OpenTerminalLogs(OpenTerminalLogsRequest) returns (OpenTerminalLogsResponse);
+}
+
+message OpenTerminalLogsRequest {}
+
+message OpenTerminalLogsResponse {
+  string url = 1;
+}
+
 message CreateArtifactRequest {
   string request_id = 1;
   bytes html = 2;
@@ -443,6 +453,18 @@ message StartSessionRequest {
   // A local desktop launch may request its existing browser integration.
   // The agent configures the child environment and restricts terminal attachment.
   bool local_browser = 10;
+  TerminalPlacement placement = 11;
+}
+
+enum TerminalArea {
+  TERMINAL_AREA_UNSPECIFIED = 0;
+  TERMINAL_AREA_MAIN = 1;
+  TERMINAL_AREA_BOTTOM = 2;
+}
+
+message TerminalPlacement {
+  TerminalArea area = 1;
+  string tab_title = 2;
 }
 
 message EnvVar {
@@ -477,6 +499,7 @@ message AttachRequest {
   // A new child may issue a query before its first attachment is installed.
   // Treat its initial bytes as live on the first attach if all are still kept.
   bool live_from_start = 6;
+  TerminalPlacement placement = 7;
 }
 
 message TerminalLaunchIdentity {

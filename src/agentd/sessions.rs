@@ -29,7 +29,11 @@ use gitterm_core::remote::launch::{managed_terminal_id, AgentSessionLaunch};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::Notify;
 
+use super::protocol::v6::TerminalPlacement;
 use super::worker_terminals::{spawn_worker_child, WorkerLaunch, WorkerSession};
+
+#[cfg(target_os = "macos")]
+mod logs;
 
 /// Bytes of recent output kept per session for reattach replay.
 const REPLAY_BYTES: usize = 256 * 1024;
@@ -69,6 +73,8 @@ struct OutputHistory {
     wake_after: Option<u64>,
     emulator: Option<(Processor, TerminalModes)>,
     exited_modes: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    logs: logs::LogBuffer,
 }
 
 /// Worker Term emits title changes from its existing parser. The ordinary
@@ -399,13 +405,30 @@ impl OutputBuffer {
             LIVE_BYTES
         };
         debug_assert!(bytes.len() <= capacity);
+        #[cfg(target_os = "macos")]
+        let capacity = logs::capacity(&history, capacity);
         let excess = (history.bytes.len() + bytes.len()).saturating_sub(capacity);
         history.bytes.drain(..excess);
+        #[cfg(target_os = "macos")]
+        if history.logs.retained() {
+            let current = history.bytes.capacity();
+            let needed = history.bytes.len() + bytes.len();
+            if needed > current {
+                let target = needed.max(current.saturating_mul(2)).min(capacity);
+                let additional = target - history.bytes.len();
+                history.bytes.reserve_exact(additional);
+            }
+        }
         history.bytes.extend(bytes);
         if let Some((parser, terminal)) = &mut history.emulator {
             parser.advance(terminal, bytes);
         }
         history.end += bytes.len() as u64;
+        #[cfg(target_os = "macos")]
+        if history.logs.retained() {
+            let offset = history.offset();
+            history.logs.trim_sizes(offset);
+        }
         let wake = history.attachments.len() > 1
             || history
                 .wake_after
@@ -425,6 +448,8 @@ impl OutputBuffer {
         drop(history.health.take());
         if let Some((mut parser, mut terminal)) = history.emulator.take() {
             parser.stop_sync(&mut terminal);
+            #[cfg(target_os = "macos")]
+            history.logs.finish(*terminal.0.mode());
             history.exited_modes = mode_preamble(*terminal.0.mode());
         }
         drop(history);
@@ -448,7 +473,8 @@ impl OutputBuffer {
         let first_live = live_from_start
             && !history.attached_once
             && history.exit.is_none()
-            && history.end == history.bytes.len() as u64;
+            && history.end == history.bytes.len() as u64
+            && history.end <= REPLAY_BYTES as u64;
         history.attached_once = true;
         let cursor = Arc::new(AtomicU64::new(if first_live { 0 } else { history.end }));
         history.attachments.push(cursor.clone());
@@ -583,7 +609,7 @@ impl OutputReceiver {
         let position = cursor.load(Ordering::Relaxed);
         let pending = history.end - position;
         history.wake_after = None;
-        if pending > history.bytes.len() as u64 {
+        if pending > LIVE_BYTES as u64 || pending > history.bytes.len() as u64 {
             return Err(OutputLagged);
         }
         if pending != 0 {
@@ -654,9 +680,18 @@ impl Drop for OutputReceiver {
         }
         if history.attachments.is_empty() {
             history.wake_after = None;
-            let excess = history.bytes.len().saturating_sub(REPLAY_BYTES);
+            #[cfg(target_os = "macos")]
+            let capacity = logs::capacity(&history, REPLAY_BYTES);
+            #[cfg(not(target_os = "macos"))]
+            let capacity = REPLAY_BYTES;
+            let excess = history.bytes.len().saturating_sub(capacity);
             history.bytes.drain(..excess);
-            history.bytes.shrink_to(REPLAY_BYTES);
+            history.bytes.shrink_to(capacity);
+            #[cfg(target_os = "macos")]
+            {
+                let offset = history.offset();
+                history.logs.trim_sizes(offset);
+            }
         } else if history.attachments.len() == 1 {
             // The remaining reader might have parked when there were two.
             history.wake_after = Some(history.end + 1);
@@ -701,6 +736,10 @@ pub(crate) struct SessionHandle {
     group: Option<i32>,
     #[cfg(unix)]
     nonblocking_fd: Option<i32>,
+    #[cfg(target_os = "macos")]
+    log_kind: logs::LogKind,
+    #[cfg(target_os = "macos")]
+    log_render: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 #[derive(Default)]
@@ -711,6 +750,8 @@ pub struct SessionManager {
     sessions: Arc<Mutex<HashMap<String, Arc<SessionHandle>>>>,
     pending_terminals: Mutex<HashSet<String>>,
     shutting_down: AtomicBool,
+    #[cfg(target_os = "macos")]
+    log_mirroring: AtomicBool,
     #[cfg(target_os = "macos")]
     workspace_catalog: std::sync::OnceLock<super::workspace_catalog::CatalogWriter>,
     #[cfg(all(test, unix))]
@@ -748,6 +789,7 @@ impl SessionManager {
         uid: &str,
         catalog_workspace: bool,
         browser_env: Option<[(String, String); 2]>,
+        placement: Option<TerminalPlacement>,
     ) -> Result<SessionInfo, String> {
         let id = managed_terminal_id(uid)?;
         let cwd = std::path::Path::new(&launch.cwd);
@@ -789,6 +831,10 @@ impl SessionManager {
                     info.running = false;
                     info.exit_code = code;
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(placement) = placement {
+                    handle.set_log_placement(placement);
+                }
                 return Ok(info);
             }
             if !pending.insert(id.clone()) {
@@ -818,6 +864,7 @@ impl SessionManager {
             id.clone(),
             Some(spec),
             catalog_workspace,
+            placement,
         );
         self.pending_terminals
             .lock()
@@ -873,6 +920,7 @@ impl SessionManager {
             id,
             None,
             false,
+            None,
         )
     }
 
@@ -880,6 +928,7 @@ impl SessionManager {
         &self,
         workspace_id: String,
         launch: AgentSessionLaunch,
+        placement: Option<TerminalPlacement>,
     ) -> Result<SessionInfo, String> {
         self.spawn_session(
             workspace_id,
@@ -893,6 +942,7 @@ impl SessionManager {
             format!("sess-{}", uuid::Uuid::new_v4()),
             None,
             true,
+            placement,
         )
     }
 
@@ -910,6 +960,7 @@ impl SessionManager {
         id: String,
         managed_launch: Option<AgentSessionLaunch>,
         _catalog_workspace: bool,
+        _placement: Option<TerminalPlacement>,
     ) -> Result<SessionInfo, String> {
         if worker_launch.is_none() && self.shutting_down.load(Ordering::Acquire) {
             return Err("Terminal host is shutting down".into());
@@ -1113,7 +1164,27 @@ impl SessionManager {
             group,
             #[cfg(unix)]
             nonblocking_fd,
+            #[cfg(target_os = "macos")]
+            log_kind: if worker.is_some() {
+                logs::LogKind::Worker
+            } else if _catalog_workspace {
+                logs::LogKind::Catalog
+            } else {
+                logs::LogKind::Other
+            },
+            #[cfg(target_os = "macos")]
+            log_render: Default::default(),
         });
+        #[cfg(target_os = "macos")]
+        {
+            let mut history = output.history.lock().expect("terminal output poisoned");
+            history.logs = logs::LogBuffer::new(cols.max(2), rows.max(2));
+            history.set_log_mirroring(self.log_mirroring.load(Ordering::Relaxed));
+            drop(history);
+            if let Some(placement) = _placement {
+                handle.set_log_placement(placement);
+            }
+        }
         // One reader feeds attach replay/live output and the worker emulator.
         // Workers reap independently: a descendant can keep the PTY open.
         let screen = worker.as_ref().map(|worker| worker.screen.clone());
@@ -1265,6 +1336,20 @@ impl SessionManager {
         handle
             .output
             .publish_live(&self.activity, handle.worker.is_some());
+        #[cfg(target_os = "macos")]
+        {
+            let mut history = handle
+                .output
+                .history
+                .lock()
+                .expect("terminal output poisoned");
+            let enabled = self.log_mirroring.load(Ordering::Relaxed);
+            let previously_retained = history.logs.retained();
+            history.set_log_mirroring(enabled);
+            if previously_retained && !enabled {
+                history.use_default_capacity();
+            }
+        }
         sessions.insert(id, handle);
         Ok(info)
     }
@@ -1627,6 +1712,16 @@ impl SessionHandle {
                 pixel_height: 0,
             });
         result.map_err(|err| format!("resize of {} failed: {err}", self.info.session_id))?;
+        #[cfg(target_os = "macos")]
+        {
+            let mut history = self
+                .output
+                .history
+                .lock()
+                .expect("terminal output poisoned");
+            let (start, end) = (history.offset(), history.end);
+            history.logs.resized(start, end, cols.max(2), rows.max(2));
+        }
         if let Some(screen) = &mut screen {
             screen.resize(alacritty_terminal::term::test::TermSize::new(
                 cols.max(2) as usize,
@@ -2141,7 +2236,7 @@ mod tests {
         };
         let uid = "pty-placeholder";
         let started = manager
-            .start_managed_terminal("ws".into(), launch.clone(), uid, false, None)
+            .start_managed_terminal("ws".into(), launch.clone(), uid, false, None, None)
             .unwrap();
         let attach = manager.attach(&started.session_id, 80, 24).unwrap();
         drop(attach);
@@ -2155,12 +2250,20 @@ mod tests {
                 uid,
                 false,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(retry.session_id, started.session_id);
         assert_eq!(manager.list_sessions("ws").len(), 1);
         assert!(manager
-            .start_managed_terminal("another workspace".into(), launch.clone(), uid, false, None)
+            .start_managed_terminal(
+                "another workspace".into(),
+                launch.clone(),
+                uid,
+                false,
+                None,
+                None
+            )
             .is_err());
         assert!(manager
             .start_managed_terminal(
@@ -2171,6 +2274,7 @@ mod tests {
                 },
                 uid,
                 false,
+                None,
                 None,
             )
             .is_err());
@@ -2208,7 +2312,7 @@ mod tests {
         assert!(output.contains("35 104\r\nfinished"), "{output:?}");
         assert!(
             !manager
-                .start_managed_terminal("ws".into(), launch, uid, false, None)
+                .start_managed_terminal("ws".into(), launch, uid, false, None, None)
                 .unwrap()
                 .running
         );
@@ -2253,6 +2357,7 @@ mod tests {
                     (BROWSER_MCP_URL_ENV.into(), browser_url),
                     (BROWSER_MCP_TOKEN_ENV.into(), "fixture-secret".into()),
                 ]),
+                None,
             )
             .unwrap();
         assert_eq!(wait_for_exit(&manager, &info.session_id), 0);

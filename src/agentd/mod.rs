@@ -53,6 +53,8 @@ mod repo_feed;
 #[cfg(target_os = "macos")]
 mod stage7_stream;
 pub mod task_host;
+#[cfg(target_os = "macos")]
+mod terminal_logs;
 
 mod task_executor;
 

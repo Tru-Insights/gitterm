@@ -174,6 +174,7 @@ async fn editor_launch_from_settings() {
                 &script,
                 br#"#!/bin/sh
 printf '%s\n' "$0" "$HOME" "$PATH" "$@" >> "$GITTERM_EDITOR_STAGE8_FIXTURE/argv"
+: > "$GITTERM_EDITOR_STAGE8_FIXTURE/argv.ready"
 if [ "$1" = "--fail" ]; then exit 7; fi
 "#,
             )
@@ -256,7 +257,9 @@ if [ "$1" = "--fail" ]; then exit 7; fi
             line: Some(17),
         };
         let log = home.join("argv");
+        let ready = home.join("argv.ready");
         let _ = fs::remove_file(&log);
+        let _ = fs::remove_file(&ready);
         assert_eq!(
             endpoint
                 .open_in_editor(request(input.clone(), false, None))
@@ -289,6 +292,14 @@ if [ "$1" = "--fail" ]; then exit 7; fi
                 result.unwrap();
             }
         }
+        // A successful launch receipt can precede the first child output.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !tokio::fs::try_exists(&ready).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture editor did not record its arguments");
         let actual = fs::read_to_string(&log).unwrap();
         let mut expected = vec![
             home.join(".local/bin").join(program).display().to_string(),

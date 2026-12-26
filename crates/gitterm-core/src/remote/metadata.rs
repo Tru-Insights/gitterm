@@ -10,6 +10,8 @@ pub const STAGE8_CAPABILITY: &str = "gitterm-stage8";
 pub const STAGE4_CAPABILITY: &str = "gitterm-stage4";
 pub const STORES_HEADER: &str = "gitterm-stage4-stores";
 pub const CONNECTION: &str = "gitterm-connection";
+/// The terminal-log HTTP listener validates its own authority on loopback.
+pub const HOST: &str = "host";
 
 /// gRPC protocol headers and agent metadata safe to send to a shared bearer.
 pub const FORWARD: &[&str] = &[
@@ -33,6 +35,7 @@ pub const STRIP: &[&str] = &[
     STAGE4_CAPABILITY,
     STORES_HEADER,
     CONNECTION,
+    HOST,
 ];
 
 pub const RELAY_STREAM_WINDOW: u32 = 1024 * 1024;

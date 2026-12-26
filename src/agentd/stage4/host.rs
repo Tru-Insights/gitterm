@@ -90,6 +90,7 @@ pub struct Stage4Host {
     /// active or one is being run.
     fence: Mutex<Option<state_handoff::Fence>>,
     host_settings: RwLock<Option<(Arc<HostSettingsStore>, PathBuf)>>,
+    settings_activation: tokio::sync::watch::Sender<Option<Arc<HostSettingsStore>>>,
     connections: RwLock<Option<Arc<ConnectionsStore>>>,
     jobs: StoreWriter,
     work: RwLock<Option<Arc<WorkJobs>>>,
@@ -151,6 +152,7 @@ impl Stage4Host {
             floor,
             fence: Mutex::new(None),
             host_settings: RwLock::new(None),
+            settings_activation: tokio::sync::watch::channel(None).0,
             connections: RwLock::new(None),
             work: RwLock::new(None),
             marks: RwLock::new(None),
@@ -184,6 +186,12 @@ impl Stage4Host {
             .expect("stage 4 host poisoned")
             .as_ref()
             .map(|(store, _)| store.clone())
+    }
+
+    pub(in crate::agentd) fn subscribe_to_host_settings(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<Arc<HostSettingsStore>>> {
+        self.settings_activation.subscribe()
     }
 
     pub fn connections(&self) -> Option<Arc<ConnectionsStore>> {
@@ -989,7 +997,8 @@ impl Stage4Host {
         }
         let store = self.open_host_settings()?;
         publish(&store, &source.root);
-        *served = Some((store, source.root.clone()));
+        *served = Some((store.clone(), source.root.clone()));
+        self.settings_activation.send_replace(Some(store));
         Ok(())
     }
 

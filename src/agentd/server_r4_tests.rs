@@ -147,6 +147,8 @@ for line in sys.stdin:
         health_root: None,
         #[cfg(target_os = "macos")]
         artifacts: None,
+        #[cfg(target_os = "macos")]
+        terminal_logs: None,
         sessions: Arc::new(SessionManager::default()),
         claude_chats: chats.clone(),
         phone: None,

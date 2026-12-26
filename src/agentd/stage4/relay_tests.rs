@@ -1011,6 +1011,7 @@ async fn open_terminals(channel: Channel, proof: &str, count: usize) -> Vec<Open
         let (send, input) = mpsc::channel(2);
         send.send(pb::TerminalInput {
             input: Some(pb::terminal_input::Input::Attach(pb::AttachRequest {
+                placement: None,
                 session_id: "quiet".into(),
                 ..Default::default()
             })),

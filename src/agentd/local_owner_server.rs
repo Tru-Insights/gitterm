@@ -278,6 +278,12 @@ pub async fn serve(
         let server = tonic::service::interceptor::InterceptedService::new(server, owner_only);
         super::stage4::relay::Relayed::new(server, stage4.clone())
     });
+    #[cfg(target_os = "macos")]
+    let logs = service.terminal_log_service(false).map(|logs| {
+        super::protocol::v6::terminal_logs_server::TerminalLogsServer::with_interceptor(
+            logs, owner_only,
+        )
+    });
     let agent = GitTermAgentServer::with_interceptor(service, owner_only);
     #[cfg(target_os = "macos")]
     let agent = super::stage4::relay::Relayed::new(agent, stage4.clone());
@@ -291,7 +297,9 @@ pub async fn serve(
             owner_only,
         ));
     #[cfg(target_os = "macos")]
-    let router = router.add_optional_service(artifacts);
+    let router = router
+        .add_optional_service(artifacts)
+        .add_optional_service(logs);
     // Stage 4 services: owner-only, like everything on this listener.
     #[cfg(target_os = "macos")]
     let router = {
