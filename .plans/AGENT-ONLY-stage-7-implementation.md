@@ -2050,9 +2050,12 @@ GITTERM_ATTENTION_RENDER_DIR=/tmp/tru150-r2-renders nice -n 10 scripts/cargo.sh 
   when the browser host is ready (`S/browser.rs:341,377,466`); the agent owns
   the managed browser itself.
   Live mode still runs the 15 s saved-facts and repo-snapshot refresh loop
-  (`S/lib.rs:1103–1120`). Each live Claude pane that passes the local-controller
-  guard starts a 5 s external-run poll, including hidden panes
-  (`S/chat/external.rs:10–22`). The shell still starts
+  (`S/lib.rs:1103–1120`). The obsolete 5 s external-run poll is unreachable
+  on hosted Claude, so it wakes zero panes today
+  (`S/chat.rs:1089–1106,1945–1956`, `S/chat/external.rs:10–22`).
+  The agent move in `31298a8b` lost the Codex exec cards and roster rows
+  introduced by `e5df517a`. Slice 8.2 deletes the timer and restores the
+  projection from the owning agent. The shell still starts
   the hourly turn-snapshot sweep (`S/chat/background.rs:146`) and, once a
   run terminal is started, the 2 s run-URL scan (`S/lib.rs:5054`).
   **Recreate directory & resume** still creates the missing folder in the
@@ -2251,7 +2254,8 @@ release item remains open even when component tests are green.
 
 ### 5.11 Slice 8: the remaining app-side work
 
-R4 plan for independent review before implementation. The costs below describe
+Independent R4 plan review on December 26, 2026 approved proceeding with
+the corrections below. The costs describe
 a settled Live fixture with 70 panes, 100 branch rows, 40 workspaces and 1,000
 tasks. The Find fixture also has 10,000 transcripts, one of them with 10,000
 events. Branch rows, actual worktree registrations, distinct directories and
@@ -2261,11 +2265,11 @@ the named regression checks below. Exercise first snapshots, no-change time,
 one mutation, hidden/show, and connection loss wherever a feed changes. Plant
 the old app call or timer as a negative control for each boundary test.
 
-The two implementation slices are ordered smallest first and can land
-independently. Slice 8.1 owns the core index walk and its tests. Slice 8.2 owns
-the desktop call sites, agent services, shared wire schema and their tests,
-including the Mirrors and Repo guards. It uses the existing Find projection
-interface.
+Land 8.1 first. Land 8.2 in small steps: delete the desktop external-run
+timer and restore-time Git discovery (d timer, f2), restore the Codex cards
+(d), then do e, a, b, c, f1/f3/f4 and h in that order. Slice 8.1 owns
+`C/find.rs`, `C/find_index.rs` and `A/stage4/stage7_idle_budget_tests.rs`.
+Slice 8.2 leaves those files alone and uses the existing Find projection.
 Use existing demand and wake signals, native filesystem events where an
 external edit can change an answer, and a reseed on first demand, stream
 reset or watcher overflow. Keep filesystem and Git work off UI and async
@@ -2304,11 +2308,9 @@ executor threads. A change reaches only the views consuming that row.
 
 #### 8.2 Project the remaining owner data and actions (a–f, h)
 
-Keep these changes together because the shell constructor owns three of the
-timers, the Claude runtime shares the timer and review popover call sites,
-the Work sidebar shares the document and PR review consumers, and the wire
-additions share `proto/gitterm/agent/v6/agent.proto`. Add optional
-payloads or explicit owner actions. On reconnect reapply the authoritative
+Use the order above where steps share the shell constructor, Claude runtime,
+Work sidebar or wire definitions in `proto/gitterm/agent/v6/agent.proto`.
+Add optional payloads or explicit owner actions. On reconnect reapply the authoritative
 snapshot. Old or unavailable hosts keep the last valid projection where one
 exists and surface stale/unavailable or Update agent for the affected control.
 Keep the existing Safe Mode suppression and remote ownership boundaries.
@@ -2329,10 +2331,14 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   independently of Tasks visibility. The Repo Worktrees view has useful
   registration events but cannot decide presence for paths outside its
   checkout or after a registration disappears. On first demand, probe
-  distinct paths for the admitted rail's task rows once. Use native
-  directory events and the agent task mutation path to recheck just affected
-  paths. Watch the nearest existing parents for absent paths and re-register
-  on ancestor changes. Release presence demand when the rail hides. Delete
+  distinct paths for the admitted rail's task rows once. Watch only the
+  distinct parent folders of task worktrees. FSEvents is recursive, so
+  admit only direct-child create, remove and rename for a recorded name.
+  Coalesce events per affected path before probing. Where a parent is
+  absent, watch the nearest existing ancestor for a direct-child change
+  at the first missing component, then rebind as the path appears.
+  Agent task mutations also recheck their affected paths. Release presence
+  demand when the rail hides. Delete
   both desktop presence scans and the clock call. Use the projected flag
   in the remaining Preview rail helper (`S/task_panel.rs:330–333,1558–1559`).
   Keep the chrome age tick.
@@ -2343,16 +2349,23 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   and about 500,500 ID comparisons for 1,000 rows, regardless of the other
   scales. After, zero idle checks, and at most 1,000 distinct directory
   checks on the first visible snapshot if all rows match. A path event
-  yields one check and deltas for the affected IDs. Redraw the Tasks rail
+  yields one check and deltas for the affected IDs. There are at most
+  1,000 distinct parent watches for 1,000 task rows, regardless of the 100
+  registered worktrees. Redraw the Tasks rail
   only if its rows change. Missing/recreated and plain unregistered
   directories retain the `is_dir` semantics. External changes arrive by
   event rather than within the next 5 s. While disconnected, last-known
   badges can be stale and Archive Finished needs the agent.
 - **Regression.** `task_worktree_presence_is_owner_driven` hides and shows
   Tasks with 1,000 rows, deletes and recreates an unregistered worktree
-  without a task write, and asserts zero app probes throughout and zero
-  hidden presence demand. Check Archive Finished with a stale badge and a
-  restored directory to require action-time validation.
+  without a task write, and asserts zero app probes with a shell source
+  guard banning both `task_worktree_missing` and `missing_task_worktrees`.
+  Count zero hidden presence demand. Check Archive Finished with a stale
+  badge and a restored directory to require action-time validation.
+  `worktree_build_writes_do_not_wake_work_projections` writes thousands of
+  files below one worktree, outside its document roots. With both rails
+  visible, assert at most one owner presence check, including any
+  coalesced boundary event, and zero document rescans.
 
 **(b) Work documents and Git administrative files.**
 
@@ -2371,9 +2384,12 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   owner. Reuse Repo's worktree rows and common-directory resolution on the
   agent. Preserve main checkout and detached-worktree labels, including
   unregistered/missing paths and the plain-folder fallback. Read only
-  admitted document roots and owned written-document entries. A native
-  change in those roots or an existing Repo, catalog, task or facts event
-  wakes the affected workspace's collection. Keep explicit Refresh as
+  admitted document roots and owned written-document entries. Watch only
+  existing checkout `.plans` and `docs` roots and the workspace's own
+  `<home>/docs`. Never watch the checkout or worktree root for documents.
+  An absent document root is discovered on a Repo or task event or
+  explicit Refresh. Native changes inside a watched root and catalog or
+  facts changes wake only the affected collection. Keep explicit Refresh as
   an owner wake and results scoped to one visible Work sidebar. Replace
   `CatalogDocuments`, local scan effects and local running-count Git
   resolution. Remove the Work clock callback after its visible PR projection
@@ -2388,7 +2404,10 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   to that budget (`C/work/documents.rs:38–45,366–405`). Running counts can
   compare 1,000 task records per listed repo on summary load. After, no app
   filesystem work or settled document timer. One owner seed per visible
-  workspace, shared by subscribers. Subsequent events recheck affected
+  workspace, shared by subscribers. At 100 worktree checkouts, use at
+  most 200 document-root watches there, plus two per distinct main
+  checkout and one for the visible workspace home. If the 100 include
+  the main checkouts, the combined cap is 201. Subsequent events recheck affected
   roots or changed task membership, then apply the existing order and
   truncation to the resulting projection. The 39 hidden workspaces add
   zero collection. Apply only changed rows to Work. Document
@@ -2398,8 +2417,11 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
 - **Regression.** `work_documents_visible_owner_only` exercises open,
   refresh, create, delete and linked worktrees at scale, closes the only
   visible Work rail, then stops the agent and advances past 60 s. Assert
-  equivalent document rows and counts, zero hidden collection, and zero
-  app walks or Git administrative-file reads, including summary loads.
+  equivalent document rows and counts and zero hidden collection. A
+  shell source guard rejects `ScanDocuments`, `CatalogDocuments` and
+  the local document and running-count collectors. Count zero app walks
+  or Git administrative-file reads at those ingress points, including
+  summary loads.
 
 **(c) Repo settings and saved facts.**
 
@@ -2431,6 +2453,40 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   ingress if needed. Delete the combined timer, recurring repo resolve and
   periodic full facts reads. Reuse shared immutable projections on the UI
   thread, without a synchronous canonicalization fallback.
+
+  Watch the local paths passed to `RepoKey::of_config`: each local
+  `catalog.repos[].dir`, each non-legacy local open workspace's
+  `home_dir()` (saved `home`, or `dir`), and each such workspace's
+  `repos[]` entry (or the home fallback). Deduplicate configured paths
+  and watch their exact directory entries and the entries for each
+  symlink and resolved target component on those paths. Watch their
+  distinct nearest existing parent directories and accept only
+  direct-child create, remove and rename for the relevant entries.
+  Rebind when a component changes or becomes available. Remote keys
+  are lexical and take no local watch. With 100 configured checkout
+  paths and 40 additional homes, there are at most 140 leaf watches.
+  The bound including components is the number of distinct existing
+  parent directories for those entries and their link/target components.
+  Task and worktree counts alone do not bound configured aliases or
+  path depth. Record both alias and parent counts in the fixture.
+
+  | Input or side effect | Replacement event and scope |
+  |---|---|
+  | Catalog source, open IDs and rows, closed/parked rows, saved chat IDs, chat tabs, workspace name and park order | Catalog snapshot/reset or the affected workspace/tab delta. No catalog or revocation clears the derived projections and errors once. |
+  | Catalog repo order, settings, env and run command, workspace home, repo list, location, legacy remote state and home run fallback | Catalog repo/workspace delta and initial snapshot. Derive display names and preserve first matching repo settings. Apply only the affected keys and workspace rows. |
+  | Local canonicalization, including missing paths and retargeted aliases, and task membership's canonical worktree/repo paths | Coalesced native entry event for the alias dependencies, owner task path changes and Repo registration changes. Recompute only the affected keys or memberships. On rebind reseed that scope. |
+  | Task-source identity, task lifecycle and tab Attention counts, workspace membership, task rows and reverse delegation order | Task Watch snapshot/reset or changed task/delegation IDs. Join to the affected workspace and chat IDs. Tab/catalog changes also update counts and links. |
+  | Recent Work coordinator roots per workspace, from root and child activity | Work summary/root deltas and a one-shot deadline at the next `active + RECENT_WINDOW` crossing for the workspace. Expire only those roots and rearm for the next expiry. Rebaseline on clock or visibility/stream reset. |
+  | Chat fact source and availability, linked children and PR keys | Enrollment or stream reset seeds the admitted tree. `FactsChanged` adds, updates or retires the affected edge and triggers only the bounded lookup it needs. |
+  | PR briefs, open news, merge plans and their next-ready entries | WatchPrs snapshot or delta. Update owners of the changed PR/plan and derived news, ready and park rows. |
+  | Theme colors on saved news, errors and repo machine menu rows | Theme change reprojects colors from retained data. |
+  | Connections service identity/availability, configured remotes, saved SSH sessions and already-open SSH workspaces | Enrollment/capability transition, Connections snapshot/delta and Catalog workspace changes. Update the remaining remote-session choices. |
+  | `connect_remotes` on a successful facts read and M6's per-remote handshake | Bind or rebind Hosts.Watch on enrollment/device/capability change. The owning agent's remote configuration/connection event drives the affected handshake and publishes the readiness change. Facts success sends no handshake. |
+  | Saved facts/roster snapshots, their errors, and RepoSnapshot publication | Publish a changed projection or availability error on the relevant input event. Discard stale responses against the current source, scope and revision. Coalesce pending changes during a flight and rerun affected scopes. Retain last valid rows where the existing read errors do. |
+  | `sync_machine_menus` | Refresh affected menus when the effective machine rows, connection state or theme change, including clearing them on source removal. |
+  | `sync_rosters` and Find's `find_key` reset | Changed roster/task links, delegations and tab bindings invalidate the affected rosters and Find request key. Clear both on source removal. |
+  | Shell notify and render dirtiness | Notify each affected consumer when its rendered projection or error changes. Mark the cleared projections dirty on source removal. |
+
 - **Cost and behavior.** Before, a tick clones catalog inputs and resolves
   each distinct local repo/home path, visits 40 workspace rows and up to
   70 tab roots, can load 1,000 task records twice, and can perform 40,000
@@ -2447,9 +2503,12 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   Preserve first-alias precedence, layered env, fallback run command,
   parked news, and the legacy remote and Safe Mode behavior.
 - **Regression.** `saved_facts_and_repo_keys_do_not_poll` advances beyond
-  two old ticks at the stated scale and counts zero app canonicalizations,
-  task-store reads, whole-catalog reprojections, fact lookups and redraws
-  from the retired path. Change an alias, a PR, a task and a facts-only
+  two old ticks at the stated scale. Assert zero app canonicalizations
+  with `REPO_KEY_RESOLVES`, zero bulk facts/roster calls with `FACTS_READS`,
+  and zero desktop task-store reads, whole-catalog reprojections and
+  fact lookups with ingress counters at the respective boundaries.
+  Count redraws at the affected entities and guard the removed timer
+  and synchronous RepoSnapshot resolve sites in Live. Change an alias, a PR, a task and a facts-only
   child independently. Assert each updates its consumers without a
   40-workspace/1,000-task recompute.
 
@@ -2467,18 +2526,34 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   PID is zero and `local_pid` returns `None` (`C/chat/runtime.rs:299–304`).
   Even with a controller flag regression, an empty root list on a fresh
   watcher never discovers a process (`C/codex_exec.rs:598–674`). Hosted chats
-  therefore get no cards from this path. Delete the poll, its fields,
-  registration and mirrors-guard exception. No replacement RPC or producer.
-- **Cost and behavior.** Hosted panes already do zero process samples. The
-  removed path could wake 70 eligible panes every 5 s, including hidden
-  panes. After deletion there are zero wakeups and view updates from it, no
-  dependency on branch, workspace or task counts, and no visible difference
-  for supported hosted Claude or read-only Preview history.
+  therefore lost the cards and roster rows that worked from `e5df517a`
+  until `31298a8b`. Delete the poll, its fields, registration and
+  mirrors-guard exception.
+- **Replacement.** The agent owns Claude's PID and uses `C/codex_exec.rs`
+  to discover runs. Coalesce scans per chat on Bash tool start or finish
+  and on a new Codex session reported by the existing session-folder
+  watch. Follow discovered runs with process-exit notification and
+  session-file changes until they finish. Send the existing run type
+  through one additive chat event to `set_external_runs`
+  (`gpui/crates/chat/src/view/external.rs`). Include current runs in the
+  reconnect or second-viewer snapshot, on the same stream for another
+  Mac. Older peers can ignore the addition. If the required process
+  lookup needs polling, stop and report the evidence.
+- **Cost and behavior.** Today's hosted panes have zero poll wakeups and
+  process samples. The deleted path would have sampled up to 70 local
+  controllers every 5 s before the move. The restored projection does no
+  work for 70 idle chats. One admitted event schedules a coalesced scan
+  for the relevant chat. Publish changed runs only to its viewers.
+  Branch, workspace and task counts add no work.
 - **Regression.** `agent_hosted_claude_has_no_external_run_poll` attaches
   local, remote and Preview fixture chats, advances through more than two
   ticks with a hidden pane, and verifies zero watcher/view callbacks. Tighten
   the mirrors guard so restoring either the timer or the shell's Libproc
-  dispatch fails even if all hosted fixtures skip it.
+  dispatch fails even if all hosted fixtures skip it. A production-path
+  fake Claude starts a fake Codex exec through Bash. Check appearance,
+  file-driven updates, process exit, a background run that outlives the
+  tool, reattach and a second viewer. Assert zero scans for 70 idle
+  chats.
 
 **(e) Run URLs.**
 
@@ -2494,8 +2569,10 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   (`S/lib.rs:5027–5032`, `S/pane.rs:290–307`), while restart already uses
   kind `run` (`S/lib.rs:5207–5215`). Carry the explicit run intent on both
   paths and keep stored launch and attach identities compatible.
-  Reuse the existing parser/terminal types for incremental, bounded
-  visible-text recognition. The agent's ordinary replay parser currently
+  Use an incremental line scanner bounded to the last 200 lines and
+  64 KiB of retained text per unresolved run. Evict the oldest bytes
+  when either limit is exceeded, and release the scanner at the first
+  accepted match. The agent's ordinary replay parser currently
   tracks modes without keeping screen text (`A/sessions.rs:164–171,321–334`).
   Cover split UTF-8, ANSI, wraps and overwrites. Commit a complete token
   once delimited or, for output without a trailing delimiter, after a
@@ -2571,7 +2648,7 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
    cleanup intents and the existing sweep trigger. Reuse
    `C/turn_snapshots.rs:73–94` and derive checkout candidates and scope on
    the owner. Delete desktop Git/ref work and checkout list consumption.
-   The startup/hourly scheduler remains a Stage 8 item. Before, the sweep
+   The startup/hourly timer stays in the app until Stage 8. Before, the sweep
    can visit checkout candidates from 70 saved panes across 40 workspaces
    plus recorded snapshot checkouts, with explicit cleanup scoped to its
    chats. After, one request per trigger, with discovery and ref work
@@ -2613,9 +2690,11 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   explicit local-owner action on Find, keyed by the backend-qualified
   conversation ID and expected recorded CWD, with current Find
   ownership lookup. The caller supplies no destination path to create.
-  Revalidate the recorded path and ancestor containment on the agent
-  before an idempotent create; reject stale IDs, changed paths, files and
-  symlink escapes. Catalog.Admit/ResolveCheckout and StartSession currently
+  The owner implementation lives in `A/find_service*` only. Verify that
+  the path equals the folder recorded in the index and no component
+  created is a symlink. Any recorded folder can be recreated, as today.
+  Reject stale IDs, changed paths, files and symlink races before the
+  idempotent create succeeds. Catalog.Admit/ResolveCheckout and StartSession currently
   require existing paths (`A/workspace_catalog/rpc.rs:627–679`,
   `A/server.rs:2059–2078`) and remain the regular admission/start route
   after the receipt. Continue the existing resume once per intent and
@@ -2629,7 +2708,7 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   `C/task_host/create.rs:64–89`). The 100 branch rows add no work.
   Preserve local-only explicit recovery, existing provider choice and
   the workspace selection order. An unavailable agent, stale recorded
-  path or out-of-scope destination fails before creating a directory.
+  path or a symlink race fails before creating a directory through it.
 - **Regression.** `find_recreate_directory_requires_owner_action` checks
   local missing/success, already-present and retry cases, revoked/remote
   callers, stale path and a symlink escape. The stopped-agent app trace
@@ -2720,6 +2799,10 @@ changes.
     first one's environment. Discovery runs one folder probe at a time, so a
     folder that never answers holds up later repo joins until the agent
     restarts. It never holds up a save.
+14. **Claude chats lost Codex exec cards and roster rows when hosted Claude
+   moved to the agent.** The cards and rows worked from `e5df517a` until
+   `31298a8b`. This regression remains open until the event-driven
+   restoration in §5.11(d) lands.
 
 Kept as v6: status reducer constants; no git file watchers; Find coverage
 (Claude, Codex, Pi), order and matching; the watcher floor and 60 s safety
