@@ -35,6 +35,12 @@ pub struct Row {
     scopes: Vec<Scope>,
 }
 
+impl Row {
+    pub fn in_scope(&self, scope: &Scope) -> bool {
+        *scope == Scope::Host || self.scopes.contains(scope)
+    }
+}
+
 pub struct Change {
     pub id: String,
     scopes: Vec<Scope>,
@@ -66,9 +72,12 @@ impl Snapshot {
     }
 
     pub fn by_id(&self, id: &str) -> Option<&ChatIndexEntry> {
-        self.by_id
-            .get(id)
-            .map(|positions| &self.entries[positions[0]])
+        self.position_by_id(id)
+            .map(|position| &self.entries[position])
+    }
+
+    pub fn position_by_id(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).map(|positions| positions[0])
     }
 
     pub fn by_session(&self, uid: &str) -> Option<&ChatIndexEntry> {
@@ -82,6 +91,13 @@ pub struct Publication {
     pub epoch: String,
     updates: watch::Sender<Arc<Snapshot>>,
     reset_requested: AtomicBool,
+    repo_inputs: watch::Sender<Option<RepoInput>>,
+}
+
+#[derive(Clone)]
+pub struct RepoInput {
+    pub version: u64,
+    pub entries: Arc<Vec<ChatIndexEntry>>,
 }
 
 impl Default for Publication {
@@ -90,6 +106,7 @@ impl Default for Publication {
             epoch: uuid::Uuid::new_v4().to_string(),
             updates: watch::channel(Arc::new(Snapshot::default())).0,
             reset_requested: AtomicBool::new(false),
+            repo_inputs: watch::channel(None).0,
         }
     }
 }
@@ -101,6 +118,10 @@ impl Publication {
 
     pub fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
         self.updates.subscribe()
+    }
+
+    pub fn subscribe_repo_inputs(&self) -> watch::Receiver<Option<RepoInput>> {
+        self.repo_inputs.subscribe()
     }
 
     #[cfg(any(feature = "agent-host", test))]
@@ -122,24 +143,123 @@ impl Publication {
         let mut next = partition(entries, index, workspaces, links, tasks);
         next.transcript_home = home.to_owned();
         let reset = self.reset_requested.swap(false, Ordering::AcqRel);
-        if !reset
+        let unchanged = !reset
             && previous.seq != 0
             && previous.rows == next.rows
-            && previous.entries[..previous.rows.len()] == next.entries[..next.rows.len()]
-        {
-            return;
+            && previous.entries[..previous.rows.len()] == next.entries[..next.rows.len()];
+        let entries = next.entries.clone();
+        if !unchanged {
+            next.previous_seq = previous.seq;
+            next.seq = previous.seq + 1;
+            // A new subscriber that raced publication gets a reset, as does one
+            // that skipped an update. No delta work without a subscriber.
+            if !reset && previous.seq != 0 && self.updates.receiver_count() > 0 {
+                next.changes = changes(&previous, &next);
+            } else {
+                next.reset = true;
+            }
+            self.updates.send_replace(Arc::new(next));
         }
-        next.previous_seq = previous.seq;
-        next.seq = previous.seq + 1;
-        // A new subscriber that raced publication gets a reset, as does one
-        // that skipped an update. No delta work without a subscriber.
-        if !reset && self.updates.receiver_count() > 0 {
-            next.changes = changes(&previous, &next);
-        } else {
-            next.reset = true;
-        }
-        self.updates.send_replace(Arc::new(next));
+        // Compare on the publisher's blocking worker, outside the watch
+        // lock. A late claim still sees the latest entries and their order.
+        let prior = self.repo_inputs.borrow().clone();
+        let same = prior.as_ref().is_some_and(|prior| {
+            let matched_prefix = if unchanged && Arc::ptr_eq(&prior.entries, &previous.entries) {
+                previous.rows.len()
+            } else {
+                0
+            };
+            same_repo_inputs(&prior.entries[matched_prefix..], &entries[matched_prefix..])
+        });
+        let version = prior.map_or(0, |prior| prior.version) + u64::from(!same);
+        self.repo_inputs.send_if_modified(|published| {
+            *published = Some(RepoInput { version, entries });
+            !same
+        });
     }
+}
+
+fn same_repo_inputs(before: &[ChatIndexEntry], after: &[ChatIndexEntry]) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    fn identity(entry: &ChatIndexEntry) -> (crate::chats::ChatBackend, &str, &Path) {
+        (entry.backend, &entry.id, &entry.path)
+    }
+    fn same(before: &ChatIndexEntry, after: &ChatIndexEntry) -> bool {
+        identity(before) == identity(after)
+            && before.cwd == after.cwd
+            && before.repo_root == after.repo_root
+            && before.root_id == after.root_id
+            && same_repo_facts(before.facts.as_ref(), after.facts.as_ref())
+    }
+    let Some((old, new)) = before
+        .iter()
+        .zip(after)
+        .find(|(before, after)| !same(before, after))
+    else {
+        return true;
+    };
+    if identity(old) == identity(new) {
+        return false;
+    }
+    // A title or activity update can move a transcript to another position.
+    // Paths distinguish duplicate IDs. Ambiguous paths conservatively rejoin.
+    let mut by_id: HashMap<_, _> = before
+        .iter()
+        .map(|entry| (identity(entry), entry))
+        .collect();
+    by_id.len() == before.len()
+        && after.iter().all(|entry| {
+            by_id
+                .remove(&identity(entry))
+                .is_some_and(|prior| same(prior, entry))
+        })
+}
+
+fn same_repo_facts(
+    before: Option<&crate::chat_facts::ChatFacts>,
+    after: Option<&crate::chat_facts::ChatFacts>,
+) -> bool {
+    use crate::chat_facts::{ChatFacts, ChildKind};
+    fn touches(facts: &ChatFacts) -> impl Iterator<Item = &std::path::PathBuf> {
+        facts
+            .repos_touched
+            .iter()
+            .filter(|repo| repo.edits > 0)
+            .map(|repo| &repo.dir)
+    }
+    fn checkouts(
+        facts: &ChatFacts,
+    ) -> impl Iterator<Item = (&std::path::PathBuf, &std::path::PathBuf, bool)> {
+        facts
+            .checkouts
+            .iter()
+            .map(|checkout| (&checkout.dir, &checkout.repo, checkout.edits > 0))
+    }
+    fn workers(facts: &ChatFacts) -> impl Iterator<Item = &str> {
+        facts
+            .children
+            .iter()
+            .filter(|child| child.kind == ChildKind::Worker)
+            .filter_map(|child| child.task_id.as_deref())
+    }
+    before
+        .into_iter()
+        .flat_map(touches)
+        .eq(after.into_iter().flat_map(touches))
+        && before
+            .into_iter()
+            .flat_map(checkouts)
+            .eq(after.into_iter().flat_map(checkouts))
+        && before
+            .into_iter()
+            .flat_map(workers)
+            .eq(after.into_iter().flat_map(workers))
+        && before
+            .into_iter()
+            .flat_map(|facts| &facts.repo_work)
+            .eq(after.into_iter().flat_map(|facts| &facts.repo_work))
 }
 
 fn partition(
@@ -301,4 +421,90 @@ fn changes(previous: &Snapshot, next: &Snapshot) -> Vec<Change> {
             scopes,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{chat_facts::ChatFacts, chats::ChatBackend};
+    use std::time::SystemTime;
+
+    #[test]
+    fn repo_join_inputs_only_signal_changed_facts_or_paths() {
+        let source = Publication::default();
+        let mut joins = source.subscribe_repo_inputs();
+        let chat = |id: &str| ChatIndexEntry {
+            id: id.into(),
+            backend: ChatBackend::Claude,
+            path: Path::new("/fixture/transcripts").join(id),
+            cwd: "/fixture/workspace".into(),
+            repo_root: None,
+            is_worktree: false,
+            branch: None,
+            title: id.into(),
+            latest: None,
+            mtime: SystemTime::UNIX_EPOCH,
+            size: 0,
+            dead_cwd: false,
+            facts: None,
+            root_id: None,
+        };
+        let mut entries = vec![chat("one"), chat("two")];
+        let publish = |entries: &[ChatIndexEntry]| {
+            let mut index = IndexSnapshot::default();
+            index.entries = Arc::new(entries.to_vec());
+            source.publish(
+                index.entries.clone(),
+                &index,
+                Path::new("/fixture"),
+                &[],
+                &[],
+                &[],
+            );
+        };
+        publish(&entries);
+        assert_eq!(joins.borrow_and_update().as_ref().unwrap().version, 1);
+        publish(&entries);
+        entries[0].title = "New title".into();
+        entries.reverse();
+        publish(&entries);
+        assert!(!joins.has_changed().unwrap());
+        assert_eq!(
+            joins.borrow().as_ref().unwrap().entries[1].title,
+            "New title"
+        );
+
+        entries[0].facts = Some(ChatFacts {
+            repo_work: vec!["/fixture/repo".into()],
+            ..Default::default()
+        });
+        publish(&entries);
+        assert!(joins.has_changed().unwrap());
+        assert_eq!(joins.borrow_and_update().as_ref().unwrap().version, 2);
+        entries[0].cwd = "/fixture/other-workspace".into();
+        publish(&entries);
+        assert!(joins.has_changed().unwrap());
+        entries.pop();
+        publish(&entries);
+        assert_eq!(joins.borrow_and_update().as_ref().unwrap().version, 4);
+    }
+
+    #[test]
+    fn find_first_publication_resets_instead_of_listing_every_id() {
+        let publication = Publication::default();
+        let watcher = publication.subscribe();
+        let index = IndexSnapshot::default();
+        publication.publish(
+            index.entries.clone(),
+            &index,
+            Path::new("/fixture"),
+            &[],
+            &[],
+            &[],
+        );
+        let first = watcher.borrow();
+        assert_eq!(first.seq, 1);
+        assert!(first.reset);
+        assert!(first.changes.is_empty());
+    }
 }

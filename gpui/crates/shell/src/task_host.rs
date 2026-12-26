@@ -39,6 +39,8 @@ mod preview_child;
 mod delivery;
 #[path = "task_host_launch.rs"]
 mod launch;
+#[cfg(test)]
+pub(crate) use launch::restore_claude_terminal;
 #[path = "task_host_panel.rs"]
 mod panel;
 
@@ -66,6 +68,7 @@ pub(crate) struct IngressPoll {
     last_activity: Option<std::time::Instant>,
 }
 impl IngressPoll {
+    #[cfg(test)]
     pub(crate) fn activity(&mut self) {
         self.next = Some(INGRESS_POLL_MIN);
         self.last_activity = Some(std::time::Instant::now());
@@ -279,6 +282,7 @@ pub(crate) struct TaskHostOwner {
     /// Conversation ownership includes terminals already adopted by a pane.
     terminal_conversations:
         std::collections::HashMap<String, gpui::WeakEntity<gitterm_terminal::TerminalView>>,
+    restore_publication: std::sync::Weak<launch::RestorePublication>,
     #[cfg(test)]
     pub(crate) terminal_spec_hook: Option<TerminalSpecHook>,
     _pump: Task<()>,
@@ -373,7 +377,7 @@ impl TaskHostOwner {
                 _ = owner.update(cx, |owner, cx| match started {
                     Ok(link) if !owner.is_shut_down() => {
                         owner.mirror = mirror::Decision::Mirror(Arc::new(link)).into_mirror();
-                        owner._mirror_poll = owner.start_mirror_poll(None, cx);
+                        owner._mirror_poll = owner.start_task_mirror(None, cx);
                     }
                     Err(error) if !owner.is_shut_down() => {
                         owner.raise(format!("Preview tasks: {error:#}"), cx)
@@ -685,6 +689,7 @@ impl TaskHostOwner {
                 reap_reply: Some(reap_reply),
                 terminals: Default::default(),
                 terminal_conversations: Default::default(),
+                restore_publication: Default::default(),
                 #[cfg(test)]
                 terminal_spec_hook: None,
                 _pump: pump,
@@ -703,7 +708,7 @@ impl TaskHostOwner {
             {
                 owner._agent_lifecycle = Some(crate::local_agent::lifecycle::start(cx));
             }
-            owner._mirror_poll = owner.start_mirror_poll(mirror_connection, cx);
+            owner._mirror_poll = owner.start_task_mirror(mirror_connection, cx);
             owner
         }))
     }

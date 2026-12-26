@@ -216,7 +216,7 @@ impl ChatPane {
         self.detach_remote_runtime();
         self.shutdown_runtime(cx);
         if self.saved.session_id.is_some() {
-            self.deferred_history = Some((None, self.controller.config.clone()));
+            self.deferred_history = Some(self.controller.config.clone());
         }
         self.show_notice("Chat ended on the host".into(), cx);
     }
@@ -238,6 +238,14 @@ impl ChatPane {
             return;
         }
         if let Some(tab) = &mut self.live_tab {
+            if !local
+                && let Some(owner) = cx
+                    .try_global::<crate::work_sidebar::IcedWorkSource>()
+                    .and_then(|source| source.owner.upgrade())
+            {
+                // This handle is saved without the workspace editor's pending flag.
+                owner.read(cx).invalidate_workspace_chat_reads();
+            }
             tab.tab.extra.remove("agent_chat_ended");
             tab.tab
                 .extra
@@ -561,7 +569,7 @@ impl ChatPane {
         self.history_loading = true;
         let agent_id = self.agent_chat_id();
         let load = cx.background_executor().spawn(async move {
-            let events = remote.client.chat_history_replay(&remote.agent, &id)?;
+            let events = remote.client.chat_history_replay(&remote.agent, &id, &[])?;
             let running = if attach_running && (remote.agent_local || agent_id.is_some()) {
                 Ok(agent_id)
             } else if attach_running {

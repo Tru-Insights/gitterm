@@ -254,6 +254,7 @@ fn finding_f2_new_and_fresh_tabs_store_provider_directory(cx: &mut gpui::TestApp
     cx.run_until_parked();
     pane.update(cx, |pane, cx| {
         assert!(pane.resume_error.is_some());
+        pane.bind_remote(None, cx);
         pane.fresh_chat(cx);
         assert_eq!(
             pane.live_tab.as_ref().unwrap().tab.repo_dir.as_deref(),

@@ -238,26 +238,15 @@ fn label(entry: &ChatIndexEntry) -> String {
 pub(super) fn candidates(
     snapshot: &Snapshot,
     text: &str,
-    ids: &[String],
+    positions: &[usize],
     cancelled: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<String>, Status> {
-    use std::collections::HashSet;
-
-    let mut seen = HashSet::new();
-    let mut labels = Vec::with_capacity(ids.len());
-    for id in ids {
+    let mut labels = Vec::with_capacity(positions.len());
+    for &position in positions {
         if cancelled.is_cancelled() {
             return Err(Status::cancelled("ranking request cancelled"));
         }
-        if !seen.insert(id) {
-            return Err(Status::invalid_argument(
-                "ranking candidate IDs must be unique",
-            ));
-        }
-        let entry = snapshot.by_id(id).ok_or_else(|| {
-            Status::not_found("ranking candidate is absent from the current index")
-        })?;
-        labels.push(label(entry));
+        labels.push(label(&snapshot.entries[position]));
     }
     // TypeSafe accepts at most 255 choices, including the explicit none.
     Ok(labels.chunks(254).map(|batch| {
@@ -320,6 +309,9 @@ async fn post(key: &str, body: &str) -> Result<Value, Failure> {
         .map_err(|_| Failure::Error)?;
     drop(input);
     let output = child.wait_with_output().await.map_err(|_| Failure::Error)?;
+    if !output.status.success() {
+        eprintln!("[find] Ranking curl exit code: {:?}", output.status.code());
+    }
     if output.status.code() == Some(28) {
         return Err(Failure::Timeout);
     }

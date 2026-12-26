@@ -24,12 +24,6 @@ impl crate::remote_client::RemoteClient for CaptureAgent {
     ) -> gitterm_core::remote::source::SourceDirListing {
         unreachable!("ACP does not discover remote folders in the view")
     }
-    fn list_chats(
-        &self,
-        _: &gitterm_core::remote::config::RemoteAgentConfig,
-    ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-        unreachable!("ACP opens the recorded identity directly")
-    }
     fn list_sessions(
         &self,
         _: &gitterm_core::remote::ssh_sessions::RemoteHostConfig,

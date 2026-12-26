@@ -38,3 +38,16 @@ pub fn worker_constructor() {
 pub fn writable_store(path: &std::path::Path) {
     let _ = gitterm_core::tasks::TaskStore::load(path);
 }
+
+#[cfg(gitterm_compile_acp_host_imports)]
+pub fn acp_host_imports() {
+    use gitterm_core::harness::acp::run_hosted_session_harness;
+    use gitterm_core::harness::acp::run_session_harness;
+    use gitterm_core::harness::acp::run_worker_session_harness;
+
+    let _ = (
+        run_hosted_session_harness,
+        run_session_harness,
+        run_worker_session_harness,
+    );
+}

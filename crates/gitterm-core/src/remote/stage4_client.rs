@@ -453,6 +453,13 @@ impl Stage4Session {
         workspace_uid: String,
         remote_id: Option<String>,
     ) -> super::repo::Scope {
+        super::repo::Scope {
+            backend: self.stage7_backend(remote_id),
+            workspace_uid,
+        }
+    }
+
+    pub fn stage7_backend(&self, remote_id: Option<String>) -> super::client::RemoteAgentBackend {
         let relay = remote_id.is_some();
         let config = super::client::RemoteAgentClientConfig {
             remote_id: remote_id.unwrap_or_default(),
@@ -460,10 +467,7 @@ impl Stage4Session {
             endpoint: String::new(),
             token_ref: String::new(),
         };
-        super::repo::Scope {
-            backend: super::client::RemoteAgentBackend::enrolled(config, self.clone(), relay),
-            workspace_uid,
-        }
+        super::client::RemoteAgentBackend::enrolled(config, self.clone(), relay)
     }
 
     pub async fn connections(&self) -> Result<pb::ConnectionsSnapshot, Stage4Error> {

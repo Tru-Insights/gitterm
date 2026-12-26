@@ -16,7 +16,10 @@ use gitterm_core::runtime::{StatusOutcome, StatusRuntime};
 use gpui::*;
 use std::{
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -58,6 +61,7 @@ pub struct WorkspaceOwner {
     /// which every catalog publication replaces.
     host_notices: std::collections::BTreeMap<String, HostNotice>,
     pub(crate) workspace_save_pending: bool,
+    pub(crate) workspace_save_generation: Arc<AtomicU64>,
     pub(crate) chat_shutdown: Arc<crate::chat::RuntimeShutdown>,
     _chat_quit: Subscription,
     mounted_callers: std::collections::HashMap<
@@ -112,6 +116,9 @@ impl EventEmitter<LocalCatalogVisibilityChanged> for WorkspaceOwner {}
 
 pub(crate) struct LocalCatalogReconnected;
 impl EventEmitter<LocalCatalogReconnected> for WorkspaceOwner {}
+
+pub(crate) struct WorkspaceSaveFinished;
+impl EventEmitter<WorkspaceSaveFinished> for WorkspaceOwner {}
 
 pub(crate) enum BottomTabTarget {
     CatalogId(String),
@@ -295,7 +302,7 @@ impl WorkspaceOwner {
         });
         let (file_sender, mut file_receiver) =
             tokio::sync::mpsc::unbounded_channel::<crate::files::Outcome>();
-        let mut tasks = vec![cx.spawn(async move |owner, cx| {
+        let tasks = vec![cx.spawn(async move |owner, cx| {
             while let Some(outcome) = file_receiver.recv().await {
                 if owner
                     .update(cx, |owner, cx| {
@@ -310,6 +317,8 @@ impl WorkspaceOwner {
                 }
             }
         })];
+        #[cfg(test)]
+        let mut tasks = tasks;
         let review_workers = Arc::new(std::sync::Mutex::new(ReviewWorkers::default()));
         let mut quit = None;
         let managed_shutdown = cx.try_global::<crate::lifetime::Barrier>().is_some();
@@ -410,10 +419,8 @@ impl WorkspaceOwner {
             }
             std::future::ready(())
         });
-        let notifications = crate::chat::policy::is_live(cx).then(|| {
-            tasks.push(crate::notifications::start(cx));
-            crate::notifications::Notifications::new(Instant::now())
-        });
+        let notifications = crate::chat::policy::is_live(cx)
+            .then(|| crate::notifications::Notifications::new(Instant::now()));
         Self {
             worktree_operations: Default::default(),
             notifications,
@@ -431,6 +438,7 @@ impl WorkspaceOwner {
             workspace_recovery_notice: None,
             host_notices: Default::default(),
             workspace_save_pending: false,
+            workspace_save_generation: Arc::default(),
             chats: Default::default(),
             mounted_callers: Default::default(),
             chat_shutdown,
@@ -465,7 +473,7 @@ impl WorkspaceOwner {
             .iter()
             .filter_map(|(uid, chat)| {
                 let chat = chat.read(cx);
-                if !chat.is_working() {
+                if !chat.is_working(cx) {
                     return None;
                 }
                 let target = chat.target();
@@ -514,6 +522,13 @@ impl WorkspaceOwner {
         let callers = self.mounted_callers.entry(workspace).or_default();
         callers.retain(|_, id| *id != session);
         callers.insert(uid, session);
+    }
+    pub(crate) fn mounted_caller(
+        &self,
+        workspace: crate::WorkspaceId,
+        uid: &str,
+    ) -> Option<crate::SessionId> {
+        self.mounted_callers.get(&workspace)?.get(uid).copied()
     }
     pub(crate) fn unbind_mounted_caller(&mut self, workspace: crate::WorkspaceId, uid: &str) {
         if let Some(callers) = self.mounted_callers.get_mut(&workspace) {
@@ -661,10 +676,23 @@ impl WorkspaceOwner {
         self.finish_workspace_save(cx);
     }
 
+    pub(crate) fn begin_workspace_save(&mut self) {
+        self.invalidate_workspace_chat_reads();
+        self.workspace_save_pending = true;
+    }
+
+    pub(crate) fn invalidate_workspace_chat_reads(&self) {
+        // The desktop store can reject queued reads across a save even if
+        // the foreground has already received its completion.
+        self.workspace_save_generation
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Every workspace save ends here: the notify lets Shell apply a pick the
     /// user made while the save was running.
     pub(crate) fn finish_workspace_save(&mut self, cx: &mut Context<Self>) {
         self.workspace_save_pending = false;
+        cx.emit(WorkspaceSaveFinished);
         cx.notify();
     }
 
@@ -2540,6 +2568,16 @@ impl WorkspaceOwner {
         cx: &mut Context<Self>,
     ) -> Option<crate::WorkspaceId> {
         if !self.accept_publication(saved.order) {
+            // A full catalog notice may already have published this create.
+            // Claim its current row without replaying the older snapshot.
+            if claims_new_chats
+                && saved
+                    .order
+                    .is_some_and(|order| self.full_publication_order >= order)
+            {
+                let catalog = self.store.as_mut()?.iced.as_mut()?;
+                return catalog.claim_published_creation(&saved.workspace);
+            }
             if saved
                 .order
                 .is_some_and(|order| self.full_publication_order < order)

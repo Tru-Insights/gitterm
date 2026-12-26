@@ -461,14 +461,17 @@ async fn managed_creation_replays_the_row_and_initial_tab_receipt() {
         color: WorkspaceColor::Lavender,
         repos: Vec::new(),
         decisions_repo: None,
-        initial_tab: Some(json!({"dir": "", "startup_command": "claude"})),
+        initial_tab: Some(json!({"dir": "", "repo_dir": "", "startup_command": "claude"})),
+        claims_new_chats: true,
     };
     let intent = uuid::Uuid::new_v4().to_string();
     let mut notices = writer.subscribe();
+    let claims = writer.work_inputs().subscribe();
+    let before_claim = claims.borrow().version;
     let create = || {
         writer.mutate(
             Some(first.catalog_id.clone()),
-            "owner".into(),
+            "local-owner".into(),
             intent.clone(),
             1,
             operation.clone(),
@@ -476,6 +479,7 @@ async fn managed_creation_replays_the_row_and_initial_tab_receipt() {
     };
     let receipt = create().await.unwrap();
     assert_eq!(create().await.unwrap(), receipt);
+    assert_eq!(claims.borrow().version, before_claim + 1);
     let delta = notices.try_recv().unwrap();
     assert_eq!(delta.rows.len(), 1);
     let row = &delta.rows[0].row;
@@ -485,6 +489,8 @@ async fn managed_creation_replays_the_row_and_initial_tab_receipt() {
         receipt.initial_session_uid.unwrap()
     );
     assert_eq!(row["tabs"][0]["startup_command"], "claude");
+    assert_eq!(row["tabs"][0]["dir"], row["dir"]);
+    assert_eq!(row["tabs"][0]["repo_dir"], row["dir"]);
     assert!(notices.try_recv().is_err());
     assert_eq!(std::fs::read_dir(work).unwrap().count(), 1);
 }

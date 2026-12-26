@@ -128,7 +128,7 @@ fn work_sidebar_find_sidebar_live_index_older_chats_refreshes_agent_facts(cx: &m
         return;
     }
     use crate::find_sidebar::FindOutcome;
-    use gitterm_core::{chat_facts, chats::ChatBackend};
+    use gitterm_core::chat_facts;
     cx.background_executor.allow_parking();
     let _fake = LiveFake::new();
     let (fixture, git) = fixture();
@@ -166,38 +166,35 @@ fn work_sidebar_find_sidebar_live_index_older_chats_refreshes_agent_facts(cx: &m
     mirror_until(&mut peer, cx, |command| {
         matches!(command, MirrorCommand::Ready)
     });
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let projects = home.join(".claude/projects/placeholder");
-    std::fs::create_dir_all(&projects).unwrap();
     let (shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let home = fixture.iced.parent().unwrap().join("find-home");
+    let projects = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    let (_runtime, find) = crate::find_sidebar::tests::attach_find_fixture(
+        vcx, &fixture.iced.parent().unwrap().join("find-agent"), &home,
+        Default::default(), true,
+    );
     for (id, work) in [("placeholder-work", true), ("placeholder-find", false)] {
-        let transcript = json!({"type":"user", "cwd":git.repo, "timestamp":"2026-01-01T00:00:00Z", "message":{"content":"Implement TRU-274 placeholder"}}).to_string()+"\n";
-        std::fs::write(projects.join(format!("{id}.jsonl")), transcript).unwrap();
-        agent.facts.lock().unwrap().push(gitterm_core::remote::client::ChatFact {
-            chat_id: Some(gitterm_core::remote::client::ChatFactId {
-                provider: ChatBackend::Claude.label().into(),
-                conversation_id: id.into(),
-            }),
-            facts_json: serde_json::to_string(&chat_facts::ChatFacts {
-                backfilled: true,
-                documents_backfilled: true,
-                issue_keys: vec!["TRU-274".into()],
-                ..Default::default()
-            }).unwrap(),
-            ..Default::default()
+        std::fs::write(projects.join(format!("{id}.jsonl")), format!("{}\n", json!({
+            "type":"user", "cwd":git.repo, "timestamp":"2026-01-01T00:00:00Z",
+            "message":{"content":"Implement TRU-274 fixture"}
+        }))).unwrap();
+        find.publish();
+        shell.update_in(vcx, |shell, window, cx| {
+            shell.open_find_sidebar(window, cx);
+            let owner = shell.find_owner(cx);
+            shell.find_outcome(&owner, &FindOutcome::SetScope(gitterm_core::chats::ChatScope::Machine), window, cx);
         });
+        wait_until(vcx, |cx| shell.read_with(cx, |shell, _| {
+            shell.find_state.borrow().index(&None).is_some_and(|index| {
+                index.entries.iter().any(|row| row.id == id && row.facts.is_none())
+            })
+        }));
         *agent.action_reply.lock().unwrap() = Some(json!(chat_facts::runtime::BackfillReport {
             scanned: 1,
             ..Default::default()
         }));
         shell.update_in(vcx, |shell, window, cx| {
-            shell.find_home = Some(home.clone());
-            shell.workspaces[0].store.regions.sidebar_mode = crate::SidebarMode::Find;
-            shell.workspaces[0].store.regions.sidebar_collapsed = false;
-            sidebar_index(
-                shell,
-                vec![sidebar_entry(id, &git.repo, ChatBackend::Claude)],
-            );
             if work {
                 shell.work_outcome(
                     &crate::work_sidebar::WorkSidebarOutcome::IndexOlderChats,
@@ -213,6 +210,7 @@ fn work_sidebar_find_sidebar_live_index_older_chats_refreshes_agent_facts(cx: &m
         wait_until(vcx, |cx| {
             shell.read_with(cx, |shell, _| !shell.chat_backfill_running)
         });
+        assert_eq!(find.index_older_chats().scanned, 1);
         wait_until(vcx, |cx| {
             shell.read_with(cx, |shell, _| {
                 shell.find_state.borrow().index(&None).is_some_and(|index| {

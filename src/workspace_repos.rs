@@ -126,6 +126,19 @@ pub fn delegation_targets(
     delegations: &[crate::tasks::Delegation],
     tasks: &[crate::tasks::TaskRecord],
 ) -> Vec<PathBuf> {
+    delegation_targets_with(work, delegations, |id| {
+        tasks
+            .iter()
+            .find(|task| task.task_id == id)
+            .and_then(worker_repo)
+    })
+}
+
+fn delegation_targets_with<'a>(
+    work: &[&ChatIndexEntry],
+    delegations: &[crate::tasks::Delegation],
+    task_repo: impl Fn(&str) -> Option<&'a Path>,
+) -> Vec<PathBuf> {
     let chats: std::collections::HashSet<&str> =
         work.iter().map(|entry| entry.id.as_str()).collect();
     let mut targets = Vec::new();
@@ -143,23 +156,106 @@ pub fn delegation_targets(
         }
         targets.extend(delegation.options.add_dirs.iter().cloned());
         if let crate::tasks::DelegationChild::TaskSession { task_id, .. } = &delegation.child {
-            if let Some(task) = tasks.iter().find(|task| &task.task_id == task_id) {
-                if task
-                    .repository
-                    .common_dir
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    == Some(".git")
-                {
-                    let Some(repo) = task.repository.common_dir.parent() else {
-                        continue;
-                    };
-                    targets.push(repo.to_path_buf());
-                }
+            if let Some(repo) = task_repo(task_id) {
+                targets.push(repo.to_path_buf());
             }
         }
     }
     targets
+}
+
+/// Reconcile a Find publication against the current workspace and task inputs.
+/// The caller owns persistence. Checkout and directory probes require a
+/// blocking worker.
+pub fn sync_index_repos<'a>(
+    workspaces: impl Iterator<
+        Item = (
+            usize,
+            &'a gitterm_core::workspace_config::WorkspaceConfig,
+            bool,
+        ),
+    >,
+    tasks: &gitterm_core::tasks::TaskStore,
+    index: &[ChatIndexEntry],
+) -> Vec<(usize, Vec<PathBuf>)> {
+    use gitterm_core::{chat_facts::ChildKind, remote::config::WorkspaceLocationConfig, work};
+
+    let workspaces = workspaces.filter(|(_, workspace, claimed)| {
+        workspace.active
+            && workspace.parked.is_none()
+            && workspace.done_at.is_none()
+            && workspace.remote_session.is_none()
+            && !matches!(
+                workspace.location,
+                Some(WorkspaceLocationConfig::RemoteAgent { .. })
+            )
+            && work::catalog::is_work(&workspace.chats, *claimed)
+    });
+    let task_worktrees: std::collections::HashSet<_> = tasks
+        .tasks()
+        .iter()
+        .filter_map(|task| task.worktree.path.as_ref())
+        .collect();
+    let task_worktrees: Vec<_> = task_worktrees.into_iter().cloned().collect();
+    let worker_repos: std::collections::HashMap<_, _> = tasks
+        .tasks()
+        .iter()
+        .filter_map(|task| Some((task.task_id.as_str(), worker_repo(task)?)))
+        .collect();
+    let canonical = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut joins = Vec::new();
+    for (position, workspace, _) in workspaces {
+        let chats = if workspace.chats.is_empty() {
+            work::summary::work_chats(index, Path::new(&workspace.dir))
+        } else {
+            work::summary::chats_under(index, &workspace.chats)
+        };
+        let workers: Vec<_> = chats
+            .iter()
+            .filter_map(|entry| entry.facts.as_ref())
+            .flat_map(|facts| &facts.children)
+            .filter(|child| child.kind == ChildKind::Worker)
+            .filter_map(|child| worker_repos.get(child.task_id.as_deref()?))
+            .map(|dir| dir.to_path_buf())
+            .collect();
+        let delegated = delegation_targets_with(&chats, tasks.delegations(), |id| {
+            worker_repos.get(id).copied()
+        });
+        let candidates =
+            auto_repo_candidates_from_facts(&chats, &workers, &task_worktrees, &delegated);
+        if candidates.is_empty() {
+            continue;
+        }
+        let listed: Vec<_> = workspace
+            .repos
+            .iter()
+            .map(|dir| canonical(Path::new(dir)))
+            .collect();
+        let removed: Vec<_> = workspace
+            .repos_removed
+            .iter()
+            .map(|dir| canonical(Path::new(dir)))
+            .collect();
+        let (_, joined) = derive_repo_list(
+            &canonical(Path::new(&workspace.dir)),
+            &listed,
+            &candidates,
+            &[],
+            &removed,
+        );
+        let joined: Vec<_> = joined.into_iter().filter(|dir| dir.is_dir()).collect();
+        if !joined.is_empty() {
+            joins.push((position, joined));
+        }
+    }
+    joins
+}
+
+fn worker_repo(task: &gitterm_core::tasks::TaskRecord) -> Option<&Path> {
+    let common = &task.repository.common_dir;
+    (common.file_name()? == ".git")
+        .then(|| common.parent())
+        .flatten()
 }
 
 /// A workspace's repo list after applying what joined: `home` first,

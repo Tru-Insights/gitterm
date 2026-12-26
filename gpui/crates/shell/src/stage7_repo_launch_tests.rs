@@ -97,7 +97,9 @@ fn visible_refresh_branch_launch_budget() {
     let trace = run_audit("repo-launch-work-refresh");
     assert_clean(&trace);
     let launches = trace.git_launches.unwrap();
-    let bound = 7 * 20 * 3 + 3 * 20 * 2;
+    // One `git status` per branch each 30 seconds, and room for two more passes.
+    // Comparing with the base again each pass would double it (TRU-312).
+    let bound = (180 / 30 + 2) * 20;
     eprintln!("Visible Work refresh used {launches} Git launches in three minutes (limit {bound})");
     assert!(
         launches > 0 && launches <= bound,

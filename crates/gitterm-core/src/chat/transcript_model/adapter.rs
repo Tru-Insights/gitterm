@@ -782,6 +782,17 @@ impl ChatAdapter {
             id,
         ))
     }
+    pub fn defer_history(&mut self, ticket: &HistoryTicket, current: &session::Target) -> bool {
+        if !self
+            .state
+            .accepts_history(ticket, current, AgentBackend::Claude)
+        {
+            return false;
+        }
+        self.state.history = crate::chat::types::HistoryLoad::NotLoaded;
+        true
+    }
+
     /// Validate the original source on both success and failure. Replay is an
     /// explicit effect: history replacement does not increment core revision.
     pub fn complete_history(

@@ -26,11 +26,27 @@ const REPO_OPERATIONS: &[&str] = &[
     "gh_identity::repository_slug_for",
 ];
 
+const FIND_OPERATIONS: &[&str] = &[
+    "FixtureScope",
+    "find::shared_local_index",
+    "claude_transcript_exists(",
+    "load_claude_session_replay(",
+    "chats::load_preview",
+    "find::load_preview",
+    "chat_facts::attach_facts",
+    "plan_limits::latest_codex_limits",
+    "usage::scan_usage_local",
+    "api.typesafe.ai",
+    ".claude/projects",
+    ".codex/sessions",
+    ".pi/agent/sessions",
+];
+
 #[test]
 fn gpui_repo_guard() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("gpui/crates");
     let mut failures = Vec::new();
-    scan(&root, &root, &mut failures);
+    scan(&root, &root, &mut failures, REPO_OPERATIONS, EXCEPTIONS);
     assert!(
         failures.is_empty(),
         "GPUI repository operations:\n{}",
@@ -38,7 +54,38 @@ fn gpui_repo_guard() {
     );
 }
 
-fn scan(directory: &Path, root: &Path, failures: &mut Vec<String>) {
+#[test]
+fn gpui_find_guard() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("gpui/crates");
+    let mut failures = Vec::new();
+    scan(&root, &root, &mut failures, FIND_OPERATIONS, &[]);
+    assert!(
+        failures.is_empty(),
+        "GPUI Find operations:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn gpui_find_guard_rejects_a_production_reader_after_a_fixture() {
+    let source = r#"
+#[cfg(test)]
+fn fixture() { gitterm_core::find::shared_local_index(home); }
+fn open() { gitterm_core::find::shared_local_index(home); }
+"#;
+    assert_eq!(
+        guarded_operations(source, FIND_OPERATIONS),
+        [(4, "find::shared_local_index")]
+    );
+}
+
+fn scan(
+    directory: &Path,
+    root: &Path,
+    failures: &mut Vec<String>,
+    rules: &'static [&'static str],
+    exceptions: &[(&str, &str, &str)],
+) {
     for entry in fs::read_dir(directory).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
@@ -46,7 +93,7 @@ fn scan(directory: &Path, root: &Path, failures: &mut Vec<String>) {
         let name = name.to_string_lossy();
         if entry.file_type().unwrap().is_dir() {
             if name != "tests" && !name.ends_with("_tests") {
-                scan(&path, root, failures);
+                scan(&path, root, failures, rules, exceptions);
             }
         } else if name != "tests.rs"
             && !name.ends_with("_tests.rs")
@@ -54,8 +101,8 @@ fn scan(directory: &Path, root: &Path, failures: &mut Vec<String>) {
         {
             let relative = path.strip_prefix(root).unwrap();
             let source = fs::read_to_string(&path).unwrap();
-            for (line, operation) in operations(&source) {
-                if !EXCEPTIONS
+            for (line, operation) in guarded_operations(&source, rules) {
+                if !exceptions
                     .iter()
                     .any(|(file, allowed, _)| relative == Path::new(file) && operation == *allowed)
                 {
@@ -90,8 +137,8 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-#[derive(Default)]
 struct Parsed {
+    rules: &'static [&'static str],
     excluded: Vec<Range<usize>>,
     imports: Vec<(usize, &'static str)>,
     command_aliases: Vec<String>,
@@ -144,7 +191,7 @@ impl Parsed {
             UseTree::Glob(_) => prefix.trim_end_matches("::").to_owned(),
         };
         let qualified = format!("{path}::");
-        if let Some(&operation) = REPO_OPERATIONS.iter().find(|operation| {
+        if let Some(&operation) = self.rules.iter().find(|operation| {
             operation.contains("::")
                 && !operation.contains('(')
                 && (qualified.contains(*operation)
@@ -238,7 +285,16 @@ fn tokens(
 }
 
 fn operations(source: &str) -> Vec<(usize, &'static str)> {
-    let mut parsed = Parsed::default();
+    guarded_operations(source, REPO_OPERATIONS)
+}
+
+fn guarded_operations(source: &str, rules: &'static [&'static str]) -> Vec<(usize, &'static str)> {
+    let mut parsed = Parsed {
+        rules,
+        excluded: Vec::new(),
+        imports: Vec::new(),
+        command_aliases: Vec::new(),
+    };
     parsed.visit_file(&syn::parse_file(source).expect("parse guarded Rust source"));
     let mut production = String::new();
     let mut offsets = Vec::new();
@@ -249,7 +305,7 @@ fn operations(source: &str) -> Vec<(usize, &'static str)> {
         &mut offsets,
     );
     let mut failures = parsed.imports;
-    for &operation in REPO_OPERATIONS {
+    for &operation in rules {
         for (position, _) in production.match_indices(operation) {
             let index = offsets.partition_point(|(offset, _)| *offset <= position) - 1;
             failures.push((offsets[index].1, operation));
@@ -257,6 +313,9 @@ fn operations(source: &str) -> Vec<(usize, &'static str)> {
     }
     for alias in parsed.command_aliases {
         for operation in ["Command::new(\"git\"", "Command::new(\"/usr/bin/git\""] {
+            if !rules.contains(&operation) {
+                continue;
+            }
             for (position, _) in production.match_indices(&operation.replacen("Command", &alias, 1))
             {
                 let index = offsets.partition_point(|(offset, _)| *offset <= position) - 1;

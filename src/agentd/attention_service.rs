@@ -34,6 +34,7 @@ use super::{
 use pb::{attention_target::Target, attention_watch_event::Event};
 
 pub(super) const CAPABILITY: &str = "attention_v1";
+pub(super) const CLOSE_CAPABILITY: &str = "attention_close_v1";
 const WINDOW: Duration = Duration::from_secs(600);
 const QUEUE: usize = 256;
 const MAX_VIEWERS: usize = 16;
@@ -151,6 +152,13 @@ impl Projection {
             pending: self.pending,
             since: self.since,
             running: self.running,
+            age_ms: 0,
+        }
+    }
+
+    fn age(row: &mut pb::SessionAttention, now: Time) {
+        if row.since != 0 {
+            row.age_ms = now.millis.saturating_sub(row.since);
         }
     }
 }
@@ -189,6 +197,7 @@ struct Connection {
 
 enum WatchEnd {
     Detached,
+    ScopeChanged,
     Replaced,
 }
 
@@ -196,11 +205,14 @@ struct Viewer {
     history: String,
     seq: u64,
     floor: u64,
+    scope_floor: u64,
+    quiet_until: Instant,
     notifier: NeedsYouNotifier<TargetId>,
     notify: bool,
     front: Front,
     task_ack_pending: Option<Uuid>,
     notices: VecDeque<Retained>,
+    closes: VecDeque<(u64, String)>,
     connection: Option<Connection>,
     disconnected: Option<Instant>,
 }
@@ -211,11 +223,14 @@ impl Viewer {
             history: Uuid::new_v4().to_string(),
             seq: 0,
             floor: 1,
+            scope_floor: 1,
+            quiet_until: now.monotonic,
             notifier: NeedsYouNotifier::new(now.monotonic),
             notify,
             front: Front::default(),
             task_ack_pending: None,
             notices: VecDeque::new(),
+            closes: VecDeque::new(),
             connection: None,
             disconnected: None,
         }
@@ -262,6 +277,17 @@ impl Viewer {
         }
     }
 
+    fn close(&mut self, epoch: &str, uid: &str, now: Time) {
+        let frame = self.frame(epoch, Event::ClosedSessionUid(uid.to_owned()));
+        if self.closes.len() == QUEUE {
+            if let Some((seq, _)) = self.closes.pop_front() {
+                self.floor = self.floor.max(seq + 1);
+            }
+        }
+        self.closes.push_back((self.seq, uid.to_owned()));
+        self.send(frame, now);
+    }
+
     fn notice(
         &mut self,
         epoch: &str,
@@ -279,7 +305,7 @@ impl Viewer {
             .retain(|entry| now.monotonic.duration_since(entry.raised) < WINDOW);
         if self.notices.len() == QUEUE {
             if let Some(first) = self.notices.pop_front() {
-                self.floor = first.seq + 1;
+                self.floor = self.floor.max(first.seq + 1);
             }
         }
         self.notices.push_back(Retained {
@@ -306,7 +332,7 @@ impl Viewer {
                 target: (*id).clone(),
                 needs_you: row.label(),
                 running: row.running,
-                front: self.front.contains(id),
+                front: now.monotonic < self.quiet_until || self.front.contains(id),
                 requires_work: row.requires_work,
             }),
         );
@@ -343,9 +369,14 @@ struct State {
     task_workspaces: HashMap<String, String>,
     seeded_catalog: Option<String>,
     chats: HashMap<String, sources::Chat>,
+    terminals: HashMap<String, Projection>,
+    removed_catalog_chats: HashMap<String, String>,
+    closed_catalog_chats: HashSet<String>,
     workers: HashMap<String, sources::Worker>,
     delegation_status: HashMap<String, gitterm_core::tasks::DelegationStatus>,
     viewers: HashMap<ViewerKey, Viewer>,
+    legacy_closes: HashSet<String>,
+    pending_front_edges: HashSet<Uuid>,
     receipts: HashSet<(Principal, Mutation, String)>,
     receipt_order: VecDeque<(Principal, Mutation, String)>,
 }
@@ -425,6 +456,7 @@ pub(super) struct AttentionHub {
     epoch: String,
     state: Mutex<State>,
     catalog: OnceLock<CatalogWriter>,
+    local_host: OnceLock<std::sync::Weak<super::local_host::LocalHost>>,
     remote_catalog: std::sync::RwLock<Option<Arc<Snapshot>>>,
     stop_catalog: CancellationToken,
 }
@@ -435,6 +467,7 @@ impl Default for AttentionHub {
             epoch: Uuid::new_v4().to_string(),
             state: Mutex::default(),
             catalog: OnceLock::new(),
+            local_host: OnceLock::new(),
             remote_catalog: std::sync::RwLock::default(),
             stop_catalog: CancellationToken::new(),
         }
@@ -489,6 +522,7 @@ impl Watch {
                     _ = revoked(&mut signal) => return None,
                     end = &mut ended => return match end {
                         Ok(WatchEnd::Replaced) => Some((Err(Status::aborted("viewer replaced")), None)),
+                        Ok(WatchEnd::ScopeChanged) => Some((Err(Status::aborted("scope changed")), None)),
                         _ => None,
                     },
                     next = async {
@@ -554,32 +588,55 @@ impl AttentionHub {
                 let Some(hub) = weak.upgrade() else {
                     break;
                 };
-                let next = hub.catalog().ok();
-                let changed_scope = match (&previous, &next, delta) {
-                    (Some(old), Some(new), Some(delta))
-                        if old.catalog_id == new.catalog_id
-                            && old.revision == delta.from_revision
-                            && new.revision == delta.revision =>
-                    {
-                        delta
-                            .removed
-                            .iter()
-                            .map(String::as_str)
-                            .chain(delta.rows.iter().map(|row| row.workspace_uid.as_str()))
-                            .any(|uid| admitted(old, uid) != admitted(new, uid))
+                previous = match tokio::task::spawn_blocking(move || {
+                    let next = hub.catalog().ok();
+                    if let (Some(old), Some(new)) = (&previous, &next) {
+                        if old.catalog_id == new.catalog_id && old.revision == new.revision {
+                            return next;
+                        }
+                        let changed: HashSet<_> = match delta.as_deref() {
+                            Some(delta)
+                                if old.catalog_id == new.catalog_id
+                                    && old.revision == delta.from_revision
+                                    && new.revision == delta.revision =>
+                            {
+                                delta
+                                    .removed
+                                    .iter()
+                                    .map(String::as_str)
+                                    .chain(delta.rows.iter().map(|row| row.workspace_uid.as_str()))
+                                    .collect()
+                            }
+                            _ => old
+                                .row_positions
+                                .keys()
+                                .chain(new.row_positions.keys())
+                                .map(String::as_str)
+                                .collect(),
+                        };
+                        let now = Time::now();
+                        if old.catalog_id != new.catalog_id
+                            || changed
+                                .iter()
+                                .any(|uid| admitted(old, uid) != admitted(new, uid))
+                        {
+                            hub.reset_scope(Some(old), Some(new), now);
+                        }
+                        hub.reconcile_catalog_chats(old, new, &changed, now);
+                    } else if previous.is_some() || next.is_some() {
+                        hub.reset_scope(previous.as_deref(), next.as_deref(), Time::now());
                     }
-                    (Some(old), Some(new), _) if old.catalog_id == new.catalog_id => old
-                        .row_positions
-                        .keys()
-                        .chain(new.row_positions.keys())
-                        .any(|uid| admitted(old, uid) != admitted(new, uid)),
-                    (None, None, _) => false,
-                    _ => true,
+                    // Keep the last good catalog to reconcile changes after a temporary outage.
+                    next.or(previous)
+                })
+                .await
+                {
+                    Ok(next) => next,
+                    Err(error) => {
+                        eprintln!("[attention] reconcile workspace catalog: {error}");
+                        break;
+                    }
                 };
-                if changed_scope {
-                    hub.reset_scope(previous.as_deref(), next.as_deref(), Time::now());
-                }
-                previous = next;
             }
         });
     }
@@ -605,9 +662,9 @@ impl AttentionHub {
         // Queued deltas can still mention a removed workspace. End those
         // streams and force a fresh scoped snapshot on reconnect.
         for viewer in state.viewers.values_mut() {
-            viewer.floor = viewer.seq + 1;
+            viewer.scope_floor = viewer.seq + 1;
             viewer.notices.clear();
-            viewer.detach(now, WatchEnd::Detached);
+            viewer.detach(now, WatchEnd::ScopeChanged);
         }
     }
 
@@ -625,6 +682,17 @@ impl AttentionHub {
             .ok_or_else(|| Status::unavailable("Attention catalog is unavailable"))
     }
 
+    pub(super) fn install_close_source(&self, host: &Arc<super::local_host::LocalHost>) {
+        assert!(self.local_host.set(Arc::downgrade(host)).is_ok());
+    }
+
+    fn publish_close(&self, state: &mut State, uid: &str, now: Time) {
+        state.expire(now);
+        for viewer in state.viewers.values_mut() {
+            viewer.close(&self.epoch, uid, now);
+        }
+    }
+
     fn watch(
         self: &Arc<Self>,
         key: ViewerKey,
@@ -637,7 +705,21 @@ impl AttentionHub {
         if !state.viewers.contains_key(&key) && state.viewers.len() == MAX_VIEWERS {
             return Err(Status::resource_exhausted("Attention viewer limit reached"));
         }
-        let State { rows, viewers, .. } = &mut *state;
+        let State {
+            rows,
+            viewers,
+            legacy_closes,
+            ..
+        } = &mut *state;
+        let mut closed_session_uids = self
+            .local_host
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map_or_else(
+                || legacy_closes.iter().cloned().collect(),
+                |host| host.closed_session_uids(),
+            );
+        closed_session_uids.sort_unstable();
         let inputs = State::inputs(rows, &catalog);
         let viewer = viewers
             .entry(key.clone())
@@ -650,7 +732,11 @@ impl AttentionHub {
         // A cursor below the replay floor can still identify this notifier.
         let resume = matching_cursor.is_some_and(|cursor| cursor.seq >= viewer.floor);
         let replacing = viewer.connection.is_some();
+        let scoped = matching_cursor.is_some_and(|cursor| cursor.seq < viewer.scope_floor);
         viewer.detach(now, WatchEnd::Replaced);
+        if replacing && matching_cursor.is_none() {
+            viewer.quiet_until = now.monotonic + NeedsYouNotifier::<TargetId>::LAUNCH_GRACE;
+        }
         if !resume {
             if matching_cursor.is_none() && !replacing {
                 *viewer = Viewer::new(request.notify, now);
@@ -658,6 +744,7 @@ impl AttentionHub {
             } else {
                 viewer.floor = viewer.seq + 1;
                 viewer.notices.clear();
+                viewer.closes.clear();
             }
         }
         let enabled = viewer.set_notify(request.notify);
@@ -673,18 +760,40 @@ impl AttentionHub {
         let mut sessions: Vec<_> = inputs
             .iter()
             .filter_map(|(id, row)| match id {
-                TargetId::Session(id) => Some(row.wire(id)),
+                TargetId::Session(id) => {
+                    let mut wire = row.wire(id);
+                    Projection::age(&mut wire, now);
+                    Some(wire)
+                }
                 _ => None,
             })
             .collect();
         sessions.sort_unstable_by(|a, b| a.session_uid.cmp(&b.session_uid));
+        let replayed_closes = matching_cursor
+            .filter(|_| resume && !scoped)
+            .into_iter()
+            .flat_map(|cursor| {
+                viewer
+                    .closes
+                    .iter()
+                    .filter(move |(seq, _)| *seq > cursor.seq)
+            })
+            .filter(|(_, uid)| closed_session_uids.binary_search(uid).is_ok())
+            .map(|(_, uid)| uid.clone())
+            .collect::<Vec<_>>();
         let mut initial = vec![viewer.frame(
             &self.epoch,
             Event::Snapshot(pb::AttentionSnapshot {
                 sessions,
-                reset: request.from.is_some() && !resume,
+                closed_session_uids,
+                reset: request.from.is_some() && (!resume || scoped),
             }),
         )];
+        initial.extend(
+            replayed_closes
+                .into_iter()
+                .map(|uid| viewer.frame(&self.epoch, Event::ClosedSessionUid(uid))),
+        );
         if resume && viewer.notify {
             let replay: Vec<_> = viewer
                 .notices
@@ -693,7 +802,10 @@ impl AttentionHub {
                     now.monotonic.duration_since(entry.raised) < WINDOW
                         && admitted(&catalog, &entry.workspace)
                 })
-                .map(|entry| entry.notice.clone())
+                .map(|entry| pb::AttentionNotice {
+                    replayed: true,
+                    ..entry.notice.clone()
+                })
                 .collect();
             initial.extend(
                 replay
@@ -737,7 +849,8 @@ impl AttentionHub {
                             .filter(|row| admitted(&catalog, &row.workspace))
                             .map(|row| row.wire(uid));
                         match (previous, next) {
-                            (old, Some(next)) if old.as_ref() != Some(&next) => {
+                            (old, Some(mut next)) if old.as_ref() != Some(&next) => {
+                                Projection::age(&mut next, now);
                                 Some(Event::Session(next))
                             }
                             (Some(_), None) => Some(Event::RemovedSessionUid(uid.clone())),
@@ -872,11 +985,11 @@ impl Attention for AttentionService {
                     .map_err(|_| Status::internal("Attention task snapshot worker failed"))?;
             }
         }
-        Ok(Response::new(
-            self.hub
-                .watch(key, request, Time::now())?
-                .into_stream(signal),
-        ))
+        let hub = self.hub.clone();
+        let watch = tokio::task::spawn_blocking(move || hub.watch(key, request, Time::now()))
+            .await
+            .map_err(|_| Status::internal("Attention snapshot worker failed"))??;
+        Ok(Response::new(watch.into_stream(signal)))
     }
 
     async fn set_front(
@@ -884,21 +997,12 @@ impl Attention for AttentionService {
         request: Request<pb::AttentionSetFrontRequest>,
     ) -> Result<Response<pb::AttentionReceipt>, Status> {
         let (principal, signal, request) = self.access(request).await?;
-        validate_id(&request.request_id)?;
         validate_id(&request.viewer_id)?;
         let front = Front {
             workspace: request.workspace_uid,
             session: request.session_uid,
             task: request.task_id,
         };
-        for id in front
-            .workspace
-            .iter()
-            .chain(&front.session)
-            .chain(&front.task)
-        {
-            validate_id(id)?;
-        }
         let key = ViewerKey {
             principal,
             id: request.viewer_id,
@@ -1021,14 +1125,24 @@ impl AttentionHub {
             return Ok(None);
         }
         active_viewer(&mut state, &key)?;
-        let catalog = self.catalog()?;
-        if front.workspace.is_none() {
-            front.workspace = front
+        let mut validate = || {
+            for id in std::iter::once(&id)
+                .chain(&front.workspace)
+                .chain(&front.session)
+                .chain(&front.task)
+            {
+                validate_id(id)?;
+            }
+            let catalog = self.catalog()?;
+            let mapped_task = front
                 .task
                 .as_ref()
-                .and_then(|task| state.task_workspaces.get(task).cloned())
-                .or_else(|| {
-                    front.session.as_ref().and_then(|session| {
+                .and_then(|task| state.task_workspaces.get(task));
+            if front.workspace.is_none() {
+                front.workspace = front
+                    .session
+                    .as_ref()
+                    .and_then(|session| {
                         state
                             .rows
                             .get(&TargetId::Session(session.clone()))
@@ -1037,28 +1151,35 @@ impl AttentionHub {
                                 sources::workspace_for_session(&catalog, session).map(str::to_owned)
                             })
                     })
-                });
-        }
-        let workspace = front.workspace.as_deref();
-        let in_workspace = |target: &TargetId| {
-            state
-                .rows
-                .get(target)
-                .is_some_and(|row| Some(row.workspace.as_str()) == workspace)
+                    .or_else(|| mapped_task.cloned());
+            }
+            let workspace = front.workspace.as_deref();
+            if mapped_task.map(String::as_str) != workspace || mapped_task.is_none() {
+                front.task = None;
+            }
+            if workspace.is_some_and(|uid| !admitted(&catalog, uid))
+                || front.session.as_ref().is_some_and(|session| {
+                    state
+                        .rows
+                        .get(&TargetId::Session(session.clone()))
+                        .is_none_or(|row| Some(row.workspace.as_str()) != workspace)
+                        && !sources::catalog_session(&catalog, workspace, session)
+                        && !state.workers.get(session).is_some_and(|worker| {
+                            worker.belongs_to(workspace, front.task.as_deref())
+                        })
+                })
+            {
+                return Err(Status::permission_denied(
+                    "Attention focus is outside the host catalog",
+                ));
+            }
+            Ok(())
         };
-        if workspace.is_some_and(|uid| !admitted(&catalog, uid))
-            || front.task.as_ref().is_some_and(|task| {
-                workspace.is_none()
-                    || state.task_workspaces.get(task).map(String::as_str) != workspace
-            })
-            || front.session.as_ref().is_some_and(|session| {
-                !in_workspace(&TargetId::Session(session.clone()))
-                    && !sources::catalog_session(&catalog, workspace, session)
-            })
-        {
-            return Err(Status::permission_denied(
-                "Attention focus is outside the host catalog",
-            ));
+        if let Err(error) = validate() {
+            let viewer = active_viewer(&mut state, &key)?;
+            viewer.front = Front::default();
+            viewer.task_ack_pending = None;
+            return Err(error);
         }
         let viewer = active_viewer(&mut state, &key)?;
         if viewer.front.task != front.task {
@@ -1067,6 +1188,7 @@ impl AttentionHub {
         let task = front.task.clone();
         viewer.front = front;
         if let Some((task, pending)) = task.zip(viewer.task_ack_pending) {
+            state.pending_front_edges.insert(pending);
             return Ok(Some(FrontAcknowledgement {
                 key,
                 id,
@@ -1078,8 +1200,8 @@ impl AttentionHub {
         Ok(None)
     }
 
-    // The caller serializes store writes under the executor lock. Recheck
-    // focus after acquiring it, and release the hub lock before committing.
+    // The executor serializes store writes. A later selection can leave this
+    // task while the executor is busy, but the earlier visit still counts.
     pub(super) fn acknowledge_front(
         &self,
         ack: FrontAcknowledgement,
@@ -1092,10 +1214,22 @@ impl AttentionHub {
                 .and_then(|viewer| viewer.task_ack_pending)
                 == Some(ack.pending)
         };
-        if current(&self.state.lock().unwrap()) {
-            acknowledge(&ack.task)?;
+        let needs_ack = {
+            let state = self.state.lock().unwrap();
+            state.pending_front_edges.contains(&ack.pending) || current(&state)
+        };
+        if needs_ack {
+            if let Err(error) = acknowledge(&ack.task) {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .pending_front_edges
+                    .remove(&ack.pending);
+                return Err(error);
+            }
         }
         let mut state = self.state.lock().unwrap();
+        state.pending_front_edges.remove(&ack.pending);
         if current(&state) {
             state.viewers.get_mut(&ack.key).unwrap().task_ack_pending = None;
         }

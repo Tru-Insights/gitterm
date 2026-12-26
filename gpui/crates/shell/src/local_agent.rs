@@ -72,15 +72,9 @@ impl std::fmt::Display for LinkError {
     }
 }
 pub(crate) struct WorkerEvents {
-    pub receiver:
-        std::sync::mpsc::Receiver<Result<gitterm_core::remote::client::WatchTasksEvent, String>>,
-    pub alive: Arc<std::sync::atomic::AtomicBool>,
-}
-impl Drop for WorkerEvents {
-    fn drop(&mut self) {
-        self.alive
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
+    pub receiver: tokio::sync::mpsc::UnboundedReceiver<
+        Result<gitterm_core::remote::client::WatchTasksEvent, String>,
+    >,
 }
 pub(crate) trait LocalAgentLink: Send + Sync {
     fn watch_prs(
@@ -552,9 +546,7 @@ fn task_control_at(
 fn watch_agent_tasks(
     backend: gitterm_core::remote::client::RemoteAgentBackend,
 ) -> Result<WorkerEvents, String> {
-    let (send, receive) = std::sync::mpsc::channel();
-    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let running = alive.clone();
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("gitterm-task-watch".into())
         .spawn(move || {
@@ -564,7 +556,7 @@ fn watch_agent_tasks(
                     .build()
                     .map_err(|e| e.to_string())?;
                 runtime.block_on(async {
-                    let mut stream = tokio::time::timeout(
+                    let open = tokio::time::timeout(
                         std::time::Duration::from_secs(10),
                         backend.watch_tasks_with_options(
                             gitterm_core::remote::client::WatchTasksRequest {
@@ -572,29 +564,28 @@ fn watch_agent_tasks(
                                 progress: true,
                             },
                         ),
-                    )
-                    .await
-                    .map_err(|_| "Watch tasks timed out".to_string())?
-                    .map_err(|e| e.to_string())?;
-                    while running.load(std::sync::atomic::Ordering::Relaxed) {
-                        // Poll receiver lifetime even when the stream is idle.
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(1),
-                            stream.message(),
-                        )
-                        .await
-                        {
-                            Err(_) => {}
-                            Ok(Ok(Some(event))) => {
+                    );
+                    let mut stream = tokio::select! {
+                        () = send.closed() => return Ok(()),
+                        result = open => result
+                            .map_err(|_| "Watch tasks timed out".to_string())?
+                            .map_err(|e| e.to_string())?,
+                    };
+                    loop {
+                        let message = tokio::select! {
+                            () = send.closed() => return Ok(()),
+                            message = stream.message() => message,
+                        };
+                        match message {
+                            Ok(Some(event)) => {
                                 if send.send(Ok(event)).is_err() {
                                     return Ok(());
                                 }
                             }
-                            Ok(Ok(None)) => return Err("Agent task watch ended".into()),
-                            Ok(Err(error)) => return Err(format!("Watch tasks: {error}")),
+                            Ok(None) => return Err("Agent task watch ended".into()),
+                            Err(error) => return Err(format!("Watch tasks: {error}")),
                         }
                     }
-                    Ok(())
                 })
             })();
             if let Err(error) = result {
@@ -602,10 +593,7 @@ fn watch_agent_tasks(
             }
         })
         .map_err(|e| format!("Start task watch: {e}"))?;
-    Ok(WorkerEvents {
-        receiver: receive,
-        alive,
-    })
+    Ok(WorkerEvents { receiver: receive })
 }
 
 pub(super) const AGENT_ROOT_ENV: &str = "GITTERM_V6_AGENT_CONFIG_DIR";

@@ -33,22 +33,28 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 block2 = "0.6.2"
+dispatch2 = "0.3"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
+objc2-user-notifications = "0.3.2"
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKSnapshotConfiguration", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKFrameInfo", "WKScriptMessage", "WKScriptMessageHandler", "WKUserContentController", "WKUserScript"] }
 raw-window-handle = "0.6"
 # Stage 4 desktop device secret in the login Keychain (also in the agent).
 security-framework = "3"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+gitterm = { package = "gitterm-v6", path = "../../..", default-features = false, features = ["find-test-fixture"] }
 gitterm-core = { path = "../../../crates/gitterm-core", features = ["agent-host"] }
 gitterm-browser = { path = "../../../crates/gitterm-browser", features = ["agent-host"] }
 gitterm-terminal = { path = "../terminal", features = ["test-local-pty"] }
 gpui_test = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+gpui_apple = { package = "gpui-pre-apple", version = "=0.3.14", features = ["font-kit", "test-support"] }
 gpui-component = { version = "=0.11.0", features = ["test-support"] }
 # tests/codex_trust.rs: core's trust cases under this workspace's toml.
 toml = "0.8"
+# Protocol fixtures: remote mirror reconnects and a wire-level fake Attention service.
+tonic = { version = "0.12", features = ["transport"] }
 
 [dev-dependencies]
 # Direct fake providers are available only to fixtures.

@@ -222,12 +222,6 @@ impl crate::remote_client::RemoteClient for Golive19Remote {
     ) -> gitterm_core::remote::source::SourceDirListing {
         crate::remote_client::RemoteClient::list_dir(&crate::remote_client::Offline, r, d)
     }
-    fn list_chats(
-        &self,
-        r: &gitterm_core::remote::config::RemoteAgentConfig,
-    ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-        crate::remote_client::RemoteClient::list_chats(&crate::remote_client::Offline, r)
-    }
     fn list_sessions(
         &self,
         h: &gitterm_core::remote::ssh_sessions::RemoteHostConfig,
@@ -618,7 +612,7 @@ fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext)
         // Hold completion at the same admission boundary as a park save.
         shell
             .owner
-            .update(cx, |owner, _| owner.workspace_save_pending = true);
+            .update(cx, |owner, _| owner.begin_workspace_save());
     });
     wait_until(vcx, |_| remote.starts.lock().unwrap().len() == 1);
     let store = vcx.update(|_, cx| {
@@ -654,7 +648,7 @@ fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext)
         });
         shell
             .owner
-            .update(cx, |owner, _| owner.workspace_save_pending = false);
+            .update(cx, |owner, cx| owner.finish_workspace_save(cx));
         shell.select_bar_workspace(cx);
         id
     });
@@ -672,7 +666,6 @@ fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext)
         assert_ne!(shell.active(cx).workspace.id, workspace);
     });
     wait_until(vcx, |cx| {
-        cx.executor().advance_clock(Duration::from_millis(20));
         shell.read_with(cx, |shell, cx| golive19_attached_terminals(shell.workspace(workspace), cx) == 2
             && !shell.owner.read(cx).workspace_save_pending)
     });

@@ -543,6 +543,16 @@ fn repo_agent_down_keeps_stale_data_and_recovers() {
 }
 
 #[test]
+fn watch_hosts_recovers_after_the_owner_agent_restarts() {
+    assert_clean(&run_audit("hosts-recovery"));
+}
+
+#[test]
+fn connect_remotes_rebinds_the_host_watch_to_a_new_device() {
+    assert_clean(&run_audit("hosts-rebind"));
+}
+
+#[test]
 fn stage4_trace_client_writes() {
     let trace = run_audit("audit");
     assert_clean(&trace);
@@ -685,6 +695,8 @@ fn stage4_trace_child() {
                 | "restore-settings-writer"
                 | "cold-live"
                 | "cold-live-restore-effects"
+                | "hosts-recovery"
+                | "hosts-rebind"
         ) || scenario.starts_with("repo-")
     );
     let roots = Roots::from_child();
@@ -697,6 +709,15 @@ fn stage4_trace_child() {
     let fixture =
         AgentFixture::start_for_stage4_audit(&roots.home, &roots.desktop, &temporary, &roots.gpui);
     let vault = MemoryVault::default();
+    if scenario.starts_with("hosts-") {
+        if scenario == "hosts-recovery" {
+            audit_hosts_recovery(&roots, &temporary, fixture, &vault);
+        } else {
+            audit_hosts_rebind(&roots, &vault);
+        }
+        phase("finished");
+        return;
+    }
     if scenario.starts_with("repo-launch-") {
         repo_launch_tests::measure(&roots, &temporary, &vault, &scenario);
         drop(fixture);
@@ -878,6 +899,111 @@ fn stage4_trace_child() {
     assert_eq!(mode & 0o777, 0o600);
 
     phase("finished");
+}
+
+fn audit_hosts_recovery(
+    roots: &Roots,
+    temporary: &Path,
+    fixture: chat::agent_fixture::AgentFixture,
+    vault: &MemoryVault,
+) {
+    let live =
+        stage4_live::connect(&roots.agent, &roots.desktop, &roots.gpui, false, vault).unwrap();
+    let session = live.agent_session().unwrap();
+    assert!(session.has_capability("hosts_v1"));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (send, mut updates) = tokio::sync::mpsc::channel(8);
+    let watch = runtime.spawn(remote_shell::watch_hosts(session, send));
+    wait_for("initial Hosts.Watch snapshot", || {
+        updates
+            .try_recv()
+            .is_ok_and(|event| event.is_some_and(|event| event.snapshot))
+    });
+    drop(fixture);
+    wait_for("Hosts.Watch outage", || {
+        updates.try_recv().is_ok_and(|event| event.is_none())
+    });
+    let _restarted = chat::agent_fixture::AgentFixture::restart_for_stage4_audit(
+        &roots.home,
+        &roots.desktop,
+        temporary,
+        &roots.gpui,
+    );
+    wait_for("fresh Hosts.Watch snapshot after owner restart", || {
+        updates
+            .try_recv()
+            .is_ok_and(|event| event.is_some_and(|event| event.snapshot))
+    });
+    drop(updates);
+    runtime.block_on(watch).unwrap();
+}
+
+fn audit_hosts_rebind(roots: &Roots, vault: &MemoryVault) {
+    use remote_shell::Connection;
+
+    phase("startup");
+    let startup = prepare(roots, vault);
+    let live = startup.stage4.clone();
+    let original = live.agent_session().unwrap();
+    let (mut cx, window) = mount(roots, startup);
+    phase("ordinary use");
+    let replacement = stage4_live::connect(
+        &roots.agent,
+        &roots.desktop,
+        &roots.gpui,
+        false,
+        &MemoryVault::default(),
+    )
+    .unwrap();
+    assert_ne!(
+        original.device_id,
+        replacement.agent_session().unwrap().device_id
+    );
+
+    let shell = window
+        .update(&mut cx, |root, _, _| {
+            root.view().clone().downcast::<Shell>().ok().unwrap()
+        })
+        .unwrap();
+    cx.update(|cx| {
+        shell.update(cx, |shell, cx| {
+            assert!(shell.has_fixture_host_health());
+            let original_client = shell.remote.client.clone();
+            shell.connect_remotes(cx);
+            assert!(std::sync::Arc::ptr_eq(
+                &original_client,
+                &shell.remote.client
+            ));
+            cx.set_global(replacement);
+            shell.connect_remotes(cx);
+            assert!(shell.has_fixture_host_health());
+            assert!(!std::sync::Arc::ptr_eq(
+                &original_client,
+                &shell.remote.client
+            ));
+
+            // The new watch's real empty snapshot removes this stale connection.
+            shell.remote.connections.insert(
+                "fixture-stale".into(),
+                Connection::Connected {
+                    capabilities: vec![],
+                },
+            );
+        });
+    });
+    wait_for("Hosts.Watch snapshot from the replacement device", || {
+        cx.run_until_parked();
+        cx.read(|cx| {
+            shell.read(cx).remote.connections.get("fixture-stale") == Some(&Connection::Unreachable)
+        })
+    });
+    wait_for("presentation before quit", || !live.presentation_pending());
+    phase("quit");
+    quit(cx);
 }
 
 fn repo_audit(

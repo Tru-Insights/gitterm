@@ -59,6 +59,10 @@ struct PhoneStartRecord {
 }
 
 impl Record {
+    fn has_live_uid(&self) -> bool {
+        !self.is_phone_terminal() && self.acp.as_ref().is_none_or(|acp| acp.is_open())
+    }
+
     fn legacy_allowed_tools_set() -> bool {
         // Older rows do not record whether they came from a saved tab.
         true
@@ -577,23 +581,36 @@ impl LocalHost {
     /// durable intents before restoring the registry.
     pub fn closed_session_uids(&self) -> Vec<String> {
         let records = self.records.lock().expect("registry poisoned");
-        let mut closed = self.closed.lock().expect("requested closes poisoned");
-        let mut next = closed.clone();
-        if prune_closed(&mut next, close_time()) {
-            match write_closed(&self.closed_path, &next) {
-                Ok(()) => *closed = next,
-                Err(error) => eprintln!("[agent] prune requested chat closes: {error}"),
-            }
+        let closed = self.closed.lock().expect("requested closes poisoned");
+        if closed.is_empty() {
+            return Vec::new();
         }
+        let now = close_time();
+        let live: std::collections::HashSet<_> = records
+            .values()
+            .filter(|record| record.has_live_uid())
+            .map(|record| record.start.session_uid.as_str())
+            .collect();
         closed
-            .keys()
-            .filter(|uid| {
-                !records.values().any(|r| {
-                    r.acp.is_none() && &r.start.session_uid == *uid && !r.is_phone_terminal()
-                })
+            .iter()
+            .filter(|(uid, at)| {
+                now.saturating_sub(**at) <= CLOSE_RETENTION_SECS && !live.contains(uid.as_str())
             })
-            .cloned()
+            .map(|(uid, _)| uid.clone())
             .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn uid_is_registered(&self, uid: &str) -> bool {
+        self.records
+            .lock()
+            .expect("registry poisoned")
+            .values()
+            .any(|record| {
+                record.acp.is_none()
+                    && !record.is_phone_terminal()
+                    && record.start.session_uid == uid
+            })
     }
 
     pub(super) fn browser_terminal_caller(&self, uid: &str) -> bool {
@@ -1939,12 +1956,6 @@ impl LocalHost {
     }
 
     fn emit(&self, message: task_host_event::Message) {
-        #[cfg(target_os = "macos")]
-        if let (Some(attention), task_host_event::Message::ChatClosed(chat)) =
-            (self.attention(), &message)
-        {
-            attention.close_chat(&chat.session_uid);
-        }
         if let task_host_event::Message::ChatState(state) = &message {
             self.task_chat_state(state.clone());
         }
@@ -2539,6 +2550,10 @@ impl ChatEventWatcher for LocalHost {
         }
         self.discard_task_progress(chat_id);
         drop(rows);
+        #[cfg(target_os = "macos")]
+        if let Some(attention) = self.attention() {
+            attention.close_chat(&record.start.session_uid);
+        }
         self.emit(task_host_event::Message::ChatClosed(
             super::protocol::v6::ChatClosed {
                 session_uid: record.start.session_uid.clone(),
@@ -3995,6 +4010,34 @@ mod tests {
                 "retain pre-close-patch stop semantics"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn close_snapshot_filters_expired_entries_without_persisting_until_a_close() {
+        let root = tempfile::tempdir().unwrap();
+        let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+        let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+        let mut closed = HashMap::from([
+            (
+                "fixture-expired".into(),
+                close_time() - CLOSE_RETENTION_SECS - 1,
+            ),
+            ("fixture-current".into(), close_time()),
+        ]);
+        write_closed(&host.closed_path, &closed).unwrap();
+        host.closed.lock().unwrap().clone_from(&closed);
+        let bytes = std::fs::read(&host.closed_path).unwrap();
+
+        assert_eq!(host.closed_session_uids(), ["fixture-current"]);
+        assert_eq!(std::fs::read(&host.closed_path).unwrap(), bytes);
+
+        assert!(host.record_tab_close("fixture-new").unwrap());
+        closed.remove("fixture-expired");
+        let saved: HashMap<String, u64> =
+            serde_json::from_slice(&std::fs::read(&host.closed_path).unwrap()).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved.get("fixture-current"), closed.get("fixture-current"));
+        assert!(saved.contains_key("fixture-new"));
     }
 
     #[tokio::test]

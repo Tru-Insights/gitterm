@@ -31,7 +31,7 @@ dirs = "5.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Already in the dependency tree; parse Codex trust without guessing TOML or shell syntax.
-toml = "=0.8.2"
+toml = "0.8"
 shell-words = "=1.1.1"
 # Parse existing LaunchAgent XML/binary plists during install; already in the tree.
 plist = "1.8"
@@ -70,11 +70,15 @@ objc2 = "0.5"
 security-framework = "3"
 
 [features]
+find-test-fixture = []
 default = ["stt"]
 stt = ["gitterm-core/stt"]
 excalidraw = ["gitterm-core/excalidraw"]
 
 [dev-dependencies]
+# Keep the root workspace on its reviewed Codex trust parser. As a dev
+# constraint, this does not override the GPUI workspace’s reviewed lock.
+toml = "=0.8.2"
 # Already in the tree through tonic-build; decodes the proto descriptor sets
 # in the Stage 4 additive-contract test.
 prost-types = "0.13"

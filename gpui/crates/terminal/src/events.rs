@@ -26,6 +26,7 @@ pub struct PendingEvents {
     pub bell: bool,
     pub exited: bool,
     pub error: Option<String>,
+    pub restored_startup: Option<gitterm_core::task_host::RestoredStartup>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,6 +62,8 @@ struct Shared {
     control: OnceLock<Arc<IoControl>>,
     state: Mutex<SessionState>,
     input_rejected: AtomicBool,
+    restoring: AtomicBool,
+    restore_notice: Mutex<Option<String>>,
     dirty: AtomicBool,
     notification_pending: AtomicBool,
     effects_dirty: AtomicBool,
@@ -112,7 +115,35 @@ impl EventProxy {
         let _ = self.0.control.set(control);
     }
     pub fn state(&self) -> SessionState {
-        self.0.state.lock().clone()
+        let state = self.0.state.lock().clone();
+        if state == SessionState::Running && self.0.restoring.load(Ordering::Acquire) {
+            SessionState::ReadOnly(self.0.restore_notice.lock().clone().unwrap_or_else(|| {
+                "Waiting for this Mac’s agent to restore the saved chat…".into()
+            }))
+        } else {
+            state
+        }
+    }
+    pub(crate) fn set_restoring(&self, restoring: bool) {
+        if self.0.restoring.swap(restoring, Ordering::AcqRel) != restoring {
+            self.mark_dirty();
+        }
+    }
+    pub(crate) fn set_restore_notice(&self, notice: Option<String>) {
+        let mut current = self.0.restore_notice.lock();
+        if *current != notice {
+            *current = notice;
+            drop(current);
+            self.mark_dirty();
+        }
+    }
+
+    pub(crate) fn report_restored_startup(
+        &self,
+        startup: gitterm_core::task_host::RestoredStartup,
+    ) {
+        self.queue_effect(|pending| pending.restored_startup = Some(startup));
+        self.mark_dirty();
     }
     pub fn set_state(&self, state: SessionState) {
         if self.transition_state(state) {
@@ -270,4 +301,16 @@ mod tests {
         assert!(pending.bell);
         assert!(!proxy.is_dirty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_restore_can_switch_back_to_running_without_an_exit_event() {
+    let proxy = EventProxy::default();
+    proxy.set_restoring(true);
+    assert!(matches!(proxy.state(), SessionState::ReadOnly(_)));
+    assert!(!proxy.take().exited);
+    proxy.set_restoring(false);
+    assert_eq!(proxy.state(), SessionState::Running);
+    assert!(!proxy.take().exited);
 }

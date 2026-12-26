@@ -58,6 +58,18 @@ pub(super) struct Worker {
     needs_input: bool,
 }
 
+impl Worker {
+    pub(super) fn mapped_workspace(&self) -> Option<&str> {
+        self.task.as_ref().map(|_| self.workspace.as_str())
+    }
+
+    pub(super) fn belongs_to(&self, workspace: Option<&str>, task: Option<&str>) -> bool {
+        self.mapped_workspace()
+            .is_some_and(|mapped| Some(mapped) == workspace)
+            && self.task.as_deref() == task
+    }
+}
+
 #[cfg(test)]
 impl Worker {
     pub(super) fn fixture(workspace: &str) -> Self {
@@ -123,11 +135,23 @@ impl AttentionHub {
             return;
         }
         let mut state = self.state.lock().unwrap();
+        if state.closed_catalog_chats.contains(session) {
+            return;
+        }
         let now = Time::now();
         state.expire(now);
         let front = parent_is_front(&state, session);
+        let between_workspaces = state.removed_catalog_chats.contains_key(session);
+        let existing = state.chats.get(session);
+        let update_workspace = existing.is_none()
+            || existing.is_some_and(|chat| chat.workspace != workspace)
+                && self
+                    .catalog()
+                    .is_ok_and(|catalog| catalog_session(&catalog, Some(workspace), session));
+        // An admitted runtime can produce its first event before its tab is
+        // committed. Reconciliation only fences tabs that actually left.
         let chat = state.chats.entry(session.into()).or_default();
-        if chat.workspace != workspace {
+        if update_workspace {
             chat.workspace = workspace.into();
         }
         if chat.title != title {
@@ -166,6 +190,9 @@ impl AttentionHub {
                 now,
             );
         }
+        if between_workspaces {
+            return;
+        }
         let row = chat.project();
         if self.set_row(
             &mut state,
@@ -177,14 +204,121 @@ impl AttentionHub {
         }
     }
 
-    pub(in crate::agentd) fn close_chat(&self, session: &str) {
+    pub(super) fn reconcile_catalog_chats(
+        &self,
+        old: &Snapshot,
+        new: &Snapshot,
+        changed: &HashSet<&str>,
+        now: Time,
+    ) {
+        fn sessions<'a>(catalog: &'a Snapshot, uid: &str) -> impl Iterator<Item = (&'a str, bool)> {
+            catalog
+                .workspace_row(uid)
+                .filter(|_| admitted(catalog, uid))
+                .and_then(|row| row["tabs"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|tab| {
+                    Some((
+                        tab["session_uid"].as_str()?,
+                        tab["tab_kind"].as_str() == Some("agent"),
+                    ))
+                })
+        }
+        let mut removed = Vec::new();
+        let mut added = HashMap::new();
+        for uid in changed {
+            let previous: HashMap<_, _> = sessions(old, uid).collect();
+            let next: HashMap<_, _> = sessions(new, uid).collect();
+            removed.extend(
+                previous
+                    .iter()
+                    .filter(|(session, _)| !next.contains_key(*session))
+                    .map(|(session, chat_tab)| (*uid, *session, *chat_tab)),
+            );
+            added.extend(
+                next.keys()
+                    .filter(|session| !previous.contains_key(*session))
+                    .map(|session| (*session, *uid)),
+            );
+        }
+        if removed.is_empty() && added.is_empty() {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
-        let now = Time::now();
-        if state.chats.remove(session).is_some()
-            && self.set_row(&mut state, TargetId::Session(session.into()), None, now)
-        {
+        let mut observed = false;
+        for (workspace, session, chat_tab) in removed {
+            if state.closed_catalog_chats.remove(session) {
+                continue;
+            }
+            if state
+                .chats
+                .get(session)
+                .is_some_and(|chat| chat.workspace != workspace)
+            {
+                continue;
+            }
+            let moves_now = added.contains_key(session);
+            // Separate device edits can move a live terminal between
+            // workspaces. An explicit stop or exit releases its state.
+            if chat_tab || moves_now || state.terminals.contains_key(session) {
+                state
+                    .removed_catalog_chats
+                    .insert(session.into(), workspace.into());
+            } else {
+                state.chats.remove(session);
+            }
+            if !moves_now {
+                observed |= self.set_row(&mut state, TargetId::Session(session.into()), None, now);
+            }
+        }
+        for (session, workspace) in added {
+            if state.removed_catalog_chats.remove(session).is_none() {
+                continue;
+            }
+            let chat = state.chats.get_mut(session).map(|chat| {
+                chat.workspace = workspace.into();
+                chat.project()
+            });
+            let terminal = state.terminals.get_mut(session).map(|terminal| {
+                terminal.workspace = workspace.into();
+                terminal.clone()
+            });
+            if let Some(row) = terminal.or(chat) {
+                observed |= self.set_row(
+                    &mut state,
+                    TargetId::Session(session.into()),
+                    Some(row),
+                    now,
+                );
+            }
+        }
+        if observed {
             self.observe(&mut state, now);
         }
+    }
+
+    pub(in crate::agentd) fn close_chat(&self, session: &str) {
+        let mut state = self.state.lock().unwrap();
+        if self
+            .local_host
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|host| host.uid_is_registered(session))
+        {
+            return;
+        }
+        let removed = state.removed_catalog_chats.remove(session).is_some();
+        let tracked = state.chats.remove(session).is_some();
+        // The runtime close can reach us before the catalog subscriber.
+        if tracked && !removed {
+            state.closed_catalog_chats.insert(session.into());
+        }
+        let now = Time::now();
+        if tracked && self.set_row(&mut state, TargetId::Session(session.into()), None, now) {
+            self.observe(&mut state, now);
+        }
+        self.publish_close(&mut state, session, now);
     }
 
     pub(super) fn visit(
@@ -211,6 +345,11 @@ impl AttentionHub {
             .rows
             .get(&target)
             .is_some_and(|row| admitted(&catalog, &row.workspace))
+            || state
+                .workers
+                .get(session)
+                .and_then(Worker::mapped_workspace)
+                .is_some_and(|workspace| admitted(&catalog, workspace))
             || workspace_for_session(&catalog, session).is_some();
         if !allowed {
             return Err(Status::permission_denied(
@@ -251,9 +390,10 @@ impl AttentionHub {
         let now = Time::now();
         let id = TargetId::Session(session.into());
         if let Some(workspace) = workspace {
+            let before = state.terminals.get(session);
             let row = terminal_projection(
-                state.rows.get(&id),
-                workspace,
+                before,
+                before.map_or(workspace, |row| &row.workspace),
                 None,
                 fallback,
                 title.as_deref(),
@@ -261,6 +401,10 @@ impl AttentionHub {
                 false,
                 now,
             );
+            state.terminals.insert(session.into(), row.clone());
+            if state.removed_catalog_chats.contains_key(session) {
+                return;
+            }
             if self.set_row(&mut state, id, Some(row), now) {
                 self.observe(&mut state, now);
             }
@@ -284,6 +428,10 @@ impl AttentionHub {
                 worker.terminal = None;
                 worker.title_observed = false;
             }
+        } else if state.terminals.remove(session).is_some()
+            && state.removed_catalog_chats.remove(session).is_some()
+        {
+            state.chats.remove(session);
         }
         if self.set_row(&mut state, TargetId::Session(session.into()), None, now) {
             self.observe(&mut state, now);
@@ -370,7 +518,7 @@ impl AttentionHub {
             }
             status.clone_from(&row.status);
             let session = &row.parent.session_uid;
-            if baseline {
+            if baseline || state.closed_catalog_chats.contains(session) {
                 continue;
             }
             let reason = match row.status {
@@ -381,7 +529,10 @@ impl AttentionHub {
                 DelegationStatus::Failed { .. } => AttentionReason::DelegationFailed(row.kind),
                 _ => continue,
             };
-            let front = parent_is_front(&state, session);
+            let move_source = state.removed_catalog_chats.get(session);
+            let moving = move_source.is_some();
+            let move_source = move_source.cloned();
+            let front = !moving && parent_is_front(&state, session);
             let notify_only = reason.label() == WORKER_BLOCKED && front;
             let chat = match state.chats.entry(session.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -389,7 +540,10 @@ impl AttentionHub {
                     if front && !notify_only {
                         continue;
                     }
-                    let Some(workspace) = workspace_for_session(&catalog, session) else {
+                    let Some(workspace) = move_source
+                        .as_deref()
+                        .or_else(|| workspace_for_session(&catalog, session))
+                    else {
                         continue;
                     };
                     entry.insert(Chat {
@@ -399,7 +553,7 @@ impl AttentionHub {
                     })
                 }
             };
-            if admitted(&catalog, &chat.workspace) {
+            if moving || admitted(&catalog, &chat.workspace) {
                 if front {
                     // A front viewer consumes the shared marker. Background
                     // viewers still need their own worker-blocked edge.
@@ -409,6 +563,9 @@ impl AttentionHub {
                     chat.blocked_in_front = notify_only;
                 } else {
                     chat.set_reason(Some(reason), now);
+                }
+                if moving {
+                    continue;
                 }
                 let row = chat.project();
                 changed |= self.set_row(
@@ -678,10 +835,17 @@ impl AttentionHub {
         &self,
         catalog: Arc<Snapshot>,
         chats: Vec<pb::ClaudeChatInfo>,
+        closed: HashSet<String>,
         workers: impl Iterator<Item = (String, pb::WorkerSummary)>,
     ) {
         let now = Time::now();
         let mut state = self.state.lock().unwrap();
+        let previous_closes = std::mem::replace(&mut state.legacy_closes, closed);
+        let new_closes: Vec<_> = state
+            .legacy_closes
+            .difference(&previous_closes)
+            .cloned()
+            .collect();
         let mut next = HashMap::new();
         let names: HashMap<_, _> = catalog
             .row_positions
@@ -763,6 +927,9 @@ impl AttentionHub {
         }
         if changed {
             self.observe(&mut state, now);
+        }
+        for uid in new_closes {
+            self.publish_close(&mut state, &uid, now);
         }
     }
 }

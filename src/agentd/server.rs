@@ -109,6 +109,11 @@ pub struct GitTermAgentService {
     stage4: Option<Arc<super::stage4::rpc::Stage4Services>>,
     #[cfg(target_os = "macos")]
     ranking: Option<Arc<super::find_service::ranking::Ranking>>,
+    #[cfg(target_os = "macos")]
+    find_tails: Arc<super::find_service::overview::Tails>,
+    usage_reports: Arc<super::usage_report::Reports>,
+    #[cfg(all(any(test, feature = "find-test-fixture"), target_os = "macos"))]
+    transcript_fixture_home: Option<PathBuf>,
     task_status: Arc<RwLock<TaskHostStatus>>,
     preview_session: Option<PreviewSession>,
     /// Local desktop identity (TRU-150), served on the local-owner listener.
@@ -156,6 +161,7 @@ impl GitTermAgentService {
     fn install_attention(&self, writer: super::workspace_catalog::CatalogWriter) {
         self.attention.install_catalog(writer);
         if let Some((local, _)) = &self.local {
+            self.attention.install_close_source(local);
             local.install_attention(self.attention.clone());
         }
         self.sessions.install_attention(self.attention.clone());
@@ -181,6 +187,12 @@ impl GitTermAgentService {
         self.ranking.clone()
     }
 
+    #[cfg(all(feature = "find-test-fixture", target_os = "macos"))]
+    pub(super) fn with_transcript_fixture_home(mut self, home: PathBuf) -> Self {
+        self.transcript_fixture_home = Some(home);
+        self
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn with_find_fixture(mut self, source: &Path, root: &Path, home: PathBuf) -> Self {
         let local = &self.local.as_ref().unwrap().0;
@@ -188,15 +200,27 @@ impl GitTermAgentService {
         self.ranking = Some(Arc::new(super::find_service::ranking::Ranking::open(
             self.stage4.as_ref().unwrap().host.clone(),
         )));
+        self.transcript_fixture_home = Some(home.clone());
         self.task_status.write().unwrap().owner = Some(
             super::task_host::AgentTaskHost::start_find_fixture(source, root, home, local).unwrap(),
         );
         self
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_find_chats(mut self, chats: Arc<ClaudeChatRegistry>) -> Self {
+        self.claude_chats = chats;
+        self
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn find_chats(&self) -> Arc<ClaudeChatRegistry> {
         self.claude_chats.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn find_tails(&self) -> Arc<super::find_service::overview::Tails> {
+        self.find_tails.clone()
     }
 
     fn ranking_readiness(
@@ -262,6 +286,11 @@ impl GitTermAgentService {
             stage4: None,
             #[cfg(target_os = "macos")]
             ranking: None,
+            #[cfg(target_os = "macos")]
+            find_tails: Arc::default(),
+            usage_reports: Arc::default(),
+            #[cfg(all(any(test, feature = "find-test-fixture"), target_os = "macos"))]
+            transcript_fixture_home: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,
@@ -967,6 +996,21 @@ impl GitTermAgentService {
         })
     }
 
+    fn transcript_home(&self) -> Option<PathBuf> {
+        #[cfg(all(any(test, feature = "find-test-fixture"), target_os = "macos"))]
+        if let Some(home) = &self.transcript_fixture_home {
+            return Some(home.clone());
+        }
+        dirs::home_dir()
+    }
+
+    pub(super) fn closed_chat_sessions(&self) -> Vec<String> {
+        self.local
+            .as_ref()
+            .map(|(host, _)| host.closed_session_uids())
+            .unwrap_or_default()
+    }
+
     /// The agent's running Claude chats, shared with the phone server.
     pub fn claude_chats(&self) -> Arc<ClaudeChatRegistry> {
         self.claude_chats.clone()
@@ -1223,6 +1267,40 @@ impl GitTermAgent for GitTermAgentService {
             .await
             .map(Response::new)
             .map_err(|error| Status::internal(format!("Encode plan limits: {error}")))
+    }
+
+    async fn get_usage_report(
+        &self,
+        request: Request<super::protocol::v6::GetUsageReportRequest>,
+    ) -> Result<Response<super::protocol::v6::GetUsageReportResponse>, Status> {
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "GetUsageReport requires local owner",
+            ));
+        }
+        let window = gitterm_core::usage::UsageWindow::ALL
+            .into_iter()
+            .find(|window| window.days() == request.get_ref().window_days)
+            .ok_or_else(|| Status::invalid_argument("Usage window must be 7, 30 or 90 days"))?;
+        let root = self.workspace_config_root()?.to_owned();
+        let home = self
+            .transcript_home()
+            .ok_or_else(|| Status::unavailable("Usage home unavailable"))?;
+        #[cfg(target_os = "macos")]
+        let usage = self
+            .stage4()
+            .and_then(|services| services.host.host_settings())
+            .map(|store| store.snapshot().settings.usage.clone());
+        #[cfg(not(target_os = "macos"))]
+        let usage = None;
+        let report_json = self
+            .usage_reports
+            .report(window, root, home, usage)
+            .await
+            .map_err(Status::internal)?;
+        Ok(Response::new(super::protocol::v6::GetUsageReportResponse {
+            report_json: report_json.to_string(),
+        }))
     }
 
     async fn list_chat_facts(
@@ -1492,10 +1570,12 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         if self.local.is_some() && self.preview_session.is_none() && owns_tasks {
             capabilities.push(super::find_service::CAPABILITY.into());
+            capabilities.push(gitterm_core::remote::find::EXACT_CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
         if self.attention_service(!local_owner).is_some() {
             capabilities.push(super::attention_service::CAPABILITY.into());
+            capabilities.push(super::attention_service::CLOSE_CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
         if owns_tasks && self.catalog.is_some() && self.preview_session.is_none() {
@@ -1878,9 +1958,11 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         _request: Request<ListChatsRequest>,
     ) -> Result<Response<ListChatsResponse>, Status> {
-        let home =
-            dirs::home_dir().ok_or_else(|| Status::internal("agent home directory unavailable"))?;
-        list_chats_under(home).await
+        Err(Status::with_details(
+            tonic::Code::FailedPrecondition,
+            "Update GitTerm to search this host's chats",
+            b"update_required".as_slice().into(),
+        ))
     }
 
     async fn chat_preview(
@@ -1892,22 +1974,29 @@ impl GitTermAgent for GitTermAgentService {
             Status::invalid_argument(format!("unknown chat backend {:?}", request.backend))
         })?;
         let path = PathBuf::from(&request.path);
-        let canonical = path
-            .canonicalize()
-            .map_err(|err| Status::not_found(format!("transcript {}: {err}", path.display())))?;
-        // Transcripts only ever live under the agent user's home; refuse
-        // anything else so this RPC can't become an arbitrary file reader.
-        let home =
-            dirs::home_dir().ok_or_else(|| Status::internal("agent home directory unavailable"))?;
-        if !canonical.starts_with(&home) {
-            return Err(Status::permission_denied(
-                "transcript path must be under the agent home directory",
-            ));
-        }
-        let preview =
-            tokio::task::spawn_blocking(move || crate::chats::load_preview(&canonical, backend))
-                .await
-                .map_err(|err| Status::internal(format!("chat preview task failed: {err}")))?;
+        let home = self
+            .transcript_home()
+            .ok_or_else(|| Status::internal("agent home directory unavailable"))?;
+        let preview = tokio::task::spawn_blocking(move || {
+            let canonical = path.canonicalize().map_err(|err| {
+                Box::new(Status::not_found(format!(
+                    "transcript {}: {err}",
+                    path.display()
+                )))
+            })?;
+            let home = home
+                .canonicalize()
+                .map_err(|err| Box::new(Status::internal(format!("resolve agent home: {err}"))))?;
+            if !canonical.starts_with(&home) {
+                return Err(Box::new(Status::permission_denied(
+                    "transcript path must be under the agent home directory",
+                )));
+            }
+            Ok(crate::chats::load_preview(&canonical, backend))
+        })
+        .await
+        .map_err(|err| Status::internal(format!("chat preview task failed: {err}")))?
+        .map_err(|err| *err)?;
         Ok(Response::new(ChatPreviewResponse {
             messages: preview
                 .messages
@@ -2462,11 +2551,7 @@ impl GitTermAgent for GitTermAgentService {
             .into_iter()
             .map(proto_claude_chat)
             .collect::<Vec<_>>();
-        let closed_session_uids = self
-            .local
-            .as_ref()
-            .map(|(host, _)| host.closed_session_uids())
-            .unwrap_or_default();
+        let closed_session_uids = self.closed_chat_sessions();
         // Shutdown may still be reaping the process after registry removal.
         let chats = chats
             .into_iter()
@@ -2588,11 +2673,45 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ClaudeChatHistoryRequest>,
     ) -> Result<Response<ClaudeChatHistoryResponse>, Status> {
+        let claude_config = self
+            .is_local(&request)
+            .then(|| std::env::var_os("CLAUDE_CONFIG_DIR"))
+            .flatten();
         let session_id = request.into_inner().session_id;
         validate_claude_session_id(&session_id)?;
-        let timeline_json = tokio::task::spawn_blocking(move || claude_history_json(&session_id))
-            .await
-            .map_err(|err| Status::internal(format!("chat history task failed: {err}")))??;
+        let home = self
+            .transcript_home()
+            .ok_or_else(|| Status::internal("agent home directory unavailable"))?;
+        #[cfg(target_os = "macos")]
+        let source = self
+            .task_host()
+            .and_then(|host| host.find_source())
+            .map(|(source, _)| source);
+        #[cfg(not(target_os = "macos"))]
+        let source: Option<Arc<gitterm_core::find::publication::Publication>> = None;
+        let timeline_json = tokio::task::spawn_blocking(move || {
+            let indexed = source.and_then(|source| {
+                source
+                    .snapshot()
+                    .by_id(&format!("claude:{session_id}"))
+                    .map(|entry| entry.path.clone())
+            });
+            let projects = match claude_config {
+                Some(path) => {
+                    let root = PathBuf::from(path);
+                    if !root.is_absolute() {
+                        return Err(Status::failed_precondition(
+                            "Claude provider directory must be absolute",
+                        ));
+                    }
+                    return claude_history_json(&session_id, &root.join("projects"), None);
+                }
+                None => home.join(".claude/projects"),
+            };
+            claude_history_json(&session_id, &projects, indexed)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("chat history task failed: {err}")))??;
         Ok(Response::new(ClaudeChatHistoryResponse { timeline_json }))
     }
 }
@@ -2600,10 +2719,17 @@ impl GitTermAgent for GitTermAgentService {
 /// A Claude session's timeline as JSON, read from its transcript on this
 /// machine. Blocking.
 #[allow(clippy::result_large_err)]
-fn claude_history_json(session_id: &str) -> Result<String, Status> {
-    let path = crate::chats::claude_session_path(session_id).ok_or_else(|| {
-        Status::not_found(format!("no transcript for Claude session {session_id}"))
-    })?;
+fn claude_history_json(
+    session_id: &str,
+    projects: &Path,
+    indexed: Option<PathBuf>,
+) -> Result<String, Status> {
+    let path = indexed
+        .filter(|path| path.is_file())
+        .or_else(|| crate::chats::claude_session_path_under(projects, session_id))
+        .ok_or_else(|| {
+            Status::not_found(format!("no transcript for Claude session {session_id}"))
+        })?;
     let entries = crate::harness::transcript::load_claude_history(&path).map_err(|err| {
         Status::internal(format!(
             "could not read transcript {}: {err}",
@@ -3063,22 +3189,6 @@ fn proto_claude_chat(info: ChatInfo) -> ClaudeChatInfo {
         workspace: info.workspace,
         session_uid: info.session_uid,
     }
-}
-
-// Keep tonic's required error type at the RPC boundary.
-#[allow(clippy::result_large_err)]
-pub(super) async fn list_chats_under(home: PathBuf) -> Result<Response<ListChatsResponse>, Status> {
-    let entries = tokio::task::spawn_blocking(move || {
-        gitterm_core::find::shared_local_index(&home)
-            .refresh()
-            .map(|snapshot| snapshot.entries.as_ref().clone())
-            .map_err(|error| format!("Refresh local chat index under {}: {error}", home.display()))
-    })
-    .await
-    .map_err(|err| Status::internal(format!("chat index task failed: {err}")))?
-    .map_err(Status::internal)?;
-    let chats = entries.into_iter().map(chat_entry_to_proto).collect();
-    Ok(Response::new(ListChatsResponse { chats }))
 }
 
 pub(super) fn chat_entry_to_proto(entry: crate::chats::ChatIndexEntry) -> ChatEntry {
@@ -3960,13 +4070,34 @@ async fn task_shutdown_signal() -> Result<(), String> {
     }
 }
 
-#[allow(clippy::result_large_err)] // Tonic interceptors return Status by value.
-pub(super) async fn serve_address(
+async fn serve_address(
     service: GitTermAgentService,
     expected: Arc<String>,
     own: Arc<String>,
     address: SocketAddr,
 ) -> Result<(), tonic::transport::Error> {
+    bearer_router(service, expected, own).serve(address).await
+}
+
+/// The bearer listener on a port the test already holds, so nothing else can take it first.
+#[cfg(test)]
+pub(super) async fn serve_bound(
+    service: GitTermAgentService,
+    expected: Arc<String>,
+    own: Arc<String>,
+    listener: tokio::net::TcpListener,
+) -> Result<(), tonic::transport::Error> {
+    bearer_router(service, expected, own)
+        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+        .await
+}
+
+#[allow(clippy::result_large_err)] // Tonic interceptors return Status by value.
+fn bearer_router(
+    service: GitTermAgentService,
+    expected: Arc<String>,
+    own: Arc<String>,
+) -> tonic::transport::server::Router {
     #[cfg(target_os = "macos")]
     let catalog = service
         .catalog
@@ -4061,7 +4192,7 @@ pub(super) async fn serve_address(
             bearer,
         )
     }));
-    router.serve(address).await
+    router
 }
 
 fn has_workspace_capability(metadata: &MetadataMap) -> bool {
@@ -4355,30 +4486,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_chats_returns_status_for_failed_or_stopped_index_instead_of_empty_success() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        std::fs::create_dir_all(home.join(".claude")).unwrap();
-        let projects = home.join(".claude/projects");
-        std::fs::write(&projects, "not a directory").unwrap();
-        let status = list_chats_under(home.clone()).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::Internal);
-        assert!(status.message().contains("Refresh local chat index under"));
-        assert!(status.message().contains(projects.to_str().unwrap()));
-        std::fs::remove_file(&projects).unwrap();
-        std::fs::create_dir(&projects).unwrap();
-        assert!(list_chats_under(home.clone())
+    async fn list_chats_retired_update_required() {
+        let service = GitTermAgentService::new("Fixture".into());
+        let status = service
+            .list_chats(Request::new(ListChatsRequest {}))
             .await
-            .unwrap()
-            .into_inner()
-            .chats
-            .is_empty());
-        gitterm_core::find::shared_local_index(&home)
-            .stop()
-            .unwrap();
-        let status = list_chats_under(home).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::Internal);
-        assert!(status.message().contains("owner stopped"));
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "Update GitTerm to search this host's chats"
+        );
+        assert_eq!(status.details(), b"update_required");
     }
 
     #[tokio::test]
@@ -5140,6 +5259,11 @@ mod tests {
             stage4: None,
             #[cfg(target_os = "macos")]
             ranking: None,
+            #[cfg(target_os = "macos")]
+            find_tails: Arc::default(),
+            usage_reports: Arc::default(),
+            #[cfg(all(any(test, feature = "find-test-fixture"), target_os = "macos"))]
+            transcript_fixture_home: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,
@@ -5302,6 +5426,7 @@ mod tests {
                 snapshot.revision,
                 Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
                     work_park_claim: None,
+                    claims_new_chats: None,
                     workspaces,
                     closed: vec![],
                     order: None,
@@ -5347,6 +5472,205 @@ mod tests {
         start["gitterm_tools"] = true.into();
         start["persist"] = true.into();
         start
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn live_chat_before_catalog_tab_has_attention_without_adoption_metadata() {
+        use super::super::protocol::v6::{
+            attention_server::Attention, attention_watch_event::Event,
+            workspace_catalog_server::WorkspaceCatalog, AttentionWatchRequest,
+            CatalogDesktopTabsRequest, SessionAttentionReason,
+        };
+        use futures_util::StreamExt;
+
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, spawned, server, service) =
+            fake_chat_agent_and_service(Some(root.path())).await;
+        let catalog = service.catalog.as_ref().unwrap();
+        service.install_attention(catalog.writer());
+        let uid = uuid::Uuid::new_v4().to_string();
+        let start = registered_open(root.path().to_str().unwrap(), &uid);
+        let workspace = start["workspace_uid"].as_str().unwrap();
+        let mut request = Request::new(AttentionWatchRequest {
+            viewer_id: "fixture-hidden-desktop".into(),
+            ..Default::default()
+        });
+        request.metadata_mut().insert(
+            gitterm_core::remote::metadata::STAGE7_CAPABILITY,
+            "v1".parse().unwrap(),
+        );
+        let mut attention = service
+            .attention_service(true)
+            .unwrap()
+            .watch(request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            attention.next().await.unwrap().unwrap().event,
+            Some(Event::Snapshot(snapshot)) if snapshot.sessions.is_empty()
+        ));
+        let (_commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("fixture-shared"),
+        )
+        .await
+        .unwrap();
+        let id = next_message(&mut stream).await.opened.unwrap().chat_id;
+        let events = spawned.lock().unwrap()[0].0.clone();
+        events.send(chat_ready("fixture-conversation")).unwrap();
+        events
+            .send(HarnessEvent::RuntimeRequest {
+                request_id: "fixture-question".into(),
+                tool_use_id: "fixture-question".into(),
+                kind: gitterm_core::chat::types::RuntimeRequestKind::Question {
+                    questions: serde_json::json!([]),
+                },
+            })
+            .unwrap();
+        let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match attention.next().await.unwrap().unwrap().event {
+                    Some(Event::Session(row))
+                        if row.reason() == SessionAttentionReason::HumanInputRequired =>
+                    {
+                        break row
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("Attention did not see the admitted live session");
+        assert_eq!(row.session_uid, uid);
+        assert_eq!(row.workspace_uid, workspace);
+
+        let mut request = catalog_capable(CatalogDesktopTabsRequest {
+            workspace_uids: vec![workspace.into()],
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer fixture-shared".parse().unwrap());
+        let tabs = catalog
+            .list_desktop_tabs(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let tabs: Vec<gitterm_core::remote::catalog::DesktopTabs> =
+            serde_json::from_slice(&tabs.rows_json).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].tabs.is_empty());
+
+        let chats = client
+            .list_claude_chats(ListClaudeChatsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let [chat] = chats.chats.as_slice() else {
+            panic!("expected one live Claude chat");
+        };
+        assert_eq!(chat.session_uid, uid);
+        assert_eq!(chat.chat_id, id);
+        assert_eq!(chat.workspace, "Example");
+        assert_eq!(
+            chat.state(),
+            super::super::protocol::v6::ClaudeChatState::AwaitingInput
+        );
+        assert!(!chat.cwd.is_empty());
+        server.abort();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn explicit_attention_close_is_replayed_or_in_the_snapshot_without_a_row() {
+        use super::super::protocol::v6::{
+            attention_server::Attention, attention_watch_event::Event, AttentionCursor,
+            AttentionWatchRequest,
+        };
+        use futures_util::StreamExt;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, _, server, service) =
+            fake_chat_agent_and_service(Some(root.path())).await;
+        service.install_attention(service.catalog.as_ref().unwrap().writer());
+        let attention = service.attention_service(true).unwrap();
+        let request = |from: Option<AttentionCursor>| {
+            let mut request = Request::new(AttentionWatchRequest {
+                viewer_id: "fixture-close-viewer".into(),
+                from,
+                ..Default::default()
+            });
+            request.metadata_mut().insert(
+                gitterm_core::remote::metadata::STAGE7_CAPABILITY,
+                "v1".parse().unwrap(),
+            );
+            request
+        };
+        let mut watch = attention.watch(request(None)).await.unwrap().into_inner();
+        let first = watch.next().await.unwrap().unwrap();
+        assert!(matches!(first.event, Some(Event::Snapshot(snapshot))
+            if snapshot.closed_session_uids.is_empty() && snapshot.sessions.is_empty()));
+        drop(watch);
+
+        let uid = uuid::Uuid::new_v4().to_string();
+        let start = registered_open(root.path().to_str().unwrap(), &uid);
+        let (commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("fixture-shared"),
+        )
+        .await
+        .unwrap();
+        let _ = next_message(&mut stream).await.opened.unwrap();
+        commands
+            .send(claude_command(HarnessCommand::CloseTab))
+            .unwrap();
+
+        // The commit must reach ListClaudeChats before it reaches Attention.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let chats = client
+                    .list_claude_chats(ListClaudeChatsRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner();
+                if chats.closed_session_uids.contains(&uid) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut resumed = attention
+            .watch(request(first.cursor.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        let snapshot = resumed.next().await.unwrap().unwrap();
+        assert!(matches!(snapshot.event, Some(Event::Snapshot(snapshot))
+            if !snapshot.reset && snapshot.closed_session_uids == [uid.clone()] && snapshot.sessions.is_empty()));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), resumed.next()).await.unwrap().unwrap().unwrap().event,
+            Some(Event::ClosedSessionUid(closed)) if closed == uid
+        ));
+        drop(resumed);
+        let mut old = first.cursor.unwrap();
+        old.agent_epoch = "fixture-prior-epoch".into();
+        let mut reset = attention
+            .watch(request(Some(old)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(reset.next().await.unwrap().unwrap().event,
+            Some(Event::Snapshot(snapshot)) if snapshot.reset && snapshot.closed_session_uids == [uid]));
+        server.abort();
     }
 
     #[tokio::test]

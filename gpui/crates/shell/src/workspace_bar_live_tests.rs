@@ -65,12 +65,6 @@ impl RemoteClient for BarRemote {
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing {
         self.0.list_dir(remote, dir)
     }
-    fn list_chats(
-        &self,
-        remote: &RemoteAgentConfig,
-    ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-        self.0.list_chats(remote)
-    }
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
         crate::remote_client::AgentClient::default().list_sessions(host)
     }
@@ -218,7 +212,7 @@ fn workspace_bar_live_hide_show_saves_iced_collapsed_group(cx: &mut TestAppConte
         shell.read_with(cx, |shell, cx| {
             let input = shell.bar_input(cx);
             assert_eq!(input.repos_on_bar, checked);
-            assert_eq!(input.workspace_actions(true)[3].0, expected_label);
+            assert_eq!(input.workspace_actions(true)[4].0, expected_label);
         });
         menu_action(&shell, &expected_label, cx);
         let mut expected = before.clone();

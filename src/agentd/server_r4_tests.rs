@@ -162,6 +162,11 @@ for line in sys.stdin:
         stage4: None,
         #[cfg(target_os = "macos")]
         ranking: None,
+        #[cfg(target_os = "macos")]
+        find_tails: Arc::default(),
+        usage_reports: Arc::default(),
+        #[cfg(target_os = "macos")]
+        transcript_fixture_home: None,
         task_status: Arc::default(),
         preview_session: None,
         desktop: None,

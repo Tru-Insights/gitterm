@@ -91,6 +91,29 @@ struct TerminalTitleSource {
     session: String,
     workspace: Option<String>,
     fallback: String,
+    closed: Mutex<bool>,
+}
+
+#[cfg(target_os = "macos")]
+impl TerminalTitleSource {
+    fn title(&self, title: Option<String>) {
+        let closed = self.closed.lock().expect("terminal title source poisoned");
+        if !*closed {
+            self.hub.terminal_title(
+                &self.session,
+                self.workspace.as_deref(),
+                &self.fallback,
+                title,
+            );
+        }
+    }
+
+    fn close(&self, worker: bool) {
+        let mut closed = self.closed.lock().expect("terminal title source poisoned");
+        if !std::mem::replace(&mut *closed, true) {
+            self.hub.terminal_closed(&self.session, worker);
+        }
+    }
 }
 
 impl TerminalTitleListener {
@@ -123,12 +146,7 @@ impl TerminalTitleListener {
         }
         #[cfg(target_os = "macos")]
         if let Some(source) = attention {
-            source.hub.terminal_title(
-                &source.session,
-                source.workspace.as_deref(),
-                &source.fallback,
-                title,
-            );
+            source.title(title);
         }
     }
 }
@@ -236,6 +254,7 @@ pub(super) fn attention_bench_parser(
             session: "fixture-terminal".into(),
             workspace: Some("fixture-workspace".into()),
             fallback: "Fixture".into(),
+            closed: Mutex::default(),
         })
     });
     let output = OutputBuffer::with_title(TerminalTitleListener::new(source));
@@ -268,6 +287,7 @@ pub(super) fn test_attention_parsers(
         session: WORKER.into(),
         workspace: None,
         fallback: "Fixture".into(),
+        closed: Mutex::default(),
     });
     let mut worker = Term::new(
         Config::default(),
@@ -959,6 +979,7 @@ impl SessionManager {
                     session: launch.session_id.clone(),
                     workspace: None,
                     fallback: String::new(),
+                    closed: Mutex::default(),
                 }))
             } else if _catalog_workspace {
                 Some(Arc::new(TerminalTitleSource {
@@ -974,6 +995,7 @@ impl SessionManager {
                         .and_then(|name| name.to_str())
                         .unwrap_or("Terminal")
                         .into(),
+                    closed: Mutex::default(),
                 }))
             } else {
                 None
@@ -1284,6 +1306,11 @@ impl SessionManager {
         }
 
         let signalled = handle.stop()?;
+        #[cfg(target_os = "macos")]
+        if let Some(source) = &handle.title_source {
+            // Fence the old source before another start can claim this UID.
+            source.close(false);
+        }
         sessions.remove(session_id);
         Ok(signalled)
     }
@@ -1454,9 +1481,7 @@ impl SessionHandle {
         self.output.finish(code);
         #[cfg(target_os = "macos")]
         if let Some(source) = &self.title_source {
-            source
-                .hub
-                .terminal_closed(&source.session, self.worker.is_some());
+            source.close(self.worker.is_some());
         }
         #[cfg(target_os = "macos")]
         if let Some((catalog, runtime)) = self.workspace_catalog.as_ref().zip(self.runtime.as_ref())
@@ -1597,8 +1622,12 @@ impl SessionHandle {
 fn register_pty_reader(fd: i32) -> io::Result<PtyReader> {
     // The session's master is owned by the caller until we finish duplicating it.
     let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
-    tokio::io::unix::AsyncFd::with_interest(File::from(owned), tokio::io::Interest::READABLE)
-        .map(PtyReader::Ready)
+    // The fixture also builds against GPUI's newer Tokio. This file owns
+    // the duplicate exclusively, and the agent's Tokio has no register API.
+    #[allow(deprecated)]
+    let reader =
+        tokio::io::unix::AsyncFd::with_interest(File::from(owned), tokio::io::Interest::READABLE);
+    reader.map(PtyReader::Ready)
 }
 
 #[cfg(unix)]

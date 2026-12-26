@@ -38,7 +38,7 @@ impl Desktop {
                     {
                         "name": "Fixture", "abbrev": "F", "dir": dir, "color": "blue",
                         "workspace_uid": WS,
-                        "tabs": [{"dir": dir, "session_uid": SESSION, "task_id": "fixture-task"}],
+                        "tabs": [{"dir": dir, "session_uid": SESSION, "tab_kind": "agent", "task_id": "fixture-task"}],
                     },
                     {
                         "name": "Foreign", "abbrev": "X", "dir": dir, "color": "blue",
@@ -142,16 +142,15 @@ impl Desktop {
     }
 
     async fn shared(&self) -> (String, Channel, Running) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
         let service = self.service.clone();
         let server = tokio::spawn(async move {
-            crate::agentd::server::serve_address(
+            crate::agentd::server::serve_bound(
                 service,
                 Arc::new(SHARED.into()),
                 Arc::new(OWNER.into()),
-                address,
+                listener,
             )
             .await
             .unwrap();
@@ -702,7 +701,7 @@ async fn attention_authorization_table() {
                             pb::AttentionSetFrontRequest {
                                 request_id: format!("{name}-unscoped"),
                                 viewer_id: name.into(),
-                                task_id: Some("unknown-task".into()),
+                                session_uid: Some("foreign".into()),
                                 ..Default::default()
                             },
                             device
@@ -1287,6 +1286,25 @@ async fn replacement_aborts_old_watch_and_keeps_its_notifier() {
     assert_eq!(ended.code(), Code::Aborted);
     assert_eq!(ended.message(), "viewer replaced");
 
+    app.chat_event(input_request("fixture-launch-input"));
+    let launch_frame = replacement.message().await.unwrap().unwrap();
+    assert!(matches!(launch_frame.event, Some(Event::Session(_))));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), replacement.message())
+            .await
+            .is_err()
+    );
+    app.hub
+        .state
+        .lock()
+        .unwrap()
+        .viewers
+        .get_mut(&key(VIEWER))
+        .unwrap()
+        .quiet_until = Instant::now();
+    app.chat_event(HarnessEvent::RuntimeRequestResolved {
+        request_id: "fixture-launch-input".into(),
+    });
     app.chat_event(input_request("fixture-input"));
     let notice = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -1302,7 +1320,7 @@ async fn replacement_aborts_old_watch_and_keeps_its_notifier() {
 }
 
 #[tokio::test]
-async fn scope_reset_discards_replay_but_keeps_notifier_timing() {
+async fn scope_reset_keeps_notices_raised_after_reset_and_preserves_notifier_timing() {
     let app = Desktop::new().await;
     let old = app.hub.catalog().unwrap();
     let mut new = (*old).clone();
@@ -1313,10 +1331,21 @@ async fn scope_reset_discards_replay_but_keeps_notifier_timing() {
 
     app.hub.reset_scope(Some(&old), Some(&new), app.at(6));
     let mut old_end = viewer.ended;
-    assert!(matches!(old_end.try_recv(), Ok(WatchEnd::Detached)));
-    let mut resumed = app.watch(VIEWER, true, cursor, 7);
-    assert!(snapshot(&resumed.initial[0]).reset);
-    assert_eq!(resumed.initial.len(), 1);
+    assert!(matches!(old_end.try_recv(), Ok(WatchEnd::ScopeChanged)));
+    app.row("scope-gap", Some(INPUT_REQUIRED), 7);
+    let mut resumed = app.watch(VIEWER, true, cursor, 8);
+    let resumed_rows = snapshot(&resumed.initial[0]);
+    assert!(resumed_rows.reset);
+    assert!(resumed_rows
+        .sessions
+        .iter()
+        .any(|row| row.session_uid == SESSION && row.age_ms == 3_000));
+    assert_eq!(resumed.initial.len(), 2);
+    assert!(
+        matches!(resumed.initial[1].event, Some(Event::Notice(ref notice))
+        if notice.replayed &&
+            matches!(notice.target.as_ref().and_then(|target| target.target.as_ref()), Some(Target::SessionUid(uid)) if uid == "scope-gap"))
+    );
     app.row("fresh", Some(INPUT_REQUIRED), 8);
     assert_eq!(notices(&mut resumed).len(), 1);
     app.row(SESSION, None, 9);
@@ -1325,6 +1354,347 @@ async fn scope_reset_discards_replay_but_keeps_notifier_timing() {
         notices(&mut resumed).is_empty(),
         "the prior repeat interval survives too"
     );
+}
+
+#[tokio::test]
+async fn chat_attention_row_is_removed_when_its_tab_leaves_catalog() {
+    let app = Desktop::new().await;
+    app.chat_event(input_request("fixture-removal"));
+    let mut viewer = app.watch(VIEWER, false, None, 0);
+    assert_eq!(snapshot(&viewer.initial[0]).sessions.len(), 1);
+    let old = app.hub.catalog().unwrap();
+    let mut new = (*old).clone();
+    new.document.get_mut("workspaces").unwrap()[0]["tabs"] = json!([]);
+    app.hub
+        .reconcile_catalog_chats(&old, &new, &HashSet::from([WS]), app.at(1));
+    assert!(
+        matches!(viewer.events.try_recv().unwrap().event, Some(Event::RemovedSessionUid(uid)) if uid == SESSION)
+    );
+    assert!(app.hub.test_session(SESSION).is_none());
+    app.chat_event(input_request("fixture-late-event"));
+    assert!(app.hub.test_session(SESSION).is_none());
+    app.hub
+        .reconcile_catalog_chats(&new, &old, &HashSet::from([WS]), app.at(2));
+    assert!(app.hub.test_session(SESSION).is_some());
+    assert!(matches!(
+        viewer.events.try_recv().unwrap().event,
+        Some(Event::Session(row)) if row.pending == 2
+    ));
+    app.hub.close_chat(SESSION);
+    assert!(!app.hub.state.lock().unwrap().chats.contains_key(SESSION));
+}
+
+#[tokio::test]
+async fn unmapped_task_keeps_session_front_and_refused_focus_clears_it() {
+    let app = Desktop::new().await;
+    let _viewer = app.watch(VIEWER, true, None, 0);
+    let focus = Front {
+        workspace: Some(WS.into()),
+        session: Some(SESSION.into()),
+        task: Some("missing-task".into()),
+    };
+    assert!(app
+        .hub
+        .set_front(key(VIEWER), "focus".into(), focus.clone())
+        .unwrap()
+        .is_none());
+    {
+        let state = app.hub.state.lock().unwrap();
+        let front = &state.viewers[&key(VIEWER)].front;
+        assert_eq!(front.session, focus.session);
+        assert_eq!(front.task, None);
+    }
+    let refused = app.hub.set_front(
+        key(VIEWER),
+        "refused".into(),
+        Front {
+            workspace: Some("outside-catalog".into()),
+            ..focus
+        },
+    );
+    assert_eq!(refused.err().unwrap().code(), Code::PermissionDenied);
+    assert_eq!(
+        app.hub.state.lock().unwrap().viewers[&key(VIEWER)].front,
+        Front::default()
+    );
+}
+
+#[tokio::test]
+async fn mapped_worker_terminal_without_a_row_suppresses_its_front_task_notice() {
+    let app = Desktop::new().await;
+    let mut store = app.task_store();
+    let mut task = task_fixture(&app, TASK);
+    const WORKER: &str = "fixture-worker-terminal";
+    task.sessions.push(TaskSessionRecord {
+        task_session_id: WORKER.into(),
+        label: "Fixture terminal".into(),
+        harness: None,
+        conversation: None,
+        objective_delivery: Default::default(),
+        worker: None,
+        extra: Default::default(),
+        launch_identity: None,
+        created_at: STAMP.into(),
+        updated_at: STAMP.into(),
+    });
+    store.insert(task).unwrap();
+    app.hub.task_commits(&store, [], [], true);
+    assert!(app.hub.test_session(WORKER).is_none());
+
+    let mut front = app.watch("front", true, None, 0);
+    let mut back = app.watch("back", true, None, 0);
+    let focus = Front {
+        workspace: Some(WS.into()),
+        session: Some(WORKER.into()),
+        task: Some(TASK.into()),
+    };
+    let wrong_task = app.hub.set_front(
+        key("front"),
+        "wrong-task".into(),
+        Front {
+            task: Some("other-task".into()),
+            ..focus.clone()
+        },
+    );
+    assert_eq!(wrong_task.err().unwrap().code(), Code::PermissionDenied);
+    assert!(app
+        .hub
+        .set_front(key("front"), "focus-worker".into(), focus)
+        .unwrap()
+        .is_some());
+    app.hub
+        .visit(
+            key("front").principal,
+            pb::AttentionVisitRequest {
+                request_id: "visit-worker".into(),
+                session_uid: WORKER.into(),
+            },
+            app.at(6),
+        )
+        .unwrap();
+    let now = app.at(6);
+    {
+        let mut state = app.hub.state.lock().unwrap();
+        app.hub.set_row(
+            &mut state,
+            TargetId::Task(TASK.into()),
+            Some(Projection {
+                workspace: WS.into(),
+                reason: Some(AttentionReason::HumanInputRequired),
+                ..Default::default()
+            }),
+            now,
+        );
+        app.hub.observe(&mut state, now);
+    }
+    assert!(notices(&mut front).is_empty());
+    assert_eq!(notices(&mut back).len(), 1);
+}
+
+#[tokio::test]
+async fn a_tab_moved_in_two_catalog_revisions_keeps_pending_input() {
+    let app = Desktop::new().await;
+    app.chat_event(input_request("move-pending"));
+    let mut viewer = app.watch(VIEWER, false, None, 0);
+    let old = app.hub.catalog().unwrap();
+    let mut removed = (*old).clone();
+    let tabs = std::mem::replace(
+        &mut removed.document.get_mut("workspaces").unwrap()[0]["tabs"],
+        json!([]),
+    );
+    const DESTINATION: &str = "fixture-attention-destination";
+    // An already admitted destination is typical, as the two saves can be
+    // seen separately even when both workspaces existed before the move.
+    removed
+        .document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"workspace_uid": DESTINATION, "tabs":[]}));
+    removed.index_workspace_rows();
+    let mut moved = removed.clone();
+    moved
+        .document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["tabs"] = tabs;
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    assert!(
+        matches!(viewer.events.try_recv().unwrap().event, Some(Event::RemovedSessionUid(uid)) if uid == SESSION)
+    );
+    app.hub
+        .reconcile_catalog_chats(&removed, &moved, &HashSet::from([DESTINATION]), app.at(2));
+    let row = app.hub.state.lock().unwrap().rows[&TargetId::Session(SESSION.into())].clone();
+    assert_eq!(row.pending, 1);
+    assert_eq!(row.reason, Some(AttentionReason::HumanInputRequired));
+    assert_eq!(row.workspace, DESTINATION);
+}
+
+#[tokio::test]
+async fn live_terminal_keeps_its_title_through_two_catalog_revisions() {
+    const DESTINATION: &str = "fixture-terminal-destination";
+    let app = Desktop::new().await;
+    let mut old = (*app.hub.catalog().unwrap()).clone();
+    old.document["workspaces"][0]["tabs"][0]["tab_kind"] = "terminal".into();
+    let mut removed = old.clone();
+    let tabs = std::mem::replace(&mut removed.document["workspaces"][0]["tabs"], json!([]));
+    removed.document["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"workspace_uid": DESTINATION, "tabs": []}));
+    removed.index_workspace_rows();
+    let mut moved = removed.clone();
+    moved.document["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["tabs"] = tabs;
+    app.hub
+        .terminal_title(SESSION, Some(WS), "Fixture", Some("◐ Working".into()));
+    let mut viewer = app.watch(VIEWER, false, None, 0);
+
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    assert!(matches!(viewer.events.try_recv().unwrap().event,
+        Some(Event::RemovedSessionUid(uid)) if uid == SESSION));
+    assert!(
+        viewer.events.try_recv().is_err(),
+        "a move does not close a terminal"
+    );
+    let title = "◑ Still working";
+    app.hub
+        .terminal_title(SESSION, Some(WS), "Fixture", Some(title.into()));
+    assert!(app.hub.test_session(SESSION).is_none());
+
+    app.hub
+        .reconcile_catalog_chats(&removed, &moved, &HashSet::from([DESTINATION]), app.at(2));
+    let (row, pending_move) = {
+        let state = app.hub.state.lock().unwrap();
+        (
+            state.rows[&TargetId::Session(SESSION.into())].clone(),
+            state.removed_catalog_chats.contains_key(SESSION),
+        )
+    };
+    assert_eq!(row.workspace, DESTINATION);
+    assert!(row.running);
+    assert_eq!(row.title, "Still working");
+    assert!(!pending_move);
+}
+
+#[tokio::test]
+async fn a_delegation_completed_between_catalog_revisions_reaches_the_moved_parent() {
+    let app = Desktop::new().await;
+    let mut store = app.task_store();
+    let id = delegation_fixture(&app, &mut store, DelegationKind::Consult);
+    app.hub.task_commits(&store, [], [], true);
+    let old = app.hub.catalog().unwrap();
+    let mut removed = (*old).clone();
+    let tabs = std::mem::replace(&mut removed.document["workspaces"][0]["tabs"], json!([]));
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    store
+        .complete_delegation(&id, delegation_result(), STAMP)
+        .unwrap();
+    app.hub.task_commits(&store, [], [0], false);
+    assert!(app.hub.test_session(SESSION).is_none());
+
+    const DESTINATION: &str = "fixture-attention-destination";
+    let mut moved = removed.clone();
+    moved
+        .document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"workspace_uid": DESTINATION, "tabs": tabs}));
+    moved.index_workspace_rows();
+    app.hub
+        .reconcile_catalog_chats(&removed, &moved, &HashSet::from([DESTINATION]), app.at(2));
+    let row = app.hub.test_session(SESSION).unwrap();
+    assert_eq!(row.workspace_uid, DESTINATION);
+    assert_eq!(row.reason(), pb::SessionAttentionReason::DelegationReady);
+}
+
+#[tokio::test]
+async fn catalog_removal_releases_a_terminal_parents_delegation_marker() {
+    let app = Desktop::new().await;
+    let mut store = app.task_store();
+    let id = delegation_fixture(&app, &mut store, DelegationKind::Consult);
+    app.hub.task_commits(&store, [], [], true);
+    store
+        .complete_delegation(&id, delegation_result(), STAMP)
+        .unwrap();
+    app.hub.task_commits(&store, [], [0], false);
+    assert_eq!(reason(&app), pb::SessionAttentionReason::DelegationReady);
+    let mut old = (*app.hub.catalog().unwrap()).clone();
+    old.document["workspaces"][0]["tabs"][0]["tab_kind"] = "terminal".into();
+    let mut removed = old.clone();
+    removed.document["workspaces"][0]["tabs"] = json!([]);
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    assert!(app.hub.test_session(SESSION).is_none());
+    let state = app.hub.state.lock().unwrap();
+    assert!(!state.chats.contains_key(SESSION));
+    assert!(!state.removed_catalog_chats.contains_key(SESSION));
+}
+
+#[tokio::test]
+async fn explicit_chat_close_before_catalog_removal_never_becomes_a_pending_move() {
+    let app = Desktop::new().await;
+    app.chat_event(input_request("before-close"));
+    app.hub.close_chat(SESSION);
+    app.chat_event(input_request("late-event"));
+    assert!(app.hub.test_session(SESSION).is_none());
+
+    let old = app.hub.catalog().unwrap();
+    let mut removed = (*old).clone();
+    removed.document["workspaces"][0]["tabs"] = json!([]);
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    let state = app.hub.state.lock().unwrap();
+    assert!(!state.chats.contains_key(SESSION));
+    assert!(!state.removed_catalog_chats.contains_key(SESSION));
+    assert!(!state.closed_catalog_chats.contains(SESSION));
+}
+
+#[tokio::test]
+async fn front_task_is_acknowledged_after_leaving_it() {
+    let app = Desktop::new().await;
+    let mut store = app.task_store();
+    let mut task = task_fixture(&app, TASK);
+    task.attention.unread = true;
+    task.attention.reason = Some(TaskAttentionReason::CompletedUnread);
+    store.insert(task).unwrap();
+    app.hub.task_commits(&store, [], [], true);
+    let _viewer = app.watch(VIEWER, false, None, 0);
+    let pending = app
+        .hub
+        .set_front(
+            key(VIEWER),
+            "focus".into(),
+            Front {
+                workspace: Some(WS.into()),
+                task: Some(TASK.into()),
+                session: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    app.hub
+        .set_front(key(VIEWER), "leave".into(), Front::default())
+        .unwrap();
+    app.hub
+        .acknowledge_front(pending, |task| {
+            store.acknowledge_attention(task, STAMP).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(!store.get(TASK).unwrap().attention.unread);
 }
 
 #[tokio::test]
@@ -1551,6 +1921,40 @@ fn terminal_launch(app: &Desktop) -> AgentSessionLaunch {
         adopt_codex_session_id: None,
         local_browser: false,
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permanently_closed_terminal_releases_retained_attention_before_exit() {
+    let app = Desktop::new().await;
+    let manager = SessionManager::default();
+    manager.install_attention(app.hub.clone());
+    let mut viewer = app.watch(VIEWER, false, None, 0);
+    let terminal = manager
+        .start_managed_terminal(WS.into(), terminal_launch(&app), SESSION, true, None)
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), viewer.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame.event, Some(Event::Session(row)) if row.session_uid == SESSION));
+
+    let mut old = (*app.hub.catalog().unwrap()).clone();
+    old.document["workspaces"][0]["tabs"][0]["tab_kind"] = "terminal".into();
+    let mut removed = old.clone();
+    removed.document["workspaces"][0]["tabs"] = json!([]);
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    {
+        let state = app.hub.state.lock().unwrap();
+        assert!(state.terminals.contains_key(SESSION));
+        assert!(state.removed_catalog_chats.contains_key(SESSION));
+    }
+    // The current-thread PTY reader cannot deliver an exit until this test yields.
+    assert!(manager.stop_session(&terminal.session_id).unwrap());
+    let state = app.hub.state.lock().unwrap();
+    assert!(!state.terminals.contains_key(SESSION));
+    assert!(!state.removed_catalog_chats.contains_key(SESSION));
+    assert!(!state.chats.contains_key(SESSION));
 }
 
 #[tokio::test]

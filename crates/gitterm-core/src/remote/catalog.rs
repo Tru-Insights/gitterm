@@ -227,6 +227,9 @@ pub struct OwnerWorkspaceEdit {
     /// The parking desktop's in-memory claim for a new Work workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_park_claim: Option<String>,
+    /// The workspace receiving a transient Work claim on this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims_new_chats: Option<String>,
     pub closed: Vec<String>,
     pub order: Option<Vec<String>>,
     pub active_workspace: Option<usize>,
@@ -381,6 +384,8 @@ pub enum Mutation {
         repos: Vec<String>,
         decisions_repo: Option<String>,
         initial_tab: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        claims_new_chats: bool,
     },
 }
 
@@ -480,7 +485,14 @@ impl RemoteAgentBackend {
             .watch(request)
             .await
             .map(tonic::Response::into_inner)
-            .map_err(|err| catalog_error("watch workspace catalog", err))
+            .map_err(|err| {
+                let operation = "watch workspace catalog";
+                if err.code() == tonic::Code::Unimplemented {
+                    catalog_error(operation, err)
+                } else {
+                    super::client::watch_rpc_failed(operation, err)
+                }
+            })
     }
 
     pub async fn mutate_catalog(

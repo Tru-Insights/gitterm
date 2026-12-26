@@ -17,6 +17,7 @@ service GitTermAgent {
   rpc WatchTasks(WatchTasksRequest) returns (stream WatchTasksEvent);
   rpc WatchPrs(WatchPrsRequest) returns (stream WatchPrsEvent);
   rpc GetPlanLimits(GetPlanLimitsRequest) returns (GetPlanLimitsResponse);
+  rpc GetUsageReport(GetUsageReportRequest) returns (GetUsageReportResponse);
   // Local owner only, capability "chat_facts_v1".
   rpc ListChatFacts(ListChatFactsRequest) returns (ListChatFactsResponse);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
@@ -806,6 +807,12 @@ message SubsystemStatus {
 }
 
 message GetPlanLimitsRequest {}
+message GetUsageReportRequest {
+  uint32 window_days = 1;
+}
+message GetUsageReportResponse {
+  string report_json = 1;
+}
 message GetPlanLimitsResponse {
   string file_json = 1;
   string report_json = 2;
@@ -1892,12 +1899,26 @@ message FindQueryRequest {
   uint32 page_size = 4;
   FindCursor cursor = 5;
   FindRevision revision = 6;
+  // Exact lookup in the requested partition (host by default), with empty
+  // text and up to 200 qualified IDs.
+  repeated string ids = 7;
+  // Count matches inside and outside the requested scope on the first page.
+  bool count_wider = 8;
 }
 
 message FindQueryResponse {
   FindRevision revision = 1;
   repeated FindEntry entries = 2;
   FindCursor next_cursor = 3;
+  repeated string present_ids = 4;
+  FindMatchCounts match_counts = 5;
+  // IDs whose presence was checked, including those absent from the host.
+  repeated string checked_ids = 6;
+}
+
+message FindMatchCounts {
+  uint64 in_scope = 1;
+  uint64 on_host = 2;
 }
 
 message FindWatchRequest {
@@ -1913,6 +1934,7 @@ message FindWatchEvent {
 
 message FindWatchOverviewRequest {
   repeated string session_uids = 1;
+  bool include_running = 2;
 }
 
 message FindOverviewEvent {
@@ -1924,11 +1946,21 @@ message FindOverviewEvent {
   uint32 todos_done = 6;
   uint32 todos_total = 7;
   uint32 files = 8;
+  optional string pending_question_json = 9;
+  // A discovered running chat, including one without a catalog session.
+  ChatEntry running_chat = 10;
+  uint32 omitted_sessions = 11;
+  bool removed = 12;
 }
 
 message FindRankRequest {
   string text = 1;
   repeated string candidate_ids = 2;
+  // When supplied, rank all matches from this partition. The explicit IDs
+  // mode remains available to clients using find_v1.
+  FindScope scope = 3;
+  repeated string backends = 4;
+  FindRevision revision = 5;
 }
 
 enum FindRankingUnavailable {
@@ -2033,6 +2065,8 @@ message SessionAttention {
   string workspace_uid = 5;
   AttentionDelegationKind delegation_kind = 6;
   bool running = 7;
+  // Elapsed on the sending host, for display without synchronized clocks.
+  uint64 age_ms = 8;
 }
 
 message AttentionTarget {
@@ -2052,11 +2086,13 @@ message AttentionNotice {
   // Unix milliseconds.
   uint64 raised_at = 6;
   uint64 expires_at = 7;
+  bool replayed = 8;
 }
 
 message AttentionSnapshot {
   repeated SessionAttention sessions = 1;
   bool reset = 2;
+  repeated string closed_session_uids = 3;
 }
 
 message AttentionWatchEvent {
@@ -2066,5 +2102,6 @@ message AttentionWatchEvent {
     SessionAttention session = 3;
     AttentionNotice notice = 4;
     string removed_session_uid = 5;
+    string closed_session_uid = 6;
   }
 }
