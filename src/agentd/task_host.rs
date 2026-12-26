@@ -2629,15 +2629,21 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_reaps_owned_workers_before_unlocking() {
-        check_shutdown_reaps_owned_workers(false).await;
+        check_shutdown_reaps_owned_workers(false, false).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn update_shutdown_reaps_owned_workers_before_unlocking() {
+        check_shutdown_reaps_owned_workers(false, true).await;
     }
 
     #[tokio::test]
     async fn watcher_error_still_reaps_workers_and_removes_crash_marker() {
-        check_shutdown_reaps_owned_workers(true).await;
+        check_shutdown_reaps_owned_workers(true, false).await;
     }
 
-    async fn check_shutdown_reaps_owned_workers(watcher_error: bool) {
+    async fn check_shutdown_reaps_owned_workers(watcher_error: bool, updating: bool) {
         let root = tempfile::tempdir().unwrap();
         let agent = tempfile::tempdir().unwrap();
         let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
@@ -2676,6 +2682,12 @@ mod tests {
             .child_identity(&id)
             .unwrap()
             .unwrap();
+        #[cfg(target_os = "macos")]
+        if updating {
+            owner.require_update_drain();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = updating;
         if watcher_error {
             owner.runtime.lock().unwrap().push(tokio::spawn(async {
                 Err("fixture watcher teardown timeout".to_owned())

@@ -147,6 +147,8 @@ for line in sys.stdin:
         health_root: None,
         updater: None,
         #[cfg(target_os = "macos")]
+        repair_only: false,
+        #[cfg(target_os = "macos")]
         artifacts: None,
         #[cfg(target_os = "macos")]
         terminal_logs: None,

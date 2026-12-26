@@ -32,6 +32,7 @@ impl Launchctl for SystemLaunchctl {
     }
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 pub(super) fn run(
     launchctl: &dyn Launchctl,
     #[cfg(target_os = "macos")] probe: impl FnOnce() -> std::result::Result<(), String>,
@@ -53,7 +54,13 @@ pub(super) fn run(
     Ok(())
 }
 
-fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
+fn install_with_package(
+    home: &Path,
+    source: &Path,
+    uid: u32,
+    launchctl: &dyn Launchctl,
+    package: Option<&Path>,
+) -> Result<()> {
     if !home.is_absolute() {
         return Err("agent install requires an absolute HOME".into());
     }
@@ -62,62 +69,10 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     let plist_path = home
         .join("Library/LaunchAgents")
         .join(format!("{AGENT_SERVICE_LABEL}.plist"));
-    let config_path = root.join("config.json");
-    let mut config = match fs::read(&config_path) {
-        Ok(bytes) => serde_json::from_slice::<Map<String, Value>>(&bytes)
-            .map_err(|_| format!("invalid agent config {}", config_path.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
-        Err(error) => return Err(error.into()),
-    };
-    // Old launch flags/env override config at runtime, so carry that same precedence forward.
-    let old_plist = match plist::Value::from_file(&plist_path) {
-        Ok(value) => Some(value),
-        Err(_) if !plist_path.exists() => None,
-        Err(error) => {
-            return Err(format!("read LaunchAgent {}: {error}", plist_path.display()).into())
-        }
-    };
-    let migrated_token = migrate(old_plist.as_ref(), &mut config)?;
-    for (key, default) in [
-        ("bind_addr", super::DEFAULT_ADDR.to_string()),
-        ("agent_name", super::hostname_fallback()),
-        ("phone_addr", "off".to_string()),
-    ] {
-        config.entry(key).or_insert(default.into());
-    }
-    let encoded = serde_json::to_vec_pretty(&config)?;
-    let parsed: AgentConfigFile = serde_json::from_slice(&encoded)
-        .map_err(|_| format!("invalid agent config {}", config_path.display()))?;
-    let addr: std::net::SocketAddr = parsed
-        .bind_addr
-        .as_deref()
-        .ok_or("missing bind_addr")?
-        .parse()?;
-    if addr.port() == 0 {
-        return Err("agent bind_addr requires a nonzero port".into());
-    }
-    super::phone_bind_addr(addr, parsed.phone_addr.as_deref())?;
-    if parsed
-        .agent_name
-        .as_ref()
-        .is_none_or(|name| name.trim().is_empty())
-    {
-        return Err("agent_name must not be empty".into());
-    }
     let binary = fs::read(source)?;
-    fs::create_dir_all(&root)?;
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    write_install_settings(home, package)?;
     fs::create_dir_all(executable.parent().ok_or("missing binary parent")?)?;
     fs::create_dir_all(plist_path.parent().ok_or("missing plist parent")?)?;
-    ensure_token(&root.join("token"), migrated_token.as_deref())?;
-    atomic_write(&config_path, &encoded, 0o600)?;
-    if executable.exists() && fs::canonicalize(source)? != fs::canonicalize(&executable)? {
-        atomic_write(
-            &executable.with_extension("prev"),
-            &fs::read(&executable)?,
-            0o755,
-        )?;
-    }
     atomic_write(&executable, &binary, 0o755)?;
 
     let bytes = launchd_plist(home, &root)?;
@@ -154,6 +109,131 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
             }
         }
     }
+}
+
+pub(super) fn write_install_settings(home: &Path, package: Option<&Path>) -> Result<()> {
+    let root = home.join(".config/gitterm-v6-agent");
+    let plist_path = home
+        .join("Library/LaunchAgents")
+        .join(format!("{AGENT_SERVICE_LABEL}.plist"));
+    let config_path = root.join("config.json");
+    let mut config = match fs::read(&config_path) {
+        Ok(bytes) => serde_json::from_slice::<Map<String, Value>>(&bytes)
+            .map_err(|_| format!("invalid agent config {}", config_path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(error) => return Err(error.into()),
+    };
+    // Old launch flags/env override config at runtime, so carry that same precedence forward.
+    let old_plist = match plist::Value::from_file(&plist_path) {
+        Ok(value) => Some(value),
+        Err(_) if !plist_path.exists() => None,
+        Err(error)
+            if package.is_some()
+                && config.contains_key("bind_addr")
+                && config.contains_key("agent_name")
+                && root.join("token").try_exists()? =>
+        {
+            eprintln!("Repairing unreadable LaunchAgent from recorded configuration: {error}");
+            None
+        }
+        Err(error) => {
+            return Err(format!("read LaunchAgent {}: {error}", plist_path.display()).into())
+        }
+    };
+    let migrated_token = migrate(old_plist.as_ref(), &mut config)?;
+    for (key, default) in [
+        ("bind_addr", super::DEFAULT_ADDR.to_string()),
+        ("agent_name", super::hostname_fallback()),
+        ("phone_addr", "off".to_string()),
+    ] {
+        config.entry(key).or_insert(default.into());
+    }
+    if let Some(package) = package {
+        config.insert(
+            "package_path".into(),
+            serde_json::to_value(std::fs::canonicalize(package)?)?,
+        );
+    }
+    let encoded = serde_json::to_vec_pretty(&config)?;
+    let parsed: AgentConfigFile = serde_json::from_slice(&encoded)
+        .map_err(|_| format!("invalid agent config {}", config_path.display()))?;
+    let addr: std::net::SocketAddr = parsed
+        .bind_addr
+        .as_deref()
+        .ok_or("missing bind_addr")?
+        .parse()?;
+    if addr.port() == 0 {
+        return Err("agent bind_addr requires a nonzero port".into());
+    }
+    super::phone_bind_addr(addr, parsed.phone_addr.as_deref())?;
+    if parsed
+        .agent_name
+        .as_ref()
+        .is_none_or(|name| name.trim().is_empty())
+    {
+        return Err("agent_name must not be empty".into());
+    }
+    fs::create_dir_all(&root)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    ensure_token(&root.join("token"), migrated_token.as_deref())?;
+    atomic_write(&config_path, &encoded, 0o600)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn install_first(home: &Path, source: &Path, package: Option<&Path>) -> Result<()> {
+    use gitterm::agentd::update::{paths::Paths, receipt::UpdateLock};
+    use std::{
+        os::unix::fs::{DirBuilderExt, MetadataExt},
+        time::Duration,
+    };
+
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let root = home.join(".config/gitterm-v6-agent");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)?;
+    let metadata = fs::symlink_metadata(&root)?;
+    if !metadata.is_dir() || metadata.uid() != uid {
+        return Err("agent install requires an owned installation directory".into());
+    }
+    if metadata.mode() & 0o777 != 0o700 {
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    }
+    let paths = Paths::live()?;
+    let _lock = UpdateLock::acquire(&paths.root, Duration::from_secs(10))?;
+    if installation_present(home)? {
+        return Err("an existing agent must go through the update guard".into());
+    }
+    install_with_package(home, source, uid, &SystemLaunchctl, package)?;
+    super::desktop_install::retire_if_iced_closed(
+        home,
+        None,
+        gitterm::iced_retirement::ensure_not_running,
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn installation_present(home: &Path) -> Result<bool> {
+    for path in [
+        home.join(".local/bin/gitterm-v6-agent"),
+        home.join("Library/LaunchAgents")
+            .join(format!("{AGENT_SERVICE_LABEL}.plist")),
+    ] {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
+    install_with_package(home, source, uid, launchctl, None)
 }
 
 pub(super) fn launchd_plist(home: &Path, root: &Path) -> Result<Vec<u8>> {
@@ -658,10 +738,11 @@ mod tests {
             ..Default::default()
         };
         install(home.path(), &source, 501, &ctl).unwrap();
-        assert_eq!(
-            fs::read(home.path().join(".local/bin/gitterm-v6-agent.prev")).unwrap(),
-            b"first binary"
-        );
+        assert!(!home
+            .path()
+            .join(".local/bin/gitterm-v6-agent.prev")
+            .try_exists()
+            .unwrap());
         assert_eq!(
             fs::read(home.path().join(".local/bin/gitterm-v6-agent")).unwrap(),
             b"new binary"

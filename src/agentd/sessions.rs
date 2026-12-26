@@ -468,6 +468,13 @@ impl OutputBuffer {
         self.history.lock().expect("terminal output poisoned").exit
     }
 
+    fn report_agent_restart(&self) {
+        let history = self.history.lock().expect("terminal output poisoned");
+        if history.exit.is_none() {
+            self.append(history, b"\r\n[agent restarted]\r\n");
+        }
+    }
+
     fn attach(self: &Arc<Self>, live_from_start: bool) -> AttachHandles {
         let mut history = self.history.lock().expect("terminal output poisoned");
         let first_live = live_from_start
@@ -1414,12 +1421,15 @@ impl SessionManager {
         Ok(signalled)
     }
 
-    pub(crate) fn shutdown_terminals(&self) {
+    pub(crate) fn shutdown_terminals(&self, restarting_for_update: bool) {
         self.shutting_down.store(true, Ordering::Release);
         let mut sessions = self.sessions.lock().expect("session registry poisoned");
         sessions.retain(|_, session| {
             if session.worker.is_some() {
                 return true;
+            }
+            if restarting_for_update {
+                session.output.report_agent_restart();
             }
             if let Err(error) = session.stop() {
                 eprintln!("[agent] shut down terminal: {error}");
@@ -1922,6 +1932,24 @@ fn worker_output_ready(_: Option<i32>) -> std::io::Result<bool> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn update_now_interrupts_once() {
+        let output = Arc::new(OutputBuffer::new());
+        let mut attached = output.attach(false).output_rx;
+        output.report_agent_restart();
+        output.finish(0);
+        output.report_agent_restart();
+        assert!(matches!(
+            attached.try_recv(),
+            Ok(Some(SessionOutput::Data(data))) if data.as_ref() == b"\r\n[agent restarted]\r\n"
+        ));
+        assert!(matches!(
+            attached.try_recv(),
+            Ok(Some(SessionOutput::Exited(0)))
+        ));
+        assert!(matches!(attached.try_recv(), Ok(None)));
+    }
 
     #[test]
     fn terminal_output_keeps_order_and_replay_when_a_reader_falls_behind() {

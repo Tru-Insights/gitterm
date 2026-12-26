@@ -428,7 +428,7 @@ async fn rehearse(root: &Path, question: bool, check_health: bool) {
             .unwrap();
         verify().await;
         let terminal = sessions.session(&live.session_id).unwrap();
-        sessions.shutdown_terminals();
+        sessions.shutdown_terminals(false);
         wait(|| terminal.has_exited()).await;
         verify().await;
     }

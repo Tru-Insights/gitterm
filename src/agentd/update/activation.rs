@@ -54,20 +54,23 @@ pub async fn stage(
 ) -> Result<Receipt> {
     let prepare_paths = paths.clone();
     let package = package.to_owned();
-    let (package, hash, lock) = blocking(move || {
+    let (package, hash, lock, active, prior_failure, occupied_arm) = blocking(move || {
         let recorded = recorded_package(&prepare_paths)?;
         let package = resolve_package(&recorded, &package)?;
         let hash = package_hash(&package)?;
         let lock = UpdateLock::acquire(&prepare_paths.root, LOCK_TIMEOUT)?;
-        Ok((package, hash, lock))
+        let active = lock.read()?;
+        let failure = previous_failure(lock.root(), &hash)?;
+        let armed = Arm::has_live_activator(&lock)?;
+        Ok((package, hash, lock, active, failure, armed))
     })
     .await?;
-    if let Some(error) = previous_failure(lock.root(), &hash)? {
+    if let Some(error) = prior_failure {
         if !retry {
             bail!("package_failed_before {hash}: {}", error.detail);
         }
     }
-    if let Some(active) = lock.read()? {
+    if let Some(active) = active.as_ref() {
         if !active.finalized || !active.state.is_end() {
             if refuse_unfinished {
                 bail!(
@@ -76,22 +79,44 @@ pub async fn stage(
                 );
             }
             let replace_pending = requested_id.is_none()
-                && active.state == UpdateState::UpdatePending
-                && kind == UpdateKind::Update
+                && active.state.can_cancel()
+                && active.kind == kind
                 && active.sha256 != hash
-                && Arm::read(lock.root())?.is_none();
+                && !occupied_arm;
             if !replace_pending {
-                return Ok(active);
+                return Ok(active.clone());
             }
         }
         if !retry && requested_id == Some(&active.request_id) && active.sha256 == hash {
-            return Ok(active);
+            return Ok(active.clone());
         }
     }
-    let from = if kind == UpdateKind::Update {
-        AGENT_VERSION.to_owned()
+    let (from, use_retained_backup) = if kind == UpdateKind::Update {
+        (AGENT_VERSION.to_owned(), false)
     } else {
-        agent_version(&paths.binary).await?
+        let installed = agent_version(&paths.binary).await;
+        let old_plist = paths.plist.clone();
+        let plist_readable =
+            blocking(move || Ok(plist::Value::from_file(old_plist).is_ok())).await?;
+        let use_retained = installed.is_err() || !plist_readable;
+        if use_retained {
+            let previous = paths.clone();
+            blocking(move || verified_backup(&previous))
+                .await
+                .context("repair requires a verified previous agent pair")?;
+            verify_store_support(&paths.prev_binary(), &paths.root).await?;
+        }
+        let from = match installed {
+            Ok(version) => version,
+            Err(_) => match active
+                .as_ref()
+                .filter(|receipt| receipt.state == UpdateState::Done)
+            {
+                Some(installed) => installed.to.clone(),
+                None => agent_version(&paths.prev_binary()).await?,
+            },
+        };
+        (from, use_retained)
     };
     let mut receipt = Receipt {
         request_id: requested_id.map(str::to_owned).unwrap_or_default(),
@@ -108,6 +133,11 @@ pub async fn stage(
         prev_plist_sha256: None,
         candidate_plist_sha256: None,
         candidate_generation: None,
+        use_retained_backup,
+        repair_only_sha256: active
+            .as_ref()
+            .and_then(Receipt::repair_only_hash)
+            .map(str::to_owned),
         policy,
         state: UpdateState::Staged,
         deadline_secs: DEADLINE_SECS,
@@ -116,6 +146,37 @@ pub async fn stage(
         arm_nonce: None,
         finalized: false,
     };
+    let prepared = prepare_package(paths, package, hash, &mut receipt).await;
+    if receipt.request_id.is_empty() {
+        receipt.request_id = automatic_id(&receipt.from, &receipt.to, &receipt.sha256);
+    }
+    if let Err(error) = prepared {
+        let failure = UpdateFailure {
+            code: "package_verification".into(),
+            detail: format!("{error:#}"),
+        };
+        receipt.last_error = Some(failure.clone());
+        receipt.transition(UpdateState::Failed)?;
+        blocking(move || {
+            lock.record_failure(&receipt, &failure)?;
+            lock.write(&receipt)
+        })
+        .await?;
+        return Err(error);
+    }
+    blocking(move || {
+        lock.write(&receipt)?;
+        Ok(receipt)
+    })
+    .await
+}
+
+async fn prepare_package(
+    paths: &Paths,
+    package: std::path::PathBuf,
+    hash: String,
+    receipt: &mut Receipt,
+) -> Result<()> {
     let staged = verify_package(
         package,
         hash,
@@ -124,33 +185,9 @@ pub async fn stage(
         &paths.token(),
         &receipt.from,
     )
-    .await;
-    match staged {
-        Ok(staged) => {
-            receipt.to = staged.version;
-            receipt.staged_identity = staged.identity;
-        }
-        Err(error) => {
-            if receipt.request_id.is_empty() {
-                receipt.request_id = automatic_id(&receipt.from, "", &receipt.sha256);
-            }
-            let failure = UpdateFailure {
-                code: "package_verification".into(),
-                detail: format!("{error:#}"),
-            };
-            receipt.last_error = Some(failure.clone());
-            receipt.transition(UpdateState::Failed)?;
-            blocking(move || {
-                lock.record_failure(&receipt, &failure)?;
-                lock.write(&receipt)
-            })
-            .await?;
-            return Err(error);
-        }
-    }
-    if receipt.request_id.is_empty() {
-        receipt.request_id = automatic_id(&receipt.from, &receipt.to, &receipt.sha256);
-    }
+    .await?;
+    receipt.to = staged.version;
+    receipt.staged_identity = staged.identity;
     let plist = capture(
         &paths.next_binary(),
         &[
@@ -161,7 +198,7 @@ pub async fn stage(
     )
     .await?;
     let next_plist = paths.next_plist();
-    blocking(move || {
+    let (generation, plist_hash) = blocking(move || {
         let mut config = plist::Value::from_reader(std::io::Cursor::new(plist))?;
         let environment = config
             .as_dictionary_mut()
@@ -172,18 +209,18 @@ pub async fn stage(
         environment.insert(GENERATION_ENV.into(), generation.clone().into());
         let mut plist_bytes = Vec::new();
         config.to_writer_xml(&mut plist_bytes)?;
-        receipt.candidate_generation = Some(generation);
-        receipt.candidate_plist_sha256 =
-            Some(crate::agentd::state_handoff::sha256_hex(&plist_bytes));
+        let hash = crate::agentd::state_handoff::sha256_hex(&plist_bytes);
         write_synced(&next_plist, 0o600, |file| {
             use std::io::Write as _;
             file.write_all(&plist_bytes)?;
             Ok(())
         })?;
-        lock.write(&receipt)?;
-        Ok(receipt)
+        Ok((generation, hash))
     })
-    .await
+    .await?;
+    receipt.candidate_generation = Some(generation);
+    receipt.candidate_plist_sha256 = Some(plist_hash);
+    Ok(())
 }
 
 pub fn automatic_id(from: &str, to: &str, hash: &str) -> String {
@@ -210,6 +247,7 @@ pub(super) fn arm(
     if receipt.request_id != snapshot.request_id || !receipt.state.can_cancel() {
         bail!("the requested update is no longer pending");
     }
+    Arm::require_unarmed(&lock)?;
     let staged = paths.next_binary();
     if package_hash(&receipt.package)? != receipt.sha256 {
         bail!("package changed while the update was pending");
@@ -225,17 +263,31 @@ pub(super) fn arm(
         open_running_image()?;
         (std::env::current_exe()?, running_sha256()?)
     };
-    let installed = hash_file(&paths.binary)?;
-    let old_plist = hash_file(&paths.plist)?;
+    let (old_binary_path, old_plist_path, installed, old_plist) = if receipt.use_retained_backup {
+        let retained = verified_backup(paths)?;
+        (
+            paths.prev_binary(),
+            paths.prev_plist(),
+            retained.sha256,
+            retained.plist_sha256,
+        )
+    } else {
+        (
+            paths.binary.clone(),
+            paths.plist.clone(),
+            hash_file(&paths.binary)?,
+            hash_file(&paths.plist)?,
+        )
+    };
     copy_checked(
-        &paths.binary,
+        &old_binary_path,
         &paths.old_binary(),
         paths.binary.parent().context("missing binary parent")?,
         0o755,
         &installed,
     )?;
     copy_checked(
-        &paths.plist,
+        &old_plist_path,
         &paths.old_plist(),
         &paths.root,
         0o600,
@@ -252,8 +304,8 @@ pub(super) fn arm(
         bail!("staged LaunchAgent changed");
     }
     guard::prepare(paths, supervisor, &source.0, &source.1)?;
-    let arm = Arm::claim(&lock)?;
     lock.write(&receipt)?;
+    let arm = Arm::claim(&lock)?;
     drop(lock);
     arm.wait_for_ack(paths, supervisor)?;
     Ok(Armed {
@@ -348,6 +400,13 @@ fn expire_receipt(lock: &UpdateLock, receipt: &mut Receipt, arm: &Arm) -> Result
     arm.remove_if_current(lock)
 }
 
+pub fn installed_agent_running() -> Result<bool> {
+    let paths = Paths::live()?;
+    Ok(Launchd::current()
+        .job(&paths.label)?
+        .is_some_and(|job| job.pid.is_some()))
+}
+
 pub fn apply_update() -> Result<()> {
     let paths = Paths::live()?;
     let supervisor = Launchd::current();
@@ -355,8 +414,29 @@ pub fn apply_update() -> Result<()> {
     if receipt.kind != UpdateKind::Transition || receipt.state != UpdateState::Staged {
         bail!("apply-update requires a staged installer transition");
     }
-    arm(&paths, &receipt, &supervisor)?.activate(&paths, &supervisor)?;
-    Ok(())
+    let armed = match arm(&paths, &receipt, &supervisor) {
+        Ok(armed) => armed,
+        Err(error) => {
+            let lock = UpdateLock::acquire(&paths.root, LOCK_TIMEOUT)?;
+            if let Some(mut latest) = lock.read()? {
+                if latest.request_id == receipt.request_id
+                    && latest.candidate_generation == receipt.candidate_generation
+                    && latest.state == UpdateState::Staged
+                    && !Arm::has_live_activator(&lock)?
+                {
+                    latest.last_error = Some(UpdateFailure {
+                        code: "guard_unavailable".into(),
+                        detail: format!("{error:#}"),
+                    });
+                    latest.transition(UpdateState::Failed)?;
+                    lock.write(&latest)?;
+                }
+            }
+            return Err(error);
+        }
+    };
+    let active = armed.activate(&paths, &supervisor)?;
+    wait_for_finish(&paths, &active, &supervisor)
 }
 
 pub async fn rollback(before_done: bool) -> Result<()> {
@@ -380,6 +460,7 @@ pub async fn rollback(before_done: bool) -> Result<()> {
         if latest.request_id != initial.request_id || latest.arm_nonce != initial.arm_nonce {
             bail!("the update being rolled back changed");
         }
+        Arm::require_unarmed(&lock)?;
         if before_done {
             if latest.kind != UpdateKind::Transition
                 || !matches!(
@@ -441,12 +522,29 @@ fn rollback_ack(
     let arm = Arm::claim(&lock)?;
     drop(lock);
     arm.wait_for_ack(&paths, &supervisor)?;
+    let latest = commit_rollback(&paths, &snapshot, &arm, before_done)?;
+    if let Err(error) = supervisor.kick(&paths.guard_label()) {
+        eprintln!("[agent update] rollback kick: {error:#}");
+    }
+    wait_for_finish(&paths, &latest, &supervisor)
+}
+
+pub(super) fn commit_rollback(
+    paths: &Paths,
+    snapshot: &Receipt,
+    arm: &Arm,
+    before_done: bool,
+) -> Result<Receipt> {
     let lock = UpdateLock::acquire(&paths.root, LOCK_TIMEOUT)?;
     let mut latest = lock.read()?.context("rollback receipt disappeared")?;
     if latest.request_id != snapshot.request_id
         || latest.arm_nonce != snapshot.arm_nonce
         || !arm.matches(lock.root())?
-        || (before_done && latest.state == UpdateState::Done)
+        || (before_done
+            && !matches!(
+                latest.state,
+                UpdateState::Activating | UpdateState::Starting
+            ))
     {
         arm.remove_if_current(&lock)?;
         bail!("the update completed or changed before rollback was committed");
@@ -460,23 +558,20 @@ fn rollback_ack(
     }
     latest.state = UpdateState::Restoring;
     latest.finalized = false;
-    latest.arm_nonce = Some(arm.nonce);
+    latest.arm_nonce = Some(arm.nonce.clone());
     latest.last_error = Some(UpdateFailure {
         code: "rolled_back_by_owner".into(),
         detail: "the owner requested rollback".into(),
     });
     lock.write(&latest)?;
-    drop(lock);
-    if let Err(error) = supervisor.kick(&paths.guard_label()) {
-        eprintln!("[agent update] rollback kick: {error:#}");
-    }
-    Ok(())
+    Ok(latest)
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::agentd) enum StartupMode {
     Normal,
     RepairOnly,
+    GuardUnavailable,
 }
 
 pub(in crate::agentd) fn startup(root: &Path) -> Result<StartupMode> {
@@ -492,15 +587,6 @@ pub(in crate::agentd) fn startup(root: &Path) -> Result<StartupMode> {
         let Some(receipt) = Receipt::read(root)? else {
             return Ok(StartupMode::Normal);
         };
-        if receipt.state == UpdateState::Failed
-            && receipt
-                .last_error
-                .as_ref()
-                .is_some_and(|error| error.code == "restore_failed")
-            && running_sha256()? == receipt.sha256
-        {
-            return Ok(StartupMode::RepairOnly);
-        }
         if !matches!(
             receipt.state,
             UpdateState::Activating | UpdateState::Restoring
@@ -519,45 +605,85 @@ pub(in crate::agentd) fn startup(root: &Path) -> Result<StartupMode> {
                 && Some(running_sha256()?.as_str()) == receipt.prev_sha256.as_deref()
             {
                 eprintln!("[agent update] guard unavailable after acknowledgement: {error:#}");
-                return Ok(StartupMode::Normal);
+                return Ok(StartupMode::GuardUnavailable);
             }
         }
         std::thread::sleep(Duration::from_secs(3));
     }
 }
 
-pub(in crate::agentd) fn candidate_commit(root: &Path) -> Result<()> {
+pub(in crate::agentd) fn candidate_commit(
+    root: &Path,
+    initial: StartupMode,
+) -> Result<StartupMode> {
     let Ok(paths) = Paths::live() else {
-        return Ok(());
+        return Ok(initial);
     };
     if !paths.same_root(root) {
-        return Ok(());
+        return Ok(initial);
     }
-    let Some(snapshot) = Receipt::read(root)? else {
-        return Ok(());
+    let mut snapshot = Receipt::read(root)?;
+    let mut mode = initial;
+    if mode != StartupMode::GuardUnavailable
+        && snapshot.as_ref().is_some_and(|receipt| {
+            matches!(
+                receipt.state,
+                UpdateState::Activating | UpdateState::Restoring
+            )
+        })
+    {
+        mode = startup(root)?;
+        snapshot = Receipt::read(root)?;
+    }
+    let Some(snapshot) = snapshot else {
+        return Ok(mode);
     };
     if snapshot.state != UpdateState::Starting {
-        if snapshot.state == UpdateState::RolledBack && running_sha256()? == snapshot.sha256 {
-            bail!("a superseded candidate cannot serve after rollback");
+        let repair_only = snapshot.repair_only_hash();
+        if repair_only.is_some() || snapshot.state == UpdateState::RolledBack {
+            let digest = running_sha256()?;
+            if snapshot.state == UpdateState::RolledBack && digest == snapshot.sha256 {
+                bail!("a superseded candidate cannot serve after rollback");
+            }
+            if repair_only == Some(digest.as_str()) {
+                return Ok(StartupMode::RepairOnly);
+            }
         }
-        return Ok(());
+        return Ok(mode);
     }
     let digest = running_sha256()?;
+    let generation = std::env::var(GENERATION_ENV).ok();
+    verify_candidate(&snapshot, &digest, generation.as_deref())?;
+    super::stores::check_read_only(root)?;
+    commit_starting(root, &snapshot, &digest, generation.as_deref())?;
+    Ok(StartupMode::Normal)
+}
+
+fn verify_candidate(snapshot: &Receipt, digest: &str, generation: Option<&str>) -> Result<()> {
     if digest != snapshot.sha256 {
         bail!("the starting process is not the verified candidate");
     }
-    if snapshot.candidate_generation.as_deref() != std::env::var(GENERATION_ENV).ok().as_deref() {
+    if snapshot.candidate_generation.as_deref() != generation {
         bail!("the starting candidate was launched with a superseded LaunchAgent");
     }
-    super::stores::check_read_only(root)?;
+    Ok(())
+}
+
+fn commit_starting(
+    root: &Path,
+    snapshot: &Receipt,
+    digest: &str,
+    generation: Option<&str>,
+) -> Result<()> {
     let lock = UpdateLock::acquire(root, LOCK_TIMEOUT)?;
     let mut receipt = lock.read()?.context("starting receipt disappeared")?;
     if receipt.state != UpdateState::Starting
         || receipt.arm_nonce != snapshot.arm_nonce
-        || receipt.sha256 != digest
+        || receipt.request_id != snapshot.request_id
     {
         bail!("candidate startup lost its update receipt");
     }
+    verify_candidate(&receipt, digest, generation)?;
     receipt.transition(UpdateState::Done)?;
     lock.write(&receipt)
 }
@@ -588,5 +714,144 @@ pub(super) fn wait_for_finish(
             }
         }
         std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_repair_preserves_the_read_only_fence() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path().to_owned(), "org.example.repair-fence");
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let bundle = home.path().join("Untrusted.app");
+        let candidate = super::super::package::package_binary(&bundle);
+        std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+        std::fs::write(&candidate, b"fixture candidate").unwrap();
+        plist::to_file_xml(
+            bundle.join("Contents/Info.plist"),
+            &plist::Dictionary::new(),
+        )
+        .unwrap();
+        std::fs::write(
+            paths.root.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({"package_path":bundle})).unwrap(),
+        )
+        .unwrap();
+
+        let mut previous = super::super::receipt::tests::sample();
+        previous.state = UpdateState::Failed;
+        previous.finalized = true;
+        previous.last_error = Some(UpdateFailure {
+            code: "restore_failed".into(),
+            detail: "fixture restore exhausted its attempts".into(),
+        });
+        UpdateLock::try_acquire(&paths.root)
+            .unwrap()
+            .unwrap()
+            .write(&previous)
+            .unwrap();
+
+        let rejected = stage(
+            &paths,
+            &bundle,
+            Some("new repair"),
+            UpdateKind::Update,
+            UpdatePolicy::Now,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(rejected.to_string().contains("wrong bundle identifier"));
+        let mut failed = Receipt::read(&paths.root).unwrap().unwrap();
+        assert_eq!(failed.request_id, "new repair");
+        assert_eq!(failed.repair_only_hash(), Some(previous.sha256.as_str()));
+        assert_ne!(failed.sha256, previous.sha256);
+        failed.finalized = false;
+        failed.state = UpdateState::Starting;
+        failed.transition(UpdateState::Done).unwrap();
+        assert_eq!(failed.repair_only_hash(), None);
+    }
+
+    #[test]
+    fn only_candidate_writes_done() {
+        let root = tempfile::tempdir().unwrap();
+        let mut starting = super::super::receipt::tests::sample();
+        starting.state = UpdateState::Starting;
+        starting.arm_nonce = Some("armed".into());
+        starting.candidate_generation = Some("loaded candidate definition".into());
+        UpdateLock::try_acquire(root.path())
+            .unwrap()
+            .unwrap()
+            .write(&starting)
+            .unwrap();
+        assert!(commit_starting(
+            root.path(),
+            &starting,
+            "previous image",
+            starting.candidate_generation.as_deref()
+        )
+        .is_err());
+        assert!(commit_starting(
+            root.path(),
+            &starting,
+            &starting.sha256,
+            Some("old launchd definition")
+        )
+        .is_err());
+        assert_eq!(
+            Receipt::read(root.path()).unwrap().unwrap().state,
+            UpdateState::Starting
+        );
+        let lock = UpdateLock::try_acquire(root.path()).unwrap().unwrap();
+        let mut rejected = starting.clone();
+        rejected.state = UpdateState::Restoring;
+        lock.write(&rejected).unwrap();
+        drop(lock);
+        assert!(commit_starting(
+            root.path(),
+            &starting,
+            &starting.sha256,
+            starting.candidate_generation.as_deref()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn done_before_store_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut starting = super::super::receipt::tests::sample();
+        starting.state = UpdateState::Starting;
+        starting.arm_nonce = Some("armed".into());
+        starting.candidate_generation = Some("fixture".into());
+        UpdateLock::try_acquire(root.path())
+            .unwrap()
+            .unwrap()
+            .write(&starting)
+            .unwrap();
+        commit_starting(root.path(), &starting, &starting.sha256, Some("fixture")).unwrap();
+        assert_eq!(
+            Receipt::read(root.path()).unwrap().unwrap().state,
+            UpdateState::Done
+        );
+        let production = include_str!("../server.rs")
+            .split("pub async fn serve_at(")
+            .nth(1)
+            .unwrap();
+        // These startup operations can write a one-way receipt or admit RPCs.
+        // The candidate must prove the bound listener before reaching them.
+        let bind = production.find("TcpListener::bind").unwrap();
+        let commit = production.find("super::update::candidate_commit").unwrap();
+        assert!(bind < commit);
+        for boundary in [
+            "CatalogService::for_agent",
+            "with_task_host(&task_root)",
+            "serve_bound(",
+        ] {
+            assert!(commit < production.find(boundary).unwrap(), "{boundary}");
+        }
     }
 }

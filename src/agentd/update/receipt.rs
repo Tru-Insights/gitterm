@@ -113,6 +113,10 @@ pub struct Receipt {
     pub candidate_plist_sha256: Option<String>,
     #[serde(default)]
     pub candidate_generation: Option<String>,
+    #[serde(default)]
+    pub(super) use_retained_backup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) repair_only_sha256: Option<String>,
     pub policy: UpdatePolicy,
     pub state: UpdateState,
     pub deadline_secs: u64,
@@ -127,6 +131,17 @@ impl Receipt {
         read_json(&root.join(RECEIPT_FILE))
     }
 
+    pub(super) fn repair_only_hash(&self) -> Option<&str> {
+        self.repair_only_sha256.as_deref().or_else(|| {
+            (self.state == UpdateState::Failed
+                && self
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|error| error.code == "restore_failed"))
+            .then_some(self.sha256.as_str())
+        })
+    }
+
     pub fn transition(&mut self, state: UpdateState) -> Result<()> {
         if self.finalized || !self.state.permits(state) {
             bail!(
@@ -138,6 +153,9 @@ impl Receipt {
         }
         if state == UpdateState::Restoring {
             self.restore_origin = Some(self.state);
+        }
+        if state == UpdateState::Done {
+            self.repair_only_sha256 = None;
         }
         self.finalized = self.state.can_cancel()
             && matches!(state, UpdateState::Failed | UpdateState::Cancelled);
@@ -253,11 +271,11 @@ pub(super) fn sync_directory(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
-    fn sample() -> Receipt {
+    pub(in crate::agentd::update) fn sample() -> Receipt {
         Receipt {
             request_id: "fixture".into(),
             kind: UpdateKind::Update,
@@ -273,6 +291,8 @@ mod tests {
             prev_plist_sha256: None,
             candidate_plist_sha256: None,
             candidate_generation: None,
+            use_retained_backup: false,
+            repair_only_sha256: None,
             policy: UpdatePolicy::WhenIdle,
             state: UpdateState::Staged,
             deadline_secs: 90,

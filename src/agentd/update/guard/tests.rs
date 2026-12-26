@@ -157,6 +157,8 @@ impl Fixture {
             prev_plist_sha256: Some(hash_file(&paths.plist).unwrap()),
             candidate_plist_sha256: Some(hash_file(&paths.next_plist()).unwrap()),
             candidate_generation: Some("fixture generation".into()),
+            use_retained_backup: false,
+            repair_only_sha256: None,
             policy: UpdatePolicy::Now,
             state: UpdateState::Activating,
             deadline_secs: 0,
@@ -291,8 +293,105 @@ fn finalized_receipt_leaves_an_owner_stopped_agent_unloaded() {
     assert_eq!(fixture.supervisor.loaded.get(), None);
 }
 
+#[test]
+fn cancellation_and_a_successor_arm_survive_finalization() {
+    let fixture = Fixture::new(Candidate::Good);
+    let paths = &fixture.paths;
+    let receipt = Receipt::read(&paths.root).unwrap().unwrap();
+    activate(paths, &fixture.supervisor, &receipt).unwrap();
+    let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+    let completed = lock.read().unwrap().unwrap();
+    assert_eq!(completed.state, UpdateState::Done);
+    let successor = Arm::claim(&lock).unwrap();
+    drop(lock);
+    finalize(paths, &fixture.supervisor, &completed).unwrap();
+    assert_eq!(Arm::read(&paths.root).unwrap(), Some(successor.clone()));
+    let mut watched = None;
+    assert!(watch_arm(paths, &mut watched).unwrap());
+    let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+    successor.remove_if_current(&lock).unwrap();
+    drop(lock);
+    assert!(!watch_arm(paths, &mut watched).unwrap());
+    fixture.settled(true);
+}
+
+#[test]
+fn guard_unavailable_leaves_the_agent_running() {
+    struct DisabledGuard;
+
+    impl Supervisor for DisabledGuard {
+        fn job(&self, label: &str) -> Result<Option<Job>> {
+            assert!(label.ends_with(".update-guard"));
+            Ok(None)
+        }
+        fn bootstrap(&self, plist: &Path) -> Result<()> {
+            assert!(plist
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".update-guard.plist"));
+            bail!("fixture guard is disabled")
+        }
+        fn bootout(&self, _: &str) -> Result<()> {
+            panic!("preflight cannot boot out the serving agent")
+        }
+        fn kick(&self, _: &str) -> Result<()> {
+            panic!("preflight must stop when bootstrap fails")
+        }
+    }
+
+    let fixture = Fixture::new(Candidate::Good);
+    let paths = &fixture.paths;
+    let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+    let mut pending = lock.read().unwrap().unwrap();
+    pending.kind = UpdateKind::Transition;
+    pending.state = UpdateState::Staged;
+    pending.arm_nonce = None;
+    let bundle_binary = super::super::package::package_binary(&pending.package);
+    fs::create_dir_all(bundle_binary.parent().unwrap()).unwrap();
+    fs::copy(paths.next_binary(), &bundle_binary).unwrap();
+    pending.staged_identity =
+        super::super::files::file_identity(&fs::File::open(paths.next_binary()).unwrap()).unwrap();
+    lock.write(&pending).unwrap();
+    drop(lock);
+    let failed = match super::super::activation::arm(paths, &pending, &DisabledGuard) {
+        Ok(_) => panic!("disabled guard was armed"),
+        Err(error) => error,
+    };
+    assert!(format!("{failed:#}").contains("fixture guard is disabled"));
+    assert!(Arm::read(&paths.root).unwrap().is_none());
+    assert_eq!(
+        Receipt::read(&paths.root).unwrap().unwrap().state,
+        UpdateState::Staged
+    );
+    assert_eq!(fs::read_to_string(&paths.binary).unwrap(), "old binary");
+    assert_eq!(fs::read_to_string(&paths.plist).unwrap(), "old plist");
+}
+
+#[test]
+fn damaged_backup_is_rejected() {
+    let fixture = Fixture::new(Candidate::Exits);
+    fs::write(fixture.paths.old_binary(), "damaged old binary").unwrap();
+    fs::write(fixture.paths.guard_binary(), "old binary").unwrap();
+    for _ in 0..ATTEMPT_LIMIT {
+        let error = supervise(&fixture.paths, &fixture.supervisor).unwrap_err();
+        assert!(format!("{error:#}").contains("no longer matches"));
+    }
+    fixture.run();
+    let receipt = Receipt::read(&fixture.paths.root).unwrap().unwrap();
+    assert!(receipt.finalized);
+    assert_eq!(receipt.state, UpdateState::Failed);
+    assert_eq!(receipt.repair_only_hash(), Some(receipt.sha256.as_str()));
+    assert_eq!(receipt.last_error.unwrap().code, "restore_failed");
+    assert_eq!(
+        fs::read_to_string(&fixture.paths.binary).unwrap(),
+        "candidate binary"
+    );
+}
+
 const SCRATCH_ROOT: &str = "GITTERM_SLICE4_SCRATCH_HOME";
 const SCRATCH_LABEL: &str = "GITTERM_SLICE4_SCRATCH_LABEL";
+const SCRATCH_ARM_POINT: &str = "GITTERM_SLICE4_SCRATCH_ARM_POINT";
 
 #[test]
 #[ignore = "runs only as a randomized launchd scratch child"]
@@ -313,6 +412,29 @@ fn launchd_scratch_child() {
                 .starts_with("/private/var/folders")
     );
     let paths = Paths::under(root.into(), &label);
+    if let Ok(point) = std::env::var(SCRATCH_ARM_POINT) {
+        let supervisor = Launchd::current();
+        let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+        let arm = Arm::claim(&lock).unwrap();
+        drop(lock);
+        assert!(matches!(
+            point.as_str(),
+            "claimed" | "acknowledged" | "committed"
+        ));
+        if point != "claimed" {
+            arm.wait_for_ack(&paths, &supervisor).unwrap();
+        }
+        if point == "committed" {
+            let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+            let mut receipt = lock.read().unwrap().unwrap();
+            receipt.arm_nonce = Some(arm.nonce);
+            receipt.transition(UpdateState::Activating).unwrap();
+            lock.write(&receipt).unwrap();
+        }
+        // SAFETY: Only this isolated installer fixture is killed.
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        unreachable!("scratch activator survived its kill");
+    }
     let supervisor = CrashAfterBootout {
         native: Launchd::current(),
         paths: paths.clone(),
@@ -415,7 +537,15 @@ fn scratch_plist(
 #[test]
 #[ignore = "uses macOS launchd with randomized scratch labels"]
 fn scratch_launchd_recovers_without_manual_kick() {
-    for (kill_guard, agent_first) in [(true, true), (false, false)] {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let installers = [false, true].into_iter().flat_map(|loaded| {
+        ["claimed", "acknowledged", "committed"].map(|point| (false, loaded, Some(point)))
+    });
+    for (kill_guard, agent_first, arm_point) in [(true, true, None), (false, false, None)]
+        .into_iter()
+        .chain(installers)
+    {
         let root = tempfile::tempdir().unwrap();
         let label = format!(
             "org.example.gitterm-slice4.{}",
@@ -475,8 +605,8 @@ fn scratch_launchd_recovers_without_manual_kick() {
             arguments,
             &[
                 (SCRATCH_ROOT, home.clone()),
-                (SCRATCH_LABEL, label),
-                ("HOME", home),
+                (SCRATCH_LABEL, label.clone()),
+                ("HOME", home.clone()),
             ],
             plist::Value::Dictionary([("SuccessfulExit", false)].into_iter().collect()),
         );
@@ -499,18 +629,51 @@ fn scratch_launchd_recovers_without_manual_kick() {
             prev_plist_sha256: Some(hash_file(&paths.old_plist()).unwrap()),
             candidate_plist_sha256: Some(hash_file(&paths.next_plist()).unwrap()),
             candidate_generation: Some("fixture".into()),
+            use_retained_backup: false,
+            repair_only_sha256: None,
             policy: UpdatePolicy::Now,
-            state: UpdateState::Activating,
+            state: if arm_point.is_some() {
+                UpdateState::Staged
+            } else {
+                UpdateState::Activating
+            },
             deadline_secs: 1,
             last_error: None,
             restore_origin: None,
-            arm_nonce: Some("scratch".into()),
+            arm_nonce: arm_point.is_none().then(|| "scratch".into()),
             finalized: false,
         })
         .unwrap();
         drop(lock);
         scratch.supervisor.bootstrap(&paths.guard_plist()).unwrap();
-        if !agent_first {
+        if let Some(point) = arm_point {
+            let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "agentd::update::guard::tests::launchd_scratch_child",
+                ])
+                .env(SCRATCH_ROOT, &home)
+                .env(SCRATCH_LABEL, &label)
+                .env(SCRATCH_ARM_POINT, point)
+                .output()
+                .unwrap();
+            assert_eq!(
+                outcome.status.signal(),
+                Some(libc::SIGKILL),
+                "{}",
+                String::from_utf8_lossy(&outcome.stderr)
+            );
+            if point != "committed" {
+                let receipt = Receipt::read(&paths.root).unwrap().unwrap();
+                assert_eq!(receipt.state, UpdateState::Staged);
+                assert_eq!(
+                    scratch.supervisor.job(&paths.label).unwrap().is_some(),
+                    agent_first
+                );
+                continue;
+            }
+        } else if !agent_first {
             let _ = scratch.supervisor.bootstrap(&paths.plist);
         }
         let deadline = Instant::now() + Duration::from_secs(45);
@@ -601,4 +764,153 @@ fn update_lock_sound() {
         }
     }
     assert!(completions.into_iter().all(|count| count > 0));
+}
+
+#[test]
+fn watchdog_deadline_is_awake_time() {
+    let fixture = Fixture::new(Candidate::Exits);
+    let paths = &fixture.paths;
+    fs::copy(paths.next_binary(), &paths.binary).unwrap();
+    fs::copy(paths.next_plist(), &paths.plist).unwrap();
+    let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+    let mut receipt = lock.read().unwrap().unwrap();
+    receipt.deadline_secs = 1;
+    receipt.transition(UpdateState::Starting).unwrap();
+    lock.write(&receipt).unwrap();
+    drop(lock);
+    let mut wall_elapsed = Duration::ZERO;
+    let frozen_uptime = Instant::now();
+    wait_starting(paths, &fixture.supervisor, &receipt, &mut None, || {
+        wall_elapsed += Duration::from_secs(300);
+        if wall_elapsed == Duration::from_secs(900) {
+            let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+            let mut receipt = lock.read().unwrap().unwrap();
+            assert_eq!(receipt.state, UpdateState::Starting);
+            receipt.transition(UpdateState::Done).unwrap();
+            lock.write(&receipt).unwrap();
+        }
+        frozen_uptime
+    })
+    .unwrap();
+    assert_eq!(wall_elapsed, Duration::from_secs(900));
+    fixture.run();
+    fixture.settled(true);
+}
+
+#[test]
+fn plist_change_ordering() {
+    let fixture = Fixture::new(Candidate::Exits);
+    fixture.run();
+    fixture.settled(false);
+    assert_eq!(
+        &*fixture.supervisor.calls.borrow(),
+        &["bootout", "bootstrap", "bootout", "bootstrap"]
+    );
+    assert_eq!(
+        fs::read_to_string(&fixture.paths.plist).unwrap(),
+        "old plist"
+    );
+}
+
+#[test]
+fn transition_update_guarded() {
+    for (candidate, succeeds) in [(Candidate::Good, true), (Candidate::Exits, false)] {
+        let fixture = Fixture::new(candidate);
+        let lock = UpdateLock::try_acquire(&fixture.paths.root)
+            .unwrap()
+            .unwrap();
+        let mut transition = lock.read().unwrap().unwrap();
+        transition.kind = UpdateKind::Transition;
+        lock.write(&transition).unwrap();
+        drop(lock);
+        fixture.run();
+        fixture.settled(succeeds);
+        let calls = fixture.supervisor.calls.borrow();
+        assert_eq!(&calls[..2], &["bootout", "bootstrap"]);
+        assert_eq!(calls.len(), if succeeds { 2 } else { 4 });
+        assert_eq!(
+            previous_failure(&fixture.paths.root, &transition.sha256)
+                .unwrap()
+                .is_some(),
+            !succeeds,
+        );
+    }
+}
+
+#[test]
+fn transition_rollback_before_done() {
+    use super::super::activation::commit_rollback;
+
+    for before_done in [true, false] {
+        let fixture = Fixture::new(Candidate::Exits);
+        let paths = &fixture.paths;
+        let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+        let mut transition = lock.read().unwrap().unwrap();
+        transition.kind = UpdateKind::Transition;
+        if !before_done {
+            transition.state = UpdateState::Done;
+            transition.finalized = true;
+            fs::copy(paths.next_binary(), &paths.binary).unwrap();
+            fs::copy(paths.next_plist(), &paths.plist).unwrap();
+            fixture.supervisor.loaded.set(Some(true));
+        }
+        lock.write(&transition).unwrap();
+        let arm = Arm::claim(&lock).unwrap();
+        drop(lock);
+        let watch = arm.watch_and_ack(&paths.root).unwrap().unwrap();
+        if !before_done {
+            let error = commit_rollback(paths, &transition, &arm, true).unwrap_err();
+            assert!(error.to_string().contains("completed or changed"));
+            let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+            let arm = Arm::claim(&lock).unwrap();
+            drop(lock);
+            let _watch = arm.watch_and_ack(&paths.root).unwrap().unwrap();
+            commit_rollback(paths, &transition, &arm, false).unwrap();
+        } else {
+            commit_rollback(paths, &transition, &arm, true).unwrap();
+        }
+        drop(watch);
+        // Recovery starts from the durable rollback write alone.
+        fixture.run();
+        fixture.settled(false);
+        assert_eq!(
+            previous_failure(&paths.root, &transition.sha256)
+                .unwrap()
+                .unwrap()
+                .code,
+            "rolled_back_by_owner"
+        );
+    }
+}
+
+#[test]
+fn same_id_explicit_retry_survives_guard_restart() {
+    let fixture = Fixture::new(Candidate::Exits);
+    let paths = &fixture.paths;
+    let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+    let mut retry = lock.read().unwrap().unwrap();
+    drop(lock);
+    fixture.run();
+    fixture.settled(false);
+    let previous = previous_failure(&paths.root, &retry.sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous.code, "candidate_startup");
+    fs::copy(&paths.binary, paths.old_binary()).unwrap();
+    fs::copy(&paths.plist, paths.old_plist()).unwrap();
+    fs::write(paths.next_binary(), "candidate binary").unwrap();
+    fs::write(paths.next_plist(), "candidate plist").unwrap();
+    retry.arm_nonce = Some("retry-arm".into());
+    UpdateLock::try_acquire(&paths.root)
+        .unwrap()
+        .unwrap()
+        .write(&retry)
+        .unwrap();
+    let restarted = FakeLaunchd::new(paths.clone(), Candidate::Good);
+    supervise(paths, &restarted).unwrap();
+    let done = Receipt::read(&paths.root).unwrap().unwrap();
+    assert_eq!(
+        (done.request_id, done.state, done.finalized),
+        (retry.request_id, UpdateState::Done, true)
+    );
 }

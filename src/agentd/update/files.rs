@@ -207,6 +207,12 @@ pub fn running_sha256() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    const IMAGE_TEST_ROOT: &str = "GITTERM_SLICE4_IMAGE_TEST_ROOT";
 
     #[test]
     fn running_image_matches_the_open_executable() {
@@ -215,6 +221,62 @@ mod tests {
             file_identity(&file).unwrap(),
             file_identity(&File::open(std::env::current_exe().unwrap()).unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    #[ignore = "only executed by the isolated executable-replacement fixture"]
+    fn mapped_image_fixture_child() {
+        let Ok(root) = std::env::var(IMAGE_TEST_ROOT) else {
+            return;
+        };
+        let root = PathBuf::from(root).canonicalize().unwrap();
+        assert!(std::env::current_exe().unwrap().starts_with(&root));
+        assert!(open_running_image().is_ok());
+        fs::write(root.join("ready"), b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !root.join("replaced").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "parent did not replace the fixture image"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(open_running_image().is_err());
+    }
+
+    #[test]
+    fn running_image_refuses_replaced_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let image = root.join("fixture-agent");
+        fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+        let mut child = Command::new(&image)
+            .args([
+                "--ignored",
+                "--exact",
+                "agentd::update::files::tests::mapped_image_fixture_child",
+            ])
+            .env(IMAGE_TEST_ROOT, &root)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !root.join("ready").exists() && Instant::now() < deadline {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "fixture exited before its image was replaced"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !root.join("ready").exists() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("fixture did not check its original image");
+        }
+        let replacement = root.join("replacement");
+        fs::copy("/usr/bin/true", &replacement).unwrap();
+        fs::rename(&replacement, &image).unwrap();
+        fs::write(root.join("replaced"), b"").unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]

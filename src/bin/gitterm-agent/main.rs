@@ -13,6 +13,8 @@ mod attach;
 mod desktop_install;
 #[cfg(unix)]
 mod install;
+#[cfg(target_os = "macos")]
+mod update;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:8797";
 const AGENT_ADDR_ENV: &str = "GITTERM_V6_AGENT_ADDR";
@@ -125,7 +127,20 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             gitterm::agentd::update::rollback(before_done).await?;
             Ok(())
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        Some("update") => update::run(args, false).await,
+        #[cfg(target_os = "macos")]
+        Some("rollback-installed") => {
+            let before_done = match args.next().as_deref() {
+                None => false,
+                Some("--before-done") if args.next().is_none() => true,
+                _ => return Err("usage: rollback-installed [--before-done]".into()),
+            };
+            update::rollback_installed(before_done).await
+        }
+        #[cfg(target_os = "macos")]
+        Some("install") => update::run(args, true).await,
+        #[cfg(all(unix, not(target_os = "macos")))]
         Some("install") => {
             if args.next().is_some() {
                 return Err("install takes no arguments".into());

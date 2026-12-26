@@ -5,11 +5,23 @@ shopt -s nullglob
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 die() { echo "install-gpui: $*" >&2; exit 1; }
 LAUNCH=false
-if [ "${1:-}" = --launch ]; then
-    LAUNCH=true
+RESTART_AGENT=false
+RETRY_FAILED=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --launch) LAUNCH=true ;;
+        --restart-agent) RESTART_AGENT=true ;;
+        --retry-failed-package) RETRY_FAILED=true ;;
+        *) break ;;
+    esac
     shift
+done
+BEFORE_DONE=false
+if [ "$#" -eq 2 ] && [ "$1" = --rollback-agent ] && [ "$2" = --before-done ]; then
+    BEFORE_DONE=true
+    set -- --rollback-agent
 fi
-[ "$#" -eq 1 ] || die "Usage: $0 [--launch] <built .app> | --rollback"
+[ "$#" -eq 1 ] || die "Usage: $0 [--launch] [--restart-agent] [--retry-failed-package] <built .app> | --rollback | --rollback-agent [--before-done]"
 DESKTOP_ROOT=${GITTERM_V6_CONFIG_DIR:-"$HOME/.config/gitterm-v6"}
 AGENT_ROOT=${GITTERM_V6_AGENT_CONFIG_DIR:-"$HOME/.config/gitterm-v6-agent"}
 INSTALL_DIR=${GITTERM_GPUI_INSTALL_DIR:-"$HOME/Applications"}
@@ -17,6 +29,14 @@ INSTALL_DIR=${GITTERM_GPUI_INSTALL_DIR:-"$HOME/Applications"}
 mkdir -p "$INSTALL_DIR"
 INSTALL_DIR=$(cd "$INSTALL_DIR" && pwd -P)
 CURRENT="$INSTALL_DIR/GitTerm GPUI.app"
+if [ "$1" = --rollback-agent ]; then
+    agent="$CURRENT/Contents/MacOS/gitterm-v6-agent"
+    [ -x "$agent" ] || die "The installed app has no agent rollback command"
+    if [ "$BEFORE_DONE" = true ]; then
+        exec "$agent" rollback-installed --before-done
+    fi
+    exec "$agent" rollback-installed
+fi
 LOCK="$INSTALL_DIR/.gitterm-gpui-install.lock"
 mkdir "$LOCK" 2>/dev/null || die "Another install is active (or inspect stale lock): $LOCK"
 STAGE=
@@ -160,6 +180,17 @@ while [ "${#BACKUPS[@]}" -gt 3 ]; do
 done
 echo "GitTerm GPUI: $OLD_VERSION -> $NEW_VERSION"
 echo "Installed at: $CURRENT"
+
+if [ -z "$ROLLBACK" ]; then
+    agent="$CURRENT/Contents/MacOS/gitterm-v6-agent"
+    set -- update --package "$CURRENT"
+    [ "$RESTART_AGENT" = false ] || set -- "$@" --restart-agent
+    [ "$RETRY_FAILED" = false ] || set -- "$@" --retry-failed-package
+    if ! "$agent" "$@"; then
+        echo "GitTerm GPUI installed successfully. The agent update failed." >&2
+        exit 1
+    fi
+fi
 
 if [ "$LAUNCH" = true ]; then
     task_store_version=$(/usr/libexec/PlistBuddy -c 'Print :GitTermAgentTaskStoreVersion' "$CURRENT/Contents/Info.plist" 2>/dev/null) || task_store_version=

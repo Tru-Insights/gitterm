@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
 use tokio::sync::{mpsc, watch, Mutex};
@@ -19,6 +25,7 @@ pub(in crate::agentd) struct UpdateDriver {
     paths: Paths,
     changes: watch::Sender<Option<Receipt>>,
     operations: Mutex<()>,
+    draining: AtomicBool,
 }
 
 impl UpdateDriver {
@@ -35,9 +42,14 @@ impl UpdateDriver {
                 paths,
                 changes: watch::channel(receipt).0,
                 operations: Mutex::new(()),
+                draining: AtomicBool::new(false),
             })))
         })
         .await?
+    }
+
+    pub(in crate::agentd) fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
     }
 
     pub(in crate::agentd) fn subscribe(&self) -> watch::Receiver<Option<Receipt>> {
@@ -64,7 +76,7 @@ impl UpdateDriver {
             UpdateKind::Update,
             policy,
             retry_failed_package,
-            false,
+            id.starts_with("install:"),
         )
         .await;
         let copy = self.paths.clone();
@@ -127,7 +139,7 @@ impl UpdateDriver {
         loop {
             let pending = changes.borrow_and_update().clone();
             let current = *activity.borrow_and_update();
-            let pending = pending.filter(|r| r.state.can_cancel());
+            let pending = pending.filter(|r| r.kind == UpdateKind::Update && r.state.can_cancel());
             if let Some(pending) = pending.as_ref() {
                 if can_drain(pending.policy, &current) {
                     let package_changed = {
@@ -189,6 +201,7 @@ impl UpdateDriver {
                     .await?;
                     match result {
                         Ok(Some((armed, receipt))) => {
+                            self.draining.store(true, Ordering::Release);
                             armed.expire_after_drain_deadline(self.paths.clone());
                             self.changes.send_replace(Some(receipt));
                             drain

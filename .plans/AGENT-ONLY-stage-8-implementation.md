@@ -912,6 +912,8 @@ shows the reason and repair actions for both.
   activation occur only after the commit. If a restore exhausts its
   attempts and leaves the candidate installed, that process can serve
   from `failed` without one-way store activation and reports failure.
+  Preserve the repair-only image hash across later receipts until a
+  candidate commits `done`, including if the next repair fails to stage.
   A stale candidate from a different executable cannot serve after
   rollback. An equal-hash repair is distinguished by its receipt and
   plist, not by the executable hash.

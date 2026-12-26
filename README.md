@@ -36,6 +36,18 @@ For an upgrade from GitTerm V6, run `scripts/install-gpui.sh` with the
 unpacked release bundle. See the [macOS installer guide](gpui/README.md#versioned-package-install-and-rollback)
 for retirement and rollback details.
 
+The installer reports the agent update separately after committing the app.
+Use `--restart-agent` to approve interrupting active work. Use
+`--retry-failed-package` to retry a package that already failed, or
+`--rollback-agent` to ask the update guard to restore the previous compatible
+agent. A failed update or automatic rollback exits nonzero after the app
+installs.
+
+Roll out a release on the laptop first. Install the same package on the Mac
+mini only after the laptop reports `done <version>` for that package or
+shows the completed update in Settings. Stop the rollout if the laptop
+reports a failed or rolled-back update. See the [Mac mini deployment steps](docs/AGENT_INSTALL.md#mac-mini-deployment).
+
 ### Features Overview
 
 #### Terminal Logs (optional)

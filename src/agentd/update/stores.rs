@@ -129,6 +129,11 @@ pub(in crate::agentd) fn check_read_only(root: &Path) -> Result<BTreeSet<String>
     if required.contains(&handoff("q")) {
         super::super::stage6::pane::check_update_ledger(root)?;
     }
+    super::super::stage6::check_update_stores(
+        root,
+        required.contains(&handoff("rfl")),
+        required.contains(&handoff("b")),
+    )?;
     Ok(required)
 }
 

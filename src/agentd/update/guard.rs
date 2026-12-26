@@ -28,7 +28,16 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 const BOOTOUT_WAIT: Duration = Duration::from_secs(30);
 
 pub fn run() -> Result<()> {
-    supervise(&Paths::live()?, &Launchd::current())
+    let paths = Paths::live()?;
+    let supervisor = Launchd::current();
+    if supervisor
+        .job(&paths.guard_label())?
+        .and_then(|job| job.pid)
+        != Some(std::process::id() as i32)
+    {
+        bail!("update-guard must be started by its launchd job");
+    }
+    supervise(&paths, &supervisor)
 }
 
 pub(super) fn supervise(paths: &Paths, supervisor: &impl Supervisor) -> Result<()> {
@@ -124,7 +133,7 @@ fn run_state(
             snapshot,
             "candidate startup retry limit reached",
         ),
-        Starting => wait_starting(paths, supervisor, snapshot, watched),
+        Starting => wait_starting(paths, supervisor, snapshot, watched, Instant::now),
         Restoring => {
             if attempt > ATTEMPT_LIMIT {
                 restore_failed(paths, supervisor, snapshot, "restore retry limit reached")
@@ -137,6 +146,7 @@ fn run_state(
                 return Ok(());
             };
             latest.state = Failed;
+            mark_repair_only(paths, &mut latest);
             latest.last_error = Some(UpdateFailure {
                 code: "restore_failed".into(),
                 detail: "launchd could not load the restored agent after five attempts".into(),
@@ -295,12 +305,13 @@ fn wait_starting(
     supervisor: &impl Supervisor,
     snapshot: &Receipt,
     watched: &mut Option<(Arm, Watch)>,
+    mut awake_now: impl FnMut() -> Instant,
 ) -> Result<()> {
     if let Err(error) = ensure_candidate(paths, supervisor, snapshot) {
         return begin_restore(paths, supervisor, snapshot, &format!("{error:#}"));
     }
-    let deadline = Instant::now() + Duration::from_secs(snapshot.deadline_secs);
-    while Instant::now() < deadline {
+    let deadline = awake_now() + Duration::from_secs(snapshot.deadline_secs);
+    while awake_now() < deadline {
         let Some(latest) = Receipt::read(&paths.root)? else {
             bail!("starting receipt disappeared")
         };
@@ -332,13 +343,13 @@ fn begin_restore(
     };
     let lock = match UpdateLock::acquire(&paths.root, lock_wait) {
         Ok(lock) => lock,
-        Err(error) => {
-            if UpdateLock::try_acquire(&paths.root)?.is_some() {
-                return Err(error);
+        Err(_) => match UpdateLock::try_acquire(&paths.root)? {
+            Some(lock) => lock,
+            None => {
+                bootout(paths, supervisor)?;
+                UpdateLock::acquire(&paths.root, LOCK_WAIT)?
             }
-            bootout(paths, supervisor)?;
-            UpdateLock::acquire(&paths.root, LOCK_WAIT)?
-        }
+        },
     };
     let mut receipt = lock.read()?.context("update receipt disappeared")?;
     if !same_receipt(&receipt, snapshot) || receipt.state != snapshot.state {
@@ -411,6 +422,7 @@ fn restore_failed(
     let Some((lock, mut receipt)) = reacquire(paths, snapshot)? else {
         return Ok(());
     };
+    mark_repair_only(paths, &mut receipt);
     receipt.last_error = Some(UpdateFailure {
         code: "restore_failed".into(),
         detail: detail.into(),
@@ -419,6 +431,12 @@ fn restore_failed(
     lock.write(&receipt)?;
     drop(lock);
     ensure_loaded(paths, supervisor)
+}
+
+fn mark_repair_only(paths: &Paths, receipt: &mut Receipt) {
+    if hash_file(&paths.binary).is_ok_and(|installed| installed == receipt.sha256) {
+        receipt.repair_only_sha256 = Some(receipt.sha256.clone());
+    }
 }
 
 fn finalize(paths: &Paths, supervisor: &impl Supervisor, snapshot: &Receipt) -> Result<()> {

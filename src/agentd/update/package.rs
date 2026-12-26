@@ -1,7 +1,6 @@
 use std::{
     ffi::OsStr,
     fs,
-    io::{Read, Seek, SeekFrom},
     net::SocketAddr,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -11,7 +10,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Command,
 };
 use tonic::transport::Endpoint;
@@ -22,7 +21,9 @@ use super::{
     stores::required_store_support,
 };
 use crate::agentd::{
-    protocol::v6::{git_term_agent_client::GitTermAgentClient, HandshakeRequest},
+    protocol::v6::{
+        git_term_agent_client::GitTermAgentClient, HandshakeRequest, HandshakeResponse,
+    },
     server::PROTOCOL_VERSION,
     state_handoff::open_regular,
 };
@@ -148,7 +149,7 @@ pub async fn verify_package(
         bail!("candidate version {version} is older than {current_version}");
     }
     verify_store_support(&staged, root).await?;
-    candidate_selfcheck(&staged, root, token, &version).await?;
+    candidate_selfcheck(&staged, root, token, &version, SELFCHECK_TIMEOUT).await?;
     let verified = StagedPackage {
         sha256: hash,
         version,
@@ -216,44 +217,65 @@ async fn command(program: &Path, args: &[&OsStr]) -> Result<Command> {
 
 /// Bound each command's wall time and cap the amount of output read into memory.
 pub async fn capture(program: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
-    let stdout = tempfile::tempfile()?;
-    let stderr = tempfile::tempfile()?;
     let mut child = command(program, args)
         .await?
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("run {}", program.display()))?;
-    let status = match tokio::time::timeout(TOOL_TIMEOUT, child.wait()).await {
-        Ok(status) => status?,
+    let stdout = child.stdout.take().context("missing subprocess stdout")?;
+    let stderr = child.stderr.take().context("missing subprocess stderr")?;
+    let command_result = tokio::time::timeout(TOOL_TIMEOUT, async {
+        tokio::try_join!(
+            child.wait(),
+            async {
+                let mut bytes = Vec::new();
+                stdout.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).await?;
+                if bytes.len() > MAX_OUTPUT as usize {
+                    return Err(std::io::Error::other(
+                        "agent command output exceeds 64 kilobytes",
+                    ));
+                }
+                Ok(bytes)
+            },
+            stderr_tail(stderr),
+        )
+    })
+    .await;
+    let (status, output, stderr) = match command_result {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            if child.try_wait()?.is_none() {
+                child.kill().await?;
+            }
+            return Err(error).with_context(|| format!("run {}", program.display()));
+        }
         Err(_) => {
-            child.kill().await?;
+            if child.try_wait()?.is_none() {
+                child.kill().await?;
+            }
             bail!("{} timed out", program.display());
         }
     };
     if !status.success() {
-        let tail = blocking(move || last_stderr(stderr)).await?;
-        bail!("{} exited {status}: {tail}", program.display());
+        bail!("{} exited {status}: {stderr}", program.display());
     }
-    blocking(move || {
-        if stdout.metadata()?.len() > MAX_OUTPUT {
-            bail!("agent command output exceeds {MAX_OUTPUT} bytes");
-        }
-        let mut output = Vec::new();
-        let mut stdout = stdout;
-        stdout.seek(SeekFrom::Start(0))?;
-        stdout.take(MAX_OUTPUT).read_to_end(&mut output)?;
-        Ok(output)
-    })
-    .await
+    Ok(output)
 }
 
-fn last_stderr(mut stderr: fs::File) -> Result<String> {
-    let offset = stderr.metadata()?.len().saturating_sub(4096);
-    stderr.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    stderr.take(4096).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+async fn stderr_tail(mut stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<String> {
+    let mut tail = Vec::with_capacity(4096);
+    let mut chunk = [0; 4096];
+    loop {
+        let count = stderr.read(&mut chunk).await?;
+        if count == 0 {
+            break;
+        }
+        let discard = (tail.len() + count).saturating_sub(chunk.len());
+        tail.drain(..discard);
+        tail.extend_from_slice(&chunk[..count]);
+    }
+    Ok(String::from_utf8_lossy(&tail).into_owned())
 }
 
 async fn candidate_selfcheck(
@@ -261,6 +283,7 @@ async fn candidate_selfcheck(
     root: &Path,
     token: &Path,
     version: &str,
+    timeout: Duration,
 ) -> Result<()> {
     let token_value = {
         let token = token.to_owned();
@@ -270,7 +293,6 @@ async fn candidate_selfcheck(
         let root = root.to_owned();
         blocking(move || required_store_support(&root)).await?
     };
-    let stderr = tempfile::tempfile()?;
     let mut child = command(
         binary,
         &[
@@ -283,11 +305,12 @@ async fn candidate_selfcheck(
     )
     .await?
     .stdout(Stdio::piped())
-    .stderr(stderr.try_clone()?)
+    .stderr(Stdio::piped())
     .spawn()?;
     let output = child.stdout.take().context("missing self-check stdout")?;
-    let checked = tokio::time::timeout(SELFCHECK_TIMEOUT, async {
-        use tokio::io::AsyncReadExt as _;
+    let stderr = child.stderr.take().context("missing self-check stderr")?;
+    let mut stderr = tokio::spawn(stderr_tail(stderr));
+    let checked = tokio::time::timeout(timeout, async {
         let mut output = BufReader::new(output.take(128));
         let mut line = String::new();
         if output.read_line(&mut line).await? == 0 {
@@ -312,16 +335,7 @@ async fn candidate_selfcheck(
             .metadata_mut()
             .insert("authorization", format!("Bearer {token_value}").parse()?);
         let response = client.handshake(request).await?.into_inner();
-        if response.agent_version != version || response.protocol_version != PROTOCOL_VERSION {
-            bail!("candidate self-check reported the wrong version or protocol");
-        }
-        if required.iter().any(|store| {
-            !response.capabilities.iter().any(|capability| {
-                capability.strip_prefix(super::stores::SUPPORT_PREFIX) == Some(store.as_str())
-            })
-        }) {
-            bail!("candidate self-check did not open all active stores");
-        }
+        verify_handshake(&response, version, &required)?;
         drop(client);
         let status = child.wait().await?;
         if !status.success() {
@@ -331,13 +345,84 @@ async fn candidate_selfcheck(
     })
     .await;
     let error = match checked {
-        Ok(Ok(())) => return Ok(()),
+        Ok(Ok(())) => {
+            stderr.abort();
+            return Ok(());
+        }
         Ok(Err(error)) => error,
         Err(_) => anyhow::anyhow!("candidate self-check timed out"),
     };
     if child.try_wait()?.is_none() {
         child.kill().await?;
     }
-    let stderr = blocking(move || last_stderr(stderr)).await?;
+    let stderr = match tokio::time::timeout(Duration::from_millis(500), &mut stderr).await {
+        Ok(output) => output??,
+        Err(_) => {
+            stderr.abort();
+            String::new()
+        }
+    };
     bail!("{error}: {stderr}")
+}
+
+fn verify_handshake(
+    response: &HandshakeResponse,
+    version: &str,
+    required: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    if response.agent_version != version || response.protocol_version != PROTOCOL_VERSION {
+        bail!("candidate self-check reported the wrong version or protocol");
+    }
+    if required.iter().any(|store| {
+        !response.capabilities.iter().any(|capability| {
+            capability.strip_prefix(super::stores::SUPPORT_PREFIX) == Some(store.as_str())
+        })
+    }) {
+        bail!("candidate self-check did not open all active stores");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[tokio::test]
+    async fn selfcheck_refuses_bad_candidate() {
+        let root = tempfile::tempdir().unwrap();
+        let token = root.path().join("token");
+        fs::write(&token, "fixture-token").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        let exited = candidate_selfcheck(
+            Path::new("/usr/bin/false"),
+            root.path(),
+            &token,
+            "6.0.0",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(exited.to_string().contains("exited before opening"));
+        let hangs = root.path().join("hang");
+        fs::write(&hangs, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&hangs, fs::Permissions::from_mode(0o700)).unwrap();
+        let timeout = candidate_selfcheck(
+            &hangs,
+            root.path(),
+            &token,
+            "6.0.0",
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(timeout.to_string().contains("timed out"));
+        let response = HandshakeResponse {
+            agent_version: "6.0.1".into(),
+            protocol_version: PROTOCOL_VERSION,
+            ..Default::default()
+        };
+        assert!(verify_handshake(&response, "6.0.0", &Default::default()).is_err());
+        assert!(verify_handshake(&response, "6.0.1", &["task-store:1".into()].into()).is_err());
+    }
 }

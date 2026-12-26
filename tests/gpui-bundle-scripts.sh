@@ -108,6 +108,48 @@ case "$1" in
             exit 1
         fi
         ;;
+    update)
+        shift
+        [ "$1" = --package ] && [ "$2" = "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app" ]
+        shift 2
+        printf '%s\n' "$@" > "$GPUI_TEST_ROOT/update-flags"
+        mode=first
+        if [ -f "$GPUI_TEST_ROOT/update-mode" ]; then mode=$(cat "$GPUI_TEST_ROOT/update-mode"); fi
+        case "$mode" in
+            first) echo install >> "$GPUI_TEST_ROOT/update-actions"; echo "done fixture" ;;
+            busy)
+                echo transition >> "$GPUI_TEST_ROOT/update-actions"
+                echo "Agent update pending. Run the installer with --restart-agent."
+                ;;
+            lifecycle)
+                echo RequestUpdate >> "$GPUI_TEST_ROOT/update-actions"
+                echo "done fixture"
+                ;;
+            failed|rolled_back)
+                echo "$mode: fixture startup failure" >&2
+                exit 1
+                ;;
+            refused)
+                if ! printf '%s\n' "$@" | grep -Fxq -- --retry-failed-package; then
+                    echo "package_failed_before fixture" >&2
+                    exit 1
+                fi
+                echo "done fixture"
+                ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    rollback-installed)
+        if [ "${2:-}" = --before-done ]; then
+            if grep -Fxq done "$GPUI_TEST_ROOT/update-mode"; then
+                echo "Transition rollback is refused after done" >&2
+                exit 1
+            fi
+            echo before-done >> "$GPUI_TEST_ROOT/update-actions"
+        fi
+        printf '%s\n' rollback >> "$GPUI_TEST_ROOT/update-actions"
+        echo "rolled_back fixture"
+        ;;
     *) exit 1 ;;
 esac
 AGENT
@@ -340,3 +382,44 @@ rm "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app/Contents/MacOS/gitterm-v6-agent"
 "$INSTALL" --rollback > /dev/null
 assert_version 0.0.0
 echo 'PASS: GPUI packaging, verification, install, retention, rollback and refusal/failure paths'
+
+# The bundle is committed before agent maintenance starts.
+install_script_updates_agent() {
+    local app="$TEST_ROOT/fixtures/update.app"
+    make_app "$app" 101
+    : > "$TEST_ROOT/update-actions"
+    printf 'first\n' > "$TEST_ROOT/update-mode"
+    "$SCRIPT_DIR/install-gpui.sh" "$app" > "$TEST_ROOT/update.log"
+    grep -Fxq install "$TEST_ROOT/update-actions"
+    grep -Fxq 'done fixture' "$TEST_ROOT/update.log"
+    printf 'busy\n' > "$TEST_ROOT/update-mode"
+    "$SCRIPT_DIR/install-gpui.sh" "$app" > "$TEST_ROOT/update.log"
+    grep -Fq 'Agent update pending' "$TEST_ROOT/update.log"
+    grep -Fxq transition "$TEST_ROOT/update-actions"
+    assert_version 101
+    printf 'lifecycle\n' > "$TEST_ROOT/update-mode"
+    "$SCRIPT_DIR/install-gpui.sh" --restart-agent "$app" > "$TEST_ROOT/update.log"
+    grep -Fxq RequestUpdate "$TEST_ROOT/update-actions"
+    grep -Fxq -- --restart-agent "$TEST_ROOT/update-flags"
+    grep -Fxq 'done fixture' "$TEST_ROOT/update.log"
+    local result
+    for result in failed rolled_back refused; do
+        printf '%s\n' "$result" > "$TEST_ROOT/update-mode"
+        expect_failure "GitTerm GPUI installed successfully. The agent update failed." \
+            "$SCRIPT_DIR/install-gpui.sh" "$app"
+        assert_version 101
+    done
+    grep -Fq package_failed_before "$TEST_ROOT/failure.log"
+    "$SCRIPT_DIR/install-gpui.sh" --retry-failed-package "$app" > "$TEST_ROOT/update.log"
+    grep -Fxq -- --retry-failed-package "$TEST_ROOT/update-flags"
+    "$SCRIPT_DIR/install-gpui.sh" --rollback-agent > "$TEST_ROOT/update.log"
+    grep -Fxq rollback "$TEST_ROOT/update-actions"
+    grep -Fxq 'rolled_back fixture' "$TEST_ROOT/update.log"
+    printf 'activating\n' > "$TEST_ROOT/update-mode"
+    "$SCRIPT_DIR/install-gpui.sh" --rollback-agent --before-done > "$TEST_ROOT/update.log"
+    grep -Fxq before-done "$TEST_ROOT/update-actions"
+    printf 'done\n' > "$TEST_ROOT/update-mode"
+    expect_failure "Transition rollback is refused after done" \
+        "$SCRIPT_DIR/install-gpui.sh" --rollback-agent --before-done
+}
+install_script_updates_agent

@@ -2,7 +2,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
@@ -20,6 +20,9 @@ pub(super) trait Supervisor {
     fn bootstrap(&self, plist: &Path) -> Result<()>;
     fn bootout(&self, label: &str) -> Result<()>;
     fn kick(&self, label: &str) -> Result<()>;
+    fn kick_before(&self, label: &str, _deadline: Instant) -> Result<()> {
+        self.kick(label)
+    }
 }
 
 pub(super) struct Launchd {
@@ -38,7 +41,7 @@ impl Launchd {
         format!("{}/{label}", self.domain)
     }
 
-    fn command(&self, args: &[&str]) -> Result<(ExitStatus, String)> {
+    fn command(&self, args: &[&str], timeout: Duration) -> Result<(ExitStatus, String)> {
         let mut output = tempfile::tempfile()?;
         let mut child = Command::new("/bin/launchctl")
             .env_clear()
@@ -49,7 +52,7 @@ impl Launchd {
             .spawn()?;
         let watched = (|| -> Result<bool> {
             if let Some(watch) = Watch::register(child.id() as libc::pid_t)? {
-                return watch.exited(Duration::from_secs(15));
+                return watch.exited(timeout);
             }
             Ok(true)
         })();
@@ -69,8 +72,8 @@ impl Launchd {
         Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
     }
 
-    fn checked(&self, args: &[&str]) -> Result<()> {
-        let (status, output) = self.command(args)?;
+    fn checked(&self, args: &[&str], timeout: Duration) -> Result<()> {
+        let (status, output) = self.command(args, timeout)?;
         if !status.success() {
             bail!("launchctl {} failed ({status}): {}", args[0], output.trim());
         }
@@ -78,9 +81,11 @@ impl Launchd {
     }
 }
 
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl Supervisor for Launchd {
     fn job(&self, label: &str) -> Result<Option<Job>> {
-        let (status, output) = self.command(&["print", &self.target(label)])?;
+        let (status, output) = self.command(&["print", &self.target(label)], COMMAND_TIMEOUT)?;
         if status.code() == Some(113) {
             return Ok(None);
         }
@@ -103,18 +108,28 @@ impl Supervisor for Launchd {
     }
 
     fn bootstrap(&self, plist: &Path) -> Result<()> {
-        self.checked(&[
-            "bootstrap",
-            &self.domain,
-            plist.to_str().context("non-UTF8 launch agent path")?,
-        ])
+        self.checked(
+            &[
+                "bootstrap",
+                &self.domain,
+                plist.to_str().context("non-UTF8 launch agent path")?,
+            ],
+            COMMAND_TIMEOUT,
+        )
     }
 
     fn bootout(&self, label: &str) -> Result<()> {
-        self.checked(&["bootout", &self.target(label)])
+        self.checked(&["bootout", &self.target(label)], COMMAND_TIMEOUT)
     }
 
     fn kick(&self, label: &str) -> Result<()> {
-        self.checked(&["kickstart", &self.target(label)])
+        self.checked(&["kickstart", &self.target(label)], COMMAND_TIMEOUT)
+    }
+
+    fn kick_before(&self, label: &str, deadline: Instant) -> Result<()> {
+        self.checked(
+            &["kickstart", &self.target(label)],
+            COMMAND_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
+        )
     }
 }

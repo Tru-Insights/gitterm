@@ -11,7 +11,7 @@ pub mod receipt;
 mod stores;
 mod supervisor;
 
-pub use activation::{apply_update, rollback};
+pub use activation::{apply_update, automatic_id, installed_agent_running, rollback, stage};
 pub(super) use activation::{candidate_commit, startup, StartupMode};
 pub use guard::run as run_guard;
 pub use stores::{selfcheck, store_support};

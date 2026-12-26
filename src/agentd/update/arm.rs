@@ -38,11 +38,7 @@ impl Arm {
     }
 
     pub(super) fn claim(lock: &UpdateLock) -> Result<Self> {
-        if let Some(existing) = Self::read(lock.root())? {
-            if existing.is_live()? {
-                bail!("another activator has armed the update guard");
-            }
-        }
+        Self::require_unarmed(lock)?;
         let pid = std::process::id() as libc::pid_t;
         let start = start_time(pid)?.context("cannot read activator start time")?;
         let arm = Self {
@@ -52,6 +48,20 @@ impl Arm {
         };
         lock.write_json(ARM_FILE, &arm)?;
         Ok(arm)
+    }
+
+    pub(super) fn has_live_activator(lock: &UpdateLock) -> Result<bool> {
+        match Self::read(lock.root())? {
+            Some(arm) => arm.is_live(),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn require_unarmed(lock: &UpdateLock) -> Result<()> {
+        if Self::has_live_activator(lock)? {
+            bail!("another activator has armed the update guard");
+        }
+        Ok(())
     }
 
     fn is_live(&self) -> Result<bool> {
@@ -81,7 +91,7 @@ impl Arm {
                 }
                 lock.write_json(ARM_FILE, self)?;
             }
-            let kick = supervisor.kick(&label);
+            let kick = supervisor.kick_before(&label, deadline);
             let next_kick = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline.min(next_kick) {
                 if let Some(ack) = read_json::<Acknowledgement>(&paths.root.join(ACK_FILE))? {
