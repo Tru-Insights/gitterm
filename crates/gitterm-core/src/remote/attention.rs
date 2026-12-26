@@ -85,9 +85,9 @@ impl Host {
         let mut retry = minimum;
         let mut pending_acks = VecDeque::new();
         let mut unavailable = None;
-        let mut retry_clean_end = true;
         loop {
             capability.borrow_and_update();
+            let mut retry_clean_end = false;
             let end = self
                 .serve(
                     &mut cursor,
@@ -95,15 +95,13 @@ impl Host {
                     &mut view,
                     (&mut acknowledgements, &mut pending_acks),
                     &mut unavailable,
+                    &mut retry_clean_end,
                 )
                 .await;
 
             let error = match end {
                 // Scope resets end a live stream without an error on earlier agents.
-                Ok(()) if retry_clean_end => {
-                    retry_clean_end = false;
-                    continue;
-                }
+                Ok(()) if retry_clean_end => continue,
                 Ok(()) => Status::unavailable("Attention stream ended"),
                 Err(error)
                     if error.code() == Code::Aborted && error.message() == "scope changed" =>
@@ -112,7 +110,6 @@ impl Host {
                 }
                 Err(error) => error,
             };
-            retry_clean_end = true;
             if error.code() == Code::Aborted && error.message() == "viewer replaced" {
                 return;
             }
@@ -154,6 +151,7 @@ impl Host {
         view: &mut watch::Receiver<View>,
         (acks, pending_acks): (&mut mpsc::UnboundedReceiver<String>, &mut VecDeque<String>),
         unavailable: &mut Option<&'static str>,
+        retry_clean_end: &mut bool,
     ) -> Result<(), Status> {
         let notify = view.borrow().notify;
         let request = self.request(pb::AttentionWatchRequest {
@@ -185,6 +183,7 @@ impl Host {
                 *cursor = Some(next);
                 if snapshot {
                     *unavailable = None;
+                    *retry_clean_end = true;
                     if let Some(live) = live.take() {
                         _ = live.send(());
                     }

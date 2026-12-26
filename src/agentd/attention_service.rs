@@ -355,7 +355,8 @@ struct State {
     task_workspaces: HashMap<String, String>,
     seeded_catalog: Option<String>,
     chats: HashMap<String, sources::Chat>,
-    removed_catalog_chats: HashSet<String>,
+    removed_catalog_chats: HashMap<String, String>,
+    closed_catalog_chats: HashSet<String>,
     workers: HashMap<String, sources::Worker>,
     delegation_status: HashMap<String, gitterm_core::tasks::DelegationStatus>,
     viewers: HashMap<ViewerKey, Viewer>,
@@ -1101,6 +1102,9 @@ impl AttentionHub {
                         .get(&TargetId::Session(session.clone()))
                         .is_none_or(|row| Some(row.workspace.as_str()) != workspace)
                         && !sources::catalog_session(&catalog, workspace, session)
+                        && !state.workers.get(session).is_some_and(|worker| {
+                            worker.belongs_to(workspace, front.task.as_deref())
+                        })
                 })
             {
                 return Err(Status::permission_denied(

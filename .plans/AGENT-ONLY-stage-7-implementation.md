@@ -1541,6 +1541,38 @@ and applies the same idle and pulse ceilings as the standing desktop gate.
 Both passed at 20 attention pulses, two base clock ticks and 22 spine
 renders. Each quiet period resulted in zero Shell or pane notifications.
 
+#### Slice 6 round 3
+
+The wire-backed hidden-title phase traced a second Shell notification to a
+Work sidebar Repo Watch update. The Shell observes that sidebar's task rows
+and confirmation visibility. Branch-only changes stay in the Work view.
+The fixture starts the Work watch for the replacement Repo scope and receives
+its initial snapshot before measuring the title event.
+
+With 71 tabs across seven workspaces, a hidden title change checks the current
+selection and workspace visibility. It rebuilds zero Attention bindings,
+sends no SetFront or catalog retry, and publishes one Shell notification and
+one pane notification. The Shell prepares once and the title event uses one
+render. Both fixtures check these title ceilings alongside the standing
+idle and pulse ceilings. The notification path reads no transcript events,
+including for the 10,000-event chat. The spine reads elapsed age from the
+live Attention rows during its existing renders.
+
+Every clean Watch end following a snapshot retries immediately. An empty
+stream enters the unavailable backoff. The agent validates a rowless worker
+front against its mapped task and workspace. The desktop uses the catalog UID
+for parent delegation markers and the task-session ID for worker Attention.
+Delegation results received during a chat move publish after the destination
+admits the tab.
+
+Mounted Claude and ACP closes reach the Attention hub through
+`LocalHost::closing` and `LocalHost::close_acp` respectively. Their
+`ChatClosed` events retire live state, including when they arrive before
+catalog reconciliation. Terminal closes go through `Pane::stop_target`
+and terminal teardown. A catalog removal releases a terminal parent's retained
+delegation state. A chat catalog departure remains eligible for a move until
+the destination appears or the agent receives its explicit close.
+
 To reproduce the settings render without opening a native window:
 
 ```sh

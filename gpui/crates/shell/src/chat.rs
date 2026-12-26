@@ -1472,7 +1472,11 @@ impl ChatPane {
         self.saved.uid == id || self.saved.session_id.as_deref() == Some(id)
     }
     pub fn target(&self) -> session::Target {
-        self.controller.target.clone()
+        self.target_ref().clone()
+    }
+
+    pub(crate) fn target_ref(&self) -> &session::Target {
+        &self.controller.target
     }
     #[cfg(test)]
     pub(crate) fn probe_restore_uid(&mut self, uid: String) {

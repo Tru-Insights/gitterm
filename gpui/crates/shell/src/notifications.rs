@@ -13,7 +13,10 @@ mod presenter;
 pub(crate) use fixtures::ChatAttention;
 
 use crate::{
-    Shell, WorkspaceDock, data::SessionId, owner::WorkspaceOwner, workspace_bar::AttentionKind,
+    Shell, WorkspaceDock,
+    data::{SessionId, WorkspaceId},
+    owner::WorkspaceOwner,
+    workspace_bar::AttentionKind,
 };
 use gitterm_core::{
     attention::{AttentionReason, PULSE_INTERVAL},
@@ -52,6 +55,12 @@ struct Tab {
 }
 
 type HostId = Option<String>;
+
+struct TabVisibility {
+    active: Option<(WorkspaceId, Option<SessionId>)>,
+    task: Option<String>,
+    bar: Vec<WorkspaceId>,
+}
 
 #[cfg_attr(not(test), allow(dead_code))] // Consumed by the host mirror cutover.
 pub(crate) struct HostAttentionChanged {
@@ -168,6 +177,7 @@ pub(crate) struct Notifications {
     auth_revision: u64,
     authorization_in_progress: bool,
     hosts: HashMap<HostId, Host>,
+    tab_visibility: Option<TabVisibility>,
     pulse_bright: bool,
     pulse_task: Option<gpui::Task<()>>,
     pub(crate) woke: HashMap<u64, gitterm_core::park::WakeReason>,
@@ -186,6 +196,7 @@ impl Notifications {
             auth_revision: 0,
             authorization_in_progress: false,
             hosts: HashMap::new(),
+            tab_visibility: None,
             pulse_bright: false,
             pulse_task: None,
             woke: HashMap::new(),
@@ -265,18 +276,24 @@ fn workspace_host(
     }
 }
 
-fn tab_focus(
-    owner: &WorkspaceOwner,
-    state: &WorkspaceDock,
+struct TabIdentity<'a> {
+    session: Option<&'a str>,
+    parent: Option<&'a str>,
+    task: Option<&'a str>,
+}
+
+fn tab_identity<'a>(
+    owner: &'a WorkspaceOwner,
+    state: &'a WorkspaceDock,
     id: SessionId,
-    cx: &App,
-) -> (Option<String>, Option<String>) {
+    cx: &'a App,
+) -> TabIdentity<'a> {
     let tab = owner.iced_tab(state.workspace.id, id);
     let pane = state
         .panes
         .get(&crate::session_pane_id(id))
         .map(|pane| pane.read(cx));
-    let target = pane.and_then(|pane| pane.session_target(cx));
+    let target = pane.and_then(|pane| pane.session_target_ref(cx));
     let is_chat = tab.is_some_and(|tab| tab.tab_kind.as_deref() == Some("agent"))
         || pane
             .is_some_and(|pane| matches!(pane.content, crate::pane::PaneContent::PreviewChat(_)));
@@ -284,22 +301,20 @@ fn tab_focus(
     // registered under the catalog session UID even when they belong to a task.
     let worker = (!is_chat)
         .then(|| {
-            tab.and_then(|tab| tab.task_session_id.as_ref())
-                .or_else(|| {
-                    target
-                        .as_ref()
-                        .and_then(|target| target.task_session_id.as_ref())
-                })
+            tab.and_then(|tab| tab.task_session_id.as_deref())
+                .or_else(|| target.and_then(|target| target.task_session_id.as_deref()))
         })
         .flatten();
-    let uid = worker
-        .or_else(|| tab.and_then(|tab| tab.session_uid.as_ref()))
-        .or_else(|| target.as_ref().map(|target| &target.session_uid))
-        .cloned();
-    let task = tab
-        .and_then(|tab| tab.task_id.clone())
-        .or_else(|| target.and_then(|target| target.task_id));
-    (uid, task)
+    let parent = tab
+        .and_then(|tab| tab.session_uid.as_deref())
+        .or_else(|| target.map(|target| target.session_uid.as_str()));
+    TabIdentity {
+        session: worker.or(parent),
+        parent,
+        task: tab
+            .and_then(|tab| tab.task_id.as_deref())
+            .or_else(|| target.and_then(|target| target.task_id.as_deref())),
+    }
 }
 
 fn priority(kind: AttentionKind) -> u8 {
@@ -339,6 +354,29 @@ impl Shell {
         }
         let _ = (state, cx);
         snapshot.sessions.get(&id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn session_waiting_age(
+        &self,
+        state: &WorkspaceDock,
+        id: SessionId,
+        cx: &App,
+        facts: &SessionAttention,
+    ) -> Duration {
+        if facts.reason.is_none() {
+            return Duration::ZERO;
+        }
+        let owner = self.owner.read(cx);
+        let rows = owner.iced_workspace(state.workspace.id).and_then(|saved| {
+            let host = workspace_host(saved).0;
+            owner.notifications.as_ref()?.rows(host.as_deref())
+        });
+        if let Some(rows) = rows
+            && let Some(uid) = tab_identity(owner, state, id, cx).session
+        {
+            return rows.waiting(uid);
+        }
+        facts.waiting
     }
 
     pub(crate) fn attention_snapshot(&self, cx: &App) -> AttentionSnapshot {
@@ -413,24 +451,18 @@ impl Shell {
                 #[cfg(test)]
                 crate::typing_redraw_tests::ATTENTION
                     .set(crate::typing_redraw_tests::ATTENTION.get() + 1);
-                let (uid, task) = tab_focus(owner, workspace, session.id, cx);
-                let mut attention = uid
-                    .as_deref()
+                let tab = tab_identity(owner, workspace, session.id, cx);
+                let mut attention = tab
+                    .session
                     .zip(rows)
-                    .and_then(|(uid, rows)| {
-                        let mut facts = SessionAttention::from_row(rows.get(uid)?);
-                        facts.waiting = rows.waiting(uid);
-                        Some(facts)
-                    })
+                    .and_then(|(uid, rows)| rows.get(uid).map(SessionAttention::from_row))
                     .unwrap_or_default();
                 let task_marker = crate::session_strip::attention(
-                    task.as_deref().and_then(|id| tasks.get(id).copied()),
+                    tab.task.and_then(|id| tasks.get(id).copied()),
                     &[],
                     None,
                 );
-                let worker_marker = uid
-                    .as_deref()
-                    .and_then(|uid| parent_markers.get(uid).copied());
+                let worker_marker = tab.parent.and_then(|uid| parent_markers.get(uid).copied());
                 let merged = strongest(attention.kind, strongest(task_marker, worker_marker));
                 if merged != attention.kind {
                     attention.kind = merged;
@@ -438,9 +470,9 @@ impl Shell {
                     attention.waiting = Duration::ZERO;
                 }
                 if attention.kind.is_some()
-                    && let Some(task) = task
+                    && let Some(task) = tab.task
                 {
-                    snapshot.task_sessions.insert(task);
+                    snapshot.task_sessions.insert(task.to_owned());
                 }
                 if attention != SessionAttention::default() {
                     snapshot.sessions.insert(session.id, attention);
@@ -469,11 +501,39 @@ impl Shell {
     }
 
     pub(crate) fn sync_notification_panes(&self, cx: &mut Context<Self>) {
+        self.sync_notification_view(true, cx);
+    }
+
+    pub(super) fn sync_notification_view(&self, refresh_bindings: bool, cx: &mut Context<Self>) {
         #[cfg(test)]
         crate::idle_redraw_tests::NOTIFICATION_SYNCS
             .set(crate::idle_redraw_tests::NOTIFICATION_SYNCS.get() + 1);
         let owner = self.owner.read(cx);
-        if owner.notifications.is_none() {
+        let Some(notifications) = &owner.notifications else {
+            return;
+        };
+        let active = self.active_workspace(cx);
+        let active_tab = self
+            .workspaces
+            .iter()
+            .find(|state| Some(state.workspace.id) == active)
+            .map(|state| (state.workspace.id, state.active_session));
+        let bar = || {
+            self.workspaces
+                .iter()
+                .filter(|state| state.on_bar())
+                .map(|state| state.workspace.id)
+        };
+        if !refresh_bindings
+            && notifications
+                .tab_visibility
+                .as_ref()
+                .is_some_and(|visibility| {
+                    visibility.active == active_tab
+                        && visibility.task == self.selected_task
+                        && bar().eq(visibility.bar.iter().copied())
+                })
+        {
             return;
         }
         let session = cx
@@ -514,7 +574,6 @@ impl Shell {
         let Some(executor) = executor else {
             return;
         };
-        let active = self.active_workspace(cx);
         let selected_task = self.selected_task.clone();
         let mut tabs: HashMap<HostId, HashMap<String, Tab>> =
             HashMap::from([(None, HashMap::new())]);
@@ -550,13 +609,16 @@ impl Shell {
                 ));
             }
             for session in &state.sessions {
-                let (uid, task) = tab_focus(owner, state, session.id, cx);
-                if let Some(uid) = &uid {
+                #[cfg(test)]
+                crate::idle_redraw_tests::NOTIFICATION_BINDINGS
+                    .set(crate::idle_redraw_tests::NOTIFICATION_BINDINGS.get() + 1);
+                let tab = tab_identity(owner, state, session.id, cx);
+                if let Some(uid) = tab.session {
                     host_tabs.insert(
-                        uid.clone(),
+                        uid.to_owned(),
                         Tab {
                             bar: state.on_bar(),
-                            strip: is_active && task == selected_task,
+                            strip: is_active && tab.task == selected_task.as_deref(),
                         },
                     );
                 }
@@ -565,15 +627,21 @@ impl Shell {
                         host.clone(),
                         attention::Front {
                             workspace_uid: workspace_uid.clone(),
-                            session_uid: uid,
-                            task_id: task,
+                            session_uid: tab.session.map(str::to_owned),
+                            task_id: tab.task.map(str::to_owned),
                         },
                     ));
                 }
             }
         }
+        let tab_visibility = TabVisibility {
+            active: active_tab,
+            task: selected_task,
+            bar: bar().collect(),
+        };
         self.owner.update(cx, |owner, cx| {
             let state = owner.notifications.as_mut().unwrap();
+            state.tab_visibility = Some(tab_visibility);
             state.hosts.retain(|host, _| tabs.contains_key(host));
             if let Some(uid) = active_uid {
                 state.woke.remove(&uid);
@@ -624,12 +692,15 @@ impl Shell {
                 };
                 host.active = active_host.as_ref() == Some(&key);
                 host.replace_tabs(tabs);
-                host.front = front
+                let next_front = front
                     .as_ref()
                     .filter(|(id, _)| id == &key)
                     .map(|(_, front)| front.clone())
                     .unwrap_or_default();
-                host.watch.set_front(host.front.clone());
+                if host.front != next_front {
+                    host.watch.set_front(next_front.clone());
+                    host.front = next_front;
+                }
             }
             if state.hosts.keys().all(Option::is_none) {
                 state.health_watch = None;
