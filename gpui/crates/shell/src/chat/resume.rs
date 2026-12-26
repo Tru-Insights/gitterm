@@ -633,8 +633,14 @@ impl ChatPane {
     }
 
     pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
+        use crate::remote_client::SavedHistoryError;
+        if self.history_loading {
+            return;
+        }
+        let local = self.is_agent_local()
+            || self.remote.is_none() && self.durable_host_workspace_uid().is_some();
         if self.remote.is_none()
-            && (self.is_agent_local() || self.durable_host_workspace_uid().is_some())
+            && local
             && let Some(binding) = crate::local_agent::ready_binding(cx)
         {
             self.remote = Some(binding);
@@ -649,7 +655,7 @@ impl ChatPane {
         {
             return;
         }
-        let Some((_projects, config)) = self.deferred_history.take() else {
+        let Some((_projects, config)) = self.deferred_history.clone() else {
             if self.remote.is_some()
                 && (self.agent_chat_id().is_some()
                     || (self.saved.session_id.is_some()
@@ -667,6 +673,7 @@ impl ChatPane {
             .adapter
             .begin_history(self.controller.target.clone(), config)
         else {
+            self.deferred_history = None;
             return;
         };
         // Launch-setting events belong after admission; they are not live output.
@@ -689,18 +696,39 @@ impl ChatPane {
             if let Some(remote) = remote {
                 return remote
                     .client
-                    .chat_history_replay(&remote.agent, &id, &delegations);
+                    .saved_chat_history(&remote.agent, &id, &delegations);
             }
             #[cfg(test)]
             if let Some(projects) = _projects {
-                return load_claude_session_replay(&projects, &id, &cwd, &delegations);
+                return load_claude_session_replay(&projects, &id, &cwd, &delegations)
+                    .map_err(SavedHistoryError::Failed);
             }
-            Err("Agent chat history unavailable".to_string())
+            Err(SavedHistoryError::Unavailable(
+                "Agent chat history unavailable".into(),
+            ))
         });
         self._history_load = Some(cx.spawn(async move |pane, cx| {
             let result = load.await;
             let _ = pane.update(cx, |pane, cx| {
                 pane.history_loading = false;
+                let result = match result {
+                    Err(SavedHistoryError::Unavailable(error)) if local => {
+                        if pane
+                            .controller
+                            .adapter
+                            .defer_history(&ticket, &pane.controller.target)
+                        {
+                            pane.remote = None;
+                            pane.resume_failed(error, cx);
+                        }
+                        return;
+                    }
+                    Err(
+                        SavedHistoryError::Unavailable(error) | SavedHistoryError::Failed(error),
+                    ) => Err(error),
+                    Ok(replay) => Ok(replay),
+                };
+                pane.deferred_history = None;
                 match pane.controller.adapter.complete_history_replay(
                     &ticket,
                     &pane.controller.target,
@@ -708,6 +736,7 @@ impl ChatPane {
                     result,
                 ) {
                     Ok(Some(update)) => {
+                        pane.resume_error = None;
                         pane.pending.push(update);
                         pane.view
                             .update(cx, |view, cx| view.set_read_only(None, cx));
@@ -892,6 +921,94 @@ mod tests {
         assert!(live.persist(&refused).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{partial");
     }
+    #[gpui::test]
+    fn missing_agent_history_keeps_saved_chat_read_only(cx: &mut gpui::TestAppContext) {
+        use gitterm_core::remote::config::{RemoteAgentAuthConfig, RemoteAgentConfig};
+        cx.background_executor.allow_parking();
+        let _cleanup = crate::test_app::Cleanup::new(cx);
+        cx.update(gpui_component::init);
+        let (dir, preview) = super::super::tests::fixture();
+        let services =
+            ServiceContext::production(&dir.path().join("live"), "missing-history").unwrap();
+        cx.update(|cx| policy::install_live(services, cx).unwrap());
+        let (pane, cx) = cx.add_window_view(|window, cx| {
+            ChatPane::resume_configured(
+                RuntimeShutdown::new(),
+                preview,
+                workspace(dir.path()),
+                tab(
+                    dir.path(),
+                    "missing-history-caller".into(),
+                    Some("missing-history-id".into()),
+                ),
+                None,
+                None,
+                None,
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        let (_runtime, find) = crate::find_sidebar::tests::attach_find_fixture(
+            cx,
+            &dir.path().join("find-agent"),
+            &dir.path().join("find-home"),
+            Default::default(),
+            true,
+        );
+        let token = dir.path().join("fixture-token");
+        std::fs::write(&token, "fixture").unwrap();
+        let backend = RemoteAgentConfig {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            endpoint: find.backend.config().endpoint.clone(),
+            auth: RemoteAgentAuthConfig::Token {
+                token_ref: format!("file:{}", token.display()),
+            },
+            shell_command: None,
+            session_commands: Default::default(),
+        };
+        let binding = |agent| remote::Binding {
+            agent_local: true,
+            agent,
+            tools_workspace: None,
+            client: Arc::new(crate::remote_client::AgentClient::default()),
+            running_chats: Default::default(),
+        };
+        let mut offline = backend.clone();
+        offline.endpoint = "http://127.0.0.1:9".into();
+        pane.update(cx, |pane, cx| {
+            pane.bind_remote(Some(binding(offline)), cx);
+            pane.load_saved_history(cx);
+        });
+        crate::find_sidebar::tests::wait_find(cx, |cx| {
+            pane.read_with(cx, |pane, _| {
+                !pane.history_loading && pane.resume_error.is_some()
+            })
+        });
+        pane.update(cx, |pane, cx| {
+            assert!(
+                pane.deferred_history.is_some(),
+                "transport failure must preserve the saved load"
+            );
+            pane.bind_remote(Some(binding(backend)), cx);
+            pane.load_saved_history(cx);
+        });
+        crate::find_sidebar::tests::wait_find(cx, |cx| {
+            pane.read_with(cx, |pane, _| {
+                !pane.history_loading && pane.deferred_history.is_none()
+            })
+        });
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(
+                pane.resume_error.as_deref(),
+                Some("Saved Claude session not found: missing-history-id")
+            );
+            assert!(pane.controller.runtime.is_none());
+            assert_eq!(pane.saved.session_id.as_deref(), Some("missing-history-id"));
+        });
+    }
+
     #[gpui::test]
     fn tru274_w6a_bg33_saved_local_history_waits_until_selected(cx: &mut gpui::TestAppContext) {
         let _cleanup = crate::test_app::Cleanup::new(cx);

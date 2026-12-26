@@ -292,9 +292,23 @@ fn cmd_t_escape_activate_overview_and_context_back_are_separate(cx: &mut TestApp
 fn new_work_button_follows_chat_recency(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (fixture, shell, cx) = fixture(cx, false);
+    let (_runtime, _find) = crate::find_sidebar::tests::attach_find_fixture(
+        cx,
+        &fixture.root.path().join("find-agent"),
+        &fixture.root.path().join("fixture-home"),
+        Default::default(),
+        true,
+    );
     // ⌥⇧T is Iced's folder picker now (TRU-274), so only the button opens the sheet.
     for _ in 0..2 {
         click(cx, "pstrip-new-work");
+        crate::find_sidebar::tests::wait_find(cx, |cx| {
+            shell.read_with(cx, |shell, cx| {
+                shell.new_work_sheet.as_ref().is_some_and(|sheet| {
+                    sheet.read(cx).draft().recent.first() == Some(&fixture.recent_new)
+                })
+            })
+        });
         cx.read(|cx| {
             let s = shell.read(cx);
             let recent = &s.new_work_sheet.as_ref().unwrap().read(cx).draft().recent;

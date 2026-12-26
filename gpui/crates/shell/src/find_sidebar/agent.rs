@@ -149,9 +149,73 @@ pub(crate) async fn watch(
         .into_inner())
 }
 
+/// Wait for one published revision after a cold lookup. A dropped caller also
+/// stops the temporary watch.
+pub(crate) async fn wait_for_publication(backend: &RemoteAgentBackend) -> Result<(), String> {
+    let mut updates = watch(backend.clone(), host_scope())
+        .await
+        .map_err(|error| gitterm_core::remote::repo::message(*error))?;
+    updates
+        .message()
+        .await
+        .map_err(gitterm_core::remote::repo::message)?
+        .map(|_| ())
+        .ok_or_else(|| "Find stream ended".into())
+}
+
+pub(crate) async fn exact_entries(
+    backend: &RemoteAgentBackend,
+    ids: &[String],
+) -> Result<Vec<Row>, String> {
+    let mut rows = Vec::new();
+    for ids in ids.chunks(PAGE_SIZE as usize) {
+        let mut page = backend.find_exact(ids.to_vec()).await;
+        if page
+            .as_ref()
+            .is_err_and(|error| error.code() == Code::Unavailable)
+        {
+            wait_for_publication(backend).await?;
+            page = backend.find_exact(ids.to_vec()).await;
+        }
+        rows.extend(
+            page.map_err(|error| gitterm_core::remote::repo::message(*error))?
+                .entries,
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .filter_map(|row| Row::decode(row).transpose())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+pub(crate) async fn claude_presence(
+    backend: &RemoteAgentBackend,
+    id: String,
+) -> Result<Option<bool>, String> {
+    let mut page = backend.find_exact(vec![id.clone()]).await;
+    if page
+        .as_ref()
+        .is_err_and(|error| error.code() == Code::Unavailable)
+    {
+        wait_for_publication(backend).await?;
+        page = backend.find_exact(vec![id.clone()]).await;
+    }
+    page.map(|page| {
+        page.checked_ids
+            .contains(&id)
+            .then(|| page.present_ids.contains(&id))
+    })
+    .map_err(|error| gitterm_core::remote::repo::message(*error))
+}
+
 pub(crate) async fn recent_folders(
     backend: &RemoteAgentBackend,
     max: usize,
+    filter: impl Fn(Vec<PathBuf>) -> Vec<PathBuf> + Send + Sync + 'static,
 ) -> Result<Vec<PathBuf>, Box<Status>> {
     let mut client = backend.find_client().await?;
     let mut request = pb::FindQueryRequest {
@@ -159,24 +223,37 @@ pub(crate) async fn recent_folders(
         page_size: PAGE_SIZE,
         ..Default::default()
     };
+    let filter = std::sync::Arc::new(filter);
     let mut folders = Vec::new();
     loop {
         let page = client
             .query(backend.find_request(request.clone())?)
             .await?
             .into_inner();
-        for chat in page.entries.into_iter().filter_map(|entry| entry.chat) {
-            if !chat.dead_cwd {
-                let folder = PathBuf::from(if chat.repo_root.is_empty() {
-                    chat.cwd
-                } else {
-                    chat.repo_root
-                });
-                if !folders.contains(&folder) {
-                    folders.push(folder);
-                    if folders.len() == max {
-                        return Ok(folders);
-                    }
+        let filter = filter.clone();
+        let candidates = tokio::task::spawn_blocking(move || {
+            filter(
+                page.entries
+                    .into_iter()
+                    .filter_map(|entry| entry.chat)
+                    .filter(|chat| !chat.dead_cwd)
+                    .map(|chat| {
+                        PathBuf::from(if chat.repo_root.is_empty() {
+                            chat.cwd
+                        } else {
+                            chat.repo_root
+                        })
+                    })
+                    .collect(),
+            )
+        })
+        .await
+        .map_err(|_| Status::internal("Recent folders worker stopped"))?;
+        for folder in candidates {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+                if folders.len() == max {
+                    return Ok(folders);
                 }
             }
         }

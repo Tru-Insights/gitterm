@@ -27,7 +27,7 @@ pub(crate) struct TerminalLaunched {
 }
 impl gpui::EventEmitter<TerminalLaunched> for TaskHostOwner {}
 
-fn restore_claude_terminal(
+pub(crate) fn restore_claude_terminal(
     executor: &tokio::runtime::Handle,
     id: String,
     present: (gitterm_terminal::AgentTerminalSource, RestoredStartup),
@@ -35,56 +35,58 @@ fn restore_claude_terminal(
     cx: &mut Context<TaskHostOwner>,
 ) -> gitterm_terminal::AgentTerminalSource {
     use crate::find_sidebar::{agent, search};
-    use gitterm_core::remote::repo::Code;
     let executor = executor.clone();
     let id = format!("claude:{id}");
-    let (ready, mut agent_changes) = tokio::sync::watch::channel(search::backend(cx, &None).ok());
+    let (ready, mut agent_changes) = tokio::sync::watch::channel(search::backend(cx, &None));
+    let ready_for_exact = ready.clone();
     let subscription = cx.observe_global::<crate::local_agent::Access>(move |_, cx| {
-        ready.send_replace(search::backend(cx, &None).ok());
+        let _ = ready.send_replace(search::backend(cx, &None));
     });
+    let exact_subscription = cx.observe_global::<search::ExactAccess>({
+        let ready = ready_for_exact.clone();
+        move |_, cx| {
+            let _ = ready.send_replace(search::backend(cx, &None));
+        }
+    });
+    let (status, notice) = tokio::sync::watch::channel(None);
     let (mut chosen, launch) = tokio::sync::oneshot::channel();
     cx.spawn(async move |_, _| {
-        let _subscription = subscription;
+        let _subscriptions = (subscription, exact_subscription);
         let result = async {
-            let backend = agent_changes
-                .wait_for(Option::is_some)
-                .await
-                .map_err(|_| "This Mac's agent is unavailable".to_owned())?
-                .clone()
-                .unwrap();
-            let lookup = || {
-                let (backend, id) = (backend.clone(), id.clone());
-                executor.spawn(async move { backend.find_exact(vec![id]).await })
-            };
-            let mut query = agent::Job(lookup());
-            let mut result = (&mut query.0).await.map_err(|error| error.to_string())?;
-            if result
-                .as_ref()
-                .is_err_and(|error| error.code() == Code::Unavailable)
-            {
-                let watch_backend = backend.clone();
-                let (watch, mut updates) = agent::stream(&executor, move || {
-                    agent::watch(watch_backend.clone(), agent::host_scope())
-                });
-                while let Some(update) = updates.recv().await {
-                    if update.is_ok() {
-                        query = agent::Job(lookup());
-                        result = (&mut query.0).await.map_err(|error| error.to_string())?;
-                        if !result
-                            .as_ref()
-                            .is_err_and(|error| error.code() == Code::Unavailable)
-                        {
-                            break;
+            loop {
+                let backend = agent_changes.borrow_and_update().clone();
+                if let Ok(backend) = backend {
+                    status.send_replace(None);
+                    let mut query = agent::Job(executor.spawn({
+                        let id = id.clone();
+                        async move { agent::claude_presence(&backend, id).await }
+                    }));
+                    let result = tokio::select! {
+                        biased;
+                        change = agent_changes.changed() => {
+                            change.map_err(|_| "This Mac's agent is unavailable".to_owned())?;
+                            continue;
+                        }
+                        result = &mut query.0 => result.map_err(|error| error.to_string())?,
+                    };
+                    match result {
+                        Ok(Some(true)) => return Ok(present),
+                        Ok(Some(false)) => return Ok(absent),
+                        Ok(None) => {
+                            status.send_replace(Some("Update agent".into()));
+                        }
+                        Err(error) => {
+                            status.send_replace(Some(error));
                         }
                     }
+                } else {
+                    status.send_replace(backend.err().filter(|error| error == "Update agent"));
                 }
-                drop(watch);
+                agent_changes
+                    .changed()
+                    .await
+                    .map_err(|_| "This Mac's agent is unavailable".to_owned())?;
             }
-            let found = result
-                .map_err(|error| error.to_string())?
-                .present_ids
-                .contains(&id);
-            Ok(if found { present } else { absent })
         };
         tokio::select! {
             _ = chosen.closed() => {},
@@ -92,7 +94,7 @@ fn restore_claude_terminal(
         }
     })
     .detach();
-    gitterm_terminal::AgentTerminalSource::Restoring(launch)
+    gitterm_terminal::AgentTerminalSource::Restoring { launch, notice }
 }
 
 fn opens_saved_codex(command: &str) -> bool {
@@ -588,19 +590,6 @@ impl TaskHostOwner {
             }
         };
         let preflight = checked.into_inner();
-        #[cfg(test)]
-        let (restored, preflight) =
-            if preflight.is_some() && crate::find_sidebar::search::backend(cx, &None).is_err() {
-                // Standalone terminal fixtures own synthetic homes and have no Find server.
-                let restored = restore_with(&|id| {
-                    dirs::home_dir().is_some_and(|home| {
-                        claude_transcript_exists(&home.join(".claude/projects"), id)
-                    })
-                });
-                (restored, None)
-            } else {
-                (restored, preflight)
-            };
         let if_present = preflight.as_ref().map(|_| restore_with(&|_| true));
         let absent_startup = restored.clone();
         let pending_restore = if_present.is_some();
@@ -964,15 +953,6 @@ fn saved_workspace<'a>(
         .iter()
         .find(|ws| ws.name == name)
 }
-
-/// Iced's stored `startup_command` for a launched task tab (main.rs, after
-/// `create_tab_with_session_uid`): a pre-assigned Claude session persists
-/// as its resume command, so a restart reconnects instead of creating the
-/// session again, and a worker keeps its model, effort and folders; any
-/// other launch persists its brief-free command, so a restart never
-/// re-submits the objective. A plain terminal has none.
-#[cfg(test)]
-pub(super) use gitterm_core::task_host::claude_transcript_exists;
 
 /// Iced's `preset_conversation_backend`.
 pub(super) fn preset_backend(name: &str, command: &str) -> Option<HarnessConversationBackend> {

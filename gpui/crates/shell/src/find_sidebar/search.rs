@@ -37,25 +37,28 @@ struct Search {
 pub(super) struct Link {
     pub(super) chat_id: String,
     pub(super) workspace_uid: Option<String>,
-    pub(super) session_uid: Option<String>,
 }
 
+pub(crate) struct ExactAccess(pub(crate) Result<RemoteAgentBackend, String>);
+
+impl gpui::Global for ExactAccess {}
+
+pub(crate) const UNAVAILABLE: &str = "This Mac's agent is unavailable";
+
 pub(crate) fn backend(cx: &App, machine: &Machine) -> Result<RemoteAgentBackend, String> {
-    #[cfg(test)]
+    if machine.is_none()
+        && let Some(capable) = cx.try_global::<ExactAccess>()
+    {
+        return capable.0.clone();
+    }
     if let Some(fixture) = cx.try_global::<crate::repo_client::FixtureScope>() {
         return Ok(fixture.0.backend.clone());
-    }
-    #[cfg(test)]
-    if machine.is_none()
-        && let Some(binding) = crate::local_agent::ready_binding(cx)
-    {
-        return crate::local_agent::local_backend(binding.agent);
     }
     let session = cx
         .try_global::<crate::stage4_live::Stage4Live>()
         .and_then(crate::stage4_live::Stage4Live::agent_session)
-        .ok_or("This Mac's agent is unavailable")?;
-    if machine.is_none() && !session.has_capability(gitterm_core::remote::find::CAPABILITY) {
+        .ok_or(UNAVAILABLE)?;
+    if machine.is_none() && !session.has_capability(gitterm_core::remote::find::EXACT_CAPABILITY) {
         return Err("Update agent".into());
     }
     Ok(session.stage7_backend(machine.clone()))
@@ -70,13 +73,6 @@ impl Searches {
             .find(|link| link.chat_id == id.id)
     }
 
-    pub(super) fn routes(&self) -> impl Iterator<Item = (&Machine, &Link)> {
-        self.hosts
-            .iter()
-            .filter(|(_, search)| search.watch.is_some())
-            .flat_map(|(machine, search)| search.links.iter().map(move |link| (machine, link)))
-    }
-
     #[cfg(test)]
     pub(super) fn watch_count(&self) -> usize {
         self.hosts
@@ -87,6 +83,26 @@ impl Searches {
 }
 
 impl Shell {
+    pub(crate) fn find_backend(
+        &self,
+        cx: &App,
+        machine: &Machine,
+    ) -> Result<RemoteAgentBackend, String> {
+        if let Some(host) = machine {
+            match self.remote.connections.get(host) {
+                Some(crate::remote_shell::Connection::Connected { capabilities })
+                    if capabilities
+                        .iter()
+                        .any(|cap| cap == gitterm_core::remote::find::EXACT_CAPABILITY) => {}
+                Some(crate::remote_shell::Connection::Connected { .. }) => {
+                    return Err("Update agent".into());
+                }
+                _ => return Err("Agent unavailable".into()),
+            }
+        }
+        backend(cx, machine)
+    }
+
     pub(crate) fn find_visible(&self, cx: &App) -> bool {
         self.active_workspace(cx).is_some_and(|id| {
             let regions = &self.workspace(id).store.regions;
@@ -106,10 +122,6 @@ impl Shell {
                     search.query_version += 1;
                 }
             }
-            return;
-        }
-        #[cfg(test)]
-        if super::tests::uses_find_fixture(cx) {
             return;
         }
         let Some(executor) = self.owner.read(cx).repo_executor() else {
@@ -176,22 +188,27 @@ impl Shell {
             })
         });
         for (machine, scope, count_only) in targets {
+            let backend = match self.find_backend(cx, &machine) {
+                Ok(backend) => backend,
+                Err(error) => {
+                    self.find_searches.hosts.remove(&machine);
+                    if !count_only
+                        && self
+                            .find_state
+                            .borrow_mut()
+                            .set_agent_results(machine, Err(stale_message(error)))
+                    {
+                        self.notify_find_result(cx);
+                    }
+                    continue;
+                }
+            };
             if self
                 .find_searches
                 .hosts
                 .get(&machine)
                 .is_none_or(|search| search.watch.is_none())
             {
-                let backend = match backend(cx, &machine) {
-                    Ok(backend) => backend,
-                    Err(error) if !count_only => {
-                        self.find_state
-                            .borrow_mut()
-                            .set_agent_results(machine, Err(error));
-                        continue;
-                    }
-                    Err(_) => continue,
-                };
                 self.start_find_watch(
                     machine.clone(),
                     scope,
@@ -321,6 +338,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Ok(backend) = self.find_backend(cx, &machine) else {
+            return;
+        };
         let Some(search) = self.find_searches.hosts.get_mut(&machine) else {
             return;
         };
@@ -368,9 +388,6 @@ impl Shell {
         let Some(executor) = self.owner.read(cx).repo_executor() else {
             return;
         };
-        let Ok(backend) = backend(cx, &machine) else {
-            return;
-        };
         // Drop the previous delivery before starting the next one, which
         // aborts its tonic call and sends cancellation through the relay.
         search.query.take();
@@ -410,15 +427,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if *self.find_state.borrow().filter() != filter {
-            return;
-        }
         let Some(search) = self.find_searches.hosts.get_mut(&machine).filter(|search| {
             search.generation == generation && search.query_version == query_version
         }) else {
             return;
         };
         search.query = None;
+        if *self.find_state.borrow().filter() != filter {
+            search.filter = None;
+            return;
+        }
         let mut counts_changed = false;
         let result = match result {
             Ok(page) => {
@@ -444,7 +462,6 @@ impl Shell {
                             search.links.push(Link {
                                 chat_id: row.chat.id.clone(),
                                 workspace_uid: row.workspace_uid,
-                                session_uid: row.session_uid,
                             });
                             row.chat
                         })
@@ -459,6 +476,13 @@ impl Shell {
                         Some(Ok((filter.clone(), rows)))
                     }
                 }
+            }
+            Err(error)
+                if error.code() == Code::Unavailable
+                    && error.message() == gitterm_core::remote::find::UNPUBLISHED
+                    && !self.find_state.borrow().has_agent_results(&machine) =>
+            {
+                None
             }
             Err(error) if error.code() == Code::Aborted && more => {
                 self.start_find_query(machine, filter, false, window, cx);
@@ -482,9 +506,6 @@ impl Shell {
         });
         if changed || more || counts_changed {
             self.notify_find_result(cx);
-            if machine.is_some() {
-                self.sync_find_overview(window, cx);
-            }
         }
         if follow {
             self.start_find_query(machine, filter, false, window, cx);
@@ -505,6 +526,12 @@ impl Shell {
         let Some(views) = self.find_views.get(&self.find_owner(cx)) else {
             return;
         };
+        let ranking_target = self
+            .find_searches
+            .hosts
+            .get(&None)
+            .filter(|search| !search.count_only && !search.stale)
+            .map(|search| (search.scope.clone(), search.shown_revision.clone()));
         let more = self
             .find_searches
             .hosts
@@ -512,13 +539,13 @@ impl Shell {
             .filter(|(_, search)| !search.stale && search.cursor.is_some())
             .map(|(machine, _)| machine.clone())
             .collect();
-        views
-            .sidebar
-            .update(cx, |sidebar, cx| sidebar.agent_results_changed(more, cx));
+        views.sidebar.update(cx, |sidebar, cx| {
+            sidebar.agent_results_changed(more, ranking_target, cx)
+        });
     }
 }
 
-fn stale_message(error: String) -> String {
+pub(super) fn stale_message(error: String) -> String {
     if error == "Update agent" {
         error
     } else {

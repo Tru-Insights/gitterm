@@ -35,6 +35,15 @@ pub struct Filter {
     pub workspace_root: Option<PathBuf>,
     pub workspace_chat_ids: Vec<String>,
 }
+impl Filter {
+    fn same_scope(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.machine == other.machine
+            && self.backend == other.backend
+            && self.workspace_root == other.workspace_root
+            && self.workspace_chat_ids == other.workspace_chat_ids
+    }
+}
 #[derive(Debug, Default)]
 pub struct Index {
     pub entries: Vec<ChatIndexEntry>,
@@ -88,6 +97,7 @@ pub struct State<P = ChatPreview> {
     indexes: HashMap<Machine, Index>,
     match_counts: HashMap<Machine, (Filter, (u64, u64))>,
     selections: HashMap<String, Selection<P>>,
+    ranked_local: Option<(Filter, Vec<ChatIndexEntry>)>,
     sources: HashMap<Machine, u64>,
     generation: u64,
 }
@@ -98,6 +108,7 @@ impl<P> Default for State<P> {
             indexes: HashMap::new(),
             match_counts: HashMap::new(),
             selections: HashMap::new(),
+            ranked_local: None,
             sources: HashMap::new(),
             generation: 0,
         }
@@ -108,6 +119,7 @@ impl<P> Default for State<P> {
 #[derive(Debug)]
 struct Selection<P> {
     stamp: PreviewStamp,
+    entry: Option<ChatIndexEntry>,
     loading: bool,
     preview: Option<P>,
     error: Option<String>,
@@ -118,20 +130,18 @@ impl<P> State<P> {
     }
     pub fn agent_match_counts(&self, machine: &Machine) -> Option<(u64, u64)> {
         let (filter, counts) = self.match_counts.get(machine)?;
-        (*filter == self.filter).then_some(*counts)
+        filter.same_scope(&self.filter).then_some(*counts)
     }
 
     pub fn set_agent_match_counts(&mut self, machine: Machine, counts: Option<(u64, u64)>) -> bool {
-        if self.agent_match_counts(&machine) == counts {
-            return false;
-        }
+        let changed = self.agent_match_counts(&machine) != counts;
         if let Some(counts) = counts {
             self.match_counts
                 .insert(machine, (self.filter.clone(), counts));
         } else {
             self.match_counts.remove(&machine);
         }
-        true
+        changed
     }
 
     pub fn index(&self, machine: &Machine) -> Option<&Index> {
@@ -151,34 +161,47 @@ impl<P> State<P> {
             .get(machine)
             .is_some_and(|i| i.loading.is_some())
     }
+    pub fn ranked_entries(&self) -> Option<&[ChatIndexEntry]> {
+        let (filter, rows) = self.ranked_local.as_ref()?;
+        (*filter == self.filter && !rows.is_empty()).then_some(rows)
+    }
+
+    pub fn set_ranked_entries(&mut self, filter: Filter, rows: Vec<ChatIndexEntry>) {
+        self.ranked_local = Some((filter, rows));
+    }
+
+    pub fn row(&self, id: &ChatRef) -> Option<&ChatIndexEntry> {
+        self.index(&id.remote_id)
+            .and_then(|index| index.entries.iter().find(|row| row.id == id.id))
+            .or_else(|| {
+                if id.remote_id.is_some() {
+                    return None;
+                }
+                self.ranked_entries()?.iter().find(|row| row.id == id.id)
+            })
+    }
+
+    pub fn selected_entry(&self, owner: &str) -> Option<&ChatIndexEntry> {
+        self.selections.get(owner)?.entry.as_ref()
+    }
+
+    pub fn answered(&self, machine: &Machine) -> bool {
+        self.index(machine)
+            .and_then(|index| index.result_filter.as_ref())
+            == Some(&self.filter)
+    }
+
     pub fn filtered_entries(&self) -> Vec<(Machine, &ChatIndexEntry)> {
-        let query = self.filter.query.to_lowercase();
         self.indexes
             .iter()
-            .filter(|(machine, _)| {
-                self.filter.scope == ChatScope::Everywhere || **machine == self.filter.machine
+            .filter(|(machine, index)| {
+                (self.filter.scope == ChatScope::Everywhere || **machine == self.filter.machine)
+                    && index
+                        .result_filter
+                        .as_ref()
+                        .is_some_and(|f| f.same_scope(&self.filter))
             })
-            .flat_map(|(machine, index)| {
-                let query = &query;
-                index
-                    .entries
-                    .iter()
-                    .filter(move |entry| {
-                        if let Some(filter) = &index.result_filter {
-                            return *filter == self.filter || index.error.is_some();
-                        }
-                        (self.filter.scope != ChatScope::Workspace
-                            || self.filter.workspace_root.as_ref().is_some_and(|root| {
-                                entry.in_workspace_or_owned(root, &self.filter.workspace_chat_ids)
-                            }))
-                            && self
-                                .filter
-                                .backend
-                                .is_none_or(|backend| entry.backend == backend)
-                            && entry.matches_query(query)
-                    })
-                    .map(move |entry| (machine.clone(), entry))
-            })
+            .flat_map(|(machine, index)| index.entries.iter().map(|entry| (machine.clone(), entry)))
             .collect()
     }
 
@@ -277,6 +300,7 @@ impl<P> State<P> {
                 match result {
                     Ok(entries) => {
                         index.entries = entries;
+                        index.result_filter = Some(self.filter.clone());
                         index.error = None;
                     }
                     Err(error) => {
@@ -307,10 +331,12 @@ impl<P> State<P> {
                     backend,
                     generation: self.generation(),
                 };
+                let entry = self.row(&stamp.chat).cloned();
                 self.selections.insert(
                     owner,
                     Selection {
                         stamp: stamp.clone(),
+                        entry,
                         loading: true,
                         preview: None,
                         error: None,
@@ -342,6 +368,10 @@ impl<P> State<P> {
             }
             Intent::RemoveMachine(machine) | Intent::SourceChanged(machine) => {
                 self.indexes.remove(&machine);
+                self.match_counts.remove(&machine);
+                if machine.is_none() {
+                    self.ranked_local = None;
+                }
                 let generation = self.generation();
                 self.sources.insert(machine.clone(), generation);
                 self.selections

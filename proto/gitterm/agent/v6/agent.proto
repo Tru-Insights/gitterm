@@ -1911,6 +1911,8 @@ message FindQueryResponse {
   FindCursor next_cursor = 3;
   repeated string present_ids = 4;
   FindMatchCounts match_counts = 5;
+  // IDs whose presence was checked, including those absent from the host.
+  repeated string checked_ids = 6;
 }
 
 message FindMatchCounts {
@@ -1953,6 +1955,11 @@ message FindOverviewEvent {
 message FindRankRequest {
   string text = 1;
   repeated string candidate_ids = 2;
+  // When supplied, rank all matches from this partition. The explicit IDs
+  // mode remains available to clients using find_v1.
+  FindScope scope = 3;
+  repeated string backends = 4;
+  FindRevision revision = 5;
 }
 
 enum FindRankingUnavailable {

@@ -1007,10 +1007,12 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
     let (fixture, git) = fixture();
     let nested = git.repo.join("placeholder-nested");
     std::fs::create_dir(&nested).unwrap();
+    // This local PTY fixture exercises explicit startup command delivery.
+    // The managed terminal fixture below exercises the agent's restore decision.
     golive10_workspace(
         &fixture,
         &git.repo,
-        json!([{"dir":nested,"startup_command":"claude --session-id placeholder-saved","session_uid":"saved-cli"}]),
+        json!([{"dir":nested,"startup_command":"env claude --session-id placeholder-saved","session_uid":"saved-cli"}]),
         json!([{"dir":git.repo},{"dir":git.outside}]),
     );
     let (host, _) = start(&fixture, cx);
@@ -1105,7 +1107,7 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
     let layout_cli = crate::layout::TerminalSession {
         id: 17,
         cwd: git.repo.clone(),
-        startup_command: Some("claude --session-id placeholder-layout".into()),
+        startup_command: Some("env claude --session-id placeholder-layout".into()),
         task_id: None,
         task_session_id: None,
         session_uid: Some("layout-caller".into()),
@@ -1126,5 +1128,68 @@ fn golive10_startup_bottom_terminals_and_cli_restore(cx: &mut TestAppContext) {
             .windows(2)
             .any(|a| a == ["--session-id", "placeholder-layout"])
     );
+    host.update(vcx, |host, cx| host.quit(cx));
+}
+
+#[gpui::test]
+fn terminal_restore_waits_for_exact_capability_and_publication(cx: &mut TestAppContext) {
+    use crate::find_sidebar::search::ExactAccess;
+    use gitterm_core::task_host::RestoredStartup;
+    use gitterm_terminal::AgentTerminalSource;
+    if child("terminal_restore_waits_for_exact_capability_and_publication") {
+        return;
+    }
+    cx.background_executor.allow_parking();
+    let _fake = LiveFake::new();
+    let (fixture, git) = fixture();
+    golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
+    let (host, _) = start(&fixture, cx);
+    let (_shell, vcx) = golive10_shell(&fixture, &host, cx);
+    let home = fixture.iced.parent().unwrap().join("restore-home");
+    let project = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("saved-fixture.jsonl"), "{}\n").unwrap();
+    let (runtime, find) = crate::find_sidebar::tests::attach_find_fixture(
+        vcx, &fixture.iced.parent().unwrap().join("find-agent"), &home,
+        Default::default(), false,
+    );
+
+    let restore = |id: &str, vcx: &mut gpui::VisualTestContext| {
+        let present = RestoredStartup {
+            startup_command: Some(format!("claude --resume {id}")),
+            chat_session_id: Some(id.into()),
+        };
+        let absent = RestoredStartup { startup_command: Some("claude".into()), chat_session_id: None };
+        let source = || AgentTerminalSource::Attach { session_id: "fixture".into(), stop_on_close: false };
+        let AgentTerminalSource::Restoring { launch, notice } = host.update(vcx, |_, cx| {
+            crate::task_host::restore_claude_terminal(
+                runtime.handle(), id.into(), (source(), present), (source(), absent), cx,
+            )
+        }) else { panic!("restore must wait for exact lookup") };
+        (launch, notice)
+    };
+
+    vcx.update(|_, cx| cx.set_global(ExactAccess(Err("Update agent".into()))));
+    let (mut present, notice) = restore("saved-fixture", vcx);
+    wait_until(vcx, |_| notice.borrow().as_deref() == Some("Update agent"));
+    assert!(matches!(present.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+
+    vcx.update(|_, cx| cx.set_global(ExactAccess(Ok(find.backend.clone()))));
+    wait_until(vcx, |_| notice.borrow().is_none());
+    assert!(matches!(present.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    find.publish();
+    let expect = |mut launch: tokio::sync::oneshot::Receiver<Result<(AgentTerminalSource, RestoredStartup), String>>, id: Option<&str>, vcx: &mut gpui::VisualTestContext| {
+        let mut startup = None;
+        wait_until(vcx, |_| {
+            if let Ok(result) = launch.try_recv() {
+                startup = Some(result.unwrap().1);
+            }
+            startup.is_some()
+        });
+        assert_eq!(startup.unwrap().chat_session_id.as_deref(), id);
+    };
+    expect(present, Some("saved-fixture"), vcx);
+    let (absent, _) = restore("absent-fixture", vcx);
+    expect(absent, None, vcx);
     host.update(vcx, |host, cx| host.quit(cx));
 }

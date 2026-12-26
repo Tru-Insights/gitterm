@@ -8,8 +8,6 @@ pub use crate::remote_catalog::Event as WorkspaceCatalogEvent;
 use std::path::Path;
 
 use anyhow::Result;
-#[cfg(test)]
-use gitterm_core::chats::ChatIndexEntry;
 use gitterm_core::remote::{
     client::{RemoteAgentBackend, RemoteAgentHandshake},
     config::RemoteAgentConfig,
@@ -20,6 +18,11 @@ use gitterm_core::remote::{
 
 /// Conversation id and agent chat id pairs, from the complete running list.
 pub type RunningChatList = Vec<(String, String)>;
+
+pub enum SavedHistoryError {
+    Unavailable(String),
+    Failed(String),
+}
 
 /// Blocking calls, run on the background executor. Errors are user-facing.
 pub trait RemoteClient: Send + Sync {
@@ -200,6 +203,15 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
         self.chat_history(remote, id).map(Into::into)
     }
+    fn saved_chat_history(
+        &self,
+        remote: &RemoteAgentConfig,
+        id: &str,
+        delegations: &[(String, String)],
+    ) -> Result<gitterm_core::chat::history::HistoryReplay, SavedHistoryError> {
+        self.chat_history_replay(remote, id, delegations)
+            .map_err(SavedHistoryError::Failed)
+    }
     fn chat_preview(
         &self,
         _remote: &RemoteAgentConfig,
@@ -233,8 +245,6 @@ pub trait RemoteClient: Send + Sync {
     }
     /// Iced's picker source: the remote's whole filesystem (root "/").
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing;
-    #[cfg(test)]
-    fn list_chats(&self, remote: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String>;
     /// A legacy SSH host's tmux sessions (Iced's remote-content Refresh).
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot;
     /// The phones paired with the agent (Iced's `list_phones`, capability
@@ -512,10 +522,34 @@ impl RemoteClient for AgentClient {
         id: &str,
         delegations: &[(String, String)],
     ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
-        let backend = self.backend(remote)?;
-        let entries = block_on(backend.claude_chat_history(id.into()))?
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
+        self.saved_chat_history(remote, id, delegations)
+            .map_err(|error| match error {
+                SavedHistoryError::Unavailable(message) | SavedHistoryError::Failed(message) => {
+                    message
+                }
+            })
+    }
+    fn saved_chat_history(
+        &self,
+        remote: &RemoteAgentConfig,
+        id: &str,
+        delegations: &[(String, String)],
+    ) -> Result<gitterm_core::chat::history::HistoryReplay, SavedHistoryError> {
+        let backend = self
+            .backend(remote)
+            .map_err(SavedHistoryError::Unavailable)?;
+        let entries = block_on(backend.claude_chat_history(id.into()))
+            .map_err(SavedHistoryError::Failed)?
+            .map_err(|error| {
+                if error.is_transport_unavailable() {
+                    SavedHistoryError::Unavailable(error.to_string())
+                } else {
+                    SavedHistoryError::Failed(error.to_string())
+                }
+            })?
+            .ok_or_else(|| {
+                SavedHistoryError::Failed(format!("Saved Claude session not found: {id}"))
+            })?;
         Ok(gitterm_core::chat::history::history_replay(
             entries,
             delegations,
@@ -738,11 +772,6 @@ impl RemoteClient for AgentClient {
             error: Some(error),
         })
     }
-    #[cfg(test)]
-    fn list_chats(&self, remote: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
-        let backend = self.backend(remote)?;
-        block_on(backend.list_chats())?.map_err(|error| error.to_string())
-    }
     fn chat_preview(
         &self,
         remote: &RemoteAgentConfig,
@@ -882,10 +911,6 @@ impl RemoteClient for Offline {
             entries: vec![],
             error: Some("offline in tests".into()),
         }
-    }
-    #[cfg(test)]
-    fn list_chats(&self, _: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
-        Err("offline in tests".into())
     }
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
         RemoteSessionsSnapshot {

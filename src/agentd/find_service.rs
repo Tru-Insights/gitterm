@@ -1,6 +1,8 @@
 //! Desktop Find RPCs over the agent's existing PR/index publications.
 #![allow(clippy::result_large_err)] // The gRPC boundary returns Status by value.
 
+#[cfg(feature = "find-test-fixture")]
+pub(super) mod fixture;
 pub(super) mod overview;
 pub(super) mod ranking;
 
@@ -25,7 +27,7 @@ use super::{
     server::GitTermAgentService,
 };
 
-pub(super) const CAPABILITY: &str = "find_v1";
+pub(super) use gitterm_core::remote::find::CAPABILITY;
 const MAX_PAGE: usize = 200;
 const FILTER_CHUNK: usize = 1_000;
 
@@ -35,6 +37,7 @@ type Stream<T> = ReceiverStream<Result<T, Status>>;
 pub(super) struct FindService {
     agent: GitTermAgentService,
     shared: bool,
+    source: Arc<dyn Fn() -> Option<(Arc<Publication>, CancellationToken)> + Send + Sync>,
 }
 
 struct Access {
@@ -61,7 +64,18 @@ impl Access {
 
 impl FindService {
     pub(super) fn new(agent: GitTermAgentService, shared: bool) -> Self {
-        Self { agent, shared }
+        let owner = agent.clone();
+        let source = Arc::new(move || {
+            owner
+                .task_host()
+                .filter(|host| host.owns_tasks())
+                .and_then(|host| host.find_source())
+        });
+        Self {
+            agent,
+            shared,
+            source,
+        }
     }
 
     async fn access<T: Send>(&self, request: Request<T>) -> Result<(Access, T), Status> {
@@ -100,11 +114,7 @@ impl FindService {
     }
 
     fn source(&self) -> Result<(Arc<Publication>, CancellationToken), Status> {
-        self.agent
-            .task_host()
-            .filter(|host| host.owns_tasks())
-            .and_then(|host| host.find_source())
-            .ok_or_else(|| Status::unavailable("Find index owner is unavailable"))
+        (self.source)().ok_or_else(|| Status::unavailable("Find index owner is unavailable"))
     }
 }
 
@@ -218,7 +228,7 @@ fn page(
     mut on_chunk: impl FnMut(usize),
 ) -> Result<pb::FindQueryResponse, Status> {
     if snapshot.seq == 0 {
-        return Err(Status::unavailable("Find index has not published yet"));
+        return Err(Status::unavailable(gitterm_core::remote::find::UNPUBLISHED));
     }
     let revision = revision(epoch, snapshot.seq);
     check_revision(query.revision.as_ref(), &revision)?;
@@ -295,6 +305,31 @@ fn page(
     })
 }
 
+fn rank_ids(
+    snapshot: &Snapshot,
+    epoch: &str,
+    query: &Query,
+    cancelled: &CancellationToken,
+) -> Result<Vec<String>, Status> {
+    if snapshot.seq == 0 {
+        return Err(Status::unavailable(gitterm_core::remote::find::UNPUBLISHED));
+    }
+    check_revision(query.revision.as_ref(), &revision(epoch, snapshot.seq))?;
+    let mut ids = vec![];
+    for chunk in snapshot.partition(&query.scope).chunks(FILTER_CHUNK) {
+        if cancelled.is_cancelled() {
+            return Err(Status::cancelled("Find ranking cancelled"));
+        }
+        ids.extend(
+            chunk
+                .iter()
+                .filter(|&&position| query.matches(&snapshot.entries[position]))
+                .map(|&position| snapshot.rows[position].id.clone()),
+        );
+    }
+    Ok(ids)
+}
+
 fn exact_page(
     snapshot: &Snapshot,
     revision: pb::FindRevision,
@@ -316,13 +351,17 @@ fn exact_page(
         }
         if let Some(position) = snapshot.position_by_id(&id) {
             response.entries.push(encode_row(snapshot, position)?);
-            response.present_ids.push(id);
-        } else if !snapshot.transcript_home.as_os_str().is_empty()
-            && id.strip_prefix("claude:").is_some_and(|claude_id| {
-                gitterm_core::task_host::claude_transcript_exists(&projects, claude_id)
-            })
-        {
-            response.present_ids.push(id);
+            response.present_ids.push(id.clone());
+            response.checked_ids.push(id);
+        } else if let Some(claude_id) = id.strip_prefix("claude:") {
+            if !snapshot.transcript_home.as_os_str().is_empty() {
+                if gitterm_core::task_host::claude_transcript_exists(&projects, claude_id) {
+                    response.present_ids.push(id.clone());
+                }
+                response.checked_ids.push(id);
+            }
+        } else {
+            response.checked_ids.push(id);
         }
     }
     Ok(response)
@@ -540,14 +579,32 @@ impl Find for FindService {
         let (source, stopped) = self.source()?;
         let cancelled = stopped.child_token();
         let _cancel_on_drop = cancelled.clone().drop_guard();
-        let ids = request.candidate_ids;
-        let job = {
-            let ids = ids.clone();
-            blocking(move || {
-                ranking::candidates(&source.snapshot(), &request.text, &ids, &cancelled)
-            })
+        let scoped = if request.scope.is_some() {
+            if !request.candidate_ids.is_empty() {
+                return Err(Status::invalid_argument(
+                    "Select a scope or explicit ranking IDs",
+                ));
+            }
+            Some(Query::decode(pb::FindQueryRequest {
+                scope: request.scope,
+                text: request.text.clone(),
+                backends: request.backends,
+                revision: request.revision,
+                ..Default::default()
+            })?)
+        } else {
+            None
         };
-        let result = tokio::select! {
+        let job = blocking(move || {
+            let snapshot = source.snapshot();
+            let ids = match scoped {
+                Some(query) => rank_ids(&snapshot, &source.epoch, &query, &cancelled)?,
+                None => request.candidate_ids,
+            };
+            let bodies = ranking::candidates(&snapshot, &request.text, &ids, &cancelled)?;
+            Ok((ids, bodies))
+        });
+        let (ids, bodies) = tokio::select! {
             _ = stopped.cancelled() => return Err(Status::unavailable("Find index owner stopped")),
             _ = access.ended() => return Err(Status::permission_denied("Find device was revoked")),
             result = job => result?,
@@ -555,7 +612,7 @@ impl Find for FindService {
         let response = tokio::select! {
             _ = stopped.cancelled() => return Err(Status::unavailable("Find index owner stopped")),
             _ = access.ended() => return Err(Status::permission_denied("Find device was revoked")),
-            result = ranking::rank(&key, ids, result) => result,
+            result = ranking::rank(&key, ids, bodies) => result,
         };
         let failure = response.as_ref().err().copied();
         blocking(move || {

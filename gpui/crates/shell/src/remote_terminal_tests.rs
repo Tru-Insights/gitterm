@@ -222,12 +222,6 @@ impl crate::remote_client::RemoteClient for Golive19Remote {
     ) -> gitterm_core::remote::source::SourceDirListing {
         crate::remote_client::RemoteClient::list_dir(&crate::remote_client::Offline, r, d)
     }
-    fn list_chats(
-        &self,
-        r: &gitterm_core::remote::config::RemoteAgentConfig,
-    ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-        crate::remote_client::RemoteClient::list_chats(&crate::remote_client::Offline, r)
-    }
     fn list_sessions(
         &self,
         h: &gitterm_core::remote::ssh_sessions::RemoteHostConfig,

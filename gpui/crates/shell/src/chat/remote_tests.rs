@@ -217,12 +217,6 @@ impl crate::remote_client::RemoteClient for Client {
     ) -> gitterm_core::remote::source::SourceDirListing {
         unreachable!("no filesystem lookup")
     }
-    fn list_chats(
-        &self,
-        _: &RemoteAgentConfig,
-    ) -> std::result::Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-        Ok(vec![])
-    }
     fn list_sessions(
         &self,
         _: &gitterm_core::remote::ssh_sessions::RemoteHostConfig,

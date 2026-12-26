@@ -5,17 +5,8 @@
 //! assert_eq!(ACP_PROTOCOL_VERSION, 1);
 //! ```
 //!
-//! ```compile_fail
-//! use gitterm_core::harness::acp::run_worker_session_harness;
-//! ```
-//!
-//! ```compile_fail
-//! use gitterm_core::harness::acp::run_hosted_session_harness;
-//! ```
-//!
-//! ```compile_fail
-//! use gitterm_core::harness::acp::run_session_harness;
-//! ```
+//! `scripts/check-agent-only-host-apis.sh` checks that the desktop's
+//! production dependency graph excludes the ACP host entry points.
 
 #![cfg(target_os = "macos")]
 extern crate gpui_kit as gpui;
@@ -304,8 +295,6 @@ pub struct Shell {
     new_work_subscription: Option<Subscription>,
     find_state: Rc<RefCell<find_sidebar::State>>,
     strip_title_wait: Option<(gpui::Task<()>, HashMap<SessionId, String>)>,
-    #[cfg(test)]
-    strip_title_watch_active: bool,
     find_searches: find_sidebar::search::Searches,
     visible_acp: RefCell<HashMap<gpui::EntityId, gpui::WeakEntity<chat::ChatPane>>>,
     find_views: HashMap<String, find_sidebar::FindViews>,
@@ -828,6 +817,7 @@ impl Shell {
         subscriptions.push(cx.observe_global_in::<local_agent::Access>(
             window,
             |shell, window, cx| {
+                shell.refresh_find_access(window, cx);
                 let offline = task_host::actions_offline(cx);
                 if shell.usage_open {
                     shell
@@ -864,6 +854,10 @@ impl Shell {
                     }
                 }
             },
+        ));
+        subscriptions.push(cx.observe_global_in::<find_sidebar::search::ExactAccess>(
+            window,
+            |shell, window, cx| shell.refresh_find_connections(window, cx),
         ));
         subscriptions.push(cx.observe_global::<local_agent::lifecycle::State>(|_, cx| cx.notify()));
         let chrome = chrome_cache::Chrome::new(cx);
@@ -951,8 +945,6 @@ impl Shell {
             new_work_subscription: None,
             find_state: Default::default(),
             strip_title_wait: None,
-            #[cfg(test)]
-            strip_title_watch_active: false,
             find_searches: Default::default(),
             visible_acp: RefCell::default(),
             find_views: HashMap::new(),
@@ -5992,7 +5984,14 @@ impl Shell {
         if !self.usage_open || self.usage_input.scanning {
             return;
         }
-        let backend = find_sidebar::search::backend(cx, &None);
+        let backend = match find_sidebar::search::backend(cx, &None) {
+            Ok(backend) => backend,
+            Err(error) => {
+                self.usage_input.error = Some(error);
+                self.sync_usage(cx);
+                return;
+            }
+        };
         let Some(executor) = self.owner.read(cx).repo_executor() else {
             self.usage_input.error = Some("This Mac's agent is unavailable".into());
             self.sync_usage(cx);
@@ -6003,7 +6002,7 @@ impl Shell {
         self.usage_input.error = None;
         self.sync_usage(cx);
         let job = find_sidebar::agent::Job(executor.spawn(async move {
-            backend?
+            backend
                 .get_usage_report(window)
                 .await
                 .map_err(|error| error.to_string())
@@ -7723,15 +7722,6 @@ impl Shell {
 
     fn recent_repo_candidates(&self, cx: &App) -> Vec<std::path::PathBuf> {
         use gitterm_core::remote::config::WorkspaceLocationConfig;
-        // Every local Work load reads the same machine-wide chat index. Keep
-        // its exact order, including equal-time ties, rather than re-sorting.
-        let recent = self
-            .workspaces
-            .iter()
-            .filter_map(|w| self.work_sidebars.get(&w.workspace.id))
-            .map(|s| s.read(cx).repo_recency())
-            .find(|rows| !rows.is_empty())
-            .unwrap_or_default();
         let saved = self
             .owner
             .read(cx)
@@ -7745,16 +7735,10 @@ impl Shell {
                     Some(WorkspaceLocationConfig::RemoteAgent { .. })
                 )
         };
-        let tasks = self.task_records(cx);
-        recent
+        saved
             .iter()
-            .map(|(p, _)| p.clone())
-            .chain(
-                saved
-                    .iter()
-                    .filter(|w| local(w))
-                    .map(|w| std::path::PathBuf::from(&w.dir)),
-            )
+            .filter(|w| local(w))
+            .map(|w| std::path::PathBuf::from(&w.dir))
             .chain(
                 saved
                     .iter()
@@ -7763,12 +7747,6 @@ impl Shell {
                     .filter(|t| t.task_id.is_none())
                     .map(|t| std::path::PathBuf::from(t.repo_dir.as_deref().unwrap_or(&t.dir))),
             )
-            .filter(|dir| {
-                !tasks
-                    .iter()
-                    .filter_map(|t| t.worktree.path.as_ref())
-                    .any(|tree| dir.starts_with(tree))
-            })
             .collect()
     }
 

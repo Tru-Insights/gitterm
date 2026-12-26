@@ -635,7 +635,7 @@ impl WorkSidebar {
         }
     }
 
-    fn sync_work_find(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_work_find(&mut self, cx: &mut Context<Self>) {
         use crate::find_sidebar::{agent, search};
         use gitterm_core::remote::config::WorkspaceLocationConfig;
         let target = self

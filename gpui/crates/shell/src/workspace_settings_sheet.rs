@@ -206,6 +206,8 @@ pub struct WorkspaceSettingsSheet {
     value: Entity<InputState>,
     ranking_key: Entity<InputState>,
     ranking_executor: Option<std::sync::Arc<tokio::runtime::Runtime>>,
+    ranking_status: Option<bool>,
+    ranking_status_task: Option<gpui::Task<()>>,
     ranking_pending: bool,
     ranking_note: Option<&'static str>,
     rename: Option<Entity<InputState>>,
@@ -237,7 +239,10 @@ impl WorkspaceSettingsSheet {
     pub fn new(model: SheetModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let key = cx.new(|cx| InputState::new(window, cx).placeholder("KEY"));
         let value = cx.new(|cx| InputState::new(window, cx).placeholder("VALUE"));
-        let ranking_key = cx.new(|cx| Self::ranking_input(window, cx));
+        let ranking_status = cx
+            .try_global::<crate::find_sidebar::LocalRanking>()
+            .map(|state| state.0.present);
+        let ranking_key = cx.new(|cx| Self::ranking_input(ranking_status, window, cx));
         let mut subscriptions: Vec<_> = [&key, &value]
             .map(|input| {
                 cx.subscribe_in(input, window, |this, _, event, window, cx| {
@@ -282,6 +287,8 @@ impl WorkspaceSettingsSheet {
             value,
             ranking_key,
             ranking_executor: None,
+            ranking_status,
+            ranking_status_task: None,
             ranking_pending: false,
             ranking_note: None,
             rename: None,
@@ -292,10 +299,64 @@ impl WorkspaceSettingsSheet {
         }
     }
 
-    fn ranking_input(window: &mut Window, cx: &mut Context<InputState>) -> InputState {
-        let mut input = InputState::new(window, cx).placeholder("Paste ranking key");
+    fn ranking_placeholder(status: Option<bool>) -> &'static str {
+        match status {
+            Some(true) => "Ranking key saved",
+            Some(false) => "No ranking key saved",
+            None => "Paste ranking key",
+        }
+    }
+
+    fn ranking_input(
+        status: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<InputState>,
+    ) -> InputState {
+        let mut input = InputState::new(window, cx).placeholder(Self::ranking_placeholder(status));
         input.set_masked(true, window, cx);
         input
+    }
+
+    fn update_ranking_status(
+        &mut self,
+        present: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ranking_status = Some(present);
+        self.ranking_key.update(cx, |input, cx| {
+            input.set_placeholder(Self::ranking_placeholder(Some(present)), window, cx);
+        });
+    }
+
+    fn read_ranking_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(executor) = &self.ranking_executor else {
+            return;
+        };
+        let Some(session) = cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .and_then(crate::stage4_live::Stage4Live::agent_session)
+            .filter(|session| session.has_capability(gitterm_core::remote::find::EXACT_CAPABILITY))
+        else {
+            return;
+        };
+        let mut job = crate::find_sidebar::agent::Job(
+            executor.spawn(async move { session.handshake().await }),
+        );
+        self.ranking_status_task = Some(cx.spawn_in(window, async move |sheet, cx| {
+            let Ok(Ok(response)) = (&mut job.0).await else {
+                return;
+            };
+            if let Some(status) = response
+                .subsystems
+                .iter()
+                .find(|status| status.name == "ranking")
+            {
+                _ = sheet.update_in(cx, |sheet, window, cx| {
+                    sheet.update_ranking_status(status.reason != "key_missing", window, cx);
+                });
+            }
+        }));
     }
 
     fn save_ranking_key(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -321,7 +382,8 @@ impl WorkspaceSettingsSheet {
             Operation::Key(key)
         };
         // Replace the password input so its edit history cannot retain the key.
-        self.ranking_key = cx.new(|cx| Self::ranking_input(window, cx));
+        self.ranking_status_task = None;
+        self.ranking_key = cx.new(|cx| Self::ranking_input(self.ranking_status, window, cx));
         self.ranking_pending = true;
         self.ranking_note = None;
         let request = pb::FindSetRankingKeyRequest {
@@ -337,9 +399,9 @@ impl WorkspaceSettingsSheet {
                 .into_inner();
             Ok::<_, Box<Status>>(state)
         }));
-        cx.spawn(async move |sheet, cx| {
+        cx.spawn_in(window, async move |sheet, cx| {
             let response = (&mut job.0).await;
-            cx.update(|cx| {
+            _ = sheet.update_in(cx, |sheet, window, cx| {
                 let note = match response {
                     Ok(Ok(state)) => {
                         let note = if state.present {
@@ -347,20 +409,18 @@ impl WorkspaceSettingsSheet {
                         } else {
                             "Ranking key removed"
                         };
+                        sheet.update_ranking_status(state.present, window, cx);
                         cx.set_global(LocalRanking(state));
                         note
                     }
                     _ => "Could not update the ranking key",
                 };
-                _ = sheet.update(cx, |sheet, cx| {
-                    sheet.ranking_pending = false;
-                    sheet.ranking_note = Some(note);
-                    cx.notify();
-                });
+                sheet.ranking_pending = false;
+                sheet.ranking_note = Some(note);
+                cx.notify();
             });
         })
         .detach();
-        cx.notify();
     }
 
     pub fn model(&self) -> &SheetModel {
@@ -990,6 +1050,7 @@ impl crate::Shell {
             sheet.workspace_id = Some(id);
             sheet.save_pending = self.owner.read(cx).workspace_save_pending;
             sheet.ranking_executor = ranking_executor;
+            sheet.read_ranking_status(window, cx);
             sheet
         });
         self.settings_subscription = Some(cx.subscribe_in(
@@ -1310,9 +1371,7 @@ fn render_ranking_settings_offscreen() {
                     cx,
                 );
                 sheet.ranking_executor = Some(executor);
-                sheet.ranking_key.update(cx, |input, cx| {
-                    input.set_value("fixture-key", window, cx);
-                });
+                sheet.update_ranking_status(true, window, cx);
                 sheet
             });
             cx.new(|cx| gpui_component::Root::new(sheet, window, cx))

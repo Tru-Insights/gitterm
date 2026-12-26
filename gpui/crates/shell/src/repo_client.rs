@@ -280,13 +280,11 @@ fn apply_files(files: &mut Vec<GitFileStatus>, changes: Vec<pb::RepoFileChange>)
     }
 }
 
-#[cfg(test)]
 pub(crate) struct FixtureScope(
     pub(crate) Scope,
-    pub(crate) std::sync::Arc<tokio::runtime::Runtime>,
+    #[cfg(test)] pub(crate) std::sync::Arc<tokio::runtime::Runtime>,
 );
 
-#[cfg(test)]
 impl gpui::Global for FixtureScope {}
 
 #[cfg(test)]

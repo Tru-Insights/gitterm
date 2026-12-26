@@ -1597,8 +1597,12 @@ impl SessionHandle {
 fn register_pty_reader(fd: i32) -> io::Result<PtyReader> {
     // The session's master is owned by the caller until we finish duplicating it.
     let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
-    tokio::io::unix::AsyncFd::with_interest(File::from(owned), tokio::io::Interest::READABLE)
-        .map(PtyReader::Ready)
+    // The fixture also builds against GPUI's newer Tokio. This file owns
+    // the duplicate exclusively, and the agent's Tokio has no register API.
+    #[allow(deprecated)]
+    let reader =
+        tokio::io::unix::AsyncFd::with_interest(File::from(owned), tokio::io::Interest::READABLE);
+    reader.map(PtyReader::Ready)
 }
 
 #[cfg(unix)]

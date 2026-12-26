@@ -1076,9 +1076,7 @@ impl crate::Shell {
         if self.owner.read(cx).workspace_save_pending {
             return;
         }
-        use gitterm_core::work::catalog::{
-            NewWorkSheet, OpenWork, existing_work, new_work_recent_repos,
-        };
+        use gitterm_core::work::catalog::{NewWorkSheet, OpenWork, existing_work};
         use gpui::AppContext as _;
         self.session_picker = None;
         self.picker_subscription = None;
@@ -1159,11 +1157,7 @@ impl crate::Shell {
                 )
             })
             .collect();
-        let candidates = self.recent_repo_candidates(cx);
-        let draft = NewWorkSheet {
-            recent: new_work_recent_repos(candidates, |p| p.join(".git").is_dir()),
-            ..Default::default()
-        };
+        let draft = NewWorkSheet::default();
         let previous_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let sheet = cx.new(|cx| {
             let mut sheet = crate::workspace_sheet::WorkspaceSheet::new(
@@ -1187,11 +1181,71 @@ impl crate::Shell {
             },
         ));
         self.new_work_sheet = Some(sheet);
+        self.refresh_new_work_recents(cx);
         self.refresh_sheet_remote_groups(cx);
         self.poll_mirrors(window, cx);
         self.cover_sheet(true, window, cx);
         cx.notify();
     }
+    pub(crate) fn refresh_new_work_recents(&self, cx: &mut gpui::Context<Self>) {
+        use crate::find_sidebar::{agent, search};
+        let Some(sheet) = &self.new_work_sheet else {
+            return;
+        };
+        let Some(executor) = self.owner.read(cx).repo_executor() else {
+            return;
+        };
+        let backend = search::backend(cx, &None).ok();
+        let catalog = self.recent_repo_candidates(cx);
+        let task_dirs: std::sync::Arc<std::collections::HashSet<_>> = self
+            .workspaces
+            .iter()
+            .flat_map(|workspace| self.workspace_tasks(workspace.workspace.id, cx))
+            .filter_map(|task| task.worktree.path.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .into();
+        let job = agent::Job(executor.spawn(async move {
+            let filter = move |folders: Vec<std::path::PathBuf>| {
+                gitterm_core::work::catalog::new_work_recent_repos(
+                    folders.into_iter().filter(|dir| {
+                        !dir.ancestors().any(|ancestor| task_dirs.contains(ancestor))
+                    }),
+                    |dir| dir.join(".git").is_dir(),
+                )
+            };
+            let mut folders = vec![];
+            if let Some(backend) = backend {
+                let max = crate::folder_picker::MAX_RECENT_FOLDERS;
+                let mut result = agent::recent_folders(&backend, max, filter.clone()).await;
+                if result.as_ref().is_err_and(|error| {
+                    error.code() == gitterm_core::remote::repo::Code::Unavailable
+                }) && agent::wait_for_publication(&backend).await.is_ok()
+                {
+                    result = agent::recent_folders(&backend, max, filter.clone()).await;
+                }
+                folders = result.unwrap_or_default();
+            }
+            tokio::task::spawn_blocking(move || {
+                let catalog = filter(catalog);
+                for folder in catalog {
+                    if !folders.contains(&folder) {
+                        folders.push(folder);
+                    }
+                }
+                folders
+            })
+            .await
+        }));
+        sheet.update(cx, |sheet, cx| {
+            sheet.recent_task = Some(cx.spawn(async move |sheet, cx| {
+                let mut job = job;
+                if let Ok(Ok(recent)) = (&mut job.0).await {
+                    _ = sheet.update(cx, |sheet, cx| sheet.update_recent(recent, cx));
+                }
+            }));
+        });
+    }
+
     pub(crate) fn new_work_outcome(
         &mut self,
         outcome: &crate::workspace_sheet::WorkspaceSheetOutcome,

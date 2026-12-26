@@ -336,7 +336,7 @@ pub(crate) struct RemoteState {
     pub last_dirs: Rc<RefCell<HashMap<Machine, String>>>,
     pub picker: Option<(Entity<FolderPicker>, Subscription)>,
     picker_recents: HashMap<Machine, Vec<PathBuf>>,
-    picker_find: Option<gpui::Task<()>>,
+    pub(crate) picker_find: Option<gpui::Task<()>>,
     /// Focus to return to when the picker closes.
     pub picker_return_focus: Option<gpui::FocusHandle>,
     pub connect: Option<(Entity<ConnectForm>, Subscription)>,
@@ -625,7 +625,7 @@ impl Shell {
     }
 
     pub(crate) fn watch_picker_recents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::find_sidebar::{agent, search};
+        use crate::find_sidebar::agent;
         self.remote.picker_find = None;
         let Some(picker) = self.folder_picker().cloned() else {
             return;
@@ -634,7 +634,7 @@ impl Shell {
         let Some(executor) = self.owner.read(cx).repo_executor() else {
             return;
         };
-        let backend = match search::backend(cx, &machine) {
+        let backend = match self.find_backend(cx, &machine) {
             Ok(backend) => backend,
             Err(error) => {
                 let recents = self.picker_recents(self.configured_remotes(), cx);
@@ -656,8 +656,12 @@ impl Shell {
                 } else {
                     let backend = backend.clone();
                     let mut job = agent::Job(executor.spawn(async move {
-                        agent::recent_folders(&backend, crate::folder_picker::MAX_RECENT_FOLDERS)
-                            .await
+                        agent::recent_folders(
+                            &backend,
+                            crate::folder_picker::MAX_RECENT_FOLDERS,
+                            std::convert::identity,
+                        )
+                        .await
                     }));
                     match (&mut job.0).await {
                         Ok(result) => {
@@ -1119,6 +1123,7 @@ impl Shell {
                     return;
                 }
                 shell.sync_machine_menus(cx);
+                shell.find_key.replace(None);
                 if form.read(cx).saved_matches(&remote, attempt) {
                     let active = shell.connect_form() == Some(&form);
                     match result {
@@ -1223,6 +1228,7 @@ impl Shell {
                     return;
                 }
                 shell.sync_machine_menus(cx);
+                shell.find_key.replace(None);
                 if let Ok(handshake) = &result
                     && handshake
                         .capabilities
@@ -1493,52 +1499,6 @@ impl Shell {
             });
         }
         cx.notify();
-    }
-
-    #[cfg(test)]
-    /// A remote machine's chat index through the client seam.
-    pub(crate) fn load_remote_index(
-        &mut self,
-        stamp: gitterm_core::find::state::IndexStamp,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let remote = stamp.machine.as_deref().and_then(|id| {
-            self.configured_remotes()
-                .iter()
-                .find(|r| r.id == id)
-                .cloned()
-        });
-        let remote_id = remote.as_ref().map(|remote| remote.id.clone());
-        let client = self.remote.client.clone();
-        cx.spawn_in(window, async move |shell, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    match remote {
-                        Some(remote) => client.list_chats(&remote),
-                        None => Err("This remote is no longer configured".into()),
-                    }
-                })
-                .await;
-            _ = shell.update_in(cx, |shell, window, cx| {
-                if result.is_ok()
-                    && let Some(remote_id) = remote_id
-                {
-                    shell.ensure_remote_connection(&remote_id, false, cx);
-                }
-                shell.reduce_find(
-                    gitterm_core::find::state::Intent::IndexFinished {
-                        stamp,
-                        result,
-                        now: std::time::Instant::now(),
-                    },
-                    window,
-                    cx,
-                )
-            });
-        })
-        .detach();
     }
 
     /// Resolve Iced's legacy host inference without rewriting saved location bytes.
@@ -3091,12 +3051,6 @@ mod parity_live_controls_tests {
         fn list_dir(&self, r: &RemoteAgentConfig, dir: String) -> SourceDirListing {
             self.reads.list_dir(r, dir)
         }
-        fn list_chats(
-            &self,
-            r: &RemoteAgentConfig,
-        ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-            self.reads.list_chats(r)
-        }
         fn list_sessions(&self, r: &RemoteHostConfig) -> RemoteSessionsSnapshot {
             self.reads.list_sessions(r)
         }
@@ -3567,12 +3521,9 @@ mod parity_live_controls_tests {
 mod parity_tests {
     use super::*;
     use crate::remote_shell_tests::{FakeRemote, draw, fixture};
-    use gitterm_core::{
-        chats::ChatIndexEntry,
-        remote::{
-            client::RemoteAgentHandshake, phone_panel::PairedPhoneInfo, source::SourceDirListing,
-            ssh_sessions::RemoteSessionsSnapshot,
-        },
+    use gitterm_core::remote::{
+        client::RemoteAgentHandshake, phone_panel::PairedPhoneInfo, source::SourceDirListing,
+        ssh_sessions::RemoteSessionsSnapshot,
     };
     use gpui::TestAppContext;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3580,7 +3531,6 @@ mod parity_tests {
     #[derive(Default)]
     struct Flaky {
         fail: AtomicBool,
-        fail_index: AtomicBool,
         attempts: AtomicUsize,
         reads: FakeRemote,
     }
@@ -3595,13 +3545,6 @@ mod parity_tests {
         }
         fn list_dir(&self, r: &RemoteAgentConfig, d: String) -> SourceDirListing {
             self.reads.list_dir(r, d)
-        }
-        fn list_chats(&self, r: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
-            if self.fail_index.load(Ordering::SeqCst) {
-                Err("fixture index unavailable".into())
-            } else {
-                self.reads.list_chats(r)
-            }
         }
         fn list_sessions(&self, h: &RemoteHostConfig) -> RemoteSessionsSnapshot {
             self.reads.list_sessions(h)
@@ -3749,18 +3692,16 @@ mod parity_tests {
         let (f, cx) = fixture(cx);
         let fake = Arc::new(Flaky::default());
         fake.fail.store(true, Ordering::SeqCst);
-        fake.fail_index.store(true, Ordering::SeqCst);
         f.shell.update_in(cx, |s, window, cx| {
             s.set_remote_client(fake.clone());
             s.remote
                 .connections
                 .insert("mini".into(), Connection::Unreachable);
+            s.open_find_sidebar(window, cx);
+            let mut filter = s.find_state.borrow().filter().clone();
+            filter.scope = gitterm_core::chats::ChatScope::Everywhere;
             s.reduce_find(
-                gitterm_core::find::state::Intent::LoadIndex {
-                    machine: Some("mini".into()),
-                    now: std::time::Instant::now(),
-                    force: true,
-                },
+                gitterm_core::find::state::Intent::SetFilter(filter),
                 window,
                 cx,
             );
@@ -3828,26 +3769,13 @@ mod parity_tests {
         settle(&f, 2, &fake, cx);
         fake.fail.store(false, Ordering::SeqCst);
         f.shell.update_in(cx, |s, window, cx| {
-            s.load_remote_index(
-                gitterm_core::find::state::IndexStamp {
-                    machine: Some("mini".into()),
-                    generation: 1,
-                },
-                window,
-                cx,
-            )
+            let picker = s.folder_picker().unwrap().clone();
+            picker.update(cx, |p, cx| p.select_machine(None, window, cx));
+            picker.update(cx, |p, cx| {
+                p.select_machine(Some("mini".into()), window, cx)
+            });
         });
         settle(&f, 3, &fake, cx);
-        f.shell.update_in(cx, |s, window, cx| {
-            s.load_remote_index(
-                gitterm_core::find::state::IndexStamp {
-                    machine: Some("mini".into()),
-                    generation: 2,
-                },
-                window,
-                cx,
-            )
-        });
         draw(cx);
         assert_eq!(fake.attempts.load(Ordering::SeqCst), 3);
     }

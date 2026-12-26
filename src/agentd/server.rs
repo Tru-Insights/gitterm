@@ -112,7 +112,7 @@ pub struct GitTermAgentService {
     #[cfg(target_os = "macos")]
     find_tails: Arc<super::find_service::overview::Tails>,
     usage_reports: Arc<super::usage_report::Reports>,
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, feature = "find-test-fixture"), target_os = "macos"))]
     transcript_fixture_home: Option<PathBuf>,
     task_status: Arc<RwLock<TaskHostStatus>>,
     preview_session: Option<PreviewSession>,
@@ -184,6 +184,12 @@ impl GitTermAgentService {
     #[cfg(target_os = "macos")]
     pub(super) fn ranking(&self) -> Option<Arc<super::find_service::ranking::Ranking>> {
         self.ranking.clone()
+    }
+
+    #[cfg(all(feature = "find-test-fixture", target_os = "macos"))]
+    pub(super) fn with_transcript_fixture_home(mut self, home: PathBuf) -> Self {
+        self.transcript_fixture_home = Some(home);
+        self
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -282,7 +288,7 @@ impl GitTermAgentService {
             #[cfg(target_os = "macos")]
             find_tails: Arc::default(),
             usage_reports: Arc::default(),
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(any(test, feature = "find-test-fixture"), target_os = "macos"))]
             transcript_fixture_home: None,
             task_status: Arc::default(),
             preview_session: None,
@@ -990,7 +996,7 @@ impl GitTermAgentService {
     }
 
     fn transcript_home(&self) -> Option<PathBuf> {
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(all(any(test, feature = "find-test-fixture"), target_os = "macos"))]
         if let Some(home) = &self.transcript_fixture_home {
             return Some(home.clone());
         }
@@ -1563,6 +1569,7 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         if self.local.is_some() && self.preview_session.is_none() && owns_tasks {
             capabilities.push(super::find_service::CAPABILITY.into());
+            capabilities.push(gitterm_core::remote::find::EXACT_CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
         if self.attention_service(!local_owner).is_some() {
@@ -2664,6 +2671,10 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ClaudeChatHistoryRequest>,
     ) -> Result<Response<ClaudeChatHistoryResponse>, Status> {
+        let claude_config = self
+            .is_local(&request)
+            .then(|| std::env::var_os("CLAUDE_CONFIG_DIR"))
+            .flatten();
         let session_id = request.into_inner().session_id;
         validate_claude_session_id(&session_id)?;
         let home = self
@@ -2683,7 +2694,19 @@ impl GitTermAgent for GitTermAgentService {
                     .by_id(&format!("claude:{session_id}"))
                     .map(|entry| entry.path.clone())
             });
-            claude_history_json(&session_id, &home, indexed)
+            let projects = match claude_config {
+                Some(path) => {
+                    let root = PathBuf::from(path);
+                    if !root.is_absolute() {
+                        return Err(Status::failed_precondition(
+                            "Claude provider directory must be absolute",
+                        ));
+                    }
+                    return claude_history_json(&session_id, &root.join("projects"), None);
+                }
+                None => home.join(".claude/projects"),
+            };
+            claude_history_json(&session_id, &projects, indexed)
         })
         .await
         .map_err(|err| Status::internal(format!("chat history task failed: {err}")))??;
@@ -2696,14 +2719,12 @@ impl GitTermAgent for GitTermAgentService {
 #[allow(clippy::result_large_err)]
 fn claude_history_json(
     session_id: &str,
-    home: &Path,
+    projects: &Path,
     indexed: Option<PathBuf>,
 ) -> Result<String, Status> {
     let path = indexed
         .filter(|path| path.is_file())
-        .or_else(|| {
-            crate::chats::claude_session_path_under(&home.join(".claude/projects"), session_id)
-        })
+        .or_else(|| crate::chats::claude_session_path_under(projects, session_id))
         .ok_or_else(|| {
             Status::not_found(format!("no transcript for Claude session {session_id}"))
         })?;
@@ -5218,7 +5239,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             find_tails: Arc::default(),
             usage_reports: Arc::default(),
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(any(test, feature = "find-test-fixture"), target_os = "macos"))]
             transcript_fixture_home: None,
             task_status: Arc::default(),
             preview_session: None,

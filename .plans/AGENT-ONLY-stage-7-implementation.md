@@ -1520,11 +1520,54 @@ that renderer. The lockfile adds the shell’s dependency edge to the
 existing package.
 
 ```sh
-GITTERM_RANKING_SETTINGS_IMAGE=/tmp/tru150-slice4/ranking-settings.png \
-TMPDIR=/tmp/tru150-slice4 RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh \
+mkdir -p /tmp/tru150-slice4-r3
+GITTERM_RANKING_SETTINGS_IMAGE=/tmp/tru150-slice4-r3/ranking-settings.png \
+TMPDIR=/tmp/tru150-slice4-r3 RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh \
   test --manifest-path gpui/Cargo.toml -p gitterm-gpui-shell --lib -j 3 \
   render_ranking_settings_offscreen -- --ignored
 ```
+
+Round three adds `find_exact_v1` alongside `find_v1`. The desktop
+requires the new capability for round-two fields and the owner Usage
+route. Terminal restore waits on agent access while an upgrade is
+required. A Claude session is absent only when an exact reply includes
+its ID in `checked_ids` and omits it from `present_ids`. A cold lookup
+waits for the first published revision and retries once.
+
+Find retains the last answered page and its widening counts while a
+new query is pending within the same scope. Overview entries use the
+same batched ID lookup as strip titles, independent of the pages in
+the sidebar. At 70 open tabs, this looks up the distinct open bindings
+on overview admission or when the binding set changes. It does not
+walk the 10,000-entry index for tab metadata. Query completion updates
+the Find sidebar. Overview stream changes update views showing the
+affected overview facts. The selected preview holds its chosen entry
+through subsequent page changes. Remote discovery watches are limited
+to connected, capable agents.
+
+The opt-in relevance request uses the currently displayed revision,
+scope, and backend to score all local matches in 254-candidate batches.
+The desktop fetches the visible ranked rows by ID. New Work recents
+come from this Mac's host-scope Find query. The ranking field shows
+saved-key state from the owning agent's handshake.
+
+GPUI shell tests link the agent only as a dev dependency. The ACP
+compile-fail checks run against the production desktop dependency graph
+in `scripts/check-agent-only-host-apis.sh`, with a separate positive
+control that enables ACP hosting.
+
+The round-three laptop Find fixtures both exited 0. Local owner TLS
+p95 was 3.352 ms for opening and 3.659 ms for a no-match keystroke.
+The direct comparison measured 173.709 ms and 3.764 ms respectively.
+The concurrent 10,000-entry publication fixture measured 2.321 ms p95
+for the no-match scan versus 2.256 ms without publication.
+
+Repo discovery remains blocked on the v6 runtime-only claim contract.
+`chat_index_loaded` at `ed759e22` passed `IcedCatalog.claims` to repo
+discovery. The agent receives `work_park_claim` on an individual park
+edit and has no corresponding set at publication time. A workspace
+with an empty chat list can therefore be eligible for discovery in v6
+even though its saved catalog row cannot prove that eligibility.
 
 For the coordinator, repeat the `find_bench` command on the gate machine.
 The launchd-backed `stage7_bench` runner described in §3.2 still needs a

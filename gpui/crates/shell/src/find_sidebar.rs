@@ -211,6 +211,7 @@ pub struct OpenSession {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FindFacts {
     pub overview: overview::OverviewSnapshot,
+    pub overview_error: Option<String>,
     pub digests: Vec<(ChatRef, digest::ChatDigest)>,
     pub machines: Vec<MachineFacts>,
     /// Iced's open-tab order: needs-you, working, idle. Independent of filters.
@@ -254,11 +255,7 @@ impl FindFacts {
 }
 
 pub(crate) fn entry<'a>(state: &'a State, id: &ChatRef) -> Option<&'a ChatIndexEntry> {
-    state
-        .index(&id.remote_id)?
-        .entries
-        .iter()
-        .find(|e| e.id == id.id)
+    state.row(id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,7 +412,15 @@ fn rows_ordered(
         if machine.is_none()
             && let Some(rank) = rank
         {
-            entries.sort_by_key(|e| rank.iter().position(|id| id == &e.id).unwrap_or(usize::MAX));
+            if let Some(ranked) = state.ranked_entries() {
+                entries = ranked.iter().collect();
+            }
+            let positions: HashMap<_, _> = rank
+                .iter()
+                .enumerate()
+                .map(|(position, id)| (id.as_str(), position))
+                .collect();
+            entries.sort_by_key(|e| positions.get(e.id.as_str()).copied().unwrap_or(usize::MAX));
         }
         let expanded = !everywhere || searching || folds.machines.contains(&machine);
         rows.push(Row::Machine {
@@ -432,8 +437,12 @@ fn rows_ordered(
         {
             rows.push(Row::Note(error.clone()));
         }
-        if entries.is_empty() {
-            let note = if state.loading_index(&machine) {
+        if entries.is_empty()
+            && state
+                .index(&machine)
+                .is_none_or(|index| index.error.is_none())
+        {
+            let note = if !state.answered(&machine) {
                 "indexing conversations…"
             } else if everywhere && searching {
                 "no matches"
@@ -618,10 +627,11 @@ fn backends() -> Vec<Control> {
     .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct RankKey {
     filter: gitterm_core::find::state::Filter,
     sources: Vec<(String, std::time::SystemTime, u64)>,
+    revision: Option<pb::FindRevision>,
 }
 
 fn rank_key(state: &State) -> Option<RankKey> {
@@ -639,6 +649,7 @@ fn rank_key(state: &State) -> Option<RankKey> {
     Some(RankKey {
         filter: filter.clone(),
         sources,
+        revision: None,
     })
 }
 
@@ -678,6 +689,7 @@ pub struct FindSidebar {
     rank_task: Option<gpui::Task<()>>,
     ranking_status: Option<&'static str>,
     ranking_available: Option<bool>,
+    ranking_target: Option<(pb::FindScope, Option<pb::FindRevision>)>,
     ranking_ready_task: Option<gpui::Task<()>>,
     executor: Option<std::sync::Arc<tokio::runtime::Runtime>>,
     more: HashSet<Machine>,
@@ -731,6 +743,7 @@ impl FindSidebar {
             rank_task: None,
             ranking_status: None,
             ranking_available: None,
+            ranking_target: None,
             ranking_ready_task: None,
             executor: None,
             more: HashSet::new(),
@@ -761,6 +774,18 @@ impl FindSidebar {
                 .update(cx, |input, cx| input.set_value(query, window, cx));
         }
         self.request_rank(cx);
+        cx.notify();
+    }
+
+    fn filter_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rank_task = None;
+        self.relevance.in_flight = false;
+        self.more.clear();
+        let query = self.state.borrow().filter().query.clone();
+        if self.query.read(cx).value().as_str() != query {
+            self.query
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+        }
         cx.notify();
     }
 
@@ -815,10 +840,24 @@ impl FindSidebar {
         }));
     }
 
-    fn agent_results_changed(&mut self, more: HashSet<Machine>, cx: &mut Context<Self>) {
+    fn agent_results_changed(
+        &mut self,
+        more: HashSet<Machine>,
+        ranking_target: Option<(pb::FindScope, Option<pb::FindRevision>)>,
+        cx: &mut Context<Self>,
+    ) {
         self.more = more;
+        self.ranking_target = ranking_target;
         self.request_rank(cx);
         cx.notify();
+    }
+
+    fn rank_stamp(&self, state: &State) -> Option<RankKey> {
+        let mut stamp = rank_key(state)?;
+        if let Some((_, revision)) = &self.ranking_target {
+            stamp.revision = revision.clone();
+        }
+        Some(stamp)
     }
 
     fn request_rank(&mut self, cx: &mut Context<Self>) {
@@ -832,7 +871,7 @@ impl FindSidebar {
             return;
         };
         let state = self.state.borrow();
-        let Some(stamp) = rank_key(&state) else {
+        let Some(stamp) = self.rank_stamp(&state) else {
             return;
         };
         if stamp.sources.is_empty()
@@ -844,20 +883,28 @@ impl FindSidebar {
         {
             return;
         }
-        let candidate_ids = state
-            .filtered_entries()
-            .into_iter()
-            .filter(|(machine, _)| machine.is_none())
-            .take(255)
-            .map(|(_, entry)| format!("{}:{}", entry.backend.label(), entry.id))
-            .collect();
+        let Some((scope, revision)) = self.ranking_target.clone() else {
+            return;
+        };
+        if !state.answered(&None) {
+            return;
+        }
         drop(state);
         self.relevance.in_flight = true;
         self.relevance.error = None;
         let request = pb::FindRankRequest {
             text: stamp.filter.query.clone(),
-            candidate_ids,
+            scope: Some(scope),
+            revision,
+            backends: stamp
+                .filter
+                .backend
+                .into_iter()
+                .map(|backend| backend.label().into())
+                .collect(),
+            ..Default::default()
         };
+        let shown_rows = stamp.sources.len();
         let job = agent::Job(executor.spawn(async move {
             let response = backend
                 .find_client()
@@ -865,7 +912,20 @@ impl FindSidebar {
                 .rank(backend.find_request(request)?)
                 .await?
                 .into_inner();
-            Ok::<_, Box<gitterm_core::remote::repo::Status>>(response)
+            let entries = if response.confident {
+                let count = shown_rows
+                    .max(agent::PAGE_SIZE as usize)
+                    .min(response.ordered_ids.len());
+                agent::exact_entries(&backend, &response.ordered_ids[..count])
+                    .await
+                    .map_err(gitterm_core::remote::repo::Status::unavailable)?
+                    .into_iter()
+                    .map(|row| row.chat)
+                    .collect()
+            } else {
+                vec![]
+            };
+            Ok::<_, Box<gitterm_core::remote::repo::Status>>((response, entries))
         }));
         self.rank_task = Some(cx.spawn(async move |view, cx| {
             let mut job = job;
@@ -874,9 +934,12 @@ impl FindSidebar {
             };
             _ = view.update(cx, |this, cx| {
                 this.relevance.in_flight = false;
-                if rank_key(&this.state.borrow()).as_ref() == Some(&stamp) {
+                if this.rank_stamp(&this.state.borrow()).as_ref() == Some(&stamp) {
                     match result {
-                        Ok(response) => {
+                        Ok((response, entries)) => {
+                            this.state
+                                .borrow_mut()
+                                .set_ranked_entries(stamp.filter.clone(), entries);
                             let reason = response.ranking_unavailable();
                             let note = ranking_note(reason);
                             this.relevance.error = note.map(str::to_owned);
@@ -1049,7 +1112,7 @@ impl Render for FindSidebar {
         let font_small = theme::font_sizes(cx).ui - 1.;
         let secondary = font_small - 1.;
         let state = self.state.borrow();
-        let current_rank_key = rank_key(&state);
+        let current_rank_key = self.rank_stamp(&state);
         let rank = self
             .relevance
             .result
@@ -1368,11 +1431,7 @@ impl Render for FindSidebar {
                 }
             }
         }
-        if (state.filter().scope == ChatScope::Everywhere || state.filter().machine.is_none())
-            && state
-                .index(&None)
-                .is_some_and(|index| !index.entries.is_empty())
-        {
+        if state.filter().scope == ChatScope::Everywhere || state.filter().machine.is_none() {
             list = list.child(
                 self.control(
                     "find-backfill".into(),
@@ -1977,6 +2036,9 @@ impl FindPreview {
                     .child(format!("{} {}", machine.name, machine.status)),
             );
         }
+        if let Some(error) = &self.facts.overview_error {
+            body = body.child(div().text_color(rgb(p.muted)).child(error.clone()));
+        }
         if self.facts.omitted_overview_sessions > 0 {
             body = body.child(div().text_color(rgb(p.muted)).child(format!(
                 "{} older sessions omitted",
@@ -2151,6 +2213,9 @@ impl FindPreview {
                     .text_color(rgb(p.muted))
                     .child(format!("{} {}", machine.name, machine.status)),
             );
+        }
+        if let Some(error) = &self.facts.overview_error {
+            body = body.child(div().text_color(rgb(p.muted)).child(error.clone()));
         }
         if self.facts.open_sessions.is_empty() && self.facts.running_remote.is_empty() {
             return body.child(div().p_4().child("Nothing open or running")).child("Chats, CLI sessions and Codex delegations show up here while they are open or running, on this Mac and connected machines. Pick a conversation on the left to preview it.");
@@ -2638,7 +2703,7 @@ impl Render for FindPreview {
             .ghost()
             .small()
             .on_click(cx.listener(|_, _, _, cx| cx.emit(FindOutcome::ClosePreview)));
-        let Some(entry) = entry(&state, &selection.chat) else {
+        let Some(entry) = state.selected_entry(&self.owner) else {
             return pane
                 .child(div().p_4().child("conversation no longer in the index"))
                 .child(close);
@@ -2936,19 +3001,19 @@ impl crate::Shell {
             return None;
         }
         let catalog = self.remote.mirrors.catalogs.get(remote)?.as_ref().ok()?;
-        let host = match self
-            .find_searches
-            .route(id)
+        let uid = self
+            .overview_reads
+            .entries
+            .get(id)
             .and_then(|row| row.workspace_uid.as_deref())
-        {
-            Some(uid) => catalog
-                .iter()
-                .find(|host| host.workspace_uid.as_deref() == Some(uid))?,
-            #[cfg(test)]
-            None => tests::fixture_mirror_host(&self.overview_reads, id, catalog)?,
-            #[cfg(not(test))]
-            None => return None,
-        };
+            .or_else(|| {
+                self.find_searches
+                    .route(id)
+                    .and_then(|row| row.workspace_uid.as_deref())
+            })?;
+        let host = catalog
+            .iter()
+            .find(|host| host.workspace_uid.as_deref() == Some(uid))?;
         let machine = self.configured_remotes().iter().find(|r| r.id == remote)?;
         Some(format!("{} · {}", host.name, machine.name))
     }
@@ -3005,7 +3070,7 @@ impl crate::Shell {
                 let title = pane.tab_title();
                 let uid = self.find_owner_for(workspace, Some(session.id), cx);
                 open_uids.insert(uid.clone());
-                let indexed = entry(&self.find_state.borrow(), &id).cloned();
+                let indexed = self.overview_reads.entries.get(&id).map(|row| &row.chat);
                 let observed = self
                     .overview_reads
                     .rows
@@ -3174,15 +3239,15 @@ impl crate::Shell {
             .iter()
             .filter(|d| !open_uids.contains(&d.parent.session_uid))
         {
-            let state = self.find_state.borrow();
             let parent = delegation
                 .parent
                 .chat_session_id
                 .as_ref()
                 .and_then(|id| {
-                    state
-                        .index(&None)
-                        .and_then(|i| i.entries.iter().find(|e| e.id == *id))
+                    self.overview_reads
+                        .entries
+                        .get(&ChatRef::local(id))
+                        .map(|row| &row.chat)
                 })
                 .map(|e| (ChatRef::local(&e.id), e.title.as_str()));
             if let Some(detached) = overview::detached_activity(
@@ -3249,15 +3314,11 @@ impl crate::Shell {
                 snapshot.chats.push(row);
             }
         }
-        #[cfg(test)]
-        let running_remote = running_remote
-            .into_iter()
-            .chain(tests::fixture_remote_chats(&self.overview_reads))
-            .collect();
         // Stable sort preserves workspace/tab order among equal attention classes.
         sessions.sort_by_key(|(class, _)| *class);
         FindFacts {
             overview: snapshot,
+            overview_error: self.overview_reads.errors.values().min().cloned(),
             digests,
             machines: std::iter::once(MachineFacts {
                 id: None,
@@ -3396,7 +3457,75 @@ impl crate::Shell {
         }
     }
 
+    pub(crate) fn refresh_find_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .and_then(crate::stage4_live::Stage4Live::agent_session)
+        else {
+            return;
+        };
+        if crate::local_agent::ready_binding(cx).is_none() {
+            cx.set_global(search::ExactAccess(Err(search::UNAVAILABLE.into())));
+            return;
+        }
+        let Some(executor) = self.owner.read(cx).repo_executor() else {
+            return;
+        };
+        let mut job = agent::Job(executor.spawn(async move {
+            let hello = session
+                .handshake()
+                .await
+                .map_err(|_| search::UNAVAILABLE.to_string())?;
+            if hello
+                .capabilities
+                .iter()
+                .any(|cap| cap == gitterm_core::remote::find::EXACT_CAPABILITY)
+            {
+                Ok(session.stage7_backend(None))
+            } else {
+                Err("Update agent".into())
+            }
+        }));
+        cx.spawn_in(window, async move |shell, cx| {
+            if let Ok(access) = (&mut job.0).await {
+                _ = shell.update_in(cx, |_, _, cx| {
+                    if crate::local_agent::ready_binding(cx).is_some() {
+                        cx.set_global(search::ExactAccess(access));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_find_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_visible(cx) {
+            self.sync_find_searches(window, cx);
+            self.sync_find_overview(window, cx);
+            self.refresh_find(window, cx);
+        }
+        if self.remote.picker_find.is_none() && self.folder_picker().is_some() {
+            self.watch_picker_recents(window, cx);
+        }
+        if let Some(id) = self.active_workspace(cx)
+            && let Some(work) = self.work_sidebars.get(&id)
+        {
+            work.update(cx, |work, cx| work.sync_work_find(cx));
+        }
+        self.refresh_new_work_recents(cx);
+        if self.usage_open && self.usage_input.error.is_some() {
+            self.request_usage_scan(cx);
+        }
+    }
+
     pub(crate) fn ensure_find_views(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.remote.picker_find.is_none()
+            && self
+                .folder_picker()
+                .is_some_and(|picker| self.find_backend(cx, picker.read(cx).machine()).is_ok())
+        {
+            self.watch_picker_recents(window, cx);
+        }
         if self.active_workspace(cx).is_some() {
             let mut filter = self.find_state.borrow().filter().clone();
             let machine = self.active_machine(cx);
@@ -3530,8 +3659,6 @@ impl crate::Shell {
                 sidebar.request_rank(cx);
             });
         }
-        #[cfg(test)]
-        self.load_find_fixture(window, cx);
     }
 
     pub(crate) fn refresh_find(&self, window: &mut Window, cx: &mut gpui::Context<Self>) {
@@ -3572,9 +3699,11 @@ impl crate::Shell {
         self.note_find_expiry(&facts);
         let owner = self.find_owner(cx);
         if let Some(views) = self.find_views.get(&owner) {
-            views
-                .sidebar
-                .update(cx, |sidebar, cx| sidebar.refresh(facts.clone(), window, cx));
+            views.sidebar.update(cx, |sidebar, cx| {
+                if sidebar.facts != facts {
+                    sidebar.refresh(facts.clone(), window, cx);
+                }
+            });
             views
                 .preview
                 .update(cx, |preview, cx| preview.refresh(facts, cx));
@@ -3588,6 +3717,22 @@ impl crate::Shell {
         cx: &mut gpui::Context<Self>,
     ) {
         use gitterm_core::find::state::Effect;
+        if let Intent::SetFilter(filter) = intent {
+            if self.find_state.borrow().filter() != &filter {
+                self.find_state
+                    .borrow_mut()
+                    .reduce(Intent::SetFilter(filter));
+                if self.active_workspace(cx).is_some()
+                    && let Some(views) = self.find_views.get(&self.find_owner(cx))
+                {
+                    views
+                        .sidebar
+                        .update(cx, |sidebar, cx| sidebar.filter_changed(window, cx));
+                }
+                self.sync_find_searches(window, cx);
+            }
+            return;
+        }
         let selection = matches!(&intent, Intent::Select { .. } | Intent::ClosePreview(_));
         let loading_index = matches!(&intent, Intent::LoadIndex { .. });
         let effects = self.find_state.borrow_mut().reduce(intent);
@@ -3597,18 +3742,9 @@ impl crate::Shell {
         }
         for effect in effects {
             match effect {
-                #[cfg(test)]
-                Effect::LoadIndex(stamp) if tests::uses_find_fixture(cx) => {
-                    self.query_find_fixture(stamp, window, cx);
-                }
                 Effect::LoadIndex(_) => self.sync_find_searches(window, cx),
                 Effect::LoadPreview(stamp) => {
-                    #[cfg(test)]
-                    if tests::uses_find_fixture(cx) {
-                        self.preview_find_fixture(stamp, window, cx);
-                        continue;
-                    }
-                    let route = search::backend(cx, &stamp.chat.remote_id);
+                    let route = self.find_backend(cx, &stamp.chat.remote_id);
                     let executor = self.owner.read(cx).repo_executor();
                     let source = stamp.clone();
                     let result = match (route, executor) {
@@ -3742,7 +3878,7 @@ impl crate::Shell {
             return;
         }
         if let FindOutcome::AddToWorkspace { id, workspace } = outcome {
-            let selected = entry(&self.find_state.borrow(), id).cloned();
+            let selected = self.find_entry_for_action(owner, id);
             if let Some(entry) = selected.filter(|_| id.remote_id.is_none())
                 && let Some(target) = self
                     .owner
@@ -3840,7 +3976,7 @@ impl crate::Shell {
             )
             && self.find_remote_chat_mirror(id, workspace, cx).is_some()
         {
-            let indexed = entry(&self.find_state.borrow(), id).cloned();
+            let indexed = self.find_entry_for_action(owner, id);
             if let Some(indexed) = indexed {
                 self.move_find_remote_chat(
                     id.remote_id.as_deref().unwrap(),
@@ -3867,7 +4003,7 @@ impl crate::Shell {
             self.refresh_find(window, cx);
             cx.notify();
         } else if self.live_chat_enabled(cx) {
-            let indexed = entry(&self.find_state.borrow(), id).cloned().or_else(|| {
+            let indexed = self.find_entry_for_action(owner, id).or_else(|| {
                 let chat = self
                     .overview_reads
                     .discovered
@@ -3904,6 +4040,16 @@ impl crate::Shell {
                 cx.notify();
             });
         }
+    }
+
+    fn find_entry_for_action(&self, owner: &str, id: &ChatRef) -> Option<ChatIndexEntry> {
+        let state = self.find_state.borrow();
+        state
+            .selected(owner)
+            .filter(|selection| selection.chat == *id)
+            .and_then(|_| state.selected_entry(owner))
+            .or_else(|| entry(&state, id))
+            .cloned()
     }
 
     pub(crate) fn find_preview_file_overlay(&self, cx: &gpui::App) -> bool {
@@ -3949,11 +4095,28 @@ impl crate::Shell {
 
 #[derive(Default)]
 pub(crate) struct OverviewReads {
+    exact: HashMap<Machine, (Vec<String>, gpui::Task<()>)>,
+    entries: HashMap<ChatRef, gitterm_core::remote::find::Row>,
+    errors: HashMap<(Machine, Vec<String>), String>,
     rows: HashMap<Machine, HashMap<String, pb::FindOverviewEvent>>,
     discovered: HashMap<Machine, HashMap<String, pb::FindOverviewEvent>>,
     watches: HashMap<(Machine, Vec<String>), gpui::Task<()>>,
-    #[cfg(test)]
-    remote_fixture: HashMap<String, Vec<gitterm_core::remote::client::RunningClaudeChat>>,
+}
+impl OverviewReads {
+    pub(crate) fn update_local_entries(
+        &mut self,
+        rows: Vec<gitterm_core::remote::find::Row>,
+    ) -> bool {
+        let mut changed = false;
+        for row in rows {
+            let id = ChatRef::local(&row.chat.id);
+            if self.entries.get(&id) != Some(&row) {
+                self.entries.insert(id, row);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 fn overview_pending(event: &pb::FindOverviewEvent) -> Option<digest::WaitingAsk> {
@@ -3971,7 +4134,7 @@ fn overview_gist(event: &pb::FindOverviewEvent) -> overview::ChatGist {
 }
 
 impl crate::Shell {
-    fn sync_find_overview(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn sync_find_overview(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
         if !self.find_visible(cx)
             || self
                 .find_state
@@ -3980,29 +4143,67 @@ impl crate::Shell {
                 .is_some()
         {
             self.overview_reads.watches.clear();
+            self.overview_reads.exact.clear();
             return;
         }
         let Some(executor) = self.owner.read(cx).repo_executor() else {
             return;
         };
         let mut shown: HashMap<Machine, Vec<String>> = HashMap::new();
+        let mut exact: HashMap<Machine, Vec<String>> = HashMap::new();
         for workspace in &self.workspaces {
             for session in &workspace.sessions {
                 if let Some(chat) = self.find_conversation(workspace, session, cx) {
                     let uid = self.find_owner_for(workspace, Some(session.id), cx);
+                    let provider = workspace
+                        .panes
+                        .get(&crate::session_pane_id(session.id))
+                        .map(|pane| pane.read(cx))
+                        .map(|pane| match &pane.content {
+                            crate::pane::PaneContent::PreviewChat(chat) => {
+                                match chat.read(cx).config().backend() {
+                                    gitterm_core::chat::types::AgentBackend::Pi => "pi",
+                                    gitterm_core::chat::types::AgentBackend::Acp(_) => "codex",
+                                    _ => "claude",
+                                }
+                            }
+                            _ => match overview::terminal_harness(
+                                None,
+                                pane.startup_command.as_deref(),
+                                None,
+                            ) {
+                                overview::Harness::CodexCli => "codex",
+                                overview::Harness::Pi => "pi",
+                                _ => "claude",
+                            },
+                        })
+                        .unwrap_or("claude");
+                    exact
+                        .entry(chat.remote_id.clone())
+                        .or_default()
+                        .push(format!("{provider}:{}", chat.id));
                     if !uid.starts_with("gpui-find-") {
                         shown.entry(chat.remote_id).or_default().push(uid);
                     }
                 }
             }
         }
-        for (machine, row) in self.find_searches.routes() {
-            if let Some(uid) = &row.session_uid
-                && machine.is_some()
-            {
-                shown.entry(machine.clone()).or_default().push(uid.clone());
+        if let Some(store) = crate::task_panel::host(cx).and_then(|host| host.store().as_ref()) {
+            let open: HashSet<_> = shown
+                .get(&None)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            for worker in store.delegations() {
+                if !open.contains(worker.parent.session_uid.as_str())
+                    && let Some(id) = &worker.parent.chat_session_id
+                {
+                    exact.entry(None).or_default().push(format!("claude:{id}"));
+                }
             }
         }
+        self.sync_overview_entries(exact, &executor, window, cx);
         let mut keys: HashSet<_> = self
             .configured_remotes()
             .iter()
@@ -4019,14 +4220,25 @@ impl crate::Shell {
         self.overview_reads
             .watches
             .retain(|key, _| keys.contains(key));
+        self.overview_reads
+            .errors
+            .retain(|key, _| keys.contains(key));
         for (machine, uids) in keys {
             let key = (machine.clone(), uids.clone());
+            let backend = match self.find_backend(cx, &machine) {
+                Ok(backend) => backend,
+                Err(error) => {
+                    self.overview_reads.watches.remove(&key);
+                    self.overview_reads
+                        .errors
+                        .insert(key, search::stale_message(error));
+                    continue;
+                }
+            };
             if self.overview_reads.watches.contains_key(&key) {
                 continue;
             }
-            let Ok(backend) = search::backend(cx, &machine) else {
-                continue;
-            };
+            let stream_key = key.clone();
             let (watch, mut updates) = agent::stream(executor.handle(), move || {
                 agent::overview(backend.clone(), uids.clone(), uids.is_empty())
             });
@@ -4047,10 +4259,22 @@ impl crate::Shell {
                             .or_default();
                             let mut changed = false;
                             for update in batch.drain(..) {
-                                let Ok(row) = update else {
-                                    initial = discover;
-                                    continue;
+                                let row = match update {
+                                    Ok(row) => row,
+                                    Err(error) => {
+                                        initial = discover;
+                                        let error = search::stale_message(error);
+                                        changed |= shell.overview_reads.errors.get(&stream_key)
+                                            != Some(&error);
+                                        shell
+                                            .overview_reads
+                                            .errors
+                                            .insert(stream_key.clone(), error);
+                                        continue;
+                                    }
                                 };
+                                changed |=
+                                    shell.overview_reads.errors.remove(&stream_key).is_some();
                                 if initial {
                                     changed |= !rows.is_empty();
                                     rows.clear();
@@ -4074,6 +4298,60 @@ impl crate::Shell {
                 }
             });
             self.overview_reads.watches.insert(key, task);
+        }
+    }
+
+    fn sync_overview_entries(
+        &mut self,
+        mut targets: HashMap<Machine, Vec<String>>,
+        executor: &tokio::runtime::Runtime,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overview_reads
+            .exact
+            .retain(|machine, _| targets.contains_key(machine));
+        for (machine, ids) in &mut targets {
+            ids.sort_unstable();
+            ids.dedup();
+            let Ok(backend) = self.find_backend(cx, machine) else {
+                self.overview_reads.exact.remove(machine);
+                continue;
+            };
+            if self
+                .overview_reads
+                .exact
+                .get(machine)
+                .is_some_and(|(old, _)| old == ids)
+            {
+                continue;
+            }
+            let machine = machine.clone();
+            let host = machine.clone();
+            let requested = ids.clone();
+            let mut query = agent::Job(
+                executor.spawn(async move { agent::exact_entries(&backend, &requested).await }),
+            );
+            let task = cx.spawn_in(window, async move |shell, cx| {
+                let Ok(Ok(entries)) = (&mut query.0).await else {
+                    return;
+                };
+                _ = shell.update_in(cx, |shell, window, cx| {
+                    shell
+                        .overview_reads
+                        .entries
+                        .retain(|id, _| id.remote_id != host);
+                    shell.overview_reads.entries.extend(
+                        entries
+                            .into_iter()
+                            .map(|row| (ChatRef::new(host.as_deref(), &row.chat.id), row)),
+                    );
+                    shell.refresh_find(window, cx);
+                });
+            });
+            self.overview_reads
+                .exact
+                .insert(machine, (ids.clone(), task));
         }
     }
 }

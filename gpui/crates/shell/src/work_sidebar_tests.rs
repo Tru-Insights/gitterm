@@ -4760,9 +4760,6 @@ fn mirrored_workers_poll_read_only_keep_offline_rows_and_leave_local_unchanged(
         ) -> gitterm_core::remote::source::SourceDirListing {
             Offline.list_dir(r, dir)
         }
-        fn list_chats(&self, r: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
-            Offline.list_chats(r)
-        }
         fn list_sessions(
             &self,
             h: &gitterm_core::remote::ssh_sessions::RemoteHostConfig,

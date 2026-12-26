@@ -272,6 +272,29 @@ async fn find_paged_large() {
     assert_eq!(held.entries[0].id, "claude:9799");
 }
 
+#[test]
+fn scoped_ranking_includes_matches_beyond_the_first_page() {
+    let fixture = IndexFixture::new(510);
+    let source = fixture.source();
+    let snapshot = source.snapshot();
+    let query = Query::decode(pb::FindQueryRequest {
+        text: "orchard apples".into(),
+        scope: Some(pb::FindScope {
+            partition: Some(pb::find_scope::Partition::Checkout(
+                fixture.cwd.to_string_lossy().into(),
+            )),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let cancelled = CancellationToken::new();
+    let ids = rank_ids(&snapshot, &source.epoch, &query, &cancelled).unwrap();
+    assert_eq!(ids.len(), 510);
+    assert_eq!(ids.last().unwrap(), "claude:0");
+    let batches = ranking::candidates(&snapshot, &query.text, &ids, &cancelled).unwrap();
+    assert_eq!(batches.len(), 3);
+}
+
 #[tokio::test]
 async fn find_cursor_gap_reset() {
     let fixture = IndexFixture::new(1);
@@ -437,7 +460,11 @@ impl Desktop {
     }
 
     async fn with_rows(count: usize) -> Self {
-        let fixture = fixture_with_document(b"{}", true, |base| {
+        Self::with_settings_and_rows(b"{}", count).await
+    }
+
+    async fn with_settings_and_rows(settings: &[u8], count: usize) -> Self {
+        let fixture = fixture_with_document(settings, true, |base| {
             json!({"active_workspace": 0, "workspaces": [workspace(&base.join("desktop"), "fixture", "fixture")]})
         }).await;
         fixture.services.activate(None, true).await.unwrap();
@@ -1106,6 +1133,7 @@ async fn terminal_restore_finds_unindexed_transcript() {
     .await;
     assert!(page.entries.is_empty());
     assert_eq!(page.present_ids, ["claude:never-indexed"]);
+    assert_eq!(page.checked_ids, ["claude:never-indexed", "claude:absent"]);
     let startup = gitterm_core::task_host::restored_startup(
         Some("claude --resume never-indexed".into()),
         Some("never-indexed".into()),
@@ -1181,8 +1209,13 @@ async fn wider_scope_hints_match_v6() {
 
 #[tokio::test]
 async fn usage_report_matches_v6() {
-    use gitterm_core::usage::{self, Pricing, UsageSources, UsageWindow};
-    let test = Desktop::new().await;
+    use gitterm_core::usage::{self, Pricing, UsageConfig, UsageSources, UsageWindow};
+    let prices = json!({"pricing": {
+        "claude-sonnet-4-6": {"input": 24.0, "output": 60.0, "cache_read": 6.0, "cache_write": 30.0}
+    }});
+    let settings = serde_json::to_vec(&json!({"usage": prices.clone()})).unwrap();
+    let overrides: UsageConfig = serde_json::from_value(prices).unwrap();
+    let test = Desktop::with_settings_and_rows(&settings, 0).await;
     let home = test.home();
     let sources = UsageSources::under(&home);
     let line = json!({
@@ -1209,12 +1242,19 @@ async fn usage_report_matches_v6() {
     let mut expected = usage::scan_usage_local(
         &sources,
         window,
-        &Pricing::seeded(),
+        &Pricing::with_overrides(&overrides),
         &mut Default::default(),
     );
     actual.stats = Default::default();
     concurrent.stats = Default::default();
     expected.stats = Default::default();
+    let default_prices = usage::scan_usage_local(
+        &sources,
+        window,
+        &Pricing::seeded(),
+        &mut Default::default(),
+    );
+    assert_ne!(expected.all.totals.cost, default_prices.all.totals.cost);
     assert_eq!(concurrent, expected);
     assert_eq!(actual, expected);
     // The same real owner listener also routes the two F7 calls.

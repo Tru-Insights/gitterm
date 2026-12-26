@@ -126,6 +126,7 @@ pub struct WorkspaceSheet {
     decisions: Entity<SelectState<Vec<DecisionsChoice>>>,
     picking_folder: bool,
     show_done: bool,
+    pub(crate) recent_task: Option<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -192,7 +193,15 @@ impl WorkspaceSheet {
             decisions,
             picking_folder: false,
             show_done: false,
+            recent_task: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    pub(crate) fn update_recent(&mut self, recent: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.sheet.recent != recent {
+            self.sheet.recent = recent;
+            cx.notify();
         }
     }
 

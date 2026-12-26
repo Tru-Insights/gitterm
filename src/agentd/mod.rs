@@ -30,6 +30,8 @@ mod attention_service;
 mod browser_host;
 #[cfg(target_os = "macos")]
 mod find_service;
+#[cfg(all(feature = "find-test-fixture", target_os = "macos"))]
+pub use find_service::fixture::FindFixture;
 mod keep_awake;
 mod mcp_credentials;
 mod pr_stream;

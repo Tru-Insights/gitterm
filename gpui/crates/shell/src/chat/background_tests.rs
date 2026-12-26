@@ -273,7 +273,8 @@ fn shell_with_chats(
         )
         .unwrap()
     });
-    shell.update(cx, |shell, _| shell.find_home = Some(base.join("home")));
+    let find_backend = crate::remote_client::fixture_backend(agent_config.clone());
+    cx.update(|_, cx| cx.set_global(crate::find_sidebar::search::ExactAccess(Ok(find_backend))));
     host.update(cx, |host, cx| {
         host.start_fixture_agent_link(agent_config, cx)
     });
@@ -995,7 +996,6 @@ fn rereview_f3_fresh_conversation_resets_strip_to_folder(cx: &mut gpui::TestAppC
     });
     cx.run_until_parked();
     shell.update(cx, |shell, cx| {
-        shell.find_home = None; // No new index title can mask the folder fallback.
         let pane = shell.active_chat_pane(cx).unwrap();
         pane.update(cx, |pane, _| {
             pane.title = "Previous title".into();
@@ -1055,12 +1055,8 @@ fn strip_titles_without_index(cx: &mut gpui::TestAppContext) {
     // Trigger the turn-end lookup with no transcript to read. The fixture
     // desktop has no index home, so only the agent can later supply the title.
     shell.update_in(cx, |shell, window, cx| {
-        shell.find_home = None;
         shell.refresh_strip_titles(true, window, cx);
         assert!(shell.strip_title_wait.is_some());
-    });
-    wait(cx, |cx| {
-        shell.read_with(cx, |shell, _| shell.strip_title_watch_active)
     });
     let project = root().join("home/.claude/projects/title-lag");
     std::fs::create_dir_all(&project).unwrap();
@@ -1077,8 +1073,7 @@ fn strip_titles_without_index(cx: &mut gpui::TestAppContext) {
     .unwrap();
     wait(cx, |cx| {
         shell.read_with(cx, |shell, cx| {
-            !shell.strip_title_watch_active
-                && shell.strip_title_wait.is_none()
+            shell.strip_title_wait.is_none()
                 && shell
                     .active(cx)
                     .sessions

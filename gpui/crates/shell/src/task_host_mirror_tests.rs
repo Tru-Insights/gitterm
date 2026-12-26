@@ -973,9 +973,14 @@ fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppConte
     ].into_iter().map(|line| line.to_string()+"\n").collect::<String>();
     std::fs::write(projects.join("mirror-find.jsonl"), transcript).unwrap();
     assert!(gitterm_core::find::build_local_index(&home).iter().any(|entry| entry.id == "mirror-find"));
+    let (_runtime, _find) = crate::find_sidebar::tests::attach_find_fixture(
+        vcx, &fixture.iced.parent().unwrap().join("find-agent"), &home,
+        Default::default(), true,
+    );
     shell.update_in(vcx, |shell, window, cx| {
-        shell.find_home = Some(home);
-        shell.reduce_find(gitterm_core::find::state::Intent::LoadIndex { machine: None, now: std::time::Instant::now(), force: true }, window, cx);
+        shell.open_find_sidebar(window, cx);
+        let owner = shell.find_owner(cx);
+        shell.find_outcome(&owner, &crate::find_sidebar::FindOutcome::SetScope(gitterm_core::chats::ChatScope::Machine), window, cx);
     });
     wait_until(vcx, |cx| shell.read_with(cx, |shell, _| shell.find_state.borrow().index(&None).is_some_and(|index| index.entries.iter().any(|e| e.id == "mirror-find"))));
     assert!(!fixture.iced.join("chat-meta/claude-mirror-find.json").exists());

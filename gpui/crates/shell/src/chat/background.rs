@@ -434,10 +434,6 @@ impl crate::Shell {
             .iter()
             .map(|binding| (binding.session, binding.conversation.clone()))
             .collect();
-        #[cfg(test)]
-        if wait {
-            self.strip_title_watch_active = false;
-        }
         let task = cx.spawn_in(window, async move |shell, cx| {
             use crate::find_sidebar::agent;
             let mut updates = None;
@@ -445,21 +441,18 @@ impl crate::Shell {
                 let ids: Vec<_> = bindings.iter().map(|binding| binding.key.clone()).collect();
                 let backend_for_query = backend.clone();
                 let mut lookup = agent::Job(executor.spawn(async move {
-                    let mut titles = HashMap::new();
-                    for ids in ids.chunks(agent::PAGE_SIZE as usize) {
-                        let result = backend_for_query.find_exact(ids.to_vec()).await;
-                        if let Ok(page) = result {
-                            titles.extend(page.entries.into_iter().filter_map(|row| {
-                                let chat = row.chat?;
-                                (!chat.title.trim().is_empty()).then_some((row.id, chat.title))
-                            }));
-                        }
-                    }
-                    titles
+                    agent::exact_entries(&backend_for_query, &ids)
+                        .await
+                        .unwrap_or_default()
                 }));
-                let Ok(titles) = (&mut lookup.0).await else {
+                let Ok(rows) = (&mut lookup.0).await else {
                     break;
                 };
+                let titles: HashMap<_, _> = rows
+                    .iter()
+                    .filter(|row| !row.chat.title.trim().is_empty())
+                    .map(|row| (row.id.clone(), row.chat.title.clone()))
+                    .collect();
                 let keep_waiting = shell
                     .update_in(cx, |shell, window, cx| {
                         let mut visible_changed = false;
@@ -479,8 +472,11 @@ impl crate::Shell {
                         if visible_changed {
                             shell.chrome.redraw_strip(cx);
                         }
-                        if title_changed && shell.find_visible(cx) {
-                            shell.refresh_find(window, cx);
+                        if shell.find_visible(cx) {
+                            let entries_changed = shell.overview_reads.update_local_entries(rows);
+                            if title_changed || entries_changed {
+                                shell.refresh_find(window, cx);
+                            }
                         }
                         if wait && let Some((_, pending)) = &mut shell.strip_title_wait {
                             *pending = bindings
@@ -506,10 +502,6 @@ impl crate::Shell {
                     .collect();
                 let mut changed = false;
                 while let Some(event) = incoming.recv().await {
-                    #[cfg(test)]
-                    if event.is_ok() {
-                        _ = shell.update(cx, |shell, _| shell.strip_title_watch_active = true);
-                    }
                     if let Ok(event) = event
                         && (event.reset
                             || event.changed_ids.iter().any(|id| ids.contains(id.as_str())))
@@ -525,10 +517,6 @@ impl crate::Shell {
             if wait {
                 _ = shell.update(cx, |shell, _| {
                     shell.strip_title_wait = None;
-                    #[cfg(test)]
-                    {
-                        shell.strip_title_watch_active = false;
-                    }
                 });
             }
         });

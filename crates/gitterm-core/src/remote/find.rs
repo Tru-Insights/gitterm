@@ -6,6 +6,8 @@ pub use tonic::Streaming;
 use tonic::{transport::Channel, Request, Status};
 
 pub const CAPABILITY: &str = "find_v1";
+pub const EXACT_CAPABILITY: &str = "find_exact_v1";
+pub const UNPUBLISHED: &str = "Find index has not published yet";
 
 #[derive(Default)]
 pub struct Keystrokes(Option<Instant>);

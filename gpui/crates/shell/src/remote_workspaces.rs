@@ -2981,7 +2981,6 @@ mod tests {
         >,
         observations: std::sync::Mutex<Option<Vec<RunningClaudeChat>>>,
         closed: std::sync::Mutex<Vec<String>>,
-        history_index: Vec<gitterm_core::chats::ChatIndexEntry>,
         stops: std::sync::Mutex<
             Vec<tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessCommand>>,
         >,
@@ -3175,12 +3174,6 @@ mod tests {
             d: String,
         ) -> gitterm_core::remote::source::SourceDirListing {
             crate::remote_client::RemoteClient::list_dir(&crate::remote_client::Offline, r, d)
-        }
-        fn list_chats(
-            &self,
-            _: &RemoteAgentConfig,
-        ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-            Ok(self.history_index.clone())
         }
         fn list_sessions(
             &self,
@@ -4300,27 +4293,10 @@ mod tests {
         });
         let state = root.path().join("iced");
         let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
-        let entry = gitterm_core::chats::ChatIndexEntry {
-            id: chat().claude_session_id,
-            backend: gitterm_core::chats::ChatBackend::Claude,
-            path: "/host/chat.jsonl".into(),
-            cwd: "/host/repo".into(),
-            repo_root: None,
-            is_worktree: false,
-            branch: None,
-            title: "Garden".into(),
-            latest: None,
-            mtime: std::time::SystemTime::UNIX_EPOCH,
-            size: 0,
-            dead_cwd: false,
-            facts: None,
-            root_id: None,
-        };
         let mut catalog_workspace = host();
         catalog_workspace.dir = "/host".into();
         let fake = std::sync::Arc::new(Fake {
             catalog: Some(vec![catalog_workspace]),
-            history_index: vec![entry],
             ..Default::default()
         });
         assert!(
@@ -4472,11 +4448,49 @@ mod tests {
             .unwrap();
         assert!(w.tabs.is_empty());
         assert!(suppression_ids(w).is_empty());
-        let entry = crate::remote_client::RemoteClient::list_chats(fake.as_ref(), &remote())
-            .unwrap()
-            .into_iter()
-            .find(|entry| entry.id == chat().claude_session_id)
-            .expect("closed conversation remains in Find's history index");
+        let home = root.path().join("find-home");
+        let project = home.join(".claude/projects/fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        let id = chat().claude_session_id;
+        std::fs::write(
+            project.join(format!("{id}.jsonl")),
+            serde_json::json!({
+                "type": "user", "cwd": "/host/repo", "message": {"role":"user", "content":"Garden"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (_runtime, _find) = crate::find_sidebar::tests::attach_find_fixture(
+            cx,
+            &root.path().join("find-agent"),
+            &home,
+            Default::default(),
+            true,
+        );
+        shell.update_in(cx, |s, window, cx| {
+            if let Some(crate::remote_shell::Connection::Connected { capabilities }) =
+                s.remote.connections.get_mut("mini")
+            {
+                capabilities.push(gitterm_core::remote::find::EXACT_CAPABILITY.into());
+            }
+            s.open_find_sidebar(window, cx);
+            let mut filter = s.find_state.borrow().filter().clone();
+            filter.scope = gitterm_core::chats::ChatScope::Everywhere;
+            s.reduce_find(
+                gitterm_core::find::state::Intent::SetFilter(filter),
+                window,
+                cx,
+            );
+        });
+        let conversation = gitterm_core::chats::ChatRef::new(Some("mini"), &id);
+        settle(cx, |cx| {
+            shell.read_with(cx, |s, _| {
+                s.find_state.borrow().row(&conversation).is_some()
+            })
+        });
+        let entry = shell.read_with(cx, |s, _| {
+            s.find_state.borrow().row(&conversation).unwrap().clone()
+        });
         shell.update_in(cx, |s, w, cx| s.open_find_remote_chat("mini", entry, w, cx));
         settle(cx, |cx| {
             shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)

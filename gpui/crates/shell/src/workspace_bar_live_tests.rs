@@ -65,12 +65,6 @@ impl RemoteClient for BarRemote {
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing {
         self.0.list_dir(remote, dir)
     }
-    fn list_chats(
-        &self,
-        remote: &RemoteAgentConfig,
-    ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-        self.0.list_chats(remote)
-    }
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
         crate::remote_client::AgentClient::default().list_sessions(host)
     }

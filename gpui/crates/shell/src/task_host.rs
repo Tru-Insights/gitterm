@@ -39,6 +39,8 @@ mod preview_child;
 mod delivery;
 #[path = "task_host_launch.rs"]
 mod launch;
+#[cfg(test)]
+pub(crate) use launch::restore_claude_terminal;
 #[path = "task_host_panel.rs"]
 mod panel;
 

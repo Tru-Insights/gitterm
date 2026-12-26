@@ -27,7 +27,10 @@ const PARSE_CHUNK: usize = 64 * 1024;
 
 pub enum AgentTerminalSource {
     /// A saved Claude launch waiting for the owning agent to resolve its ID.
-    Restoring(tokio::sync::oneshot::Receiver<Result<(Self, RestoredStartup), String>>),
+    Restoring {
+        launch: tokio::sync::oneshot::Receiver<Result<(Self, RestoredStartup), String>>,
+        notice: tokio::sync::watch::Receiver<Option<String>>,
+    },
     Start {
         workspace: String,
         catalog_workspace: bool,
@@ -72,11 +75,22 @@ impl AgentTerminal {
         scrollback: usize,
     ) -> Result<(), String> {
         let (source, restored_startup) = match self.source {
-            AgentTerminalSource::Restoring(preflight) => {
+            AgentTerminalSource::Restoring {
+                mut launch,
+                mut notice,
+            } => {
                 events.set_restoring(true);
-                let (source, startup) = tokio::select! {
-                    _ = stopped(io) => return Ok(()),
-                    result = preflight => result.map_err(|_| "Terminal restore ended".to_owned())??,
+                let (source, startup) = loop {
+                    events.set_restore_notice(notice.borrow_and_update().clone());
+                    tokio::select! {
+                        _ = stopped(io) => return Ok(()),
+                        result = &mut launch => break result.map_err(|_| "Terminal restore ended".to_owned())??,
+                        changed = notice.changed() => {
+                            if changed.is_err() {
+                                break launch.await.map_err(|_| "Terminal restore ended".to_owned())??;
+                            }
+                        }
+                    }
                 };
                 events.set_restoring(false);
                 (source, Some(startup))
@@ -87,7 +101,7 @@ impl AgentTerminal {
             .await
             .map_err(|error| format!("Resolve terminal agent: {error}"))??;
         let (session_id, stop_on_close, start) = match source {
-            AgentTerminalSource::Restoring(_) => return Err("Nested terminal restore".into()),
+            AgentTerminalSource::Restoring { .. } => return Err("Nested terminal restore".into()),
             AgentTerminalSource::Start {
                 workspace,
                 catalog_workspace,
