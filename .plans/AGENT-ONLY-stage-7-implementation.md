@@ -1455,6 +1455,71 @@ view for Find, and that re-pairing reconnects views under the same host ID.
 Repeat `laptop_notified_for_hidden_mini_workspace` against an older agent and
 run the current- and older-host cases of `agent_idle_cpu_budget` at the audit.
 
+### 5.7 Slice 5 desktop cutover, part 1
+
+The desktop uses the local owner's `Hosts.Watch` for connection health and
+capabilities. Remote catalog and worker views use the existing relay on
+the desktop's shared executor. A visible workspace selects one worker
+scope and one host catalog. The workspace picker can also demand catalog
+rows. Leaving a view drops its receiver and upstream stream. A host loss
+keeps the last rows, renders them as stale and disables host actions that
+require current catalog data. The same connection ID can reattach.
+
+Catalog changes apply to the changed rows. Tab metadata is fetched after
+catalog events or a workspace activation. The legacy migration runs when
+the streamed catalog opens. Worker deltas change the affected workspace's
+row map and notify only its Work sidebar. A one-row worker delta is one
+row lookup and one sidebar notification at most, regardless of 70 panes
+or a 10,000-event chat. A catalog snapshot is proportional to that host's
+catalog. Snapshot decoding, reconciliation and desk-store projection run
+off the foreground executor.
+
+The task mirror parks on its event sources. The readiness deadline is
+one-shot and the reconnect delay is armed only after failure. Task control
+and action replies await their background tasks. `task_mirror_no_poll_sleep`
+advances an idle mirror by 60 seconds and then verifies that a worker
+snapshot wakes it. Older-host repo and catalog adapters keep their streams
+and last samples across transient errors. Only `Unavailable` and
+`DeadlineExceeded` change host availability. Verified link recovery resets
+the backoff for a waiting compatibility feed.
+
+Part 2 still owns the 3 s `start_mirror_poll`, the `chat_snapshot` job and
+the busy, closed and adopted chat publication that consumes its result.
+The part 1 chat snapshot refreshes known chats while their workspace's
+catalog is hidden. It needs a current catalog row to adopt a newly observed
+chat because the legacy chat listing carries workspace names. Part 2 moves
+this publication to Attention and completes the
+`remote_views_hidden_no_streams` check with the Attention exception,
+`laptop_notified_for_hidden_mini_workspace` and the desktop half of
+`older_host_poll_only_while_subscribed`. It also enables the mirrors guard.
+The remaining 3 s loop and the synchronous unary client runtime in
+`remote_client.rs` match the guard's proposed patterns. Its timer check
+must permit the bounded reconnect path and initial readiness deadline.
+
+On the coordinator's gate machine, run the 71-pane check with
+`RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test --manifest-path gpui/Cargo.toml -p gitterm-gpui-shell -j 3 idle_redraw_tests::big_workspace_attention_pulse_budget`.
+Run the existing relay and title tracker gates separately with
+`RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test -p gitterm-v6 --lib -j 3 relay_bench -- --ignored --nocapture --test-threads=1`
+and
+`RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test -p gitterm-v6 --lib -j 3 title_tracker_bench -- --ignored --nocapture --test-threads=1`.
+Build and launch the signed application fixture on each Mac after its
+isolated bench agent and device roots are prepared:
+
+```sh
+gate_root="$HOME/gt-gate"
+CARGO_TARGET_DIR="$gate_root/target" nice -n 10 scripts/bundle.sh
+GITTERM_V6_CONFIG_DIR="$gate_root/desktop" \
+GITTERM_V6_AGENT_CONFIG_DIR="$gate_root/agent" \
+GITTERM_GPUI_CONFIG_DIR="$gate_root/gpui" \
+"$gate_root/target/GitTerm GPUI.app/Contents/MacOS/gitterm-gpui"
+```
+
+Exercise current-host loss, rename, re-pairing and recovery with the
+laptop and mini's bench agents, then repeat with the older-host fixture.
+The §3.2 `stage7_bench` integration
+harness, the 90 s `agent_idle_cpu_budget` harness and the §3.5 120 s
+before/after CPU capture remain slice 7 work.
+
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else

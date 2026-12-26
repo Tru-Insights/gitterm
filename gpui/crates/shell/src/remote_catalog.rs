@@ -203,65 +203,34 @@ fn decode(event: CatalogWatchEvent) -> Result<Event, String> {
     }
 }
 
-pub(crate) fn subscribe(backend: RemoteAgentBackend) -> Result<mpsc::Receiver<Event>, String> {
-    let (send, events) = mpsc::channel(8);
-    std::thread::Builder::new()
-        .name("remote-workspace-catalog".into())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            match runtime {
-                Ok(runtime) => runtime.block_on(async move {
-                    let mut last_error = None;
-                    loop {
-                        let result = tokio::select! {
-                            () = send.closed() => return,
-                            result = backend.watch_catalog() => result,
-                        };
-                        let error = match result {
-                            Ok(mut stream) => loop {
-                                let result = tokio::select! {
-                                    () = send.closed() => return,
-                                    event = stream.message() => event,
-                                };
-                                match result {
-                                    Ok(Some(event)) => match decode(event) {
-                                        Ok(event) => {
-                                            last_error = None;
-                                            if send.send(event).await.is_err() {
-                                                return;
-                                            }
-                                        }
-                                        Err(error) => break error,
-                                    },
-                                    Ok(None) => break "Host workspace stream closed".into(),
-                                    Err(error) => break error.message().to_owned(),
-                                }
-                            },
-                            Err(error) => error.to_string(),
-                        };
-                        if last_error.as_ref() != Some(&error) {
-                            last_error = Some(error.clone());
-                            if send.send(Event::Unavailable(error)).await.is_err() {
-                                return;
-                            }
-                        }
-                        tokio::select! {
-                            () = send.closed() => return,
-                            () = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+pub(crate) async fn subscribe(backend: RemoteAgentBackend, send: mpsc::Sender<Event>) {
+    let open = backend.watch_catalog_stage7();
+    let result = tokio::select! {
+        () = send.closed() => return,
+        result = open => result,
+    };
+    let error = match result {
+        Ok(mut stream) => loop {
+            let result = tokio::select! {
+                () = send.closed() => return,
+                event = stream.message() => event,
+            };
+            match result {
+                Ok(Some(event)) => match decode(event) {
+                    Ok(event) => {
+                        if send.send(event).await.is_err() {
+                            return;
                         }
                     }
-                }),
-                Err(error) => {
-                    let _ = send.blocking_send(Event::Unavailable(format!(
-                        "Start host workspace watch: {error}"
-                    )));
-                }
+                    Err(error) => break error,
+                },
+                Ok(None) => break "Host workspace stream closed".into(),
+                Err(error) => break error.message().to_owned(),
             }
-        })
-        .map_err(|error| format!("Start host workspace watch: {error}"))?;
-    Ok(events)
+        },
+        Err(error) => error.to_string(),
+    };
+    let _ = send.send(Event::Unavailable(error)).await;
 }
 
 #[cfg(test)]

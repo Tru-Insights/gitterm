@@ -164,6 +164,8 @@ struct Upstream {
     worker_reads: RwLock<()>,
     worker_error: Mutex<Option<Code>>,
     chat_error: Mutex<Option<Code>>,
+    catalog_error: Mutex<Option<Code>>,
+    status_error: Mutex<Option<Code>>,
     worker_changed: std::sync::atomic::AtomicBool,
     rotate: std::sync::atomic::AtomicBool,
     needs_input: std::sync::atomic::AtomicBool,
@@ -211,6 +213,8 @@ impl Upstream {
             worker_reads: Default::default(),
             worker_error: Default::default(),
             chat_error: Default::default(),
+            catalog_error: Default::default(),
+            status_error: Default::default(),
             worker_changed: Default::default(),
             rotate: Default::default(),
             needs_input: Default::default(),
@@ -295,6 +299,9 @@ impl Upstream {
                     response(tokio_stream::once(wire(&message)))
                 }
                 "ListWorkspaces" => {
+                    if let Some(code) = *self.catalog_error.lock().unwrap() {
+                        return Ok(Status::new(code, "fixture catalog error").into_http());
+                    }
                     response(tokio_stream::once(wire(&pb::ListWorkspacesResponse {
                         workspaces: vec![pb::AgentWorkspace {
                             workspace_uid: Some("fixture-workspace".into()),
@@ -347,13 +354,18 @@ impl Upstream {
                         ..Default::default()
                     })))
                 }
-                "GitStatus" => response(tokio_stream::once(wire(&pb::GitStatusResponse {
-                    workspace_id: "fixture-workspace".into(),
-                    root: "/fixture".into(),
-                    branch_name: "fixture".into(),
-                    is_git_repo: true,
-                    ..Default::default()
-                }))),
+                "GitStatus" => {
+                    if let Some(code) = *self.status_error.lock().unwrap() {
+                        return Ok(Status::new(code, "fixture checkout error").into_http());
+                    }
+                    response(tokio_stream::once(wire(&pb::GitStatusResponse {
+                        workspace_id: "fixture-workspace".into(),
+                        root: "/fixture".into(),
+                        branch_name: "fixture".into(),
+                        is_git_repo: true,
+                        ..Default::default()
+                    })))
+                }
                 "WatchWorkerSummaries" => response(
                     tokio_stream::once(wire(&pb::WatchWorkerSummariesEvent {
                         snapshot: true,
@@ -1508,6 +1520,42 @@ async fn wait_for_transport_release(relay: &super::relay::Relay) {
 }
 
 #[tokio::test]
+async fn credential_reference_resave_preserves_open_stream() {
+    let remote = Upstream::start_kind(Duration::from_millis(25), true).await;
+    let local = Local::new(remote.0 .0).await;
+    let serving = local.serve().await;
+    let channel = proven(serving.0).await;
+    let proof = local.fixture.proofs[0].as_str();
+    let store = local.fixture.services.host.connections().unwrap();
+    let token = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(token.path(), REMOTE_TOKEN).unwrap();
+    let reference = format!("file:{}", token.path().display());
+    let save = |request_id: &str| {
+        store
+            .upsert(
+                "fixture",
+                pb::ConnectionUpsertRequest {
+                    request_id: request_id.into(),
+                    row: Some(store.row("fixture").unwrap().message("fixture")),
+                    credential: Some(pb::connection_upsert_request::Credential::TokenRef(
+                        reference.clone(),
+                    )),
+                },
+            )
+            .unwrap();
+    };
+    save("install-reference");
+    let original = store.target("fixture").unwrap();
+    let mut terminals = open_terminals(channel, proof, 1).await;
+    assert!(terminals[0].1.message().await.unwrap().is_some());
+
+    save("resave-reference");
+    assert!(!original.changed.is_cancelled());
+    assert!(terminals[0].1.message().await.unwrap().is_some());
+    assert_eq!(remote.0 .1.calls("AttachTerminal"), 1);
+}
+
+#[tokio::test]
 async fn credential_rotation_reattaches() {
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -1690,6 +1738,66 @@ async fn input_notice(stream: &mut tonic::Streaming<pb::AttentionWatchEvent>) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn older_catalog_and_checkout_streams_keep_their_slot_on_transient_failure() {
+    let remote = Upstream::start(Duration::from_millis(25)).await;
+    let local = Local::new(remote.0 .0).await;
+    let serving = local.serve().await;
+    let channel = proven(serving.0).await;
+    let proof = Some(local.fixture.proofs[0].as_str());
+    let mut hosts = pb::hosts_client::HostsClient::new(channel.clone());
+    let mut watch = hosts
+        .watch(health_request(proof))
+        .await
+        .unwrap()
+        .into_inner();
+    health(&mut watch, pb::HostConnectionState::Connected).await;
+    let upstream = &remote.0 .1;
+    *upstream.catalog_error.lock().unwrap() = Some(Code::Internal);
+    *upstream.status_error.lock().unwrap() = Some(Code::ResourceExhausted);
+    let mut catalog = pb::workspace_catalog_client::WorkspaceCatalogClient::new(channel.clone())
+        .watch(stage7(selected(pb::CatalogSnapshotRequest {}, proof)))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut repo = pb::repo_client::RepoClient::new(channel)
+        .watch_checkout(stage7(selected(
+            pb::RepoWatchCheckoutRequest {
+                workspace_uid: "fixture-workspace".into(),
+                checkout: "/fixture".into(),
+                focused: true,
+                ..Default::default()
+            },
+            proof,
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    upstream.wait_for_calls("ListWorkspaces", 1).await;
+    upstream.wait_for_calls("GitStatus", 1).await;
+    // Leave the failed calls time to report their status before allowing recovery.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), watch.message())
+            .await
+            .is_err()
+    );
+    *upstream.catalog_error.lock().unwrap() = None;
+    *upstream.status_error.lock().unwrap() = None;
+    let (catalog, checkout) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(catalog.message(), repo.message())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        catalog.unwrap().unwrap().event,
+        Some(pb::catalog_watch_event::Event::Snapshot(_))
+    ));
+    assert!(matches!(
+        checkout.unwrap().unwrap().update,
+        Some(pb::repo_checkout_event::Update::Snapshot(_))
+    ));
 }
 
 #[tokio::test]

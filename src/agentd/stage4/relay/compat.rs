@@ -21,26 +21,57 @@ use crate::agentd::stage7_stream::Stream;
 
 const INTERVAL: Duration = Duration::from_secs(3);
 
-fn retry_poll(
-    remote: &Remote,
-    status: Status,
-    delay: &mut Duration,
-    schedule: &mut tokio::time::Interval,
-) -> Result<(), Status> {
-    if !matches!(
-        status.code(),
-        tonic::Code::Unavailable
-            | tonic::Code::DeadlineExceeded
-            | tonic::Code::Unknown
-            | tonic::Code::Internal
-            | tonic::Code::ResourceExhausted
-            | tonic::Code::Cancelled
-    ) {
-        return Err(status);
+struct Retry {
+    delay: Duration,
+    recovered: tokio::sync::watch::Receiver<()>,
+}
+
+impl Retry {
+    fn new(remote: &Remote) -> Self {
+        Self {
+            delay: INTERVAL,
+            recovered: remote.transport.link.recoveries(),
+        }
     }
-    remote.transport.link.lost(health::OFFLINE);
-    schedule.reset_after(next_retry(delay));
-    Ok(())
+
+    fn next(&mut self, remote: &Remote, status: Status) -> Result<Duration, Status> {
+        use tonic::Code;
+        match status.code() {
+            Code::Unavailable | Code::DeadlineExceeded => {
+                self.recovered.borrow_and_update();
+                remote.transport.link.lost(health::OFFLINE);
+            }
+            Code::Unknown | Code::Internal | Code::ResourceExhausted | Code::Cancelled => {
+                self.recovered.borrow_and_update();
+            }
+            _ => return Err(status),
+        }
+        Ok(next_retry(&mut self.delay))
+    }
+
+    fn reset(&mut self) {
+        self.delay = INTERVAL;
+    }
+
+    fn backing_off(&self) -> bool {
+        self.delay != INTERVAL
+    }
+
+    async fn recovered(&mut self) {
+        if self.recovered.changed().await.is_ok() {
+            self.reset();
+        }
+    }
+
+    async fn tick(&mut self, schedule: &mut tokio::time::Interval) {
+        tokio::select! {
+            biased;
+            () = self.recovered(), if self.backing_off() => {
+                schedule.reset();
+            }
+            _ = schedule.tick() => {}
+        }
+    }
 }
 
 pub(super) enum Method {

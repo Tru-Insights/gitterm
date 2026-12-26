@@ -48,6 +48,7 @@ pub(super) struct Link {
     state: Mutex<LinkState>,
     pub socket_opened: Notify,
     down: watch::Sender<bool>,
+    recovered: watch::Sender<()>,
     probing: AtomicBool,
     probed: Arc<Notify>,
     pub changed: Arc<tokio_util::sync::CancellationToken>,
@@ -83,6 +84,7 @@ impl Link {
             state: Mutex::default(),
             socket_opened: Notify::new(),
             down: watch::channel(false).0,
+            recovered: watch::channel(()).0,
             probing: AtomicBool::default(),
             probed: Arc::default(),
         }
@@ -123,11 +125,19 @@ impl Link {
         }
     }
 
+    pub fn recoveries(&self) -> watch::Receiver<()> {
+        self.recovered.subscribe()
+    }
+
     fn verified(&self, hello: &Hello) {
         let mut journal = self.rows.lock().unwrap();
         if self.changed.is_cancelled() {
             return;
         }
+        let recovered = journal
+            .rows
+            .get(&self.id)
+            .is_some_and(|row| row.state() != State::Connected);
         Self::save(
             &mut journal,
             pb::HostConnectionHealth {
@@ -139,6 +149,9 @@ impl Link {
             },
         );
         self.set_down(false);
+        if recovered {
+            self.recovered.send_replace(());
+        }
     }
 
     pub fn connecting(&self) {

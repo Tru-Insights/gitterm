@@ -2351,7 +2351,7 @@ impl crate::Shell {
                     Ok(saved) => {
                         shell.cleanup_done_snapshots(&saved, cx);
                         // Register before publication: an immediate close must await summaries.
-                        shell.poll_activating_mirror(&saved.workspace, window, cx);
+                        shell.load_activating_mirror_workers(&saved.workspace, window, cx);
                         let claims_new_chats =
                             matches!(&completion, WorkspaceCompletion::Open { created: true });
                         let id = shell.owner.update(cx, |owner, cx| {

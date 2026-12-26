@@ -195,7 +195,7 @@ async fn run(feed: Arc<Feed<Selection, WorkerSample>>, remote: Remote) -> Result
     let mut demand = feed.demand.subscribe();
     let mut schedule = time::interval(INTERVAL);
     schedule.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut delay = INTERVAL;
+    let mut retry = Retry::new(&remote);
     let mut listed = false;
     let mut previous = Demand {
         all: false,
@@ -204,11 +204,11 @@ async fn run(feed: Arc<Feed<Selection, WorkerSample>>, remote: Remote) -> Result
     loop {
         tokio::select! {
             biased;
-            _ = schedule.tick() => {},
+            () = retry.tick(&mut schedule) => {},
             result = demand.changed() => {
                 if result.is_err() { return Ok(()); }
                 let next = Demand::read(&demand.borrow());
-                if delay != INTERVAL || !next.adds_to(&previous, &workspaces) {
+                if retry.backing_off() || !next.adds_to(&previous, &workspaces) {
                     continue;
                 }
                 schedule.reset_at(Instant::now() + INTERVAL);
@@ -253,11 +253,11 @@ async fn run(feed: Arc<Feed<Selection, WorkerSample>>, remote: Remote) -> Result
         let rows = match polled {
             Ok(rows) => rows,
             Err(status) => {
-                retry_poll(&remote, status, &mut delay, &mut schedule)?;
+                schedule.reset_after(retry.next(&remote, status)?);
                 continue;
             }
         };
-        delay = INTERVAL;
+        retry.reset();
         remote.verify_if_needed().await;
         let missing = requested
             .uids
@@ -413,9 +413,17 @@ impl Catalogs {
             move |feed| async move {
                 let mut schedule = time::interval(INTERVAL);
                 schedule.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                let mut retry = Retry::new(&remote);
                 loop {
-                    schedule.tick().await;
-                    let workspaces = list(&remote).await?;
+                    retry.tick(&mut schedule).await;
+                    let workspaces = match list(&remote).await {
+                        Ok(rows) => rows,
+                        Err(status) => {
+                            schedule.reset_after(retry.next(&remote, status)?);
+                            continue;
+                        }
+                    };
+                    retry.reset();
                     remote.verify_if_needed().await;
                     feed.publish(workspaces);
                 }

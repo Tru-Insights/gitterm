@@ -98,6 +98,7 @@ pub(super) struct Mirror {
 
 #[cfg(test)]
 thread_local! {
+    static INGRESS_WAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MIRROR_STORE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -127,26 +128,6 @@ pub(super) fn hello() -> Hello {
         app_version: env!("CARGO_PKG_VERSION").into(),
     }
 }
-// Foreground wait: background/Tokio code owns only the std sender, never
-// a waiter that could retain or wake a GPUI entity across the Send boundary.
-pub(super) async fn receive<T>(
-    receiver: std::sync::mpsc::Receiver<T>,
-    executor: gpui::BackgroundExecutor,
-) -> Result<T, String> {
-    let mut poll = IngressPoll::default();
-    loop {
-        match receiver.try_recv() {
-            Ok(value) => return Ok(value),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                return Err("Agent task request worker stopped".into());
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                executor.timer(poll.empty_poll(false)).await
-            }
-        }
-    }
-}
-
 pub(super) fn startup_failure(cause: &str) -> Option<String> {
     if cause == gitterm_core::remote::client::TASK_HANDOFF_WAITING_FOR_DESKTOP {
         return Some(cause.to_owned());
@@ -200,15 +181,9 @@ impl TaskHostOwner {
     ) -> Result<Task<Result<(), String>>, String> {
         let link = self.mirror_link()?;
         let resume = matches!(action, HostAction::ResumeTaskWorker(_));
-        let (send, result) = std::sync::mpsc::channel();
-        cx.background_spawn(async move {
-            let _ = send.send(link.host_action(action));
-        })
-        .detach();
+        let result = cx.background_spawn(async move { link.host_action(action) });
         Ok(cx.spawn(async move |owner, cx| {
-            let result = receive(result, cx.background_executor().clone())
-                .await
-                .and_then(|result| result);
+            let result = result.await;
             let result = result.and_then(|value| {
                 if !resume {
                     return Ok(());
@@ -263,20 +238,13 @@ impl TaskHostOwner {
             caller: envelope.caller,
             operation_json,
         };
-        let (send, result) = std::sync::mpsc::channel();
-        cx.background_spawn(async move {
-            let _ = send.send(link.task_control(request));
-        })
-        .detach();
-        cx.spawn(async move |_, cx| {
-            let result = receive(result, cx.background_executor().clone())
-                .await
-                .and_then(|result| result);
-            envelope.reply.send(result);
+        let result = cx.background_spawn(async move { link.task_control(request) });
+        cx.spawn(async move |_, _| {
+            envelope.reply.send(result.await);
         })
         .detach();
     }
-    pub(super) fn start_mirror_poll(
+    pub(super) fn start_task_mirror(
         &mut self,
         first: Option<Connection>,
         cx: &mut Context<Self>,
@@ -313,174 +281,197 @@ impl TaskHostOwner {
                 };
                 let mut watch: Option<crate::local_agent::WorkerEvents> = None;
                 let mut watch_error = None;
-                let mut watch_retry = std::time::Instant::now();
-                let mut poll = IngressPoll::default();
+                let mut watch_retry = None;
                 let mut store_revision = None;
                 let mut pending_snapshot = None;
-                let ready_deadline = std::time::Instant::now() + Duration::from_secs(15);
-                let cause = 'connection: loop {
-                    let mut activity = false;
-                    loop {
-                        let event = match events.try_recv() {
-                            Ok(event) => event,
-                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                                break 'connection "event stream closed without a terminal cause"
-                                    .into();
+                let mut ready = false;
+                let ready_deadline = cx.background_executor().timer(Duration::from_secs(15));
+                let mut ready_deadline = Some(ready_deadline);
+                enum Input {
+                    Link(Option<crate::local_agent::Event>),
+                    Watch(Option<Result<WatchTasksEvent, String>>),
+                    OpenWatch,
+                    Publish,
+                    ReadyTimeout,
+                }
+                let cause = loop {
+                    // The channels only retain a background waker. The foreground
+                    // owns the waiter and cancelling it drops both receivers.
+                    let publish = pending_snapshot.is_some();
+                    let (input, receivers) = cx
+                        .background_spawn(async move {
+                            let input = tokio::select! {
+                                biased;
+                                event = events.recv() => Input::Link(event),
+                                _ = async {}, if publish => Input::Publish,
+                                () = async {
+                                    match ready_deadline.as_mut() {
+                                        Some(timer) => timer.await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => Input::ReadyTimeout,
+                                () = async {
+                                    if let Some(timer) = watch_retry.as_mut() {
+                                        timer.await;
+                                    }
+                                }, if watch.is_none() => Input::OpenWatch,
+                                result = async {
+                                    match &mut watch {
+                                        Some(watch) => watch.receiver.recv().await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => Input::Watch(result),
+                            };
+                            (input, (events, watch, ready_deadline, watch_retry))
+                        })
+                        .await;
+                    (events, watch, ready_deadline, watch_retry) = receivers;
+                    #[cfg(test)]
+                    INGRESS_WAKES.set(INGRESS_WAKES.get() + 1);
+                    match input {
+                        Input::Link(None) => {
+                            break "event stream closed without a terminal cause".into();
+                        }
+                        Input::Link(Some(crate::local_agent::Event::Disconnected { reason })) => {
+                            break reason;
+                        }
+                        Input::Link(Some(event)) => {
+                            let Ok(Some(linked)) = owner.update(cx, |owner, cx| {
+                                owner.agent_event(generation, event, cx);
+                                (!owner.is_shut_down()).then(|| owner.agent.linked())
+                            }) else {
+                                return;
+                            };
+                            if linked && !ready {
+                                ready_deadline = None;
+                                backoff = Duration::from_secs(1);
+                                ready = true;
                             }
-                        };
-                        if let crate::local_agent::Event::Disconnected { reason } = event {
-                            break 'connection reason;
                         }
-                        activity = true;
-                        if owner
-                            .update(cx, |owner, cx| owner.agent_event(generation, event, cx))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    let Ok(ready) = owner.update(cx, |owner, _| {
-                        if owner.is_shut_down() {
-                            return None;
-                        }
-                        Some(owner.agent.linked())
-                    }) else {
-                        return;
-                    };
-                    let Some(ready) = ready else {
-                        return;
-                    };
-                    if ready {
-                        backoff = Duration::from_secs(1);
-                    }
-                    if !ready && std::time::Instant::now() > ready_deadline {
-                        break "not ready within 15 seconds".into();
-                    }
-                    if let Some(PendingSnapshot {
-                        workers,
-                        store,
-                        recovered_notice,
-                    }) = pending_snapshot.take()
-                    {
-                        // Drain the link's events before publishing a snapshot
-                        // that was prepared while the foreground loop awaited.
-                        if owner
-                            .update(cx, |owner, cx| {
-                                if generation == owner.agent.generation && owner.agent.connected() {
-                                    if recovered_notice
-                                        .as_ref()
-                                        .is_some_and(|error| owner.notice.as_ref() == Some(error))
-                                    {
-                                        owner.notice = None;
-                                        cx.notify();
+                        Input::ReadyTimeout => break "not ready within 15 seconds".into(),
+                        Input::OpenWatch => {
+                            watch_retry = None;
+                            let transport = link.clone();
+                            match cx
+                                .background_spawn(async move { transport.watch_tasks() })
+                                .await
+                            {
+                                Ok(events) => watch = Some(events),
+                                Err(error) => {
+                                    if watch_error.as_ref() != Some(&error) {
+                                        let _ = owner
+                                            .update(cx, |owner, cx| owner.raise(error.clone(), cx));
+                                        watch_error = Some(error);
                                     }
-                                    let store_changed = store.is_some();
-                                    if let Some(store) = store {
-                                        owner.host.replace_store(Some(store));
-                                    }
-                                    owner.worker_snapshot(workers, store_changed, cx);
+                                    watch_retry = Some(
+                                        cx.background_executor().timer(Duration::from_secs(1)),
+                                    );
                                 }
-                            })
-                            .is_err()
-                        {
-                            return;
+                            }
                         }
-                        activity = true;
-                    } else if let Some(events) = watch.as_ref() {
-                        match events.receiver.try_recv() {
-                            Ok(Ok(mut snapshot)) => {
-                                if snapshot.revision == 0
-                                    && let Some(update) = snapshot.task_progress.take()
-                                {
-                                    let result = owner.update(cx, |owner, cx| {
+                        Input::Watch(result) => {
+                            let mut snapshot = match result {
+                                Some(Ok(snapshot)) => snapshot,
+                                result => {
+                                    let error = result.and_then(Result::err);
+                                    let _ = owner.update(cx, |owner, cx| {
+                                        owner.clear_worker_snapshot();
+                                        owner.clear_progress(cx);
+                                        if let Some(error) = &error {
+                                            owner.raise(error.clone(), cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    });
+                                    if error.is_some() {
+                                        watch_error = error;
+                                    }
+                                    watch = None;
+                                    watch_retry = Some(
+                                        cx.background_executor().timer(Duration::from_secs(1)),
+                                    );
+                                    continue;
+                                }
+                            };
+                            if snapshot.revision == 0
+                                && let Some(update) = snapshot.task_progress.take()
+                            {
+                                if owner
+                                    .update(cx, |owner, cx| {
                                         if generation == owner.agent.generation
                                             && owner.agent.connected()
                                         {
                                             owner.progress_update(update, cx);
                                         }
-                                    });
-                                    if result.is_err() {
-                                        return;
-                                    }
-                                    poll.activity();
-                                    continue 'connection;
-                                }
-                                let recovered = watch_error.take();
-                                let store = if !snapshot.store_path.is_empty()
-                                    && store_revision != Some(snapshot.store_revision)
+                                    })
+                                    .is_err()
                                 {
-                                    let path = PathBuf::from(&snapshot.store_path);
-                                    #[cfg(test)]
-                                    MIRROR_STORE_LOADS.set(MIRROR_STORE_LOADS.get() + 1);
-                                    match cx
-                                        .background_spawn(
-                                            async move { TaskStore::load_read_only(path) },
-                                        )
-                                        .await
-                                    {
-                                        Ok(store) => {
-                                            store_revision = Some(snapshot.store_revision);
-                                            Some(store)
-                                        }
-                                        Err(error) => {
-                                            let _ = owner.update(cx, |owner, cx| {
-                                                owner.raise(error.to_string(), cx)
-                                            });
-                                            None
-                                        }
-                                    }
-                                } else {
-                                    None
-                                };
-                                pending_snapshot = Some(PendingSnapshot {
-                                    workers: snapshot,
-                                    store,
-                                    recovered_notice: recovered,
-                                });
-                                continue 'connection;
-                            }
-                            Ok(Err(error)) => {
-                                let _ = owner.update(cx, |owner, cx| {
-                                    owner.clear_worker_snapshot();
-                                    owner.clear_progress(cx);
-                                    owner.raise(error, cx);
-                                });
-                                watch = None;
-                                watch_retry = std::time::Instant::now() + Duration::from_secs(1);
-                            }
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                watch = None;
-                                let _ = owner.update(cx, |owner, cx| {
-                                    owner.clear_worker_snapshot();
-                                    owner.clear_progress(cx);
-                                    cx.notify();
-                                });
-                            }
-                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                        }
-                    } else if std::time::Instant::now() >= watch_retry {
-                        let transport = link.clone();
-                        watch = match cx
-                            .background_spawn(async move { transport.watch_tasks() })
-                            .await
-                        {
-                            Ok(watch) => Some(watch),
-                            Err(error) => {
-                                if watch_error.as_ref() != Some(&error) {
-                                    let _ = owner
-                                        .update(cx, |owner, cx| owner.raise(error.clone(), cx));
-                                    watch_error = Some(error);
+                                    return;
                                 }
-                                None
+                                continue;
                             }
-                        };
-                        watch_retry = std::time::Instant::now() + Duration::from_secs(1);
+                            let store = if !snapshot.store_path.is_empty()
+                                && store_revision != Some(snapshot.store_revision)
+                            {
+                                let path = PathBuf::from(&snapshot.store_path);
+                                #[cfg(test)]
+                                MIRROR_STORE_LOADS.set(MIRROR_STORE_LOADS.get() + 1);
+                                match cx
+                                    .background_spawn(
+                                        async move { TaskStore::load_read_only(path) },
+                                    )
+                                    .await
+                                {
+                                    Ok(store) => {
+                                        store_revision = Some(snapshot.store_revision);
+                                        Some(store)
+                                    }
+                                    Err(error) => {
+                                        let _ = owner.update(cx, |owner, cx| {
+                                            owner.raise(error.to_string(), cx)
+                                        });
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            pending_snapshot = Some(PendingSnapshot {
+                                workers: snapshot,
+                                store,
+                                recovered_notice: watch_error.take(),
+                            });
+                        }
+                        Input::Publish => {
+                            let PendingSnapshot {
+                                workers,
+                                store,
+                                recovered_notice,
+                            } = pending_snapshot.take().expect("prepared snapshot");
+                            if owner
+                                .update(cx, |owner, cx| {
+                                    if generation == owner.agent.generation
+                                        && owner.agent.connected()
+                                    {
+                                        if recovered_notice.as_ref().is_some_and(|error| {
+                                            owner.notice.as_ref() == Some(error)
+                                        }) {
+                                            owner.notice = None;
+                                            cx.notify();
+                                        }
+                                        let store_changed = store.is_some();
+                                        if let Some(store) = store {
+                                            owner.host.replace_store(Some(store));
+                                        }
+                                        owner.worker_snapshot(workers, store_changed, cx);
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
                     }
-                    if activity {
-                        poll.activity();
-                    }
-                    cx.background_executor().timer(poll.empty_poll(false)).await;
                 };
                 drop(watch);
                 if owner
@@ -493,6 +484,7 @@ impl TaskHostOwner {
                     break;
                 }
                 cx.background_executor().timer(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         }))
     }
@@ -560,6 +552,11 @@ impl TaskHostOwner {
             .and_then(|store| store.get(tab.task_id.as_deref()?))
             .map_or_else(|| "Worker".into(), |task| task.title.clone());
         Ok(launched)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_mirror_ingress_wakes(&self) -> usize {
+        INGRESS_WAKES.get()
     }
 
     #[cfg(test)]

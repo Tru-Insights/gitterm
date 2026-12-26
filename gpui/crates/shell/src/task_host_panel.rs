@@ -34,20 +34,14 @@ impl TaskHostOwner {
         let operation_json = serde_json::to_string(&TaskControlOperation::Create(request))
             .map_err(|error| error.to_string())?;
         let (send, receive) = tokio::sync::oneshot::channel();
-        let (completed, result) = std::sync::mpsc::channel();
-        cx.background_spawn(async move {
-            let _ = completed.send(link.task_control(
-                gitterm_core::remote::client::TaskControlRequest {
-                    caller: None,
-                    operation_json,
-                },
-            ));
-        })
-        .detach();
-        cx.spawn(async move |_, cx| {
-            let result = mirror::receive(result, cx.background_executor().clone())
-                .await
-                .and_then(|result| result);
+        let result = cx.background_spawn(async move {
+            link.task_control(gitterm_core::remote::client::TaskControlRequest {
+                caller: None,
+                operation_json,
+            })
+        });
+        cx.spawn(async move |_, _| {
+            let result = result.await;
             let _ = send.send(result);
         })
         .detach();

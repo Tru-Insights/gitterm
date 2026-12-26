@@ -105,50 +105,24 @@ impl TaskHostOwner {
                         break;
                     };
                     let mut ready = false;
-                    let mut poll = IngressPoll::default();
                     let mut deadline =
-                        std::pin::pin!(cx.background_executor().timer(Duration::from_secs(15)));
+                        Some(cx.background_executor().timer(Duration::from_secs(15)));
                     loop {
-                        // Awaiting this Tokio receiver would let its sender retain
-                        // and drop the foreground task's waker on a Tokio thread.
-                        let receive = async {
-                            loop {
-                                match events.try_recv() {
-                                    Ok(event) => {
-                                        poll.activity();
-                                        return Some(event);
+                        let (event, waiting) = cx
+                            .background_spawn(async move {
+                                let event = if let Some(timer) = deadline.as_mut() {
+                                    tokio::select! {
+                                        biased;
+                                        event = events.recv() => event,
+                                        () = timer => None,
                                     }
-                                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                                        return None;
-                                    }
-                                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                                        let delivery_in_flight = owner
-                                            .update(cx, |owner, _| {
-                                                !owner.host.pending_agent_deliveries().is_empty()
-                                            })
-                                            .unwrap_or(false);
-                                        let delay = poll.empty_poll(!ready || delivery_in_flight);
-                                        cx.background_executor().timer(delay).await;
-                                    }
-                                }
-                            }
-                        };
-                        let event = if ready {
-                            receive.await
-                        } else {
-                            use std::{future::Future, task::Poll};
-                            let mut receive = std::pin::pin!(receive);
-                            std::future::poll_fn(|cx| {
-                                if let Poll::Ready(event) = receive.as_mut().poll(cx) {
-                                    return Poll::Ready(event);
-                                }
-                                if deadline.as_mut().poll(cx).is_ready() {
-                                    return Poll::Ready(None);
-                                }
-                                Poll::Pending
+                                } else {
+                                    events.recv().await
+                                };
+                                (event, (events, deadline))
                             })
-                            .await
-                        };
+                            .await;
+                        (events, deadline) = waiting;
                         let Some(event) = event else {
                             break;
                         };
@@ -158,8 +132,9 @@ impl TaskHostOwner {
                         }) else {
                             return;
                         };
-                        ready = linked;
-                        if ready {
+                        if linked && !ready {
+                            ready = true;
+                            deadline = None;
                             backoff = Duration::from_secs(1);
                         }
                     }

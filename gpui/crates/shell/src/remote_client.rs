@@ -3,8 +3,6 @@
 
 pub(crate) mod source;
 
-pub use crate::remote_catalog::Event as WorkspaceCatalogEvent;
-
 use std::path::Path;
 
 use anyhow::Result;
@@ -37,12 +35,6 @@ pub trait RemoteClient: Send + Sync {
         _remote: &RemoteAgentConfig,
     ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
         Err("Host workspace listing unavailable".into())
-    }
-    fn watch_workspaces(
-        &self,
-        _remote: &RemoteAgentConfig,
-    ) -> Result<tokio::sync::mpsc::Receiver<WorkspaceCatalogEvent>, String> {
-        Err("Host workspace watch unavailable".into())
     }
     fn workspace_tabs(
         &self,
@@ -546,12 +538,6 @@ impl RemoteClient for AgentClient {
                 })
                 .collect())
         })?
-    }
-    fn watch_workspaces(
-        &self,
-        remote: &RemoteAgentConfig,
-    ) -> Result<tokio::sync::mpsc::Receiver<WorkspaceCatalogEvent>, String> {
-        super::remote_catalog::subscribe(self.backend(remote)?)
     }
     fn workspace_tabs(
         &self,

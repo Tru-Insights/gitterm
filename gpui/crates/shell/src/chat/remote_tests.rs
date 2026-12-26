@@ -749,14 +749,14 @@ fn legacy_ssh_claude_opens_through_the_configured_agents_durable_path(
         shell.set_remote_client(Arc::new(Client(f.fake.clone())));
         shell.remote.mirrors.catalogs.insert(
             f.agent.id.clone(),
-            Ok(vec![AgentWorkspace {
+            Ok(Arc::new(vec![AgentWorkspace {
                 name: "fixture".into(),
                 dir: "/remote/project".into(),
                 repos: vec![],
                 color: "blue".into(),
                 agent_enabled: false,
                 workspace_uid: Some(host_uid.into()),
-            }]),
+            }])),
         );
         shell
     });

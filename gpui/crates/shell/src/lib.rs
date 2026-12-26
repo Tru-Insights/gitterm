@@ -1023,6 +1023,12 @@ impl Shell {
             .detach();
         }
         shell.reload_remotes(cx);
+        if cx
+            .try_global::<stage4_live::Stage4Live>()
+            .is_some_and(stage4_live::Stage4Live::has_connection_service)
+        {
+            shell.connect_remotes(cx);
+        }
         shell.selected_task = shell
             .active_workspace(cx)
             .and_then(|_| shell.active(cx).active_session)
@@ -9484,6 +9490,7 @@ impl Shell {
         title_with_machine(title, machine.as_deref())
     }
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_remote_view_streams(window, cx);
         self.chrome
             .set_task_rail_visible(self.task_rail_visible(cx), cx);
         #[cfg(test)]

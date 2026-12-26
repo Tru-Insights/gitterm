@@ -341,7 +341,7 @@ impl Row {
 #[derive(Clone, PartialEq)]
 pub(crate) struct MirrorWorkers {
     pub machine: String,
-    pub rows: Vec<gitterm_core::remote::protocol::v6::WorkerSummary>,
+    pub rows: Option<crate::remote_workspaces::WorkerRows>,
     pub offline: bool,
 }
 
@@ -1878,9 +1878,10 @@ impl WorkSidebar {
     pub(crate) fn set_mirror_workers(
         &mut self,
         projection: Option<MirrorWorkers>,
+        rows_changed: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.mirror_workers != projection {
+        if rows_changed || self.mirror_workers != projection {
             self.mirror_workers = projection;
             cx.notify();
         }
@@ -1893,9 +1894,14 @@ impl WorkSidebar {
             offline,
         }) = &self.mirror_workers
         {
+            let workers = workers
+                .as_ref()
+                .map(crate::remote_workspaces::WorkerRows::read);
             let mut header = Row::text("Workers");
             header.heading = true;
-            header.badges.push(workers.len().to_string());
+            header
+                .badges
+                .push(workers.as_ref().map_or(0, |rows| rows.len()).to_string());
             rows.push(header);
             let mut note = Row::text(format!("Workers run on {machine}"));
             note.small = true;
@@ -1904,7 +1910,7 @@ impl WorkSidebar {
                 note.badges.push("unreachable".into());
             }
             rows.push(note);
-            for worker in workers {
+            for worker in workers.iter().flat_map(|rows| rows.values()) {
                 let mut row = Row::text(if worker.issue_key.is_empty() {
                     worker.title.clone()
                 } else {

@@ -60,17 +60,17 @@ async fn run(
     let mut workers = summaries.feed.samples.subscribe();
     let mut schedule = time::interval(INTERVAL);
     schedule.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut delay = INTERVAL;
+    let mut retry = Retry::new(&remote);
     let mut chats: Option<ChatResponse> = None;
     let mut sample: Option<Arc<WorkerSample>> = workers.borrow_and_update().clone().transpose()?;
     loop {
         let mut changed = false;
         tokio::select! {
             biased;
-            _ = schedule.tick() => {
+            () = retry.tick(&mut schedule) => {
                 match remote.agent().list_claude_chats(remote.request(pb::ListClaudeChatsRequest {})).await {
                     Ok(response) => {
-                        delay = INTERVAL;
+                        retry.reset();
                         remote.verify_if_needed().await;
                         let row = response.into_inner();
                         if Some(&row) != chats.as_ref() {
@@ -78,7 +78,7 @@ async fn run(
                             changed = true;
                         }
                     }
-                    Err(status) => retry_poll(&remote, status, &mut delay, &mut schedule)?,
+                    Err(status) => schedule.reset_after(retry.next(&remote, status)?),
                 }
             }
             update = workers.changed() => {
