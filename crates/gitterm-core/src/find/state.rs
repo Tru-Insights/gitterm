@@ -41,6 +41,7 @@ pub struct Index {
     pub loaded_at: Option<Instant>,
     pub error: Option<String>,
     loading: Option<IndexStamp>,
+    result_filter: Option<Filter>,
 }
 #[derive(Debug)]
 pub enum Intent<P = ChatPreview> {
@@ -85,6 +86,7 @@ pub enum Effect {
 pub struct State<P = ChatPreview> {
     filter: Filter,
     indexes: HashMap<Machine, Index>,
+    match_counts: HashMap<Machine, (Filter, (u64, u64))>,
     selections: HashMap<String, Selection<P>>,
     sources: HashMap<Machine, u64>,
     generation: u64,
@@ -94,6 +96,7 @@ impl<P> Default for State<P> {
         Self {
             filter: Filter::default(),
             indexes: HashMap::new(),
+            match_counts: HashMap::new(),
             selections: HashMap::new(),
             sources: HashMap::new(),
             generation: 0,
@@ -113,6 +116,24 @@ impl<P> State<P> {
     pub fn filter(&self) -> &Filter {
         &self.filter
     }
+    pub fn agent_match_counts(&self, machine: &Machine) -> Option<(u64, u64)> {
+        let (filter, counts) = self.match_counts.get(machine)?;
+        (*filter == self.filter).then_some(*counts)
+    }
+
+    pub fn set_agent_match_counts(&mut self, machine: Machine, counts: Option<(u64, u64)>) -> bool {
+        if self.agent_match_counts(&machine) == counts {
+            return false;
+        }
+        if let Some(counts) = counts {
+            self.match_counts
+                .insert(machine, (self.filter.clone(), counts));
+        } else {
+            self.match_counts.remove(&machine);
+        }
+        true
+    }
+
     pub fn index(&self, machine: &Machine) -> Option<&Index> {
         self.indexes.get(machine)
     }
@@ -138,24 +159,64 @@ impl<P> State<P> {
                 self.filter.scope == ChatScope::Everywhere || **machine == self.filter.machine
             })
             .flat_map(|(machine, index)| {
+                let query = &query;
                 index
                     .entries
                     .iter()
+                    .filter(move |entry| {
+                        if let Some(filter) = &index.result_filter {
+                            return *filter == self.filter || index.error.is_some();
+                        }
+                        (self.filter.scope != ChatScope::Workspace
+                            || self.filter.workspace_root.as_ref().is_some_and(|root| {
+                                entry.in_workspace_or_owned(root, &self.filter.workspace_chat_ids)
+                            }))
+                            && self
+                                .filter
+                                .backend
+                                .is_none_or(|backend| entry.backend == backend)
+                            && entry.matches_query(query)
+                    })
                     .map(move |entry| (machine.clone(), entry))
             })
-            .filter(|(_, entry)| {
-                self.filter.scope != ChatScope::Workspace
-                    || self.filter.workspace_root.as_ref().is_some_and(|root| {
-                        entry.in_workspace_or_owned(root, &self.filter.workspace_chat_ids)
-                    })
-            })
-            .filter(|(_, entry)| {
-                self.filter
-                    .backend
-                    .is_none_or(|backend| entry.backend == backend)
-            })
-            .filter(|(_, entry)| entry.matches_query(&query))
             .collect()
+    }
+
+    /// Apply the pages already filtered by the owning agent. An unavailable
+    /// source keeps its previous rows so the view can label them stale.
+    pub fn set_agent_results(
+        &mut self,
+        machine: Machine,
+        result: Result<(Filter, Vec<ChatIndexEntry>), String>,
+    ) -> bool {
+        let index = self.indexes.entry(machine).or_default();
+        index.loaded_at = Some(Instant::now());
+        match result {
+            Ok((filter, entries)) => {
+                let changed = index.error.take().is_some()
+                    || index.result_filter.as_ref() != Some(&filter)
+                    || index.entries != entries;
+                index.result_filter = Some(filter);
+                index.entries = entries;
+                changed
+            }
+            Err(error) if index.error.as_ref() != Some(&error) => {
+                index.error = Some(error);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn has_agent_results(&self, machine: &Machine) -> bool {
+        self.index(machine)
+            .is_some_and(|index| index.result_filter.is_some())
+    }
+
+    pub fn append_agent_results(&mut self, machine: &Machine, rows: Vec<ChatIndexEntry>) {
+        if let Some(index) = self.indexes.get_mut(machine) {
+            index.entries.extend(rows);
+        }
     }
     pub fn invalidate_local_index(&mut self) {
         if let Some(index) = self.indexes.get_mut(&None) {

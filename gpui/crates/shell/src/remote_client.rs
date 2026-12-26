@@ -8,15 +8,14 @@ pub use crate::remote_catalog::Event as WorkspaceCatalogEvent;
 use std::path::Path;
 
 use anyhow::Result;
-use gitterm_core::{
-    chats::ChatIndexEntry,
-    remote::{
-        client::{RemoteAgentBackend, RemoteAgentHandshake},
-        config::RemoteAgentConfig,
-        phone_panel::{PairedPhoneInfo, PhonePairing},
-        source::{SourceDirListing, SourceHost, SourcePath, WorkspaceSource},
-        ssh_sessions::{RemoteHostConfig, RemoteSessionsSnapshot},
-    },
+#[cfg(test)]
+use gitterm_core::chats::ChatIndexEntry;
+use gitterm_core::remote::{
+    client::{RemoteAgentBackend, RemoteAgentHandshake},
+    config::RemoteAgentConfig,
+    phone_panel::{PairedPhoneInfo, PhonePairing},
+    source::{SourceDirListing, SourceHost, SourcePath, WorkspaceSource},
+    ssh_sessions::{RemoteHostConfig, RemoteSessionsSnapshot},
 };
 
 /// Conversation id and agent chat id pairs, from the complete running list.
@@ -197,6 +196,7 @@ pub trait RemoteClient: Send + Sync {
         &self,
         remote: &RemoteAgentConfig,
         id: &str,
+        _delegations: &[(String, String)],
     ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
         self.chat_history(remote, id).map(Into::into)
     }
@@ -233,6 +233,7 @@ pub trait RemoteClient: Send + Sync {
     }
     /// Iced's picker source: the remote's whole filesystem (root "/").
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing;
+    #[cfg(test)]
     fn list_chats(&self, remote: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String>;
     /// A legacy SSH host's tmux sessions (Iced's remote-content Refresh).
     fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot;
@@ -261,13 +262,6 @@ pub(crate) struct RunningChats(
 );
 
 impl RunningChats {
-    pub(crate) fn observe(&self, remote: &str, chats: RunningChatList) -> Result<(), String> {
-        self.0
-            .lock()
-            .map_err(|error| format!("Running chat observations: {error}"))?
-            .insert(remote.into(), chats);
-        Ok(())
-    }
     pub(crate) fn lookup(
         &self,
         client: &dyn RemoteClient,
@@ -509,19 +503,23 @@ impl RemoteClient for AgentClient {
         remote: &RemoteAgentConfig,
         id: &str,
     ) -> Result<Vec<gitterm_core::chat::state::AgentEvent>, String> {
-        self.chat_history_replay(remote, id)
+        self.chat_history_replay(remote, id, &[])
             .map(|replay| replay.events)
     }
     fn chat_history_replay(
         &self,
         remote: &RemoteAgentConfig,
         id: &str,
+        delegations: &[(String, String)],
     ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
         let backend = self.backend(remote)?;
         let entries = block_on(backend.claude_chat_history(id.into()))?
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        Ok(gitterm_core::chat::history::history_replay(entries, &[]))
+        Ok(gitterm_core::chat::history::history_replay(
+            entries,
+            delegations,
+        ))
     }
     fn list_workspaces(
         &self,
@@ -740,6 +738,7 @@ impl RemoteClient for AgentClient {
             error: Some(error),
         })
     }
+    #[cfg(test)]
     fn list_chats(&self, remote: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
         let backend = self.backend(remote)?;
         block_on(backend.list_chats())?.map_err(|error| error.to_string())
@@ -884,6 +883,7 @@ impl RemoteClient for Offline {
             error: Some("offline in tests".into()),
         }
     }
+    #[cfg(test)]
     fn list_chats(&self, _: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
         Err("offline in tests".into())
     }

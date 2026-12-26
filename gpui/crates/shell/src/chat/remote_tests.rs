@@ -149,6 +149,7 @@ impl crate::remote_client::RemoteClient for Client {
         &self,
         remote: &RemoteAgentConfig,
         id: &str,
+        _: &[(String, String)],
     ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
         match self.0.history_replay.lock().unwrap().clone() {
             Some(replay) => Ok(replay),

@@ -390,6 +390,11 @@ pub struct WorkSidebar {
     work_claims: bool,
     work_watch: Option<crate::work_client::Watch>,
     work_updates: Option<gpui::Task<()>>,
+    find_watch: Option<gpui::Task<()>>,
+    find_scope: Option<(crate::folder_picker::Machine, String)>,
+    find_rows: Option<std::sync::Arc<Vec<gitterm_core::chats::ChatIndexEntry>>>,
+    find_dirty: bool,
+    find_error: Option<String>,
     confirm: Option<PrActionConfirm>,
     live_guard: Option<Result<gitterm_core::work::pr_live::Guard, String>>,
     /// The open panel's focus, for Escape.
@@ -512,6 +517,11 @@ impl WorkSidebar {
             work_claims: false,
             work_watch: None,
             work_updates: None,
+            find_watch: None,
+            find_scope: None,
+            find_rows: None,
+            find_dirty: false,
+            find_error: None,
             confirm: None,
             live_guard: None,
             confirm_focus: None,
@@ -596,6 +606,7 @@ impl WorkSidebar {
     fn set_work_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.repo_visible = visible;
         self.sync_repo_watch(cx);
+        self.sync_work_find(cx);
         if !visible {
             self.work_watch = None;
             self.work_updates = None;
@@ -622,6 +633,131 @@ impl WorkSidebar {
                 }
             }));
         }
+    }
+
+    fn sync_work_find(&mut self, cx: &mut Context<Self>) {
+        use crate::find_sidebar::{agent, search};
+        use gitterm_core::remote::config::WorkspaceLocationConfig;
+        let target = self
+            .repo_visible
+            .then(|| {
+                let source = self.source.as_ref()?;
+                let saved = source.saved(self.workspace.id, cx)?;
+                let owner = source.owner.upgrade()?;
+                let executor = owner.read(cx).repo_executor()?;
+                let (machine, uid) = match saved.location.as_ref() {
+                    Some(WorkspaceLocationConfig::RemoteAgent {
+                        remote_id,
+                        workspace_id,
+                        ..
+                    }) => (Some(remote_id.clone()), workspace_id.clone()),
+                    _ => (None, saved.workspace_uid.clone()?),
+                };
+                Some((executor, (machine, uid)))
+            })
+            .flatten();
+        let Some((executor, (machine, uid))) = target else {
+            self.find_watch = None;
+            return;
+        };
+        let key = (machine.clone(), uid.clone());
+        if self.find_scope.as_ref() != Some(&key) {
+            self.find_scope = Some(key);
+            self.find_rows = None;
+            self.find_watch = None;
+        }
+        if self.find_watch.is_some() {
+            return;
+        }
+        let backend = match search::backend(cx, &machine) {
+            Ok(backend) => backend,
+            Err(error) => {
+                self.find_error = Some(error);
+                return;
+            }
+        };
+        let scope = agent::workspace_scope(uid);
+        let watcher = backend.clone();
+        let watch_scope = scope.clone();
+        let (watch, mut updates) = agent::stream(executor.handle(), move || {
+            agent::watch(watcher.clone(), watch_scope.clone())
+        });
+        let mut last = self.find_rows.clone();
+        self.find_watch = Some(cx.spawn(async move |view, cx| {
+            let _watch = watch;
+            while let Some(update) = updates.recv().await {
+                let result = if let Err(error) = update {
+                    Err(error)
+                } else {
+                    let backend = backend.clone();
+                    let scope = scope.clone();
+                    let previous = last.clone();
+                    let mut job = agent::Job(executor.spawn(async move {
+                        let result = agent::query(
+                            &backend,
+                            gitterm_core::remote::protocol::v6::FindQueryRequest {
+                                scope: Some(scope),
+                                page_size: agent::PAGE_SIZE,
+                                ..Default::default()
+                            },
+                            usize::MAX,
+                        )
+                        .await?;
+                        tokio::task::spawn_blocking(move || {
+                            let rows: Vec<_> =
+                                result.rows.into_iter().map(|row| row.chat).collect();
+                            (previous.as_deref() != Some(&rows)).then(|| std::sync::Arc::new(rows))
+                        })
+                        .await
+                        .map_err(|_| {
+                            Box::new(gitterm_core::remote::repo::Status::internal(
+                                "Work chat projection stopped",
+                            ))
+                        })
+                    }));
+                    match (&mut job.0).await {
+                        Ok(Ok(rows)) => Ok(rows),
+                        Ok(Err(error))
+                            if error.code() == gitterm_core::remote::repo::Code::Aborted =>
+                        {
+                            continue;
+                        }
+                        Ok(Err(error)) => Err(gitterm_core::remote::repo::message(*error)),
+                        Err(_) => break,
+                    }
+                };
+                if let Ok(Some(rows)) = &result {
+                    last = Some(rows.clone());
+                }
+                if view
+                    .update(cx, |view, cx| match result {
+                        Ok(rows) => {
+                            if view.find_error.take().is_some() {
+                                cx.notify();
+                            }
+                            if let Some(rows) = rows {
+                                view.find_rows = Some(rows);
+                                if view.loading {
+                                    view.find_dirty = true;
+                                } else {
+                                    view.load(true, cx);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("Work chats are stale · {error}");
+                            if view.find_error.as_ref() != Some(&message) {
+                                view.find_error = Some(message);
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     #[cfg(test)]
@@ -1021,6 +1157,7 @@ impl WorkSidebar {
         if self.source.is_none() {
             self.source = cx.try_global::<IcedWorkSource>().cloned();
         }
+        self.sync_work_find(cx);
         self.work_claims = self
             .source
             .as_ref()
@@ -1101,6 +1238,7 @@ impl WorkSidebar {
             crate::workspace_config::ChatFactsSource::Preview
         );
         let previous = self.previous_data.clone();
+        let find_rows = self.find_rows.clone();
         let join_target = gitterm_core::workspace_config::WorkspaceTarget::of(&saved);
         let desktop = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
@@ -1176,6 +1314,7 @@ impl WorkSidebar {
                         focus.clone(),
                         previous.as_ref(),
                         &facts_source,
+                        find_rows.as_deref().map(Vec::as_slice),
                         |data| {
                             _ = sender.send((
                                 Ok(data.clone()),
@@ -1256,7 +1395,6 @@ impl WorkSidebar {
                     this.loaded_at = Some(std::time::Instant::now());
                     match result {
                         Ok(data) => {
-                            crate::workspace_config::chat_index_loaded(&data.indexed_chats, cx);
                             #[cfg(not(test))]
                             let mut data = data;
                             #[cfg(not(test))]
@@ -1303,7 +1441,10 @@ impl WorkSidebar {
             job.await;
             _ = view.update(cx, |this, cx| {
                 this.loading = false;
-                if this.focus != requested_focus || this.catalog_generation != catalog_generation {
+                if std::mem::take(&mut this.find_dirty)
+                    || this.focus != requested_focus
+                    || this.catalog_generation != catalog_generation
+                {
                     this.load(true, cx);
                 }
                 cx.notify();
@@ -1413,6 +1554,9 @@ impl WorkSidebar {
         );
         let mut rows = vec![title];
         if let Some(error) = &self.error {
+            rows.push(Row::text(error));
+        }
+        if let Some(error) = &self.find_error {
             rows.push(Row::text(error));
         }
         if self.prs_offline {
@@ -3918,8 +4062,7 @@ impl crate::Shell {
                     }
                     FolderPickerOutcome::MachineSelected(_) | FolderPickerOutcome::Cancel => {}
                 }
-                shell.remote.picker = None;
-                shell.focus.focus(window, cx);
+                shell.drop_folder_picker(window, cx);
                 shell.cover_sheet(false, window, cx);
                 cx.notify();
             },
@@ -3927,6 +4070,7 @@ impl crate::Shell {
         self.remote.picker_return_focus = Some(self.focus.clone());
         self.remote.picker = Some((picker, subscription));
         self.cover_sheet(true, window, cx);
+        self.watch_picker_recents(window, cx);
         cx.notify();
     }
 
@@ -4377,6 +4521,7 @@ impl crate::Shell {
                 sidebar.update(cx, |view, cx| {
                     if view.repo_scope_generation != Some(generation) {
                         view.sync_repo_watch(cx);
+                        view.sync_work_find(cx);
                     }
                 });
             }

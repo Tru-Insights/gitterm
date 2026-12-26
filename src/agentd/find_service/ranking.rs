@@ -320,6 +320,9 @@ async fn post(key: &str, body: &str) -> Result<Value, Failure> {
         .map_err(|_| Failure::Error)?;
     drop(input);
     let output = child.wait_with_output().await.map_err(|_| Failure::Error)?;
+    if !output.status.success() {
+        eprintln!("[find] Ranking curl exit code: {:?}", output.status.code());
+    }
     if output.status.code() == Some(28) {
         return Err(Failure::Timeout);
     }

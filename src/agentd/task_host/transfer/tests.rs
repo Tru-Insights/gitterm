@@ -1,7 +1,6 @@
 use super::*;
 use crate::agentd::{
     claude_chats::ClaudeChatRegistry,
-    server::list_chats_under,
     stage4::{floor::SessionStores, writer::QUEUE_DEPTH},
     state_handoff::source_identity,
 };
@@ -98,11 +97,10 @@ impl Fixture {
         })
         .await
         .expect("PR watcher did not poll");
-        let chats = list_chats_under(home.to_path_buf())
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(chats.chats.iter().any(|entry| entry.id == "transfer-chat"));
+        let (find, _) = self.owner.find_source().unwrap();
+        let snapshot = find.snapshot();
+        assert_eq!(snapshot.transcript_home, home);
+        assert!(snapshot.by_id("claude:transfer-chat").is_some());
     }
 }
 

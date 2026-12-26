@@ -2086,7 +2086,9 @@ impl Shell {
         let agent_catalog = cx
             .try_global::<LiveWorkspaces>()
             .is_some_and(|live| live.0.uses_agent_catalog());
-        if agent_catalog && (remote_id(&saved).is_none() || self.active_workspace(cx) != Some(id)) {
+        let mirrored = remote_id(&saved).is_some();
+        let local = !mirrored && !saved.is_legacy_remote();
+        if agent_catalog && (!mirrored || self.active_workspace(cx) != Some(id)) {
             return;
         }
         let imported = self.owner.read(cx).iced_sessions(id);
@@ -2122,6 +2124,19 @@ impl Shell {
                     .panes
                     .contains_key(&crate::session_pane_id(*sid))
             });
+            // A fresh local chat changes its caller before the saved row
+            // catches up. Keep that mounted chat during registration replay.
+            if local
+                && existing.is_some_and(|sid| {
+                    let pane = &self.workspace(id).panes[&crate::session_pane_id(sid)];
+                    matches!(
+                        pane.read(cx).content,
+                        crate::pane::PaneContent::PreviewChat(_)
+                    )
+                })
+            {
+                continue;
+            }
             if let Err(e) = self.mount_live_chat(id, tab.clone(), existing, false, window, cx) {
                 self.owner.update(cx, |o, cx| {
                     o.error = Some(format!("Attach host chat: {e:#}"));

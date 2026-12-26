@@ -14,6 +14,7 @@ use gitterm_core::remote::{
     launch::{AgentSessionLaunch, managed_terminal_id},
     protocol::v6::{TerminalLaunchIdentity, TerminalOutputPosition},
 };
+use gitterm_core::task_host::RestoredStartup;
 use std::{
     future, io,
     sync::{Arc, OnceLock},
@@ -25,6 +26,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PARSE_CHUNK: usize = 64 * 1024;
 
 pub enum AgentTerminalSource {
+    /// A saved Claude launch waiting for the owning agent to resolve its ID.
+    Restoring(tokio::sync::oneshot::Receiver<Result<(Self, RestoredStartup), String>>),
     Start {
         workspace: String,
         catalog_workspace: bool,
@@ -68,10 +71,23 @@ impl AgentTerminal {
         size: WindowSize,
         scrollback: usize,
     ) -> Result<(), String> {
+        let (source, restored_startup) = match self.source {
+            AgentTerminalSource::Restoring(preflight) => {
+                events.set_restoring(true);
+                let (source, startup) = tokio::select! {
+                    _ = stopped(io) => return Ok(()),
+                    result = preflight => result.map_err(|_| "Terminal restore ended".to_owned())??,
+                };
+                events.set_restoring(false);
+                (source, Some(startup))
+            }
+            source => (source, None),
+        };
         let backend = tokio::task::spawn_blocking(self.backend)
             .await
             .map_err(|error| format!("Resolve terminal agent: {error}"))??;
-        let (session_id, stop_on_close, start) = match self.source {
+        let (session_id, stop_on_close, start) = match source {
+            AgentTerminalSource::Restoring(_) => return Err("Nested terminal restore".into()),
             AgentTerminalSource::Start {
                 workspace,
                 catalog_workspace,
@@ -147,6 +163,9 @@ impl AgentTerminal {
                     return Ok(());
                 }
                 debug_assert_eq!(info.session_id, session_id);
+                if let Some(startup) = restored_startup {
+                    events.report_restored_startup(startup);
+                }
                 owns_session = true;
                 attachment = attach_with_retry(&backend, &session_id, None, true, io).await?;
             }

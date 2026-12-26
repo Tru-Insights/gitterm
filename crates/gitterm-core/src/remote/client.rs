@@ -946,6 +946,27 @@ impl RemoteAgentBackend {
             .map_err(|error| rpc_failed("get_plan_limits", error))
     }
 
+    pub async fn get_usage_report(
+        &self,
+        window: crate::usage::UsageWindow,
+    ) -> Result<crate::usage::UsageReport, RemoteAgentClientError> {
+        let mut request = Request::new(super::protocol::v6::GetUsageReportRequest {
+            window_days: window.days(),
+        });
+        self.authorize(&mut request)?;
+        let channel = self.channel().await?;
+        let response = GitTermAgentClient::new(channel)
+            .max_decoding_message_size(usize::MAX)
+            .get_usage_report(request)
+            .await
+            .map_err(|error| rpc_failed("get_usage_report", error))?
+            .into_inner();
+        tokio::task::spawn_blocking(move || serde_json::from_str(&response.report_json))
+            .await
+            .map_err(|error| RemoteAgentClientError::new(format!("Usage report worker: {error}")))?
+            .map_err(|error| RemoteAgentClientError::new(format!("Read Usage report: {error}")))
+    }
+
     pub async fn list_chat_facts(
         &self,
         chat_ids: Vec<super::protocol::v6::ChatFactId>,
@@ -1717,7 +1738,7 @@ impl RemoteAgentBackend {
 
 /// Decode a wire chat entry. Entries with an unknown backend label
 /// (from a newer agent) are skipped rather than failing the whole list.
-fn chat_entry_from_proto(entry: ChatEntry) -> Option<crate::chats::ChatIndexEntry> {
+pub(super) fn chat_entry_from_proto(entry: ChatEntry) -> Option<crate::chats::ChatIndexEntry> {
     let backend = crate::chats::ChatBackend::from_label(&entry.backend)?;
     Some(crate::chats::ChatIndexEntry {
         id: entry.id,

@@ -35,6 +35,12 @@ pub struct Row {
     scopes: Vec<Scope>,
 }
 
+impl Row {
+    pub fn in_scope(&self, scope: &Scope) -> bool {
+        *scope == Scope::Host || self.scopes.contains(scope)
+    }
+}
+
 pub struct Change {
     pub id: String,
     scopes: Vec<Scope>,
@@ -66,9 +72,12 @@ impl Snapshot {
     }
 
     pub fn by_id(&self, id: &str) -> Option<&ChatIndexEntry> {
-        self.by_id
-            .get(id)
-            .map(|positions| &self.entries[positions[0]])
+        self.position_by_id(id)
+            .map(|position| &self.entries[position])
+    }
+
+    pub fn position_by_id(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).map(|positions| positions[0])
     }
 
     pub fn by_session(&self, uid: &str) -> Option<&ChatIndexEntry> {
@@ -133,7 +142,7 @@ impl Publication {
         next.seq = previous.seq + 1;
         // A new subscriber that raced publication gets a reset, as does one
         // that skipped an update. No delta work without a subscriber.
-        if !reset && self.updates.receiver_count() > 0 {
+        if !reset && previous.seq != 0 && self.updates.receiver_count() > 0 {
             next.changes = changes(&previous, &next);
         } else {
             next.reset = true;
@@ -301,4 +310,28 @@ fn changes(previous: &Snapshot, next: &Snapshot) -> Vec<Change> {
             scopes,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_first_publication_resets_instead_of_listing_every_id() {
+        let publication = Publication::default();
+        let watcher = publication.subscribe();
+        let index = IndexSnapshot::default();
+        publication.publish(
+            index.entries.clone(),
+            &index,
+            Path::new("/fixture"),
+            &[],
+            &[],
+            &[],
+        );
+        let first = watcher.borrow();
+        assert_eq!(first.seq, 1);
+        assert!(first.reset);
+        assert!(first.changes.is_empty());
+    }
 }

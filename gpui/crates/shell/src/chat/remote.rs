@@ -561,7 +561,7 @@ impl ChatPane {
         self.history_loading = true;
         let agent_id = self.agent_chat_id();
         let load = cx.background_executor().spawn(async move {
-            let events = remote.client.chat_history_replay(&remote.agent, &id)?;
+            let events = remote.client.chat_history_replay(&remote.agent, &id, &[])?;
             let running = if attach_running && (remote.agent_local || agent_id.is_some()) {
                 Ok(agent_id)
             } else if attach_running {

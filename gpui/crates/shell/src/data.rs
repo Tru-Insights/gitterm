@@ -929,34 +929,14 @@ impl IcedWorkData {
         focus: gitterm_core::work::summary::Focus,
         previous: Option<&Self>,
         facts_source: &crate::workspace_config::ChatFactsSource,
-        mut publish: impl FnMut(&Self),
+        entries: Option<&[gitterm_core::chats::ChatIndexEntry]>,
+        publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
-        #[cfg(test)]
-        let home: Option<std::path::PathBuf> = None;
-        #[cfg(not(test))]
-        let home = dirs::home_dir();
-        // Retain indexed chats and repo presentation while partial facts publish
-        // ahead of the slow full read, which replaces the snapshot.
-        if home.is_some() {
-            Self::read_projected(
-                config,
-                document,
-                tasks,
-                None,
-                id,
-                saved,
-                focus.clone(),
-                previous,
-                false,
-                facts_source,
-                &mut publish,
-            )?;
-        }
         Self::read_projected(
             config,
             document,
             tasks,
-            home.as_deref(),
+            entries,
             id,
             saved,
             focus,
@@ -1002,17 +982,20 @@ impl IcedWorkData {
     ) -> anyhow::Result<Self> {
         let mut document = crate::workspace_config::read_iced_document(config)?;
         document.normalize_repos();
+        let facts_source = crate::workspace_config::ChatFactsSource::fixture(config);
+        let entries =
+            home.map(|home| crate::work_sidebar::tests::fixture_find_rows(home, &facts_source));
         let mut data = Self::read_projected(
             config,
             &document,
             task_source,
-            home,
+            entries.as_deref(),
             id,
             saved,
             focus,
             previous,
             measure_branches,
-            &crate::workspace_config::ChatFactsSource::fixture(config),
+            &facts_source,
             &mut publish,
         )?;
         if data.facts.local && measure_branches {
@@ -1058,7 +1041,7 @@ impl IcedWorkData {
         config: &std::path::Path,
         document: &gitterm_core::workspace_config::WorkspacesFile,
         task_source: &TaskSource,
-        home: Option<&std::path::Path>,
+        agent_entries: Option<&[gitterm_core::chats::ChatIndexEntry]>,
         id: u64,
         saved: &gitterm_core::workspace_config::WorkspaceConfig,
         focus: gitterm_core::work::summary::Focus,
@@ -1079,9 +1062,9 @@ impl IcedWorkData {
         };
         let started = std::time::Instant::now();
         eprintln!(
-            "[work-sidebar] reading {} (workspace {id}, transcripts: {})",
+            "[work-sidebar] reading {} (workspace {id}, agent chats: {})",
             config.display(),
-            home.is_some()
+            agent_entries.is_some()
         );
         let saved =
             crate::workspace_config::read_bound_row(document, saved).map_err(anyhow::Error::msg)?;
@@ -1140,18 +1123,9 @@ impl IcedWorkData {
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
         let mut errors = vec![];
-        let mut entries = if local {
-            home.map(|home| {
-                let mut entries = read_local_chat_index(home);
-                if let Err(error) = facts_source.attach(&mut entries) {
-                    errors.push(error);
-                }
-                entries
-            })
-            .unwrap_or_else(|| previous.map_or_else(Vec::new, |data| data.indexed_chats.clone()))
-        } else {
-            vec![]
-        };
+        let mut entries = agent_entries
+            .map(<[_]>::to_vec)
+            .unwrap_or_else(|| previous.map_or_else(Vec::new, |data| data.indexed_chats.clone()));
         // The host can later use this snapshot for recent-repo shortcuts. Keep
         // the index's order and message times, excluding dead directories as Iced does.
         let mut repo_recency = vec![];
@@ -1559,7 +1533,8 @@ pub(crate) fn iced_chat_links(
     gitterm_core::chat_facts::runtime::store_links(store.delegations(), store.tasks(), &uid_to_chat)
 }
 
-// All local readers use core's per-home process owner, on blocking workers.
+// Reference input for the v6 strip title parity fixture.
+#[cfg(test)]
 pub(crate) fn read_local_chat_index(
     home: &std::path::Path,
 ) -> Vec<gitterm_core::chats::ChatIndexEntry> {
@@ -1574,10 +1549,6 @@ pub(crate) fn read_local_chat_index(
             Vec::new()
         })
 }
-pub(crate) fn clear_local_chat_repo_roots(home: &std::path::Path) {
-    gitterm_core::find::shared_local_index(home).clear_repo_roots();
-}
-
 #[cfg(test)]
 mod work_index_tests {
     use super::IcedWorkData;

@@ -1,5 +1,6 @@
 //! Local Claude resume metadata and confirmed identity writes.
 use super::*;
+#[cfg(test)]
 use gitterm_core::chat::history::load_claude_session_replay;
 #[cfg(test)]
 use gitterm_core::chat::history::load_claude_session_with_delegations;
@@ -415,26 +416,12 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
-        // Tests supply synthetic roots explicitly through resume_from.
-        #[cfg(test)]
-        let projects = None;
-        #[cfg(not(test))]
-        let projects = if remote.as_ref().is_none_or(|binding| binding.agent_local)
-            && tab
-                .agent_config
-                .as_ref()
-                .is_some_and(|config| config.backend() == AgentBackend::Claude)
-        {
-            Some(provider::live_provider_root()?.join("projects"))
-        } else {
-            None
-        };
         Self::resume_configured(
             shutdown,
             preview,
             workspace,
             tab,
-            projects,
+            None,
             remote,
             workspace_handle,
             window,
@@ -647,14 +634,14 @@ impl ChatPane {
 
     pub(crate) fn load_saved_history(&mut self, cx: &mut Context<Self>) {
         if self.remote.is_none()
-            && self.durable_host_workspace_uid().is_some()
+            && (self.is_agent_local() || self.durable_host_workspace_uid().is_some())
             && let Some(binding) = crate::local_agent::ready_binding(cx)
         {
             self.remote = Some(binding);
             self.controller.remote = true;
         }
         if self.remote.is_none()
-            && self.durable_host_workspace_uid().is_some()
+            && (self.is_agent_local() || self.durable_host_workspace_uid().is_some())
             && self
                 .deferred_history
                 .as_ref()
@@ -662,7 +649,7 @@ impl ChatPane {
         {
             return;
         }
-        let Some((projects, config)) = self.deferred_history.take() else {
+        let Some((_projects, config)) = self.deferred_history.take() else {
             if self.remote.is_some()
                 && (self.agent_chat_id().is_some()
                     || (self.saved.session_id.is_some()
@@ -690,19 +677,25 @@ impl ChatPane {
             view.set_read_only(Some("Restoring saved Claude session…".into()), cx);
         });
         self.history_loading = true;
+        let remote = self.remote.clone();
+        #[cfg(test)]
         let cwd = self.saved.cwd.clone();
-        let remote = self
-            .remote
-            .clone()
-            .filter(|binding| cfg!(test) || !binding.agent_local || self.agent_chat_id().is_some());
-        let delegations = self.history_delegations(cx);
+        let delegations = if self.is_agent_local() || cfg!(test) && _projects.is_some() {
+            self.history_delegations(cx)
+        } else {
+            vec![]
+        };
         let load = cx.background_executor().spawn(async move {
             if let Some(remote) = remote {
-                return remote.client.chat_history_replay(&remote.agent, &id);
+                return remote
+                    .client
+                    .chat_history_replay(&remote.agent, &id, &delegations);
             }
-            let projects =
-                projects.ok_or_else(|| "Claude transcript source unavailable".to_string())?;
-            load_claude_session_replay(&projects, &id, &cwd, &delegations)
+            #[cfg(test)]
+            if let Some(projects) = _projects {
+                return load_claude_session_replay(&projects, &id, &cwd, &delegations);
+            }
+            Err("Agent chat history unavailable".to_string())
         });
         self._history_load = Some(cx.spawn(async move |pane, cx| {
             let result = load.await;

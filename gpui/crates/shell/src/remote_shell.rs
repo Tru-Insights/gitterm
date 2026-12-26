@@ -335,6 +335,8 @@ pub(crate) struct RemoteState {
     pub homes: Rc<RefCell<HashMap<Machine, String>>>,
     pub last_dirs: Rc<RefCell<HashMap<Machine, String>>>,
     pub picker: Option<(Entity<FolderPicker>, Subscription)>,
+    picker_recents: HashMap<Machine, Vec<PathBuf>>,
+    picker_find: Option<gpui::Task<()>>,
     /// Focus to return to when the picker closes.
     pub picker_return_focus: Option<gpui::FocusHandle>,
     pub connect: Option<(Entity<ConnectForm>, Subscription)>,
@@ -360,6 +362,8 @@ impl Default for RemoteState {
             homes: Default::default(),
             last_dirs: Default::default(),
             picker: None,
+            picker_recents: HashMap::new(),
+            picker_find: None,
             picker_return_focus: None,
             connect: None,
             phone: None,
@@ -522,7 +526,6 @@ impl Shell {
             .iced_catalog()
             .map(|c| c.workspaces())
             .unwrap_or_default();
-        let find = self.find_state.borrow();
         std::iter::once(None)
             .chain(remotes.iter().map(|r| Some(r.id.clone())))
             .map(|machine| {
@@ -540,11 +543,20 @@ impl Shell {
                         _ => None,
                     })
                     .collect();
-                let entries = find
-                    .index(&machine)
-                    .map(|index| index.entries.as_slice())
+                let mut recents = self
+                    .remote
+                    .picker_recents
+                    .get(&machine)
+                    .cloned()
                     .unwrap_or_default();
-                let recents = rules::recents(entries, &open, usize::MAX);
+                for dir in open {
+                    if recents.len() >= crate::folder_picker::MAX_RECENT_FOLDERS {
+                        break;
+                    }
+                    if !recents.contains(&dir) {
+                        recents.push(dir);
+                    }
+                }
                 (machine, recents)
             })
             .collect()
@@ -608,30 +620,76 @@ impl Shell {
         self.remote.picker_return_focus = self.new_work_sheet.is_none().then(|| self.focus.clone());
         self.remote.picker = Some((picker, subscription));
         self.cover_sheet(true, window, cx);
-        // Iced refreshes stale chat indexes so the Recent list fills in.
-        self.reduce_find(
-            gitterm_core::find::state::Intent::LoadIndex {
-                machine: None,
-                now: std::time::Instant::now(),
-                force: false,
-            },
-            window,
-            cx,
-        );
+        self.watch_picker_recents(window, cx);
         cx.notify();
     }
 
-    /// The chat index changed: Recent follows it.
-    pub(crate) fn refresh_picker_recents(&self, cx: &mut Context<Self>) {
-        if let Some(picker) = self.folder_picker().cloned() {
-            let recents = self.picker_recents(self.configured_remotes(), cx);
-            picker.update(cx, |picker, cx| picker.set_recents(recents, cx));
-        }
+    pub(crate) fn watch_picker_recents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::find_sidebar::{agent, search};
+        self.remote.picker_find = None;
+        let Some(picker) = self.folder_picker().cloned() else {
+            return;
+        };
+        let machine = picker.read(cx).machine().clone();
+        let Some(executor) = self.owner.read(cx).repo_executor() else {
+            return;
+        };
+        let backend = match search::backend(cx, &machine) {
+            Ok(backend) => backend,
+            Err(error) => {
+                let recents = self.picker_recents(self.configured_remotes(), cx);
+                picker.update(cx, |picker, cx| {
+                    picker.set_recents(recents, Some(error), cx)
+                });
+                return;
+            }
+        };
+        let watcher = backend.clone();
+        let (watch, mut updates) = agent::stream(executor.handle(), move || {
+            agent::watch(watcher.clone(), agent::host_scope())
+        });
+        self.remote.picker_find = Some(cx.spawn_in(window, async move |shell, cx| {
+            let _watch = watch;
+            while let Some(update) = updates.recv().await {
+                let result = if let Err(error) = update {
+                    Err(error)
+                } else {
+                    let backend = backend.clone();
+                    let mut job = agent::Job(executor.spawn(async move {
+                        agent::recent_folders(&backend, crate::folder_picker::MAX_RECENT_FOLDERS)
+                            .await
+                    }));
+                    match (&mut job.0).await {
+                        Ok(result) => {
+                            result.map_err(|error| gitterm_core::remote::repo::message(*error))
+                        }
+                        Err(_) => break,
+                    }
+                };
+                if shell
+                    .update_in(cx, |shell, _, cx| {
+                        let error = match result {
+                            Ok(folders) => {
+                                shell.remote.picker_recents.insert(machine.clone(), folders);
+                                None
+                            }
+                            Err(error) => Some(format!("Recent folders are stale · {error}")),
+                        };
+                        let recents = shell.picker_recents(shell.configured_remotes(), cx);
+                        picker.update(cx, |picker, cx| picker.set_recents(recents, error, cx));
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Drop the picker and give focus back to where it was opened from.
-    fn drop_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn drop_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remote.picker = None;
+        self.remote.picker_find = None;
         if let Some(focus) = self.remote.picker_return_focus.take() {
             focus.focus(window, cx);
         }
@@ -661,6 +719,7 @@ impl Shell {
                 if let Some(id) = machine {
                     self.ensure_remote_connection(id, false, cx);
                 }
+                self.watch_picker_recents(window, cx);
             }
             FolderPickerOutcome::Cancel => self.close_folder_picker(window, cx),
             FolderPickerOutcome::ConnectMachine => self.open_connect_form(window, cx),
@@ -1433,25 +1492,10 @@ impl Shell {
                 sidebar.show_only_machine(machine.clone(), cx)
             });
         }
-        self.load_remote_indexes(window, cx);
         cx.notify();
     }
 
-    /// Everywhere lists every configured machine: refresh their stale indexes.
-    pub(crate) fn load_remote_indexes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for remote in self.configured_remotes().to_vec() {
-            self.reduce_find(
-                gitterm_core::find::state::Intent::LoadIndex {
-                    machine: Some(remote.id),
-                    now: std::time::Instant::now(),
-                    force: false,
-                },
-                window,
-                cx,
-            );
-        }
-    }
-
+    #[cfg(test)]
     /// A remote machine's chat index through the client seam.
     pub(crate) fn load_remote_index(
         &mut self,

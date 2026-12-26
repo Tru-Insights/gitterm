@@ -167,6 +167,7 @@ struct Upstream {
     worker_changed: std::sync::atomic::AtomicBool,
     rotate: std::sync::atomic::AtomicBool,
     needs_input: std::sync::atomic::AtomicBool,
+    find_completed: std::sync::atomic::AtomicUsize,
     shutdown: tokio_util::sync::CancellationToken,
 }
 
@@ -214,6 +215,7 @@ impl Upstream {
             worker_changed: Default::default(),
             rotate: Default::default(),
             needs_input: Default::default(),
+            find_completed: Default::default(),
             shutdown: Default::default(),
         });
         let fixture = state.clone();
@@ -361,6 +363,31 @@ impl Upstream {
                     }))
                     .chain(futures_util::stream::pending::<Bytes>()),
                 ),
+                "Query" => {
+                    let mut input = request.into_body();
+                    let frame = std::future::poll_fn(|cx| Pin::new(&mut input).poll_frame(cx))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_data()
+                        .unwrap();
+                    let request = pb::FindQueryRequest::decode(&frame[5..]).unwrap();
+                    let state = self.clone();
+                    let messages = futures_util::stream::once(async move {
+                        if request.text != "query 9" {
+                            tokio::time::sleep(state.quiet).await;
+                        }
+                        state.find_completed.fetch_add(1, Relaxed);
+                        wire(&pb::FindQueryResponse {
+                            entries: vec![pb::FindEntry {
+                                id: request.text,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        })
+                    });
+                    response_with(Box::pin(messages), None, Some(self))
+                }
                 "WatchCheckout" | "WatchBranches" | "WatchOverview" => response(
                     tokio_stream::once(wire(&pb::Stage7Cursor::default()))
                         .chain(futures_util::stream::pending::<Bytes>()),
@@ -1390,6 +1417,72 @@ async fn incompatible_capability_update_agent() {
         .unwrap()
         .iter()
         .all(|path| path.ends_with("/Handshake")));
+}
+
+#[tokio::test]
+async fn remote_find_supersedes() {
+    use gitterm_core::remote::find::Keystrokes;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let remote = Upstream::start_kind(Duration::from_secs(5), true).await;
+    let local = Local::new(remote.0 .0).await;
+    let serving = local.serve().await;
+    let channel = proven(serving.0).await;
+    let proof = local.fixture.proofs[0].clone();
+    let client = pb::find_client::FindClient::new(channel);
+    let mut keystrokes = Keystrokes::default();
+    let start = Instant::now();
+    let mut query: Option<tokio::task::JoinHandle<_>> = None;
+    let (render, mut rendered) = mpsc::unbounded_channel();
+    for index in 0..10 {
+        let at = start + Duration::from_millis(30 * index);
+        tokio::time::sleep_until(at.into()).await;
+        if let Some(previous) = query.take() {
+            previous.abort();
+            assert!(previous.await.unwrap_err().is_cancelled());
+        }
+        let delay = keystrokes.delay(at);
+        let mut client = client.clone();
+        let render = render.clone();
+        let proof = proof.clone();
+        query = Some(tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let response = client
+                .query(stage7(selected(
+                    pb::FindQueryRequest {
+                        text: format!("query {index}"),
+                        ..Default::default()
+                    },
+                    Some(&proof),
+                )))
+                .await
+                .unwrap()
+                .into_inner();
+            render.send(response.entries[0].id.clone()).unwrap();
+        }));
+        if index == 0 {
+            remote.0 .1.wait_for_calls("Query", 1).await;
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(2), query.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rendered.try_recv().unwrap(), "query 9");
+    assert!(rendered.try_recv().is_err());
+    let upstream = &remote.0 .1;
+    assert!(upstream.calls("Query") >= 2);
+    assert!(upstream.find_completed.load(Relaxed) <= 3);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while upstream.active.load(Relaxed) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the relay must drop superseded host responses");
+    assert_eq!(upstream.find_completed.load(Relaxed), 1);
 }
 
 #[tokio::test]

@@ -1358,6 +1358,7 @@ impl ChatFactsSource {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub fn attach(
         &self,
         entries: &mut [gitterm_core::chats::ChatIndexEntry],
@@ -3862,53 +3863,7 @@ mod folder_parity_tests {
     }
 }
 
-pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], cx: &mut gpui::App) {
-    let Some(desktop) = cx.try_global::<LiveWorkspaces>().cloned() else {
-        return;
-    };
-    let owner = cx
-        .try_global::<crate::work_sidebar::IcedWorkSource>()
-        .map(|source| source.owner.clone());
-    let tasks = crate::data::TaskSource::resolve(desktop.0.root(), cx);
-    if matches!(tasks, crate::data::TaskSource::Mirror(None)) {
-        return;
-    }
-    let claims = owner
-        .as_ref()
-        .and_then(|owner| owner.upgrade())
-        .and_then(|owner| {
-            let catalog = owner.read(cx).iced_catalog()?;
-            Some(
-                catalog
-                    .claims
-                    .iter()
-                    .filter_map(|id| catalog.get(*id))
-                    .map(SavedWorkspaceTarget::of)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .unwrap_or_default();
-    let index = index.to_vec();
-    cx.spawn(async move |cx| {
-        let read = cx
-            .background_executor()
-            .spawn(async move { sync_index_repos(&desktop.0, &tasks, &index, &claims) })
-            .await;
-        match read {
-            Ok(Some((root, file))) => {
-                if let Some(owner) = owner {
-                    _ = owner.update(cx, |owner, cx| owner.apply_desktop_ack(&root, file, cx));
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("[workspace] sync repos from chat index: {error}");
-            }
-        }
-    })
-    .detach();
-}
-
+#[cfg(test)]
 pub(crate) fn sync_index_repos(
     desktop: &gitterm_core::desktop_store::DesktopStore,
     tasks: &crate::data::TaskSource,

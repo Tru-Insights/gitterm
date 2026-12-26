@@ -5137,3 +5137,17 @@ fn unchanged_quick_pass_preserves_sidebar_scroll(cx: &mut gpui::TestAppContext) 
     .unwrap();
     apply(&quick);
 }
+
+pub(crate) fn fixture_find_rows(
+    home: &std::path::Path,
+    facts: &crate::workspace_config::ChatFactsSource,
+) -> Vec<gitterm_core::chats::ChatIndexEntry> {
+    let mut entries = gitterm_core::find::shared_local_index(home)
+        .refresh()
+        .unwrap()
+        .entries
+        .as_ref()
+        .clone();
+    facts.attach(&mut entries).unwrap();
+    entries
+}

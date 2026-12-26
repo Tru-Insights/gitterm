@@ -109,6 +109,11 @@ pub struct GitTermAgentService {
     stage4: Option<Arc<super::stage4::rpc::Stage4Services>>,
     #[cfg(target_os = "macos")]
     ranking: Option<Arc<super::find_service::ranking::Ranking>>,
+    #[cfg(target_os = "macos")]
+    find_tails: Arc<super::find_service::overview::Tails>,
+    usage_reports: Arc<super::usage_report::Reports>,
+    #[cfg(all(test, target_os = "macos"))]
+    transcript_fixture_home: Option<PathBuf>,
     task_status: Arc<RwLock<TaskHostStatus>>,
     preview_session: Option<PreviewSession>,
     /// Local desktop identity (TRU-150), served on the local-owner listener.
@@ -188,15 +193,27 @@ impl GitTermAgentService {
         self.ranking = Some(Arc::new(super::find_service::ranking::Ranking::open(
             self.stage4.as_ref().unwrap().host.clone(),
         )));
+        self.transcript_fixture_home = Some(home.clone());
         self.task_status.write().unwrap().owner = Some(
             super::task_host::AgentTaskHost::start_find_fixture(source, root, home, local).unwrap(),
         );
         self
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_find_chats(mut self, chats: Arc<ClaudeChatRegistry>) -> Self {
+        self.claude_chats = chats;
+        self
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn find_chats(&self) -> Arc<ClaudeChatRegistry> {
         self.claude_chats.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn find_tails(&self) -> Arc<super::find_service::overview::Tails> {
+        self.find_tails.clone()
     }
 
     fn ranking_readiness(
@@ -262,6 +279,11 @@ impl GitTermAgentService {
             stage4: None,
             #[cfg(target_os = "macos")]
             ranking: None,
+            #[cfg(target_os = "macos")]
+            find_tails: Arc::default(),
+            usage_reports: Arc::default(),
+            #[cfg(all(test, target_os = "macos"))]
+            transcript_fixture_home: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,
@@ -967,6 +989,21 @@ impl GitTermAgentService {
         })
     }
 
+    fn transcript_home(&self) -> Option<PathBuf> {
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(home) = &self.transcript_fixture_home {
+            return Some(home.clone());
+        }
+        dirs::home_dir()
+    }
+
+    pub(super) fn closed_chat_sessions(&self) -> Vec<String> {
+        self.local
+            .as_ref()
+            .map(|(host, _)| host.closed_session_uids())
+            .unwrap_or_default()
+    }
+
     /// The agent's running Claude chats, shared with the phone server.
     pub fn claude_chats(&self) -> Arc<ClaudeChatRegistry> {
         self.claude_chats.clone()
@@ -1223,6 +1260,40 @@ impl GitTermAgent for GitTermAgentService {
             .await
             .map(Response::new)
             .map_err(|error| Status::internal(format!("Encode plan limits: {error}")))
+    }
+
+    async fn get_usage_report(
+        &self,
+        request: Request<super::protocol::v6::GetUsageReportRequest>,
+    ) -> Result<Response<super::protocol::v6::GetUsageReportResponse>, Status> {
+        if !self.is_local(&request) {
+            return Err(Status::permission_denied(
+                "GetUsageReport requires local owner",
+            ));
+        }
+        let window = gitterm_core::usage::UsageWindow::ALL
+            .into_iter()
+            .find(|window| window.days() == request.get_ref().window_days)
+            .ok_or_else(|| Status::invalid_argument("Usage window must be 7, 30 or 90 days"))?;
+        let root = self.workspace_config_root()?.to_owned();
+        let home = self
+            .transcript_home()
+            .ok_or_else(|| Status::unavailable("Usage home unavailable"))?;
+        #[cfg(target_os = "macos")]
+        let usage = self
+            .stage4()
+            .and_then(|services| services.host.host_settings())
+            .map(|store| store.snapshot().settings.usage.clone());
+        #[cfg(not(target_os = "macos"))]
+        let usage = None;
+        let report_json = self
+            .usage_reports
+            .report(window, root, home, usage)
+            .await
+            .map_err(Status::internal)?;
+        Ok(Response::new(super::protocol::v6::GetUsageReportResponse {
+            report_json: report_json.to_string(),
+        }))
     }
 
     async fn list_chat_facts(
@@ -1878,9 +1949,11 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         _request: Request<ListChatsRequest>,
     ) -> Result<Response<ListChatsResponse>, Status> {
-        let home =
-            dirs::home_dir().ok_or_else(|| Status::internal("agent home directory unavailable"))?;
-        list_chats_under(home).await
+        Err(Status::with_details(
+            tonic::Code::FailedPrecondition,
+            "Update GitTerm to search this host's chats",
+            b"update_required".as_slice().into(),
+        ))
     }
 
     async fn chat_preview(
@@ -1892,22 +1965,29 @@ impl GitTermAgent for GitTermAgentService {
             Status::invalid_argument(format!("unknown chat backend {:?}", request.backend))
         })?;
         let path = PathBuf::from(&request.path);
-        let canonical = path
-            .canonicalize()
-            .map_err(|err| Status::not_found(format!("transcript {}: {err}", path.display())))?;
-        // Transcripts only ever live under the agent user's home; refuse
-        // anything else so this RPC can't become an arbitrary file reader.
-        let home =
-            dirs::home_dir().ok_or_else(|| Status::internal("agent home directory unavailable"))?;
-        if !canonical.starts_with(&home) {
-            return Err(Status::permission_denied(
-                "transcript path must be under the agent home directory",
-            ));
-        }
-        let preview =
-            tokio::task::spawn_blocking(move || crate::chats::load_preview(&canonical, backend))
-                .await
-                .map_err(|err| Status::internal(format!("chat preview task failed: {err}")))?;
+        let home = self
+            .transcript_home()
+            .ok_or_else(|| Status::internal("agent home directory unavailable"))?;
+        let preview = tokio::task::spawn_blocking(move || {
+            let canonical = path.canonicalize().map_err(|err| {
+                Box::new(Status::not_found(format!(
+                    "transcript {}: {err}",
+                    path.display()
+                )))
+            })?;
+            let home = home
+                .canonicalize()
+                .map_err(|err| Box::new(Status::internal(format!("resolve agent home: {err}"))))?;
+            if !canonical.starts_with(&home) {
+                return Err(Box::new(Status::permission_denied(
+                    "transcript path must be under the agent home directory",
+                )));
+            }
+            Ok(crate::chats::load_preview(&canonical, backend))
+        })
+        .await
+        .map_err(|err| Status::internal(format!("chat preview task failed: {err}")))?
+        .map_err(|err| *err)?;
         Ok(Response::new(ChatPreviewResponse {
             messages: preview
                 .messages
@@ -2462,11 +2542,7 @@ impl GitTermAgent for GitTermAgentService {
             .into_iter()
             .map(proto_claude_chat)
             .collect::<Vec<_>>();
-        let closed_session_uids = self
-            .local
-            .as_ref()
-            .map(|(host, _)| host.closed_session_uids())
-            .unwrap_or_default();
+        let closed_session_uids = self.closed_chat_sessions();
         // Shutdown may still be reaping the process after registry removal.
         let chats = chats
             .into_iter()
@@ -2590,9 +2666,27 @@ impl GitTermAgent for GitTermAgentService {
     ) -> Result<Response<ClaudeChatHistoryResponse>, Status> {
         let session_id = request.into_inner().session_id;
         validate_claude_session_id(&session_id)?;
-        let timeline_json = tokio::task::spawn_blocking(move || claude_history_json(&session_id))
-            .await
-            .map_err(|err| Status::internal(format!("chat history task failed: {err}")))??;
+        let home = self
+            .transcript_home()
+            .ok_or_else(|| Status::internal("agent home directory unavailable"))?;
+        #[cfg(target_os = "macos")]
+        let source = self
+            .task_host()
+            .and_then(|host| host.find_source())
+            .map(|(source, _)| source);
+        #[cfg(not(target_os = "macos"))]
+        let source: Option<Arc<gitterm_core::find::publication::Publication>> = None;
+        let timeline_json = tokio::task::spawn_blocking(move || {
+            let indexed = source.and_then(|source| {
+                source
+                    .snapshot()
+                    .by_id(&format!("claude:{session_id}"))
+                    .map(|entry| entry.path.clone())
+            });
+            claude_history_json(&session_id, &home, indexed)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("chat history task failed: {err}")))??;
         Ok(Response::new(ClaudeChatHistoryResponse { timeline_json }))
     }
 }
@@ -2600,10 +2694,19 @@ impl GitTermAgent for GitTermAgentService {
 /// A Claude session's timeline as JSON, read from its transcript on this
 /// machine. Blocking.
 #[allow(clippy::result_large_err)]
-fn claude_history_json(session_id: &str) -> Result<String, Status> {
-    let path = crate::chats::claude_session_path(session_id).ok_or_else(|| {
-        Status::not_found(format!("no transcript for Claude session {session_id}"))
-    })?;
+fn claude_history_json(
+    session_id: &str,
+    home: &Path,
+    indexed: Option<PathBuf>,
+) -> Result<String, Status> {
+    let path = indexed
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            crate::chats::claude_session_path_under(&home.join(".claude/projects"), session_id)
+        })
+        .ok_or_else(|| {
+            Status::not_found(format!("no transcript for Claude session {session_id}"))
+        })?;
     let entries = crate::harness::transcript::load_claude_history(&path).map_err(|err| {
         Status::internal(format!(
             "could not read transcript {}: {err}",
@@ -3063,22 +3166,6 @@ fn proto_claude_chat(info: ChatInfo) -> ClaudeChatInfo {
         workspace: info.workspace,
         session_uid: info.session_uid,
     }
-}
-
-// Keep tonic's required error type at the RPC boundary.
-#[allow(clippy::result_large_err)]
-pub(super) async fn list_chats_under(home: PathBuf) -> Result<Response<ListChatsResponse>, Status> {
-    let entries = tokio::task::spawn_blocking(move || {
-        gitterm_core::find::shared_local_index(&home)
-            .refresh()
-            .map(|snapshot| snapshot.entries.as_ref().clone())
-            .map_err(|error| format!("Refresh local chat index under {}: {error}", home.display()))
-    })
-    .await
-    .map_err(|err| Status::internal(format!("chat index task failed: {err}")))?
-    .map_err(Status::internal)?;
-    let chats = entries.into_iter().map(chat_entry_to_proto).collect();
-    Ok(Response::new(ListChatsResponse { chats }))
 }
 
 pub(super) fn chat_entry_to_proto(entry: crate::chats::ChatIndexEntry) -> ChatEntry {
@@ -4355,30 +4442,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_chats_returns_status_for_failed_or_stopped_index_instead_of_empty_success() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        std::fs::create_dir_all(home.join(".claude")).unwrap();
-        let projects = home.join(".claude/projects");
-        std::fs::write(&projects, "not a directory").unwrap();
-        let status = list_chats_under(home.clone()).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::Internal);
-        assert!(status.message().contains("Refresh local chat index under"));
-        assert!(status.message().contains(projects.to_str().unwrap()));
-        std::fs::remove_file(&projects).unwrap();
-        std::fs::create_dir(&projects).unwrap();
-        assert!(list_chats_under(home.clone())
+    async fn list_chats_retired_update_required() {
+        let service = GitTermAgentService::new("Fixture".into());
+        let status = service
+            .list_chats(Request::new(ListChatsRequest {}))
             .await
-            .unwrap()
-            .into_inner()
-            .chats
-            .is_empty());
-        gitterm_core::find::shared_local_index(&home)
-            .stop()
-            .unwrap();
-        let status = list_chats_under(home).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::Internal);
-        assert!(status.message().contains("owner stopped"));
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "Update GitTerm to search this host's chats"
+        );
+        assert_eq!(status.details(), b"update_required");
     }
 
     #[tokio::test]
@@ -5140,6 +5215,11 @@ mod tests {
             stage4: None,
             #[cfg(target_os = "macos")]
             ranking: None,
+            #[cfg(target_os = "macos")]
+            find_tails: Arc::default(),
+            usage_reports: Arc::default(),
+            #[cfg(all(test, target_os = "macos"))]
+            transcript_fixture_home: None,
             task_status: Arc::default(),
             preview_session: None,
             desktop: None,

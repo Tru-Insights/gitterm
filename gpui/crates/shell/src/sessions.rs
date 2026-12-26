@@ -523,6 +523,7 @@ impl crate::Shell {
             .update(cx, |dock, cx| dock.remove_panel(pane, window, cx));
         crate::save_layout(state, cx);
         let workspace = state.workspace.id;
+        self.cancel_strip_title_wait(id);
         match requested.task_id.clone() {
             // Iced's `close_task_tab` lands on a sibling task tab, else on
             // the task rail with the task selected.
@@ -1313,116 +1314,13 @@ impl crate::Shell {
         cx.notify();
     }
 
-    fn load_iced_strip_titles(&self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
-        if self.owner.read(cx).iced_catalog().is_none() {
-            return;
-        }
-        let facts_source = crate::workspace_config::ChatFactsSource::resolve(cx);
-        let mut bindings = vec![];
-        let mut conversations = vec![];
-        for state in &self.workspaces {
-            let Some(saved) = self.owner.read(cx).iced_workspace(state.workspace.id) else {
-                continue;
-            };
-            if saved.is_legacy_remote()
-                || matches!(
-                    saved.location,
-                    Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. })
-                )
-            {
-                continue;
-            }
-            conversations.extend(saved.chats.iter().cloned());
-            for (session, tab) in self
-                .owner
-                .read(cx)
-                .iced_sessions(state.workspace.id)
-                .iter()
-                .zip(&saved.tabs)
-            {
-                if tab.tab_kind.as_deref() != Some("agent") {
-                    continue;
-                }
-                let Some(conversation) = &tab.chat_session_id else {
-                    continue;
-                };
-                conversations.push(conversation.clone());
-                let Some(current) = state.sessions.iter().find(|s| s.id == session.id) else {
-                    continue;
-                };
-                if let Some(pane) = state.panes.get(&crate::session_pane_id(session.id)) {
-                    bindings.push((
-                        state.workspace.id,
-                        session.id,
-                        pane.clone(),
-                        current.title.clone(),
-                        conversation.clone(),
-                    ));
-                }
-            }
-        }
-        if bindings.is_empty() {
-            return;
-        }
-        // Headless tests only use explicitly supplied synthetic transcript homes.
-        #[cfg(test)]
-        let home: Option<std::path::PathBuf> = None;
-        #[cfg(not(test))]
-        let home = dirs::home_dir();
-        cx.spawn_in(window, async move |shell, cx| {
-            let titles = cx
-                .background_executor()
-                .spawn(async move {
-                    read_iced_strip_titles(&facts_source, home.as_deref(), &conversations)
-                })
-                .await;
-            _ = shell.update_in(cx, |shell, _, cx| {
-                for (workspace, id, pane, previous, conversation) in bindings {
-                    let Some(title) = titles.get(&conversation) else {
-                        continue;
-                    };
-                    let Some(state) = shell
-                        .workspaces
-                        .iter_mut()
-                        .find(|s| s.workspace.id == workspace)
-                    else {
-                        continue;
-                    };
-                    // A closed/replaced pane or newer title must not receive stale work.
-                    if state.panes.get(&crate::session_pane_id(id)) != Some(&pane) {
-                        continue;
-                    }
-                    let current = match &pane.read(cx).content {
-                        crate::pane::PaneContent::PreviewChat(chat) => {
-                            chat.read(cx).chat_session_id()
-                        }
-                        _ => pane.read(cx).chat_session_id.clone(),
-                    };
-                    if let Some(session) = state.sessions.iter_mut().find(|s| s.id == id)
-                        && current.as_deref() == Some(&conversation)
-                        && session.title == previous
-                    {
-                        session.title = title.clone();
-                        pane.update(cx, |pane, cx| {
-                            pane.title = title.clone();
-                            pane.notification_chat_title = Some(title.clone());
-                            cx.notify();
-                        });
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub(crate) fn load_active_iced_history(
         &mut self,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
         // Labels belong to every open tab, independently of history availability.
-        self.load_iced_strip_titles(window, cx);
+        self.refresh_strip_titles(false, window, cx);
         if self.live_chat_enabled(cx) {
             // Iced restores every open agent tab. Register background panes too,
             // so delivery can reach them before they are ever selected. Resume
@@ -1525,41 +1423,53 @@ impl crate::Shell {
             .map(|p| p.provider())
             .unwrap_or_else(|| std::path::PathBuf::from("/unavailable"));
         let shutdown = self.owner.read(cx).chat_shutdown.clone();
-        // Headless tests must never inspect the user's harness directories.
-        #[cfg(test)]
-        let projects: Option<std::path::PathBuf> = None;
-        #[cfg(not(test))]
-        let projects = dirs::home_dir().map(|home| home.join(".claude/projects"));
+        let backend = cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .and_then(crate::stage4_live::Stage4Live::agent_session)
+            .map(|session| session.stage7_backend(None));
+        let executor = self.owner.read(cx).repo_executor();
         let history_id = conversation.clone();
         cx.spawn_in(window, async move |shell, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    saved.map(Ok).unwrap_or_else(|| {
-                        let projects =
-                            projects.ok_or_else(|| "transcript source unavailable".to_string())?;
-                        let delegations = card_source
+            let result =
+                if let Some(saved) = saved {
+                    Ok(saved)
+                } else if let (Some(backend), Some(executor)) = (backend, executor) {
+                    let id = conversation.clone();
+                    let mut job = crate::find_sidebar::agent::Job(
+                        executor.spawn(async move { backend.claude_chat_history(id).await }),
+                    );
+                    match (&mut job.0).await {
+                        Ok(Ok(Some(timeline))) => {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let delegations = card_source
                             .and_then(|(catalog, tasks, tab)| {
                                 match crate::data::RosterFacts::read(&catalog, &tasks) {
                                     Ok(facts) => Some(chat_delegation_times(&facts, &tab)),
                                     Err(error) => {
-                                        // The chat still opens; its cards go at the end.
                                         eprintln!("read Iced delegations for history: {error:#}");
                                         None
                                     }
                                 }
                             })
                             .unwrap_or_default();
-                        read_iced_history(
-                            &projects,
-                            &conversation,
-                            &tab.dir,
-                            provider,
-                            &delegations,
-                        )
-                    })
-                })
-                .await;
+                                    Ok(iced_history_from_timeline(
+                                        timeline,
+                                        &conversation,
+                                        &tab.dir,
+                                        provider,
+                                        &delegations,
+                                    ))
+                                })
+                                .await
+                        }
+                        Ok(Ok(None)) => Err("Transcript not found".into()),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("Agent chat history request ended".into()),
+                    }
+                } else {
+                    Err("Agent chat history unavailable".into())
+                };
             _ = shell.update_in(cx, |shell, window, cx| {
                 let Some(state) = shell
                     .workspaces
@@ -1635,6 +1545,7 @@ fn chat_delegation_times(
 
 /// Use Iced's index rules (generated title, summary/first real user message),
 /// even for tabs whose history has never been opened or cannot be imported.
+#[cfg(test)]
 fn read_iced_strip_titles(
     source: &crate::workspace_config::ChatFactsSource,
     home: Option<&std::path::Path>,
@@ -1692,6 +1603,7 @@ fn read_iced_strip_titles(
     titles
 }
 
+#[cfg(test)]
 fn read_iced_history(
     projects: &std::path::Path,
     conversation: &str,
@@ -1699,6 +1611,39 @@ fn read_iced_history(
     provider: std::path::PathBuf,
     delegations: &[(String, String)],
 ) -> Result<crate::chat::SavedChat, String> {
+    if conversation.is_empty()
+        || !conversation
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Invalid conversation identity".into());
+    }
+    let entries =
+        std::fs::read_dir(projects).map_err(|e| format!("Read transcript projects: {e}"))?;
+    let path = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path().join(format!("{conversation}.jsonl")))
+        .find(|p| p.is_file())
+        .ok_or_else(|| "Transcript not found".to_string())?;
+    let source = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Read transcript {}: {e}", path.display()))?;
+    let timeline = gitterm_core::chat::history::parse_claude_transcript_timed(&source);
+    Ok(iced_history_from_timeline(
+        timeline,
+        conversation,
+        cwd,
+        provider,
+        delegations,
+    ))
+}
+
+fn iced_history_from_timeline(
+    timeline: Vec<gitterm_core::harness::transcript::TimedEntry>,
+    conversation: &str,
+    cwd: &str,
+    provider: std::path::PathBuf,
+    delegations: &[(String, String)],
+) -> crate::chat::SavedChat {
     use gitterm_core::harness::transcript::TranscriptEntry;
     use gitterm_gpui_chat::events::{Entry, Record};
     // Reuse the core RFC3339 conversion so this importer follows history_timeline.
@@ -1727,25 +1672,8 @@ fn read_iced_history(
                 _ => None,
             })
     };
-    if conversation.is_empty()
-        || !conversation
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err("Invalid conversation identity".into());
-    }
-    let entries =
-        std::fs::read_dir(projects).map_err(|e| format!("Read transcript projects: {e}"))?;
-    let path = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path().join(format!("{conversation}.jsonl")))
-        .find(|p| p.is_file())
-        .ok_or_else(|| "Transcript not found".to_string())?;
-    let source = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Read transcript {}: {e}", path.display()))?;
     let mut records = Vec::new();
     let mut last_activity_ms = None;
-    let timeline = gitterm_core::chat::history::parse_claude_transcript_timed(&source);
     // Iced's history_timeline rule: each card goes back where it was requested;
     // a card with no place stays out here and lands at the end.
     let mut anchors = gitterm_core::chat::history::history_anchor_positions(&timeline, delegations)
@@ -1807,13 +1735,13 @@ fn read_iced_history(
     }
     // A transcript with no usable entry is an empty chat, as in Iced.
     records.extend(anchors.map(|(_, id)| anchor(id)));
-    Ok(crate::chat::SavedChat {
+    crate::chat::SavedChat {
         uid: format!("iced-{conversation}"),
         cwd: cwd.into(),
         provider,
         session_id: Some(conversation.into()),
         records,
-    })
+    }
 }
 
 impl crate::Shell {
@@ -3531,7 +3459,6 @@ impl crate::Shell {
         cx: &mut gpui::Context<Self>,
     ) {
         self.chat_backfill_running = false;
-        let changed = result.as_ref().is_ok_and(|report| report.scanned > 0);
         let note = match result {
             Ok(report) => report.summary(),
             Err(error) => format!("Indexing failed: {error}"),
@@ -3541,36 +3468,6 @@ impl crate::Shell {
             owner.error = Some(note);
             cx.notify();
         });
-        if changed {
-            self.find_state.borrow_mut().invalidate_local_index();
-            let active_sidebar = self.active_workspace(cx).and_then(|id| {
-                let regions = &self.workspace(id).store.regions;
-                (!regions.sidebar_collapsed).then_some((id, regions.sidebar_mode))
-            });
-            if matches!(active_sidebar, Some((_, crate::SidebarMode::Find))) {
-                self.reduce_find(
-                    gitterm_core::find::state::Intent::LoadIndex {
-                        machine: None,
-                        now: std::time::Instant::now(),
-                        force: true,
-                    },
-                    window,
-                    cx,
-                );
-            } else {
-                self.work_state.borrow_mut().reduce(
-                    gitterm_core::work::state::Intent::IndexChanged {
-                        visible: None,
-                        wall_time: std::time::SystemTime::now(),
-                    },
-                );
-                if let Some((id, crate::SidebarMode::Work)) = active_sidebar
-                    && let Some(sidebar) = self.work_sidebars.get(&id)
-                {
-                    sidebar.update(cx, |sidebar, cx| sidebar.load(true, cx));
-                }
-            }
-        }
         self.refresh_find(window, cx);
         cx.notify();
     }

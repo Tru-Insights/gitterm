@@ -6,6 +6,21 @@ use gitterm_core::{
 use gpui::{TestAppContext, VisualTestContext};
 use std::time::{Duration, Instant, SystemTime};
 
+fn load_preview_data(path: &std::path::Path, backend: ChatBackend) -> Result<PreviewData, String> {
+    let _file = std::fs::File::open(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    let mut data = PreviewData::from(gitterm_core::find::load_preview(path, backend));
+    if backend == ChatBackend::Claude {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+        let events = gitterm_core::chat::history::parse_claude_transcript(&text)
+            .into_iter()
+            .map(gitterm_core::chat::state::AgentEvent::from)
+            .collect::<Vec<_>>();
+        data.summary = Summary::from_digest(digest::digest(&events));
+    }
+    Ok(data)
+}
+
 fn chat(id: &str, repo: &str, backend: ChatBackend) -> ChatIndexEntry {
     ChatIndexEntry {
         id: id.into(),
@@ -786,6 +801,10 @@ fn find_inner_scopes_load_remote_indexes_and_remote_workspace_previews(cx: &mut 
             .find_state
             .borrow_mut()
             .reduce(Intent::SetFilter(filter));
+        shell
+            .find_state
+            .borrow_mut()
+            .set_agent_match_counts(Some("mini".into()), Some((1, 1)));
         let hints = widen_suggestions(&shell.find_state.borrow(), &shell.find_facts(cx));
         assert_eq!(hints.len(), 1);
         assert_eq!(
@@ -1471,6 +1490,8 @@ fn n14_relevant_guard_and_n14a_widen_clicks_preserve_filters(cx: &mut TestAppCon
         workspace_root: Some("/work".into()),
         ..Filter::default()
     }));
+    state.set_agent_match_counts(None, Some((1, 2)));
+    state.set_agent_match_counts(Some("remote".into()), Some((1, 1)));
     let suggestions = widen_suggestions(&state, &facts);
     assert_eq!(
         suggestions
@@ -1737,13 +1758,6 @@ fn summary_reads_whole_claude_transcript_and_excludes_failed_edits() {
 
 #[test]
 fn n14_confidence_choice_and_source_guard_match_iced() {
-    let answer = |confidence, choice| serde_json::json!({"answers":{"relevant":{"type":"choice","choice":choice,"confidence":confidence,"probabilities":{"c0":0.1,"c1":0.8,"none":0.1}}}});
-    assert_eq!(
-        ranked_probabilities(&answer(0.9, "c1"), 2).unwrap(),
-        (vec![0.1, 0.8], 0.9, false)
-    );
-    assert!(ranked_probabilities(&answer(0.9, "c7"), 2).is_err());
-    assert!(ranked_probabilities(&answer(0.9, "c1"), 1).is_err());
     let (mut state, _) = fixture();
     let old = rank_key(&state).unwrap();
     let mut filter = state.filter().clone();
@@ -1861,43 +1875,38 @@ fn n13_non_targets_are_disabled_and_remote_changed_files_are_text(cx: &mut TestA
     assert!(cx.debug_bounds("find-summary-file-0").is_none());
 }
 
-#[test]
-fn n14_fake_transport_uses_iced_contract_and_confidence_fallback() {
-    use gpui::http_client::{FakeHttpClient, Inner, Response};
-    for (confidence, choice, expected) in
-        [(0.9, "c1", true), (0.2, "c1", false), (0.9, "none", false)]
-    {
-        let client = FakeHttpClient::create(move |request| async move {
-            assert_eq!(
-                request.uri().to_string(),
-                "https://api.typesafe.ai/v1/systemone"
-            );
-            assert_eq!(request.method(), "POST");
-            assert!(request.headers()["Authorization"].is_sensitive());
-            let Inner::Bytes(body) = request.into_body().0 else {
-                panic!("request bytes");
-            };
-            let value: serde_json::Value = serde_json::from_slice(&body.into_inner()).unwrap();
-            assert_eq!(value["model"], "jev-latest");
-            assert_eq!(value["questions"]["relevant"]["type"], "choice");
-            assert_eq!(
-                value["questions"]["relevant"]["criteria"]["none"],
-                "None of these conversations is about the current work"
-            );
-            Ok(Response::builder().status(200).body(serde_json::json!({"answers":{"relevant":{"type":"choice","confidence":confidence,"choice":choice,"probabilities":{"c0":0.1,"c1":0.8,"none":0.1}}}}).to_string().into()).unwrap())
+#[gpui::test]
+fn find_ranking_off_shown(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    cx.update(gpui_component::init);
+    let (state, facts) = fixture();
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            FindSidebar::new(
+                Rc::new(RefCell::new(state)),
+                "tab".into(),
+                facts,
+                window,
+                cx,
+            )
         });
-        let result = gpui::block_on(rank_chats(
-            client,
-            "fixture-key".into(),
-            Filter::default(),
-            vec![
-                chat("first", "/fixture", ChatBackend::Claude),
-                chat("second", "/fixture", ChatBackend::Codex),
-            ],
-        ))
-        .unwrap();
-        assert_eq!(result, (vec!["second".into(), "first".into()], expected));
-    }
+        gpui_component::Root::new(view, window, cx)
+    });
+    cx.update(|_, cx| {
+        cx.set_global(LocalRanking(pb::FindRankingState {
+            present: false,
+            state: "key_missing".into(),
+        }))
+    });
+    let view = root.read_with(cx, |root, _| {
+        root.view().clone().downcast::<FindSidebar>().unwrap()
+    });
+    assert_eq!(
+        view.read_with(cx, |view, _| view.ranking_status),
+        Some("Ranking off: add the ranking key in Settings")
+    );
+    draw_host(cx);
+    assert!(cx.debug_bounds("find-ranking-status").is_some());
 }
 
 #[gpui::test]
@@ -2700,10 +2709,7 @@ pub(crate) fn install_running_remote_chat(
         Some(remote.into()),
         vec![chat(&id.id, &running.cwd, ChatBackend::Claude)],
     );
-    shell
-        .overview_reads
-        .remote
-        .insert(remote.into(), vec![running]);
+    shell.install_running_find_fixture(remote, running);
     id
 }
 
@@ -2718,4 +2724,198 @@ pub(crate) fn shell_preview_actions(
         controls.into_iter().map(|c| (c.label, c.outcome)).collect(),
         note,
     )
+}
+
+// Projection tests use disposable transcript data and the existing remote
+// client fake. Tests that install a typed agent fixture exercise the RPC path.
+pub(super) fn uses_find_fixture(cx: &gpui::App) -> bool {
+    cx.try_global::<crate::repo_client::FixtureScope>()
+        .is_none()
+        && cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .and_then(crate::stage4_live::Stage4Live::agent_session)
+            .is_none()
+}
+
+pub(super) fn fixture_mirror_host<'a>(
+    reads: &OverviewReads,
+    id: &ChatRef,
+    catalog: &'a [gitterm_core::remote::client::AgentWorkspace],
+) -> Option<&'a gitterm_core::remote::client::AgentWorkspace> {
+    let chat = reads
+        .remote_fixture
+        .get(id.remote_id.as_deref()?)?
+        .iter()
+        .find(|chat| chat.claude_session_id == id.id || chat.chat_id == id.id)?;
+    let mut matches = catalog.iter().filter(|host| host.name == chat.workspace);
+    let host = matches.next()?;
+    matches.next().is_none().then_some(host)
+}
+
+pub(super) fn fixture_remote_chats(reads: &OverviewReads) -> impl Iterator<Item = ChatRef> + '_ {
+    reads.remote_fixture.iter().flat_map(|(remote, chats)| {
+        chats
+            .iter()
+            .filter(|chat| !chat.claude_session_id.is_empty())
+            .map(|chat| ChatRef::new(Some(remote), &chat.claude_session_id))
+    })
+}
+
+impl crate::Shell {
+    pub(super) fn load_find_fixture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !uses_find_fixture(cx) {
+            return;
+        }
+        let machines = self
+            .find_home
+            .is_some()
+            .then_some(None)
+            .into_iter()
+            .chain(
+                self.configured_remotes()
+                    .iter()
+                    .map(|remote| Some(remote.id.clone())),
+            )
+            .collect::<Vec<_>>();
+        for machine in machines {
+            self.reduce_find(
+                Intent::LoadIndex {
+                    machine,
+                    now: Instant::now(),
+                    force: false,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn query_find_fixture(
+        &mut self,
+        stamp: gitterm_core::find::state::IndexStamp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if stamp.machine.is_some() {
+            self.load_remote_index(stamp, window, cx);
+            return;
+        }
+        let home = self.find_home.clone();
+        cx.spawn_in(window, async move |shell, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let home = home.ok_or("No fixture transcripts")?;
+                    let snapshot = gitterm_core::find::shared_local_index(&home).refresh()?;
+                    Ok(snapshot.entries.as_ref().clone())
+                })
+                .await;
+            _ = shell.update_in(cx, |shell, window, cx| {
+                shell.reduce_find(
+                    Intent::IndexFinished {
+                        stamp,
+                        result,
+                        now: Instant::now(),
+                    },
+                    window,
+                    cx,
+                )
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn preview_find_fixture(
+        &mut self,
+        stamp: gitterm_core::find::state::PreviewStamp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remote = stamp
+            .chat
+            .remote_id
+            .as_ref()
+            .and_then(|id| {
+                self.configured_remotes()
+                    .iter()
+                    .find(|remote| &remote.id == id)
+                    .map(|remote| (remote.clone(), self.remote.client.clone()))
+            })
+            .or_else(|| {
+                cx.try_global::<crate::local_agent::Access>()
+                    .and_then(|access| access.0.as_ref())
+                    .filter(|(binding, _)| {
+                        binding.agent_local && stamp.backend == ChatBackend::Codex
+                    })
+                    .map(|(binding, _)| (binding.agent.clone(), binding.client.clone()))
+            });
+        let source = stamp.clone();
+        let fixture_home = self.find_home.clone();
+        cx.spawn_in(window, async move |shell, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some((remote, client)) = remote {
+                        let tail = client.chat_preview(&remote, &source.path, source.backend)?;
+                        let mut data = PreviewData::from(tail);
+                        if source.backend == ChatBackend::Claude
+                            && let Ok(events) = client.chat_history(&remote, &source.chat.id)
+                            && !events.is_empty()
+                        {
+                            data.summary = Summary::from_digest(digest::digest(&events));
+                        }
+                        Ok(data)
+                    } else if fixture_home
+                        .as_ref()
+                        .is_some_and(|home| source.path.starts_with(home))
+                    {
+                        load_preview_data(&source.path, source.backend)
+                    } else {
+                        Err("No preview fixture for this row".into())
+                    }
+                })
+                .await;
+            _ = shell.update_in(cx, |shell, window, cx| {
+                shell.reduce_find(Intent::PreviewFinished { stamp, result }, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn install_running_find_fixture(
+        &mut self,
+        remote: &str,
+        running: gitterm_core::remote::client::RunningClaudeChat,
+    ) {
+        self.overview_reads
+            .remote_fixture
+            .insert(remote.into(), vec![running]);
+    }
+}
+
+#[gpui::test]
+fn find_hidden_sidebar_no_stream(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |_| {});
+    let endpoint = crate::local_agent::agent_under(root.path()).unwrap();
+    let mut endpoint = endpoint;
+    endpoint.endpoint = "http://127.0.0.1:9".into();
+    cx.update(|_, cx| {
+        cx.set_global(crate::repo_client::FixtureScope(
+            gitterm_core::remote::repo::Scope {
+                backend: crate::remote_client::fixture_backend(endpoint),
+                workspace_uid: "fixture".into(),
+            },
+            std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()),
+        ));
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        shell.ensure_find_views(window, cx);
+        assert_eq!(shell.find_searches.watch_count(), 0);
+        shell.open_find_sidebar(window, cx);
+        assert_eq!(shell.find_searches.watch_count(), 1);
+        shell.update_regions(|regions| regions.sidebar_collapsed = true, cx);
+        shell.ensure_find_views(window, cx);
+        assert_eq!(shell.find_searches.watch_count(), 0);
+    });
 }

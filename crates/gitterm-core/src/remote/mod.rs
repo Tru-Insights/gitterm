@@ -8,6 +8,7 @@ pub mod config;
 pub mod connect;
 #[cfg(feature = "runtime")]
 pub mod connection_snapshot;
+pub mod find;
 pub mod folders;
 #[cfg(feature = "runtime")]
 pub mod launch;

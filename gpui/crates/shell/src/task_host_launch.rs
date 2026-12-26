@@ -3,6 +3,7 @@ use super::*;
 use gitterm_core::{
     preview::service::{Access, AuthorizedTargets, Class},
     task_commands::TaskPreset,
+    task_host::RestoredStartup,
     tasks::HarnessConversationBackend,
     workers::{WorkerProvider, provider_for_command},
 };
@@ -25,6 +26,74 @@ pub(crate) struct TerminalLaunched {
     pub target: session::Target,
 }
 impl gpui::EventEmitter<TerminalLaunched> for TaskHostOwner {}
+
+fn restore_claude_terminal(
+    executor: &tokio::runtime::Handle,
+    id: String,
+    present: (gitterm_terminal::AgentTerminalSource, RestoredStartup),
+    absent: (gitterm_terminal::AgentTerminalSource, RestoredStartup),
+    cx: &mut Context<TaskHostOwner>,
+) -> gitterm_terminal::AgentTerminalSource {
+    use crate::find_sidebar::{agent, search};
+    use gitterm_core::remote::repo::Code;
+    let executor = executor.clone();
+    let id = format!("claude:{id}");
+    let (ready, mut agent_changes) = tokio::sync::watch::channel(search::backend(cx, &None).ok());
+    let subscription = cx.observe_global::<crate::local_agent::Access>(move |_, cx| {
+        ready.send_replace(search::backend(cx, &None).ok());
+    });
+    let (mut chosen, launch) = tokio::sync::oneshot::channel();
+    cx.spawn(async move |_, _| {
+        let _subscription = subscription;
+        let result = async {
+            let backend = agent_changes
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| "This Mac's agent is unavailable".to_owned())?
+                .clone()
+                .unwrap();
+            let lookup = || {
+                let (backend, id) = (backend.clone(), id.clone());
+                executor.spawn(async move { backend.find_exact(vec![id]).await })
+            };
+            let mut query = agent::Job(lookup());
+            let mut result = (&mut query.0).await.map_err(|error| error.to_string())?;
+            if result
+                .as_ref()
+                .is_err_and(|error| error.code() == Code::Unavailable)
+            {
+                let watch_backend = backend.clone();
+                let (watch, mut updates) = agent::stream(&executor, move || {
+                    agent::watch(watch_backend.clone(), agent::host_scope())
+                });
+                while let Some(update) = updates.recv().await {
+                    if update.is_ok() {
+                        query = agent::Job(lookup());
+                        result = (&mut query.0).await.map_err(|error| error.to_string())?;
+                        if !result
+                            .as_ref()
+                            .is_err_and(|error| error.code() == Code::Unavailable)
+                        {
+                            break;
+                        }
+                    }
+                }
+                drop(watch);
+            }
+            let found = result
+                .map_err(|error| error.to_string())?
+                .present_ids
+                .contains(&id);
+            Ok(if found { present } else { absent })
+        };
+        tokio::select! {
+            _ = chosen.closed() => {},
+            result = result => { let _ = chosen.send(result); },
+        }
+    })
+    .detach();
+    gitterm_terminal::AgentTerminalSource::Restoring(launch)
+}
 
 fn opens_saved_codex(command: &str) -> bool {
     provider_for_command(command) == WorkerProvider::Codex
@@ -480,11 +549,8 @@ impl TaskHostOwner {
             ..crate::sessions::fresh_target()
         };
         let settings = crate::workspace_config::load_iced_settings_from(&self.iced_config);
-        let exists = |id: &str| {
-            dirs::home_dir()
-                .is_some_and(|home| claude_transcript_exists(&home.join(".claude/projects"), id))
-        };
-        let restored = if restore {
+        let checked = std::cell::OnceCell::new();
+        let restore_with = |exists: &dyn Fn(&str) -> bool| {
             gitterm_core::task_host::restored_startup(
                 tab.startup_command.clone(),
                 tab.chat_session_id.clone(),
@@ -500,14 +566,7 @@ impl TaskHostOwner {
                 exists,
                 |command| command,
             )
-        } else {
-            gitterm_core::task_host::RestoredStartup {
-                startup_command: tab.startup_command.clone(),
-                chat_session_id: tab.chat_session_id.clone(),
-            }
         };
-        let mut command = restored.startup_command;
-        let mut chat_session_id = restored.chat_session_id;
         // The UID identifies a PTY that this desktop reserved in the agent.
         // Looking up that PTY cannot adopt a conversation in the Codex home.
         let reattach_terminal = restore
@@ -517,6 +576,37 @@ impl TaskHostOwner {
                 .as_deref()
                 .and_then(|uid| uid.strip_prefix("pty-"))
                 .is_some_and(|uid| uuid::Uuid::parse_str(uid).is_ok());
+        let restored = if restore && !reattach_terminal {
+            restore_with(&|id| {
+                let _ = checked.set(id.to_owned());
+                false
+            })
+        } else {
+            gitterm_core::task_host::RestoredStartup {
+                startup_command: tab.startup_command.clone(),
+                chat_session_id: tab.chat_session_id.clone(),
+            }
+        };
+        let preflight = checked.into_inner();
+        #[cfg(test)]
+        let (restored, preflight) =
+            if preflight.is_some() && crate::find_sidebar::search::backend(cx, &None).is_err() {
+                // Standalone terminal fixtures own synthetic homes and have no Find server.
+                let restored = restore_with(&|id| {
+                    dirs::home_dir().is_some_and(|home| {
+                        claude_transcript_exists(&home.join(".claude/projects"), id)
+                    })
+                });
+                (restored, None)
+            } else {
+                (restored, preflight)
+            };
+        let if_present = preflight.as_ref().map(|_| restore_with(&|_| true));
+        let absent_startup = restored.clone();
+        let pending_restore = if_present.is_some();
+        let restored = if_present.unwrap_or(restored);
+        let mut command = restored.startup_command;
+        let mut chat_session_id = restored.chat_session_id;
         let adoption = match (&command, agent_kind) {
             (Some(command), "codex") => prepare_saved_codex(
                 command,
@@ -582,9 +672,10 @@ impl TaskHostOwner {
                         .workspace_catalog
                         .as_ref()
                         .is_some_and(|store| store.uses_agent_catalog());
+                let workspace_uid = workspace_uid.unwrap_or_else(|| workspace.to_owned());
                 let mut source = crate::terminal_setup::managed_start(
                     launch,
-                    workspace_uid.unwrap_or_else(|| workspace.to_owned()),
+                    workspace_uid.clone(),
                     session_id.clone(),
                     agent_kind.into(),
                     reattach_terminal,
@@ -593,6 +684,32 @@ impl TaskHostOwner {
                 )?;
                 if let AgentTerminalSource::Start { launch, .. } = &mut source {
                     launch.adopt_codex_session_id = adopt_codex_session_id;
+                }
+                if let Some(id) = preflight {
+                    let absent_runtime = absent_startup.startup_command.as_deref().map(|command| {
+                        self.ordinary_runtime_command(command, &cwd, workspace, true, cx)
+                    });
+                    let absent = crate::terminal_setup::managed_start(
+                        self.live_launch_spec(&cwd, absent_runtime.as_deref(), &env)?,
+                        workspace_uid.clone(),
+                        session_id.clone(),
+                        agent_kind.into(),
+                        false,
+                        catalog_workspace,
+                        true,
+                    )?;
+                    let executor = &self.servers.as_ref().ok_or(SHUT_DOWN)?.runtime;
+                    let present_startup = RestoredStartup {
+                        startup_command: command.clone(),
+                        chat_session_id: chat_session_id.clone(),
+                    };
+                    source = restore_claude_terminal(
+                        executor.handle(),
+                        id,
+                        (source, present_startup),
+                        (absent, absent_startup),
+                        cx,
+                    );
                 }
                 source
             };
@@ -617,7 +734,25 @@ impl TaskHostOwner {
         };
         if let Some(id) = conversation {
             self.terminal_conversations
-                .insert(id, terminal.view.downgrade());
+                .insert(id.clone(), terminal.view.downgrade());
+            if pending_restore {
+                cx.subscribe(
+                    &terminal.view,
+                    move |host, view, startup: &RestoredStartup, _| {
+                        let current = startup
+                            .startup_command
+                            .as_deref()
+                            .and_then(terminal_conversation_id)
+                            .or_else(|| startup.chat_session_id.clone());
+                        if current.as_ref() != Some(&id)
+                            && host.terminal_conversations.get(&id) == Some(&view.downgrade())
+                        {
+                            host.terminal_conversations.remove(&id);
+                        }
+                    },
+                )
+                .detach();
+            }
         }
         self.host.issue_caller(&target.session_uid);
         self.terminals.insert(session_id.clone(), terminal);
@@ -627,8 +762,16 @@ impl TaskHostOwner {
             session_id,
             title: "Terminal".into(),
             cwd,
-            startup_command: command,
-            chat_session_id,
+            startup_command: if pending_restore {
+                tab.startup_command.clone()
+            } else {
+                command
+            },
+            chat_session_id: if pending_restore {
+                tab.chat_session_id.clone()
+            } else {
+                chat_session_id
+            },
             target,
         })
     }
@@ -828,6 +971,7 @@ fn saved_workspace<'a>(
 /// session again, and a worker keeps its model, effort and folders; any
 /// other launch persists its brief-free command, so a restart never
 /// re-submits the objective. A plain terminal has none.
+#[cfg(test)]
 pub(super) use gitterm_core::task_host::claude_transcript_exists;
 
 /// Iced's `preset_conversation_backend`.

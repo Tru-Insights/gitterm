@@ -250,10 +250,10 @@ pub struct Shell {
     usage_page: Entity<usage::UsagePage>,
     usage_input: usage::UsageInput,
     usage_limits_generation: u64,
-    usage_cache: gitterm_core::usage::UsageCache,
     usage_scan_task: Option<gpui::Task<()>>,
-    /// Where usage sources are read from; tests point it at a fixture.
+    #[cfg(test)]
     usage_home: Option<std::path::PathBuf>,
+    #[cfg(test)]
     usage_settings_root: Option<std::path::PathBuf>,
     run_sidebar_subscriptions: HashMap<WorkspaceId, Subscription>,
     workspaces: Vec<WorkspaceDock>,
@@ -303,6 +303,10 @@ pub struct Shell {
     settings_subscription: Option<Subscription>,
     new_work_subscription: Option<Subscription>,
     find_state: Rc<RefCell<find_sidebar::State>>,
+    strip_title_wait: Option<(gpui::Task<()>, HashMap<SessionId, String>)>,
+    #[cfg(test)]
+    strip_title_watch_active: bool,
+    find_searches: find_sidebar::search::Searches,
     visible_acp: RefCell<HashMap<gpui::EntityId, gpui::WeakEntity<chat::ChatPane>>>,
     find_views: HashMap<String, find_sidebar::FindViews>,
     find_key: RefCell<Option<find_sidebar::FactsKey>>,
@@ -855,6 +859,9 @@ impl Shell {
                         .is_some_and(|access| access.0.is_some())
                 {
                     shell.load_active_iced_history(window, cx);
+                    if shell.usage_open && shell.usage_input.error.is_some() {
+                        shell.request_usage_scan(cx);
+                    }
                 }
             },
         ));
@@ -886,10 +893,11 @@ impl Shell {
             usage_page,
             usage_input,
             usage_limits_generation: 0,
-            usage_cache: gitterm_core::usage::UsageCache::default(),
             usage_scan_task: None,
+            #[cfg(test)]
             usage_home: None,
-            usage_settings_root: cfg!(test).then(|| config_dir.to_path_buf()),
+            #[cfg(test)]
+            usage_settings_root: Some(config_dir.to_path_buf()),
             run_sidebar_subscriptions: HashMap::new(),
             workspaces,
             owner,
@@ -942,6 +950,10 @@ impl Shell {
             settings_subscription: None,
             new_work_subscription: None,
             find_state: Default::default(),
+            strip_title_wait: None,
+            #[cfg(test)]
+            strip_title_watch_active: false,
+            find_searches: Default::default(),
             visible_acp: RefCell::default(),
             find_views: HashMap::new(),
             find_key: RefCell::new(None),
@@ -980,13 +992,12 @@ impl Shell {
                     .timer(chrome_cache::AGE_INTERVAL)
                     .await;
                 if shell
-                    .update_in(cx, |shell, window, cx| {
+                    .update_in(cx, |shell, _, cx| {
                         if safe_mode::active(cx) {
                             return;
                         }
                         shell.sync_task_worktree_presence(cx);
                         shell.chrome.tick(cx);
-                        shell.poll_chats_overview(window, cx);
                         shell.poll_work_overview(cx);
                     })
                     .is_err()
@@ -3310,6 +3321,19 @@ fn adopt_view(
                 }
             });
         });
+    });
+    let startup_target = target.clone();
+    pane.update(cx, |_, cx| {
+        cx.subscribe(
+            &view,
+            move |pane, _, startup: &gitterm_core::task_host::RestoredStartup, _| {
+                if pane.session.as_ref() == Some(&startup_target) {
+                    pane.startup_command.clone_from(&startup.startup_command);
+                    pane.chat_session_id.clone_from(&startup.chat_session_id);
+                }
+            },
+        )
+        .detach();
     });
     // A new pane: its stopped placeholder holds no terminal to close.
     pane.update(cx, |pane, _| {
@@ -5957,6 +5981,7 @@ impl Shell {
             .expect("native chat action is registered");
         window.dispatch_action(action, cx);
     }
+    #[cfg(test)]
     fn usage_settings_root(&self) -> Result<std::path::PathBuf> {
         self.usage_settings_root
             .clone()
@@ -5964,51 +5989,41 @@ impl Shell {
     }
 
     fn request_usage_scan(&mut self, cx: &mut Context<Self>) {
-        if self.usage_input.scanning {
+        if !self.usage_open || self.usage_input.scanning {
             return;
         }
-        let Some(home) = self.usage_home.clone().or_else(dirs::home_dir) else {
-            self.usage_input.error = Some("Could not resolve home directory for usage scan".into());
+        let backend = find_sidebar::search::backend(cx, &None);
+        let Some(executor) = self.owner.read(cx).repo_executor() else {
+            self.usage_input.error = Some("This Mac's agent is unavailable".into());
             self.sync_usage(cx);
             return;
         };
-        let sources = gitterm_core::usage::UsageSources::under(&home);
         let window = self.usage_input.window;
-        let usage_config = self
-            .usage_settings_root()
-            .ok()
-            .and_then(|root| {
-                serde_json::from_value::<gitterm_core::usage::UsageConfig>(
-                    workspace_config::load_iced_settings_from(&root).usage,
-                )
-                .ok()
-            })
-            .unwrap_or_default();
-        let pricing = gitterm_core::usage::Pricing::with_overrides(&usage_config);
-        let mut cache = std::mem::take(&mut self.usage_cache);
         self.usage_input.scanning = true;
         self.usage_input.error = None;
         self.sync_usage(cx);
+        let job = find_sidebar::agent::Job(executor.spawn(async move {
+            backend?
+                .get_usage_report(window)
+                .await
+                .map_err(|error| error.to_string())
+        }));
         self.usage_scan_task = Some(cx.spawn(async move |shell, cx| {
-            let (report, cache) = cx
-                .background_executor()
-                .spawn(async move {
-                    let report = gitterm_core::usage::scan_usage_local(
-                        &sources, window, &pricing, &mut cache,
-                    );
-                    (report, cache)
-                })
-                .await;
+            let mut job = job;
+            let result = (&mut job.0)
+                .await
+                .unwrap_or_else(|_| Err("Agent Usage request ended".into()));
             let _ = shell.update(cx, |shell, cx| {
                 shell.usage_scan_task = None;
-                shell.usage_cache = cache;
                 shell.usage_input.scanning = false;
                 if let Some(next) = usage::follow_up_window(window, shell.usage_input.window) {
                     shell.usage_input.window = next;
                     shell.request_usage_scan(cx);
-                } else {
-                    shell.usage_input.report = Some(Box::new(report));
-                    shell.usage_input.error = None;
+                    return;
+                }
+                match result {
+                    Ok(report) => shell.usage_input.report = Some(std::sync::Arc::new(report)),
+                    Err(error) => shell.usage_input.error = Some(error),
                 }
                 shell.sync_usage(cx);
             });
@@ -6115,8 +6130,12 @@ impl Shell {
             self.refresh_usage_limits(cx);
             self.request_usage_scan(cx);
             self.focus.focus(window, cx);
-        } else if let Some(focus) = self.usage_return_focus.take() {
-            focus.focus(window, cx);
+        } else {
+            self.usage_scan_task = None;
+            self.usage_input.scanning = false;
+            if let Some(focus) = self.usage_return_focus.take() {
+                focus.focus(window, cx);
+            }
         }
         cx.notify();
     }

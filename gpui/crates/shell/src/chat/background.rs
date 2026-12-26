@@ -101,20 +101,17 @@ impl ChatPane {
 }
 
 #[derive(Default)]
-struct TitleRefresh {
-    loaded_at: Option<Instant>,
-    loading: bool,
-}
+struct TitleRefresh(Option<Instant>);
+
 impl TitleRefresh {
     fn begin(&mut self, now: Instant) -> bool {
-        if self.loading
-            || self
-                .loaded_at
-                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(30))
+        if self
+            .0
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(30))
         {
             return false;
         }
-        self.loading = true;
+        self.0 = Some(now);
         true
     }
 }
@@ -131,6 +128,16 @@ impl crate::Shell {
         self._subscriptions
             .push(cx.observe_in(&owner, window, move |shell, _, window, cx| {
                 shell.watch_turn_titles(&watched, &titles, window, cx);
+                if let Some((_, pending)) = &mut shell.strip_title_wait {
+                    pending.retain(|id, _| {
+                        shell.workspaces.iter().any(|workspace| {
+                            workspace.panes.contains_key(&crate::session_pane_id(*id))
+                        })
+                    });
+                    if pending.is_empty() {
+                        shell.strip_title_wait = None;
+                    }
+                }
             }));
         if crate::safe_mode::active(cx) {
             return;
@@ -249,16 +256,20 @@ impl crate::Shell {
                 let pane = chat.read(cx);
                 (pane.saved.uid.clone(), pane.saved.session_id.clone())
             };
-            self._subscriptions
-                .push(cx.observe_in(&chat, window, move |shell, chat, _, cx| {
+            self._subscriptions.push(cx.observe_in(
+                &chat,
+                window,
+                move |shell, chat, window, cx| {
                     let pane = chat.read(cx);
                     if (pane.saved.uid.as_str(), pane.saved.session_id.as_deref())
                         != (watched_identity.0.as_str(), watched_identity.1.as_deref())
                     {
                         watched_identity = (pane.saved.uid.clone(), pane.saved.session_id.clone());
                         shell.sync_chat_title_identity(&chat, cx);
+                        shell.refresh_strip_titles(false, window, cx);
                     }
-                }));
+                },
+            ));
             let titles = titles.clone();
             self._subscriptions.push(cx.subscribe_in(
                 &chat,
@@ -268,39 +279,35 @@ impl crate::Shell {
                     if pane.is_remote() || pane.saved.session_id.is_none() {
                         return;
                     }
-                    let untitled = shell.sync_chat_title_identity(chat, cx);
-                    if !untitled || !titles.borrow_mut().begin(Instant::now()) {
+                    shell.sync_chat_title_identity(chat, cx);
+                    if !titles.borrow_mut().begin(Instant::now()) {
                         return;
                     }
-                    #[cfg(not(test))]
-                    let home = dirs::home_dir();
-                    #[cfg(test)]
-                    let home = shell.find_home.clone();
-                    shell.refresh_turn_titles(home, titles.clone(), window, cx);
+                    shell.refresh_strip_titles(true, window, cx);
                 },
             ));
         }
     }
 
-    fn sync_chat_title_identity(&mut self, chat: &Entity<ChatPane>, cx: &mut gpui::App) -> bool {
+    fn sync_chat_title_identity(&mut self, chat: &Entity<ChatPane>, cx: &mut gpui::App) {
         let view = chat.read(cx);
         let Some((workspace_id, session_id)) = view.tab_context() else {
-            return false;
+            return;
         };
         let Some(workspace) = self
             .workspaces
             .iter_mut()
             .find(|w| w.workspace.id == workspace_id)
         else {
-            return false;
+            return;
         };
         let Some(pane) = workspace.panes.get(&crate::session_pane_id(session_id)) else {
-            return false;
+            return;
         };
         let stored = pane.read(cx);
         if !matches!(&stored.content, crate::pane::PaneContent::PreviewChat(current) if current == chat)
         {
-            return false;
+            return;
         }
         if stored.chat_session_id == view.saved.session_id
             && stored
@@ -308,7 +315,7 @@ impl crate::Shell {
                 .as_ref()
                 .is_some_and(|t| t.session_uid == view.saved.uid)
         {
-            return stored.notification_chat_title.is_none();
+            return;
         }
         let fallback = view
             .live_tab
@@ -321,95 +328,287 @@ impl crate::Shell {
             session.title = fallback.clone();
         }
         pane.update(cx, |pane, cx| {
-            pane.chat_session_id = id;
+            pane.chat_session_id.clone_from(&id);
             pane.session = Some(target);
             pane.notification_chat_title = None;
             pane.title = fallback;
             cx.notify();
         });
-        true
+        if self
+            .strip_title_wait
+            .as_ref()
+            .and_then(|(_, pending)| pending.get(&session_id))
+            .is_some_and(|pending| Some(pending) != id.as_ref())
+        {
+            self.cancel_strip_title_wait(session_id);
+        }
     }
 
-    fn refresh_turn_titles(
+    pub(crate) fn cancel_strip_title_wait(&mut self, session: crate::SessionId) {
+        if let Some((_, pending)) = &mut self.strip_title_wait {
+            pending.remove(&session);
+            if pending.is_empty() {
+                self.strip_title_wait = None;
+            }
+        }
+    }
+
+    pub(crate) fn refresh_strip_titles(
         &mut self,
-        home: Option<PathBuf>,
-        state: Rc<RefCell<TitleRefresh>>,
+        wait: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use gitterm_core::chat::types::AgentBackend;
+        let Ok(backend) = crate::find_sidebar::search::backend(cx, &None) else {
+            return;
+        };
+        let Some(executor) = self.owner.read(cx).repo_executor() else {
+            return;
+        };
         let mut bindings = Vec::new();
         for workspace in &self.workspaces {
+            let saved = self.owner.read(cx).iced_workspace(workspace.workspace.id);
+            if saved.as_ref().is_some_and(|saved| {
+                saved.is_legacy_remote()
+                    || crate::workspace_config::workspace_remote_id(saved).is_some()
+            }) {
+                continue;
+            }
+            let catalog = self.owner.read(cx).iced_catalog();
             for session in &workspace.sessions {
                 let Some(pane) = workspace.panes.get(&crate::session_pane_id(session.id)) else {
                     continue;
                 };
-                let crate::pane::PaneContent::PreviewChat(chat) = &pane.read(cx).content else {
-                    continue;
+                let model = pane.read(cx);
+                let (id, uid, config) = if let crate::pane::PaneContent::PreviewChat(chat) =
+                    &model.content
+                {
+                    let chat = chat.read(cx);
+                    if chat.is_remote() {
+                        continue;
+                    }
+                    (
+                        chat.chat_session_id(),
+                        Some(chat.saved.uid.clone()),
+                        Some(chat.config().backend()),
+                    )
+                } else {
+                    let tab = catalog
+                        .and_then(|catalog| catalog.tab_index(workspace.workspace.id, session.id))
+                        .and_then(|index| saved.as_ref()?.tabs.get(index))
+                        .filter(|tab| tab.tab_kind.as_deref() == Some("agent"));
+                    (
+                        tab.and_then(|tab| tab.chat_session_id.clone()),
+                        model
+                            .session
+                            .as_ref()
+                            .map(|target| target.session_uid.clone()),
+                        tab.and_then(|tab| {
+                            tab.agent_config.as_ref().map(|config| config.backend())
+                        }),
+                    )
                 };
-                if chat.read(cx).is_remote() {
-                    continue;
-                }
-                if let Some(id) = chat.read(cx).chat_session_id() {
-                    bindings.push((
-                        workspace.workspace.id,
-                        session.id,
-                        pane.clone(),
-                        session.title.clone(),
-                        id,
-                    ));
-                }
+                let Some(id) = id else { continue };
+                let label = match config {
+                    Some(AgentBackend::Acp(_)) => continue,
+                    Some(AgentBackend::Pi) => "pi",
+                    _ => "claude",
+                };
+                bindings.push(TitleBinding {
+                    workspace: workspace.workspace.id,
+                    session: session.id,
+                    pane: pane.downgrade(),
+                    previous: model.notification_chat_title.clone(),
+                    uid,
+                    key: format!("{label}:{id}"),
+                    conversation: id,
+                });
             }
         }
-        cx.spawn_in(window, async move |shell, cx| {
-            let titles = cx
-                .background_executor()
-                .spawn(async move {
-                    home.as_deref()
-                        .map(crate::data::read_local_chat_index)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|entry| (entry.id, entry.title))
-                        .collect::<HashMap<_, _>>()
-                })
-                .await;
-            state.borrow_mut().loading = false;
-            state.borrow_mut().loaded_at = Some(Instant::now());
-            _ = shell.update_in(cx, |shell, _, cx| {
-                for (workspace, id, pane, previous, conversation) in bindings {
-                    let Some(title) = titles.get(&conversation) else {
-                        continue;
-                    };
-                    let Some(workspace) = shell
-                        .workspaces
-                        .iter_mut()
-                        .find(|w| w.workspace.id == workspace)
-                    else {
-                        continue;
-                    };
-                    if workspace.panes.get(&crate::session_pane_id(id)) != Some(&pane) {
-                        continue;
-                    }
-                    let current = match &pane.read(cx).content {
-                        crate::pane::PaneContent::PreviewChat(chat) => {
-                            chat.read(cx).chat_session_id()
+        if bindings.is_empty() {
+            self.strip_title_wait = None;
+            return;
+        }
+        let pending = bindings
+            .iter()
+            .map(|binding| (binding.session, binding.conversation.clone()))
+            .collect();
+        #[cfg(test)]
+        if wait {
+            self.strip_title_watch_active = false;
+        }
+        let task = cx.spawn_in(window, async move |shell, cx| {
+            use crate::find_sidebar::agent;
+            let mut updates = None;
+            loop {
+                let ids: Vec<_> = bindings.iter().map(|binding| binding.key.clone()).collect();
+                let backend_for_query = backend.clone();
+                let mut lookup = agent::Job(executor.spawn(async move {
+                    let mut titles = HashMap::new();
+                    for ids in ids.chunks(agent::PAGE_SIZE as usize) {
+                        let result = backend_for_query.find_exact(ids.to_vec()).await;
+                        if let Ok(page) = result {
+                            titles.extend(page.entries.into_iter().filter_map(|row| {
+                                let chat = row.chat?;
+                                (!chat.title.trim().is_empty()).then_some((row.id, chat.title))
+                            }));
                         }
-                        _ => None,
-                    };
-                    if let Some(session) = workspace.sessions.iter_mut().find(|s| s.id == id)
-                        && current.as_deref() == Some(&conversation)
-                        && session.title == previous
-                    {
-                        session.title = title.clone();
-                        pane.update(cx, |pane, cx| {
-                            pane.title = title.clone();
-                            pane.notification_chat_title = Some(title.clone());
-                            cx.notify();
+                    }
+                    titles
+                }));
+                let Ok(titles) = (&mut lookup.0).await else {
+                    break;
+                };
+                let keep_waiting = shell
+                    .update_in(cx, |shell, window, cx| {
+                        let mut visible_changed = false;
+                        let mut title_changed = false;
+                        let active = shell.active_workspace(cx);
+                        bindings.retain(|binding| {
+                            let (missing, changed) = binding.apply(shell, &titles, cx);
+                            if changed {
+                                title_changed = true;
+                                visible_changed |= active == Some(binding.workspace);
+                                if !wait {
+                                    shell.cancel_strip_title_wait(binding.session);
+                                }
+                            }
+                            missing
                         });
+                        if visible_changed {
+                            shell.chrome.redraw_strip(cx);
+                        }
+                        if title_changed && shell.find_visible(cx) {
+                            shell.refresh_find(window, cx);
+                        }
+                        if wait && let Some((_, pending)) = &mut shell.strip_title_wait {
+                            *pending = bindings
+                                .iter()
+                                .map(|binding| (binding.session, binding.conversation.clone()))
+                                .collect();
+                        }
+                        wait && !bindings.is_empty()
+                    })
+                    .unwrap_or(false);
+                if !keep_waiting {
+                    break;
+                }
+                let (_, incoming) = updates.get_or_insert_with(|| {
+                    let backend = backend.clone();
+                    agent::stream(executor.handle(), move || {
+                        agent::watch(backend.clone(), agent::host_scope())
+                    })
+                });
+                let ids: HashSet<_> = bindings
+                    .iter()
+                    .map(|binding| binding.key.as_str())
+                    .collect();
+                let mut changed = false;
+                while let Some(event) = incoming.recv().await {
+                    #[cfg(test)]
+                    if event.is_ok() {
+                        _ = shell.update(cx, |shell, _| shell.strip_title_watch_active = true);
+                    }
+                    if let Ok(event) = event
+                        && (event.reset
+                            || event.changed_ids.iter().any(|id| ids.contains(id.as_str())))
+                    {
+                        changed = true;
+                        break;
                     }
                 }
-                cx.notify();
+                if !changed {
+                    break;
+                }
+            }
+            if wait {
+                _ = shell.update(cx, |shell, _| {
+                    shell.strip_title_wait = None;
+                    #[cfg(test)]
+                    {
+                        shell.strip_title_watch_active = false;
+                    }
+                });
+            }
+        });
+        if wait {
+            self.strip_title_wait = Some((task, pending));
+        } else {
+            task.detach();
+        }
+    }
+}
+
+struct TitleBinding {
+    workspace: crate::WorkspaceId,
+    session: crate::SessionId,
+    pane: gpui::WeakEntity<crate::pane::Pane>,
+    previous: Option<String>,
+    uid: Option<String>,
+    key: String,
+    conversation: String,
+}
+
+impl TitleBinding {
+    /// Whether this binding still needs a published title and whether it changed.
+    fn apply(
+        &self,
+        shell: &mut crate::Shell,
+        titles: &HashMap<String, String>,
+        cx: &mut Context<crate::Shell>,
+    ) -> (bool, bool) {
+        let Some(workspace) = shell
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace.id == self.workspace)
+        else {
+            return (false, false);
+        };
+        let Some(pane) = self.pane.upgrade() else {
+            return (false, false);
+        };
+        if workspace.panes.get(&crate::session_pane_id(self.session)) != Some(&pane) {
+            return (false, false);
+        }
+        let Some(session) = workspace.sessions.iter_mut().find(|s| s.id == self.session) else {
+            return (false, false);
+        };
+        let model = pane.read(cx);
+        let (current, uid) = match &model.content {
+            crate::pane::PaneContent::PreviewChat(chat) => {
+                let chat = chat.read(cx);
+                (chat.chat_session_id(), Some(chat.saved.uid.as_str()))
+            }
+            _ => (
+                model.chat_session_id.clone(),
+                model
+                    .session
+                    .as_ref()
+                    .map(|target| target.session_uid.as_str()),
+            ),
+        };
+        if current.as_deref() != Some(&self.conversation)
+            || uid != self.uid.as_deref()
+            || model.notification_chat_title != self.previous
+        {
+            return (false, false);
+        }
+        let Some(title) = titles.get(&self.key) else {
+            return (
+                model.notification_chat_title.is_none()
+                    || model.chat_session_id.as_deref() != Some(&self.conversation),
+                false,
+            );
+        };
+        if model.notification_chat_title.as_ref() != Some(title) || session.title != *title {
+            session.title = title.clone();
+            pane.update(cx, |pane, _| {
+                pane.title = title.clone();
+                pane.notification_chat_title = Some(title.clone());
             });
-        })
-        .detach();
+            return (false, true);
+        }
+        (false, false)
     }
 }

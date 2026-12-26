@@ -56,6 +56,13 @@ impl git_term_agent_server::GitTermAgent for Fixture {
         Err(Status::unimplemented("fixture predates plan limits"))
     }
 
+    async fn get_usage_report(
+        &self,
+        _: Request<GetUsageReportRequest>,
+    ) -> Result<Response<GetUsageReportResponse>, Status> {
+        Err(Status::unimplemented("fixture predates usage report"))
+    }
+
     async fn list_chat_facts(
         &self,
         _: Request<ListChatFactsRequest>,

@@ -872,6 +872,7 @@ fn f4_fresh_conversation_invalidates_previous_title(cx: &mut gpui::TestAppContex
         chat.read_with(cx, |p, _| p.chat_session_id()).as_deref(),
         Some("placeholder-turn-chat")
     );
+    assert_eq!(active(&shell, cx), chat);
     chat.update(cx, |p, cx| p.close(cx));
 }
 
@@ -1035,4 +1036,54 @@ fn start_explicit_fresh_chat(chat: &Entity<ChatPane>, cx: &mut gpui::VisualTestC
         chat.save_durable_open(cx).unwrap();
     });
     wait(cx, |cx| chat.read_with(cx, |p, _| p.durable_open_saved));
+}
+
+#[gpui::test]
+fn strip_titles_without_index(cx: &mut gpui::TestAppContext) {
+    if isolated("strip_titles_without_index") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let cwd = repo();
+    let (shell, _host, cx) = shell(cx);
+    let pane = active(&shell, cx);
+    pane.update(cx, |pane, cx| {
+        pane.saved.session_id = Some("fixture-title-lag".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // Trigger the turn-end lookup with no transcript to read. The fixture
+    // desktop has no index home, so only the agent can later supply the title.
+    shell.update_in(cx, |shell, window, cx| {
+        shell.find_home = None;
+        shell.refresh_strip_titles(true, window, cx);
+        assert!(shell.strip_title_wait.is_some());
+    });
+    wait(cx, |cx| {
+        shell.read_with(cx, |shell, _| shell.strip_title_watch_active)
+    });
+    let project = root().join("home/.claude/projects/title-lag");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("fixture-title-lag.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user", "cwd": cwd, "timestamp": chrono::Utc::now().to_rfc3339(),
+                "message": {"role": "user", "content": "Title published after the turn"},
+            })
+        ),
+    )
+    .unwrap();
+    wait(cx, |cx| {
+        shell.read_with(cx, |shell, cx| {
+            !shell.strip_title_watch_active
+                && shell.strip_title_wait.is_none()
+                && shell
+                    .active(cx)
+                    .sessions
+                    .iter()
+                    .any(|session| session.title == "Title published after the turn")
+        })
+    });
 }

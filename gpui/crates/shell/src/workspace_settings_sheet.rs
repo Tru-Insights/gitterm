@@ -204,6 +204,10 @@ pub struct WorkspaceSettingsSheet {
     focus: FocusHandle,
     key: Entity<InputState>,
     value: Entity<InputState>,
+    ranking_key: Entity<InputState>,
+    ranking_executor: Option<std::sync::Arc<tokio::runtime::Runtime>>,
+    ranking_pending: bool,
+    ranking_note: Option<&'static str>,
     rename: Option<Entity<InputState>>,
     notice: Option<String>,
     save_pending: bool,
@@ -233,6 +237,7 @@ impl WorkspaceSettingsSheet {
     pub fn new(model: SheetModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let key = cx.new(|cx| InputState::new(window, cx).placeholder("KEY"));
         let value = cx.new(|cx| InputState::new(window, cx).placeholder("VALUE"));
+        let ranking_key = cx.new(|cx| Self::ranking_input(window, cx));
         let mut subscriptions: Vec<_> = [&key, &value]
             .map(|input| {
                 cx.subscribe_in(input, window, |this, _, event, window, cx| {
@@ -275,12 +280,87 @@ impl WorkspaceSettingsSheet {
             focus,
             key,
             value,
+            ranking_key,
+            ranking_executor: None,
+            ranking_pending: false,
+            ranking_note: None,
             rename: None,
             notice: None,
             save_pending: false,
             decisions,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn ranking_input(window: &mut Window, cx: &mut Context<InputState>) -> InputState {
+        let mut input = InputState::new(window, cx).placeholder("Paste ranking key");
+        input.set_masked(true, window, cx);
+        input
+    }
+
+    fn save_ranking_key(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::find_sidebar::{LocalRanking, agent::Job, search};
+        use gitterm_core::remote::{protocol::v6 as pb, repo::Status};
+        use pb::find_set_ranking_key_request::Operation;
+        if self.ranking_pending || crate::task_host::actions_offline(cx) {
+            return;
+        }
+        let (Some(executor), Ok(backend)) = (&self.ranking_executor, search::backend(cx, &None))
+        else {
+            return;
+        };
+        let operation = if clear {
+            Operation::Clear(true)
+        } else {
+            let key = self.ranking_key.read(cx).value().to_string();
+            if key.trim().is_empty() {
+                self.ranking_note = Some("Enter the ranking key first");
+                cx.notify();
+                return;
+            }
+            Operation::Key(key)
+        };
+        // Replace the password input so its edit history cannot retain the key.
+        self.ranking_key = cx.new(|cx| Self::ranking_input(window, cx));
+        self.ranking_pending = true;
+        self.ranking_note = None;
+        let request = pb::FindSetRankingKeyRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            operation: Some(operation),
+        };
+        let mut job = Job(executor.spawn(async move {
+            let state = backend
+                .find_client()
+                .await?
+                .set_ranking_key(backend.find_request(request)?)
+                .await?
+                .into_inner();
+            Ok::<_, Box<Status>>(state)
+        }));
+        cx.spawn(async move |sheet, cx| {
+            let response = (&mut job.0).await;
+            cx.update(|cx| {
+                let note = match response {
+                    Ok(Ok(state)) => {
+                        let note = if state.present {
+                            "Ranking key saved"
+                        } else {
+                            "Ranking key removed"
+                        };
+                        cx.set_global(LocalRanking(state));
+                        note
+                    }
+                    _ => "Could not update the ranking key",
+                };
+                _ = sheet.update(cx, |sheet, cx| {
+                    sheet.ranking_pending = false;
+                    sheet.ranking_note = Some(note);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub fn model(&self) -> &SheetModel {
@@ -378,6 +458,41 @@ impl Render for WorkspaceSettingsSheet {
         let model = self.model.clone();
         let saving = self.save_pending;
         let spacer = |h: f32| div().h(px(h));
+        let ranking = self.ranking_executor.as_ref().map(|_| {
+            let disabled = self.ranking_pending
+                || crate::task_host::actions_offline(cx)
+                || crate::find_sidebar::search::backend(cx, &None).is_err();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(mono("Find ranking key for this Mac").text_color(rgb(accent)))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(Input::new(&self.ranking_key).small().disabled(disabled))
+                        .child(
+                            Button::new("save-ranking-key")
+                                .small()
+                                .label("Save key")
+                                .disabled(disabled)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_ranking_key(false, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("remove-ranking-key")
+                                .small()
+                                .label("Remove key")
+                                .disabled(disabled)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_ranking_key(true, window, cx)
+                                })),
+                        ),
+                )
+                .children(self.ranking_note.map(mono))
+        });
 
         let title = match &self.rename {
             Some(input) => div()
@@ -764,6 +879,7 @@ impl Render for WorkspaceSettingsSheet {
             .child(chrome)
             .child(spacer(16.))
             .children(crate::local_agent::lifecycle::panel(cx, true))
+            .children(ranking)
             .child(spacer(16.))
             .child(decisions)
             .child(spacer(16.))
@@ -865,10 +981,15 @@ impl crate::Shell {
         self.new_work_sheet = None;
         self.new_work_subscription = None;
         self.bar_menu = None;
+        let ranking_executor = self
+            .live_chat_enabled(cx)
+            .then(|| self.owner.read(cx).repo_executor())
+            .flatten();
         let sheet = cx.new(|cx| {
             let mut sheet = WorkspaceSettingsSheet::new(model, window, cx);
             sheet.workspace_id = Some(id);
             sheet.save_pending = self.owner.read(cx).workspace_save_pending;
+            sheet.ranking_executor = ranking_executor;
             sheet
         });
         self.settings_subscription = Some(cx.subscribe_in(
@@ -1128,4 +1249,79 @@ mod w6b_tests {
             std::fs::read(expected).unwrap()
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "exports the ranking settings sheet from the headless renderer"]
+fn render_ranking_settings_offscreen() {
+    use gpui_apple::{AppleTextSystem, metal_renderer::MetalHeadlessRenderer};
+    let Ok(path) = std::env::var("GITTERM_RANKING_SETTINGS_IMAGE") else {
+        return;
+    };
+    let text = std::sync::Arc::new(AppleTextSystem::new());
+    let assets = std::sync::Arc::new(());
+    let mut cx = gpui::HeadlessAppContext::with_platform(text, assets, || {
+        Ok(Some(Box::new(MetalHeadlessRenderer::new()?)))
+    });
+    cx.update(gpui_component::init);
+    let executor = std::sync::Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    cx.update(|cx| {
+        use gitterm_core::remote::client::{RemoteAgentBackend, RemoteAgentClientConfig};
+        cx.set_global(crate::repo_client::FixtureScope(
+            gitterm_core::remote::repo::Scope {
+                backend: RemoteAgentBackend::new(
+                    RemoteAgentClientConfig {
+                        remote_id: "fixture".into(),
+                        name: "Fixture".into(),
+                        endpoint: "http://127.0.0.1:9".into(),
+                        token_ref: String::new(),
+                    },
+                    |_| Ok("fixture".into()),
+                    env!("CARGO_PKG_VERSION"),
+                ),
+                workspace_uid: "fixture".into(),
+            },
+            executor.clone(),
+        ));
+    });
+    let window = cx
+        .open_window(gpui::size(px(760.), px(880.)), |window, cx| {
+            let sheet = cx.new(|cx| {
+                let mut sheet = WorkspaceSettingsSheet::new(
+                    SheetModel {
+                        name: "Fixture".into(),
+                        color: WorkspaceColor::Blue,
+                        profiles: None,
+                        env: vec![],
+                        guidelines_enabled: true,
+                        guidelines_workspace: true,
+                        guidelines_repo: None,
+                        chrome: false,
+                        decisions: "None".into(),
+                        decisions_choices: vec![(None, "None".into())],
+                    },
+                    window,
+                    cx,
+                );
+                sheet.ranking_executor = Some(executor);
+                sheet.ranking_key.update(cx, |input, cx| {
+                    input.set_value("fixture-key", window, cx);
+                });
+                sheet
+            });
+            cx.new(|cx| gpui_component::Root::new(sheet, window, cx))
+        })
+        .unwrap();
+    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    cx.capture_screenshot(window.into())
+        .unwrap()
+        .save(path)
+        .unwrap();
 }
