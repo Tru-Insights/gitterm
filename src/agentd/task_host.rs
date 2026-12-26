@@ -856,10 +856,10 @@ impl AgentTaskHost {
         let update_drain = owner.update_drain.clone();
         let driver = tokio::spawn(async move {
             let lock = driver_lock;
-            let mut recovery_job: Option<tokio::task::JoinHandle<_>> = None;
+            let mut recovery_job: Option<(tokio::task::JoinHandle<_>, _)> = None;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
-            let mut runs = super::task_executor::Runs::new(activity);
+            let mut runs = super::task_executor::Runs::new(activity.clone());
             let mut publishes = super::task_panel::Publishes::default();
             let mut cleanups = super::task_panel::Cleanups::default();
             #[cfg(target_os = "macos")]
@@ -886,7 +886,8 @@ impl AgentTaskHost {
                     Some((action, conversation, reply)) = action_rx.recv() => {
                         use super::protocol::v6::host_action_request::Action;
                         if let Some(Action::ReleaseWorkerFolder(request)) = action.action {
-                            if let Some(job) = recovery_job.take() {
+                            let _work = activity.begin_task_work();
+                            if let Some((job, _recovery_work)) = recovery_job.take() {
                                 recovery.finish_background(&executor, &receipt_root, &lock, job.await).await;
                             }
                             let result = recovery.release_folder(&executor, &receipt_root, &lock, request).await;
@@ -899,11 +900,11 @@ impl AgentTaskHost {
                         }
                         let mut exec = executor.lock().await;
                         match action.action {
-                            Some(Action::PublishTask(action)) => publishes.start(&exec, action, reply),
+                            Some(Action::PublishTask(action)) => publishes.start(&exec, action, reply, activity.begin_task_work()),
                             Some(Action::CleanupTaskWorktree(ref cleanup)) if publishes.busy(&cleanup.task_id) => {
                                 let _ = reply.send(Err("Wait for this task's publish to finish before cleaning up its worktree".into()));
                             }
-                            Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply),
+                            Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply, activity.begin_task_work()),
                             Some(Action::InspectTaskWorktree(action)) => match super::task_panel::inspect_worktree(&exec, &action.task_id, &action.expected_worktree) {
                                 Ok(job) => {
                                     tokio::spawn(async move { let _ = reply.send(job.await); });
@@ -927,7 +928,10 @@ impl AgentTaskHost {
                     }
                     Some(worktree_action) = worktree_rx.recv() => {
                         #[cfg(target_os = "macos")]
-                        worktree_actions.start(&*executor.lock().await, worktree_action);
+                        {
+                            let work = activity.begin_task_work();
+                            worktree_actions.start(&*executor.lock().await, worktree_action, work);
+                        }
                         #[cfg(not(target_os = "macos"))]
                         let () = worktree_action;
                     }
@@ -969,13 +973,15 @@ impl AgentTaskHost {
                         let due = recovery.take_due(Instant::now());
                         let receipts = receipt_root.clone();
                         let executor = executor.clone();
-                        recovery_job = Some(tokio::spawn(async move {
+                        let work = activity.begin_task_work();
+                        let job = tokio::spawn(async move {
                             RecoverySchedule::sweep(&executor, &receipts, due, true).await
-                        }));
+                        });
+                        recovery_job = Some((job, work));
                         continue;
                     }
-                    result = async { recovery_job.as_mut().expect("active recovery sweep").await }, if recovery_job.is_some() => {
-                        recovery_job = None;
+                    result = async { (&mut recovery_job.as_mut().expect("active recovery sweep").0).await }, if recovery_job.is_some() => {
+                        let _work = recovery_job.take();
                         recovery.finish_background(&executor, &receipt_root, &lock, result).await;
                     }
                     _ = delivery.tick(), if !preview => {
@@ -990,7 +996,7 @@ impl AgentTaskHost {
                     break;
                 }
             }
-            if let Some(job) = recovery_job {
+            if let Some((job, _work)) = recovery_job {
                 recovery
                     .finish_background(&executor, &receipt_root, &lock, job.await)
                     .await;

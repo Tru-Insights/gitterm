@@ -19,6 +19,11 @@ const ARM_FILE: &str = ".agent-update-arm.json";
 const ACK_FILE: &str = ".agent-update-arm-ack.json";
 pub(super) const TICK: Duration = Duration::from_millis(500);
 
+pub(super) fn clear_first_install(lock: &UpdateLock) -> Result<()> {
+    lock.remove(ARM_FILE)?;
+    lock.remove(ACK_FILE)
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub(super) struct Arm {
     pub(super) nonce: String,

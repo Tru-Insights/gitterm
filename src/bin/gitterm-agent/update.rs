@@ -66,7 +66,7 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
     {
         return Err("agent install and update require the default installation".into());
     }
-    let (home, source, installed) = tokio::task::spawn_blocking(|| -> Result<_> {
+    let (home, source, paths) = tokio::task::spawn_blocking(|| -> Result<_> {
         let home = account_home()?;
         if let Some(configured) = std::env::var_os("HOME") {
             if PathBuf::from(configured).canonicalize()? != home.canonicalize()? {
@@ -74,42 +74,29 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
             }
         }
         let source = std::env::current_exe()?.canonicalize()?;
-        let installed = install::installation_present(&home)?;
-        Ok((home, source, installed))
+        let root = home.join(".config/gitterm-v6-agent");
+        if !root.try_exists()? {
+            install::prepare_install_root(&home)?;
+        }
+        let paths = Paths::live()?;
+        Ok((home, source, paths))
     })
     .await??;
-    let packaged = options.package.or_else(|| {
+    let packaged = options.package.clone().or_else(|| {
         let app = source.parent()?.parent()?.parent()?;
         (app.extension()?.to_str()? == "app").then(|| app.to_owned())
     });
-    if !installed {
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let source = match packaged.as_deref() {
-                Some(package) => {
-                    let package = package::resolve_package(package, package)?;
-                    let binary = package::package_binary(&package);
-                    if binary.canonicalize()? != source {
-                        return Err("first install must run from the requested app bundle".into());
-                    }
-                    binary
-                }
-                None if legacy_install => source,
-                None => return Err("update requires --package <app>".into()),
-            };
-            install::install_first(&home, &source, packaged.as_deref())
-        })
-        .await??;
-        println!("done {AGENT_VERSION}");
+    if try_first_install(&paths, &source, packaged.as_deref(), &options).await? {
         return Ok(());
     }
     let app =
         packaged.ok_or("run the verified GPUI bundle's installer to update the existing agent")?;
-    let (app, paths) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let app = tokio::task::spawn_blocking(move || -> Result<_> {
         let app = package::resolve_package(&app, &app)?;
         if package::package_binary(&app).canonicalize()? != source {
             return Err("update must run from the requested app bundle".into());
         }
-        Ok((app, Paths::live()?))
+        Ok(app)
     })
     .await??;
     let hash = {
@@ -202,39 +189,8 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
         let Some(connection) = connection else {
             return Err("agent status channel disappeared".into());
         };
-        let activity = handshake(connection.legacy.clone(), connection.bearer.as_deref()).await?;
-        let mut request = Request::new(ListSessionsRequest::default());
-        add_headers(&mut request, connection.bearer.as_deref())?;
-        let mut client = GitTermAgentClient::new(connection.legacy);
-        let terminals = client
-            .list_sessions(request)
-            .await?
-            .into_inner()
-            .sessions
-            .into_iter()
-            .filter(|session| session.running)
-            .count();
-        let busy_chats = if running.capabilities.iter().any(|item| {
-            item == gitterm_core::harness::remote_chat::CLAUDE_CHAT_PERSISTENT_CAPABILITY
-        }) {
-            let mut chats = Request::new(ListClaudeChatsRequest::default());
-            add_headers(&mut chats, connection.bearer.as_deref())?;
-            client
-                .list_claude_chats(chats)
-                .await?
-                .into_inner()
-                .chats
-                .iter()
-                .filter(|chat| chat.state() != ClaudeChatState::Idle)
-                .count()
-        } else {
-            0
-        };
-        println!(
-            "Agent {} has {} active tasks, {} busy chats and {} terminals",
-            activity.agent_version, activity.task_activity, busy_chats, terminals
-        );
-        if (activity.task_activity != 0 || terminals != 0 || busy_chats != 0) && !options.restart {
+        let activity = read_legacy_activity(running, connection).await?;
+        if activity.busy() && !options.restart {
             println!("Agent update pending. Run the installer with --restart-agent when ready to interrupt the active work.");
             return Ok(());
         }
@@ -252,6 +208,136 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
         retire_iced(home).await?;
     }
     Ok(())
+}
+
+async fn try_first_install(
+    paths: &Paths,
+    source: &Path,
+    packaged: Option<&Path>,
+    options: &Options,
+) -> Result<bool> {
+    let root = paths.root.clone();
+    let lock =
+        tokio::task::spawn_blocking(move || UpdateLock::acquire(&root, Duration::from_secs(10)))
+            .await??;
+    if !update::needs_first_install(paths, &lock).await? {
+        return Ok(false);
+    }
+
+    let probe_paths = paths.clone();
+    let (job, both_missing) = tokio::task::spawn_blocking(move || -> Result<_> {
+        Ok((
+            update::installed_agent_job(&probe_paths)?,
+            install::missing_pair(&probe_paths)?,
+        ))
+    })
+    .await??;
+    if !both_missing && job.is_some_and(|pid| pid.is_some()) {
+        return Err("The running agent has an incomplete installation and no verified backup. Stop it before reinstalling.".into());
+    }
+    let activity = async {
+        let (running, connection) = inspect(paths).await?;
+        let running = running.ok_or("running agent version unavailable")?;
+        let connection = connection.ok_or("running agent connection unavailable")?;
+        read_legacy_activity(&running, connection).await
+    };
+    if !may_reinstall(job, options.restart, activity).await {
+        println!("Agent reinstall pending. Rerun with --restart-agent to end open agent work.");
+        return Ok(true);
+    }
+
+    let paths = paths.clone();
+    let source = source.to_owned();
+    let packaged = packaged.map(Path::to_owned);
+    let legacy = options.legacy_install;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let source = match packaged.as_deref() {
+            Some(package) => {
+                let package = package::resolve_package(package, package)?;
+                let binary = package::package_binary(&package);
+                if binary.canonicalize()? != source {
+                    return Err("first install must run from the requested app bundle".into());
+                }
+                binary
+            }
+            None if legacy => source,
+            None => return Err("update requires --package <app>".into()),
+        };
+        install::install_first(&paths, &source, packaged.as_deref(), job, &lock)
+    })
+    .await??;
+    println!("done {AGENT_VERSION}");
+    Ok(true)
+}
+
+async fn may_reinstall(
+    job: Option<Option<i32>>,
+    restart: bool,
+    activity: impl std::future::Future<Output = Result<LegacyActivity>>,
+) -> bool {
+    restart
+        || job.flatten().is_none()
+        || matches!(
+            tokio::time::timeout(Duration::from_secs(6), activity).await,
+            Ok(Ok(status)) if !status.busy()
+        )
+}
+
+#[derive(Default)]
+struct LegacyActivity {
+    tasks: u64,
+    chats: usize,
+    terminals: usize,
+}
+
+impl LegacyActivity {
+    fn busy(&self) -> bool {
+        self.tasks != 0 || self.chats != 0 || self.terminals != 0
+    }
+}
+
+async fn read_legacy_activity(
+    running: &HandshakeResponse,
+    connection: Connection,
+) -> Result<LegacyActivity> {
+    let activity = handshake(connection.legacy.clone(), connection.bearer.as_deref()).await?;
+    let mut request = Request::new(ListSessionsRequest::default());
+    add_headers(&mut request, connection.bearer.as_deref())?;
+    let mut client = GitTermAgentClient::new(connection.legacy);
+    let terminals = client
+        .list_sessions(request)
+        .await?
+        .into_inner()
+        .sessions
+        .into_iter()
+        .filter(|session| session.running)
+        .count();
+    let chats =
+        if running.capabilities.iter().any(|item| {
+            item == gitterm_core::harness::remote_chat::CLAUDE_CHAT_PERSISTENT_CAPABILITY
+        }) {
+            let mut request = Request::new(ListClaudeChatsRequest::default());
+            add_headers(&mut request, connection.bearer.as_deref())?;
+            client
+                .list_claude_chats(request)
+                .await?
+                .into_inner()
+                .chats
+                .iter()
+                .filter(|chat| chat.state() != ClaudeChatState::Idle)
+                .count()
+        } else {
+            0
+        };
+    println!(
+        "Agent {} has {} active tasks, {} busy chats and {} terminals",
+        activity.agent_version, activity.task_activity, chats, terminals
+    );
+    Ok(LegacyActivity {
+        tasks: activity.task_activity,
+        chats,
+        terminals,
+    })
 }
 
 async fn retire_iced(home: PathBuf) -> Result<()> {
@@ -452,4 +538,25 @@ pub(super) async fn rollback_installed(before_done: bool) -> Result<()> {
 async fn read_receipt(paths: &Paths) -> Result<Option<Receipt>> {
     let root = paths.root.clone();
     Ok(tokio::task::spawn_blocking(move || Receipt::read(&root)).await??)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_installation_files_do_not_bypass_a_loaded_agents_idle_gate() {
+        let loaded = Some(Some(123));
+        let terminals = || async {
+            Ok(LegacyActivity {
+                terminals: 1,
+                ..Default::default()
+            })
+        };
+        assert!(!may_reinstall(loaded, false, terminals()).await);
+        assert!(may_reinstall(loaded, true, terminals()).await);
+        assert!(!may_reinstall(loaded, false, async { Err("unreachable".into()) }).await);
+        assert!(may_reinstall(loaded, false, async { Ok(LegacyActivity::default()) }).await);
+        assert!(may_reinstall(None, false, std::future::pending()).await);
+    }
 }

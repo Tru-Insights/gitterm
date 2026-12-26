@@ -73,10 +73,7 @@ fn install_with_package(
     write_install_settings(home, package)?;
     fs::create_dir_all(executable.parent().ok_or("missing binary parent")?)?;
     fs::create_dir_all(plist_path.parent().ok_or("missing plist parent")?)?;
-    atomic_write(&executable, &binary, 0o755)?;
-
     let bytes = launchd_plist(home, &root)?;
-    atomic_write(&plist_path, &bytes, 0o600)?;
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/{AGENT_SERVICE_LABEL}");
     // A loaded job retains its old ProgramArguments until it is booted out.
@@ -94,6 +91,8 @@ fn install_with_package(
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    atomic_write(&executable, &binary, 0o755)?;
+    atomic_write(&plist_path, &bytes, 0o600)?;
     let plist_arg = plist_path.to_str().ok_or("non-UTF8 plist path")?;
     let mut attempt = 1;
     loop {
@@ -180,35 +179,45 @@ pub(super) fn write_install_settings(home: &Path, package: Option<&Path>) -> Res
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn install_first(home: &Path, source: &Path, package: Option<&Path>) -> Result<()> {
-    use gitterm::agentd::update::{paths::Paths, receipt::UpdateLock};
-    use std::{
-        os::unix::fs::{DirBuilderExt, MetadataExt},
-        time::Duration,
-    };
-
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
+pub(super) fn prepare_install_root(home: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let root = home.join(".config/gitterm-v6-agent");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&root)?;
     let metadata = fs::symlink_metadata(&root)?;
-    if !metadata.is_dir() || metadata.uid() != uid {
+    // SAFETY: getuid has no preconditions.
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::getuid() } {
         return Err("agent install requires an owned installation directory".into());
     }
     if metadata.mode() & 0o777 != 0o700 {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
     }
-    let paths = Paths::live()?;
-    let _lock = UpdateLock::acquire(&paths.root, Duration::from_secs(10))?;
-    if installation_present(home)? {
-        return Err("an existing agent must go through the update guard".into());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn install_first(
+    paths: &gitterm::agentd::update::paths::Paths,
+    source: &Path,
+    package: Option<&Path>,
+    permitted_job: Option<Option<i32>>,
+    lock: &gitterm::agentd::update::receipt::UpdateLock,
+) -> Result<()> {
+    let job = gitterm::agentd::update::installed_agent_job(paths)?;
+    if job.is_some() && job != permitted_job {
+        return Err(
+            "The agent job changed during installation. Rerun the installer to check its work."
+                .into(),
+        );
     }
-    install_with_package(home, source, uid, &SystemLaunchctl, package)?;
+    gitterm::agentd::update::reset_for_first_install(paths, lock)?;
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    install_with_package(&paths.home, source, uid, &SystemLaunchctl, package)?;
     super::desktop_install::retire_if_iced_closed(
-        home,
+        &paths.home,
         None,
         gitterm::iced_retirement::ensure_not_running,
     );
@@ -216,19 +225,13 @@ pub(super) fn install_first(home: &Path, source: &Path, package: Option<&Path>) 
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn installation_present(home: &Path) -> Result<bool> {
-    for path in [
-        home.join(".local/bin/gitterm-v6-agent"),
-        home.join("Library/LaunchAgents")
-            .join(format!("{AGENT_SERVICE_LABEL}.plist")),
-    ] {
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(false)
+pub(super) fn missing_pair(paths: &gitterm::agentd::update::paths::Paths) -> Result<bool> {
+    let missing = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    };
+    Ok(missing(&paths.binary)? && missing(&paths.plist)?)
 }
 
 #[cfg(any(test, not(target_os = "macos")))]

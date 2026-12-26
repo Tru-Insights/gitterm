@@ -202,6 +202,30 @@ impl UpdateLock {
         self.write_json(RECEIPT_FILE, receipt)
     }
 
+    pub(super) fn reset_for_first_install(&self) -> Result<()> {
+        if self.read()?.is_some_and(|receipt| {
+            matches!(
+                receipt.state,
+                UpdateState::Activating | UpdateState::Starting | UpdateState::Restoring
+            )
+        }) {
+            bail!("another agent update is unfinished");
+        }
+        // Remove the receipt last so a crash during cleanup can safely retry it.
+        super::arm::clear_first_install(self)?;
+        super::guard::clear_first_install(self)?;
+        self.remove(RECEIPT_FILE)
+    }
+
+    pub(super) fn remove(&self, name: &str) -> Result<()> {
+        let path = self.root().join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => sync_directory(self.root()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+        }
+    }
+
     pub fn write_json(&self, name: &str, value: &impl Serialize) -> Result<()> {
         state_handoff::verify_source_identity(
             self.root(),
@@ -335,5 +359,48 @@ pub(super) mod tests {
         );
         assert!(receipt.finalized);
         assert!(receipt.transition(UpdateState::Activating).is_err());
+    }
+
+    #[test]
+    fn first_install_after_rollback_clears_startup_fences_but_preserves_failed_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = UpdateLock::try_acquire(root.path()).unwrap().unwrap();
+        let mut receipt = sample();
+        receipt.finalized = true;
+        receipt.repair_only_sha256 = Some(receipt.sha256.clone());
+        let error = UpdateFailure {
+            code: "fixture".into(),
+            detail: "rolled back".into(),
+        };
+        lock.record_failure(&receipt, &error).unwrap();
+        for state in [
+            UpdateState::Activating,
+            UpdateState::Starting,
+            UpdateState::Restoring,
+        ] {
+            receipt.state = state;
+            lock.write(&receipt).unwrap();
+            assert!(lock.reset_for_first_install().is_err());
+            assert_eq!(lock.read().unwrap().unwrap().state, state);
+        }
+        receipt.state = UpdateState::RolledBack;
+        lock.write(&receipt).unwrap();
+        let guard_files = [
+            ".agent-update-arm.json",
+            ".agent-update-arm-ack.json",
+            ".agent-update-guard-attempts.json",
+        ];
+        for name in guard_files {
+            lock.write_json(name, &()).unwrap();
+        }
+        lock.reset_for_first_install().unwrap();
+        assert!(lock.read().unwrap().is_none());
+        assert!(guard_files
+            .iter()
+            .all(|name| !lock.root().join(name).exists()));
+        assert_eq!(
+            previous_failure(lock.root(), &receipt.sha256).unwrap(),
+            Some(error)
+        );
     }
 }

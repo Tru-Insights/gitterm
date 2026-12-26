@@ -23,6 +23,10 @@ use super::{
 pub(super) mod tests;
 
 const ATTEMPTS_FILE: &str = ".agent-update-guard-attempts.json";
+
+pub(super) fn clear_first_install(lock: &UpdateLock) -> Result<()> {
+    lock.remove(ATTEMPTS_FILE)
+}
 const ATTEMPT_LIMIT: u8 = 5;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const BOOTOUT_WAIT: Duration = Duration::from_secs(30);
@@ -440,6 +444,9 @@ fn mark_repair_only(paths: &Paths, receipt: &mut Receipt) {
 }
 
 fn finalize(paths: &Paths, supervisor: &impl Supervisor, snapshot: &Receipt) -> Result<()> {
+    if reacquire(paths, snapshot)?.is_none() {
+        return Ok(());
+    }
     if snapshot.state == UpdateState::Done {
         ensure_candidate(paths, supervisor, snapshot)?;
     } else {

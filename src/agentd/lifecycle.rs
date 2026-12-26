@@ -17,11 +17,17 @@ pub(super) const CAPABILITY: &str = "lifecycle_v1";
 const MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
-pub(super) struct Activity(watch::Sender<AgentActivity>);
+pub(super) struct Activity {
+    sessions: watch::Sender<AgentActivity>,
+    task_work: watch::Sender<usize>,
+}
 
 impl Default for Activity {
     fn default() -> Self {
-        Self(watch::Sender::new(AgentActivity::default()))
+        Self {
+            sessions: watch::Sender::new(AgentActivity::default()),
+            task_work: watch::Sender::new(0),
+        }
     }
 }
 
@@ -30,7 +36,7 @@ impl Activity {
         if before == after {
             return;
         }
-        self.0.send_modify(|activity| {
+        self.sessions.send_modify(|activity| {
             if let Some(count) = chat_count(activity, before) {
                 *count -= 1;
             }
@@ -41,7 +47,7 @@ impl Activity {
     }
 
     pub(super) fn pty_started(&self, worker: bool) -> PtyActivity {
-        self.0.send_modify(|activity| {
+        self.sessions.send_modify(|activity| {
             activity.terminals += 1;
             activity.workers += u64::from(worker);
         });
@@ -60,7 +66,7 @@ impl Activity {
     }
 
     fn set_count(&self, count: usize, select: impl FnOnce(&mut AgentActivity) -> &mut u64) {
-        self.0.send_if_modified(|activity| {
+        self.sessions.send_if_modified(|activity| {
             let slot = select(activity);
             let count = count as u64;
             let changed = *slot != count;
@@ -71,12 +77,36 @@ impl Activity {
 
     #[cfg(target_os = "macos")]
     pub(super) fn subscribe(&self) -> watch::Receiver<AgentActivity> {
-        self.0.subscribe()
+        self.sessions.subscribe()
+    }
+
+    pub(super) fn begin_task_work(&self) -> TaskWork {
+        self.task_work.send_if_modified(|count| {
+            *count += 1;
+            *count == 1
+        });
+        TaskWork(self.task_work.clone())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn subscribe_task_work(&self) -> watch::Receiver<usize> {
+        self.task_work.subscribe()
     }
 
     #[cfg(test)]
     pub(super) fn current(&self) -> AgentActivity {
-        *self.0.borrow()
+        *self.sessions.borrow()
+    }
+}
+
+pub(super) struct TaskWork(watch::Sender<usize>);
+
+impl Drop for TaskWork {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|count| {
+            *count -= 1;
+            *count == 0
+        });
     }
 }
 
@@ -95,7 +125,7 @@ pub(super) struct PtyActivity {
 
 impl Drop for PtyActivity {
     fn drop(&mut self) {
-        self.activity.0.send_modify(|activity| {
+        self.activity.sessions.send_modify(|activity| {
             activity.terminals -= 1;
             activity.workers -= u64::from(self.worker);
         });
@@ -360,7 +390,7 @@ fn project_update(
 }
 
 fn watch_activity(mut health: AgentHealth, activity: &Activity) -> HealthStream {
-    let mut rx = activity.0.subscribe();
+    let mut rx = activity.sessions.subscribe();
     health.activity = Some(*rx.borrow_and_update());
     let state = (rx, health.clone(), Instant::now() + MIN_INTERVAL);
     Box::pin(

@@ -95,9 +95,7 @@ pub async fn stage(
         (AGENT_VERSION.to_owned(), false)
     } else {
         let installed = agent_version(&paths.binary).await;
-        let old_plist = paths.plist.clone();
-        let plist_readable =
-            blocking(move || Ok(plist::Value::from_file(old_plist).is_ok())).await?;
+        let plist_readable = installed_plist_readable(paths).await?;
         let use_retained = installed.is_err() || !plist_readable;
         if use_retained {
             let previous = paths.clone();
@@ -167,6 +165,30 @@ pub async fn stage(
     blocking(move || {
         lock.write(&receipt)?;
         Ok(receipt)
+    })
+    .await
+}
+
+async fn installed_plist_readable(paths: &Paths) -> Result<bool> {
+    let plist = paths.plist.clone();
+    blocking(move || Ok(plist::Value::from_file(plist).is_ok())).await
+}
+
+pub async fn needs_first_install(paths: &Paths, lock: &UpdateLock) -> Result<bool> {
+    if installed_plist_readable(paths).await? && agent_version(&paths.binary).await.is_ok() {
+        return Ok(false);
+    }
+    let paths = paths.clone();
+    let root = lock.root().to_owned();
+    blocking(move || {
+        if RetainedBackup::read(&root)?.is_none()
+            || !paths.prev_binary().try_exists()?
+            || !paths.prev_plist().try_exists()?
+        {
+            return Ok(true);
+        }
+        verified_backup(&paths)?;
+        Ok(false)
     })
     .await
 }
@@ -316,29 +338,23 @@ pub(super) fn arm(
 }
 
 impl Armed {
-    pub(super) fn expire_after_drain_deadline(&self, paths: Paths) {
-        let arm = self.arm.clone();
-        let request_id = self.receipt.request_id.clone();
-        let timeout = tokio::time::Instant::from_std(self.commit_before);
-        tokio::spawn(async move {
-            tokio::time::sleep_until(timeout).await;
-            if let Err(error) = blocking(move || {
-                let lock = UpdateLock::acquire(&paths.root, LOCK_TIMEOUT)?;
-                if let Some(mut receipt) = lock.read()? {
-                    if receipt.request_id == request_id
-                        && receipt.state.can_cancel()
-                        && arm.matches(lock.root())?
-                    {
-                        expire_receipt(&lock, &mut receipt, &arm)?;
-                    }
-                }
-                Ok(())
-            })
-            .await
-            {
-                eprintln!("[agent update] expire drain arm: {error:#}");
-            }
-        });
+    #[cfg(test)]
+    pub(super) fn expired_fixture(lock: &UpdateLock, receipt: Receipt) -> Self {
+        Self {
+            arm: Arm::claim(lock).unwrap(),
+            receipt,
+            commit_before: Instant::now(),
+        }
+    }
+
+    pub(super) fn commit_deadline(&self) -> Instant {
+        self.commit_before
+    }
+
+    pub(super) fn expire(self, paths: &Paths) -> Result<()> {
+        let lock = UpdateLock::acquire(&paths.root, LOCK_TIMEOUT)?;
+        let mut receipt = self.current(&lock)?;
+        expire_receipt(&lock, &mut receipt, &self.arm)
     }
 
     pub(super) fn disarm(self, paths: &Paths) -> Result<()> {
@@ -402,9 +418,25 @@ fn expire_receipt(lock: &UpdateLock, receipt: &mut Receipt, arm: &Arm) -> Result
 
 pub fn installed_agent_running() -> Result<bool> {
     let paths = Paths::live()?;
-    Ok(Launchd::current()
-        .job(&paths.label)?
-        .is_some_and(|job| job.pid.is_some()))
+    Ok(installed_agent_job(&paths)?.is_some_and(|job| job.is_some()))
+}
+
+/// An absent job is distinct from a loaded job that has yet to spawn.
+pub fn installed_agent_job(paths: &Paths) -> Result<Option<Option<i32>>> {
+    Ok(Launchd::current().job(&paths.label)?.map(|job| job.pid))
+}
+
+pub fn reset_for_first_install(paths: &Paths, lock: &UpdateLock) -> Result<()> {
+    if lock
+        .read()?
+        .is_some_and(|receipt| receipt.state.is_end() && !receipt.finalized)
+        && Launchd::current()
+            .job(&paths.guard_label())?
+            .is_some_and(|job| job.pid.is_some())
+    {
+        bail!("the update guard is still finishing; rerun the installer when it exits");
+    }
+    lock.reset_for_first_install()
 }
 
 pub fn apply_update() -> Result<()> {
@@ -720,6 +752,30 @@ pub(super) fn wait_for_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_install_repairs_a_half_present_pair_without_a_backup() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path().to_owned(), "org.example.first-install");
+        std::fs::create_dir_all(&paths.root).unwrap();
+        std::fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
+        plist::to_file_xml(&paths.plist, &plist::Dictionary::new()).unwrap();
+        let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+        assert!(needs_first_install(&paths, &lock).await.unwrap());
+
+        std::fs::create_dir_all(paths.prev_binary().parent().unwrap()).unwrap();
+        std::fs::write(paths.prev_binary(), b"retained agent").unwrap();
+        std::fs::copy(&paths.plist, paths.prev_plist()).unwrap();
+        RetainedBackup {
+            sha256: hash_file(&paths.prev_binary()).unwrap(),
+            plist_sha256: hash_file(&paths.prev_plist()).unwrap(),
+        }
+        .write(&lock)
+        .unwrap();
+        assert!(!needs_first_install(&paths, &lock).await.unwrap());
+        std::fs::remove_file(paths.prev_plist()).unwrap();
+        assert!(needs_first_install(&paths, &lock).await.unwrap());
+    }
 
     #[tokio::test]
     async fn failed_repair_preserves_the_read_only_fence() {

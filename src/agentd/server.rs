@@ -4413,7 +4413,8 @@ pub async fn serve_at(
     if let Some(task) = update_task {
         task.abort();
     }
-    let shutdown = async {
+    let updating = update.is_some();
+    let shutdown = async move {
         reaper.abort();
         stopping.cancel();
         #[cfg(target_os = "macos")]
@@ -4429,11 +4430,11 @@ pub async fn serve_at(
         }
         let retry = task_retry.await;
         let maintained = maintenance.await;
-        terminals.shutdown_terminals(update.is_some());
+        terminals.shutdown_terminals(updating);
         let acp_drained = shutdown_chats.shutdown_acp().await;
         if let Some(tasks) = awake_service_for_shutdown.task_host() {
             #[cfg(target_os = "macos")]
-            if update.is_some() {
+            if updating {
                 tasks.require_update_drain();
             }
             tasks.shutdown().await?;
@@ -4448,22 +4449,20 @@ pub async fn serve_at(
         Ok::<(), Box<dyn Error + Send + Sync>>(())
     };
     #[cfg(target_os = "macos")]
-    if update.is_some() {
-        tokio::select! {
-            result = shutdown => result?,
-            result = &mut serving => result?,
+    if let Some(drain) = update {
+        let drained = tokio::select! {
+            result = drain.shutdown(shutdown) => result?,
+            result = &mut serving => { result?; return Err("agent listener stopped during update".into()); }
             () = &mut local_owner => unreachable!("the local owner listener never ends the agent"),
-        }
+        };
+        served?;
+        return drained.activate().await.map_err(Into::into);
     } else {
         shutdown.await?;
     }
     #[cfg(not(target_os = "macos"))]
     shutdown.await?;
     served?;
-    #[cfg(target_os = "macos")]
-    if let Some(update) = update {
-        update.activate().await?;
-    }
 
     Ok(())
 }

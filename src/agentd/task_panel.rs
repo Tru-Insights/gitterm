@@ -194,6 +194,7 @@ struct PendingCleanup {
     request: CleanupTaskWorktreeAction,
     path: PathBuf,
     reply: ActionReply,
+    _work: super::lifecycle::TaskWork,
 }
 
 #[derive(Default)]
@@ -208,6 +209,7 @@ impl Cleanups {
         exec: &mut AgentExecutor,
         request: CleanupTaskWorktreeAction,
         reply: ActionReply,
+        work: super::lifecycle::TaskWork,
     ) {
         let result = self.inspect(exec, &request);
         match result {
@@ -221,6 +223,7 @@ impl Cleanups {
                         request,
                         path,
                         reply,
+                        _work: work,
                     },
                 );
             }
@@ -377,12 +380,12 @@ type PublishEvent = Result<(Id, PublishResult), tokio::task::JoinError>;
 #[derive(Default)]
 pub(super) struct Publishes {
     jobs: JoinSet<PublishResult>,
-    pending: HashMap<Id, (String, ActionReply)>,
+    pending: HashMap<Id, (String, ActionReply, super::lifecycle::TaskWork)>,
 }
 
 impl Publishes {
     pub(super) fn busy(&self, task_id: &str) -> bool {
-        self.pending.values().any(|(id, _)| id == task_id)
+        self.pending.values().any(|(id, _, _)| id == task_id)
     }
 
     pub(super) fn start(
@@ -390,6 +393,7 @@ impl Publishes {
         exec: &AgentExecutor,
         request: PublishTaskAction,
         reply: ActionReply,
+        work: super::lifecycle::TaskWork,
     ) {
         if self.busy(&request.task_id) {
             let _ = reply.send(Ok(json!({"ok": true})));
@@ -397,7 +401,7 @@ impl Publishes {
         }
         match self.spawn(exec, request) {
             Ok((id, task_id)) => {
-                self.pending.insert(id, (task_id, reply));
+                self.pending.insert(id, (task_id, reply, work));
             }
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -502,7 +506,7 @@ impl Publishes {
 
     pub(super) fn stop_waiting(&mut self) {
         self.jobs.abort_all();
-        for (task_id, reply) in self.pending.drain().map(|(_, pending)| pending) {
+        for (_, (task_id, reply, _work)) in self.pending.drain() {
             let error = format!("Agent stopped waiting for task {task_id} to publish; check its remote branch before retrying");
             eprintln!("[agent] {error}");
             let _ = reply.send(Err(error));
@@ -518,7 +522,7 @@ impl Publishes {
             Ok((id, result)) => (id, result),
             Err(error) => (error.id(), Err(format!("Join task publish: {error}"))),
         };
-        if let Some((task_id, reply)) = self.pending.remove(&id) {
+        if let Some((task_id, reply, _work)) = self.pending.remove(&id) {
             let result = result.and_then(|found| persist_delivery(exec, &task_id, found));
             if let Err(Err(error)) = reply.send(result) {
                 eprintln!("[agent] task publish {task_id}: {error}");
