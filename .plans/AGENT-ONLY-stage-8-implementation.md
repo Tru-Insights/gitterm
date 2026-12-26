@@ -1,28 +1,15 @@
 # TRU-150 · Stage 8 implementation: content, helper processes and agent lifecycle
 
-**Implementation plan, revision 4.**
+**Implementation plan, revision 5.**
 
-Revision 2 answered the plan review: `.next` is self-checked before the
-drain, a watchdog in its own session restores `.prev`, update loops are
-blocked, terminals block an idle update, the launchctl module is bounded,
-the log URL is hardened, and Preview runs its own bundle's agent.
-
-Revision 3 answers the re-check (PROCEED WITH CHANGES):
-
-- The Stage 8 transition update gets the same self-check, watchdog and
-  rollback as later updates (§3.1, §3.4).
-- The update lock is a separate file that is never replaced. Only the
-  candidate binary, identified by its own hash, may write `done` (§3.4).
-- The watchdog deadline is measured in awake time. A candidate that never
-  ran is not recorded as failed. The plist case is specified (§3.4).
-- An explicit rollback records the package as failed (§3.4).
-- No special terminal-directory root: v6's is the workspace folder (§2.2,
-  D13).
-- The Preview compatibility spawn is limited to exactly two argument
-  vectors, and Preview never offers to start the user's agent (§3.6).
-- Containment is checked on descriptors by `(dev, ino)`, so hard links
-  inside a root are served (§2.2).
-- Five behaviour changes are added (§6).
+Revisions 2–3 established pre-drain package self-checks, failed-package
+suppression, terminal-aware idle updates, bounded client launchctl
+activation and a hardened log URL. They also kept v6's workspace folder
+as the terminal directory, limited Preview compatibility to two argument
+vectors and checked content grants on descriptors by `(dev, ino)`.
+Revision 5 incorporates the independent 12-26 review of the supervised
+update guard, including R1–R26 (§§3.1, 3.2, 3.4 and 3.5). The guard
+stays armed across the installer handoff identified in the §3.4 audit.
 
 The source of record is Stage 8 of the agent-only master plan
 (`AGENT-ONLY-master-plan.md` at `dcf7b315`), with its Principal model, Store
@@ -447,7 +434,8 @@ size limit. The legacy agent service retains its existing limit.
   every change (it is small, under 1 KB):
   `{agent_version, protocol, capabilities, root, endpoint, state, activity,
   pending_update, last_update, last_error}`.
-  - `state`: `ready`, `update_pending`, `draining`, `activating`.
+  - `state`: `ready`, `update_pending`, `draining`, `activating`,
+    `starting`, `restoring`.
   - `activity`: `{chats_busy, chats_awaiting_input, workers, runs,
     delegations_open, terminals}`, maintained as counters (§4.1).
     `terminals` counts live agent PTY sessions, bottom terminals included.
@@ -531,20 +519,24 @@ through the agent.
     `Handshake.task_activity` and its terminal count, and requires
     `--restart-agent` when work is busy or any terminal is live. Without
     it, the GPUI install completes, the agent stays as it is, and the
-    script says how to finish. With it (or when idle), activation takes
-    §3.4's **plist path**: `update` writes the receipt, `.prev` (the old
-    binary), the plist backup and the new plist as `.next` files, then
-    starts the watchdog. The watchdog runs `bootout`, which ends the old
-    agent through its existing SIGTERM shutdown, as v6's `install` does.
-    It then moves the new files in, runs `bootstrap`, and waits for
-    `done`. If `done` never arrives, it restores `.prev` and the old plist
-    and runs `bootstrap` again. The old binary has no watchdog, so the
-    transition's watchdog is the new bundle binary's `update-watchdog`. The
-    self-check has already shown that binary starts and runs commands; the
-    remaining failure, a `serve` that does not reach `done`, is the one
-    the watchdog handles. `--rollback-agent` works across the transition
-    until `done` (§3.4). The script then waits for the receipt and prints
-    its final state, as in the next bullet.
+    script says how to finish. With it (or when idle), the installer
+    installs the permanent guard from the self-checked bundle binary.
+    It stages the old and new executable and plist pair and arms the
+    guard before committing activation (§3.4). The guard remains
+    available if the installer dies before its next kick, even when
+    the agent job was already unloaded. The guard's bootout ends the old
+    agent through its existing SIGTERM shutdown. The guard starts the candidate
+    and restores the old pair if the candidate fails to reach `done`.
+    `--rollback-agent` works across the transition until `done`. The
+    script waits for the receipt and prints its final state.
+  - **`install` with an existing agent.** Today's GPUI
+    (`S/agent_lifecycle.rs`) runs its newer bundle's `install` itself.
+    The new command uses the same receipt, update lock and supervised
+    guard and arms it before activation. It refuses an unfinished receipt
+    and a failed package hash
+    unless the owner explicitly asks to retry the hash. Only the guard
+    replaces the live pair, and the install command never writes
+    `.prev` itself. First install still uses the direct path.
   - An agent with the Stage 8 update RPCs: send `RequestUpdate { when_idle }` with the
     automatic `request_id` (§2.1) and the installation recorded (§3.4), or
     `{ now }` with `--restart-agent`. The script then waits up to two
@@ -604,11 +596,16 @@ When the connection fails, GPUI classifies the failure once per attempt:
 | Not installed | No token file or no LaunchAgent plist for the pinned root | "The GitTerm agent isn't installed on this Mac. Paste this command in Terminal." | **Copy install command** (clipboard). A fresh Mac needs Terminal for this step |
 | Stopped | Plist present and valid (§3.3); `launchctl print` says not loaded, or loaded and not crash-looping; connection refused or timed out | "The agent isn't running." | **Start agent** (D1). Single-flight per endpoint and root |
 | Update failed / crash-looping | `launchctl print` says loaded, not running, with a non-zero `last exit code` and more than one run since load; or the plist is a symlink or does not match (§3.3) | "The agent keeps failing to start (update failed)." with the last exit code | **Show agent log**, **Copy rollback command**. Never **Start agent** |
-| Starting | Activation requested within the last 15 s | "Starting the agent…" | none |
+| Starting after Start agent | Activation requested within the last 15 s | "Starting the agent…" | none |
 | Authentication failure | Transport answers; token refused | "This Mac's agent token doesn't match. Run the installer to repair it." | **Copy install command** |
 | Incompatible: agent older | Protocol lower, or a required capability missing | "Update the agent to use <feature>." | **Update agent** when the update RPCs are available; otherwise **Copy install command** |
 | Incompatible: app older | Agent refuses the client floor | "Update GitTerm." | none |
-| Update pending / draining / activating | `Lifecycle.Watch.state` | "Update to <v> waits for 2 workers and 1 busy chat." | **Update now**, **Cancel** |
+| Update pending | `Lifecycle.Watch.state` | "Update to <v> waits for 2 workers and 1 busy chat." | **Update now**, **Cancel** |
+| Draining | `Lifecycle.Watch.state` | "Preparing to restart the agent…" | **Cancel**, subject to the activation boundary |
+| Activating / starting / restoring | Update receipt; health projection when connected | "Installing the agent update…", "Starting the updated agent…" or "Restoring the previous agent…", respectively | none |
+| Guard unavailable before drain | Typed update error from the serving agent or installer | "The update guard could not run. The agent update did not start." with the reason | **Show update guard log**, **Copy install command** |
+| Guard unavailable during startup | Unfinished startup and the guard was disabled after acknowledging the arm | "The update guard is unavailable. Re-enable it in Login Items to recover the agent." | **Show update guard log**, **Copy install command** |
+| Restore failed after five attempts | `failed` receipt with the restore error; the agent reports it if serving | "The previous agent could not be restored. Run the installer to repair it." with the reason | **Show update guard log**, **Copy install command** |
 | Ready | Stream connected | Version and activity in Settings | none |
 
 Reconnect while down uses backoff (1, 2, 4 … 30 s), on the shared runtime,
@@ -698,8 +695,9 @@ that is verified is the copy that will run:
    10 s timeout and a cleared environment.
 4. **Self-check** (below).
 
-A failed check is a typed `last_error`, the package hash is recorded as
-failed (below) and nothing else changes.
+A failed check is a typed `last_error` and records the package hash as
+failed (below). A failure before committing a swap writes an already
+finalized receipt so the guard leaves the existing job alone.
 
 **Self-check of `.next`, before any drain.** The agent runs
 `.next selfcheck --root <agent root> --token-file <token>` with stdin
@@ -713,225 +711,281 @@ candidate exits 0. Any other outcome (early exit, timeout, wrong version,
 refused store) fails the update with the candidate's last 4 KB of stderr.
 A candidate that exits before its main logic never reaches activation.
 
-**Failed packages are not retried automatically.** Each failure (a check,
-the self-check, a watchdog restore after the candidate ran, an explicit
-rollback) appends
-`{sha256, from, to, error, at}` to `<agent root>/.agent-update-failed.json`
-(atomic rewrite under the update lock, last 20 entries). An automatic
-request (§2.1) for a
-recorded hash returns the failed receipt with `package_failed_before`. Only
-an explicit owner request (**Retry update** in Settings, or the
-installer's `--retry-failed-package`) runs it again. Together with the
-derived `request_id`, GPUI reconnects and restarts cannot loop an update.
+**Failed packages are not retried automatically.** A verification or
+self-check failure, a restore from `starting`, and an explicit rollback
+record the package hash in `<agent root>/.agent-update-failed.json`.
+Entries are `{request_id, sha256, from, to, error, at}`, up to 20,
+atomically rewritten under the update lock, with the append keyed on
+`request_id`. An automatic request (§2.1) for a recorded hash returns
+`package_failed_before` and the earlier error. **Retry update** or the
+installer's `--retry-failed-package` starts a fresh receipt even if it
+reuses the request ID of a finalized failure or rollback. Clear
+finalization and use a fresh arm nonce to key the guard's attempt counts.
 
-**Procedure**, one durable receipt `<agent root>/.agent-update.json`
-`{request_id, kind (update | transition), from, to, package, sha256,
-candidate_file (dev, ino), plist_change, runs_at_activation, policy, state,
-attempts, deadline_secs, error}`, written atomically (temp file, fsync,
-rename) at each state change (at most ten writes per update), always
-under the update lock (below):
+**Receipt and lock.** One receipt, `<agent root>/.agent-update.json`,
+records `request_id`, kind (`update`, `transition` or `rollback`), from
+and to versions, package, package hash (`sha256`), staged executable
+identity, `prev_sha256`, `prev_plist_sha256`, `candidate_plist_sha256`,
+policy, state, deadline seconds, last error, restore origin,
+the nonce of the arm that committed `activating` or `restoring`,
+and end-state finalization. The
+per-state `guard_attempts` counter lives in a separate guard-only file
+keyed to the receipt and state. Receipts are atomically replaced under
+the update lock. The guard uses receipt hashes and states to reconcile
+files at fixed paths derived from the account home (`getpwuid_r(getuid())`).
+The guard refuses custom and Preview roots.
 
-1. `staged`: package checks, copy, `.next` checks and self-check above.
-   `candidate_file` is `.next`'s `(dev, ino)` after its hash was checked.
-   `.next` is never written again, and a rename keeps the inode, so that
-   identity names the verified bytes until activation. The checks also run
-   `.next launchd-plist --root <agent root>` (10 s, cleared environment,
-   64 KB cap), which prints the plist the candidate's `install` code would
-   write. `plist_change` is true when that differs from the installed
-   plist byte for byte, and always for the transition.
-2. `update_pending` (policy `when_idle`): keep serving. Proceed when every
-   activity counter, **terminals included**, is zero. `now` proceeds at
-   once: it is the explicit approval to end live terminals.
-3. **Restage on change.** Before draining, re-hash the package's agent
-   binary and `.next`. If the package hash changed while the update was
-   pending (a newer install landed), discard `.next`, write a new receipt
-   for the new hash and start again at `staged`. If `.next` changed, fail.
-4. `draining`: refuse new launches, chats and worker starts with
-   "Agent updating". Run the orderly shutdown Stage 5 already has (guards
-   interrupted, eight-second deadline). Workers end as
-   **Interrupted · agent restarted** (WORKER-SURVIVES-RESTART). Terminals
-   end and their panes are marked "agent restarted"
-   (TERMINALS-AGENT-RESTART). Chats reattach or resume through 1(a)'s
-   durable open. (The transition has no drain: the old agent's SIGTERM
-   shutdown under `bootout` does this work, as in v6.)
-5. `activating`: the activator (the old agent; for the transition, the
-   installer's `update` process)
-   - copies the current executable to `.prev`, **unless** the current
-     executable's SHA-256 equals the candidate's (an equal-version repair
-     of the same binary), so a good `.prev` is never replaced by a copy of
-     the binary being installed;
-   - when `plist_change`, copies the installed plist to
-     `<agent root>/.agent-update.plist.prev` and writes the candidate's
-     plist to `~/Library/LaunchAgents/<label>.plist.next` (0644, owner
-     only writable);
-   - records `runs_at_activation` from `launchctl print` (non-plist path
-     only);
-   - writes `activating`, then starts the **watchdog** (below) in its own
-     session, passing the deadline as an argument;
-   - **non-plist path:** renames `.next` over the executable and exits
-     with code 75. launchd's `KeepAlive` restarts the job on the new
-     binary.
-   - **plist path:** does not rename and does not exit. The watchdog's
-     `bootout` ends it (§ Watchdog).
-6. The new agent, at start, computes **its own identity** (below), takes
-   the update lock, and re-reads the receipt by path. If the state is
-   `activating` and its own hash equals `sha256`, it binds, opens its
-   stores, checks the store receipts and writes `done` with `last_update`
-   **before** it admits any request or runs any one-way store activation.
-   A binary that has not written `done` has committed no store change, so
-   a restore of `.prev` is always safe before `done`. After `done`,
-   one-way activations follow the existing Stage 3, 4 and 6 rules and
-   never auto-restore.
+The lock is a separate `<agent root>/.agent-update.lock` file (0600,
+created once and opened if present). It is never renamed or deleted.
+Acting on a receipt requires an exclusive flock, followed by a re-read
+by path. The guard releases the lock before waiting on launchd or another
+process. The candidate bounds its startup lock wait to 10 s. A retry
+with the same `request_id` resumes the receipt. A different request
+while one is in flight gets the active receipt, except that an existing
+installation invoked through `install` refuses an unfinished receipt.
+`CancelUpdate` is refused from `activating` on.
 
-**The update lock** is `<agent root>/.agent-update.lock`: created once
-(0600, `create_new`, or opened if present), never renamed, replaced or
-deleted. The receipt is replaced by rename at each write, so a lock on the
-receipt itself would protect a file that no longer has that name. Every
-reader that acts on the receipt takes `flock(LOCK_EX)` on the lock file,
-re-reads `.agent-update.json` by path, acts, writes, and then releases.
-Nothing is held across a network call or a wait for another process,
-except the watchdog's `bootout` on the rollback path, which is bounded by
-its 5 s timeout. The candidate waits for the lock for at most 10 s, then
-exits non-zero without serving, and launchd restarts it. The watchdog never
-blocks on the lock (below).
+**The permanent guard job.** Install `<agent label>.update-guard` in
+`~/Library/LaunchAgents` with `RunAtLoad: true` and
+`KeepAlive: {SuccessfulExit: false}`. Its constant program is
+`~/.local/bin/gitterm-v6-agent-guard update-guard`. It logs to its own
+file. A login with no unfinished receipt and no valid arm makes the
+guard exit zero without touching the agent's job. The plist stays installed
+between updates to avoid adding a background item for each update. If
+an uninstall path removes the agent job, it removes the guard as well.
 
-**Who may write `done` or act on `rolled_back`.** Only a process whose
-own executable hash equals the receipt's `sha256`. The hash is computed
-once at start, before the receipt is read, and only when a receipt is in a
-non-terminal state:
+The serving agent refreshes the separate guard executable from its own
+running image while there is no receipt from `activating` through
+`restoring`. It checks mapped executable identity first and skips the
+copy if the hash already matches. The transition uses the self-checked
+bundle executable instead. Write the guard executable to a temporary
+file, sync and rename. Bootstrap the guard if absent and verify it is loaded.
 
-1. Ask the kernel which file the process's main image is mapped from:
-   `proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, <address of the
-   executable's Mach-O header>)` returns its `vnode_info_path` with
-   `vst_dev` and `vst_ino`. That is the file actually executed, even if
-   its path has since been renamed over. `libc` has `proc_pidinfo` and
-   `vnode_info_path`, but not the `PROC_PIDREGIONPATHINFO` flavour or
-   `proc_regionwithpathinfo`. The module declares those from
-   `<sys/proc_info.h>`, and a test checks that the result equals
-   `fstat(current_exe())` for an unchanged binary.
-2. Open `current_exe()` read-only and `fstat` it. If its `(dev, ino)`
-   differs from step 1, the path was replaced after exec. The process's
-   hash is then unknown, it matches no receipt, and it exits non-zero
-   without serving. launchd restarts it on whatever is now at the path.
-3. Otherwise SHA-256 the bytes of that descriptor (the `sha2` crate,
-   already in `Cargo.lock` through other crates; slice 4 adds it as a
-   direct root dependency with no new crate). This costs about 0.2 s for
-   the agent binary, once per start, and only during an update.
+**Arming the guard.** The serving agent and installer arm before
+committing `activating`. Explicit rollback and `rollback --before-done`
+arm before committing `restoring`. A guard progressing an existing
+receipt uses the arm already recorded in it.
 
-A candidate (hash equal to `sha256`) that finds `rolled_back` exits
-without serving. A process with any other hash, such as `.prev` after a
-rollback, never writes `done` and never exits because of the receipt: it
-serves and reports `last_update: rolled_back`. If such a process finds `activating`
-while `.next` still holds `candidate_file` (the activator died before the
-rename, or before the watchdog started), it moves the receipt back to
-`update_pending` under the lock, so the update runs again from step 2.
+1. Under the update lock, reject another live activator's arm and
+   atomically write and sync `<agent root>/.agent-update-arm.json` with
+   a fresh nonce, the activator's PID and its start time, from
+   `proc_pidinfo`. A finalized receipt permits a new arm.
+2. Release the lock, kick the guard and allow up to 30 s for the
+   acknowledgement. Before each repeated kick, rewrite and sync the same
+   arm under the lock after verifying ownership. The acknowledgement
+   contains the nonce and guard PID, and is accepted only if the PID
+   matches the running guard in `launchctl print`. Failure reports
+   `guard_unavailable` before drain or a swap.
+3. Register a kqueue `NOTE_EXIT` watch for the activator, then confirm its
+   start time using `proc_pidinfo`. A missing process during registration
+   or a mismatched start time counts as exited. Write the acknowledgement
+   to the guard's own file only after this check. Stay alive and check the
+   receipt every 500 ms while waiting for the exit event or receipt change.
+   No lock is held during the wait, and the guard has no arm timeout.
+   Check for an unacknowledged arm during the `starting` wait and at
+   finalization too, so a transition rollback or a subsequent update
+   can arm while the guard is already running.
+4. On activator exit or PID mismatch, re-read the receipt under lock.
+   Resume any committed activation, restore or unfinished finalization.
+   Without committed work, clear the dead arm and exit zero. Check the
+   nonce under lock before removing an arm, including on cancellation,
+   failure or finalization. If a newer arm is present, leave it in place
+   and evaluate it before going idle. A guard crash while armed is a
+   nonzero exit and launchd restarts it to re-read the arm and receipt.
 
-**Watchdog.** Rollback must not depend on the new binary running. The
-activator starts `gitterm-v6-agent update-watchdog --receipt <path>
---deadline-secs <n>` from its own executable, with `setsid`, stdin null and
-its output appended to `agent.stderr.log`. This is the Stage 5 mechanism:
-the separate-session process survives the job's exit, `bootout` and
-`kickstart -k` (Stage 5 slice 1 measurements). For later updates this is
-the old binary's image. For the transition it is the new bundle's (§3.1).
+**Staging and drain.**
 
-- **Deadline in awake time.** The provisional `n` is 90. Slice 4 sets it to
-  at least three times the measured restart plus store-open time (slice 0). The
-  watchdog measures it with `std::time::Instant`, which on macOS reads
-  `CLOCK_UPTIME_RAW`. That clock stops while the Mac sleeps, so a laptop
-  that sleeps during `activating` resumes with its remaining time intact
-  and does not roll back a good candidate. No wall-clock deadline is
-  stored. The receipt keeps `deadline_secs` for display only. The watchdog
-  polls the receipt every 500 ms without the lock, only to see `done`
-  early.
-- **Plist path ordering.** The watchdog runs `launchctl bootout
-  gui/<uid>/<label>` first. `bootout` unloads the job and ends its process
-  (the drained old agent, or the pre-Stage-8 agent in the transition), and
-  an unloaded job is not restarted by `KeepAlive`. Only once `bootout`
-  has returned and `launchctl print` reports the service absent does the
-  watchdog rename `.next` over the executable and `<label>.plist.next`
-  over the plist, then run `launchctl bootstrap gui/<uid> <plist>`
-  (`RunAtLoad` starts the new binary). The awake-time deadline starts
-  after `bootstrap`. So no process runs from a half-replaced pair.
-- **At the deadline,** the watchdog takes the update lock
-  **non-blocking**: `flock(LOCK_EX | LOCK_NB)` every 50 ms for at most
-  5 s. If it still cannot get the lock, the holder can only be a hung
-  candidate. The watchdog reads the job's pid from `launchctl print`,
-  confirms that pid's mapped executable is `candidate_file` (step 1
-  above, on that pid), sends it `SIGKILL` (which releases its `flock`),
-  and tries for 5 s more. If that also fails, it writes the reason to
-  `agent.stderr.log` and exits without touching the files. The receipt
-  then stays `activating` past its deadline, and GPUI shows the
-  update-failed state with **Copy rollback command**.
-- **Holding the lock,** the watchdog re-reads the receipt by path.
-  - `done`: release and exit.
-  - Otherwise it rolls back, still under the lock, through the
-    `rolled_back` write:
-    - **Did the candidate run?** It did if the executable path's
-      `(dev, ino)` is still `candidate_file` and launchd started the job
-      from it. For the non-plist path, `launchctl print` `runs` is above
-      `runs_at_activation`. For the plist path, `runs` is at least 1 after
-      the watchdog's own `bootstrap`. If the candidate never ran (the
-      path was replaced, or launchd never started the job), the rollback
-      below still happens. The receipt then says
-      `rolled_back: candidate_never_ran`, and the hash is **not** recorded
-      as failed.
-    - **Non-plist path:** rename `.prev` over the executable.
-    - **Plist path:** `bootout` (bounded by 5 s), then rename `.prev`
-      over the executable and `.agent-update.plist.prev` over the plist.
-      **A rollback always restores the old plist.**
-    - If the candidate ran, record its hash as failed. Write
-      `rolled_back` with the last 4 KB of `agent.stderr.log`. Release the
-      lock.
-  - Then restart the old binary: `launchctl kickstart -k gui/<uid>/<label>`
-    on the non-plist path, or `launchctl bootstrap gui/<uid> <plist>` on
-    the plist path. These are the agent's own launchctl calls, as
-    `install` makes, not GPUI's. The old binary starts and reports
-    `last_update: rolled_back`.
-- **When the watchdog cannot restore,** it writes `failed` with the
-  reason, and the update-failed state (§3.2) tells the owner to run the
-  installer. That covers a missing `.prev`, and an equal-hash repair, where
-  `.prev` is older than the binary that failed and is restored only by an
-  explicit `rollback`.
+1. `staged` follows the package verification and self-check. Generate
+   the proposed plist with `.next launchd-plist --root <agent root>`
+   (10 s timeout, cleared environment, 64 KB output cap).
+2. `update_pending` serves normally. `when_idle` waits until every
+   activity counter is zero, including terminals. `now` explicitly
+   approves interrupting terminals.
+3. Before draining, re-hash the package binary and `.next`. If the
+   package changed, stage the new hash under a new receipt. If the
+   staged bytes changed, fail. Arm as the last step before drain, once
+   the idle gate, checks and any installer prompt are complete. A pending
+   idle update holds no arm. The activator sets a deadline of the drain
+   deadline plus a bounded margin to commit `activating`; if it expires,
+   fail the update and remove the arm under the lock.
+4. `draining` refuses new launches, chats and worker starts with
+   "Agent updating". Use Stage 5's orderly shutdown and eight-second
+   interruption deadline. Workers become **Interrupted · agent
+   restarted**, terminal panes say "agent restarted", and chats
+   reattach or resume. Wait for in-flight task publish, checkout
+   cleanup, worktree actions, recovery jobs, worker exits not yet
+   committed, and runs whose tasks panicked. The health counters
+   alone do not prove quiescence. The transition skips this drain
+   and relies on the old binary's SIGTERM shutdown.
+5. Before writing `activating`, prepare and hash-check `.next`,
+   `.prev`, `.plist.next` and `.plist.prev` inputs. Fully sync each file
+   (`F_FULLFSYNC`) and then its directory. Keep plist sidecars and plist
+   temporary files in the agent root. Stage the old pair separately
+   from the retained rollback pair. The guard alone publishes the
+   retained `~/.local/bin/gitterm-v6-agent.prev` and its plist from the old
+   inputs when finalizing a successful unequal-hash update. An equal-hash
+   repair uses the currently installed plist for restore and keeps the
+   older retained pair. Its old executable hash is the candidate hash.
+   Under the lock, the activator re-reads the receipt and its arm,
+   commits `activating` with the acknowledged nonce and kicks the guard.
+   A live activator repeats the kick every few seconds until booted out.
+   The guard can act on the committed receipt even if no post-commit
+   kick occurs.
 
-If the Mac restarts during `activating`, no watchdog survives. The binary
-at the executable path starts at login. If it does not write `done`, GPUI
-shows the update-failed state with **Copy rollback command**, and the
-owner runs `rollback` as below.
+**The guard's state machine.** Only the guard replaces the installed
+executable and plist or changes the agent launchd job during an update,
+repair or rollback. Every step operates on fixed paths. Each new state
+is synced before its actions. The guard re-enters at the persisted state
+after a crash or login. In `staged`, `update_pending`, `draining` and
+after finalization, it acknowledges and waits on a valid arm, or exits
+zero if there is none.
 
-An installer or GPUI retry with the same `request_id` resumes the same
-receipt. A different `request_id` while one is in flight gets the in-flight
-receipt.
+- **`activating`:** boot out the agent and wait for `launchctl print`
+  to report it absent. Bootout's exit status is insufficient to judge
+  completion. Allow at least 30 s for absence. For both files, verify
+  the source hash, copy to a temporary file, sync, rename, and verify
+  the result. Skip a destination that already matches. Sidecars stay
+  intact until finalization. If a staged source fails its hash check,
+  move to `restoring` under the lock with origin `activating`. Once
+  both files match, write `starting`. Check launchd again immediately
+  before bootstrap and boot out and wait for absence again if the job
+  was loaded in the meantime.
+- **`starting`:** make sure the candidate job is loaded. Bootstrap
+  failure transitions to restore. Wait for any receipt state change
+  with a fresh awake-time deadline for each guard start. The default
+  is 90 s until the measured deadline is set to at least three times
+  the slower restart and store-open time (§5 slice 0).
+  `std::time::Instant` uses `CLOCK_UPTIME_RAW` on macOS, so sleep does
+  not spend the deadline. At the deadline or the start limit, try the
+  lock non-blocking for 5 s. If unavailable, boot out the agent first
+  to release a hung candidate's flock, then acquire the lock. Re-read
+  the receipt under lock. If it says `done`, ensure the job is loaded
+  and finish. Otherwise write `restoring` with origin `starting`.
+- **`restoring`:** boot out and wait for absence before taking the
+  lock. Re-read the receipt. If the candidate committed `done` in the
+  race, bootstrap that pair and finish. Otherwise restore both old
+  files by checked copies with the same durability and ordering as
+  activation. The synced and hash-checked backup is the restore source,
+  including during the transition. The guard's executable is never
+  used for restore. An equal-hash repair restores only the prior plist
+  and ends `failed`, preserving the older backup pair. Record the
+  package as failed for origin `starting` or explicit rollback.
+  Origin `activating` produces `rolled_back: candidate_never_ran`
+  and does not record the hash. Write the end state and release the lock.
+  Check for a loaded job again immediately before bootstrap, booting it
+  out and waiting for absence if needed.
+- **`done`, `rolled_back`, `failed`:** finish the job once by
+  ensuring it is loaded, publishing the retained backup for a successful
+  unequal-hash update, cleaning temporary staging files and durably marking
+  finalization. If a crash interrupts
+  finalization, resume it; a finalized receipt never starts or stops a job.
 
-**Repair** is `RequestUpdate` with an equal version. It re-verifies the
-package, runs the self-check, rewrites the plist and token permissions
-through the same `install` code (the plist path when the plist differs),
-and restarts under the same watchdog. When the binary is unchanged,
-`.prev` is left as it is. A broken install where the agent cannot start is
-repaired by the installer.
+**Guard errors.** Errors are logged once per state and attempt. A nonzero
+exit lets launchd restart the guard with its throttle. Count starts per
+state, including `starting`, independently of a candidate holding the
+receipt lock. After five attempts in `activating` or starts in
+`starting`, move to `restoring` under the lock and re-read as described
+above. After five failed restore attempts, write `failed` and attempt
+to bootstrap the pair on disk. R17 permits two outcomes that require
+owner action: the owner disables the guard after it acknowledges the arm while
+  a bad candidate is starting, or restoration fails five times. §3.2
+shows the reason and repair actions for both.
 
-**Rollback** never runs from the binary that failed.
-- **After a Stage 8 update:** `~/.local/bin/gitterm-v6-agent.prev
-  rollback`, or the installer's `install-gpui.sh --rollback-agent`, which
-  runs exactly that. It swaps `.prev` back (and the saved plist, when the
-  update changed it) only when `.prev --store-support` covers every active
-  receipt (D5). It then `kickstart -k`s the job, or runs
-  `bootout`/`bootstrap` when the plist changed.
-- **Across the Stage 8 transition, before `done`:** the old binary predates
-  `rollback` and `--store-support`. But before `done` the candidate has
-  changed no store, so `.prev` supports every receipt by construction.
-  `install-gpui.sh --rollback-agent` therefore runs the bundle binary's
-  `rollback --before-done`. That is a separate one-shot process, not the
-  failed `serve`. It takes the update lock, requires a `transition`
-  receipt that is not `done`, and restores `.prev` and the old plist in
-  the plist-path order above. Once the receipt is `done`, a transition
-  rollback is refused with the reason (the installer prints it), as the
-  one-way Stage 3, 4 and 6 activations already require. GPUI rollback
-  (`install-gpui.sh --rollback`) stays available (D4).
-- **An explicit rollback records the package hash as failed**, both kinds
-  of rollback, with `error: rolled_back_by_owner`. So a GPUI newer than the
-  restored agent does not send the same package straight back. Its
-  automatic request gets `package_failed_before`, and only **Retry update**
-  or `--retry-failed-package` runs it again.
+**Serving and running-image identity.**
+
+- In `activating` and `restoring`, a Stage 8 agent admits no request.
+  It installs no candidate files, makes sure the guard is loaded,
+  repeats the kick every few seconds and waits to be booted out.
+  If the guard cannot be loaded within 30 s, a process whose hash is
+  `prev_sha256` serves and reports the problem. The old transition
+  agent predates the receipt and serves until the guard boots it out.
+- Only the process whose own hash equals `sha256` may commit `done`,
+  and only after taking the update lock and re-reading `starting`.
+  It binds and verifies store support and access before committing
+  `done` with `last_update`. Request admission and one-way store
+  activation occur only after the commit. If a restore exhausts its
+  attempts and leaves the candidate installed, that process can serve
+  from `failed` without one-way store activation and reports failure.
+  A stale candidate from a different executable cannot serve after
+  rollback. An equal-hash repair is distinguished by its receipt and
+  plist, not by the executable hash.
+- To identify its own image when needed, query
+  `proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, mach_header_address)`
+  for the mapped executable's device and inode (`vst_dev`, `vst_ino`).
+  Use the Darwin declarations from `<sys/proc_info.h>` for the flavor
+  and region struct. Compare with `fstat` of the opened
+  `current_exe()` descriptor. If they differ, the path no longer
+  names the running image, so the process cannot report a matching
+  hash or refresh the guard. If they match, SHA-256 that descriptor
+  once using the existing `sha2` crate.
+
+**Repair and rollback.** An equal-version `RequestUpdate` repeats the
+verification and self-check, and repairs the plist and token permissions
+through the shared install rules. The guard is the sole writer of the
+installed pair. A broken installation whose agent cannot start is
+repaired by the installer using the same receipt and guard.
+
+An explicit `~/.local/bin/gitterm-v6-agent.prev rollback` (also invoked
+by `install-gpui.sh --rollback-agent`) verifies `.prev --store-support`
+against the active store receipts. It refuses if the executable already
+equals `.prev`. After arming, re-read under the update lock and write a
+receipt of kind `rollback` in `restoring` with the acknowledged nonce,
+then kick the guard. An explicit rollback
+records the rejected package hash as `rolled_back_by_owner`, keyed on
+the request ID. Stage 8 transition rollback uses the installer's bundle
+`rollback --before-done`, since the old binary lacks these commands.
+It takes the same path into `restoring` only before the candidate
+commits `done`; until then the candidate has made no one-way store
+change. After `done` it is refused. GPUI rollback remains available
+(D4).
+
+#### Slice 4 receipt and recovery audit
+
+`O` and `C` are the complete old and candidate pairs. A partial pair
+can exist during a rename sequence; both verified input pairs survive
+until finalization. The interruption test covers each durable write,
+rename, bootout and bootstrap in activation and restore. It separately
+kills the guard and models power loss with both login start orders,
+using a good candidate, an exiting candidate and a candidate that hangs
+holding the receipt lock. Each recoverable case must converge to a
+serving agent, matching pair and `done` or `rolled_back`.
+
+| Durable point | What is on disk and loaded | Same-session interruption or cold login | Coverage |
+|---|---|---|---|
+| Verification, `staged`, `update_pending` | Installed `O`; staged bytes might be incomplete | The old installation is undisturbed. The serving agent resumes from the verified receipt. | `staged_copy_is_verified`, `selfcheck_refuses_bad_candidate`, `update_receipt_resumes` |
+| Arm write, kick or acknowledgement before committing a swap | Installed `O`; the current job is undisturbed | An exited activator leaves no committed swap. The guard discards its arm once it detects the dead or reused PID. A job that entered repair already unloaded is still in its pre-repair state. | Installer interruption before activation, loaded and unloaded; reused PID; cancel while armed |
+| `draining`, including each backup write | Installed `O`; live guard acknowledged; backups might be incomplete | The old job and its restart path are intact; the old agent resumes and recovers interrupted work before activation. A killed guard is relaunched and re-reads the arm. | `update_now_interrupts_once`, live-attempt restart fixture, guard killed while armed |
+| `activating` written, first post-commit kick pending | Installed `O`; both input pairs durable; old job may already be unloaded | The armed guard reads the receipt on its next check or on activator exit. Launchd restarts a killed guard. Recovery starts during this login even with no running old agent. | Installer interruption between activation commit and first guard action, loaded and unloaded; real-launchd handoff |
+| Explicit `restoring` written, first post-commit kick pending | Installed pair may be unloaded; the restore pair is durable | The acknowledged guard picks up `restoring` on the receipt check or activator exit. | Both rollback commands interrupted between arm, receipt commit and first guard action |
+| `activating`, guard after bootout or either rename | Job absent; `O`, partial pair or `C` installed | Launchd restarts the interrupted guard. It verifies and replays the copies; at login a Stage 8 agent waits and kicks the guard. | Guard interruption matrix and real-launchd bootout interruption |
+| `starting` before or after bootstrap | `C`; job may be absent, starting or hung | The guard ensures it is loaded and resumes the awake-time wait. It restores after failure or timeout, booting out a hung lock holder. | Guard interruption matrix and cold-login run |
+| `starting`, deadline races `done` | `C`; job may have been booted out to release the lock | The candidate's locked commit wins if it got there first. The guard re-reads and loads `C`; otherwise it commits `restoring`. | `update_lock_sound`, `done_before_store_changes` |
+| `restoring`, bootout through failed-package write | `C`, partial pair or `O`; backups retained | The re-run guard repeats bootout and hash-checked restoring copies. A repeated failed-package write is idempotent by request ID. | Guard interruption matrix, `plist_change_ordering`, `no_update_loop` |
+| End state before bootstrap, cleanup or finalization marker | Matching `C` or `O` in the successful cases | The guard resumes finalization. It preserves a newer arm and considers it before going idle. A retry after a finalized failure starts fresh even with the same request ID. Later logins with neither unfinished work nor an arm leave the agent job alone. | Guard interruption matrix; B arms while A finishes; same-ID retry after rollback with guard restarted; idle login |
+| Guard disabled after acknowledgement while a bad candidate is starting | Candidate can't serve; launchd cannot run the guard | R17 requires the owner to re-enable the guard or repair the install. | Unavailable-guard projection |
+| Five restore failures | Pair on disk depends on the error | R17 allows repair by the owner. The guard attempts bootstrap and an eligible agent reports the failure. | Restore retry limit and failed-state serving |
+
+The prior audit on macOS 26.7.3 (25G342) established that bootout leaves
+an unloaded job absent (`launchctl print` exited 113), and bootstrapping a
+failing candidate without a live recovery job ran the candidate three
+times (exit 42 each time).
+
+The earlier scratch handoff probe measured a kick taking 10.01 s inside
+launchd's throttle window. Killing the installer after the durable
+`activating` write left the unloaded agent absent until another kick
+because the old preflight had already let the guard exit. Both labels
+were removed. The armed handoff keeps the guard available across that
+write; the 30 s acknowledgement bound allows for the measured throttle.
+
+The implementation's real-launchd check uses scratch labels and a scratch home.
+Kill the installer immediately after writing `activating` for an
+unloaded agent; kill the guard after agent bootout; separately
+cold-bootstrap both jobs with a failing candidate. All three cases
+must recover unattended. Record
+the results of a kick to a running guard, a kick inside its throttle,
+bootstrap of a disabled guard, and whether a guard binary refresh
+repeats the background item notice if that is observable. Remove both
+scratch jobs and verify absence with `launchctl list`.
 
 ### 3.5 Mixed versions
 
@@ -940,7 +994,7 @@ repaired by the installer.
 | Stage 8 | Stage 8, same build | Normal |
 | Stage 8, newer build | Stage 8, older build | GPUI sends `RequestUpdate { when_idle }`. Views needing a newer capability show **Update agent** until done |
 | Stage 8 | Before Stage 8 (no `content_v1`, `lifecycle_v1`) | Only reachable if the installer was skipped. Local content, artifacts, editor, image attach and terminal logs are disabled with "Update the agent: run the installer". Health comes from `Handshake`; **Start agent** works. No local fallback |
-| Before Stage 8 (rolled back) | Stage 8 | The old GPUI works: every Stage 8 change is additive, and it sends no `gitterm-stage8` header, so the legacy read shapes serve it. It brings back its own helpers (log server, temp pages, editor spawn) and its 5 s loop, which never downgrades the agent (`older_than`). Stage 4 and 6 floors still apply. Stage 9's guard and client floor close this window |
+| Before Stage 8 (rolled back) | Stage 8 | The old GPUI works: every Stage 8 change is additive, and it sends no `gitterm-stage8` header, so the legacy read shapes serve it. It brings back its own helpers (log server, temp pages, editor spawn) and its 5 s loop, which never downgrades the agent (`older_than`). Its bundle carries the old `install` and is outside the Stage 8 guard contract. Stage 4 and 6 floors still apply. Stage 9's guard and client floor close this window |
 | Stage 8 Preview | No agent installed, or installed agent before Stage 8 | Preview spawns P1 and P2 from its own bundle through the named exception (§3.6) |
 | Stage 8 Preview | Stage 8 agent installed but down | Preview says to start the agent from GitTerm; no spawn, no **Start agent** (§3.6) |
 | Stage 8 | Remote host before Stage 8 | Remote reads use the legacy `ReadFile`/`ListDir` shape (§2.2). Other Stage 8 actions do not apply to remote hosts |
@@ -1030,9 +1084,11 @@ Real size: 70 panes, about 40 workspaces, thousands of saved chats, about
 state transitions the registry already makes. `workers`, `runs` and
 `delegations_open` change at the executor's launch, exit and
 delegation-status commits. `terminals` changes at agent PTY session spawn
-and exit. Each is O(1) per transition. The update watchdog exists only
-during `activating` (at most the deadline, 90 s of awake time by default) and reads one
-small file every 500 ms; no process or timer for updates runs otherwise. A debug-build check
+and exit. Each is O(1) per transition. Update waits are bounded to an
+in-flight receipt and run off the main and async executor threads.
+They read one small receipt and perform no work proportional to the
+number of panes or the length of a chat. An idle guard exits after
+checking for unfinished work. A debug-build check
 compares counters with a full enumeration after each transition in tests;
 production never enumerates for health.
 
@@ -1192,7 +1248,7 @@ time (/bin/launchctl kickstart -k "$scratch_service" && wait_ready)
 
 Start the readiness wait only for the scratch supervisor, and use its new
 bound address if it changes across starts. Until measured, 90 s remains
-the provisional watchdog deadline. Slice 4 sets it to at least three times
+the provisional guard deadline. Slice 4 sets it to at least three times
 the slower measured restart plus store-open time (§3.4).
 
 **1. Health projection (agent, additive).** Counters, `Lifecycle.Watch`,
@@ -1288,9 +1344,9 @@ log-server lines (§2.4).
   expired snapshots are removed after the tick and after a chat closes.
 
 **4. Update, repair and rollback (agent and installer).** Receipt state
-machine, package verification, drain, exit-and-restart, the plist path,
+machine, package verification, drain, supervised activation and restore,
 the update lock and executable identity, `apply-update`, `update` (with the
-transition), `selfcheck`, `launchd-plist`, `update-watchdog`, `rollback`
+transition), `selfcheck`, `launchd-plist`, `update-guard`, `rollback`
 and `rollback --before-done`, `--store-support`,
 `package_path`, the failed-package record, the `install-gpui.sh` step and
 `--rollback-agent`, and the release rule in `README.md` and the mini deploy
@@ -1312,19 +1368,17 @@ do not cover these operations. Tests use a fake supervisor (the existing
   logic, hang, report the wrong version, or fail to open a store read-only
   each fail the update before `draining`, with no worker interrupted and
   the hash recorded as failed.
-- `watchdog_restores_prev`: candidates that pass the self-check but then
-  exit before their main logic under `activating`, hang without writing
-  `done`, or crash-loop, are each replaced by `.prev` by the deadline; the
-  receipt says `rolled_back`; the fake supervisor records one
-  `kickstart -k`; the old binary starts. The watchdog runs with the old
-  process gone (killed) to prove it does not depend on either agent.
+- `watchdog_restores_prev`: the supervised guard restores the old pair
+  after a candidate passes its self-check but exits, hangs, or crash-loops
+  in `starting`. The supervisor records bootout and bootstrap on restore.
+  The guard runs independently of both the old and candidate processes.
 - `transition_update_guarded`: the installer's `update` against a
   pre-Stage-8 fixture agent (no `lifecycle_v1`). A transition candidate
   that **exits before its main logic** is refused by the self-check: the
   fake supervisor records no `bootout`, the old agent keeps serving, the
   hash is recorded as failed, and the script exits non-zero after
   installing GPUI. A candidate that passes the self-check but never writes
-  `done` is rolled back by the watchdog. The supervisor records `bootout`,
+  `done` is rolled back by the guard. The supervisor records `bootout`,
   `bootstrap`, then `bootout` and `bootstrap` again, and afterwards the
   executable is the old binary and the plist is byte-identical to the old
   one. A good candidate writes `done`, and the script prints
@@ -1333,34 +1387,35 @@ do not cover these operations. Tests use a fake supervisor (the existing
   during a transition receipt in `activating` restores the old binary and
   the old plist and records the hash as failed. Once the receipt is `done`,
   it is refused with the reason.
-- `update_lock_sound`: the lock file's inode is unchanged across every
-  receipt write of an update. Over 200 randomised interleavings of a
-  candidate's `done` and the watchdog's deadline, exactly one of `done` or
-  `rolled_back` is recorded, and never both. A fixture candidate that
-  takes the lock and hangs does not block the watchdog: it gets the lock
-  within its bound after killing that pid, and rolls back.
-- `only_candidate_writes_done`: with a receipt in `activating`, a process
-  whose executable hash differs (a `.prev` fixture) neither writes `done`
-  nor exits, and serves. A candidate that finds `rolled_back` exits
-  without serving. A candidate whose executable path was replaced after
-  exec (mapped `(dev, ino)` differs from the path's) exits without
-  serving. The `PROC_PIDREGIONPATHINFO` identity equals
-  `fstat(current_exe())` for an unchanged binary.
-- `watchdog_deadline_is_awake_time`: with the watchdog's clock injected, a
-  simulated ten-minute sleep while `activating` (uptime paused, wall clock
-  advanced) does not roll back. The candidate then writes `done`. The
-  deadline comes only from `--deadline-secs`.
-- `never_ran_is_not_failed`: when the fake supervisor never starts the
-  job after activation (`runs` unchanged), or the executable path no
-  longer holds `candidate_file`, the watchdog still restores `.prev` and
-  writes `rolled_back: candidate_never_ran`. The hash is not recorded, and
-  the next automatic request runs the update.
-- `plist_change_ordering`: with `plist_change`, the fake supervisor records
-  `bootout` → executable rename → plist rename → `bootstrap`, and reports
-  the job unloaded during both renames, so no `KeepAlive` restart
-  happens between them. A rollback records `bootout` → `.prev` rename →
-  old plist restored → `bootstrap`, and the plist is byte-identical to the
-  one before the update.
+- `update_lock_sound`: the lock file's inode is unchanged across receipt
+  writes. Over 200 randomized races between candidate commit and the
+  deadline, exactly one of `done` or `rolled_back` wins. A candidate
+  holding the lock past the deadline is booted out, and the guard
+  re-reads the receipt under the freed lock.
+- `only_candidate_writes_done`: only the verified running image in
+  `starting` writes `done`. Both images wait without serving in
+  `activating` or `restoring`. The test replaces the path after exec
+  and checks that image identification refuses it. The mapped file
+  identity agrees with `fstat(current_exe())` for an unchanged binary.
+- `watchdog_deadline_is_awake_time`: with the guard clock injected, a
+  simulated ten-minute sleep in `starting` pauses uptime and cannot
+  cause rollback. The candidate then writes `done`.
+- `never_ran_is_not_failed`: activation that fails before moving to
+  `starting` restores the old pair and reports `candidate_never_ran`
+  without suppressing the next attempt.
+- `plist_change_ordering`: activation and restore both record bootout
+  and absence, binary replacement, plist replacement, a final
+  absence check and bootstrap. The inputs remain available to repeat
+  either replacement. The restored plist is byte-identical.
+- Guard interruption matrix and scratch launchd run as described in
+  the §3.4 audit. Test each interruption from arm write through first
+  guard action, including installer death with the job loaded and
+  unloaded, both rollback entry points, activator PID reuse, guard
+  death while armed, cancellation, another activator arming during
+  finalization and retrying a rolled-back request ID after guard restart.
+  Also test that an unavailable guard prevents drain,
+  a damaged backup is rejected, and no unfinished receipt means no
+  work at login. The guard's own executable is not a restore source.
 - `no_update_loop`: after a failure, the derived automatic `request_id`
   from a reconnecting GPUI and a re-run installer returns the failed
   receipt with `package_failed_before` and runs nothing; an explicit retry
@@ -1499,7 +1554,7 @@ source and dependency test:
 - **Update rehearsal on a scratch launchd label** (the Stage 7 bench-agent
   pattern, never the user's job): a real candidate binary that exits before
   its main logic is refused by the self-check; one built to exit under
-  `activating` is rolled back by the watchdog within the deadline, the old
+  `starting` is rolled back by the guard within the deadline, the old
   binary serves again, and a second automatic request for that hash does
   nothing. A **transition** rehearsal on the same scratch label, from a
   pre-Stage-8 binary, is rolled back with its old plist when the candidate
@@ -1537,7 +1592,7 @@ source and dependency test:
    new agent reports `done`. A candidate that fails its self-check is never
    activated, the transition included; one that does not report `done`
    within the deadline (in awake time) is replaced by `.prev`, and the old
-   launchd plist, by the watchdog. A failed package is not retried
+   launchd plist, by the guard. A failed package is not retried
    automatically, and an explicit rollback marks the package failed, so
    GPUI does not re-request it.
 5. **Terminal logs** are served by the agent on an OS-assigned port behind a
@@ -1643,12 +1698,13 @@ Three kinds, as the review settled them:
    *Coordinator; tell the owner* that a Developer ID would be needed for
    origin checks.
 4. **D4 · No Stage 8 client floor.** GPUI rollback to a Stage 7 build keeps
-   working; its helpers return while it runs. Stage 9's guard and client
-   floor close that rolled-back-GPUI helper window, together with the
+   working; its helpers return while it runs. Its bundle carries the
+   old `install`, outside the supervised update contract. Stage 9's guard
+   and client floor close that rolled-back-GPUI helper window, together with the
    legacy read shapes and the Preview compatibility spawn. *Technical.*
 5. **D5 · Agent rollback** only to a `.prev` that reports support for every
    active receipt, run from `.prev` or the installer, never from the failed
-   binary. Automatic restore by the watchdog only before the new binary
+   binary. Automatic restore by the guard only before the new binary
    writes `done`, which it writes before any store change; across the
    Stage 8 transition, explicit rollback is allowed until `done`. An
    explicit rollback marks the package failed. *Coordinator;
