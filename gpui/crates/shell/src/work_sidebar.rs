@@ -407,6 +407,7 @@ pub struct WorkSidebar {
     repo_watch: Option<(repo::Interest, repo::Watch, gpui::Task<()>)>,
     repo_scope_generation: Option<u64>,
     repo_snapshot_received: bool,
+    repo_review_cursor: Option<gitterm_core::remote::protocol::v6::RepoCursor>,
     repo_error: Option<String>,
     #[cfg(test)]
     refresh_running: bool,
@@ -532,6 +533,7 @@ impl WorkSidebar {
             repo_watch: None,
             repo_scope_generation: None,
             repo_snapshot_received: false,
+            repo_review_cursor: None,
             repo_error: None,
             #[cfg(test)]
             refresh_running: false,
@@ -907,6 +909,7 @@ impl WorkSidebar {
         }
         self.repo_watch = None;
         self.repo_snapshot_received = false;
+        self.repo_review_cursor = None;
         let scope = match owner.repo_scope(workspace, cx) {
             Ok(scope) => scope,
             Err(error) => {
@@ -921,7 +924,12 @@ impl WorkSidebar {
                 if view
                     .update(cx, |view, cx| {
                         let changed = match update {
-                            repo::Update::Rows { snapshot, mut rows } => {
+                            repo::Update::Rows {
+                                snapshot,
+                                cursor,
+                                mut rows,
+                            } => {
+                                view.repo_review_cursor = cursor;
                                 let first = snapshot && !view.repo_snapshot_received;
                                 view.repo_snapshot_received |= snapshot;
                                 if let Some((interest, _, _)) = &view.repo_watch {
@@ -2854,29 +2862,19 @@ impl WorkSidebar {
             self.notice("Review · not available in preview".into(), cx);
             return;
         };
-        let watched = self
-            .pull_requests
-            .iter()
-            .flat_map(|g| &g.prs)
-            .find(|pr| pr.key.id() == key.id());
-        let candidates = self
-            .state
-            .borrow()
-            .pane(self.workspace.id)
-            .map(|pane| pr_actions::review_candidates(watched, &pane.branches))
-            .unwrap_or_default();
+        let scope = self
+            .source
+            .as_ref()
+            .and_then(|source| source.owner.upgrade())
+            .and_then(|owner| {
+                let owner = owner.read(cx);
+                let workspace = owner.resolve_workspace_token(self.workspace.id)?;
+                let saved = owner.iced_workspace(workspace)?;
+                saved.workspace_uid.clone()
+            });
+        let cursor = self.repo_review_cursor.clone();
         let job = cx.background_executor().spawn(async move {
-            live.review(&key)?;
-            let checkout = pr_actions::review_checkout(
-                candidates,
-                &key.repo,
-                |dir| {
-                    gitterm_core::gh_identity::repository_slug_for(dir)
-                        .map(|slug| slug.full_name())
-                        .map_err(|e| e.to_string())
-                },
-                |error| eprintln!("[pr-watch] review: {error}"),
-            );
+            let checkout = live.review(&key, scope, cursor)?;
             Ok::<_, String>((key, checkout))
         });
         cx.spawn(async move |view, cx| {

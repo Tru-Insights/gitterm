@@ -838,6 +838,17 @@ impl Shell {
                     }
                 },
             ));
+            subscriptions.push(
+                cx.subscribe(&host, |shell, _, _: &task_host::AgentReady, cx| {
+                    if !safe_mode::active(cx) {
+                        shell
+                            .owner
+                            .read(cx)
+                            .chat_shutdown
+                            .retry_snapshot_maintenance(cx);
+                    }
+                }),
+            );
             subscriptions.push(cx.subscribe(
                 &host,
                 |shell, _, change: &task_host::DurableStoreChanged, cx| {

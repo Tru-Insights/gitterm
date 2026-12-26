@@ -55,6 +55,7 @@ fn stage4_proto_additive() {
             ],
             "CatalogSnapshotRequest" => &[(1, "repo_keys")],
             "CatalogWatchEvent" => &[(3, "repo_keys")],
+            "PrWatchAction" => &[(2, "review_scope")],
             "StartSessionRequest" => &[(10, "local_browser")],
             "TerminalOutput" => &[(4, "run_url")],
             "TaskHostEvent" => &[(10, "task_host_error_changed")],
@@ -63,6 +64,7 @@ fn stage4_proto_additive() {
             "HostActionRequest" => &[
                 (15, "inspect_task_worktree"),
                 (16, "archive_finished_tasks"),
+                (17, "snapshot_maintenance"),
             ],
             _ => &[],
         };

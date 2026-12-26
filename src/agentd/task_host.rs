@@ -43,6 +43,8 @@ const CRASH_MARKER: &str = ".task-host-running";
 mod durable_changes;
 pub(super) mod progress;
 #[cfg(target_os = "macos")]
+mod snapshot_maintenance;
+#[cfg(target_os = "macos")]
 mod transfer;
 
 type RecoveryKey = (String, Option<String>, Option<String>);
@@ -1457,9 +1459,38 @@ impl AgentTaskHost {
             })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn review_pr_head(&self, key: &gitterm_core::merge_plan::PrKey) -> Option<String> {
+        let id = key.id();
+        self.prs().read(|snapshot| {
+            let pr = snapshot.watch.prs.get(&id).or_else(|| {
+                snapshot
+                    .groups
+                    .values()
+                    .flatten()
+                    .flat_map(|group| &group.prs)
+                    .find(|pr| pr.key == *key)
+            })?;
+            let head = &pr.snapshot.core.as_ref()?.head_ref;
+            (!head.is_empty()).then(|| head.clone())
+        })
+    }
+
     pub async fn action(&self, request: HostActionRequest) -> Result<Value, String> {
         use super::protocol::v6::host_action_request::Action;
         match &request.action {
+            Some(Action::SnapshotMaintenance(action)) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.snapshot_maintenance(action).await?;
+                    return Ok(Value::Null);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = action;
+                    return Err("Snapshot maintenance requires the Mac owner".into());
+                }
+            }
             Some(Action::PrWatch(action)) => {
                 let _admission = self.pr_commands.read().await;
                 let command = serde_json::from_str(&action.command_json)

@@ -764,6 +764,7 @@ async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions()
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
     let slow = service.host_action(request(HostActionRequest {
         action: Some(host_action_request::Action::PrWatch(PrWatchAction {
+            review_scope: None,
             command_json: serde_json::to_string(
                 &gitterm_core::work::pr_watch::Command::FlushFacts {
                     chat: "slow-chat".into(),
@@ -794,6 +795,7 @@ async fn slow_pr_host_action_cannot_stall_handshake_watch_or_unrelated_actions()
         service
             .host_action(request(HostActionRequest {
                 action: Some(host_action_request::Action::PrWatch(PrWatchAction {
+                    review_scope: None,
                     command_json: serde_json::to_string(
                         &gitterm_core::work::pr_watch::Command::WindowFocused,
                     )
@@ -1137,4 +1139,81 @@ async fn pending_handoff_keeps_chat_link_and_retries_live_workers_without_mistak
     }));
     owner.shutdown().await.unwrap();
     unrelated.kill().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn snapshot_ref_maintenance_runs_in_owner() {
+    use gitterm_core::turn_snapshots::{save, snapshot, turns, SnapshotRoots};
+    use snapshot_maintenance_action::Scope;
+
+    let desktop = tempfile::tempdir().unwrap();
+    let root = desktop.path().canonicalize().unwrap();
+    let checkout = root.join("repo");
+    std::fs::create_dir(&checkout).unwrap();
+    git(&checkout, &["init", "-qb", "main"]);
+    git(
+        &checkout,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ],
+    );
+    std::fs::write(
+        root.join("workspaces.json"),
+        serde_json::json!({
+            "active_workspace":0,
+            "workspaces":[{"name":"Fixture","abbrev":"F","color":"blue","dir":checkout,
+                "workspace_uid":"snapshot-fixture", "done_at": "2026-12-26T00:00:00Z",
+                "chats":["done"], "tabs":[{"dir":checkout,"chat_session_id":"closed"}]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let svc = service(&root, agent.path());
+    let roots = SnapshotRoots::new(root.join("turn-snapshots"), std::env::temp_dir()).unwrap();
+    let oid = snapshot(&roots, &checkout).await.unwrap().unwrap();
+    for id in ["closed", "done", "keep"] {
+        for phase in ["start", "end"] {
+            save(&roots, &checkout, id, 1, phase, &oid).await.unwrap();
+        }
+    }
+    let action = |scope| HostActionRequest {
+        action: Some(host_action_request::Action::SnapshotMaintenance(
+            SnapshotMaintenanceAction { scope: Some(scope) },
+        )),
+    };
+    assert_eq!(
+        svc.host_action(Request::new(action(Scope::ChatId("closed".into()))))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert!(svc
+        .host_action(request(action(Scope::WorkspaceUid("missing".into()))))
+        .await
+        .is_err());
+    svc.host_action(request(action(Scope::ChatId("closed".into()))))
+        .await
+        .unwrap();
+    assert!(turns(&roots, &checkout, "closed").await.unwrap().is_empty());
+    assert_eq!(turns(&roots, &checkout, "done").await.unwrap().len(), 1);
+    svc.host_action(request(action(Scope::WorkspaceUid(
+        "snapshot-fixture".into(),
+    ))))
+    .await
+    .unwrap();
+    assert!(turns(&roots, &checkout, "done").await.unwrap().is_empty());
+    svc.host_action(request(action(Scope::Sweep(true))))
+        .await
+        .unwrap();
+    assert_eq!(turns(&roots, &checkout, "keep").await.unwrap().len(), 1);
 }

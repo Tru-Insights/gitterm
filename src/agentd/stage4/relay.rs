@@ -486,7 +486,9 @@ fn is_stream(path: &str) -> Option<bool> {
         },
         REPO_SERVICE => match method {
             "WatchCheckout" | "WatchBranches" | "Review" => Some(true),
-            "SetDemand" | "GetDiff" | "AggregateReview" | "ListBranches" => Some(false),
+            "SetDemand" | "GetDiff" | "AggregateReview" | "ReviewContext" | "ListBranches" => {
+                Some(false)
+            }
             _ => None,
         },
         FIND_SERVICE => match method {

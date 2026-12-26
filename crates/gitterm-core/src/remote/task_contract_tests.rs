@@ -40,6 +40,7 @@ fn task_control_json_and_response_roundtrip() {
 fn every_host_action_roundtrips() {
     for action in [
         HostAction::PrWatch(PrWatchAction {
+            review_scope: None,
             command_json: serde_json::to_string(&crate::work::pr_watch::Command::Refresh).unwrap(),
         }),
         HostAction::StopTask(StopTaskAction {

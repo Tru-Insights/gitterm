@@ -4,7 +4,9 @@
 pub(super) mod actions;
 mod branches;
 pub(super) mod checkout;
+mod pr_review;
 mod reads;
+mod review_context;
 pub(super) mod wire;
 
 use std::{
@@ -484,6 +486,13 @@ impl Repo for RepoService {
             changes,
             move |tx| reads::review(tx, uid, status, request.revision, feeds),
         )))
+    }
+
+    async fn review_context(
+        &self,
+        request: Request<pb::RepoReviewContextRequest>,
+    ) -> Result<Response<pb::RepoReviewContext>, Status> {
+        self.popover_context(request).await
     }
 
     async fn aggregate_review(

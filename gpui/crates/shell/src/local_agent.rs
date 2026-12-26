@@ -90,8 +90,12 @@ pub(crate) trait LocalAgentLink: Send + Sync {
     ) -> Result<Vec<gitterm_core::remote::client::ChatFact>, String> {
         Err("Agent chat facts unavailable".into())
     }
-    fn snapshot_checkouts(&self) -> Result<Vec<String>, String> {
-        Err("Agent snapshot checkout paths unavailable".into())
+    fn maintain_snapshots(
+        &self,
+        _action: gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction,
+        _cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        Err("Agent snapshot maintenance unavailable".into())
     }
     fn plan_limits(&self) -> Result<gitterm_core::plan_limits::PlanLimitsFile, String> {
         Err("Agent plan limits unavailable".into())
@@ -307,6 +311,13 @@ impl LocalAgentLink for FixtureLink {
         hello.browser_mcp_token.clear();
         connect_system(self.0.clone(), hello).map_err(|e| e.to_string())
     }
+    fn maintain_snapshots(
+        &self,
+        action: gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        maintain_snapshots_at(local_backend(self.0.clone())?, action, cancelled)
+    }
 }
 
 // Tests install their own link. The automatic connector must never read the
@@ -365,15 +376,12 @@ impl LocalAgentLink for TransportLink {
             .map_err(|error| format!("Start PR watch: {error}"))?;
         Ok(receive)
     }
-    fn snapshot_checkouts(&self) -> Result<Vec<String>, String> {
-        system_call(|backend| {
-            Box::pin(async move {
-                backend
-                    .snapshot_checkouts()
-                    .await
-                    .map_err(|error| error.to_string())
-            })
-        })
+    fn maintain_snapshots(
+        &self,
+        action: gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        maintain_snapshots_at(system_backend()?, action, cancelled)
     }
     fn list_chat_facts(
         &self,
@@ -663,6 +671,28 @@ fn system_call_with_timeout<T: Send + 'static>(
     + 'static,
 ) -> Result<T, String> {
     agent_call(system_backend()?, timeout, call)
+}
+
+fn maintain_snapshots_at(
+    backend: gitterm_core::remote::client::RemoteAgentBackend,
+    action: gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction,
+    mut cancelled: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    use gitterm_core::remote::client::HostAction;
+
+    agent_call(backend, None, move |backend| {
+        Box::pin(async move {
+            if *cancelled.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = cancelled.changed() => Ok(()),
+                result = backend.host_action(HostAction::SnapshotMaintenance(action)) => {
+                    result.map(|_| ()).map_err(|error| error.to_string())
+                }
+            }
+        })
+    })
 }
 
 fn agent_call<T: Send + 'static>(

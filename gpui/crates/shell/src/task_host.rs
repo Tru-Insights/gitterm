@@ -45,6 +45,9 @@ pub(crate) use launch::restore_claude_terminal;
 #[path = "task_host_panel.rs"]
 mod panel;
 
+pub(crate) struct AgentReady;
+impl gpui::EventEmitter<AgentReady> for TaskHostOwner {}
+
 pub(crate) struct TaskNotice(pub(crate) String);
 impl gpui::EventEmitter<TaskNotice> for TaskHostOwner {}
 #[cfg(test)]

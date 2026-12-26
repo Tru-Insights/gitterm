@@ -203,6 +203,20 @@ fn shell_with_chats(
     Entity<crate::task_host::TaskHostOwner>,
     &mut gpui::VisualTestContext,
 ) {
+    shell_with_catalog_fixture(cx, peer, chats, false, |_| {})
+}
+
+fn shell_with_catalog_fixture(
+    cx: &mut gpui::TestAppContext,
+    peer: bool,
+    chats: Vec<String>,
+    owner_catalog: bool,
+    edit: impl FnOnce(&Path),
+) -> (
+    Entity<crate::Shell>,
+    Entity<crate::task_host::TaskHostOwner>,
+    &mut gpui::VisualTestContext,
+) {
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
     let base = root();
@@ -220,10 +234,13 @@ fn shell_with_chats(
         file.workspaces.push(peer);
         std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
     }
+    edit(&config.join("workspaces.json"));
     std::fs::create_dir_all(base.join("home/.local/bin")).unwrap();
     std::fs::copy(base.join("bin/claude"), base.join("home/.local/bin/claude")).unwrap();
     let agent = super::agent_fixture::AgentFixture::start(&base.join("home"), &config, &base);
     let agent_config = agent.config.clone();
+    let agent_store =
+        owner_catalog.then(|| agent.connect_desktop(&config, &base.join("presentation")));
     cx.update(|cx| cx.set_global(super::agent_fixture::AgentFixtureOwner { _process: agent }));
     let preview = Arc::new(
         gitterm_core::preview::Preview::validate(
@@ -239,7 +256,9 @@ fn shell_with_chats(
             .unwrap()
             .for_gpui_live(),
     );
-    let desktop = gitterm_core::desktop_store::DesktopStore::with_lock(lock.clone()).unwrap();
+    let desktop = agent_store.unwrap_or_else(|| {
+        gitterm_core::desktop_store::DesktopStore::with_lock(lock.clone()).unwrap()
+    });
     let (sender, receiver) = gitterm_core::task_commands::runtime::command_channel();
     let host = cx.update(|cx| {
         cx.set_global(crate::workspace_config::LiveWorkspaces(desktop));
@@ -283,6 +302,12 @@ fn shell_with_chats(
     });
     (shell, host, cx)
 }
+fn edit_catalog(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let mut file = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    edit(&mut file);
+    std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+}
+
 fn active(shell: &Entity<crate::Shell>, cx: &mut gpui::VisualTestContext) -> Entity<ChatPane> {
     shell.read_with(cx, |shell, cx| {
         let pane = shell.active_chat_pane(cx).unwrap();
@@ -596,6 +621,7 @@ fn row16_agent_facts_rpc_preserves_child_links(cx: &mut gpui::TestAppContext) {
     let runtime = executor();
     runtime
         .block_on(agent.host_action(HostAction::PrWatch(PrWatchAction {
+            review_scope: None,
             command_json: serde_json::to_string(&command).unwrap(),
         })))
         .unwrap();
@@ -639,7 +665,12 @@ fn row15_ev313_startup_hourly_and_close_cleanup_snapshots(cx: &mut gpui::TestApp
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let repo = repo();
     legacy_ref(&repo);
-    let (shell, _host, cx) = shell(cx);
+    let (shell, _host, cx) = shell_with_catalog_fixture(cx, false, vec![], true, |path| {
+        edit_catalog(path, |file| {
+            file["workspaces"][0]["tabs"][0]["chat_session_id"] =
+                serde_json::json!("placeholder-turn-chat");
+        });
+    });
     let shutdown = shell.read_with(cx, |shell, cx| shell.owner.read(cx).chat_shutdown.clone());
     shutdown.drain().unwrap();
     assert!(!has_legacy(&repo), "startup must remove legacy refs");
@@ -653,8 +684,10 @@ fn row15_ev313_startup_hourly_and_close_cleanup_snapshots(cx: &mut gpui::TestApp
     );
     let pane = active(&shell, cx);
     pane.update(cx, |pane, cx| {
-        pane.saved.session_id = Some("placeholder-turn-chat".into());
-        pane.live_tab.as_mut().unwrap().tab.chat_session_id = pane.saved.session_id.clone();
+        assert_eq!(
+            pane.saved.session_id.as_deref(),
+            Some("placeholder-turn-chat")
+        );
         legacy_ref(&repo);
         // Close is also the park-Done and task-Stop hook; no runtime is needed.
         pane.close(cx);
@@ -772,7 +805,20 @@ fn f3_done_unloaded_park_cleans_saved_chats_only(cx: &mut gpui::TestAppContext) 
     }
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let repo = repo();
-    let (shell, _host, cx) = shell(cx);
+    let stopped = serde_json::json!({
+        "name":"Stopped", "abbrev":"S", "color":"blue", "dir":repo,
+        "workspace_uid":"50000000-0000-4000-8000-000000000003",
+        "active":false, "parked":{"note":"placeholder", "parked_at":"2026-11-29T00:00:00Z"},
+        "chats":["placeholder-saved"], "tabs":[
+            {"dir":repo,"chat_session_id":"placeholder-tab","tab_kind":"agent"},
+            {"dir":repo,"session_uid":"placeholder-pi","tab_kind":"agent","agent_config":{"backend":"pi","model":"default"}}
+        ]
+    });
+    let (shell, _host, cx) = shell_with_catalog_fixture(cx, false, vec![], true, |path| {
+        edit_catalog(path, |file| {
+            file["workspaces"].as_array_mut().unwrap().push(stopped)
+        });
+    });
     let shutdown = shell.read_with(cx, |s, cx| s.owner.read(cx).chat_shutdown.clone());
     shutdown.drain().unwrap();
     for id in [
@@ -783,26 +829,6 @@ fn f3_done_unloaded_park_cleans_saved_chats_only(cx: &mut gpui::TestAppContext) 
     ] {
         seed_snapshot(&repo, id);
     }
-    let stopped = serde_json::from_value(serde_json::json!({
-        "name":"Stopped", "abbrev":"S", "color":"blue", "dir":repo,
-        "active":false, "parked":{"note":"placeholder", "parked_at":"2026-11-29T00:00:00Z"},
-        "chats":["placeholder-saved"], "tabs":[
-            {"dir":repo,"chat_session_id":"placeholder-tab","tab_kind":"agent"},
-            {"dir":repo,"session_uid":"placeholder-pi","tab_kind":"agent","agent_config":{"backend":"pi","model":"default"}}
-        ]
-    })).unwrap();
-    let store = cx.update(|_, cx| {
-        cx.global::<crate::workspace_config::LiveWorkspaces>()
-            .0
-            .clone()
-    });
-    store
-        .transact_workspaces(move |file| {
-            file.workspaces.push(stopped);
-            Ok(())
-        })
-        .wait()
-        .unwrap();
     shell.update_in(cx, |s, window, cx| {
         s.change_live_workspace(
             crate::workspace_config::LiveWorkspaceAction::Done(gitterm_core::park::Key {

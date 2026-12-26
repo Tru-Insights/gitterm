@@ -144,8 +144,38 @@ impl LivePrs {
         self.forward(Command::Control(control)).map(|_| ())
     }
 
-    pub(crate) fn review(&self, key: &PrKey) -> Result<(), String> {
-        self.forward(Command::Review(key.clone())).map(|_| ())
+    pub(crate) fn review(
+        &self,
+        key: &PrKey,
+        workspace_uid: Option<String>,
+        branches: Option<gitterm_core::remote::protocol::v6::RepoCursor>,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        use gitterm_core::remote::client::{HostAction, PrWatchAction};
+        use gitterm_core::remote::protocol::v6::PrReviewScope;
+        if self.read(|snapshot| snapshot.offline) {
+            return Err(crate::task_host::RECONNECT_AGENT.into());
+        }
+        let command_json = serde_json::to_string(&Command::Review(key.clone()))
+            .map_err(|error| format!("Encode PR review: {error}"))?;
+        let workspace_scoped = workspace_uid.is_some();
+        let review_scope = workspace_uid.map(|workspace_uid| PrReviewScope {
+            workspace_uid,
+            branches,
+        });
+        let result = self
+            .link
+            .as_ref()
+            .map_err(Clone::clone)?
+            .host_action(HostAction::PrWatch(PrWatchAction {
+                command_json,
+                review_scope,
+            }))?;
+        if workspace_scoped {
+            serde_json::from_value(result)
+                .map_err(|error| format!("Read PR review checkout: {error}"))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn row_opened(&self, id: String, _now: Instant) {
@@ -249,7 +279,10 @@ fn mirror_command(
     use gitterm_core::remote::client::{HostAction, PrWatchAction};
     let command_json =
         serde_json::to_string(&command).map_err(|e| format!("Encode PR command: {e}"))?;
-    link.host_action(HostAction::PrWatch(PrWatchAction { command_json }))
+    link.host_action(HostAction::PrWatch(PrWatchAction {
+        command_json,
+        review_scope: None,
+    }))
 }
 fn command_sender(
     link: Arc<dyn crate::local_agent::LocalAgentLink>,

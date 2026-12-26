@@ -750,6 +750,7 @@ message HostActionRequest {
     ReleaseWorkerFolderAction release_worker_folder = 14;
     InspectTaskWorktreeAction inspect_task_worktree = 15;
     ArchiveFinishedTasksAction archive_finished_tasks = 16;
+    SnapshotMaintenanceAction snapshot_maintenance = 17;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -762,7 +763,21 @@ message SendDelegationAction {
 message DismissDelegationAction { string session_uid = 1; string delegation_id = 2; }
 message LaunchFromUiAction { string task_id = 1; optional string preset_name = 2; }
 // JSON encoding of core work::pr_watch::Command; local owner only.
-message PrWatchAction { string command_json = 1; }
+message PrWatchAction {
+  string command_json = 1;
+  PrReviewScope review_scope = 2;
+}
+message PrReviewScope {
+  string workspace_uid = 1;
+  RepoCursor branches = 2;
+}
+message SnapshotMaintenanceAction {
+  oneof scope {
+    bool sweep = 1;
+    string chat_id = 2;
+    string workspace_uid = 3;
+  }
+}
 // JSON encoding of Option<plan_limits::RoutingPin>; null clears the pin.
 message SetRoutingPinAction { string pin_json = 1; }
 message IndexOlderChatsAction {}
@@ -1577,6 +1592,7 @@ service Repo {
   rpc GetDiff(RepoGetDiffRequest) returns (GitDiffResponse);
   rpc Review(RepoReviewRequest) returns (stream RepoReviewEvent);
   rpc AggregateReview(RepoAggregateReviewRequest) returns (RepoAggregateReviewResponse);
+  rpc ReviewContext(RepoReviewContextRequest) returns (RepoReviewContext);
   rpc ListBranches(RepoListBranchesRequest) returns (RepoListBranchesResponse);
   rpc WatchBranches(RepoWatchBranchesRequest) returns (stream RepoBranchesEvent);
   rpc WorktreeAction(RepoWorktreeActionRequest) returns (RepoWorktreeReceipt);
@@ -1705,6 +1721,19 @@ message RepoGetDiffRequest {
   string file = 4;
   bool staged = 5;
 }
+message RepoReviewContextRequest {
+  string workspace_uid = 1;
+  string checkout = 2;
+}
+message RepoReviewContext {
+  optional string base = 1;
+  optional string base_source = 2;
+  optional uint32 ahead = 3;
+  optional string head = 4;
+  bool dirty = 5;
+  optional string error = 6;
+}
+
 message RepoReviewRequest {
   string workspace_uid = 1;
   string checkout = 2;

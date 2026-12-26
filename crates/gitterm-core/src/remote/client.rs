@@ -852,12 +852,15 @@ impl RemoteAgentBackend {
         &self,
         action: HostAction,
     ) -> Result<HostActionResponse, RemoteAgentClientError> {
-        let backfill = matches!(action, HostAction::IndexOlderChats(_));
+        let internal_job = matches!(
+            action,
+            HostAction::IndexOlderChats(_) | HostAction::SnapshotMaintenance(_)
+        );
         let mut request = Request::new(HostActionRequest {
             action: Some(action),
         });
         self.authorize(&mut request)?;
-        let channel = if backfill {
+        let channel = if internal_job {
             self.stream_channel(None).await?
         } else {
             self.channel().await?

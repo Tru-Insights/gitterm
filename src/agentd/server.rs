@@ -1171,8 +1171,37 @@ impl GitTermAgent for GitTermAgentService {
             ));
         }
         self.check_workspace_request(&request)?;
+        let request = request.into_inner();
+        #[cfg(target_os = "macos")]
+        if let Some((action, scope)) = request.action.as_ref().and_then(|action| match action {
+            super::protocol::v6::host_action_request::Action::PrWatch(action) => {
+                action.review_scope.as_ref().map(|scope| (action, scope))
+            }
+            _ => None,
+        }) {
+            let gitterm_core::work::pr_watch::Command::Review(key) =
+                serde_json::from_str(&action.command_json).map_err(|error| {
+                    Status::invalid_argument(format!("Decode PR review: {error}"))
+                })?
+            else {
+                return Err(Status::invalid_argument(
+                    "workspace review scope requires a PR Review command",
+                ));
+            };
+            let scope = scope.clone();
+            let head = host.review_pr_head(&key);
+            host.action(request)
+                .await
+                .map_err(Status::failed_precondition)?;
+            let checkout = self.pr_review_checkout(scope, head, key).await?;
+            let result_json = serde_json::to_string(&checkout)
+                .map_err(|error| Status::internal(format!("Encode PR review checkout: {error}")))?;
+            return Ok(Response::new(super::protocol::v6::HostActionResponse {
+                result_json,
+            }));
+        }
         let result = host
-            .action(request.into_inner())
+            .action(request)
             .await
             .map_err(Status::failed_precondition)?;
         Ok(Response::new(super::protocol::v6::HostActionResponse {

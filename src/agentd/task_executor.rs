@@ -508,7 +508,7 @@ pub(super) async fn action(
                 .map(ActionResult::Ready)
                 .map_err(|e| format!("Encode saved plan limits: {e}"));
         }
-        Action::PrWatch(_) | Action::IndexOlderChats(_) => {
+        Action::PrWatch(_) | Action::IndexOlderChats(_) | Action::SnapshotMaintenance(_) => {
             return Err("Host action must bypass the task executor queue".into());
         }
         Action::SendDelegation(action) => {

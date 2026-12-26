@@ -113,24 +113,7 @@ fn scan(
     }
 }
 
-// Exact call sites deferred to §1.6 of AGENT-ONLY-stage-7-implementation.md.
-const EXCEPTIONS: &[(&str, &str, &str)] = &[
-    (
-        "shell/src/chat.rs",
-        "review_request::review_context",
-        "review popover context",
-    ),
-    (
-        "shell/src/chat/background.rs",
-        "turn_snapshots::maintain_projected_cancellable",
-        "turn snapshot maintenance",
-    ),
-    (
-        "shell/src/work_sidebar.rs",
-        "gh_identity::repository_slug_for",
-        "PR review checkout matching",
-    ),
-];
+const EXCEPTIONS: &[(&str, &str, &str)] = &[];
 
 struct Parsed {
     rules: &'static [&'static str],

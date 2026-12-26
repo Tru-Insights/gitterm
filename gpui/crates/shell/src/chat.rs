@@ -936,52 +936,116 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Subscription {
-        let config = cx
-            .try_global::<crate::work_sidebar::IcedWorkSource>()
-            .map(|source| source.config.clone());
         cx.subscribe_in(
             view,
             window,
             move |pane, view, outcome: &gitterm_gpui_chat::review::ReviewOutcome, window, cx| {
-                use gitterm_gpui_chat::review::{ReviewContext, ReviewOutcome};
+                use gitterm_gpui_chat::review::ReviewOutcome;
                 match outcome {
                     ReviewOutcome::Submit { kind, scope, note } => {
                         pane.submit_review(*kind, scope.clone(), note.clone(), view, window, cx);
                     }
                     ReviewOutcome::ContextRequested => {
-                        let cwd = pane.saved.cwd.clone();
-                        let config = config.clone();
-                        let load = cx.background_executor().spawn(async move {
-                            let context = gitterm_core::review_request::review_context(&cwd, None);
-                            ReviewContext {
-                                base: context.base,
-                                base_source: context.base_source,
-                                ahead: context.ahead,
-                                head: context.head,
-                                dirty: context.dirty,
-                                error: context.error,
-                                config: config
-                                    .map(|config| {
-                                        crate::workspace_config::load_iced_settings_from(&config)
-                                            .review
-                                    })
-                                    .unwrap_or_default(),
-                            }
-                        });
-                        let view = view.downgrade();
-                        // Reopening replaces the task, so an earlier context
-                        // cannot reset a newer opening's draft.
-                        pane._review_context_load =
-                            Some(cx.spawn_in(window, async move |_, cx| {
-                                let context = load.await;
-                                let _ = view.update_in(cx, |view, window, cx| {
-                                    view.set_review_context(context, window, cx)
-                                });
-                            }));
+                        pane.request_review_context(view, window, cx);
                     }
                 }
             },
         )
+    }
+
+    fn request_review_context(
+        &mut self,
+        view: &Entity<ChatView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gitterm_core::remote::{protocol::v6::RepoReviewContextRequest, repo};
+        use gitterm_gpui_chat::review::ReviewContext;
+
+        let checkout = self.saved.cwd.clone();
+        let tab = self.tab_context;
+        let config = cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .map(|live| live.settings().review.clone());
+        let preview_source = if config.is_none() && !self.controller.live {
+            cx.try_global::<crate::work_sidebar::IcedWorkSource>()
+                .map(|source| source.config.clone())
+        } else {
+            None
+        };
+        let launch = (|| {
+            let (workspace, _) = tab.ok_or("Review context needs an admitted workspace")?;
+            let owner = cx
+                .try_global::<crate::work_sidebar::IcedWorkSource>()
+                .and_then(|work| work.owner.upgrade())
+                .ok_or("Review context needs the owning agent")?;
+            let owner = owner.read(cx);
+            let executor = owner.repo_executor().ok_or("Review agent is unavailable")?;
+            let scope = owner.repo_scope(workspace, cx)?;
+            Ok::<_, String>((executor, scope))
+        })();
+        let view = view.downgrade();
+        // Reopening replaces the waiting task before the new response is applied.
+        self._review_context_load = Some(cx.spawn_in(window, async move |pane, cx| {
+            let result = match launch {
+                Ok((executor, scope)) => {
+                    let path = checkout.to_string_lossy().into_owned();
+                    executor
+                        .spawn(async move {
+                            let mut client = scope.client().await.map_err(repo::message)?;
+                            let mut request = scope
+                                .request(RepoReviewContextRequest {
+                                    workspace_uid: scope.workspace_uid.clone(),
+                                    checkout: path,
+                                })
+                                .map_err(repo::message)?;
+                            request.set_timeout(std::time::Duration::from_secs(10));
+                            let response = client
+                                .review_context(request)
+                                .await
+                                .map_err(repo::message)?;
+                            Ok(response.into_inner())
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result)
+                }
+                Err(error) => Err(error),
+            };
+            let config = match (config, preview_source) {
+                (Some(config), _) => config,
+                (None, Some(source)) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            crate::workspace_config::load_iced_settings_from(&source).review
+                        })
+                        .await
+                }
+                (None, None) => Default::default(),
+            };
+            let context = match result {
+                Ok(row) => ReviewContext {
+                    base: row.base,
+                    base_source: row.base_source,
+                    ahead: row.ahead,
+                    head: row.head,
+                    dirty: row.dirty,
+                    error: row.error,
+                    config,
+                },
+                Err(error) => ReviewContext {
+                    error: Some(error),
+                    config,
+                    ..Default::default()
+                },
+            };
+            let _ = pane.update_in(cx, |pane, window, cx| {
+                if pane.saved.cwd == checkout && pane.tab_context == tab {
+                    let _ =
+                        view.update(cx, |view, cx| view.set_review_context(context, window, cx));
+                }
+            });
+        }));
     }
     fn intent_callback(weak: gpui::WeakEntity<Self>) -> gitterm_gpui_chat::IntentCallback {
         Rc::new(move |intent, cx| {
@@ -2281,12 +2345,18 @@ impl From<Session> for OwnedRuntime {
 pub(crate) struct RuntimeShutdown {
     sender: std::sync::mpsc::Sender<ShutdownCommand>,
     maintenance: gitterm_core::shutdown::Operations,
+    maintenance_cancel: tokio::sync::watch::Sender<bool>,
+    snapshot_actions:
+        Arc<std::sync::Mutex<Vec<gitterm_core::remote::protocol::v6::SnapshotMaintenanceAction>>>,
 }
 type ShutdownJob = Box<dyn FnOnce() -> std::result::Result<(), String> + Send>;
-type SnapshotJob = Box<
-    dyn FnOnce(gitterm_core::turn_snapshots::MaintenanceControl) -> std::result::Result<(), String>
-        + Send,
->;
+struct SnapshotControl {
+    closed: tokio::sync::watch::Receiver<bool>,
+    #[cfg(test)]
+    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+type SnapshotJob = Box<dyn FnOnce(SnapshotControl) -> std::result::Result<(), String> + Send>;
+
 enum ShutdownCommand {
     SnapshotMaintenance(SnapshotJob),
     Session(OwnedRuntime),
@@ -2314,6 +2384,7 @@ impl RuntimeShutdown {
         let (sender, receiver) = std::sync::mpsc::channel();
         let maintenance = gitterm_core::shutdown::Operations::default();
         let periodic = maintenance.clone();
+        let (maintenance_cancel, maintenance_closed) = tokio::sync::watch::channel(false);
         let started = start(Box::new(move || {
             let executor = match tokio::runtime::Builder::new_current_thread().build() {
                 Ok(executor) => executor,
@@ -2329,8 +2400,11 @@ impl RuntimeShutdown {
                         if periodic.started() {
                             continue;
                         }
+                        #[cfg(test)]
                         let cancelled = periodic.clone();
-                        let control = gitterm_core::turn_snapshots::MaintenanceControl {
+                        let control = SnapshotControl {
+                            closed: maintenance_closed.clone(),
+                            #[cfg(test)]
                             cancelled: Arc::new(move || cancelled.started()),
                         };
                         let (send, receive) = std::sync::mpsc::sync_channel(1);
@@ -2411,9 +2485,12 @@ impl RuntimeShutdown {
         Arc::new(Self {
             sender,
             maintenance,
+            maintenance_cancel,
+            snapshot_actions: Default::default(),
         })
     }
     pub(crate) fn begin_quit(&self) {
+        self.maintenance_cancel.send_replace(true);
         self.maintenance.begin(crate::lifetime::DRAIN_TIMEOUT);
     }
     fn enqueue(&self, mut session: OwnedRuntime) -> std::result::Result<(), OwnedRuntime> {
