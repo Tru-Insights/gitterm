@@ -338,27 +338,7 @@ fn snapshot(mut environment: Option<&mut Environment>) -> io::Result<Vec<Process
 }
 
 #[cfg(target_os = "macos")]
-fn process_ids() -> io::Result<Vec<Pid>> {
-    // Worker descendants inherit the guard's real UID. Leave other users'
-    // processes out of the snapshot, since macOS may hide their BSD details.
-    const PROC_RUID_ONLY: libc::c_uint = 5;
-    let uid = unsafe { libc::getuid() };
-    let mut pids = vec![0; 2048];
-    loop {
-        let bytes = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
-        let written =
-            unsafe { libc::proc_listpids(PROC_RUID_ONLY, uid, pids.as_mut_ptr().cast(), bytes) };
-        if written <= 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let count = written as usize / std::mem::size_of::<Pid>();
-        if count < pids.len() {
-            pids.truncate(count);
-            return Ok(pids);
-        }
-        pids.resize(pids.len() * 2, 0);
-    }
-}
+use gitterm_core::worker_process::macos::same_user_pids as process_ids;
 
 #[cfg(target_os = "macos")]
 fn process_info(pid: Pid) -> io::Result<Option<Process>> {

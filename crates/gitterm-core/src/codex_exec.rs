@@ -1,19 +1,8 @@
 //! `codex exec` runs a chat started outside GitTerm's tools (TRU-212).
 //!
-//! A chat that runs `codex exec …` in a (background) Bash starts Codex as a
-//! descendant of its own `claude` process: `claude` → `zsh` → `timeout` →
-//! `node …/bin/codex exec` → the native `codex` binary. GitTerm cannot
-//! stop or adopt such a run, but it can show it: the [`Watcher`] walks
-//! each local Claude chat's process tree on GitTerm's 5-second tick (off
-//! the UI thread), keeps the native `codex` processes whose subcommand is
-//! `exec`, and maps each to the rollout it holds open
-//! (`~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl`).
-//!
-//! Discovery is macOS-only and uses `libproc` directly, no `ps` or
-//! `lsof`: `proc_listchildpids` for the tree, `PROC_PIDTBSDINFO` for each
-//! process's name and start, `KERN_PROCARGS2` for the arguments of a
-//! `codex` process (once per process), and `PROC_PIDLISTFDS` +
-//! `PROC_PIDFDVNODEPATHINFO` for its open files.
+//! The agent discovers native Codex processes on chat and session-file
+//! events. A chat's launch marker can still identify its Bash descendants
+//! after reparenting. macOS discovery uses libproc and KERN_PROCARGS2.
 //!
 //! A rollout is never read whole (some are hundreds of megabytes): its
 //! first line (`session_meta`) once, its last 64 KiB (1 MiB when that
@@ -518,7 +507,9 @@ pub trait Processes {
     fn open_files(&self, pid: u32) -> Result<Vec<OpenFile>, String>;
 }
 
-type RunKey = (u32, i64);
+pub type RunKey = (u32, i64);
+
+pub const CHAT_RUN_ENV: &str = "GITTERM_V6_CHAT_RUN";
 
 #[derive(Debug, Default)]
 struct TailCache {
@@ -556,6 +547,7 @@ struct Run {
     started_at_ms: i64,
     args: ExecArgs,
     rollout: Option<(PathBuf, SessionMeta, TailCache)>,
+    candidate: Option<PathBuf>,
     subs: Vec<Sub>,
     /// Heads never change, but a subagent's parent may be found later.
     /// `None` is an unreadable head; unresolved metadata stays cached.
@@ -643,19 +635,7 @@ impl Watcher {
                         self.not_runs.insert(key);
                         continue;
                     }
-                    self.runs.insert(
-                        key,
-                        Run {
-                            tab_id: root.tab_id,
-                            pid: proc.pid,
-                            start_us: proc.start_us,
-                            started_at_ms: proc.start_us / 1000,
-                            args: parse_exec_args(&argv),
-                            rollout: None,
-                            subs: Vec::new(),
-                            heads: HashMap::new(),
-                        },
-                    );
+                    self.adopt(key, root.tab_id, parse_exec_args(&argv));
                 }
             }
         }
@@ -664,101 +644,156 @@ impl Watcher {
         let mut out = Vec::new();
         let keys: Vec<RunKey> = self.runs.keys().copied().collect();
         for key in keys {
-            let Some(mut run) = self.runs.remove(&key) else {
-                continue;
-            };
-            // An adopted run can outlive its chat and be reparented.
-            // A query error is not evidence of exit; retain it and retry.
-            let identity = procs.info(run.pid);
-            let live = match &identity {
-                Ok(info) => info
-                    .as_ref()
-                    .is_some_and(|info| info.start_us == run.start_us),
+            let live = match procs.info(key.0) {
+                Ok(info) => Some(info.is_some_and(|info| info.start_us == key.1)),
                 Err(error) => {
-                    self.log_once("checking a codex process's identity", error);
-                    true
+                    self.log_once("checking a codex process's identity", &error);
+                    None
                 }
             };
-            let mut errors = Vec::new();
-            if live && identity.is_ok() {
-                refresh_run(&mut run, procs, &mut errors);
-            } else if !live {
-                // One last look at what it did before it ended.
-                if let Some((path, _, tail)) = run.rollout.as_mut() {
-                    if let Err(e) = tail.refresh(path) {
-                        errors.push(("reading a rollout's tail", e));
-                    }
-                }
-            }
-            for (what, error) in errors {
-                self.log_once(what, &error);
-            }
-            out.push((run.tab_id, view(&run, live, now_ms)));
-            if live {
-                self.runs.insert(key, run);
-            }
+            out.extend(self.refresh(procs, key, live, now_ms, None));
         }
         out
     }
+
+    pub fn adopt(&mut self, key: RunKey, tab_id: usize, args: ExecArgs) {
+        self.runs.entry(key).or_insert_with(|| Run {
+            tab_id,
+            pid: key.0,
+            start_us: key.1,
+            started_at_ms: key.1 / 1000,
+            args,
+            rollout: None,
+            candidate: None,
+            subs: Vec::new(),
+            heads: HashMap::new(),
+        });
+    }
+
+    pub fn pending_path(&self, key: RunKey) -> Option<&Path> {
+        self.runs.get(&key)?.candidate.as_deref()
+    }
+
+    pub fn forget(&mut self, key: RunKey) {
+        self.runs.remove(&key);
+    }
+
+    /// Refresh a discovered run. Native path events supply just the changed
+    /// rollouts; the legacy fixture walk supplies no path list.
+    pub fn refresh(
+        &mut self,
+        procs: &dyn Processes,
+        key: RunKey,
+        live: Option<bool>,
+        now_ms: i64,
+        paths: Option<&[PathBuf]>,
+    ) -> Option<(usize, RunView)> {
+        let mut run = self.runs.remove(&key)?;
+        let mut errors = Vec::new();
+        match live {
+            Some(true) => refresh_run(&mut run, procs, &mut errors, paths),
+            Some(false) => {
+                // Read the tail once more after the process has stopped writing.
+                if let Some((path, _, tail)) = run.rollout.as_mut() {
+                    if let Err(error) = tail.refresh(path) {
+                        errors.push(("reading a rollout's tail", error));
+                    }
+                }
+                for sub in &mut run.subs {
+                    if let Err(error) = sub.tail.refresh(&sub.path) {
+                        errors.push(("reading a subagent rollout's tail", error));
+                    }
+                }
+            }
+            None => {}
+        }
+        for (what, error) in errors {
+            self.log_once(what, &error);
+        }
+        let live = live != Some(false);
+        let update = (run.tab_id, view(&run, live, now_ms));
+        if live {
+            self.runs.insert(key, run);
+        }
+        Some(update)
+    }
 }
 
-fn refresh_run(run: &mut Run, procs: &dyn Processes, errors: &mut Vec<(&'static str, String)>) {
+fn refresh_run(
+    run: &mut Run,
+    procs: &dyn Processes,
+    errors: &mut Vec<(&'static str, String)>,
+    changed: Option<&[PathBuf]>,
+) {
     // Only a writable descriptor can establish ownership. A transcript on
     // stdin is history, even if its session_meta says "exec".
-    let files = procs.open_files(run.pid);
-    match procs.info(run.pid) {
-        Ok(Some(info)) if info.start_us == run.start_us => {}
-        Ok(_) => return,
-        Err(error) => {
-            errors.push(("checking a codex process after reading open files", error));
+    if let (Some(paths), Some((rollout, _, tail))) = (changed, run.rollout.as_mut()) {
+        let mut all_known = true;
+        for path in paths {
+            let cache = if path == rollout {
+                Some(&mut *tail)
+            } else {
+                run.subs
+                    .iter_mut()
+                    .find(|sub| &sub.path == path)
+                    .map(|sub| &mut sub.tail)
+            };
+            if let Some(tail) = cache {
+                if let Err(error) = tail.refresh(path) {
+                    errors.push(("reading a rollout's tail", error));
+                }
+            } else {
+                all_known = false;
+            }
+        }
+        if all_known {
             return;
         }
     }
     let mut candidates = std::collections::BTreeSet::new();
-    match files {
-        Ok(files) => {
-            let mut paths: Vec<_> = files
-                .into_iter()
-                .filter(|file| file.writable && is_rollout_path(&file.path))
-                .map(|file| file.path)
-                .collect();
-            // A still-open subagent can be outside both scanned day folders.
-            candidates.extend(paths.iter().cloned());
-            if run.rollout.is_none() {
-                paths.sort_by_key(|path| {
-                    std::cmp::Reverse((rollout_name_time_ms(path), path.clone()))
-                });
-                for path in paths {
-                    let Some(meta) = head(run, &path, errors) else {
-                        // The newest writer may still be writing session_meta.
-                        // Do not lock onto an older rollout while it is pending.
-                        break;
-                    };
-                    if meta.source == RolloutSource::Exec {
-                        run.rollout = Some((path, meta, TailCache::default()));
-                        break;
+    if changed.is_none() || run.rollout.is_none() {
+        let files = procs.open_files(run.pid);
+        match procs.info(run.pid) {
+            Ok(Some(info)) if info.start_us == run.start_us => {}
+            Ok(_) => return,
+            Err(error) => {
+                errors.push(("checking a codex process after reading open files", error));
+                return;
+            }
+        }
+        match files {
+            Ok(files) => {
+                let mut paths: Vec<_> = files
+                    .into_iter()
+                    .filter(|file| file.writable && is_rollout_path(&file.path))
+                    .map(|file| file.path)
+                    .collect();
+                // A still-open subagent can be outside both scanned day folders.
+                candidates.extend(paths.iter().cloned());
+                if run.rollout.is_none() {
+                    paths.sort_by_key(|path| {
+                        std::cmp::Reverse((rollout_name_time_ms(path), path.clone()))
+                    });
+                    for path in paths {
+                        let Some(meta) = head(run, &path, errors) else {
+                            // A native write can complete this file's first line.
+                            run.candidate = Some(path);
+                            break;
+                        };
+                        if meta.source == RolloutSource::Exec {
+                            run.candidate = None;
+                            run.rollout = Some((path, meta, TailCache::default()));
+                            break;
+                        }
                     }
                 }
             }
+            Err(e) => errors.push(("listing a codex process's open files", e)),
         }
-        Err(e) => errors.push(("listing a codex process's open files", e)),
     }
     let Some(run_path) = run.rollout.as_ref().map(|(path, _, _)| path.clone()) else {
         return;
     };
-    // Subagents written since the run started, in its day folder and
-    // today's (a run past midnight).
-    let mut dirs: Vec<PathBuf> = run_path
-        .parent()
-        .map(Path::to_path_buf)
-        .into_iter()
-        .collect();
-    if let Some(root) = run_path.ancestors().nth(4) {
-        let today = root.join(chrono::Local::now().format("%Y/%m/%d").to_string());
-        if !dirs.contains(&today) {
-            dirs.push(today);
-        }
-    }
     // A previously seen child may leave the scanned day folders before its
     // parent appears. Its complete metadata must still be reconsidered.
     for (path, meta) in &run.heads {
@@ -769,29 +804,45 @@ fn refresh_run(run: &mut Run, procs: &dyn Processes, errors: &mut Vec<(&'static 
             candidates.insert(path.clone());
         }
     }
-    for dir in dirs {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                errors.push((
-                    "listing a Codex sessions folder",
-                    format!("{}: {e}", dir.display()),
-                ));
-                continue;
+    if let Some(paths) = changed {
+        candidates.extend(paths.iter().filter(|path| **path != run_path).cloned());
+    } else {
+        // The fixture walk also discovers subagents without native events.
+        let mut dirs: Vec<_> = run_path
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
+        if let Some(root) = run_path.ancestors().nth(4) {
+            let today = root.join(chrono::Local::now().format("%Y/%m/%d").to_string());
+            if !dirs.contains(&today) {
+                dirs.push(today);
             }
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if matches!(run.heads.get(&path), Some(None)) || !is_rollout_path(&path) {
-                continue;
-            }
-            // Names carry seconds; allow for the second the run began in.
-            match rollout_name_time_ms(&path) {
-                Some(at) if at + 1000 >= run.started_at_ms => {
-                    candidates.insert(path);
+        }
+        for dir in dirs {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    errors.push((
+                        "listing a Codex sessions folder",
+                        format!("{}: {e}", dir.display()),
+                    ));
+                    continue;
                 }
-                _ => {}
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if matches!(run.heads.get(&path), Some(None)) || !is_rollout_path(&path) {
+                    continue;
+                }
+                // Names carry seconds; allow for the second the run began in.
+                match rollout_name_time_ms(&path) {
+                    Some(at) if at + 1000 >= run.started_at_ms => {
+                        candidates.insert(path);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -927,7 +978,8 @@ fn view(run: &Run, live: bool, now_ms: i64) -> RunView {
                         "running"
                     } else {
                         "done"
-                    },
+                    }
+                    .into(),
                     activity: sub.tail.summary.activity.clone(),
                     rollout_path: sub.path.display().to_string(),
                 }
@@ -956,7 +1008,7 @@ mod sys {
         std::io::Error::last_os_error()
     }
 
-    pub fn argv(pid: u32) -> Result<Vec<String>, String> {
+    pub fn args_and_marker(pid: u32) -> Result<(Vec<String>, Option<uuid::Uuid>, bool), String> {
         let mut argmax: libc::c_int = 0;
         let mut size = std::mem::size_of::<libc::c_int>();
         let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -996,9 +1048,9 @@ mod sys {
 
     /// `KERN_PROCARGS2`: argc (native int), the exec path, NUL padding,
     /// then argc NUL-terminated arguments (then the environment).
-    pub fn parse_procargs2(buf: &[u8]) -> Vec<String> {
+    pub fn parse_procargs2(buf: &[u8]) -> (Vec<String>, Option<uuid::Uuid>, bool) {
         if buf.len() < 4 {
-            return Vec::new();
+            return (Vec::new(), None, false);
         }
         let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
         let mut rest = &buf[4..];
@@ -1007,10 +1059,25 @@ mod sys {
         rest = &rest[path_end..];
         let start = rest.iter().position(|b| *b != 0).unwrap_or(rest.len());
         rest = &rest[start..];
-        rest.split(|b| *b == 0)
+        let mut fields = rest.split(|b| *b == 0);
+        let argv = fields
+            .by_ref()
             .take(argc)
             .map(|arg| String::from_utf8_lossy(arg).into_owned())
-            .collect()
+            .collect();
+        let mut readable = false;
+        let mut marker = None;
+        for field in fields.take_while(|field| !field.is_empty()) {
+            readable = true;
+            if let Some(value) = field
+                .strip_prefix(super::CHAT_RUN_ENV.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"="))
+            {
+                marker = std::str::from_utf8(value).ok().and_then(|s| s.parse().ok());
+                break;
+            }
+        }
+        (argv, marker, readable)
     }
 
     const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
@@ -1111,6 +1178,23 @@ mod sys {
 }
 
 #[cfg(target_os = "macos")]
+impl Libproc {
+    pub fn codex_processes(&self) -> std::io::Result<impl Iterator<Item = ProcInfo>> {
+        Ok(crate::worker_process::macos::same_user_pids()?
+            .into_iter()
+            .filter_map(|pid| sys::info(pid as u32).ok().flatten())
+            .filter(|info| info.comm == "codex"))
+    }
+
+    pub fn args_and_marker(
+        &self,
+        pid: u32,
+    ) -> Result<(Vec<String>, Option<uuid::Uuid>, bool), String> {
+        sys::args_and_marker(pid)
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl Processes for Libproc {
     fn info(&self, pid: u32) -> Result<Option<ProcInfo>, String> {
         sys::info(pid)
@@ -1121,7 +1205,7 @@ impl Processes for Libproc {
     }
 
     fn argv(&self, pid: u32) -> Result<Vec<String>, String> {
-        sys::argv(pid)
+        sys::args_and_marker(pid).map(|(argv, _, _)| argv)
     }
 
     fn open_files(&self, pid: u32) -> Result<Vec<OpenFile>, String> {
@@ -2069,7 +2153,7 @@ mod tests {
                 nickname: Some("Ada".into()),
                 agent_path: Some("/root/review".into()),
                 depth: Some(1),
-                state: "done",
+                state: "done".into(),
                 activity: None,
                 rollout_path: "/s/rollout-b.jsonl".into(),
             }],
@@ -2181,7 +2265,10 @@ mod tests {
     fn procargs2_layout() {
         let mut buf = 3i32.to_ne_bytes().to_vec();
         buf.extend_from_slice(b"/bin/codex\0\0\0\0codex\0exec\0brief text\0HOME=/x\0");
-        assert_eq!(sys::parse_procargs2(&buf), ["codex", "exec", "brief text"]);
-        assert!(sys::parse_procargs2(&[1, 0]).is_empty());
+        assert_eq!(
+            sys::parse_procargs2(&buf).0,
+            ["codex", "exec", "brief text"]
+        );
+        assert!(sys::parse_procargs2(&[1, 0]).0.is_empty());
     }
 }

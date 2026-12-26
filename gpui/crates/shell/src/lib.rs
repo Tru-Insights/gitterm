@@ -296,7 +296,7 @@ pub struct Shell {
     find_state: Rc<RefCell<find_sidebar::State>>,
     strip_title_wait: Option<(gpui::Task<()>, HashMap<SessionId, String>)>,
     find_searches: find_sidebar::search::Searches,
-    visible_acp: RefCell<HashMap<gpui::EntityId, gpui::WeakEntity<chat::ChatPane>>>,
+    visible_chats: RefCell<HashMap<gpui::EntityId, gpui::WeakEntity<chat::ChatPane>>>,
     find_views: HashMap<String, find_sidebar::FindViews>,
     find_key: RefCell<Option<find_sidebar::FactsKey>>,
     find_expiry: std::cell::Cell<Option<std::time::SystemTime>>,
@@ -990,7 +990,7 @@ impl Shell {
             find_state: Default::default(),
             strip_title_wait: None,
             find_searches: Default::default(),
-            visible_acp: RefCell::default(),
+            visible_chats: RefCell::default(),
             find_views: HashMap::new(),
             find_key: RefCell::new(None),
             find_expiry: std::cell::Cell::new(None),
@@ -1131,7 +1131,7 @@ impl Shell {
             }
         }
         shell.load_active_iced_history(window, cx);
-        shell.sync_acp_visibility(true, cx);
+        shell.sync_chat_visibility(true, cx);
         shell.watch_chat_background(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
             theme::set_font_sizes(fonts, cx);
@@ -1157,20 +1157,20 @@ impl Shell {
         shell.sync_task_directories(cx);
         Ok(shell)
     }
-    fn sync_acp_visibility(&self, show: bool, cx: &App) {
+    fn sync_chat_visibility(&self, show: bool, cx: &mut App) {
         let active = self.active_workspace(cx);
         let next: HashMap<_, _> = self
             .workspaces
             .iter()
             .filter(|state| show && Some(state.workspace.id) == active)
             .flat_map(|state| {
+                let app: &App = cx;
                 state
                     .panes
                     .iter()
-                    .filter_map(move |(id, pane)| match &pane.read(cx).content {
+                    .filter_map(move |(id, pane)| match &pane.read(app).content {
                         pane::PaneContent::PreviewChat(chat)
-                            if chat.read(cx).is_live_acp()
-                                && content_pane_visible(state, id, cx) =>
+                            if content_pane_visible(state, id, app) =>
                         {
                             Some((chat.entity_id(), chat.downgrade()))
                         }
@@ -1178,19 +1178,19 @@ impl Shell {
                     })
             })
             .collect();
-        let mut previous = self.visible_acp.borrow_mut();
+        let mut previous = self.visible_chats.borrow_mut();
         for (id, chat) in &*previous {
             if !next.contains_key(id)
                 && let Some(chat) = chat.upgrade()
             {
-                chat.read(cx).set_acp_visible(false);
+                chat.update(cx, |chat, cx| chat.set_chat_visible(false, cx));
             }
         }
         for (id, chat) in &next {
             if !previous.contains_key(id)
                 && let Some(chat) = chat.upgrade()
             {
-                chat.read(cx).set_acp_visible(true);
+                chat.update(cx, |chat, cx| chat.set_chat_visible(true, cx));
             }
         }
         *previous = next;
@@ -1198,7 +1198,7 @@ impl Shell {
 
     fn retry_visible_read_only_acp(&self, cx: &mut Context<Self>) {
         for chat in self
-            .visible_acp
+            .visible_chats
             .borrow()
             .values()
             .filter_map(|chat| chat.upgrade())
@@ -1216,7 +1216,7 @@ impl Shell {
                 .borrow()
                 .selected(&self.find_owner(cx))
                 .is_some();
-        self.sync_acp_visibility(!find_selected, cx);
+        self.sync_chat_visibility(!find_selected, cx);
         let mut visible: Vec<String> = self
             .workspaces
             .iter()

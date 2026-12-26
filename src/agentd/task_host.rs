@@ -623,6 +623,10 @@ impl AgentTaskHost {
             Arc::new(|| Err("PR client not supplied by test".into()));
         #[cfg(target_os = "macos")]
         let local_services = services.clone();
+        #[cfg(target_os = "macos")]
+        if let Some(home) = &pr_home {
+            local.watch_codex_sessions(home);
+        }
         let prs = gitterm_core::work::pr_watch::LivePrs::new(
             work_root.to_path_buf(),
             task_store_path,

@@ -5292,7 +5292,14 @@ fn live_outside_tool_codex_run_updates_one_card_and_roster_without_persistence(
     cx: &mut TestAppContext,
 ) {
     use gitterm_core::chat::external::{Activity, RunState, RunView, SubagentView};
-    let (chat, cx) = setup(vec![], cx);
+    let count = 10_000;
+    let records = (0..count)
+        .map(|_| Record {
+            at_ms: None,
+            entry: Entry::UserPrompt("Fixture prompt".into()),
+        })
+        .collect();
+    let (chat, cx) = setup(records, cx);
     let run = RunView {
         key: "103-1000".into(),
         pid: 103,
@@ -5316,23 +5323,27 @@ fn live_outside_tool_codex_run_updates_one_card_and_roster_without_persistence(
             nickname: Some("Synthetic".into()),
             agent_path: Some("/root/check".into()),
             depth: Some(1),
-            state: "running",
+            state: "running".into(),
             activity: None,
             rollout_path: "/synthetic/rollout.jsonl".into(),
         }],
     };
     chat.update(cx, |view, cx| {
+        assert_eq!(view.model.rows.len(), count);
+        let _ = view.derived.get(&view.model);
+        let walks = perf::BLOCKS.get();
+        let saved = view.fixture_composer.conversation.len();
         view.set_external_runs(vec![run.clone()], cx);
-        assert_eq!(view.model.rows.len(), 1);
+        assert_eq!(view.model.rows.len(), count + 1);
         assert_eq!(view.roster.len(), 2);
         assert!(
-            view.model.rows[0]
+            view.model.rows[count]
                 .title
                 .contains("Codex (exec) · gpt-fixture · in checkout · running")
         );
-        assert!(view.model.rows[0].body.contains("cannot stop or adopt"));
+        assert!(view.model.rows[count].body.contains("cannot stop or adopt"));
         assert!(
-            crate::model::plain_markdown(&view.model.rows[0].body)
+            crate::model::plain_markdown(&view.model.rows[count].body)
                 .contains("↳ Synthetic (/root/check) · running")
         );
         view.set_roster(vec![], cx);
@@ -5340,16 +5351,23 @@ fn live_outside_tool_codex_run_updates_one_card_and_roster_without_persistence(
         let mut done = run;
         done.state = RunState::Finished;
         done.ended_at_ms = Some(2000);
-        done.subagents[0].state = "done";
+        done.subagents[0].state = "done".into();
         view.set_external_runs(vec![done], cx);
-        assert_eq!(view.model.rows.len(), 1);
-        assert!(view.model.rows[0].title.ends_with("finished"));
+        assert_eq!(view.model.rows.len(), count + 1);
+        assert!(view.model.rows[count].title.ends_with("finished"));
         assert!(
             view.roster
                 .iter()
                 .all(|row| row.state == roster::WorkerState::Done)
         );
-        assert!(view.fixture_composer.conversation.is_empty());
+        let projection = view.derived.get(&view.model);
+        assert_eq!(projection.starts.last(), Some(&count));
+        assert_eq!(
+            perf::BLOCKS.get(),
+            walks,
+            "the live card did not rebuild the transcript"
+        );
+        assert_eq!(view.fixture_composer.conversation.len(), saved);
     });
 }
 

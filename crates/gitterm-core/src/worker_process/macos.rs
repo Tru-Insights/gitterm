@@ -339,6 +339,29 @@ pub fn descendants(pid: u32) -> Result<Vec<ProcInfo>, String> {
     Ok(out)
 }
 
+/// Restrict process discovery to the agent's real UID.
+pub fn same_user_pids() -> std::io::Result<Vec<libc::pid_t>> {
+    const PROC_RUID_ONLY: libc::c_uint = 5;
+    // SAFETY: getuid has no arguments.
+    let uid = unsafe { libc::getuid() };
+    let mut pids = vec![0; 2048];
+    loop {
+        let bytes = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+        // SAFETY: the buffer holds bytes bytes of process IDs.
+        let written =
+            unsafe { libc::proc_listpids(PROC_RUID_ONLY, uid, pids.as_mut_ptr().cast(), bytes) };
+        if written <= 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let count = written as usize / std::mem::size_of::<libc::pid_t>();
+        if count < pids.len() {
+            pids.truncate(count);
+            return Ok(pids);
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+}
+
 #[cfg(test)]
 mod recorded_launch_tests {
     use super::*;

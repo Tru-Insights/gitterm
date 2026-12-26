@@ -5,6 +5,7 @@ pub const LOCAL_DESKTOP_PID: &str = "gitterm-local-desktop-pid";
 pub const WORKSPACE_CAPABILITY: &str = "gitterm-workspace-catalog";
 pub const WORKSPACE_UID_SELECTOR: &str = "gitterm-workspace-uid";
 pub const PHONE_CAPABILITIES: &str = "x-gitterm-phone-capabilities";
+pub const CHAT_EXTERNAL_RUNS_HEADER: &str = "x-gitterm-chat-external-runs";
 pub const STAGE7_CAPABILITY: &str = "gitterm-stage7";
 pub const STAGE4_CAPABILITY: &str = "gitterm-stage4";
 pub const STORES_HEADER: &str = "gitterm-stage4-stores";
@@ -20,6 +21,7 @@ pub const FORWARD: &[&str] = &[
     "user-agent",
     WORKSPACE_CAPABILITY,
     WORKSPACE_UID_SELECTOR,
+    CHAT_EXTERNAL_RUNS_HEADER,
     STAGE7_CAPABILITY,
 ];
 

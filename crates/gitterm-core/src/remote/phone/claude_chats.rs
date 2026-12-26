@@ -761,6 +761,22 @@ impl ChatState {
     }
 }
 
+type RunUpdate = Arc<HarnessEvent>;
+
+struct ExternalRuns {
+    latest: std::collections::BTreeMap<String, crate::chat::external::RunView>,
+    updates: broadcast::Sender<RunUpdate>,
+}
+
+impl Default for ExternalRuns {
+    fn default() -> Self {
+        Self {
+            latest: Default::default(),
+            updates: broadcast::channel(64).0,
+        }
+    }
+}
+
 /// One agent-owned chat.
 pub struct Chat {
     chat_id: String,
@@ -779,6 +795,7 @@ pub struct Chat {
     watcher: Watcher,
     acp: bool,
     runtime_generation: Option<String>,
+    external_runs: Mutex<Option<ExternalRuns>>,
     #[cfg(feature = "acp-host")]
     journal: OnceLock<acp_journal::Journal>,
 }
@@ -834,6 +851,7 @@ impl Chat {
             watcher: Arc::default(),
             acp: false,
             runtime_generation: None,
+            external_runs: Mutex::default(),
             #[cfg(feature = "acp-host")]
             journal: OnceLock::new(),
         })
@@ -1403,6 +1421,26 @@ impl Chat {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ChatState> {
         self.state.lock().expect("claude chat state poisoned")
+    }
+
+    pub fn watch_external_runs(&self) -> (HarnessEvent, broadcast::Receiver<RunUpdate>) {
+        let mut state = self.external_runs.lock().unwrap();
+        let state = state.get_or_insert_with(ExternalRuns::default);
+        (
+            HarnessEvent::ExternalRuns(state.latest.values().cloned().collect()),
+            state.updates.subscribe(),
+        )
+    }
+
+    fn update_external_runs(&self, runs: Vec<crate::chat::external::RunView>) {
+        let mut state = self.external_runs.lock().unwrap();
+        let state = state.get_or_insert_with(ExternalRuns::default);
+        for run in &runs {
+            state.latest.insert(run.key.clone(), run.clone());
+        }
+        let _ = state
+            .updates
+            .send(Arc::new(HarnessEvent::ExternalRuns(runs)));
     }
 
     /// Number, buffer and fan out one event from the process.
@@ -2164,6 +2202,7 @@ impl ClaudeChatRegistry {
             runtime_generation: acp_watcher
                 .is_some()
                 .then(|| uuid::Uuid::new_v4().to_string()),
+            external_runs: Mutex::default(),
             watcher: acp_watcher.unwrap_or_else(|| self.watcher.clone()),
             #[cfg(feature = "acp-host")]
             journal: OnceLock::new(),
@@ -2354,6 +2393,12 @@ async fn pump(
     let mut identity_failed = false;
     while let Some(event) = events.recv().await {
         let event = match event {
+            RuntimeEvent::Harness(HarnessEvent::ExternalRuns(runs)) => {
+                if !identity_failed {
+                    chat.update_external_runs(runs);
+                }
+                continue;
+            }
             RuntimeEvent::Harness(event) => event,
             RuntimeEvent::CommandOutcome {
                 correlation,

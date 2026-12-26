@@ -1546,6 +1546,12 @@ impl RemoteAgentBackend {
         let mut request = Request::new(outbound);
         self.authorize(&mut request)?;
         let mut client = GitTermAgentClient::new(channel);
+        if !acp {
+            request.metadata_mut().insert(
+                super::metadata::CHAT_EXTERNAL_RUNS_HEADER,
+                "1".parse().unwrap(),
+            );
+        }
         let (operation, response) = if acp {
             ("acp_chat", client.acp_chat(request).await)
         } else {

@@ -545,6 +545,9 @@ pub(crate) struct ChatPane {
     _history_load: Option<gpui::Task<()>>,
     saved: SavedChat,
     acp_visible: tokio::sync::watch::Sender<bool>,
+    external_runs_visible: bool,
+    pending_external_runs:
+        std::collections::BTreeMap<String, gitterm_core::chat::external::RunView>,
     #[cfg(test)]
     acp_attention_owner: Option<gpui::EntityId>,
     acp_read_only: Option<String>,
@@ -576,6 +579,23 @@ impl ChatPane {
             let changed = *previous != visible;
             *previous = visible;
             changed
+        });
+    }
+
+    pub(crate) fn set_chat_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.is_live_acp() {
+            self.set_acp_visible(visible);
+        }
+        if self.external_runs_visible == visible {
+            return;
+        }
+        self.external_runs_visible = visible;
+        let runs = visible.then(|| std::mem::take(&mut self.pending_external_runs));
+        self.view.update(cx, |view, cx| {
+            view.set_external_runs_visible(visible, cx);
+            if let Some(runs) = runs {
+                view.set_external_runs(runs.into_values().collect(), cx);
+            }
         });
     }
 
@@ -783,6 +803,8 @@ impl ChatPane {
             _history_load: None,
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
+            external_runs_visible: false,
+            pending_external_runs: Default::default(),
             #[cfg(test)]
             acp_attention_owner: None,
             acp_read_only: None,
@@ -1189,6 +1211,8 @@ impl ChatPane {
             _history_load: None,
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
+            external_runs_visible: false,
+            pending_external_runs: Default::default(),
             #[cfg(test)]
             acp_attention_owner: None,
             acp_read_only: None,
@@ -1700,6 +1724,16 @@ impl ChatPane {
             .state()
             .accepts_stream(source, &self.controller.target)
         {
+            return;
+        }
+        if let RuntimeEvent::Harness(HarnessEvent::ExternalRuns(runs)) = event {
+            if self.external_runs_visible {
+                self.view
+                    .update(cx, |view, cx| view.set_external_runs(runs, cx));
+            } else {
+                self.pending_external_runs
+                    .extend(runs.into_iter().map(|run| (run.key.clone(), run)));
+            }
             return;
         }
         if let RuntimeEvent::Harness(HarnessEvent::CheckoutContext(context)) = event {
@@ -2408,9 +2442,7 @@ impl Drop for RuntimeShutdown {
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.is_live_acp() {
-            self.set_acp_visible(true);
-        }
+        self.set_chat_visible(true, cx);
         if self.is_live_acp() && self.history_loading && self.controller.runtime.is_none() {
             let pane = cx.entity().downgrade();
             cx.defer(move |cx| {

@@ -2,6 +2,8 @@ pub mod claude_chats;
 #[cfg(unix)]
 mod claude_preview;
 pub mod client;
+#[cfg(target_os = "macos")]
+mod codex_runs;
 pub mod config;
 pub mod device_identity;
 pub mod git;

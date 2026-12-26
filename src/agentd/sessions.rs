@@ -892,7 +892,7 @@ impl SessionManager {
         cwd: String,
         kind: String,
         argv: Vec<String>,
-        env: Vec<(String, String)>,
+        mut env: Vec<(String, String)>,
         cols: u16,
         rows: u16,
         worker_launch: Option<WorkerLaunch>,
@@ -940,7 +940,12 @@ impl SessionManager {
             None
         };
 
+        // Run attribution belongs to Claude's children, including when the
+        // agent itself was started inside a chat's Bash tool.
+        let run_marker = gitterm_core::codex_exec::CHAT_RUN_ENV;
+        env.retain(|(name, _)| name != run_marker);
         let mut cmd = CommandBuilder::new(&argv[0]);
+        cmd.env_remove(run_marker);
         cmd.args(&argv[1..]);
         cmd.cwd(&cwd_canonical);
         cmd.env("TERM", "xterm-256color");

@@ -756,6 +756,13 @@ impl LocalHost {
         self.pr_recipients_changed();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn watch_codex_sessions(&self, home: &Path) {
+        if let Some(chats) = self.chats.upgrade() {
+            chats.watch_codex_sessions(home);
+        }
+    }
+
     pub(super) fn agent_chats(&self) -> Vec<super::claude_chats::ChatInfo> {
         let Some(chats) = self.chats.upgrade() else {
             return Vec::new();

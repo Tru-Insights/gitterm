@@ -2514,7 +2514,7 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
 
 **(d) Claude external runs.**
 
-- **Today.** `S/chat.rs:1945–1956` tries to start it on runtime attach.
+- **Before Slice 8.2.** `S/chat.rs:1945–1956` tried to start it on runtime attach.
   `S/chat/external.rs:10–65` checks for live Claude and a non-remote controller,
   then ticks every 5 s with no visibility check. It needs a nonzero local PID
   to seed the process watcher. A discovered run would add a Codex (exec) card
@@ -2527,33 +2527,44 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   Even with a controller flag regression, an empty root list on a fresh
   watcher never discovers a process (`C/codex_exec.rs:598–674`). Hosted chats
   therefore lost the cards and roster rows that worked from `e5df517a`
-  until `31298a8b`. Delete the poll, its fields, registration and
+  until `31298a8b`. Slice 8.2 deleted the poll, its fields, registration and
   mirrors-guard exception.
-- **Replacement.** The agent owns Claude's PID and uses `C/codex_exec.rs`
-  to discover runs. Coalesce scans per chat on Bash tool start or finish
-  and on a new Codex session reported by the existing session-folder
-  watch. Follow discovered runs with process-exit notification and
-  session-file changes until they finish. Send the existing run type
-  through one additive chat event to `set_external_runs`
-  (`gpui/crates/chat/src/view/external.rs`). Include current runs in the
-  reconnect or second-viewer snapshot, on the same stream for another
-  Mac. Older peers can ignore the addition. If the required process
-  lookup needs polling, stop and report the evidence.
-- **Cost and behavior.** Today's hosted panes have zero poll wakeups and
-  process samples. The deleted path would have sampled up to 70 local
-  controllers every 5 s before the move. The restored projection does no
-  work for 70 idle chats. One admitted event schedules a coalesced scan
-  for the relevant chat. Publish changed runs only to its viewers.
-  Branch, workspace and task counts add no work.
-- **Regression.** `agent_hosted_claude_has_no_external_run_poll` attaches
-  local, remote and Preview fixture chats, advances through more than two
-  ticks with a hidden pane, and verifies zero watcher/view callbacks. Tighten
-  the mirrors guard so restoring either the timer or the shell's Libproc
-  dispatch fails even if all hosted fixtures skip it. A production-path
-  fake Claude starts a fake Codex exec through Bash. Check appearance,
-  file-driven updates, process exit, a background run that outlives the
-  tool, reattach and a second viewer. Assert zero scans for 70 idle
-  chats.
+- **Replacement.** The macOS agent gives each hosted Claude launch one
+  random, in-memory environment marker. It is inherited by Bash children
+  and survives reparenting. Agent-launched task workers and terminals do
+  not receive it. The marker grants no permissions and does not enter
+  logs, chat events or saved state. Bash tool starts and finishes and new
+  rollouts from the existing Find watcher wake one coalescing native worker.
+  It lists same-user Codex processes and reads arguments and the launch
+  marker through `KERN_PROCARGS2` once per PID and birth time. It attributes
+  marked exec runs to their launching chat, and checks ancestry when a
+  process predates marking or its environment is unreadable. The marker
+  table only contains current launches, so agent restart drops orphan
+  attribution. The worker uses the existing rollout parser and verifies
+  process identity when registering a kqueue exit notification. Native
+  rollout writes update activity, including writes to a file the process
+  still holds open.
+- **Delivery.** One additive `external_runs` event carries the existing
+  run type over the Claude chat stream to `set_external_runs`
+  (`gpui/crates/chat/src/view/external.rs`). Each opted-in stream receives
+  the current snapshot on attach and changes for its own chat. The relay
+  forwards the client's opt-in header, so the same stream carries the
+  cards to another Mac. The event stays outside the transcript cursor,
+  and older peers continue using their existing history and event contract.
+- **Cost and behavior.** Seventy idle chats schedule zero discovery scans.
+  One admitted batch lists the user's processes once. Ordinary rollout
+  writes target their owning run and read a bounded tail on the native
+  worker. A card update uses its row index even in a 10,000-event chat.
+  Only a changed card and its chat view receive a projection update.
+  Hidden panes retain the latest updates until shown.
+- **Regression.** `hosted_codex_cards_follow_the_launch_across_bash_and_reattach`
+  exercises the real launcher, native discovery and stream with fake Claude
+  and Codex executables. It covers a foreground run and a background run
+  reparented before writing its rollout, concurrent chat attribution, an
+  unmarked terminal run, a marked non-exec process, activity and exit,
+  reattach, older clients, a second viewer, idle at 70 chats, and marker
+  exclusion from logs. The mirrors guard forbids restoring the desktop
+  timer or desktop Libproc dispatch.
 
 **(e) Run URLs.**
 
@@ -2799,10 +2810,6 @@ changes.
     first one's environment. Discovery runs one folder probe at a time, so a
     folder that never answers holds up later repo joins until the agent
     restarts. It never holds up a save.
-14. **Claude chats lost Codex exec cards and roster rows when hosted Claude
-   moved to the agent.** The cards and rows worked from `e5df517a` until
-   `31298a8b`. This regression remains open until the event-driven
-   restoration in §5.11(d) lands.
 
 Kept as v6: status reducer constants; no git file watchers; Find coverage
 (Claude, Codex, Pi), order and matching; the watcher floor and 60 s safety

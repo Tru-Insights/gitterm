@@ -967,6 +967,9 @@ async fn relay_strips_credentials() {
     );
     request
         .metadata_mut()
+        .insert(metadata::CHAT_EXTERNAL_RUNS_HEADER, "1".parse().unwrap());
+    request
+        .metadata_mut()
         .insert("fake-client-header", "discard".parse().unwrap());
     client.handshake(request).await.unwrap();
     let seen = upstream.0 .1.seen.lock().unwrap();
@@ -980,6 +983,7 @@ async fn relay_strips_credentials() {
         headers[metadata::WORKSPACE_UID_SELECTOR],
         "fixture-workspace"
     );
+    assert_eq!(headers[metadata::CHAT_EXTERNAL_RUNS_HEADER], "1");
     for key in [
         CONNECTION,
         DEVICE,
