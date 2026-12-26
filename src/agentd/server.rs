@@ -2174,7 +2174,7 @@ impl GitTermAgent for GitTermAgentService {
             ));
         }
         let handle = session.clone();
-        let handles = tokio::task::spawn_blocking(move || {
+        let mut handles = tokio::task::spawn_blocking(move || {
             if let Some(expected) = &attach.expected_launch {
                 handle.matches_launch(expected)?;
             }
@@ -2188,6 +2188,9 @@ impl GitTermAgent for GitTermAgentService {
         .map_err(|error| Status::internal(format!("attach terminal worker: {error}")))?
         .map_err(Status::failed_precondition)?;
 
+        if safe_replay {
+            handles.output_rx.include_run_url();
+        }
         let replay = if safe_replay {
             Some(Ok(TerminalOutput {
                 output: Some(terminal_output::Output::Replay(
@@ -2212,8 +2215,15 @@ impl GitTermAgent for GitTermAgentService {
                     exit_code: code,
                 })),
             });
+            let url = handles
+                .output_rx
+                .take_run_url()
+                .map(|url| TerminalOutput {
+                    output: Some(terminal_output::Output::RunUrl(url.to_string())),
+                })
+                .map(Ok);
             return Ok(Response::new(Box::pin(tokio_stream::iter(
-                replay.into_iter().chain([exit]),
+                replay.into_iter().chain(url).chain([exit]),
             ))));
         }
 
@@ -2226,6 +2236,10 @@ impl GitTermAgent for GitTermAgentService {
                     Ok(SessionOutput::Data(data)) => {
                         (terminal_output::Output::Data(data), Some(receiver))
                     }
+                    Ok(SessionOutput::RunUrl(url)) => (
+                        terminal_output::Output::RunUrl(url.to_string()),
+                        Some(receiver),
+                    ),
                     Ok(SessionOutput::Exited(code)) => (
                         terminal_output::Output::Exited(SessionExited { exit_code: code }),
                         None,

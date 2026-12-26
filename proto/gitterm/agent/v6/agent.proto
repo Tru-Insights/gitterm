@@ -388,6 +388,7 @@ message TerminalOutput {
     bytes data = 1;
     SessionExited exited = 2;
     TerminalReplay replay = 3;
+    string run_url = 4;
   }
 }
 

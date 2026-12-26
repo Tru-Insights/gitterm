@@ -69,6 +69,10 @@ async fn managed_ptys_keep_the_provider_under_serve_across_detach() {
         r#"#!/bin/sh
 echo "$$ $PPID" >> "$TRACE"
 stty -echo
+if [ -n "$RUN_PORT" ]; then
+    printf 'http://discard\r\033[2Khtt'
+    printf 'p://localhost:%s\n' "$RUN_PORT"
+fi
 printf 'ready\n'
 IFS= read -r line
 stty size
@@ -142,7 +146,7 @@ exit 7
     assert!(check_parent(&fs::read_to_string(direct).unwrap(), agent_pid).is_err());
 
     let channels = TerminalChannels::default();
-    for kind in ["codex", "pi", "shell", "wrapper"] {
+    for kind in ["codex", "pi", "shell", "wrapper", "run", "run-restarted"] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let trace = root.path().join(format!("{kind}-trace"));
             let program = provider.to_str().unwrap();
@@ -156,11 +160,19 @@ exit 7
                 vec![program.into()]
             };
             let uid = format!("fixture-{kind}");
+            let port = match kind {
+                "run" => "4567",
+                "run-restarted" => "4321",
+                _ => "",
+            };
             let launch = AgentSessionLaunch {
-                kind: kind.into(),
+                kind: if port.is_empty() { kind } else { "run" }.into(),
                 cwd: root.path().to_str().unwrap().into(),
                 command,
-                env: vec![("TRACE".into(), trace.to_str().unwrap().into())],
+                env: vec![
+                    ("TRACE".into(), trace.to_str().unwrap().into()),
+                    ("RUN_PORT".into(), port.into()),
+                ],
                 cols: 80,
                 rows: 24,
                 adopt_codex_session_id: None,
@@ -216,21 +228,27 @@ exit 7
                 .await
                 .unwrap();
             let mut replay = Vec::new();
+            let mut run_url = None;
             loop {
                 match output.next().await.unwrap().unwrap() {
                     TerminalRecv::Data(bytes) | TerminalRecv::Replay { data: bytes, .. } => {
                         replay.extend(bytes)
                     }
+                    TerminalRecv::RunUrl(url) => assert!(run_url.replace(url).is_none()),
                     TerminalRecv::Exited(code) => {
                         assert_eq!(code, 7);
                         break;
                     }
                 }
             }
-            assert_eq!(
-                String::from_utf8(replay).unwrap(),
-                "ready\r\n35 104\r\nfinal:reattached"
-            );
+            let expected_url = (!port.is_empty()).then(|| format!("http://localhost:{port}"));
+            assert_eq!(run_url, expected_url);
+            let mut expected_text = String::new();
+            if let Some(url) = expected_url {
+                expected_text.push_str(&format!("http://discard\r\x1b[2K{url}\r\n"));
+            }
+            expected_text.push_str("ready\r\n35 104\r\nfinal:reattached");
+            assert_eq!(String::from_utf8(replay).unwrap(), expected_text);
             check_parent(&fs::read_to_string(trace).unwrap(), agent_pid).unwrap();
         })
         .await

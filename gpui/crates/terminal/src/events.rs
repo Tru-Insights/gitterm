@@ -21,6 +21,7 @@ pub enum Action {
 #[derive(Default)]
 pub struct PendingEvents {
     pub title: Option<String>,
+    pub run_url: Option<String>,
     pub cwd: Option<std::path::PathBuf>,
     pub clipboard_store: Option<String>,
     pub bell: bool,
@@ -79,6 +80,11 @@ struct Shared {
 pub(crate) struct EventProxy(Arc<Shared>);
 
 impl EventProxy {
+    pub(crate) fn report_run_url(&self, url: String) {
+        self.queue_effect(|pending| pending.run_url = Some(url));
+        self.mark_dirty();
+    }
+
     pub fn report_cwd(&self, cwd: std::path::PathBuf) {
         self.queue_effect(|pending| pending.cwd = Some(cwd));
         self.mark_dirty();

@@ -224,7 +224,6 @@ pub struct Shell {
     content: Entity<content::window::ContentWindow>,
     bottom: Entity<bottom_panel::BottomPanel>,
     run_tabs: HashMap<String, bottom_panel::RunTab>,
-    run_url_poll: Option<gpui::Task<()>>,
     cwd_save: Option<gpui::Task<()>>,
     rail_worktrees: Option<(std::path::PathBuf, Vec<task_panel::RailWorktree>)>,
     rail_worktrees_watch: Option<RailWorktreeWatch>,
@@ -914,7 +913,6 @@ impl Shell {
             content,
             bottom,
             run_tabs: HashMap::new(),
-            run_url_poll: None,
             cwd_save: None,
             rail_worktrees: None,
             rail_worktrees_watch: None,
@@ -2347,7 +2345,8 @@ impl Shell {
         }
         let focus = !matches!(&launch, Some(PaneStart::Adopt { focus: false, .. }));
         let live = self.live_chat_enabled(cx);
-        let transient_run = live && matches!(&launch, Some(PaneStart::Launch(_)));
+        let transient_run =
+            live && matches!(&launch, Some(PaneStart::Launch(_) | PaneStart::Run(_)));
         let used: HashSet<_> = self
             .workspaces
             .iter()
@@ -2446,7 +2445,7 @@ impl Shell {
                 title.clone(),
                 if matches!(
                     &launch,
-                    Some(PaneStart::Launch(_) | PaneStart::Adopt { .. })
+                    Some(PaneStart::Launch(_) | PaneStart::Run(_) | PaneStart::Adopt { .. })
                 ) {
                     PaneKind::StoppedTerminal(cwd.clone(), true)
                 } else if placement == DockPlacement::Bottom {
@@ -2561,7 +2560,11 @@ impl Shell {
         match launch {
             Some(PaneStart::Launch(launch)) => {
                 let pane = self.workspace(workspace).panes[&pane_id].clone();
-                self.launch_run_terminal(&pane, launch, window, cx);
+                self.launch_run_terminal(&pane, launch, None, window, cx);
+            }
+            Some(PaneStart::Run(launch)) => {
+                let pane = self.workspace(workspace).panes[&pane_id].clone();
+                self.launch_run_terminal(&pane, launch, Some(id), window, cx);
             }
             Some(PaneStart::Adopt { view, target, .. }) => {
                 let pane = self.workspace(workspace).panes[&pane_id].clone();
@@ -4601,30 +4604,6 @@ impl Shell {
         self.slide_workspace_content(state, active, cx)
     }
     /// Looks for a run tab's web address in its output. True when one appeared.
-    fn scan_run_urls(&mut self, cx: &App) -> bool {
-        let now = Instant::now();
-        let mut found = false;
-        for state in &self.workspaces {
-            for (id, pane) in &state.panes {
-                if let Some(run) = self.run_tabs.get_mut(id)
-                    && run.detected_url.is_none()
-                    && now >= run.next_url_scan
-                {
-                    run.next_url_scan = now + std::time::Duration::from_secs(2);
-                    if let pane::PaneContent::Terminal(view) = &pane.read(cx).content {
-                        run.detected_url = view
-                            .read(cx)
-                            .backend()
-                            .get_all_text()
-                            .as_deref()
-                            .and_then(bottom_panel::output_url);
-                        found |= run.detected_url.is_some();
-                    }
-                }
-            }
-        }
-        found
-    }
     fn refresh_bottom_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_global_geometry(f32::from(window.viewport_size().height), cx);
         self.refresh_view_appearance(cx);
@@ -4633,7 +4612,6 @@ impl Shell {
                 .iter()
                 .any(|state| state.panes.contains_key(id))
         });
-        self.scan_run_urls(cx);
         let Some(state) = self
             .workspaces
             .iter()
@@ -4675,6 +4653,11 @@ impl Shell {
             .find(|s| selected == Some(&session_pane_id(s.id)))
             .map(|s| s.id.token() as usize);
         input.repos = self.bottom_repos(cx);
+        if let Some(run) = selected.and_then(|id| self.run_tabs.get(id))
+            && let Some(repo) = input.repos.iter_mut().find(|repo| repo.key == run.repo)
+        {
+            repo.url.clone_from(&run.detected_url);
+        }
         let content = selected
             .and_then(|id| state.panes.get(id))
             .cloned()
@@ -4726,17 +4709,12 @@ impl Shell {
                         }
                         _ => bottom_panel::RunState::Run,
                     };
-                    let url = self
-                        .run_tabs
-                        .values()
-                        .find(|run| run.repo == key)
-                        .and_then(|run| run.detected_url.clone());
                     bottom_panel::Repo {
                         key,
                         name: repo.name.clone(),
                         command,
                         run_state,
-                        url,
+                        url: None,
                     }
                 })
                 .collect();
@@ -5021,13 +4999,15 @@ impl Shell {
         let id = if let RunTabAction::Restart(index) = action {
             let id = ids[index].clone();
             let pane = self.active(cx).panes[&id].clone();
-            self.launch_run_terminal(&pane, launch, window, cx);
+            let token = self.bottom.read(cx).input.tabs[index].id as u64;
+            let session = self.active(cx).resolve_session_token(token);
+            self.launch_run_terminal(&pane, launch, session, window, cx);
             id
         } else {
             self.new_terminal_launch(
                 DockPlacement::Bottom,
                 Some(cwd.clone()),
-                Some(PaneStart::Launch(launch)),
+                Some(PaneStart::Run(launch)),
                 window,
                 cx,
             );
@@ -5047,28 +5027,8 @@ impl Shell {
                 repo: key,
                 command: command.clone(),
                 detected_url: None,
-                next_url_scan: Instant::now(),
             },
         );
-        if self.run_url_poll.is_none() {
-            self.run_url_poll = Some(cx.spawn(async move |shell, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(2))
-                        .await;
-                    if shell
-                        .update(cx, |shell, cx| {
-                            if shell.scan_run_urls(cx) {
-                                cx.notify();
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
-        }
         self.active(cx).panes[&id].update(cx, |pane, cx| {
             pane.title = command;
             cx.notify();
@@ -5082,10 +5042,33 @@ impl Shell {
         );
         self.show_pane(&id, window, cx);
     }
+    fn run_url_changed(
+        &mut self,
+        workspace: WorkspaceId,
+        session: SessionId,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_workspace(cx) == Some(workspace);
+        let Some(run) = self.run_tabs.get_mut(&session_pane_id(session)) else {
+            return;
+        };
+        if run.detected_url.is_some() {
+            return;
+        }
+        run.detected_url = Some(url.to_owned());
+        if active {
+            self.bottom.update(cx, |panel, cx| {
+                panel.set_run_url(session.token() as usize, &run.repo, url, cx);
+            });
+        }
+    }
+
     fn launch_run_terminal(
         &mut self,
         pane: &Entity<Pane>,
         launch: gitterm_terminal::TerminalLaunch,
+        run_session: Option<SessionId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5190,6 +5173,7 @@ impl Shell {
             fixture
         });
         let workspace = &self.active(cx).workspace;
+        let workspace_id = workspace.id;
         let workspace_uid = self
             .owner
             .read(cx)
@@ -5208,7 +5192,12 @@ impl Shell {
             launch,
             workspace_uid.unwrap_or_else(|| workspace.name.clone()),
             uid,
-            "run".into(),
+            if run_session.is_some() {
+                "run"
+            } else {
+                "shell"
+            }
+            .into(),
             false,
             catalog_workspace,
             host.is_some(),
@@ -5224,6 +5213,9 @@ impl Shell {
             }
         };
         let weak = pane.downgrade();
+        let run_pane = weak.clone();
+        let run_target = target.clone();
+        let shell = cx.weak_entity();
         let view = cx.new(|cx| {
             #[cfg(test)]
             let terminal = match fixture {
@@ -5235,13 +5227,35 @@ impl Shell {
             #[cfg(not(test))]
             let terminal =
                 terminal_setup::launch_agent(source, terminal_setup::Placement::Main, cx);
-            terminal.with_exit_callback(move |_, cx| {
-                _ = weak.update(cx, |pane, cx| {
-                    if pane.session == target {
-                        pane.mark_exited(cx);
-                        cx.notify();
+            let terminal = if let Some(session) = run_session {
+                let shell = shell.clone();
+                terminal.with_run_url_callback(move |_, cx, url| {
+                    if run_pane
+                        .upgrade()
+                        .is_some_and(|pane| pane.read(cx).session == run_target)
+                    {
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.run_url_changed(workspace_id, session, url, cx);
+                        });
                     }
-                });
+                })
+            } else {
+                terminal
+            };
+            terminal.with_exit_callback(move |_, cx| {
+                if weak
+                    .update(cx, |pane, cx| {
+                        if pane.session == target {
+                            pane.mark_exited(cx);
+                            cx.notify();
+                            return true;
+                        }
+                        false
+                    })
+                    .is_ok_and(|changed| changed)
+                {
+                    let _ = shell.update(cx, |_, cx| cx.notify());
+                }
             })
         });
         self._subscriptions
@@ -5250,7 +5264,6 @@ impl Shell {
                 window.defer(cx, move |window, cx| {
                     view.update(cx, |view, cx| view.process_events(window, cx));
                 });
-                cx.notify();
             }));
         pane.update(cx, |pane, cx| {
             Pane::watch_terminal_input(&view, cx);
@@ -8557,6 +8570,7 @@ enum PaneStart {
         reattach: bool,
     },
     Launch(gitterm_terminal::TerminalLaunch),
+    Run(gitterm_terminal::TerminalLaunch),
     /// A running terminal another owner started (a task session).
     Adopt {
         focus: bool,

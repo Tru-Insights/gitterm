@@ -49,6 +49,7 @@ fn stage4_proto_additive() {
             "WatchTasksRequest" => &[(1, "pr_deltas"), (2, "progress")],
             "WatchTasksEvent" => &[(6, "subsystems"), (7, "task_progress")],
             "StartSessionRequest" => &[(10, "local_browser")],
+            "TerminalOutput" => &[(4, "run_url")],
             "TaskHostEvent" => &[(10, "task_host_error_changed")],
             "ReplayDone" => &[(2, "link_generation")],
             "ClaudeChatServerMessage" => &[(5, "followed_checkout")],

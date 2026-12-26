@@ -270,6 +270,7 @@ pub enum TerminalRecv {
         position: Option<super::protocol::v6::TerminalOutputPosition>,
     },
     Exited(i32),
+    RunUrl(String),
 }
 
 /// Share one terminal connection per endpoint on the caller's I/O runtime.
@@ -1391,6 +1392,7 @@ impl RemoteAgentBackend {
                         agent_instance: replay.agent_instance,
                         position: replay.position,
                     },
+                    Some(terminal_output::Output::RunUrl(url)) => TerminalRecv::RunUrl(url),
                     None => TerminalRecv::Data(prost::bytes::Bytes::new()),
                 })
         });
