@@ -83,29 +83,23 @@ async fn turn_snapshots_maintained_without_clients() {
         stopping.clone(),
         closed,
     ));
-    wait_for_removed(&store, old_ref).await;
-    assert_eq!(git(&store, &["rev-parse", close_ref], None), fresh);
-    assert_eq!(git(&store, &["rev-parse", other_ref], None), fresh);
-
-    // Use a second expired ref to prove the sweep also runs at the hourly
-    // boundary, without serving a single RPC.
-    let old = git(
-        &store,
-        &["commit-tree", &tree, "-m", "second old"],
-        Some("2001-01-01T00:00:00Z"),
-    );
-    git(&store, &["update-ref", old_ref, &old], None);
     time::pause();
-    time::advance(PERIOD).await;
+    tokio::task::yield_now().await;
+    // Close cleanup can run in the first minutes, but the global sweep
+    // must wait until the first hourly boundary.
+    time::advance(Duration::from_secs(120)).await;
     time::resume();
-    wait_for_removed(&store, old_ref).await;
-
     send.send(ClosedChat {
         id: "close-me".into(),
         checkout,
     })
     .unwrap();
     wait_for_removed(&store, close_ref).await;
+    assert_eq!(git(&store, &["rev-parse", old_ref], None), old);
+    time::pause();
+    time::advance(PERIOD).await;
+    time::resume();
+    wait_for_removed(&store, old_ref).await;
     assert_eq!(git(&store, &["rev-parse", other_ref], None), fresh);
     stopping.cancel();
     job.await.unwrap();

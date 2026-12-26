@@ -56,6 +56,13 @@ async fn artifact_written_by_agent_and_swept() {
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let now = SystemTime::now();
     let stale = dir.join("stale-at-start");
+    let scratch = root.join("image-fixt01");
+    fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+    fs::write(scratch.join("input"), "left after exit").unwrap();
+    let unrelated = root.join("image-not-a-scratch-directory");
+    fs::create_dir(&unrelated).unwrap();
+    let symlink = root.join("image-fixt02");
+    std::os::unix::fs::symlink(&unrelated, &symlink).unwrap();
     let age = |path: &Path, seconds| {
         fs::File::create(path)
             .unwrap()
@@ -65,6 +72,8 @@ async fn artifact_written_by_agent_and_swept() {
     age(&stale, 25 * 3600);
     let state = Arc::new(State::open(&root).unwrap());
     assert!(!stale.exists(), "startup must sweep");
+    assert!(!scratch.exists());
+    assert!(unrelated.is_dir() && symlink.is_symlink());
     assert_eq!(
         fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
         0o700
@@ -130,13 +139,51 @@ async fn artifact_written_by_agent_and_swept() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 200);
     server.abort();
     let (channel, server) = connect(service.clone(), SHARED).await;
+    let mut client = ArtifactsClient::new(channel);
     assert_eq!(
-        ArtifactsClient::new(channel)
+        client
             .create_artifact(bearer(create("write"), OWNER))
             .await
             .unwrap()
             .into_inner(),
         first
+    );
+    let paused = root.join("paused-artifacts");
+    fs::rename(&dir, &paused).unwrap();
+    assert_eq!(
+        client
+            .create_artifact(bearer(create("retry-failure"), OWNER))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Internal
+    );
+    fs::rename(&paused, &dir).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(25 * 3600))
+        .unwrap();
+    client
+        .create_artifact(bearer(create("retry-failure"), OWNER))
+        .await
+        .unwrap();
+    assert!(!path.exists(), "retention swept the receipted artifact");
+    let recreated = client
+        .create_artifact(bearer(create("write"), OWNER))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(recreated, first);
+    assert_eq!(fs::read(&recreated.path).unwrap(), create("write").html);
+    assert_eq!(
+        client
+            .create_artifact(bearer(create("write"), OWNER))
+            .await
+            .unwrap()
+            .into_inner(),
+        recreated
     );
     server.abort();
     let (channel, server) = connect(service, OWNER).await;
@@ -168,13 +215,15 @@ async fn editor_launch_from_settings() {
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join(".local/bin");
         fs::create_dir_all(&bin).unwrap();
-        for program in ["code", "zed", "open"] {
+        for program in ["code", "zed", "fixture-open"] {
             let script = bin.join(program);
             fs::write(
                 &script,
                 br#"#!/bin/sh
 printf '%s\n' "$0" "$HOME" "$PATH" "$@" >> "$GITTERM_EDITOR_STAGE8_FIXTURE/argv"
 : > "$GITTERM_EDITOR_STAGE8_FIXTURE/argv.ready"
+printf '%s\n' fixture-editor-stdout
+printf '%s\n' fixture-editor-stderr >&2
 if [ "$1" = "--fail" ]; then exit 7; fi
 "#,
             )
@@ -189,6 +238,7 @@ if [ "$1" = "--fail" ]; then exit 7; fi
             .args([
                 "--exact",
                 "agentd::server::artifacts::tests::editor_launch_from_settings",
+                "--nocapture",
             ])
             .env(PROBE, home.path())
             .env("HOME", home.path())
@@ -197,9 +247,23 @@ if [ "$1" = "--fail" ]; then exit 7; fi
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-editor-stdout"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-editor-stderr"));
         return;
     };
 
+    let path = Path::new("/tmp/fixture editor.rs");
+    for (setting, args) in [
+        ("zed", vec!["-b", "dev.zed.Zed", path.to_str().unwrap()]),
+        (
+            "open -a 'Fixture Editor' '{path}'",
+            vec!["-a", "Fixture Editor", path.to_str().unwrap()],
+        ),
+    ] {
+        let command = agent_editor_command(setting, path, Some(17)).unwrap();
+        assert_eq!(command.program, "/usr/bin/open");
+        assert_eq!(command.args, args);
+    }
     for (setting, program, args, fails) in [
         (
             "code --goto '{path}:{line}'",
@@ -207,11 +271,10 @@ if [ "$1" = "--fail" ]; then exit 7; fi
             vec!["--goto", "PATH:17"],
             false,
         ),
-        ("zed", "open", vec!["-b", "dev.zed.Zed", "PATH"], false),
         ("zed '{path}:{line}'", "zed", vec!["PATH:17"], false),
         (
-            "open -a 'Fixture Editor' '{path}'",
-            "open",
+            "fixture-open -a 'Fixture Editor' '{path}'",
+            "fixture-open",
             vec!["-a", "Fixture Editor", "PATH"],
             false,
         ),
@@ -268,18 +331,22 @@ if [ "$1" = "--fail" ]; then exit 7; fi
                 .code(),
             Code::PermissionDenied
         );
-        assert!(endpoint
-            .open_in_editor(request(
-                OpenInEditorRequest {
-                    request_id: "outside".into(),
-                    relative_path: "escape".into(),
-                    ..input.clone()
-                },
-                true,
-                None
-            ))
-            .await
-            .is_err());
+        assert_eq!(
+            endpoint
+                .open_in_editor(request(
+                    OpenInEditorRequest {
+                        request_id: "outside".into(),
+                        relative_path: "escape".into(),
+                        ..input.clone()
+                    },
+                    true,
+                    None
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
         assert!(!log.exists());
         let (first, retry) = tokio::join!(
             endpoint.open_in_editor(request(input.clone(), true, None)),
@@ -310,7 +377,14 @@ if [ "$1" = "--fail" ]; then exit 7; fi
             args.into_iter()
                 .map(|arg| arg.replace("PATH", path.to_str().unwrap())),
         );
-        assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+        if fails {
+            assert_eq!(
+                actual.lines().collect::<Vec<_>>(),
+                [expected.clone(), expected].concat()
+            );
+        } else {
+            assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+        }
     }
 }
 
@@ -386,7 +460,7 @@ async fn prepare_image_matches_v6() {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         let cancelled_token = CancellationToken::new();
         cancelled_token.cancel();
-        let response = prepare_image(root.clone(), request, cancelled_token)
+        let response = prepare_image(root.clone(), request, cancelled_token, SIPS)
             .await
             .unwrap_err();
         assert_eq!(response.code(), Code::Cancelled);
@@ -411,4 +485,83 @@ async fn prepare_image_matches_v6() {
     );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     server.abort();
+}
+
+#[tokio::test]
+async fn prepare_image_removes_scratch_on_failed_cancelled_and_timed_out_sips() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("agent");
+    fs::create_dir(&root).unwrap();
+    let sips = fixture.path().join("fixture-sips");
+    fs::write(&sips, "#!/bin/sh\nexit 7\n").unwrap();
+    fs::set_permissions(&sips, Permissions::from_mode(0o700)).unwrap();
+    let input = PrepareImageRequest {
+        request_id: "fixture-image".into(),
+        media_type: "image/png".into(),
+        bytes: v6_tga(false),
+    };
+    let error = prepare_image(
+        root.clone(),
+        input.clone(),
+        CancellationToken::new(),
+        sips.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains("exit status: 7"));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+    let pid_path = fixture.path().join("pid");
+    fs::write(
+        &sips,
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"${0%/*}/pid\"\nexec /bin/sleep 300\n",
+    )
+    .unwrap();
+    for code in [Code::Cancelled, Code::DeadlineExceeded] {
+        let cancel = CancellationToken::new();
+        let job = tokio::spawn(prepare_image(
+            root.clone(),
+            input.clone(),
+            cancel.clone(),
+            sips.clone(),
+        ));
+        let pid: libc::pid_t = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(value) = tokio::fs::read_to_string(&pid_path).await {
+                    if let Ok(pid) = value.trim().parse() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture sips did not start");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        if code == Code::Cancelled {
+            cancel.cancel();
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(SIPS_TIMEOUT).await;
+            tokio::time::resume();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+        // Only the fixture's own child is queried. It has already been reaped.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_file(&pid_path).unwrap();
+    }
 }

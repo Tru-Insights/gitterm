@@ -39,6 +39,10 @@ const ARTIFACT_COUNT: usize = 200;
 const ARTIFACT_AGE: Duration = Duration::from_secs(24 * 3600);
 const RECEIPT_COUNT: usize = 256;
 const MAX_REQUEST_ID: usize = 256;
+const IMAGE_SCRATCH_PREFIX: &str = "image-";
+const IMAGE_SCRATCH_SUFFIX: usize = 6;
+const SIPS: &str = "/usr/bin/sips";
+const SIPS_TIMEOUT: Duration = Duration::from_secs(30);
 
 type RpcResult<T> = Result<T, Status>;
 
@@ -48,7 +52,7 @@ enum Operation {
     Editor,
 }
 
-type Receipt = (Operation, String, RpcResult<String>);
+type Receipt = (Operation, String, String);
 
 pub(super) struct State {
     root: PathBuf,
@@ -77,6 +81,7 @@ impl State {
             }
             Err(error) => return Err(error),
         }
+        sweep_image_scratch(&root)?;
         sweep(&artifacts, SystemTime::now(), ARTIFACT_COUNT, None)?;
         Ok(Self {
             root,
@@ -89,7 +94,7 @@ impl State {
         })
     }
 
-    fn receipt(&self, operation: Operation, id: &str) -> Option<RpcResult<String>> {
+    fn receipt(&self, operation: Operation, id: &str) -> Option<String> {
         self.receipts
             .lock()
             .unwrap()
@@ -98,13 +103,41 @@ impl State {
             .map(|(_, _, result)| result.clone())
     }
 
-    fn record(&self, operation: Operation, id: String, result: RpcResult<String>) {
+    fn record(&self, operation: Operation, id: String, result: String) {
         let mut receipts = self.receipts.lock().unwrap();
+        receipts.retain(|(key, request_id, _)| *key != operation || *request_id != id);
         if receipts.len() == RECEIPT_COUNT {
             receipts.pop_front();
         }
         receipts.push_back((operation, id, result));
     }
+}
+
+fn sweep_image_scratch(root: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let scratch_name = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(IMAGE_SCRATCH_PREFIX))
+            .is_some_and(|suffix| {
+                suffix.len() == IMAGE_SCRATCH_SUFFIX
+                    && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        if scratch_name
+            && entry.file_type()?.is_dir()
+            && entry.metadata()?.permissions().mode() & 0o777 == 0o700
+        {
+            let path = entry.path();
+            fs::remove_dir_all(&path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("remove image scratch {}: {error}", path.display()),
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn sweep(root: &Path, now: SystemTime, limit: usize, pending: Option<&Path>) -> io::Result<()> {
@@ -144,6 +177,12 @@ pub(in crate::agentd) struct ArtifactService {
 }
 
 impl GitTermAgentService {
+    #[cfg(test)]
+    pub(in crate::agentd) fn with_artifacts_fixture(mut self, root: &Path) -> Self {
+        self.artifacts = Some(Arc::new(State::open(root).unwrap()));
+        self
+    }
+
     pub(in crate::agentd) fn artifact_service(
         &self,
         distinct_legacy_owner: bool,
@@ -169,7 +208,7 @@ impl ArtifactService {
         Ok(())
     }
 
-    async fn launch_editor(&self, input: OpenInEditorRequest) -> RpcResult<String> {
+    async fn launch_editor(&self, input: OpenInEditorRequest) -> RpcResult<()> {
         let settings = self
             .agent
             .stage4()
@@ -190,20 +229,31 @@ impl ArtifactService {
                 relative_path: input.relative_path,
                 ..Default::default()
             })?;
-            let editor = editor::build_open_command(
+            let command = agent_editor_command(
                 &settings.snapshot().settings.editor,
                 &opened.path,
                 input.line.map(|line| line as usize),
             )
             .map_err(Status::failed_precondition)?;
             runtime
-                .block_on(editor::launch_command(editor.command))
-                .map_err(Status::failed_precondition)?;
-            Ok(String::new())
+                .block_on(editor::launch_quiet_command(command))
+                .map_err(Status::failed_precondition)
         })
         .await
         .map_err(|error| Status::internal(format!("launch editor: {error}")))?
     }
+}
+
+fn agent_editor_command(
+    setting: &str,
+    path: &Path,
+    line: Option<usize>,
+) -> Result<editor::OpenCommand, String> {
+    let mut command = editor::build_open_command(setting, path, line)?.command;
+    if command.program == "open" {
+        command.program = "/usr/bin/open".into();
+    }
+    Ok(command)
 }
 
 fn request_id(id: &str) -> RpcResult<()> {
@@ -228,14 +278,21 @@ impl Artifacts for ArtifactService {
         let _cancel_on_drop = cancel.clone().drop_guard();
         let path = task::spawn_blocking(move || {
             let _permit = permit;
-            if let Some(result) = state.receipt(Operation::Create, &input.request_id) {
-                return result;
+            if let Some(path) = state.receipt(Operation::Create, &input.request_id) {
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => return Ok(path),
+                    Ok(_) => {
+                        return Err(Status::failed_precondition(
+                            "artifact is not a regular file",
+                        ))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_status("check artifact receipt", error)),
+                }
             }
-            let result = write_artifact(&state.artifacts, &input, &cancel);
-            if !matches!(&result, Err(status) if status.code() == tonic::Code::Cancelled) {
-                state.record(Operation::Create, input.request_id, result.clone());
-            }
-            result
+            let path = write_artifact(&state.artifacts, &input, &cancel)?;
+            state.record(Operation::Create, input.request_id, path.clone());
+            Ok(path)
         })
         .await
         .map_err(|error| Status::internal(format!("create artifact: {error}")))??;
@@ -255,12 +312,12 @@ impl Artifacts for ArtifactService {
         tokio::spawn(async move {
             let _permit = permit;
             let id = input.request_id.clone();
-            if let Some(result) = service.state.receipt(Operation::Editor, &id) {
-                return result;
+            if service.state.receipt(Operation::Editor, &id).is_some() {
+                return Ok::<_, Status>(());
             }
-            let result = service.launch_editor(input).await;
-            service.state.record(Operation::Editor, id, result.clone());
-            result
+            service.launch_editor(input).await?;
+            service.state.record(Operation::Editor, id, String::new());
+            Ok(())
         })
         .await
         .map_err(|error| Status::internal(format!("open in editor: {error}")))??;
@@ -293,7 +350,7 @@ impl Artifacts for ArtifactService {
         // Keep the lane until cancellation has reaped sips and removed scratch.
         let result = tokio::spawn(async move {
             let _permit = permit;
-            prepare_image(root, input, cancel).await
+            prepare_image(root, input, cancel, SIPS).await
         })
         .await
         .map_err(|error| Status::internal(format!("prepare image: {error}")))??;
@@ -414,15 +471,17 @@ async fn prepare_image(
     root: PathBuf,
     input: PrepareImageRequest,
     cancel: CancellationToken,
+    sips: impl AsRef<Path> + Send + 'static,
 ) -> RpcResult<PrepareImageResponse> {
     let preparing = cancel.clone();
-    let (scratch, mut child, keep_png) = task::spawn_blocking(move || {
+    let (scratch, mut child, keep_png, deadline) = task::spawn_blocking(move || {
         let (long_side, keep_png) = image_geometry(&input)?;
         if preparing.is_cancelled() {
             return Err(cancelled());
         }
         let scratch = tempfile::Builder::new()
-            .prefix("image-")
+            .prefix(IMAGE_SCRATCH_PREFIX)
+            .rand_bytes(IMAGE_SCRATCH_SUFFIX)
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(root)
             .map_err(|error| io_status("create image scratch directory", error))?;
@@ -431,7 +490,7 @@ async fn prepare_image(
         if preparing.is_cancelled() {
             return Err(cancelled());
         }
-        let mut command = Command::new("/usr/bin/sips");
+        let mut command = Command::new(sips.as_ref());
         command.args(["-s", "format", if keep_png { "png" } else { "jpeg" }]);
         if !keep_png {
             command.args(["-s", "formatOptions", "85"]);
@@ -449,20 +508,31 @@ async fn prepare_image(
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| io_status("start sips", error))?;
-        Ok((scratch, child, keep_png))
+        let deadline = tokio::time::Instant::now() + SIPS_TIMEOUT;
+        Ok((scratch, child, keep_png, deadline))
     })
     .await
     .map_err(|error| Status::internal(format!("start image preparation: {error}")))??;
 
     let result = tokio::select! {
-        _ = cancel.cancelled() => child.kill().await
-            .map_err(|error| io_status("cancel image preparation", error))
-            .and(Err(cancelled())),
-        result = child.wait() => match result {
-            Ok(status) if status.success() => Ok(()),
-            Ok(status) => Err(Status::invalid_argument(format!("sips exited with {status}"))),
-            Err(error) => Err(io_status("wait for sips", error)),
-        }
+        biased;
+        _ = cancel.cancelled() => Err(cancelled()),
+        result = tokio::time::timeout_at(deadline, child.wait()) => match result {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => Err(Status::invalid_argument(format!("sips exited with {status}"))),
+            Ok(Err(error)) => Err(io_status("wait for sips", error)),
+            Err(_) => Err(Status::deadline_exceeded("sips exceeded 30 seconds")),
+        },
+    };
+    let result = if result.is_err() {
+        // Reap the child before releasing the scratch directory and image lane.
+        child
+            .kill()
+            .await
+            .map_err(|error| io_status("stop sips", error))
+            .and(result)
+    } else {
+        result
     };
     task::spawn_blocking(move || {
         let result = result.and_then(|()| {

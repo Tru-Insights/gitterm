@@ -3977,6 +3977,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_durable_claude_queues_snapshot_cleanup_only_without_a_live_process() {
+        for launch in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let checkout = root.path().canonicalize().unwrap();
+            let state = Arc::new(Mutex::new(Spawned::default()));
+            let chats = registry(&state);
+            let host = LocalHost::new(&chats, root.path(), "fixture".into()).unwrap();
+            chats.add_watcher(host.clone());
+            let (send, mut close_jobs) = mpsc::unbounded_channel();
+            host.install_snapshot_maintenance(send);
+            let mut start = start(&checkout);
+            start.workspace_uid = Some("10000000-0000-4000-8000-000000000002".into());
+            start.resume = Some("fixture-conversation".into());
+            let attached = host
+                .open_durable(start, None, None, launch, root.path(), true)
+                .unwrap();
+            assert_eq!(attached.chat.has_live_process(), launch);
+
+            attached.chat.send(HarnessCommand::CloseTab).unwrap();
+            if launch {
+                assert_eq!(state.lock().unwrap().commands, [HarnessCommand::Shutdown]);
+            } else {
+                let job = close_jobs.try_recv().unwrap();
+                assert_eq!(job.id, "fixture-conversation");
+                assert_eq!(job.checkout, checkout);
+            }
+            assert!(host.records.lock().unwrap().is_empty());
+            assert!(close_jobs.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn pending_close_is_recovered_before_restore_and_replayed() {
         let root = tempfile::tempdir().unwrap();
         let mut start = start(root.path());

@@ -84,7 +84,11 @@ impl Replay {
             .max()
             .unwrap_or(80);
         let mut sizes = resize.into_iter().peekable();
-        let mut size = TermSize::new(80, 24);
+        // If earlier resize marks aged out, replay the prefix at the oldest
+        // size we still know.
+        let mut size = sizes
+            .peek()
+            .map_or_else(|| TermSize::new(80, 24), |mark| mark.term_size());
         while sizes.peek().is_some_and(|mark| mark.offset <= offset) {
             size = sizes.next().unwrap().term_size();
         }

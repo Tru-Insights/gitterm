@@ -4046,11 +4046,14 @@ pub async fn serve_at(
     #[cfg(target_os = "macos")]
     let logs = {
         let root = config.store_dir.clone();
-        match tokio::task::spawn_blocking(move || super::agent_logs::AgentLogs::open(&root)).await?
-        {
-            Ok(logs) => Some(Arc::new(logs)),
-            Err(error) => {
+        match tokio::task::spawn_blocking(move || super::agent_logs::AgentLogs::open(&root)).await {
+            Ok(Ok(logs)) => Some(Arc::new(logs)),
+            Ok(Err(error)) => {
                 std::eprintln!("[agent] initialize launchd log rotation: {error}");
+                None
+            }
+            Err(error) => {
+                std::eprintln!("[agent] start launchd log rotation: {error}");
                 None
             }
         }

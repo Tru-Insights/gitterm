@@ -109,6 +109,16 @@ impl Local {
         Running<std::net::SocketAddr>,
         Arc<super::rpc::Stage4Services>,
     ) {
+        self.serve_configured(|service| service).await
+    }
+
+    async fn serve_configured(
+        &self,
+        configure: impl FnOnce(GitTermAgentService) -> GitTermAgentService,
+    ) -> (
+        Running<std::net::SocketAddr>,
+        Arc<super::rpc::Stage4Services>,
+    ) {
         let bound = local_owner_server::bind(self.fixture.services.host.root())
             .await
             .unwrap();
@@ -129,6 +139,7 @@ impl Local {
             .unwrap()
             .with_stage4_fixture(services.clone(), Some(self.catalog.clone()))
             .with_attention_fixture(self.catalog.writer());
+        let service = configure(service);
         let task = tokio::spawn(async move {
             local_owner_server::serve(service, identity, Arc::new(LOCAL_TOKEN.into()), bound)
                 .await
@@ -834,6 +845,74 @@ async fn relayed(local: &Local) -> RemoteAgentBackend {
         .owner_backend(local.remote.clone())
         .for_connection(local.remote.clone())
         .unwrap()
+}
+
+#[tokio::test]
+async fn prepare_image_crosses_relay_at_supported_sizes() {
+    use crate::agentd::server::serve_bound;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let root = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = Local::new(upstream.local_addr().unwrap()).await;
+    let agent =
+        GitTermAgentService::new("Upstream fixture".into()).with_artifacts_fixture(root.path());
+    let _upstream = Running(
+        (),
+        tokio::spawn(async move {
+            serve_bound(
+                agent,
+                Arc::new(REMOTE_TOKEN.into()),
+                Arc::new("fixture-upstream-owner".into()),
+                upstream,
+            )
+            .await
+            .unwrap();
+        }),
+    );
+    let _relay = local
+        .serve_configured(|agent| agent.with_artifacts_fixture(local.fixture.services.host.root()))
+        .await;
+    let backend = relayed(&local).await;
+
+    for (width, height, noisy) in [(1100u16, 1100u16, true), (2800, 2808, false)] {
+        let mut bytes = vec![0; 18 + usize::from(width) * usize::from(height) * 4];
+        bytes[2] = 2;
+        bytes[12..14].copy_from_slice(&width.to_le_bytes());
+        bytes[14..16].copy_from_slice(&height.to_le_bytes());
+        bytes[16..18].copy_from_slice(&[32, 0x28]);
+        if noisy {
+            // Generate an incompressible, translucent PNG larger than tonic's
+            // default decoder limit but within the image payload budget.
+            let mut seed = 1u32;
+            for pixel in bytes[18..].as_chunks_mut::<4>().0 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *pixel = seed.to_le_bytes();
+            }
+        } else {
+            assert!(bytes.len() > 30 * 1024 * 1024 - 20 * 1024);
+        }
+        let response = backend
+            .prepare_image(pb::PrepareImageRequest {
+                request_id: format!("fixture-{width}"),
+                bytes,
+                media_type: "image/png".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.media_type, "image/png");
+        if noisy {
+            assert!(response.data.len() > 4 * 1024 * 1024);
+        }
+        let png = STANDARD.decode(response.data).unwrap();
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!(
+            image.width().max(image.height()),
+            u32::from(height.min(1568))
+        );
+    }
 }
 
 #[tokio::test]

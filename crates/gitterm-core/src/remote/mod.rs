@@ -1,5 +1,7 @@
 //! Remote identity DTOs and optional neutral transport/source adapters.
 #[cfg(feature = "runtime")]
+mod artifacts;
+#[cfg(feature = "runtime")]
 pub mod attention;
 #[cfg(feature = "runtime")]
 pub mod catalog;

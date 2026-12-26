@@ -1,6 +1,7 @@
 //! Launchd's two log files stay open across an hourly check. Foreground runs
 //! retain their inherited streams.
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write},
     os::{
@@ -22,6 +23,12 @@ pub(super) struct AgentLogs {
 
 impl AgentLogs {
     pub(super) fn open(root: &Path) -> io::Result<Self> {
+        if !fs::metadata(root)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "agent log directory",
+            ));
+        }
         let mut files = Vec::new();
         for (fd, name) in [
             (libc::STDOUT_FILENO, "agent.stdout.log"),
@@ -122,36 +129,31 @@ impl Log {
 
 #[derive(Default)]
 struct ErrorLines {
-    counts: std::collections::HashMap<String, u64>,
-    omitted: u64,
+    counts: HashMap<String, (usize, u64)>,
 }
 
 impl ErrorLines {
-    fn push(&mut self, line: &str) {
-        // Once full, existing lines can still accumulate their exact counts.
+    fn push(&mut self, line: &str, mut writer: impl Write) -> io::Result<()> {
         if let Some(count) = self.counts.get_mut(line) {
-            *count = count.saturating_add(1);
-        } else if self.counts.len() < WINDOW_LIMIT {
-            self.counts.insert(line.to_owned(), 1);
-        } else {
-            self.omitted = self.omitted.saturating_add(1);
+            count.1 = count.1.saturating_add(1);
+            return Ok(());
         }
+        writeln!(writer, "{line}")?;
+        if self.counts.len() < WINDOW_LIMIT && line.len() <= LINE_LIMIT {
+            self.counts.insert(line.to_owned(), (self.counts.len(), 0));
+        }
+        Ok(())
     }
 
     fn write(self, mut writer: impl Write) -> io::Result<()> {
-        for (line, count) in self.counts {
-            if count == 1 {
-                writeln!(writer, "{line}")?;
-            } else {
-                writeln!(writer, "{line} (repeated {count} times)")?;
-            }
-        }
-        if self.omitted != 0 {
-            writeln!(
-                writer,
-                "[agent] omitted {} errors in this minute",
-                self.omitted
-            )?;
+        let mut repeats: Vec<_> = self
+            .counts
+            .into_iter()
+            .filter(|(_, (_, n))| *n != 0)
+            .collect();
+        repeats.sort_unstable_by_key(|(_, (order, _))| *order);
+        for (line, (_, count)) in repeats {
+            writeln!(writer, "{line} (repeated {count} more times)")?;
         }
         Ok(())
     }
@@ -166,21 +168,31 @@ pub(crate) fn error(args: std::fmt::Arguments<'_>) {
     };
     let message = args.to_string();
     let mut errors = errors.lock().expect("agent error lines poisoned");
-    for line in message.lines() {
-        errors.push(line.split_at(line.floor_char_boundary(LINE_LIMIT)).0);
+    let mut writer = io::stderr().lock();
+    for line in message.split('\n') {
+        // Write the first occurrence before returning, even if the process
+        // never reaches the next reaper tick.
+        if let Err(error) = errors.push(line, &mut writer) {
+            let _ = writeln!(writer, "[agent] write diagnostic: {error}");
+        }
     }
 }
 
 pub(super) async fn flush_errors() {
     let Some(errors) = ERRORS.get() else { return };
-    let window = {
+    if errors
+        .lock()
+        .expect("agent error lines poisoned")
+        .counts
+        .is_empty()
+    {
+        return;
+    }
+    let flushed = tokio::task::spawn_blocking(move || {
         let mut errors = errors.lock().expect("agent error lines poisoned");
-        if errors.counts.is_empty() {
-            return;
-        }
-        std::mem::take(&mut *errors)
-    };
-    let flushed = tokio::task::spawn_blocking(move || window.write(io::stderr().lock())).await;
+        std::mem::take(&mut *errors).write(io::stderr().lock())
+    })
+    .await;
     match flushed {
         Ok(Ok(())) => {}
         Ok(Err(error)) => std::eprintln!("[agent] write diagnostic window: {error}"),
@@ -218,6 +230,7 @@ mod tests {
             std::eprintln!("second stderr");
             assert_eq!(fs::read(root.join(stderr)).unwrap(), b"second stderr\n");
             assert_eq!(fs::read(root.join(stdout)).unwrap(), b"first stdout\n");
+            error(format_args!("error just before exit"));
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -252,23 +265,47 @@ mod tests {
         assert!(fs::read(root.path().join("agent.stderr.log.1"))
             .unwrap()
             .starts_with(b"first stderr\n"));
-        assert!(fs::read(root.path().join(stderr))
-            .unwrap()
-            .starts_with(b"second stderr\n"));
+        assert_eq!(
+            fs::read(root.path().join(stderr)).unwrap(),
+            b"second stderr\nerror just before exit\n"
+        );
     }
 
     #[test]
     fn collapses_identical_error_lines_per_window() {
         let mut window = ErrorLines::default();
-        for _ in 0..50 {
-            window.push("fixture error");
-        }
-        window.push("other error");
         let mut log = Vec::new();
+        for _ in 0..50 {
+            window.push("fixture error", &mut log).unwrap();
+        }
+        window.push("other error", &mut log).unwrap();
+        window.push("other error", &mut log).unwrap();
+        assert_eq!(log, b"fixture error\nother error\n");
         window.write(&mut log).unwrap();
-        let log = String::from_utf8(log).unwrap();
-        assert_eq!(log.lines().count(), 2);
-        assert!(log.contains("fixture error (repeated 50 times)\n"));
-        assert!(log.contains("other error\n"));
+        assert_eq!(log, b"fixture error\nother error\nfixture error (repeated 49 more times)\nother error (repeated 1 more times)\n");
+    }
+
+    #[test]
+    fn full_error_window_writes_new_lines_in_order() {
+        let mut window = ErrorLines::default();
+        let mut log = Vec::new();
+        let mut expected = String::new();
+        for i in 0..300 {
+            let line = format!("fixture error {i}");
+            window.push(&line, &mut log).unwrap();
+            expected.push_str(&format!("{line}\n"));
+        }
+        window.push("after 300 errors", &mut log).unwrap();
+        expected.push_str("after 300 errors\n");
+        assert_eq!(log, expected.as_bytes());
+        window.write(&mut log).unwrap();
+        assert_eq!(log, expected.as_bytes());
+    }
+
+    #[test]
+    fn missing_log_directory_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let result = AgentLogs::open(&temp.path().join("missing"));
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
     }
 }

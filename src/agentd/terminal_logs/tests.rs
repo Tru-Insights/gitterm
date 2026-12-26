@@ -60,6 +60,7 @@ async fn terminal_logs_on_request() {
     let index = request(get(&url)).await;
     assert_eq!(index.0, StatusCode::OK);
     assert!(index.2.contains("Main"));
+    assert!(!index.2.contains("fixture-checkout"));
     assert!(index.2.contains("fixture-task-folder"));
     assert!(!index.2.contains("Bottom") && !index.2.contains("Outside"));
     assert_eq!(state.rendered.load(Ordering::Relaxed), 0);
@@ -202,16 +203,93 @@ fn assert_security_headers(headers: &hyper::HeaderMap, state: &State) {
     assert!(!state.csp.to_str().unwrap().contains("unsafe-inline"));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn terminal_logs_idle_zero() {
-    let (sessions, state, mut listener, _) = start().await;
+    let fixture = fixture_with(br#"{"terminal_log_mirroring_enabled":true}"#, false).await;
+    let sessions = Arc::new(SessionManager::default());
+    let state = State::new(sessions.clone()).unwrap();
     for i in 0..70 {
         sessions.log_test_session(&format!("fixture-{i}"), main_tab("Terminal"), true, false);
     }
+    let stopping = CancellationToken::new();
+    let job = tokio::spawn(state.clone().run(
+        fixture.services.host.subscribe_to_host_settings(),
+        stopping.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.url.read().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(sessions.log_index().len(), 70);
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(600)).await;
     assert_eq!(state.rendered.load(Ordering::Relaxed), 0);
+    stopping.cancel();
+    job.await.unwrap();
+    assert!(state.url.read().unwrap().is_none());
+    assert!(sessions.log_index().is_empty());
+}
+
+#[tokio::test]
+async fn stopping_logs_aborts_a_connection_that_does_not_read() {
+    let (sessions, state, mut listener, url) = start().await;
+    let handle = sessions.log_test_session("catalog", main_tab("Main"), true, false);
+    handle.log_test_write(&b"stalled response\r\n".repeat(500));
+    let session: hyper::Uri = format!("{url}s/catalog").parse().unwrap();
+    let host = session.authority().unwrap().as_str();
+    let socket = tokio::net::TcpStream::connect(host).await.unwrap();
+    // Keep the write unfinished regardless of the loopback socket buffers.
+    // The client never consumes the body or returns HTTP/2 flow-control credit.
+    let (mut client, connection) = hyper::client::conn::Builder::new()
+        .http2_only(true)
+        .http2_initial_stream_window_size(1024)
+        .handshake(socket)
+        .await
+        .unwrap();
+    let connection = tokio::spawn(connection);
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.send_request(
+            Request::get(&session)
+                .header(HOST, host)
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            > 1024
+    );
+
+    let aborting = listener.as_ref().unwrap().aborting.clone();
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
     state.stop(&mut listener).await;
+    assert!(
+        aborting.is_cancelled(),
+        "the stalled response must reach the abort path"
+    );
+    assert!(started.elapsed() <= STOP_TIMEOUT + Duration::from_millis(1));
+    assert!(state.url.read().unwrap().is_none());
+    assert!(sessions.log_index().is_empty());
+
+    tokio::time::resume();
+    let result = tokio::time::timeout(Duration::from_secs(5), body::to_bytes(response.into_body()))
+        .await
+        .expect("aborted connection still open");
+    assert!(result.is_err(), "the stalled response finished after abort");
+    let _ = connection.await.unwrap();
 }
 
 #[tokio::test]
@@ -298,6 +376,21 @@ fn replay_seeds_screen_and_uses_byte_offset_resizes_and_history_limit() {
     .render(25);
     assert!(resize.text.contains("abcdzzz"), "{}", resize.text);
     assert!(!resize.text.contains("zzzdef"));
+
+    let bytes = b"\x1b[1;72H!\r\n";
+    let missing_resize_prefix = Replay {
+        bytes: bytes.to_vec(),
+        offset: 0,
+        resize: vec![Resize {
+            offset: bytes.len() as u64,
+            cols: 12,
+            rows: 4,
+        }],
+        alternate: false,
+    }
+    .render(25);
+    assert!(missing_resize_prefix.text.starts_with("           !"));
+    assert!(!missing_resize_prefix.dropped);
 
     let bytes = b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n";
     let replay = Replay {
@@ -490,7 +583,7 @@ async fn terminal_log_placement_flows_through_launch_and_attach() {
     let id = session.session_id;
     assert_eq!(
         state.sessions.log_index(),
-        [(id.clone(), "fixture-checkout".into())]
+        [(id.clone(), "Main terminal".into())]
     );
     let attach = |placement| {
         authorize(tonic::Request::new(tokio_stream::iter([TerminalInput {
@@ -516,7 +609,10 @@ async fn terminal_log_placement_flows_through_launch_and_attach() {
             .await
             .unwrap(),
     );
-    assert!(state.sessions.log_session(&id).is_some());
+    assert_eq!(
+        state.sessions.log_index(),
+        [(id.clone(), "Restored".into())]
+    );
     client
         .stop_session(authorize(tonic::Request::new(StopSessionRequest {
             session_id: id,

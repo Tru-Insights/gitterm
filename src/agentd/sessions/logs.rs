@@ -142,9 +142,7 @@ impl SessionHandle {
         let title = history.logs.title.clone()?;
         let end = history.end;
         let ring_head = history.offset();
-        let offset = ring_head
-            .max(history.logs.start_offset)
-            .max(history.logs.sizes.front().map_or(0, |mark| mark.offset));
+        let offset = ring_head.max(history.logs.start_offset);
         let data = history.copy((offset - ring_head) as usize, (end - offset) as usize);
         let alternate = history
             .emulator
@@ -179,8 +177,9 @@ impl SessionHandle {
             } else {
                 &placement.tab_title
             };
-            let folder = Path::new(&self.info.cwd)
-                .file_name()
+            let folder = matches!(self.log_kind, LogKind::Worker)
+                .then(|| Path::new(&self.info.cwd).file_name())
+                .flatten()
                 .map(|name| name.to_string_lossy());
             folder
                 .as_deref()
@@ -281,7 +280,7 @@ impl SessionManager {
                 cwd: if worker {
                     "/tmp/fixture-task-folder".into()
                 } else {
-                    "/".into()
+                    "/tmp/fixture-checkout".into()
                 },
                 running: true,
                 exit_code: 0,
@@ -332,6 +331,34 @@ impl SessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_overflow_keeps_the_bytes_before_the_oldest_mark() {
+        let sessions = SessionManager::default();
+        sessions.set_log_mirroring(true);
+        let terminal = sessions.log_test_session(
+            "fixture",
+            TerminalPlacement {
+                area: TerminalArea::Main.into(),
+                tab_title: "Fixture".into(),
+            },
+            true,
+            false,
+        );
+        terminal.log_test_write(b"old output\r\n");
+        for i in 0..MAX_RESIZES as u16 {
+            terminal.log_test_write(b"x");
+            let mut history = terminal.output.history.lock().unwrap();
+            let (start, end) = (history.offset(), history.end);
+            history.logs.resized(start, end, 20 + i, 24);
+        }
+        let (_, replay) = terminal.log_replay().unwrap();
+        assert_eq!(replay.resize.len(), MAX_RESIZES);
+        assert_eq!(replay.resize[0].cols, 20);
+        assert!(replay.resize[0].offset > 0);
+        assert_eq!(replay.offset, 0);
+        assert!(replay.bytes.starts_with(b"old output\r\n"));
+    }
 
     #[test]
     fn enabling_logs_keeps_the_live_backlog_private_to_attached_readers() {

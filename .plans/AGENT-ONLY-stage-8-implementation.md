@@ -428,10 +428,9 @@ size limit. The legacy agent service retains its existing limit.
 - **Agent logs.** At start, and on the agent's single hourly maintenance
   tick, rename `agent.stdout.log`/`agent.stderr.log` to `.1` when over 20 MB
   and reopen file descriptors 1 and 2 onto fresh files (`dup2`), as
-  `G/stderr_log.rs` does. Repeated identical error lines are collapsed to one
-  line with a count per 60 s, so a failing loop cannot fill the disk. The
-  agent uses the existing minute reaper boundary to flush buffered
-  diagnostics. No separate log timer runs.
+  `G/stderr_log.rs` does. The first occurrence of a diagnostic is written
+  immediately. The existing minute reaper writes repeat counts in first-seen
+  order. New lines are written through when the repeat table is full.
 - **Turn snapshots.** The same hourly tick, plus a chat-close hook, runs
   `turn_snapshots::maintain_cancellable` once per host for the agent's
   catalog workspaces. It runs whether or not any client is open. Live
@@ -1076,9 +1075,10 @@ collapse per 60 s.
 - `CreateArtifact`: one write of the page; the sweep lists at most a few
   hundred entries.
 - Turn snapshot maintenance: the same work as v6's sweep, but once per host
-  instead of once per GPUI instance, and also with GPUI closed.
+  instead of once per GPUI instance, and also with GPUI closed. The first
+  sweep is one hour after startup. A saved chat can still be cleaned on close.
 - Image preparation: one `sips` run per attached image, bounded to one
-  concurrent preparation per principal.
+  concurrent preparation per principal and 30 seconds per process.
 
 ### 4.4 Budget tests
 
@@ -1262,9 +1262,12 @@ log-server lines (§2.4).
 - `editor_launch_from_settings`: a fixture editor script records its argv
   and environment; an outside-grant path is refused; a non-zero exit inside
   the window is reported.
-- `prepare_image_matches_v6`: the v6 fixture images produce byte-identical
-  payloads to the current GPUI pipeline; scratch is removed on success,
-  failure and cancel.
+- `prepare_image_matches_v6`: the fixtures compare byte-for-byte against
+  the GPUI pipeline's TGA, `sips`, and base64 operations. GPUI's
+  `prepare` is private to its attachment view in the separate GPUI Cargo
+  workspace, so the agent test invokes those operations on the same pixels.
+  Companion tests cover scratch cleanup on failure, cancellation, and timeout,
+  plus a relayed response above 4 MiB and a request near the 30 MiB input limit.
 - `terminal_logs_on_request`: pages only with the start's token, only from
   loopback, only while the setting is on; 2 MB cap; zero exports while idle;
   a restart issues a new token and the old URL gets `404`. Exercise explicit

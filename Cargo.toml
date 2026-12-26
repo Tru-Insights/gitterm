@@ -51,7 +51,7 @@ chrono = "0.4"
 libc = "0.2"
 base64 = "0.22"
 futures-util = "0.3"
-hyper = { version = "0.14", features = ["client", "http1", "http2", "runtime"] }
+hyper = { version = "0.14", features = ["client", "http1", "http2", "runtime", "server"] }
 # Phone pairing (TRU-151): random codes/tokens and their SHA-256 digests.
 # Already in the tree through rustls, so it adds no crates.
 ring = "0.17"

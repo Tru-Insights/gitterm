@@ -80,8 +80,26 @@ pub fn build_open_command(
 /// Launch the editor without tying application shutdown to its lifetime.
 #[cfg(feature = "runtime")]
 pub async fn launch_command(command: OpenCommand) -> Result<(), String> {
-    let mut child = tokio::process::Command::new(&command.program)
-        .args(&command.args)
+    launch(command, false).await
+}
+
+#[cfg(feature = "runtime")]
+pub async fn launch_quiet_command(command: OpenCommand) -> Result<(), String> {
+    launch(command, true).await
+}
+
+#[cfg(feature = "runtime")]
+async fn launch(command: OpenCommand, quiet: bool) -> Result<(), String> {
+    let mut process = tokio::process::Command::new(&command.program);
+    process.args(&command.args);
+    if quiet {
+        use std::process::Stdio;
+        process
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
+    let mut child = process
         .spawn()
         .map_err(|error| format!("{}: {error}", command.program))?;
     let program = command.program;

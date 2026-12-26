@@ -57,10 +57,8 @@ async fn run(
             return;
         }
     };
-    let mut tick = time::interval(PERIOD);
+    let mut tick = time::interval_at(time::Instant::now() + PERIOD, PERIOD);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    #[cfg(target_os = "macos")]
-    let mut rotated_at_start = true;
     loop {
         let mut chats = Vec::new();
         let mut dirs = BTreeSet::new();
@@ -94,10 +92,7 @@ async fn run(
             }
         };
         #[cfg(target_os = "macos")]
-        if let Some(logs) = logs
-            .as_ref()
-            .filter(|_| !std::mem::take(&mut rotated_at_start))
-        {
+        if let Some(logs) = &logs {
             let logs = logs.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || logs.rotate()).await {
                 eprintln!("[agent] rotate launchd logs: {error}");

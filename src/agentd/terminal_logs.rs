@@ -6,6 +6,7 @@ mod tests;
 
 use std::{
     convert::Infallible,
+    future::Future,
     io,
     net::{SocketAddr, TcpListener},
     sync::{
@@ -42,6 +43,7 @@ use gitterm_core::remote::{
 
 pub(super) const CAPABILITY: &str = "logs_v1";
 const DEFAULT_HISTORY: usize = 10_000;
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct State {
     token: [u8; 32],
@@ -153,6 +155,7 @@ impl State {
         .map_err(io::Error::other)??;
 
         let stopping = CancellationToken::new();
+        let aborting = CancellationToken::new();
         let state = self.clone();
         let signal = stopping.clone();
         let hosts = Arc::new([
@@ -173,6 +176,7 @@ impl State {
         });
         let server = Server::from_tcp(socket)
             .map_err(io::Error::other)?
+            .executor(Connections(aborting.clone()))
             .http1_keepalive(false)
             .http1_header_read_timeout(Duration::from_secs(5))
             .serve(service)
@@ -196,7 +200,11 @@ impl State {
                 state.trim_buffers().await;
             }
         });
-        Ok(Listener { stopping, task })
+        Ok(Listener {
+            stopping,
+            aborting,
+            task,
+        })
     }
 
     fn clear_url(&self) {
@@ -213,13 +221,20 @@ impl State {
     }
 
     async fn stop(&self, listener: &mut Option<Listener>) {
-        if let Some(listener) = listener.take() {
+        if let Some(mut listener) = listener.take() {
             self.clear_url();
             listener.stopping.cancel();
-            self.trim_buffers().await;
-            if let Err(error) = listener.task.await {
-                eprintln!("[terminal logs] stop listener: {error}");
-            }
+            let drain = async {
+                match tokio::time::timeout(STOP_TIMEOUT, &mut listener.task).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("[terminal logs] stop listener: {error}"),
+                    Err(_) => {
+                        listener.aborting.cancel();
+                        listener.task.abort();
+                    }
+                }
+            };
+            tokio::join!(drain, self.trim_buffers());
         }
     }
 
@@ -385,7 +400,26 @@ impl State {
 
 struct Listener {
     stopping: CancellationToken,
+    aborting: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+}
+
+// Hyper runs each connection separately from the listener. Close those
+// sockets as well if their graceful shutdown deadline expires.
+#[derive(Clone)]
+struct Connections(CancellationToken);
+
+impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Connections {
+    fn execute(&self, connection: F) {
+        let aborting = self.0.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = aborting.cancelled() => {}
+                () = connection => {}
+            }
+        });
+    }
 }
 
 enum Route<'a> {
