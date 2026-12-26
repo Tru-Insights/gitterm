@@ -408,46 +408,103 @@ fn scoped_ranking_includes_matches_beyond_the_first_page() {
     })
     .unwrap();
     let cancelled = CancellationToken::new();
-    let ids = rank_ids(&snapshot, &source.epoch, &query, &cancelled).unwrap();
-    assert_eq!(ids.len(), 510);
-    assert_eq!(ids.last().unwrap(), "claude:0");
-    let batches = ranking::candidates(&snapshot, &query.text, &ids, &cancelled).unwrap();
+    let positions = rank_ids(&snapshot, &source.epoch, &query, &cancelled).unwrap();
+    assert_eq!(positions.len(), 510);
+    assert_eq!(snapshot.rows[*positions.last().unwrap()].id, "claude:0");
+    let batches = ranking::candidates(&snapshot, &query.text, &positions, &cancelled).unwrap();
     assert_eq!(batches.len(), 3);
 }
 
 #[test]
-fn scoped_ranking_deduplicates_transcripts_with_the_same_id() {
+fn scoped_ranking_uses_the_newest_duplicate_within_the_checkout() {
     let fixture = IndexFixture::new(1);
-    let project = fixture.home.join(".claude/projects");
-    std::fs::create_dir(project.join("duplicate")).unwrap();
-    std::fs::copy(
-        project.join("fixture/0.jsonl"),
-        project.join("duplicate/0.jsonl"),
-    )
-    .unwrap();
+    for (project, cwd, stamp, title) in [
+        (
+            "duplicate-z",
+            &fixture.cwd,
+            "2025-09-01T00:00:00Z",
+            "orchard apples tied",
+        ),
+        (
+            "duplicate-a",
+            &fixture.cwd,
+            "2025-09-01T00:00:00Z",
+            "orchard apples in scope",
+        ),
+        (
+            "outside",
+            &fixture.other,
+            "2025-10-01T00:00:00Z",
+            "orchard apples outside",
+        ),
+    ] {
+        let folder = fixture.home.join(".claude/projects").join(project);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("0.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "user", "cwd": cwd, "timestamp": stamp,
+                    "message": {"role": "user", "content": title},
+                })
+            ),
+        )
+        .unwrap();
+    }
     fixture.live.request_refresh();
     fixture.refresh();
     let source = fixture.source();
     let snapshot = source.snapshot();
+    let scope = Some(pb::FindScope {
+        partition: Some(pb::find_scope::Partition::Checkout(
+            fixture.cwd.to_str().unwrap().into(),
+        )),
+    });
     let query = Query::decode(pb::FindQueryRequest {
         text: "orchard apples".into(),
-        scope: Some(pb::FindScope {
-            partition: Some(pb::find_scope::Partition::WorkspaceUid(
-                "find-fixture".into(),
-            )),
-        }),
+        scope: scope.clone(),
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(snapshot.partition(&query.scope).len(), 2);
+    assert_eq!(snapshot.partition(&query.scope).len(), 3);
     let cancelled = CancellationToken::new();
-    let ids = rank_ids(&snapshot, &source.epoch, &query, &cancelled).unwrap();
-    assert_eq!(ids, ["claude:0"]);
+    let positions = rank_ids(&snapshot, &source.epoch, &query, &cancelled).unwrap();
+    assert_eq!(positions.len(), 1);
     assert_eq!(
-        ranking::candidates(&snapshot, &query.text, &ids, &cancelled)
-            .unwrap()
-            .len(),
-        1
+        snapshot.entries[positions[0]].title,
+        "orchard apples in scope"
+    );
+    let labels = ranking::candidates(&snapshot, &query.text, &positions, &cancelled).unwrap();
+    assert_eq!(labels.len(), 1);
+    assert!(labels[0].contains("orchard apples in scope"));
+    assert!(!labels[0].contains("orchard apples outside"));
+
+    let ids = vec!["claude:0".into(), "claude:0".into()];
+    let explicit = explicit_rank_positions(&snapshot, &ids, &cancelled).unwrap();
+    assert_eq!(explicit.len(), 1);
+    assert_eq!(
+        snapshot.entries[explicit[0]].title,
+        "orchard apples outside"
+    );
+    let rows = page(
+        &snapshot,
+        &source.epoch,
+        Query::decode(pb::FindQueryRequest {
+            scope,
+            ids,
+            ..Default::default()
+        })
+        .unwrap(),
+        &cancelled,
+        |_| {},
+    )
+    .unwrap()
+    .entries;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].chat.as_ref().unwrap().title,
+        "orchard apples in scope"
     );
 }
 

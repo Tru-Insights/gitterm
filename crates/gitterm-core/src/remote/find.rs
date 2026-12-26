@@ -1,6 +1,7 @@
 //! Typed desktop transport and wire conversion for the agent's Find service.
 use super::{client::RemoteAgentBackend, protocol::v6 as pb};
 use crate::chats::ChatIndexEntry;
+use prost::Message as _;
 use std::time::{Duration, Instant};
 pub use tonic::Streaming;
 use tonic::{transport::Channel, Request, Status};
@@ -47,6 +48,24 @@ impl RemoteAgentBackend {
             })?)
             .await?
             .into_inner())
+    }
+
+    pub async fn find_rank(
+        &self,
+        mut request: pb::FindRankRequest,
+    ) -> Result<pb::FindRankResponse, Box<Status>> {
+        let mut client = self.find_client().await?;
+        let result = client.rank(self.find_request(request.clone())?).await;
+        let result = match result {
+            Err(status) if status.code() == tonic::Code::Aborted => {
+                // The agent supplies the current revision before any paid request.
+                request.revision =
+                    Some(pb::FindRevision::decode(status.details()).map_err(|_| status)?);
+                client.rank(self.find_request(request)?).await
+            }
+            result => result,
+        };
+        Ok(result?.into_inner())
     }
 
     pub fn find_request<T>(&self, message: T) -> Result<Request<T>, Box<Status>> {

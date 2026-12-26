@@ -27,6 +27,47 @@ pub(crate) struct TerminalLaunched {
 }
 impl gpui::EventEmitter<TerminalLaunched> for TaskHostOwner {}
 
+pub(super) struct RestorePublication {
+    backend: gitterm_core::remote::client::RemoteAgentBackend,
+    signal: tokio::sync::watch::Receiver<()>,
+    _stream: crate::find_sidebar::agent::Job<()>,
+}
+
+impl RestorePublication {
+    fn subscribe(
+        host: &mut TaskHostOwner,
+        executor: &tokio::runtime::Handle,
+        backend: &gitterm_core::remote::client::RemoteAgentBackend,
+    ) -> Arc<Self> {
+        use crate::find_sidebar::{agent, search};
+        if let Some(shared) = host.restore_publication.upgrade()
+            && search::same_backend(&shared.backend, backend)
+        {
+            return shared;
+        }
+        let (publish, signal) = tokio::sync::watch::channel(());
+        let route = backend.clone();
+        let stream = agent::Job(executor.spawn(async move {
+            let (_watch, mut updates) =
+                agent::stream(&tokio::runtime::Handle::current(), move || {
+                    agent::watch(route.clone(), agent::host_scope())
+                });
+            while let Some(update) = updates.recv().await {
+                if update.is_ok() {
+                    publish.send_replace(());
+                }
+            }
+        }));
+        let shared = Arc::new(Self {
+            backend: backend.clone(),
+            signal,
+            _stream: stream,
+        });
+        host.restore_publication = Arc::downgrade(&shared);
+        shared
+    }
+}
+
 pub(crate) fn restore_claude_terminal(
     executor: &tokio::runtime::Handle,
     id: String,
@@ -38,54 +79,90 @@ pub(crate) fn restore_claude_terminal(
     let executor = executor.clone();
     let id = format!("claude:{id}");
     let (ready, mut agent_changes) = tokio::sync::watch::channel(search::backend(cx, &None));
-    let ready_for_exact = ready.clone();
-    let subscription = cx.observe_global::<crate::local_agent::Access>(move |_, cx| {
-        let _ = ready.send_replace(search::backend(cx, &None));
-    });
-    let exact_subscription = cx.observe_global::<search::ExactAccess>({
-        let ready = ready_for_exact.clone();
-        move |_, cx| {
-            let _ = ready.send_replace(search::backend(cx, &None));
-        }
-    });
+    let publish_access = move |cx: &App| {
+        let next = search::backend(cx, &None);
+        ready.send_if_modified(|previous| {
+            if search::same_access(previous, &next) {
+                return false;
+            }
+            *previous = next;
+            true
+        });
+    };
+    let exact = publish_access.clone();
+    let subscription =
+        cx.observe_global::<crate::local_agent::Access>(move |_, cx| publish_access(cx));
+    let exact_subscription = cx.observe_global::<search::ExactAccess>(move |_, cx| exact(cx));
     let (status, notice) = tokio::sync::watch::channel(None);
     let (mut chosen, launch) = tokio::sync::oneshot::channel();
-    cx.spawn(async move |_, _| {
+    cx.spawn(async move |host, cx| {
         let _subscriptions = (subscription, exact_subscription);
+        let set_notice = |notice| {
+            status.send_if_modified(|held| {
+                if *held == notice {
+                    return false;
+                }
+                *held = notice;
+                true
+            });
+        };
         let result = async {
-            loop {
+            'access: loop {
                 let backend = agent_changes.borrow_and_update().clone();
-                if let Ok(backend) = backend {
-                    status.send_replace(None);
+                let backend = match backend {
+                    Ok(backend) => backend,
+                    Err(error) => {
+                        set_notice((error == "Update agent").then_some(error));
+                        wait_for_restore_access(&mut agent_changes).await?;
+                        continue;
+                    }
+                };
+                set_notice(None);
+                let mut publication = None;
+                loop {
                     let mut query = agent::Job(executor.spawn({
                         let id = id.clone();
+                        let backend = backend.clone();
                         async move { agent::claude_presence(&backend, id).await }
                     }));
                     let result = tokio::select! {
                         biased;
-                        change = agent_changes.changed() => {
-                            change.map_err(|_| "This Mac's agent is unavailable".to_owned())?;
-                            continue;
+                        change = wait_for_restore_access(&mut agent_changes) => {
+                            change?;
+                            continue 'access;
                         }
                         result = &mut query.0 => result.map_err(|error| error.to_string())?,
                     };
                     match result {
                         Ok(Some(true)) => return Ok(present),
                         Ok(Some(false)) => return Ok(absent),
-                        Ok(None) => {
-                            status.send_replace(Some("Update agent".into()));
+                        Ok(None) => set_notice(Some("Update agent".into())),
+                        Err(error) => set_notice(Some(error)),
+                    }
+                    if publication.is_none() {
+                        let shared = host
+                            .update(cx, |host, _| {
+                                RestorePublication::subscribe(host, &executor, &backend)
+                            })
+                            .map_err(|error| error.to_string())?;
+                        let signal = shared.signal.clone();
+                        publication = Some((shared, signal));
+                    }
+                    let (_, signal) = publication.as_mut().expect("publication subscription");
+                    tokio::select! {
+                        biased;
+                        change = wait_for_restore_access(&mut agent_changes) => {
+                            change?;
+                            continue 'access;
                         }
-                        Err(error) => {
-                            status.send_replace(Some(error));
+                        result = signal.changed() => {
+                            if result.is_err() {
+                                wait_for_restore_access(&mut agent_changes).await?;
+                                continue 'access;
+                            }
                         }
                     }
-                } else {
-                    status.send_replace(backend.err().filter(|error| error == "Update agent"));
                 }
-                agent_changes
-                    .changed()
-                    .await
-                    .map_err(|_| "This Mac's agent is unavailable".to_owned())?;
             }
         };
         tokio::select! {
@@ -95,6 +172,17 @@ pub(crate) fn restore_claude_terminal(
     })
     .detach();
     gitterm_terminal::AgentTerminalSource::Restoring { launch, notice }
+}
+
+async fn wait_for_restore_access(
+    changes: &mut tokio::sync::watch::Receiver<
+        Result<gitterm_core::remote::client::RemoteAgentBackend, String>,
+    >,
+) -> Result<(), String> {
+    changes
+        .changed()
+        .await
+        .map_err(|_| crate::find_sidebar::search::UNAVAILABLE.to_owned())
 }
 
 fn opens_saved_codex(command: &str) -> bool {

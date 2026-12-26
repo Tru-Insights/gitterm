@@ -859,6 +859,13 @@ impl Shell {
             window,
             |shell, window, cx| shell.refresh_find_connections(window, cx),
         ));
+        subscriptions.push(cx.subscribe_in(
+            &cx.entity(),
+            window,
+            |shell, _, _: &find_sidebar::search::RemoteFindChanged, window, cx| {
+                shell.refresh_remote_find(window, cx);
+            },
+        ));
         subscriptions.push(cx.observe_global::<local_agent::lifecycle::State>(|_, cx| cx.notify()));
         let chrome = chrome_cache::Chrome::new(cx);
         let mut shell = Self {

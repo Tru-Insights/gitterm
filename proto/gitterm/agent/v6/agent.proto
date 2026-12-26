@@ -1899,7 +1899,8 @@ message FindQueryRequest {
   uint32 page_size = 4;
   FindCursor cursor = 5;
   FindRevision revision = 6;
-  // Exact lookup on host scope with empty text, up to 200 qualified IDs.
+  // Exact lookup in the requested partition (host by default), with empty
+  // text and up to 200 qualified IDs.
   repeated string ids = 7;
   // Count matches inside and outside the requested scope on the first page.
   bool count_wider = 8;

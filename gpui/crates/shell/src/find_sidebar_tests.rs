@@ -760,12 +760,300 @@ fn find_typing_cancels_superseded_requests_at_the_host(cx: &mut TestAppContext) 
     assert!(cx.debug_bounds("find-chat-3").is_none());
 }
 
+fn publish_chat(project: &Path, cwd: &Path, id: &str, title: &str, stamp: u32) {
+    std::fs::write(
+        project.join(format!("{id}.jsonl")),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user", "cwd": cwd, "timestamp": format!("2025-09-01T00:00:{stamp:02}Z"),
+                "message": {"role": "user", "content": title},
+            })
+        ),
+    )
+    .unwrap();
+}
+
+#[gpui::test]
+fn find_ranks_only_when_visible_ids_or_filter_change(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = crate::h4_tests::fixture(cx);
+    let home = root.path().join("ranking-home");
+    let project = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    publish_chat(&project, root.path(), "orchard-first", "orchard apple", 1);
+    publish_chat(&project, root.path(), "outside", "spruce", 2);
+    let (_runtime, find) = attach_find_fixture(
+        cx,
+        &root.path().join("find-agent"),
+        &home,
+        Default::default(),
+        true,
+    );
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_find_sidebar(window, cx);
+        let owner = shell.find_owner(cx);
+        shell.find_outcome(
+            &owner,
+            &FindOutcome::SetScope(ChatScope::Machine),
+            window,
+            cx,
+        );
+        shell.find_outcome(&owner, &FindOutcome::SetQuery("orchard".into()), window, cx);
+    });
+    answered(&shell, cx, None, 1);
+    let sidebar = shell.read_with(cx, |shell, cx| {
+        shell.find_views[&shell.find_owner(cx)].sidebar.clone()
+    });
+    find.abort_ranks(1);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.relevant = true;
+        sidebar.request_rank(cx);
+    });
+    let wait_rank = |cx: &mut VisualTestContext| {
+        wait_find(cx, |cx| {
+            sidebar.read_with(cx, |view, _| !view.relevance.in_flight)
+        });
+    };
+    wait_rank(cx);
+    assert_eq!(find.rank_counts(), (2, 1));
+    let publish = |cx: &mut VisualTestContext| {
+        find.publish();
+        let revision = find.revision();
+        wait_find(cx, |cx| {
+            shell.read_with(cx, |shell, _| {
+                shell.find_searches.local_revision() == Some(&revision)
+            })
+        });
+        wait_rank(cx);
+    };
+
+    publish_chat(&project, root.path(), "outside", "spruce changes", 3);
+    publish(cx);
+    assert_eq!(
+        find.rank_counts(),
+        (2, 1),
+        "updated chat outside the visible rows"
+    );
+    publish_chat(
+        &project,
+        root.path(),
+        "orchard-first",
+        "orchard apple changes",
+        4,
+    );
+    publish(cx);
+    assert_eq!(find.rank_counts(), (2, 1), "updated text in a visible chat");
+    publish_chat(&project, root.path(), "orchard-second", "orchard pear", 5);
+    publish(cx);
+    assert_eq!(find.rank_counts(), (3, 2), "visible IDs changed");
+
+    let set_query = |cx: &mut VisualTestContext, text: &str| {
+        shell.update_in(cx, |shell, window, cx| {
+            let owner = shell.find_owner(cx);
+            shell.find_outcome(&owner, &FindOutcome::SetQuery(text.into()), window, cx);
+        });
+    };
+    find.abort_ranks(2);
+    set_query(cx, "orchard apple");
+    answered(&shell, cx, None, 1);
+    wait_rank(cx);
+    sidebar.read_with(cx, |view, _| {
+        assert_eq!(view.relevance.result.as_ref().unwrap().0.text, "orchard");
+        assert_eq!(
+            view.relevance.aborted.as_ref().unwrap().text,
+            "orchard apple"
+        );
+        assert!(view.relevance.error.is_none());
+    });
+    assert_eq!(find.rank_counts(), (5, 2), "one retry and no paid call");
+    publish_chat(
+        &project,
+        root.path(),
+        "orchard-first",
+        "orchard apple again",
+        6,
+    );
+    publish(cx);
+    assert_eq!(
+        find.rank_counts(),
+        (5, 2),
+        "second abort stays suppressed for the key"
+    );
+    set_query(cx, "orchard");
+    answered(&shell, cx, None, 2);
+    wait_rank(cx);
+    assert_eq!(find.rank_counts(), (5, 2), "reuse the held ranking");
+}
+
+#[gpui::test]
+fn refresh_find_access_retries_on_local_session_recovery(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = crate::h4_tests::fixture(cx);
+    let (_runtime, find) = attach_find_fixture(
+        cx,
+        &root.path().join("find-agent"),
+        &root.path().join("home"),
+        Default::default(),
+        true,
+    );
+    let (commands, _incoming) = tokio::sync::mpsc::unbounded_channel();
+    let changes = Rc::new(std::cell::Cell::new(0));
+    let (fake, live, _observed) = shell.update_in(cx, |_, _, cx| {
+        let (fake, live) = crate::stage4_live::fake::install(
+            root.path(),
+            &gitterm_core::settings::DesktopSettings::default(),
+            cx,
+        );
+        *fake.find_access.lock().unwrap() = Some(Err(search::UNAVAILABLE.into()));
+        let observed = {
+            let changes = changes.clone();
+            cx.observe_global::<search::ExactAccess>(move |_, _| changes.set(changes.get() + 1))
+        };
+        cx.set_global(crate::local_agent::Access::linked(
+            crate::chat::remote::Binding {
+                agent: crate::local_agent::agent_under(root.path()).unwrap(),
+                agent_local: true,
+                tools_workspace: None,
+                client: std::sync::Arc::new(crate::remote_client::Offline),
+                running_chats: Default::default(),
+            },
+            &commands,
+        ));
+        (fake, live, observed)
+    });
+    wait_find(cx, |_| changes.get() == 1);
+    assert_eq!(fake.find_checks.load(Relaxed), 1);
+    *fake.find_access.lock().unwrap() = Some(Ok(find.backend.clone()));
+    live.fixture_session_online(false);
+    draw_host(cx);
+    assert_eq!(changes.get(), 1, "same unavailable value");
+    live.fixture_session_online(true);
+    wait_find(cx, |_| changes.get() == 2);
+    assert_eq!(fake.find_checks.load(Relaxed), 2);
+    shell.read_with(cx, |_, cx| assert!(search::backend(cx, &None).is_ok()));
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.refresh_find_access(window, cx)
+    });
+    wait_find(cx, |cx| {
+        fake.find_checks.load(Relaxed) == 3
+            && shell.read_with(cx, |shell, _| shell.find_searches.access_query.is_none())
+    });
+    assert_eq!(changes.get(), 2, "same exact backend");
+}
+
+#[gpui::test]
+fn overview_exact_looks_up_changed_open_ids_and_retries_failed_lookups(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
+        file["workspaces"][0]["tabs"][0]["chat_session_id"] = serde_json::json!("first-fixture");
+    });
+    let home = root.path().join("overview-home");
+    let project = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    for (id, title) in [
+        ("first-fixture", "First"),
+        ("saved-chat", "Saved"),
+        ("outside", "Outside"),
+    ] {
+        publish_chat(&project, root.path(), id, title, 1);
+    }
+    let (_runtime, find) = attach_find_fixture(
+        cx,
+        &root.path().join("find-agent"),
+        &home,
+        Default::default(),
+        true,
+    );
+    shell.update_in(cx, |shell, window, cx| shell.open_find_sidebar(window, cx));
+    let idle_at_revision = |cx: &mut VisualTestContext| {
+        let revision = find.revision();
+        wait_find(cx, |cx| {
+            shell.read_with(cx, |shell, _| {
+                shell.overview_reads.exact.get(&None).is_some_and(|exact| {
+                    exact.revision.as_ref() == Some(&revision) && exact.lookup.is_none()
+                })
+            })
+        });
+    };
+    idle_at_revision(cx);
+    find.take_exact_lookups();
+    publish_chat(&project, root.path(), "outside", "Outside changed", 2);
+    find.publish();
+    idle_at_revision(cx);
+    assert!(find.take_exact_lookups().is_empty());
+
+    publish_chat(&project, root.path(), "first-fixture", "First changed", 3);
+    find.publish();
+    idle_at_revision(cx);
+    assert_eq!(find.take_exact_lookups(), [["claude:first-fixture"]]);
+    let title = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            shell.overview_reads.entries[&ChatRef::local("first-fixture")]
+                .chat
+                .title
+                .clone()
+        })
+    };
+    assert_eq!(title(cx), "First changed");
+
+    find.fail_lookup("claude:first-fixture");
+    publish_chat(&project, root.path(), "first-fixture", "First recovered", 4);
+    find.publish();
+    idle_at_revision(cx);
+    assert_eq!(find.take_exact_lookups(), [["claude:first-fixture"]]);
+    assert_eq!(title(cx), "First changed");
+
+    publish_chat(&project, root.path(), "outside", "Outside changed again", 5);
+    find.publish();
+    idle_at_revision(cx);
+    assert_eq!(find.take_exact_lookups(), [["claude:first-fixture"]]);
+    assert_eq!(title(cx), "First recovered");
+
+    std::fs::remove_file(project.join("first-fixture.jsonl")).unwrap();
+    find.publish();
+    idle_at_revision(cx);
+    assert_eq!(find.take_exact_lookups(), [["claude:first-fixture"]]);
+    shell.read_with(cx, |shell, _| {
+        assert!(
+            !shell
+                .overview_reads
+                .entries
+                .contains_key(&ChatRef::local("first-fixture"))
+        );
+    });
+
+    let expected = shell.update_in(cx, |shell, window, cx| {
+        let mut ids: Vec<_> = shell.overview_reads.exact[&None]
+            .ids
+            .iter()
+            .cloned()
+            .collect();
+        ids.sort_unstable();
+        shell.overview_exact_updated(
+            &None,
+            pb::FindWatchEvent {
+                revision: Some(find.revision()),
+                reset: true,
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        ids
+    });
+    idle_at_revision(cx);
+    assert_eq!(find.take_exact_lookups(), [expected]);
+}
+
 #[gpui::test]
 fn find_overview_names_the_host_on_agent_errors(cx: &mut TestAppContext) {
     use crate::remote_shell::Connection;
     let _app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = crate::h4_tests::fixture(cx);
-    let (_runtime, _find) = attach_find_fixture(
+    let (_runtime, find) = attach_find_fixture(
         cx,
         &root.path().join("find-agent"),
         &root.path().join("home"),
@@ -795,12 +1083,70 @@ fn find_overview_names_the_host_on_agent_errors(cx: &mut TestAppContext) {
             .remote
             .connections
             .insert("fixture-remote".into(), Connection::Unreachable);
-        shell.sync_find_overview(window, cx);
-        assert_eq!(
-            shell.find_facts(cx).overview_error.as_deref(),
-            Some("Fixture Mac · Find results are stale · Agent unavailable")
-        );
+        shell.note_find_remote_connection("fixture-remote", cx);
     });
+    wait_find(cx, |cx| {
+        shell.read_with(cx, |shell, cx| {
+            shell.find_facts(cx).overview_error.as_deref()
+                == Some("Fixture Mac · Find results are stale · Agent unavailable")
+        })
+    });
+    let remote = Some("fixture-remote".to_owned());
+    let initial = |shell: &mut crate::Shell, cx: &mut Context<crate::Shell>, caps: &[&str]| {
+        shell.remote.connections.insert(
+            "fixture-remote".into(),
+            Connection::Connected {
+                capabilities: caps.iter().map(|cap| (*cap).into()).collect(),
+            },
+        );
+        shell.note_find_remote_connection("fixture-remote", cx);
+    };
+    let exact = gitterm_core::remote::find::EXACT_CAPABILITY;
+    shell.update_in(cx, |shell, window, cx| {
+        let owner = shell.find_owner(cx);
+        shell.find_outcome(
+            &owner,
+            &FindOutcome::SetScope(ChatScope::Everywhere),
+            window,
+            cx,
+        );
+        initial(shell, cx, &[exact]);
+    });
+    answered(&shell, cx, remote.clone(), 3);
+    let generation = shell.read_with(cx, |shell, _| shell.find_searches.watch_generation(&remote));
+    let watches = find.watch_count();
+    let signals = Rc::new(std::cell::Cell::new(0));
+    let _subscription = shell.update(cx, |shell, cx| {
+        let signals = signals.clone();
+        let subscription = cx.subscribe_self(move |_, _: &search::RemoteFindChanged, _| {
+            signals.set(signals.get() + 1);
+        });
+        initial(shell, cx, &[exact, "unrelated-fixture-capability"]);
+        subscription
+    });
+    draw_host(cx);
+    assert_eq!(signals.get(), 0);
+    shell.update(cx, |shell, cx| {
+        initial(shell, cx, &[exact, gitterm_core::remote::find::CAPABILITY])
+    });
+    wait_find(cx, |_| signals.get() == 1);
+    shell.update(cx, |shell, cx| {
+        shell
+            .remote
+            .connections
+            .insert("fixture-remote".into(), Connection::Connecting);
+        shell.note_find_remote_connection("fixture-remote", cx);
+    });
+    wait_find(cx, |_| signals.get() == 2);
+    shell.update(cx, |shell, cx| {
+        initial(shell, cx, &[exact, gitterm_core::remote::find::CAPABILITY]);
+    });
+    wait_find(cx, |_| signals.get() == 3);
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.find_searches.watch_generation(&remote)),
+        generation,
+    );
+    assert_eq!(find.watch_count(), watches, "keep healthy Find watches");
 }
 
 #[gpui::test]
@@ -1895,7 +2241,11 @@ fn n14_toggle_restores_recency_and_confident_order_keeps_adjacent_repo_groups(
             );
             sidebar.relevance.result = Some((
                 key,
-                vec!["same".into(), "second".into(), "first".into()],
+                vec![
+                    "pi:same".into(),
+                    "codex:second".into(),
+                    "claude:first".into(),
+                ],
                 true,
             ));
             sidebar

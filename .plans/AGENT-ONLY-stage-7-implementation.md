@@ -1598,41 +1598,53 @@ returns an empty replay, and the latter reports the missing session. The
 desktop's saved history tests use the agent client or a fixture client.
 After a host has answered, an empty result keeps its no-matches message
 while the next query is pending. The desktop build excludes the Repo
-fixture scope. Find partitions can contain two transcript paths with the
-same provider-qualified ID. Scoped ranking submits that ID once and
-preserves the order of first matching occurrences in the partition.
-The scoped rank request also needs to source its label and snippet from
-that matching occurrence. Both the existing label builder and the
-desktop's exact lookup of ranked rows resolve IDs against the newest
-entry across the host, which can select a duplicate outside the requested
-partition.
+fixture scope. A qualified ID can occur at multiple transcript paths.
+Ranking and the ranked-row lookup choose the newest copy in the requested
+partition by modification time, with the lexicographically first path
+breaking ties. The agent carries the chosen positions into label and
+snippet building, collapses duplicates before the 254-candidate batches,
+and applies the same selection to explicit IDs across the host.
 
-Three behaviors remain in scope for coordinator acceptance as shipped.
 Chat gists come from the agent's tail, the agent's Usage scan runs to
 completion after the client disconnects, and `CLAUDE_CONFIG_DIR` comes
 from the agent's environment.
 
-Closing-round follow-up requires the R4 plan and diff reviews. A visible
-overview needs to refresh exact metadata when its host watch resets,
-changes an open ID, or reports again after a failed exact lookup. Watch
-recovery also needs to drive the outstanding presence and capability
-checks. Remote connection changes need to reach visible Find, and the
-ranking request needs to retry a stale revision once while preserving the
-visible order. The app fixture covers actual cancellation at the host and
-keeps terminal restore waiting when an OK reply omits the checked ID.
+Fable approved the R4 plan on 12-25. The coordinator owns the independent
+diff review. The visible overview keeps a Find watch for each host with
+open chats or shown detached parents. A delta checks only affected IDs
+and a reset checks the entire open set for that host. An unsuccessful
+lookup waits for the next event. Each host has one lookup in flight and
+one pending set of IDs. A busy chat on another host incurs no overview
+lookup or redraw. A changed row rebuilds the visible Find facts once
+through the existing refresh path, whose local restored-chat digest can
+still traverse a visible 10,000-event history. An unchanged row does not
+visit that history. For 71 panes the overview exact lookup fits one
+request per affected host, and a hidden overview does no exact lookup
+work. The strip-title budget keeps its existing test.
 
-Both isolated Find benchmarks passed on the closing-round checkout.
-Local owner TLS p95 was 2.799 ms to open and 3.184 ms for a no-match
-keystroke with wider counts. The 10,000-entry fixture measured 2.336 ms
-p95 during publication and 2.409 ms without publication.
+The local agent's existing settings stream reports its connection
+transitions to Find capability discovery. Recovering access only
+publishes an update when the resulting backend or status changes.
+Remote Find responds to the connection state and its Find capabilities.
+Repeated health updates with the same pair leave the active watches alone.
+Pending restores share one Find publication stream for this Mac. Each
+does one presence check at a time and waits for publication or an access
+change after a failure. The app fixtures cover request supersession at
+the host and restore waiting when an OK reply omits the checked ID.
 
-The default root suite, GPUI workspace suite, strict guards, and both
-workspaces' all-target Clippy checks passed. The new regressions passed
-with the default temporary directory and with `TMPDIR=/tmp`. The release
-binary and normal dependency graph excluded the Find fixtures. Two full
-Excalidraw runs each exited 101. The first failed the Repo feed reconnect
-test and the retry failed an ACP history-stream integration test. Both
-passed in isolation.
+Both Find benchmarks passed after the closing-round merge. Local owner
+TLS p95 was 2.814 ms to open and 3.277 ms for a no-match keystroke with
+wider counts. The 10,000-entry fixture measured 4.063 ms p95 during
+publication and 2.865 ms without publication.
+
+The full root Excalidraw suite passed after the merge, including the Repo
+feed reconnect and ACP history-stream tests that failed in earlier
+runs. The GPUI workspace passed with 1,192 shell tests and seven
+ignored. The strict guards, both workspaces' all-target Clippy checks,
+and the 71-pane, visible Work, and churn budgets passed. The new
+regressions passed with the default temporary directory and with
+`TMPDIR=/tmp`. The release binary and normal dependency graph excluded
+the Find fixtures.
 
 For the coordinator, repeat the `find_bench` command on the gate machine.
 The launchd-backed `stage7_bench` runner described in §3.2 still needs a
@@ -1693,8 +1705,15 @@ changes.
    "Update GitTerm". A Stage 7 GitTerm searching an older host gets "Update
    agent". Both Macs are updated together (D4).
 10. **Relevance ranking uses a key stored in the agent** (decision D5). The
-    key is entered once per Mac in Settings; GPUI's environment is no longer
-    read. If it is missing, Find says ranking is off, never silently.
+    key is entered once per Mac in Settings. If it is missing, Find says
+    ranking is off. The request key contains the text, backend, scope,
+    machine, and the sorted set of visible local IDs. v6 included transcript
+    size and modification time when its index refreshed every 30 to 60 s.
+    With live publication, a visible chat gaining text keeps its existing
+    ranking until the search text, filters, or visible IDs change. The
+    agent checks the request revision before charging for a ranking. Find
+    retries one stale revision with the revision supplied by the agent.
+    A second stale reply keeps the previous order until the key changes.
 11. **Remote Find keystrokes are debounced** at 50 ms after the first one,
     and only the latest query runs on the host. v6 filtered a full remote
     list in memory after a slower open.

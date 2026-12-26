@@ -14,7 +14,29 @@ use crate::Shell;
 pub(crate) struct Searches {
     hosts: HashMap<Machine, Search>,
     next_generation: u64,
+    remote_access: HashMap<String, RemoteFindAccess>,
+    pub(super) access_watch: Option<Task<()>>,
+    pub(super) access_query: Option<Task<()>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteFindAccess {
+    Connecting { exact: bool },
+    Connected { find: bool, exact: bool },
+    Unreachable,
+}
+
+impl RemoteFindAccess {
+    fn exact(self) -> bool {
+        matches!(
+            self,
+            Self::Connecting { exact: true } | Self::Connected { exact: true, .. }
+        )
+    }
+}
+
+pub(crate) struct RemoteFindChanged;
+impl gpui::EventEmitter<RemoteFindChanged> for Shell {}
 
 struct Search {
     scope: pb::FindScope,
@@ -43,6 +65,33 @@ pub(crate) struct ExactAccess(pub(crate) Result<RemoteAgentBackend, String>);
 
 impl gpui::Global for ExactAccess {}
 
+pub(super) fn set_exact_access(cx: &mut App, access: Result<RemoteAgentBackend, String>) {
+    if cx
+        .try_global::<ExactAccess>()
+        .is_none_or(|old| !same_access(&old.0, &access))
+    {
+        cx.set_global(ExactAccess(access));
+    }
+}
+
+pub(crate) fn same_access(
+    previous: &Result<RemoteAgentBackend, String>,
+    next: &Result<RemoteAgentBackend, String>,
+) -> bool {
+    match (previous, next) {
+        (Err(previous), Err(next)) => previous == next,
+        (Ok(previous), Ok(next)) => same_backend(previous, next),
+        _ => false,
+    }
+}
+
+pub(crate) fn same_backend(previous: &RemoteAgentBackend, next: &RemoteAgentBackend) -> bool {
+    // The enrolled local route lasts for the lifetime of this desktop.
+    let previous = previous.config();
+    let next = next.config();
+    previous.remote_id == next.remote_id && previous.endpoint == next.endpoint
+}
+
 pub(crate) const UNAVAILABLE: &str = "This Mac's agent is unavailable";
 
 pub(crate) fn backend(cx: &App, machine: &Machine) -> Result<RemoteAgentBackend, String> {
@@ -66,6 +115,16 @@ pub(crate) fn backend(cx: &App, machine: &Machine) -> Result<RemoteAgentBackend,
 }
 
 impl Searches {
+    #[cfg(test)]
+    pub(super) fn local_revision(&self) -> Option<&pb::FindRevision> {
+        self.hosts.get(&None)?.shown_revision.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn watch_generation(&self, machine: &Machine) -> u64 {
+        self.hosts[machine].generation
+    }
+
     pub(super) fn route(&self, id: &ChatRef) -> Option<&Link> {
         self.hosts
             .get(&id.remote_id)?
@@ -84,6 +143,26 @@ impl Searches {
 }
 
 impl Shell {
+    pub(crate) fn note_find_remote_connection(&mut self, id: &str, cx: &mut Context<Self>) {
+        use crate::remote_shell::Connection;
+        use gitterm_core::remote::find::{CAPABILITY, EXACT_CAPABILITY};
+        let previous = self.find_searches.remote_access.get(id).copied();
+        let access = match self.remote.connections.get(id) {
+            Some(Connection::Connecting) => RemoteFindAccess::Connecting {
+                exact: previous.is_some_and(RemoteFindAccess::exact),
+            },
+            Some(Connection::Connected { capabilities }) => RemoteFindAccess::Connected {
+                find: capabilities.iter().any(|cap| cap == CAPABILITY),
+                exact: capabilities.iter().any(|cap| cap == EXACT_CAPABILITY),
+            },
+            Some(Connection::Unreachable) | None => RemoteFindAccess::Unreachable,
+        };
+        if previous != Some(access) {
+            self.find_searches.remote_access.insert(id.into(), access);
+            cx.emit(RemoteFindChanged);
+        }
+    }
+
     pub(crate) fn find_backend(
         &self,
         cx: &App,
@@ -98,6 +177,13 @@ impl Shell {
                 Some(crate::remote_shell::Connection::Connected { .. }) => {
                     return Err("Update agent".into());
                 }
+                Some(crate::remote_shell::Connection::Connecting)
+                    if self
+                        .find_searches
+                        .remote_access
+                        .get(host)
+                        .copied()
+                        .is_some_and(RemoteFindAccess::exact) => {}
                 _ => return Err("Agent unavailable".into()),
             }
         }

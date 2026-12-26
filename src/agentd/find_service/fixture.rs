@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
 };
@@ -14,15 +14,23 @@ use gitterm_core::{
     work::pr_watch::LivePrs,
     workspace_config::WorkspacesFile,
 };
+use prost::Message as _;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 
-use super::{pb, CancellationToken, FindService, GitTermAgentService};
+use super::{pb, CancellationToken, FindService, GitTermAgentService, Publication, Query};
+use tonic::Status;
 
 #[derive(Default)]
 pub(super) struct Controls {
     held: Mutex<HashMap<String, Arc<HeldQuery>>>,
     unchecked_ids: Mutex<HashSet<String>>,
+    failed_ids: Mutex<HashSet<String>>,
+    exact_lookups: Mutex<Vec<Vec<String>>>,
+    watches: AtomicUsize,
+    rank_requests: AtomicUsize,
+    rank_calls: AtomicUsize,
+    rank_aborts: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -42,6 +50,61 @@ impl HeldQuery {
 }
 
 impl Controls {
+    pub(super) fn record_lookup(&self, request: &pb::FindQueryRequest) -> Result<(), Status> {
+        if !request.ids.is_empty() {
+            self.exact_lookups.lock().unwrap().push(request.ids.clone());
+            let mut fail = self.failed_ids.lock().unwrap();
+            if request.ids.iter().any(|id| fail.remove(id)) {
+                return Err(Status::unavailable("Fixture lookup failed"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_watch(&self) {
+        self.watches.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn rank(
+        &self,
+        source: &Publication,
+        request: pb::FindRankRequest,
+        stopped: &CancellationToken,
+    ) -> Result<pb::FindRankResponse, Status> {
+        self.rank_requests.fetch_add(1, Relaxed);
+        let snapshot = source.snapshot();
+        let query = Query::decode(pb::FindQueryRequest {
+            scope: request.scope,
+            text: request.text,
+            backends: request.backends,
+            revision: request.revision,
+            ..Default::default()
+        })?;
+        if self
+            .rank_aborts
+            .try_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            let current = super::revision(&source.epoch, snapshot.seq);
+            return Err(Status::with_details(
+                tonic::Code::Aborted,
+                "Fixture revision changed",
+                current.encode_to_vec().into(),
+            ));
+        }
+        let positions = super::rank_ids(&snapshot, &source.epoch, &query, stopped)?;
+        self.rank_calls.fetch_add(1, Relaxed);
+        Ok(pb::FindRankResponse {
+            confident: !positions.is_empty(),
+            ordered_ids: positions
+                .into_iter()
+                .rev()
+                .map(|i| snapshot.rows[i].id.clone())
+                .collect(),
+            ..Default::default()
+        })
+    }
+
     pub(super) fn unchecked(&self, request: &pb::FindQueryRequest) -> bool {
         let unchecked_ids = self.unchecked_ids.lock().unwrap();
         matches!(request.ids.as_slice(), [id] if unchecked_ids.contains(id))
@@ -164,6 +227,38 @@ impl FindFixture {
             .lock()
             .unwrap()
             .insert(id.into());
+    }
+
+    pub fn allow_checked_id(&self, id: &str) {
+        self.controls.unchecked_ids.lock().unwrap().remove(id);
+    }
+
+    pub fn fail_lookup(&self, id: &str) {
+        self.controls.failed_ids.lock().unwrap().insert(id.into());
+    }
+
+    pub fn take_exact_lookups(&self) -> Vec<Vec<String>> {
+        std::mem::take(&mut *self.controls.exact_lookups.lock().unwrap())
+    }
+
+    pub fn watch_count(&self) -> usize {
+        self.controls.watches.load(Relaxed)
+    }
+
+    pub fn rank_counts(&self) -> (usize, usize) {
+        (
+            self.controls.rank_requests.load(Relaxed),
+            self.controls.rank_calls.load(Relaxed),
+        )
+    }
+
+    pub fn abort_ranks(&self, count: usize) {
+        self.controls.rank_aborts.store(count, Relaxed);
+    }
+
+    pub fn revision(&self) -> pb::FindRevision {
+        let publication = self.live.find_publication();
+        super::revision(&publication.epoch, publication.snapshot().seq)
     }
 
     pub fn index_older_chats(&self) -> gitterm_core::chat_facts::runtime::BackfillReport {

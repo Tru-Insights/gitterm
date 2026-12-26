@@ -281,6 +281,7 @@ pub(crate) struct TaskHostOwner {
     /// Conversation ownership includes terminals already adopted by a pane.
     terminal_conversations:
         std::collections::HashMap<String, gpui::WeakEntity<gitterm_terminal::TerminalView>>,
+    restore_publication: std::sync::Weak<launch::RestorePublication>,
     #[cfg(test)]
     pub(crate) terminal_spec_hook: Option<TerminalSpecHook>,
     _pump: Task<()>,
@@ -687,6 +688,7 @@ impl TaskHostOwner {
                 reap_reply: Some(reap_reply),
                 terminals: Default::default(),
                 terminal_conversations: Default::default(),
+                restore_publication: Default::default(),
                 #[cfg(test)]
                 terminal_spec_hook: None,
                 _pump: pump,

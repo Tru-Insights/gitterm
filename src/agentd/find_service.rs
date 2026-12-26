@@ -7,7 +7,7 @@ pub(super) mod overview;
 pub(super) mod ranking;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Component, PathBuf},
     sync::Arc,
 };
@@ -151,6 +151,7 @@ fn scope(input: Option<pb::FindScope>) -> Result<Scope, Status> {
 
 struct Query {
     scope: Scope,
+    scoped: bool,
     text: String,
     backends: Vec<ChatBackend>,
     size: usize,
@@ -178,13 +179,13 @@ impl Query {
                     .ok_or_else(|| Status::invalid_argument("unknown Find backend"))
             })
             .collect::<Result<_, _>>()?;
+        let scoped = request.scope.is_some();
         let scope = scope(request.scope)?;
         if request.count_wider && request.cursor.is_some() {
             return Err(Status::invalid_argument("Find counts require a first page"));
         }
         if !request.ids.is_empty()
-            && (scope != Scope::Host
-                || !request.text.is_empty()
+            && (!request.text.is_empty()
                 || request.cursor.is_some()
                 || request.count_wider
                 || !request.backends.is_empty()
@@ -197,11 +198,12 @@ impl Query {
                 }))
         {
             return Err(Status::invalid_argument(
-                "Find exact lookup requires host scope, empty text and up to 200 qualified IDs",
+                "Find exact lookup requires empty text and up to 200 qualified IDs",
             ));
         }
         Ok(Self {
             scope,
+            scoped,
             text: request.text.trim().to_lowercase(),
             backends,
             size,
@@ -238,7 +240,7 @@ fn page(
     let revision = revision(epoch, snapshot.seq);
     check_revision(query.revision.as_ref(), &revision)?;
     if !query.ids.is_empty() {
-        return exact_page(snapshot, revision, query.ids, cancelled);
+        return exact_page(snapshot, revision, query, cancelled);
     }
     let start = match &query.cursor {
         Some(cursor) => {
@@ -315,33 +317,79 @@ fn rank_ids(
     epoch: &str,
     query: &Query,
     cancelled: &CancellationToken,
-) -> Result<Vec<String>, Status> {
+) -> Result<Vec<usize>, Status> {
     if snapshot.seq == 0 {
         return Err(Status::unavailable(gitterm_core::remote::find::UNPUBLISHED));
     }
     check_revision(query.revision.as_ref(), &revision(epoch, snapshot.seq))?;
-    let mut ids = vec![];
-    let mut seen = HashSet::new();
+    let newest = newest_positions(snapshot, &query.scope, cancelled, |_| true)?;
+    let mut positions = Vec::new();
     for chunk in snapshot.partition(&query.scope).chunks(FILTER_CHUNK) {
         if cancelled.is_cancelled() {
             return Err(Status::cancelled("Find ranking cancelled"));
         }
-        ids.extend(
-            chunk
-                .iter()
-                .filter(|&&position| query.matches(&snapshot.entries[position]))
-                .map(|&position| &snapshot.rows[position].id)
-                .filter(|&id| seen.insert(id))
-                .cloned(),
-        );
+        positions.extend(chunk.iter().copied().filter(|&position| {
+            newest.get(snapshot.rows[position].id.as_str()) == Some(&position)
+                && query.matches(&snapshot.entries[position])
+        }));
     }
-    Ok(ids)
+    Ok(positions)
+}
+
+fn newest_positions<'a>(
+    snapshot: &'a Snapshot,
+    scope: &Scope,
+    cancelled: &CancellationToken,
+    include: impl Fn(&str) -> bool,
+) -> Result<HashMap<&'a str, usize>, Status> {
+    let mut newest = HashMap::new();
+    for chunk in snapshot.partition(scope).chunks(FILTER_CHUNK) {
+        if cancelled.is_cancelled() {
+            return Err(Status::cancelled("Find query cancelled"));
+        }
+        for &position in chunk {
+            let id = snapshot.rows[position].id.as_str();
+            if !include(id) {
+                continue;
+            }
+            let previous = newest.entry(id).or_insert(position);
+            let current = &snapshot.entries[position];
+            let old = &snapshot.entries[*previous];
+            if current.mtime > old.mtime || (current.mtime == old.mtime && current.path < old.path)
+            {
+                *previous = position;
+            }
+        }
+    }
+    Ok(newest)
+}
+
+fn explicit_rank_positions(
+    snapshot: &Snapshot,
+    ids: &[String],
+    cancelled: &CancellationToken,
+) -> Result<Vec<usize>, Status> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut remaining: HashSet<_> = ids.iter().map(String::as_str).collect();
+    let newest = newest_positions(snapshot, &Scope::Host, cancelled, |id| {
+        remaining.contains(id)
+    })?;
+    ids.iter()
+        .filter(|id| remaining.remove(id.as_str()))
+        .map(|id| {
+            newest.get(id.as_str()).copied().ok_or_else(|| {
+                Status::not_found("ranking candidate is absent from the current index")
+            })
+        })
+        .collect()
 }
 
 fn exact_page(
     snapshot: &Snapshot,
     revision: pb::FindRevision,
-    ids: Vec<String>,
+    query: Query,
     cancelled: &CancellationToken,
 ) -> Result<pb::FindQueryResponse, Status> {
     let mut response = pb::FindQueryResponse {
@@ -349,27 +397,41 @@ fn exact_page(
         ..Default::default()
     };
     let projects = snapshot.transcript_home.join(".claude/projects");
-    let mut seen = std::collections::HashSet::with_capacity(ids.len());
-    for id in ids {
+    let mut remaining: HashSet<_> = query.ids.iter().map(String::as_str).collect();
+    let scoped = query
+        .scoped
+        .then(|| {
+            newest_positions(snapshot, &query.scope, cancelled, |id| {
+                remaining.contains(id)
+            })
+        })
+        .transpose()?;
+    for id in &query.ids {
         if cancelled.is_cancelled() {
             return Err(Status::cancelled("Find query cancelled"));
         }
-        if !seen.insert(id.clone()) {
+        if !remaining.remove(id.as_str()) {
             continue;
         }
-        if let Some(position) = snapshot.position_by_id(&id) {
+        let position = match &scoped {
+            Some(positions) => positions.get(id.as_str()).copied(),
+            None => snapshot.position_by_id(id),
+        };
+        if let Some(position) = position {
             response.entries.push(encode_row(snapshot, position)?);
             response.present_ids.push(id.clone());
-            response.checked_ids.push(id);
+            response.checked_ids.push(id.clone());
+        } else if query.scope != Scope::Host {
+            response.checked_ids.push(id.clone());
         } else if let Some(claude_id) = id.strip_prefix("claude:") {
             if !snapshot.transcript_home.as_os_str().is_empty() {
                 if gitterm_core::task_host::claude_transcript_exists(&projects, claude_id) {
                     response.present_ids.push(id.clone());
                 }
-                response.checked_ids.push(id);
+                response.checked_ids.push(id.clone());
             }
         } else {
-            response.checked_ids.push(id);
+            response.checked_ids.push(id.clone());
         }
     }
     Ok(response)
@@ -481,6 +543,7 @@ impl Find for FindService {
         let (mut access, request) = self.access(request).await?;
         #[cfg(feature = "find-test-fixture")]
         if let Some(controls) = &self.controls {
+            controls.record_lookup(&request)?;
             if controls.unchecked(&request) {
                 return Ok(Response::new(pb::FindQueryResponse::default()));
             }
@@ -503,6 +566,10 @@ impl Find for FindService {
         let (mut access, request) = self.access(request).await?;
         let scope = scope(request.scope)?;
         let (source, stopped) = self.source()?;
+        #[cfg(feature = "find-test-fixture")]
+        if let Some(controls) = &self.controls {
+            controls.record_watch();
+        }
         let epoch = source.epoch.clone();
         let mut updates = source.subscribe();
         let (tx, rx) = mpsc::channel(1);
@@ -575,6 +642,14 @@ impl Find for FindService {
         request: Request<pb::FindRankRequest>,
     ) -> Result<Response<pb::FindRankResponse>, Status> {
         let (mut access, request) = self.access(request).await?;
+        #[cfg(feature = "find-test-fixture")]
+        if let Some(controls) = &self.controls {
+            let (source, stopped) = self.source()?;
+            let controls = controls.clone();
+            return blocking(move || controls.rank(&source, request, &stopped))
+                .await
+                .map(Response::new);
+        }
         access.owner()?;
         if request.candidate_ids.len() > 255 || request.text.len() > 16_384 {
             return Err(Status::invalid_argument(
@@ -612,11 +687,15 @@ impl Find for FindService {
         };
         let job = blocking(move || {
             let snapshot = source.snapshot();
-            let ids = match scoped {
+            let positions = match scoped {
                 Some(query) => rank_ids(&snapshot, &source.epoch, &query, &cancelled)?,
-                None => request.candidate_ids,
+                None => explicit_rank_positions(&snapshot, &request.candidate_ids, &cancelled)?,
             };
-            let bodies = ranking::candidates(&snapshot, &request.text, &ids, &cancelled)?;
+            let bodies = ranking::candidates(&snapshot, &request.text, &positions, &cancelled)?;
+            let ids = positions
+                .into_iter()
+                .map(|position| snapshot.rows[position].id.clone())
+                .collect();
             Ok((ids, bodies))
         });
         let (ids, bodies) = tokio::select! {

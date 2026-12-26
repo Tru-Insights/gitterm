@@ -1077,6 +1077,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let generation = self.remote.begin_connection(&remote.id);
+        self.note_find_remote_connection(&remote.id, cx);
         self.sync_machine_menus(cx);
         let client = self.remote.client.clone();
         let live = cx.global::<crate::stage4_live::Stage4Live>().clone();
@@ -1123,7 +1124,7 @@ impl Shell {
                     return;
                 }
                 shell.sync_machine_menus(cx);
-                shell.find_key.replace(None);
+                shell.note_find_remote_connection(&remote.id, cx);
                 if form.read(cx).saved_matches(&remote, attempt) {
                     let active = shell.connect_form() == Some(&form);
                     match result {
@@ -1198,6 +1199,7 @@ impl Shell {
             return;
         };
         let generation = self.remote.begin_connection(id);
+        self.note_find_remote_connection(id, cx);
         self.sync_machine_menus(cx);
         let client = self.remote.client.clone();
         cx.spawn(async move |shell, cx| {
@@ -1228,7 +1230,7 @@ impl Shell {
                     return;
                 }
                 shell.sync_machine_menus(cx);
-                shell.find_key.replace(None);
+                shell.note_find_remote_connection(&remote.id, cx);
                 if let Ok(handshake) = &result
                     && handshake
                         .capabilities

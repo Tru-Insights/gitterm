@@ -196,20 +196,37 @@ pub(crate) async fn claude_presence(
     backend: &RemoteAgentBackend,
     id: String,
 ) -> Result<Option<bool>, String> {
-    let mut page = backend.find_exact(vec![id.clone()]).await;
-    if page
-        .as_ref()
-        .is_err_and(|error| error.code() == Code::Unavailable)
-    {
-        wait_for_publication(backend).await?;
-        page = backend.find_exact(vec![id.clone()]).await;
+    backend
+        .find_exact(vec![id.clone()])
+        .await
+        .map(|page| {
+            page.checked_ids
+                .contains(&id)
+                .then(|| page.present_ids.contains(&id))
+        })
+        .map_err(|error| gitterm_core::remote::repo::message(*error))
+}
+
+pub(super) async fn lookup_entries(
+    backend: &RemoteAgentBackend,
+    scope: Option<pb::FindScope>,
+    ids: &[String],
+) -> Result<Vec<Row>, Box<Status>> {
+    let mut rows = Vec::new();
+    for chunk in ids.chunks(PAGE_SIZE as usize) {
+        let page = query(
+            backend,
+            pb::FindQueryRequest {
+                scope: scope.clone(),
+                ids: chunk.to_vec(),
+                ..Default::default()
+            },
+            1,
+        )
+        .await?;
+        rows.extend(page.rows);
     }
-    page.map(|page| {
-        page.checked_ids
-            .contains(&id)
-            .then(|| page.present_ids.contains(&id))
-    })
-    .map_err(|error| gitterm_core::remote::repo::message(*error))
+    Ok(rows)
 }
 
 pub(crate) async fn recent_folders(

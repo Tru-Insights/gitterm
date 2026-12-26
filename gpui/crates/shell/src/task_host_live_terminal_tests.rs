@@ -1175,7 +1175,7 @@ fn terminal_restore_waits_for_exact_capability_and_publication(cx: &mut TestAppC
     assert!(matches!(present.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
 
     vcx.update(|_, cx| cx.set_global(ExactAccess(Ok(find.backend.clone()))));
-    wait_until(vcx, |_| notice.borrow().is_none());
+    wait_until(vcx, |_| find.watch_count() == 1);
     assert!(matches!(present.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
     find.publish();
     let expect = |mut launch: tokio::sync::oneshot::Receiver<Result<(AgentTerminalSource, RestoredStartup), String>>, id: Option<&str>, vcx: &mut gpui::VisualTestContext| {
@@ -1193,8 +1193,24 @@ fn terminal_restore_waits_for_exact_capability_and_publication(cx: &mut TestAppC
     expect(absent, None, vcx);
 
     find.omit_checked_id("claude:unverified-fixture");
-    let (mut unverified, notice) = restore("unverified-fixture", vcx);
-    wait_until(vcx, |_| notice.borrow().as_deref() == Some("Update agent"));
-    assert!(matches!(unverified.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    let mut waiting: Vec<_> = (0..71).map(|_| restore("unverified-fixture", vcx)).collect();
+    wait_until(vcx, |_| waiting.iter().all(|(_, notice)| notice.borrow().as_deref() == Some("Update agent")));
+    wait_until(vcx, |_| find.watch_count() == 2);
+    for (launch, _) in &mut waiting {
+        assert!(matches!(launch.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    }
+    find.allow_checked_id("claude:unverified-fixture");
+    std::fs::write(
+        project.join("unverified-fixture.jsonl"),
+        json!({
+            "type": "user", "cwd": git.repo,
+            "message": {"role": "user", "content": "Recovered restore fixture"},
+        }).to_string(),
+    ).unwrap();
+    find.publish();
+    for (launch, _) in waiting {
+        expect(launch, Some("unverified-fixture"), vcx);
+    }
+    assert_eq!(find.watch_count(), 2, "all waiting restores share the second watch");
     host.update(vcx, |host, cx| host.quit(cx));
 }

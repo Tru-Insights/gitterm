@@ -418,9 +418,14 @@ fn rows_ordered(
             let positions: HashMap<_, _> = rank
                 .iter()
                 .enumerate()
-                .map(|(position, id)| (id.as_str(), position))
+                .filter_map(|(position, id)| Some((id.split_once(':')?, position)))
                 .collect();
-            entries.sort_by_key(|e| positions.get(e.id.as_str()).copied().unwrap_or(usize::MAX));
+            entries.sort_by_key(|entry| {
+                positions
+                    .get(&(entry.backend.label(), entry.id.as_str()))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
         }
         let expanded = !everywhere || searching || folds.machines.contains(&machine);
         rows.push(Row::Machine {
@@ -627,11 +632,13 @@ fn backends() -> Vec<Control> {
     .collect()
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 struct RankKey {
-    filter: gitterm_core::find::state::Filter,
-    sources: Vec<(String, std::time::SystemTime, u64)>,
-    revision: Option<pb::FindRevision>,
+    text: String,
+    backend: Option<ChatBackend>,
+    scope: ChatScope,
+    machine: Machine,
+    ids: Vec<(&'static str, String)>,
 }
 
 fn rank_key(state: &State) -> Option<RankKey> {
@@ -639,17 +646,20 @@ fn rank_key(state: &State) -> Option<RankKey> {
     if filter.machine.is_some() && filter.scope != ChatScope::Everywhere {
         return None;
     }
-    let mut sources = state
-        .filtered_entries()
+    let mut ids = state
+        .index(&None)
         .into_iter()
-        .filter(|(m, _)| m.is_none())
-        .map(|(_, e)| (e.id.clone(), e.mtime, e.size))
+        .flat_map(|index| &index.entries)
+        .map(|entry| (entry.backend.label(), entry.id.clone()))
         .collect::<Vec<_>>();
-    sources.sort_by(|a, b| a.0.cmp(&b.0));
+    ids.sort_unstable();
+    ids.dedup();
     Some(RankKey {
-        filter: filter.clone(),
-        sources,
-        revision: None,
+        text: filter.query.clone(),
+        backend: filter.backend,
+        scope: filter.scope,
+        machine: filter.machine.clone(),
+        ids,
     })
 }
 
@@ -657,6 +667,7 @@ fn rank_key(state: &State) -> Option<RankKey> {
 struct Relevance {
     in_flight: bool,
     result: Option<(RankKey, Vec<String>, bool)>,
+    aborted: Option<RankKey>,
     error: Option<String>,
     down: bool,
 }
@@ -852,14 +863,6 @@ impl FindSidebar {
         cx.notify();
     }
 
-    fn rank_stamp(&self, state: &State) -> Option<RankKey> {
-        let mut stamp = rank_key(state)?;
-        if let Some((_, revision)) = &self.ranking_target {
-            stamp.revision = revision.clone();
-        }
-        Some(stamp)
-    }
-
     fn request_rank(&mut self, cx: &mut Context<Self>) {
         if !self.active || !self.relevant || self.relevance.down || self.relevance.in_flight {
             return;
@@ -870,55 +873,59 @@ impl FindSidebar {
         let Ok(backend) = search::backend(cx, &None) else {
             return;
         };
-        let state = self.state.borrow();
-        let Some(stamp) = self.rank_stamp(&state) else {
+        let Some((scope, revision)) = self.ranking_target.clone() else {
             return;
         };
-        if stamp.sources.is_empty()
+        let state = self.state.borrow();
+        if !state.answered(&None) {
+            return;
+        }
+        let Some(key) = rank_key(&state) else {
+            self.relevance.aborted = None;
+            return;
+        };
+        if self.relevance.aborted.as_ref() == Some(&key) {
+            return;
+        }
+        self.relevance.aborted = None;
+        if key.ids.is_empty()
             || self
                 .relevance
                 .result
                 .as_ref()
-                .is_some_and(|(key, _, _)| *key == stamp)
+                .is_some_and(|(held, _, _)| *held == key)
         {
             return;
         }
-        let Some((scope, revision)) = self.ranking_target.clone() else {
-            return;
-        };
-        if !state.answered(&None) {
-            return;
-        }
+        let filter = state.filter().clone();
         drop(state);
         self.relevance.in_flight = true;
         self.relevance.error = None;
         let request = pb::FindRankRequest {
-            text: stamp.filter.query.clone(),
-            scope: Some(scope),
+            text: key.text.clone(),
+            scope: Some(scope.clone()),
             revision,
-            backends: stamp
-                .filter
+            backends: key
                 .backend
                 .into_iter()
                 .map(|backend| backend.label().into())
                 .collect(),
             ..Default::default()
         };
-        let shown_rows = stamp.sources.len();
+        let shown_rows = key.ids.len();
         let job = agent::Job(executor.spawn(async move {
-            let response = backend
-                .find_client()
-                .await?
-                .rank(backend.find_request(request)?)
-                .await?
-                .into_inner();
+            let response = backend.find_rank(request).await?;
             let entries = if response.confident {
                 let count = shown_rows
                     .max(agent::PAGE_SIZE as usize)
                     .min(response.ordered_ids.len());
-                agent::exact_entries(&backend, &response.ordered_ids[..count])
+                agent::lookup_entries(&backend, Some(scope), &response.ordered_ids[..count])
                     .await
-                    .map_err(gitterm_core::remote::repo::Status::unavailable)?
+                    .map_err(|error| {
+                        gitterm_core::remote::repo::Status::unavailable(
+                            gitterm_core::remote::repo::message(*error),
+                        )
+                    })?
                     .into_iter()
                     .map(|row| row.chat)
                     .collect()
@@ -934,12 +941,10 @@ impl FindSidebar {
             };
             _ = view.update(cx, |this, cx| {
                 this.relevance.in_flight = false;
-                if this.rank_stamp(&this.state.borrow()).as_ref() == Some(&stamp) {
+                if rank_key(&this.state.borrow()).as_ref() == Some(&key) {
                     match result {
                         Ok((response, entries)) => {
-                            this.state
-                                .borrow_mut()
-                                .set_ranked_entries(stamp.filter.clone(), entries);
+                            this.state.borrow_mut().set_ranked_entries(filter, entries);
                             let reason = response.ranking_unavailable();
                             let note = ranking_note(reason);
                             this.relevance.error = note.map(str::to_owned);
@@ -947,17 +952,16 @@ impl FindSidebar {
                                 this.ranking_status = note;
                                 this.ranking_available = Some(false);
                             }
-                            let order = response
-                                .ordered_ids
-                                .into_iter()
-                                .filter_map(|id| id.split_once(':').map(|(_, id)| id.to_owned()))
-                                .collect();
-                            this.relevance.result = Some((stamp, order, response.confident));
+                            this.relevance.result =
+                                Some((key, response.ordered_ids, response.confident));
+                        }
+                        Err(error) if error.code() == gitterm_core::remote::repo::Code::Aborted => {
+                            this.relevance.aborted = Some(key);
                         }
                         Err(_) => {
                             this.relevance.error =
                                 Some("Ranking unavailable: request failed".into());
-                            this.relevance.result = Some((stamp, vec![], false));
+                            this.relevance.result = Some((key, vec![], false));
                         }
                     }
                 }
@@ -1112,7 +1116,7 @@ impl Render for FindSidebar {
         let font_small = theme::font_sizes(cx).ui - 1.;
         let secondary = font_small - 1.;
         let state = self.state.borrow();
-        let current_rank_key = self.rank_stamp(&state);
+        let current_rank_key = self.relevant.then(|| rank_key(&state)).flatten();
         let rank = self
             .relevance
             .result
@@ -1121,7 +1125,11 @@ impl Render for FindSidebar {
                 self.relevant
                     && !self.relevance.down
                     && *confident
-                    && Some(key) == current_rank_key.as_ref()
+                    && current_rank_key.as_ref().is_some_and(|current| {
+                        key == current
+                            || self.relevance.in_flight
+                            || self.relevance.aborted.as_ref() == Some(current)
+                    })
             })
             .map(|(_, order, _)| order.as_slice());
         let mut scope = div().flex().gap(px(2.));
@@ -3473,52 +3481,62 @@ impl crate::Shell {
     }
 
     pub(crate) fn refresh_find_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = cx
-            .try_global::<crate::stage4_live::Stage4Live>()
-            .and_then(crate::stage4_live::Stage4Live::agent_session)
-        else {
+        let Some(live) = cx.try_global::<crate::stage4_live::Stage4Live>() else {
             return;
         };
-        if crate::local_agent::ready_binding(cx).is_none() {
-            cx.set_global(search::ExactAccess(Err(search::UNAVAILABLE.into())));
+        let Some(probe) = live.find_access_probe() else {
+            return;
+        };
+        let mut connected = live.session_online();
+        let online = *connected.borrow_and_update();
+        if self.find_searches.access_watch.is_none() {
+            self.find_searches.access_watch = Some(cx.spawn_in(window, async move |shell, cx| {
+                while connected.changed().await.is_ok() {
+                    if shell
+                        .update_in(cx, |shell, window, cx| {
+                            shell.refresh_find_access(window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+        self.find_searches.access_query = None;
+        if crate::local_agent::ready_binding(cx).is_none() || online == Some(false) {
+            search::set_exact_access(cx, Err(search::UNAVAILABLE.into()));
             return;
         }
         let Some(executor) = self.owner.read(cx).repo_executor() else {
             return;
         };
-        let mut job = agent::Job(executor.spawn(async move {
-            let hello = session
-                .handshake()
-                .await
-                .map_err(|_| search::UNAVAILABLE.to_string())?;
-            if hello
-                .capabilities
-                .iter()
-                .any(|cap| cap == gitterm_core::remote::find::EXACT_CAPABILITY)
-            {
-                Ok(session.stage7_backend(None))
-            } else {
-                Err("Update agent".into())
-            }
-        }));
-        cx.spawn_in(window, async move |shell, cx| {
+        let mut job = agent::Job(executor.spawn(probe));
+        self.find_searches.access_query = Some(cx.spawn_in(window, async move |shell, cx| {
             if let Ok(access) = (&mut job.0).await {
-                _ = shell.update_in(cx, |_, _, cx| {
+                _ = shell.update_in(cx, |shell, _, cx| {
+                    shell.find_searches.access_query = None;
                     if crate::local_agent::ready_binding(cx).is_some() {
-                        cx.set_global(search::ExactAccess(access));
+                        search::set_exact_access(cx, access);
                     }
                 });
             }
-        })
-        .detach();
+        }));
+    }
+
+    pub(crate) fn refresh_remote_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_visible_find_connections(window, cx);
+        if self
+            .folder_picker()
+            .is_some_and(|picker| picker.read(cx).machine().is_some())
+            && self.remote.picker_find.is_none()
+        {
+            self.watch_picker_recents(window, cx);
+        }
     }
 
     pub(crate) fn refresh_find_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_visible(cx) {
-            self.sync_find_searches(window, cx);
-            self.sync_find_overview(window, cx);
-            self.refresh_find(window, cx);
-        }
+        self.sync_visible_find_connections(window, cx);
         if self.remote.picker_find.is_none() && self.folder_picker().is_some() {
             self.watch_picker_recents(window, cx);
         }
@@ -3530,6 +3548,22 @@ impl crate::Shell {
         self.refresh_new_work_recents(cx);
         if self.usage_open && self.usage_input.error.is_some() {
             self.request_usage_scan(cx);
+        }
+    }
+
+    fn sync_visible_find_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_visible(cx) {
+            return;
+        }
+        self.sync_find_searches(window, cx);
+        self.sync_find_overview(window, cx);
+        let facts = self.find_facts(cx);
+        if self
+            .find_views
+            .get(&self.find_owner(cx))
+            .is_some_and(|views| views.sidebar.read(cx).facts != facts)
+        {
+            self.refresh_find_facts(facts, window, cx);
         }
     }
 
@@ -4110,27 +4144,61 @@ impl crate::Shell {
 
 #[derive(Default)]
 pub(crate) struct OverviewReads {
-    exact: HashMap<Machine, (Vec<String>, gpui::Task<()>)>,
+    exact: HashMap<Machine, OverviewExact>,
     entries: HashMap<ChatRef, gitterm_core::remote::find::Row>,
     errors: HashMap<(Machine, Vec<String>), String>,
     rows: HashMap<Machine, HashMap<String, pb::FindOverviewEvent>>,
     discovered: HashMap<Machine, HashMap<String, pb::FindOverviewEvent>>,
     watches: HashMap<(Machine, Vec<String>), gpui::Task<()>>,
 }
+struct OverviewExact {
+    ids: HashSet<String>,
+    queued: HashSet<String>,
+    failed: HashSet<String>,
+    lookup: Option<gpui::Task<()>>,
+    _watch: gpui::Task<()>,
+    #[cfg(test)]
+    revision: Option<pb::FindRevision>,
+}
+
 impl OverviewReads {
     pub(crate) fn update_local_entries(
         &mut self,
         rows: Vec<gitterm_core::remote::find::Row>,
     ) -> bool {
+        self.update_entries(&None, rows)
+    }
+
+    fn update_entries(
+        &mut self,
+        machine: &Machine,
+        rows: Vec<gitterm_core::remote::find::Row>,
+    ) -> bool {
         let mut changed = false;
         for row in rows {
-            let id = ChatRef::local(&row.chat.id);
+            let id = ChatRef::new(machine.as_deref(), &row.chat.id);
             if self.entries.get(&id) != Some(&row) {
                 self.entries.insert(id, row);
                 changed = true;
             }
         }
         changed
+    }
+
+    fn remove_entry(&mut self, machine: &Machine, qualified_id: &str) -> bool {
+        let Some((_, id)) = qualified_id.split_once(':') else {
+            return false;
+        };
+        let id = ChatRef::new(machine.as_deref(), id);
+        if self
+            .entries
+            .get(&id)
+            .is_some_and(|row| row.id == qualified_id)
+        {
+            self.entries.remove(&id);
+            return true;
+        }
+        false
     }
 }
 
@@ -4165,7 +4233,7 @@ impl crate::Shell {
             return;
         };
         let mut shown: HashMap<Machine, Vec<String>> = HashMap::new();
-        let mut exact: HashMap<Machine, Vec<String>> = HashMap::new();
+        let mut exact: HashMap<Machine, HashSet<String>> = HashMap::new();
         for workspace in &self.workspaces {
             for session in &workspace.sessions {
                 if let Some(chat) = self.find_conversation(workspace, session, cx) {
@@ -4196,7 +4264,7 @@ impl crate::Shell {
                     exact
                         .entry(chat.remote_id.clone())
                         .or_default()
-                        .push(format!("{provider}:{}", chat.id));
+                        .insert(format!("{provider}:{}", chat.id));
                     if !uid.starts_with("gpui-find-") {
                         shown.entry(chat.remote_id).or_default().push(uid);
                     }
@@ -4214,7 +4282,10 @@ impl crate::Shell {
                 if !open.contains(worker.parent.session_uid.as_str())
                     && let Some(id) = &worker.parent.chat_session_id
                 {
-                    exact.entry(None).or_default().push(format!("claude:{id}"));
+                    exact
+                        .entry(None)
+                        .or_default()
+                        .insert(format!("claude:{id}"));
                 }
             }
         }
@@ -4318,7 +4389,7 @@ impl crate::Shell {
 
     fn sync_overview_entries(
         &mut self,
-        mut targets: HashMap<Machine, Vec<String>>,
+        targets: HashMap<Machine, HashSet<String>>,
         executor: &tokio::runtime::Runtime,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4326,48 +4397,148 @@ impl crate::Shell {
         self.overview_reads
             .exact
             .retain(|machine, _| targets.contains_key(machine));
-        for (machine, ids) in &mut targets {
-            ids.sort_unstable();
-            ids.dedup();
-            let Ok(backend) = self.find_backend(cx, machine) else {
-                self.overview_reads.exact.remove(machine);
+        self.overview_reads.entries.retain(|chat, row| {
+            targets
+                .get(&chat.remote_id)
+                .is_some_and(|ids| ids.contains(&row.id))
+        });
+        for (machine, ids) in targets {
+            let Ok(backend) = self.find_backend(cx, &machine) else {
+                self.overview_reads.exact.remove(&machine);
                 continue;
             };
-            if self
-                .overview_reads
-                .exact
-                .get(machine)
-                .is_some_and(|(old, _)| old == ids)
-            {
+            if let Some(exact) = self.overview_reads.exact.get_mut(&machine) {
+                if exact.ids != ids {
+                    exact.queued.retain(|id| ids.contains(id));
+                    exact.failed.retain(|id| ids.contains(id));
+                    exact.queued.extend(ids.difference(&exact.ids).cloned());
+                    exact.ids = ids;
+                    self.lookup_overview_entries(&machine, window, cx);
+                }
                 continue;
             }
-            let machine = machine.clone();
+            let (watch, mut updates) = agent::stream(executor.handle(), move || {
+                agent::watch(backend.clone(), agent::host_scope())
+            });
             let host = machine.clone();
+            let delivery = cx.spawn_in(window, async move |shell, cx| {
+                let _watch = watch;
+                while let Some(update) = updates.recv().await {
+                    let Ok(event) = update else { continue };
+                    if shell
+                        .update_in(cx, |shell, window, cx| {
+                            shell.overview_exact_updated(&host, event, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.overview_reads.exact.insert(
+                machine,
+                OverviewExact {
+                    ids,
+                    queued: HashSet::new(),
+                    failed: HashSet::new(),
+                    lookup: None,
+                    _watch: delivery,
+                    #[cfg(test)]
+                    revision: None,
+                },
+            );
+        }
+    }
+
+    fn overview_exact_updated(
+        &mut self,
+        machine: &Machine,
+        event: pb::FindWatchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(exact) = self.overview_reads.exact.get_mut(machine) else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            exact.revision = event.revision;
+        }
+        exact.queued.extend(exact.failed.drain());
+        if event.reset {
+            exact.queued.extend(exact.ids.iter().cloned());
+        } else {
+            exact.queued.extend(
+                event
+                    .changed_ids
+                    .into_iter()
+                    .filter(|id| exact.ids.contains(id)),
+            );
+        }
+        self.lookup_overview_entries(machine, window, cx);
+    }
+
+    fn lookup_overview_entries(
+        &mut self,
+        machine: &Machine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(exact) = self.overview_reads.exact.get(machine) else {
+            return;
+        };
+        if exact.lookup.is_some() || exact.queued.is_empty() {
+            return;
+        }
+        let Ok(backend) = self.find_backend(cx, machine) else {
+            return;
+        };
+        let Some(executor) = self.owner.read(cx).repo_executor() else {
+            return;
+        };
+        let exact = self
+            .overview_reads
+            .exact
+            .get_mut(machine)
+            .expect("overview host is tracked");
+        let mut ids: Vec<_> = exact.queued.drain().collect();
+        ids.sort_unstable();
+        let host = machine.clone();
+        let task = cx.spawn_in(window, async move |shell, cx| {
             let requested = ids.clone();
             let mut query = agent::Job(
-                executor.spawn(async move { agent::exact_entries(&backend, &requested).await }),
+                executor
+                    .spawn(async move { agent::lookup_entries(&backend, None, &requested).await }),
             );
-            let task = cx.spawn_in(window, async move |shell, cx| {
-                let Ok(Ok(entries)) = (&mut query.0).await else {
+            let result = (&mut query.0).await;
+            _ = shell.update_in(cx, |shell, window, cx| {
+                let Some(exact) = shell.overview_reads.exact.get_mut(&host) else {
                     return;
                 };
-                _ = shell.update_in(cx, |shell, window, cx| {
-                    shell
-                        .overview_reads
-                        .entries
-                        .retain(|id, _| id.remote_id != host);
-                    shell.overview_reads.entries.extend(
-                        entries
-                            .into_iter()
-                            .map(|row| (ChatRef::new(host.as_deref(), &row.chat.id), row)),
-                    );
-                    shell.refresh_find(window, cx);
-                });
+                exact.lookup = None;
+                match result {
+                    Ok(Ok(mut rows)) => {
+                        rows.retain(|row| exact.ids.contains(&row.id));
+                        let returned: HashSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
+                        let mut changed = false;
+                        for id in ids {
+                            if !returned.contains(id.as_str()) {
+                                changed |= shell.overview_reads.remove_entry(&host, &id);
+                            }
+                        }
+                        changed |= shell.overview_reads.update_entries(&host, rows);
+                        if changed {
+                            shell.refresh_find(window, cx);
+                        }
+                    }
+                    _ => exact
+                        .failed
+                        .extend(ids.into_iter().filter(|id| exact.ids.contains(id))),
+                }
+                shell.lookup_overview_entries(&host, window, cx);
             });
-            self.overview_reads
-                .exact
-                .insert(machine, (ids.clone(), task));
-        }
+        });
+        exact.lookup = Some(task);
     }
 }
 

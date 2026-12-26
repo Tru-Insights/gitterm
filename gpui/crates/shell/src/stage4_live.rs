@@ -262,6 +262,7 @@ struct Inner {
     gpui_root: PathBuf,
     snapshot: Mutex<Snapshot>,
     connections: crate::connections_live::Inventory,
+    session_online: tokio::sync::watch::Sender<Option<bool>>,
     outbox: Mutex<Outbox>,
     wake: tokio::sync::Notify,
     /// Bumped by every staged presentation change, so the sender waits for
@@ -572,6 +573,7 @@ impl Stage4Live {
             gpui_root: gpui_root.to_path_buf(),
             snapshot: Mutex::new(Snapshot::default()),
             connections: Default::default(),
+            session_online: tokio::sync::watch::channel(None).0,
             outbox: Mutex::new(Outbox::default()),
             wake: tokio::sync::Notify::new(),
             staged: Default::default(),
@@ -922,6 +924,74 @@ impl Stage4Live {
         }
     }
 
+    pub(crate) fn session_online(&self) -> tokio::sync::watch::Receiver<Option<bool>> {
+        self.0.session_online.subscribe()
+    }
+
+    fn set_session_online(&self, online: bool) {
+        self.0.session_online.send_if_modified(|held| {
+            if *held == Some(online) {
+                return false;
+            }
+            *held = Some(online);
+            true
+        });
+    }
+
+    pub(crate) fn find_access_probe(
+        &self,
+    ) -> Option<
+        impl Future<Output = Result<gitterm_core::remote::client::RemoteAgentBackend, String>>
+        + Send
+        + 'static,
+    > {
+        let transport = self.0.transport.clone();
+        #[cfg(test)]
+        if let Transport::Fake(agent) = &transport
+            && agent.find_access.lock().unwrap().is_none()
+        {
+            return None;
+        }
+        Some(async move {
+            use crate::find_sidebar::search::UNAVAILABLE;
+            #[cfg(not(test))]
+            let Transport::Agent(session) = transport;
+            #[cfg(test)]
+            let session = match transport {
+                Transport::Agent(session) => session,
+                Transport::Fake(agent) => {
+                    agent
+                        .find_checks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return agent
+                        .find_access
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| Err(UNAVAILABLE.into()));
+                }
+            };
+            let hello = session
+                .handshake()
+                .await
+                .map_err(|_| UNAVAILABLE.to_owned())?;
+            if hello
+                .capabilities
+                .iter()
+                .any(|cap| cap == gitterm_core::remote::find::EXACT_CAPABILITY)
+            {
+                Ok(session.stage7_backend(None))
+            } else {
+                Err("Update agent".into())
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_session_online(&self, online: bool) {
+        self.set_session_online(online);
+    }
+
     pub(crate) fn remote(
         &self,
         id: &str,
@@ -979,6 +1049,7 @@ impl Stage4Live {
             // Every watch starts with a snapshot; older groups are skipped.
             match session.watch_host_settings(0).await {
                 Ok(mut stream) => {
+                    self.set_session_online(true);
                     backoff = BACKOFF_MIN;
                     while let Ok(Some(event)) = stream.message().await {
                         let groups = match event.event {
@@ -998,6 +1069,7 @@ impl Stage4Live {
                     }
                 }
                 Err(error) if error.is_revoked() => {
+                    self.set_session_online(false);
                     eprintln!(
                         "[stage4] This Mac's device was revoked; restart GitTerm to enroll again."
                     );
@@ -1005,6 +1077,7 @@ impl Stage4Live {
                 }
                 Err(_) => {}
             }
+            self.set_session_online(false);
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(BACKOFF_MAX);
         }
@@ -1168,6 +1241,9 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub(crate) struct FakeAgent {
         pub down: std::sync::atomic::AtomicBool,
+        pub find_access:
+            Mutex<Option<Result<gitterm_core::remote::client::RemoteAgentBackend, String>>>,
+        pub find_checks: std::sync::atomic::AtomicUsize,
         pub groups: Mutex<BTreeMap<String, (u64, Value)>>,
         pub shards: Mutex<BTreeMap<String, Revisioned>>,
         pub applied: Mutex<Vec<String>>,
