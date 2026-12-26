@@ -247,14 +247,17 @@ async fn idle_case(demand: Demand) {
         .as_mut()
         .is_none_or(|watch| watch.next().now_or_never().is_none()));
 
+    time::resume();
     if older {
         drop(remote_watch.take());
-        time::resume();
         wait_for_transport_release(&services.relay).await;
         time::pause();
         for _ in 0..30 {
             time::advance(Duration::from_secs(3)).await;
         }
+        time::resume();
+        // Give any late re-dial time to reach the upstream RPC counter.
+        time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             upstream_counts(remote),
             expected_upstream,
@@ -262,7 +265,6 @@ async fn idle_case(demand: Demand) {
         );
     }
     drop((status, local_watch, remote_watch));
-    time::resume();
 }
 
 fn idle_index(root: &Path, document: Value) {

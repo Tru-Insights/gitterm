@@ -161,7 +161,7 @@ No poll here is gated on a remote view being visible. Gating is only
 | M5 | `S/remote_workspaces.rs:1452-1556,2196-2232` | One-shot poll of an activating mirror; adopt | on demand | no | Relayed `Catalog.Snapshot` and host `ListWorkerSummaries` |
 | M6 | `S/remote_shell.rs:1120-1181,1474-1479` | Handshake per remote without a timer; re-called on a saved-facts refresh | events | yes | Connection health and capabilities from the local agent (`Hosts.Watch`, §2.5) |
 | M7 | `S/task_host.rs:1079`, `S/task_host_mirror.rs:299-480` | Local task mirror loop: connect, `WatchTasks`, inner loop that drains channels with `try_recv` and sleeps `IngressPoll` 10–250 ms (`S/task_host.rs:144-174`); reconnect 1–30 s; 15 s ready deadline | 10–250 ms | yes | Event-driven `select!` over the streams. No polling sleep (slice 5) |
-| M8 | `S/task_host_mirror.rs:145-163,211-295,527-555` | `receive` foreground wait and `resume_task_host`, both on `IngressPoll` | 10–250 ms | n/a | `receive` becomes an awaited reply. `resume_task_host` is already test-only (`S/task_host_mirror.rs:481-494`) |
+| M8 | `S/task_host_mirror.rs` | Former `receive` foreground wait and `resume_task_host` on `IngressPoll` | 10–250 ms | n/a | Mirror controls await the RPC reply. `resume_task_host` has been removed. |
 | M9 | `S/task_host_mirror.rs:745-777` | `worker_snapshot` and `mirror_disconnected`: `LivePrs::accept_snapshot` + `cx.refresh_windows()` | per snapshot | yes | **Stage 6** (`WatchPrs`, no `refresh_windows`). Stage 7's guard checks it is gone |
 | M10 | `S/task_host_mirror.rs:209-223,781-807,988` | Pane delivery publication and receipts | per tick | yes | **Stage 6** slice 6 (pane delivery retired) |
 
@@ -2039,12 +2039,24 @@ GITTERM_ATTENTION_RENDER_DIR=/tmp/tru150-r2-renders nice -n 10 scripts/cargo.sh 
   existing `Arc` (`C/find_index.rs:298`). The idle fixture verifies one
   safety walk, zero reparses or checkout probes and stable publication
   identities. The zero-full-index-copy requirement remains open. The
-  fixture exercises the native producer once in parallel with the four
-  paused-clock RPC cases. It does not instrument transient entry copies.
+  fixture drives the safety walk itself through background refresh ingress,
+  in parallel with the four paused-clock RPC cases. It does not instrument
+  transient entry copies. The RPC cases run without transcripts, chats or
+  a Find index. The 70-pane catalog exercises one checkout Status watch and
+  one local Attention watch in the client cases, with an additional remote
+  Attention watch in the two relay cases. It does not mount 70 clients.
 - **More app work remains.** The four Repo guard exceptions in §1.6 still
   run. The browser poll rebuilds pane labels and requests status every second
   when the browser host is ready (`S/browser.rs:341,377,466`); the agent owns
   the managed browser itself.
+  Live mode still runs the 15 s saved-facts and repo-snapshot refresh loop
+  (`S/lib.rs:1103–1120`). Each live Claude pane that passes the local-controller
+  guard starts a 5 s external-run poll, including hidden panes
+  (`S/chat/external.rs:10–22`). The shell still starts
+  the hourly turn-snapshot sweep (`S/chat/background.rs:146`) and, once a
+  run terminal is started, the 2 s run-URL scan (`S/lib.rs:5054`).
+  **Recreate directory & resume** still creates the missing folder in the
+  app before resuming (`S/sessions.rs:3225–3237`).
   The app still reads directories for Files and folder picking
   (`S/files.rs:203`, `S/folder_picker.rs`), discovers the agent and manages
   app-facing repair flows (`S/agent_lifecycle.rs`), and writes the isolated
@@ -2131,7 +2143,7 @@ abbreviations. Test names locate the specific assertion in the cited file.
 | M5 | [x] | `S/remote_workspaces.rs`, `open_host_workspace`, uses relay/catalog data for an explicit open. `workspace_sheet_remote_groups_open_search_offline_browse_and_menu` exercises connected and stale choices. |
 | M6 | [x] | `S/remote_shell.rs:327` consumes `Hosts.Watch`. `watch_hosts_recovers_after_the_owner_agent_restarts` and `connect_remotes_rebinds_the_host_watch_to_a_new_device` exercise sharing and restart. |
 | M7 | [x] | `S/task_host_mirror.rs`, `start_task_mirror`, awaits events and ingress. `task_mirror_no_poll_sleep` checks the idle loop. |
-| M8 | [x] | `S/task_host_mirror.rs`, `mirror_control`, awaits the RPC reply and replies once. `resume_task_host` is fixture code. |
+| M8 | [x] | `S/task_host_mirror.rs`, `mirror_control`, awaits the RPC reply and replies once. `resume_task_host` has been removed. |
 | M9 | [x] | `S/local_agent.rs:314` uses `WatchPrs`. `stage6_client_boundary` and the mirrors guard cover the retired refresh path. |
 | M10 | [x] | `tru150_delivery_results_do_not_save_or_accumulate` verifies unchanged receipt storage and zero task-host notifications after delivery results. |
 | N1 | [x] | The 200 ms delivery loop is absent from `S/notifications.rs`, which consumes streams. `gpui_attention_guard` rejects desktop scripts and notifier policy; `stage7_agent_down_trace` traps helper launches and agent-owned file effects. |
@@ -2215,7 +2227,7 @@ release item remains open even when component tests are green.
 | Writes | Other desktop state | [ ] Stage 4 verifies settings, marks, connections and presentation. Stage 8 artifacts and the complete persistence sweep remain. |
 | Background | Git status/diffs/worktree polling | [ ] G1–G13 prove the Repo cutover. G14 and the remaining Tasks path check keep the broad item open. |
 | Background | PR watch/auto-tell | [x] `stage6_idle_pr_owner_no_listing`, `stage6_client_boundary` and `tru150_delivery_results_do_not_save_or_accumulate`. |
-| Background | Find watchers and refresh | [x] F1–F6 and F18 prove agent ownership. Idle full-index copies are still open. |
+| Background | Find watchers and refresh | [ ] F1–F6 and F18 prove agent ownership. Idle full-index copies are still open. |
 | Background | Remote workspace/worker mirrors | [x] `remote_views_hidden_no_streams`, `older_host_poll_only_while_subscribed`, M1–M8 and the 71-pane projection check. Paired-device acceptance remains a release gate. |
 | Background | Phone listener and sleep prevention | [ ] Fixture phone ownership is proven; unattended power, pairing and listener behavior remain unverified on the gate machine. |
 | Background | Notifications and delivery | [ ] N1–N13 prove decision/presentation boundaries in fixtures. Signed-bundle, paired-Mac and authorization checks remain. |
