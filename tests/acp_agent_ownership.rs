@@ -895,6 +895,8 @@ async fn busy_iced_gets_agent_history_with_no_write_commands_or_registration() {
         "initialize\nsession/load\n"
     );
     drop(iced);
+    // Legacy phone import briefly holds the desktop lifetime lock before serving.
+    phone_chat_list(&fixture).await;
     let (commands, mut resumed) = open(channel, &fixture.token, start.to_string()).await;
     assert_eq!(
         next(&mut resumed).await.opened.unwrap().chat_id,
