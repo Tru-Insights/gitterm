@@ -88,6 +88,7 @@ pub struct PhoneAccess {
 #[derive(Clone)]
 pub struct GitTermAgentService {
     agent_name: String,
+    health_root: Option<Arc<PathBuf>>,
     sessions: Arc<SessionManager>,
     claude_chats: Arc<ClaudeChatRegistry>,
     phone: Option<PhoneAccess>,
@@ -123,6 +124,8 @@ pub struct GitTermAgentService {
     desktop_listener: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     summary_reads: Arc<worker_summaries::SummaryReads>,
+    #[cfg(test)]
+    health_enumerations: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -268,6 +271,7 @@ impl GitTermAgentService {
     pub fn with_claude_chat_limits(agent_name: String, limits: ChatLimits) -> Self {
         Self {
             agent_name,
+            health_root: None,
             sessions: Arc::new(SessionManager::default()),
             claude_chats: ClaudeChatRegistry::new(limits),
             phone: None,
@@ -297,7 +301,61 @@ impl GitTermAgentService {
             desktop_listener: Arc::default(),
             #[cfg(test)]
             summary_reads: Arc::default(),
+            #[cfg(test)]
+            health_enumerations: Arc::default(),
         }
+    }
+
+    pub(super) fn with_health(mut self, root: &Path) -> Self {
+        let activity = self.sessions.activity.clone();
+        self.claude_chats.observe_activity(move |before, after| {
+            activity.chat_changed(before, after);
+        });
+        self.health_root = Some(Arc::new(root.to_path_buf()));
+        self
+    }
+
+    pub(super) fn health_activity(&self) -> &super::lifecycle::Activity {
+        &self.sessions.activity
+    }
+
+    pub(super) fn health_service(
+        &self,
+        owner_endpoint: Option<SocketAddr>,
+        distinct_legacy_owner: bool,
+    ) -> Option<super::lifecycle::HealthService> {
+        Some(super::lifecycle::HealthService {
+            agent: self.clone(),
+            root: self.health_root.clone()?,
+            owner_endpoint,
+            distinct_legacy_owner,
+        })
+    }
+
+    // These are the installation's stable capabilities. Handshake also
+    // reports independently negotiated store and identity diagnostics.
+    pub(super) fn health_capabilities(&self) -> Vec<String> {
+        let mut capabilities = vec![
+            "handshake".to_string(),
+            "workspaces".to_string(),
+            "worker_summaries".to_string(),
+            "worker_summaries_batch".to_string(),
+            "list_dir".to_string(),
+            "read_file".to_string(),
+            "git_status".to_string(),
+            "git_diff".to_string(),
+            "sessions".to_string(),
+            gitterm_core::remote::launch::MANAGED_TERMINAL_CAPABILITY.into(),
+            gitterm_core::remote::launch::ADOPT_CODEX_CAPABILITY.into(),
+            "chats".to_string(),
+            "claude_chat".to_string(),
+            CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
+            gitterm_core::harness::remote_chat::LOCAL_HOST_CAPABILITY.to_string(),
+        ];
+        if self.health_root.is_some() {
+            capabilities.push(super::lifecycle::CAPABILITY.into());
+        }
+        capabilities
     }
 
     /// Answer local-owner Handshakes with this installation's identity.
@@ -986,7 +1044,7 @@ impl GitTermAgentService {
 
     /// Loopback plus the owner token as a bearer (the legacy listener), or
     /// a connection that completed the local owner proof.
-    fn is_local<T>(&self, request: &Request<T>) -> bool {
+    pub(super) fn is_local<T>(&self, request: &Request<T>) -> bool {
         self.local.as_ref().is_some_and(|(_, token)| {
             super::local_owner_server::owner_proof(request).is_some()
                 || (request
@@ -1005,6 +1063,9 @@ impl GitTermAgentService {
     }
 
     pub(super) fn closed_chat_sessions(&self) -> Vec<String> {
+        #[cfg(test)]
+        self.health_enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.local
             .as_ref()
             .map(|(host, _)| host.closed_session_uids())
@@ -1528,23 +1589,7 @@ impl GitTermAgent for GitTermAgentService {
             }
         };
 
-        let mut capabilities = vec![
-            "handshake".to_string(),
-            "workspaces".to_string(),
-            "worker_summaries".to_string(),
-            "worker_summaries_batch".to_string(),
-            "list_dir".to_string(),
-            "read_file".to_string(),
-            "git_status".to_string(),
-            "git_diff".to_string(),
-            "sessions".to_string(),
-            gitterm_core::remote::launch::MANAGED_TERMINAL_CAPABILITY.into(),
-            gitterm_core::remote::launch::ADOPT_CODEX_CAPABILITY.into(),
-            "chats".to_string(),
-            "claude_chat".to_string(),
-            CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
-            gitterm_core::harness::remote_chat::LOCAL_HOST_CAPABILITY.to_string(),
-        ];
+        let mut capabilities = self.health_capabilities();
         #[cfg(target_os = "macos")]
         if let Some(catalog) = &self.catalog {
             capabilities.push(gitterm_core::remote::catalog::CAPABILITY.into());
@@ -1663,7 +1708,12 @@ impl GitTermAgent for GitTermAgentService {
                 Vec::new()
             },
             task_activity: match task_host {
-                Some(tasks) if owns_tasks => tasks.task_activity().await,
+                Some(tasks) if owns_tasks => {
+                    #[cfg(test)]
+                    self.health_enumerations
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tasks.task_activity().await
+                }
                 _ => 0,
             },
         }))
@@ -2545,6 +2595,9 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         _request: Request<ListClaudeChatsRequest>,
     ) -> Result<Response<ListClaudeChatsResponse>, Status> {
+        #[cfg(test)]
+        self.health_enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let chats = self
             .claude_chats
             .list()
@@ -3794,6 +3847,7 @@ pub async fn serve_at(
             .and_then(|phone| phone.app_config_root.clone())
             .unwrap_or_else(|| desktop_root.clone()),
     )
+    .with_health(&config.store_dir)
     .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?;
     #[cfg(target_os = "macos")]
     let stage4_host: Option<Arc<super::stage4::host::Stage4Host>>;
@@ -4123,6 +4177,9 @@ fn bearer_router(
     let marks = service.stage4();
     #[cfg(target_os = "macos")]
     let attention_token = expected.clone();
+    // When both bearer credentials are identical, only the proven
+    // owner listener can distinguish a local owner from a shared client.
+    let distinct_legacy_owner = expected != own;
     let bearer = move |request: Request<()>| {
         if request
             .metadata()
@@ -4171,11 +4228,21 @@ fn bearer_router(
             },
         )
     });
+    let health = service
+        .health_service(None, distinct_legacy_owner)
+        .map(|health| {
+            super::protocol::v6::lifecycle_server::LifecycleServer::with_interceptor(
+                health,
+                bearer.clone(),
+            )
+        });
     let authenticated_service = GitTermAgentServer::with_interceptor(service, bearer.clone());
     let mut server = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT));
-    let router = server.add_service(authenticated_service);
+    let router = server
+        .add_service(authenticated_service)
+        .add_optional_service(health);
     #[cfg(target_os = "macos")]
     let router = router
         .add_optional_service(catalog)
@@ -4786,6 +4853,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_health_never_enumerates() {
+        use super::super::protocol::v6::{
+            lifecycle_server::Lifecycle, AgentActivity, WatchHealthRequest,
+        };
+        use futures_util::{FutureExt, StreamExt};
+        use gitterm_core::tasks::{
+            Delegation, DelegationChild, DelegationKind, DelegationParent, DelegationStatus,
+            NewDelegation, TaskStoreDocument,
+        };
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let desktop = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let delegations = (0..3_000)
+            .map(|_| {
+                let mut record = Delegation::new_requested(
+                    NewDelegation {
+                        kind: DelegationKind::Consult,
+                        parent: DelegationParent {
+                            session_uid: "fixture-parent".into(),
+                            chat_session_id: None,
+                            workspace: "Fixture".into(),
+                            cwd: desktop.path().to_path_buf(),
+                        },
+                        child: DelegationChild::CodexConsult {
+                            thread_id: None,
+                            model: None,
+                        },
+                        brief: "Historical fixture consult".into(),
+                        target: None,
+                        previous: None,
+                        options: Default::default(),
+                    },
+                    "2026-12-25T00:00:00Z",
+                );
+                record.status = DelegationStatus::Cancelled;
+                record
+            })
+            .collect();
+        let document = TaskStoreDocument {
+            delegations,
+            ..Default::default()
+        };
+        std::fs::write(
+            desktop.path().join("tasks.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+
+        let service = GitTermAgentService::new("fixture".into())
+            .with_workspace_config_root(desktop.path().into())
+            .with_health(agent.path())
+            .with_local_host(agent.path(), "fixture-owner".into())
+            .unwrap()
+            .with_task_host(agent.path())
+            .unwrap();
+        let task_host = service.task_host().expect("isolated task owner");
+        // The current retention cap is 1,000. Seed after load to stress a
+        // larger registry without loosening the production cap.
+        service
+            .local
+            .as_ref()
+            .unwrap()
+            .0
+            .seed_closed_health_fixture(5_000);
+        assert_eq!(
+            gitterm_core::tasks::TaskStore::load(agent.path().join("tasks.json"))
+                .unwrap()
+                .delegations()
+                .len(),
+            3_000
+        );
+        let listed = service
+            .list_claude_chats(Request::new(ListClaudeChatsRequest {}))
+            .await
+            .unwrap();
+        assert_eq!(listed.into_inner().closed_session_uids.len(), 5_000);
+        service
+            .handshake(Request::new(HandshakeRequest::default()))
+            .await
+            .unwrap();
+        assert_eq!(service.health_enumerations.swap(0, Ordering::Relaxed), 3);
+
+        let endpoint = "127.0.0.1:0".parse().unwrap();
+        let mut request = Request::new(WatchHealthRequest {});
+        request
+            .extensions_mut()
+            .insert(super::super::local_owner_server::LocalOwnerConnection {
+                peer: endpoint,
+                #[cfg(target_os = "macos")]
+                stores: Arc::default(),
+            });
+        let service_watch = service.health_service(Some(endpoint), false).unwrap();
+        let mut watch = service_watch.watch(request).await.unwrap().into_inner();
+        assert_eq!(
+            watch.next().await.unwrap().unwrap().activity,
+            Some(AgentActivity::default())
+        );
+        tokio::time::pause();
+        for _ in 0..600 {
+            assert!(watch.next().now_or_never().is_none());
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(service.health_enumerations.load(Ordering::Relaxed), 0);
+        tokio::time::resume();
+        task_host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn handshake_returns_agent_capabilities() {
         let service = GitTermAgentService::new("test-agent".to_string());
         let response = service
@@ -5241,6 +5417,7 @@ mod tests {
         };
         let service = GitTermAgentService {
             agent_name: "test-agent".to_string(),
+            health_root: None,
             sessions: Arc::new(SessionManager::default()),
             claude_chats: registry,
             phone: None,
@@ -5269,6 +5446,8 @@ mod tests {
             desktop: None,
             desktop_listener: Arc::default(),
             summary_reads: Arc::default(),
+            #[cfg(test)]
+            health_enumerations: Arc::default(),
         };
         (service, spawned)
     }

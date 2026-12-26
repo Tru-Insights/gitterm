@@ -18,6 +18,11 @@ fn closed_app_results_wait_for_claude_question_answer() {
     run_fixture("closed_app_results_wait_for_claude_question_answer", true);
 }
 
+#[test]
+fn health_counters_match_enumeration() {
+    run_fixture("health_counters_match_enumeration", true);
+}
+
 fn run_fixture(test: &str, question: bool) {
     if let Some(root) = std::env::var_os("GITTERM_EXECUTOR_FIXTURE") {
         unsafe {
@@ -28,7 +33,11 @@ fn run_fixture(test: &str, question: bool) {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(rehearse(Path::new(&root), question));
+            .block_on(rehearse(
+                Path::new(&root),
+                question,
+                test == "health_counters_match_enumeration",
+            ));
         return;
     }
     // Environment changes stay in the child, never racing the parallel suite.
@@ -82,7 +91,7 @@ async fn wait(mut ready: impl FnMut() -> bool) {
 fn read(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
-async fn rehearse(root: &Path, question: bool) {
+async fn rehearse(root: &Path, question: bool, check_health: bool) {
     use super::super::claude_chats::ChatActivity;
 
     let desktop = root.join("desktop");
@@ -145,17 +154,36 @@ async fn rehearse(root: &Path, question: bool) {
     });
     limits.save(&PlanLimitsFile::path_in(&desktop)).unwrap();
     let chats = super::super::claude_chats::ClaudeChatRegistry::new(Default::default());
+    let sessions = Arc::new(SessionManager::default());
+    let activity = sessions.activity.clone();
+    chats.observe_activity(move |before, after| activity.chat_changed(before, after));
     let local = LocalHost::new(&chats, &agent, "fixture".into()).unwrap();
     chats.add_watcher(local.clone());
     #[cfg(target_os = "macos")]
     local.install_catalog_fixture(&desktop, &agent);
-    let owner = AgentTaskHost::start(
-        &desktop,
-        &agent,
-        Arc::new(SessionManager::default()),
-        &local,
-    )
-    .unwrap();
+    let owner = AgentTaskHost::start(&desktop, &agent, sessions.clone(), &local).unwrap();
+    let verify = || async {
+        if check_health {
+            verify_health(&chats, &sessions, &owner).await;
+        }
+    };
+    let start_terminal = || {
+        sessions
+            .start_session(
+                "fixture".into(),
+                repo.to_string_lossy().into_owned(),
+                "bottom-terminal".into(),
+                vec!["/bin/sh".into(), "-c".into(), "exec sleep 60".into()],
+                vec![],
+                80,
+                24,
+            )
+            .unwrap()
+    };
+    // Vary the independent PTY transition relative to the worker start.
+    let mut terminal =
+        (check_health && uuid::Uuid::new_v4().as_u128() & 1 == 0).then(start_terminal);
+    verify().await;
     let start = serde_json::from_value(json!({"cwd":repo,"workspace":"fixture","session_uid":"10000000-0000-4000-8000-000000000001","gitterm_tools":true,"persist":true,"allowed_tools":["mcp__gitterm_tasks__delegate_task","mcp__gitterm_tasks__consult_request"],"permission_mode":"default","chrome":false})).unwrap();
     let attachment = local.start(start, None, true).unwrap();
     let chat = chats.get(&attachment.opened.chat_id).unwrap();
@@ -217,12 +245,18 @@ async fn rehearse(root: &Path, question: bool) {
         root.join("parent-held").exists() && chat.info().unwrap().activity == expected_activity
     })
     .await;
+    verify().await;
+    if check_health && terminal.is_none() {
+        terminal = Some(start_terminal());
+        verify().await;
+    }
     let expected_path = root.join("shell-tasks.json");
     std::fs::copy(agent.join("tasks.json"), &expected_path).unwrap();
     // The fake worker, not this test, posts the done handoff through its MCP URL.
     std::fs::write(root.join("allow-done"), "done").unwrap();
     wait(|| root.join("consult-ran").exists()).await;
     assert_eq!(owner.executor.lock().await.active_run_count(), 1);
+    verify().await;
     assert!(
         owner.task_activity().await >= 2,
         "active run plus its non-terminal delegation"
@@ -309,6 +343,7 @@ async fn rehearse(root: &Path, question: bool) {
         }
     }
     assert_eq!(owner.task_activity().await, 0);
+    verify().await;
     let log = read(agent.join("deliveries.json"));
     let receipts = log.as_array().unwrap();
     assert_eq!(receipts.len(), 1, "both results share one durable delivery");
@@ -394,7 +429,53 @@ async fn rehearse(root: &Path, question: bool) {
         serde_json::to_value(saved).unwrap()
     );
     chat.send(crate::harness::HarnessCommand::Shutdown).unwrap();
+    if let Some(terminal) = terminal {
+        wait(|| chats.get(chat.chat_id()).is_none()).await;
+        verify().await;
+        sessions.stop_session(&terminal.session_id).unwrap();
+        wait(|| sessions.activity.current().terminals == 0).await;
+        verify().await;
+    }
     owner.shutdown().await.unwrap();
+}
+
+async fn verify_health(
+    chats: &super::super::claude_chats::ClaudeChatRegistry,
+    sessions: &SessionManager,
+    owner: &AgentTaskHost,
+) {
+    use super::super::{claude_chats::ChatActivity, protocol::v6::AgentActivity};
+    let exec = owner.executor.lock().await;
+    let terminals = sessions.list_sessions("");
+    let chats = chats.list_with_acp();
+    let count = |activity| {
+        chats
+            .iter()
+            .filter(|chat| chat.activity == activity)
+            .count() as u64
+    };
+    assert_eq!(
+        sessions.activity.current(),
+        AgentActivity {
+            chats_busy: count(ChatActivity::TurnRunning),
+            chats_awaiting_input: count(ChatActivity::AwaitingInput),
+            workers: terminals
+                .iter()
+                .filter(|session| session.running && session.kind == "worker")
+                .count() as u64,
+            runs: exec.active_run_count() as u64,
+            delegations_open: exec
+                .host
+                .store()
+                .as_ref()
+                .unwrap()
+                .delegations()
+                .iter()
+                .filter(|entry| entry.status.is_active())
+                .count() as u64,
+            terminals: terminals.iter().filter(|session| session.running).count() as u64,
+        }
+    );
 }
 
 async fn exercise_actions(owner: &AgentTaskHost, repo: &Path, consult: &str) {

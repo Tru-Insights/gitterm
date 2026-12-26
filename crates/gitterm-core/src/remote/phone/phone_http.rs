@@ -391,6 +391,12 @@ fn routes_with_remote(
         .and(remote.clone())
         .and(with_state.clone())
         .and_then(handle_pair);
+    let status = warp::get()
+        .and(warp::path!("api" / "status"))
+        .and(auth)
+        .and(remote.clone())
+        .and(with_state.clone())
+        .and_then(handle_status);
     let chats = warp::get()
         .and(warp::path!("api" / "chats"))
         .and(auth)
@@ -474,6 +480,8 @@ fn routes_with_remote(
         .boxed();
     pages
         .or(pair)
+        .unify()
+        .or(status)
         .unify()
         .or(chats)
         .unify()
@@ -944,6 +952,17 @@ fn unix_secs(time: std::time::SystemTime) -> u64 {
     time.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+async fn handle_status(
+    authorization: Option<String>,
+    remote: Option<SocketAddr>,
+    state: PhoneState,
+) -> Result<Response<Body>, Infallible> {
+    let result = state
+        .authorize(authorization.as_deref(), client_ip(remote))
+        .map(|_| json_response(StatusCode::OK, &json!({"ready": true, "reason": "ready"})));
+    Ok(result.unwrap_or_else(ApiError::into_response))
 }
 
 async fn handle_chats(
@@ -2035,6 +2054,31 @@ mod tests {
         chat_id: String,
         /// Holds the chat open, as a desktop client would.
         _desktop: ChatAttachment,
+    }
+
+    #[tokio::test]
+    async fn phone_health_status_only_discloses_readiness_to_a_pairing() {
+        let fixture = fixture();
+        let pair = fixture
+            .phones
+            .create_pairing("Fixture phone", PhoneScope::View)
+            .unwrap();
+        let phone = fixture.phones.redeem(&pair.code).unwrap();
+        let routes = routes(fixture.state.clone());
+        let request = || warp::test::request().path("/api/status");
+        assert_eq!(
+            request().reply(&routes).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = request()
+            .header("authorization", format!("Bearer {}", phone.token))
+            .reply(&routes)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(response.body()).unwrap(),
+            json!({"ready": true, "reason": "ready"})
+        );
     }
 
     /// A phone app over a registry running one fake chat.

@@ -577,6 +577,15 @@ impl LocalHost {
         Ok(inserted)
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_closed_health_fixture(&self, count: usize) {
+        let now = close_time();
+        self.closed
+            .lock()
+            .unwrap()
+            .extend((0..count).map(|row| (format!("fixture-closed-{row}"), now)));
+    }
+
     /// A close becomes visible after registry removal commits; startup finishes
     /// durable intents before restoring the registry.
     pub fn closed_session_uids(&self) -> Vec<String> {

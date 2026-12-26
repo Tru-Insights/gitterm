@@ -33,6 +33,7 @@ mod find_service;
 #[cfg(all(feature = "find-test-fixture", target_os = "macos"))]
 pub use find_service::fixture::FindFixture;
 mod keep_awake;
+mod lifecycle;
 mod mcp_credentials;
 mod pr_stream;
 mod pr_watch;

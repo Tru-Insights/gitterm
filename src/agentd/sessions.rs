@@ -59,6 +59,7 @@ struct OutputHistory {
     bytes: VecDeque<u8>,
     end: u64,
     exit: Option<i32>,
+    health: Option<super::lifecycle::PtyActivity>,
     attachments: Vec<Arc<AtomicU64>>,
     writer_blocked: bool,
     stopped: bool,
@@ -421,12 +422,21 @@ impl OutputBuffer {
     fn finish(&self, code: i32) {
         let mut history = self.history.lock().expect("terminal output poisoned");
         history.exit = Some(code);
+        drop(history.health.take());
         if let Some((mut parser, mut terminal)) = history.emulator.take() {
             parser.stop_sync(&mut terminal);
             history.exited_modes = mode_preamble(*terminal.0.mode());
         }
         drop(history);
         self.changed.notify_waiters();
+    }
+
+    fn publish_live(&self, activity: &super::lifecycle::Activity, worker: bool) {
+        let mut history = self.history.lock().expect("terminal output poisoned");
+        // A short-lived process can exit before its handle is published.
+        if history.exit.is_none() {
+            history.health = Some(activity.pty_started(worker));
+        }
     }
 
     fn exit_code(&self) -> Option<i32> {
@@ -695,6 +705,7 @@ pub(crate) struct SessionHandle {
 
 #[derive(Default)]
 pub struct SessionManager {
+    pub(super) activity: super::lifecycle::Activity,
     #[cfg(target_os = "macos")]
     attention: std::sync::OnceLock<Arc<super::attention_service::AttentionHub>>,
     sessions: Arc<Mutex<HashMap<String, Arc<SessionHandle>>>>,
@@ -1251,6 +1262,9 @@ impl SessionManager {
             handle.stop()?;
             return Err("Terminal host is shutting down".into());
         }
+        handle
+            .output
+            .publish_live(&self.activity, handle.worker.is_some());
         sessions.insert(id, handle);
         Ok(info)
     }

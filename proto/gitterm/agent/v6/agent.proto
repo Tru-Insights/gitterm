@@ -2,6 +2,38 @@ syntax = "proto3";
 
 package gitterm.agent.v6;
 
+// Health projection. Lifecycle actions are separate from this read-only watch.
+service Lifecycle {
+  rpc Watch(WatchHealthRequest) returns (stream AgentHealth);
+}
+
+message WatchHealthRequest {}
+
+message AgentHealth {
+  string agent_version = 1;
+  uint32 protocol = 2;
+  repeated string capabilities = 3;
+  // The installation and its activity are available only on local owner proof.
+  optional string root = 4;
+  optional string endpoint = 5;
+  LifecycleState state = 6;
+  AgentActivity activity = 7;
+}
+
+enum LifecycleState {
+  LIFECYCLE_STATE_UNSPECIFIED = 0;
+  LIFECYCLE_STATE_READY = 1;
+}
+
+message AgentActivity {
+  uint64 chats_busy = 1;
+  uint64 chats_awaiting_input = 2;
+  uint64 workers = 3;
+  uint64 runs = 4;
+  uint64 delegations_open = 5;
+  uint64 terminals = 6;
+}
+
 service GitTermAgent {
   // Local app registration and delivery, capability "local_host".
   rpc TaskHostLink(stream TaskHostRequest) returns (stream TaskHostEvent);

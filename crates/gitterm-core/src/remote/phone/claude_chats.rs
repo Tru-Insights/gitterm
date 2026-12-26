@@ -549,7 +549,11 @@ enum TurnAdmission {
     Delivery(CommandCorrelation),
 }
 
+type ActivityObserver = Arc<dyn Fn(ChatActivity, ChatActivity) + Send + Sync>;
+
 struct ChatState {
+    activity_observer: Option<ActivityObserver>,
+    published_activity: ChatActivity,
     claude_session_id: Option<String>,
     head_seq: u64,
     checkout: Option<crate::chat::types::CheckoutContext>,
@@ -677,6 +681,25 @@ struct PlanExit {
 }
 
 impl ChatState {
+    fn publish_activity(&mut self) {
+        if let Some(observe) = &self.activity_observer {
+            let next = if self.exited {
+                ChatActivity::Idle
+            } else {
+                self.activity()
+            };
+            if next != self.published_activity {
+                observe(self.published_activity, next);
+                self.published_activity = next;
+            }
+        }
+    }
+
+    fn set_admission(&mut self, admission: Option<TurnAdmission>) {
+        self.admission = admission;
+        self.publish_activity();
+    }
+
     fn activity(&self) -> ChatActivity {
         if !self.standing.requests.is_empty() {
             ChatActivity::AwaitingInput
@@ -807,6 +830,8 @@ impl Chat {
             created: now,
             process: Box::new(HostProcess),
             state: Mutex::new(ChatState {
+                activity_observer: None,
+                published_activity: ChatActivity::Idle,
                 claude_session_id: session_id,
                 head_seq: 0,
                 checkout: None,
@@ -852,6 +877,7 @@ impl Chat {
         state.standing.turn = None;
         state.standing.requests.clear();
         state.answers.clear();
+        state.publish_activity();
     }
 
     pub fn chat_id(&self) -> &str {
@@ -1106,7 +1132,7 @@ impl Chat {
                 self.chat_id
             ),
             HarnessCommand::SendUserMessage(prompt) => {
-                self.lock().admission = Some(TurnAdmission::User);
+                self.lock().set_admission(Some(TurnAdmission::User));
                 self.ingest(&HarnessEvent::UserMessageEcho {
                     id: prompt.id.clone(),
                     text: prompt.text.clone(),
@@ -1123,7 +1149,7 @@ impl Chat {
             self.process.send(command)
         };
         if result.is_err() {
-            self.lock().admission = None;
+            self.lock().set_admission(None);
         }
         result
     }
@@ -1250,7 +1276,7 @@ impl Chat {
             let correlation = CommandCorrelation(state.next_answer);
             state.next_answer += 1;
             if activity == ChatActivity::Idle {
-                state.admission = Some(TurnAdmission::Delivery(correlation));
+                state.set_admission(Some(TurnAdmission::Delivery(correlation)));
             }
             state.receipts.insert(correlation, reply);
             drop(state);
@@ -1314,7 +1340,7 @@ impl Chat {
             if matches!(outcome, DeliveryOutcome::Rejected(_))
                 && state.admission == Some(TurnAdmission::Delivery(correlation))
             {
-                state.admission = None;
+                state.set_admission(None);
             }
             let _ = reply.send(outcome);
         }
@@ -1473,6 +1499,7 @@ impl Chat {
                 && matches!(event, HarnessEvent::RuntimeRequest { kind: RuntimeRequestKind::Permission { tool_name, .. }, .. } if tool_name == "ExitPlanMode"),
         };
         state.track(&self.chat_id, event, &seq_event);
+        state.publish_activity();
         state
             .buffer
             .push_with_eviction(seq_event.clone(), |_evicted| {
@@ -1756,6 +1783,7 @@ type Watcher = Arc<Mutex<Option<Arc<dyn ChatEventWatcher>>>>;
 
 /// Every chat the agent is running.
 pub struct ClaudeChatRegistry {
+    activity_observer: OnceLock<ActivityObserver>,
     chats: Mutex<HashMap<String, Arc<Chat>>>,
     transcript_paths: Mutex<HashMap<String, std::path::PathBuf>>,
     limits: ChatLimits,
@@ -1767,6 +1795,7 @@ pub struct ClaudeChatRegistry {
 impl ClaudeChatRegistry {
     pub fn with_parts(limits: ChatLimits, spawner: ChatSpawner, clock: ChatClock) -> Arc<Self> {
         Arc::new(Self {
+            activity_observer: OnceLock::new(),
             chats: Mutex::new(HashMap::new()),
             transcript_paths: Default::default(),
             limits,
@@ -1774,6 +1803,20 @@ impl ClaudeChatRegistry {
             clock,
             watcher: Arc::default(),
         })
+    }
+
+    /// Install before registering any runtimes. The callback runs under the
+    /// chat state lock and must not call back into a chat or its registry.
+    pub fn observe_activity(
+        &self,
+        observe: impl Fn(ChatActivity, ChatActivity) + Send + Sync + 'static,
+    ) {
+        let chats = self.lock();
+        assert!(
+            chats.is_empty(),
+            "install chat activity observer before registering chats"
+        );
+        assert!(self.activity_observer.set(Arc::new(observe)).is_ok());
     }
 
     /// Install once before accepting phone traffic. Existing and future chats share it.
@@ -2133,6 +2176,8 @@ impl ClaudeChatRegistry {
             created: now,
             process,
             state: Mutex::new(ChatState {
+                activity_observer: self.activity_observer.get().cloned(),
+                published_activity: ChatActivity::Idle,
                 claude_session_id,
                 head_seq: 0,
                 checkout: None,

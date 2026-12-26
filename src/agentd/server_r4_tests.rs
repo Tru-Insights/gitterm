@@ -144,6 +144,7 @@ for line in sys.stdin:
     );
     let service = GitTermAgentService {
         agent_name: "fixture".into(),
+        health_root: None,
         sessions: Arc::new(SessionManager::default()),
         claude_chats: chats.clone(),
         phone: None,
@@ -172,6 +173,7 @@ for line in sys.stdin:
         desktop: None,
         desktop_listener: Arc::default(),
         summary_reads: Arc::default(),
+        health_enumerations: Arc::default(),
     }
     .with_local_host(&agent, "own-token".into())
     .unwrap();

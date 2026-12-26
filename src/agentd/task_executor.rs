@@ -131,21 +131,22 @@ struct Run {
     task: tokio::task::JoinHandle<()>,
 }
 pub(super) struct Runs {
+    activity: super::lifecycle::Activity,
     jobs: HashMap<String, Run>,
     sender: mpsc::UnboundedSender<RunEvent>,
     pub events: mpsc::UnboundedReceiver<RunEvent>,
 }
-impl Default for Runs {
-    fn default() -> Self {
+impl Runs {
+    pub(super) fn new(activity: super::lifecycle::Activity) -> Self {
         let (sender, events) = mpsc::unbounded_channel();
         Self {
+            activity,
             jobs: HashMap::new(),
             sender,
             events,
         }
     }
-}
-impl Runs {
+
     async fn drive(
         &mut self,
         exec: &mut AgentExecutor,
@@ -248,6 +249,7 @@ impl Runs {
                         let _ = sender.send(RunEvent::Finished(run_id, outcome));
                     });
                     self.jobs.insert(id, Run { stop, task });
+                    self.activity.runs_changed(self.jobs.len());
                 }
             }
             effects.extend(exec.take_effects());
@@ -264,6 +266,7 @@ impl Runs {
             RunEvent::Finished(id, outcome) => {
                 if let Some(run) = self.jobs.remove(&id) {
                     report_join(run.task.await);
+                    self.activity.runs_changed(self.jobs.len());
                 }
                 let effects = exec.finish_run(&id, outcome).await;
                 self.drive(exec, effects, inputs, None).await;
@@ -276,8 +279,11 @@ impl Runs {
                 stop.stop();
             }
         }
+        let mut remaining = self.jobs.len();
         for (_, run) in self.jobs.drain() {
             report_join(run.task.await);
+            remaining -= 1;
+            self.activity.runs_changed(remaining);
         }
     }
 }

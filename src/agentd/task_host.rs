@@ -551,6 +551,7 @@ impl AgentTaskHost {
         // Publish before restore: a failed restore must retain recovery evidence.
         super::local_host::atomic_write(&marker, b"agent task host running\n")?;
         let receipt_root = agent_root.join("worker-exit-receipts");
+        let activity = sessions.activity.clone();
         #[cfg(test)]
         let mut terminals = AgentWorkerTerminals::new(sessions);
         #[cfg(not(test))]
@@ -796,7 +797,38 @@ impl AgentTaskHost {
             pr_index_hold: Mutex::new(None),
             stopped: tokio_util::sync::CancellationToken::new(),
         });
-        owner.publish(&owner.executor.try_lock().expect("new executor"));
+        {
+            let mut exec = owner.executor.try_lock().expect("new executor");
+            if let Some(store) = exec.host.store_mut().as_mut() {
+                // Commit observers receive stable slots for just the rows
+                // that were written. Seed membership once when this owner starts.
+                let mut active = Mutex::new(
+                    store
+                        .delegations()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, row)| row.status.is_active().then_some(slot))
+                        .collect::<HashSet<_>>(),
+                );
+                let activity = activity.clone();
+                activity.delegations_changed(active.get_mut().unwrap().len());
+                store.add_commit_observer(move |store, _, rows| {
+                    if rows.is_empty() {
+                        return;
+                    }
+                    let mut active = active.lock().unwrap();
+                    for &slot in rows {
+                        if store.delegations()[slot].status.is_active() {
+                            active.insert(slot);
+                        } else {
+                            active.remove(&slot);
+                        }
+                    }
+                    activity.delegations_changed(active.len());
+                });
+            }
+            owner.publish(&exec);
+        }
         let weak = Arc::downgrade(&owner);
         if !preview {
             let progress = owner.progress.clone();
@@ -817,7 +849,7 @@ impl AgentTaskHost {
             let mut recovery_job: Option<tokio::task::JoinHandle<_>> = None;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut delivery = tokio::time::interval(delivery::DELIVERY_POLL);
-            let mut runs = super::task_executor::Runs::default();
+            let mut runs = super::task_executor::Runs::new(activity);
             let mut publishes = super::task_panel::Publishes::default();
             let mut cleanups = super::task_panel::Cleanups::default();
             #[cfg(target_os = "macos")]

@@ -172,6 +172,7 @@ pub async fn serve(
     owner_token: Arc<String>,
     bound: Bound,
 ) -> Result<(), String> {
+    let endpoint = bound.local_addr().map_err(|error| error.to_string())?;
     let Bound { listener, tls } = bound;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<LocalOwnerIo, std::io::Error>>(8);
     let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_PROOFS));
@@ -267,6 +268,9 @@ pub async fn serve(
         .http2_keepalive_timeout(Some(super::server::KEEPALIVE_TIMEOUT));
     #[cfg(target_os = "macos")]
     let catalog = service.workspace_catalog_rpc();
+    let health = service.health_service(Some(endpoint), false).map(|health| {
+        super::protocol::v6::lifecycle_server::LifecycleServer::with_interceptor(health, owner_only)
+    });
     let agent = GitTermAgentServer::with_interceptor(service, owner_only);
     #[cfg(target_os = "macos")]
     let agent = super::stage4::relay::Relayed::new(agent, stage4.clone());
@@ -274,6 +278,7 @@ pub async fn serve(
         .initial_connection_window_size(gitterm_core::remote::metadata::RELAY_CONNECTION_WINDOW)
         .initial_stream_window_size(gitterm_core::remote::metadata::RELAY_STREAM_WINDOW)
         .add_service(agent)
+        .add_optional_service(health)
         .add_service(DesktopIdentityServer::with_interceptor(
             DesktopIdentityService { identity },
             owner_only,
