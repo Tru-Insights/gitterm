@@ -623,6 +623,7 @@ impl RemoteAgentBackend {
             root,
             current_dir,
             show_hidden,
+            ..Default::default()
         });
 
         self.authorize_route(&mut request)?;
@@ -664,6 +665,7 @@ impl RemoteAgentBackend {
             root,
             path: path.clone(),
             max_bytes,
+            ..Default::default()
         });
 
         self.authorize_route(&mut request)?;

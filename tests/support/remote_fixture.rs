@@ -188,13 +188,21 @@ impl git_term_agent_server::GitTermAgent for Fixture {
                 data: vec![0, 255],
                 total_size: 9,
                 truncated: true,
+                ..Default::default()
             }),
             Ok(ReadFileChunk {
                 data: vec![128],
                 total_size: 9,
                 truncated: true,
+                ..Default::default()
             }),
         ]))))
+    }
+    async fn list_documents(
+        &self,
+        _request: Request<ListDocumentsRequest>,
+    ) -> Result<Response<ListDocumentsResponse>, Status> {
+        Err(Status::unimplemented("fixture"))
     }
     async fn git_status(
         &self,

@@ -14,17 +14,20 @@ use super::claude_chats::{
 use super::phone_http::PhoneServerConfig;
 use super::phones::{PhoneRegistry, PhoneScope};
 use super::protocol::v6::git_term_agent_server::{GitTermAgent, GitTermAgentServer};
+#[cfg(not(target_os = "macos"))]
+use super::protocol::v6::DirEntry;
 use super::protocol::v6::{
     claude_chat_client_message, terminal_input, terminal_output, ChatEntry, ChatPreviewMessage,
     ChatPreviewRequest, ChatPreviewResponse, ClaudeChatClientMessage, ClaudeChatHistoryRequest,
     ClaudeChatHistoryResponse, ClaudeChatInfo, ClaudeChatOpened, ClaudeChatServerMessage,
-    ClaudeChatState, CreatePhonePairingRequest, CreatePhonePairingResponse, DirEntry,
-    GitDiffRequest, GitDiffResponse, GitStatusRequest, GitStatusResponse, HandshakeRequest,
-    HandshakeResponse, ListChatsRequest, ListChatsResponse, ListClaudeChatsRequest,
-    ListClaudeChatsResponse, ListDirRequest, ListDirResponse, ListPhonesRequest,
-    ListPhonesResponse, ListSessionsRequest, ListSessionsResponse, PairedPhone, ReadFileChunk,
-    ReadFileRequest, RevokePhoneRequest, RevokePhoneResponse, Session, SessionExited,
-    StartSessionRequest, StopSessionRequest, StopSessionResponse, TerminalInput, TerminalOutput,
+    ClaudeChatState, CreatePhonePairingRequest, CreatePhonePairingResponse, GitDiffRequest,
+    GitDiffResponse, GitStatusRequest, GitStatusResponse, HandshakeRequest, HandshakeResponse,
+    ListChatsRequest, ListChatsResponse, ListClaudeChatsRequest, ListClaudeChatsResponse,
+    ListDirRequest, ListDirResponse, ListDocumentsRequest, ListDocumentsResponse,
+    ListPhonesRequest, ListPhonesResponse, ListSessionsRequest, ListSessionsResponse, PairedPhone,
+    ReadFileChunk, ReadFileRequest, RevokePhoneRequest, RevokePhoneResponse, Session,
+    SessionExited, StartSessionRequest, StopSessionRequest, StopSessionResponse, TerminalInput,
+    TerminalOutput,
 };
 use super::sessions::{SessionManager, SessionOutput};
 #[cfg(target_os = "macos")]
@@ -35,6 +38,10 @@ use crate::harness::{HarnessCommand, HarnessEvent};
 pub(super) use gitterm_core::remote::phone::agent_host::canonical_dir;
 use gitterm_core::remote::phone::agent_host::workspace_cwd;
 
+#[cfg(target_os = "macos")]
+mod content;
+#[cfg(target_os = "macos")]
+mod content_fd;
 #[cfg(unix)]
 mod preview_tasks;
 #[path = "worker_summaries.rs"]
@@ -55,6 +62,8 @@ pub const PHONE_CAPABILITY: &str = "phone";
 /// Hard ceiling for one ReadFile stream; requests may ask for less.
 const READ_FILE_DEFAULT_MAX_BYTES: u64 = 2_000_000;
 const READ_FILE_CHUNK_BYTES: usize = 64 * 1024;
+const READ_FILE_CHANNEL_DEPTH: usize = 4;
+const PICKER_WORKSPACE: &str = "workspace-picker";
 
 /// How often idle Claude chats are looked for.
 const CLAUDE_CHAT_REAP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -364,6 +373,10 @@ impl GitTermAgentService {
         ];
         if self.health_root.is_some() {
             capabilities.push(super::lifecycle::CAPABILITY.into());
+        }
+        #[cfg(target_os = "macos")]
+        if self.catalog.is_some() || self.preview_session.is_some() {
+            capabilities.push(content::CAPABILITY.into());
         }
         capabilities
     }
@@ -1789,10 +1802,20 @@ impl GitTermAgent for GitTermAgentService {
     }
 
     #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.
+    #[cfg(not(target_os = "macos"))]
     async fn list_dir(
         &self,
         request: Request<ListDirRequest>,
     ) -> Result<Response<ListDirResponse>, Status> {
+        if !request.get_ref().workspace_uid.is_empty() {
+            return Err(Status::unimplemented(
+                "workspace content requires a host catalog",
+            ));
+        }
+        let stage8 = has_content_capability(request.metadata());
+        if stage8 && request.get_ref().workspace_id != PICKER_WORKSPACE {
+            return Err(use_workspace_shape());
+        }
         if Path::new(&request.get_ref().workspace_id).is_absolute() {
             self.check_workspace_request(&request)?;
         }
@@ -1803,19 +1826,30 @@ impl GitTermAgent for GitTermAgentService {
                 let root = service.authorize_legacy_path(&request.workspace_id, &request.root)?;
                 request.root = root.to_string_lossy().into_owned();
             }
-            list_dir_response(request).map(Response::new)
+            let mut listed = list_dir_response(request)?;
+            if stage8 {
+                listed.entries.retain(|entry| entry.is_dir);
+            }
+            Ok(Response::new(listed))
         })
         .await
         .map_err(|error| Status::internal(format!("list remote directory: {error}")))?
     }
 
-    type ReadFileStream = tokio_stream::wrappers::ReceiverStream<Result<ReadFileChunk, Status>>;
-
     #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.
+    #[cfg(not(target_os = "macos"))]
     async fn read_file(
         &self,
         request: Request<ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
+        if !request.get_ref().workspace_uid.is_empty() {
+            return Err(Status::unimplemented(
+                "workspace content requires a host catalog",
+            ));
+        }
+        if has_content_capability(request.metadata()) {
+            return Err(use_workspace_shape());
+        }
         if Path::new(&request.get_ref().workspace_id).is_absolute() {
             self.check_workspace_request(&request)?;
         }
@@ -1827,16 +1861,12 @@ impl GitTermAgent for GitTermAgentService {
                 request.root = root.to_string_lossy().into_owned();
             }
             let admitted = validate_read_file_request(&request)?;
-            #[cfg(target_os = "macos")]
-            if super::stage4::connection_credentials::is_private_service_path(&admitted.0) {
-                return Err(Status::permission_denied("service credential is private"));
-            }
             Ok::<_, Status>(admitted)
         })
         .await
         .map_err(|error| Status::internal(format!("admit remote file read: {error}")))??;
 
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (tx, rx) = tokio::sync::mpsc::channel(READ_FILE_CHANNEL_DEPTH);
         tokio::task::spawn_blocking(move || {
             let mut file = match std::fs::File::open(&path) {
                 Ok(file) => file,
@@ -1864,6 +1894,7 @@ impl GitTermAgent for GitTermAgentService {
                             data: buf[..n].to_vec(),
                             total_size,
                             truncated,
+                            ..Default::default()
                         };
                         if tx.blocking_send(Ok(chunk)).is_err() {
                             return; // client went away
@@ -1883,6 +1914,109 @@ impl GitTermAgent for GitTermAgentService {
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             rx,
         )))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::result_large_err)] // Preserve the RPC status through blocking admission.
+    async fn list_dir(
+        &self,
+        request: Request<ListDirRequest>,
+    ) -> Result<Response<ListDirResponse>, Status> {
+        let stage8 = has_content_capability(request.metadata());
+        if request.get_ref().workspace_uid.is_empty() {
+            if stage8 && request.get_ref().workspace_id != PICKER_WORKSPACE {
+                return Err(use_workspace_shape());
+            }
+            if Path::new(&request.get_ref().workspace_id).is_absolute() {
+                self.check_workspace_request(&request)?;
+            }
+        }
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            service
+                .list_content(request.into_inner(), stage8)
+                .map(Response::new)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("list remote directory: {error}")))?
+    }
+
+    type ReadFileStream = tokio_stream::wrappers::ReceiverStream<Result<ReadFileChunk, Status>>;
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::result_large_err)] // Preserve the RPC status through blocking admission.
+    async fn read_file(
+        &self,
+        request: Request<ReadFileRequest>,
+    ) -> Result<Response<Self::ReadFileStream>, Status> {
+        let stage8 = has_content_capability(request.metadata());
+        if request.get_ref().workspace_uid.is_empty() {
+            if stage8 {
+                return Err(use_workspace_shape());
+            }
+            if Path::new(&request.get_ref().workspace_id).is_absolute() {
+                self.check_workspace_request(&request)?;
+            }
+        }
+        let request = request.into_inner();
+        let workspace_read = !request.workspace_uid.is_empty();
+        let if_signature = request.if_signature;
+        let max_bytes = request.max_bytes;
+        let service = self.clone();
+        let opened = tokio::task::spawn_blocking(move || service.admit_content_read(&request))
+            .await
+            .map_err(|error| Status::internal(format!("admit remote file read: {error}")))??;
+        let total_size = opened.metadata.len();
+        let signature = workspace_read.then(|| content::signature(&opened));
+        let (tx, rx) = tokio::sync::mpsc::channel(READ_FILE_CHANNEL_DEPTH);
+        if signature.is_some() && signature == if_signature {
+            tx.try_send(Ok(ReadFileChunk {
+                total_size,
+                signature,
+                unchanged: true,
+                ..Default::default()
+            }))
+            .expect("new read stream has capacity");
+        } else {
+            tokio::task::spawn_blocking(move || {
+                content::stream_content(
+                    opened.file,
+                    tx,
+                    opened.path,
+                    total_size,
+                    max_bytes,
+                    signature,
+                );
+            });
+        }
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the RPC status through blocking admission.
+    async fn list_documents(
+        &self,
+        request: Request<ListDocumentsRequest>,
+    ) -> Result<Response<ListDocumentsResponse>, Status> {
+        #[cfg(target_os = "macos")]
+        {
+            let service = self.clone();
+            tokio::task::spawn_blocking(move || {
+                service
+                    .list_content_documents(&request.into_inner().workspace_uid)
+                    .map(Response::new)
+            })
+            .await
+            .map_err(|error| Status::internal(format!("list workspace documents: {error}")))?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = request;
+            Err(Status::unimplemented(
+                "workspace content requires a host catalog",
+            ))
+        }
     }
 
     #[allow(clippy::result_large_err)] // Preserve the gRPC admission status.
@@ -3428,9 +3562,20 @@ fn proto_file_status(status: super::git::GitFileStatus) -> super::protocol::v6::
     }
 }
 
+fn has_content_capability(metadata: &MetadataMap) -> bool {
+    metadata
+        .get(gitterm_core::remote::metadata::STAGE8_CAPABILITY)
+        .is_some_and(|value| value == "v1")
+}
+
+fn use_workspace_shape() -> Status {
+    Status::failed_precondition("use_workspace_shape")
+}
+
 /// Validate a ReadFile request: path must be an existing regular file whose
 /// canonical location stays under the canonical root. Returns the canonical
 /// path, the file's total size, and the effective read limit.
+#[cfg(not(target_os = "macos"))]
 #[allow(clippy::result_large_err)]
 fn validate_read_file_request(request: &ReadFileRequest) -> Result<(PathBuf, u64, u64), Status> {
     if request.workspace_id.trim().is_empty() {
@@ -3475,6 +3620,7 @@ fn validate_read_file_request(request: &ReadFileRequest) -> Result<(PathBuf, u64
     Ok((canonical, metadata.len(), read_limit))
 }
 
+#[cfg(not(target_os = "macos"))]
 #[allow(clippy::result_large_err)]
 fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status> {
     if request.workspace_id.trim().is_empty() {
@@ -3518,10 +3664,6 @@ fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status>
             continue;
         }
         let path = entry.path();
-        #[cfg(target_os = "macos")]
-        if super::stage4::connection_credentials::is_private_service_path(&path) {
-            continue;
-        }
         let file_type = entry.file_type().map_err(|err| {
             Status::internal(format!(
                 "could not inspect {}: {err}",
@@ -5068,6 +5210,7 @@ mod tests {
                 root: root.path().to_string_lossy().to_string(),
                 current_dir: root.path().to_string_lossy().to_string(),
                 show_hidden: false,
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -5110,6 +5253,7 @@ mod tests {
                 root: root.path().to_string_lossy().to_string(),
                 current_dir: root.path().to_string_lossy().to_string(),
                 show_hidden: false,
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -5142,6 +5286,7 @@ mod tests {
                 root: root.path().to_string_lossy().to_string(),
                 current_dir: outside.path().to_string_lossy().to_string(),
                 show_hidden: false,
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -5267,6 +5412,7 @@ mod tests {
                 root: root.path().to_string_lossy().to_string(),
                 path: root.path().join("hello.txt").to_string_lossy().to_string(),
                 max_bytes: 0,
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -5297,6 +5443,7 @@ mod tests {
                 root: root.path().to_string_lossy().to_string(),
                 path: root.path().join("big.txt").to_string_lossy().to_string(),
                 max_bytes: 100,
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -5328,6 +5475,7 @@ mod tests {
                 root: root.path().to_string_lossy().to_string(),
                 path: outside_file.to_string_lossy().to_string(),
                 max_bytes: 0,
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -5344,6 +5492,7 @@ mod tests {
                 root: root.path().to_string_lossy().to_string(),
                 path: root.path().to_string_lossy().to_string(),
                 max_bytes: 0,
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -6495,6 +6644,7 @@ mod tests {
                 root: outside.clone(),
                 current_dir: outside.clone(),
                 show_hidden: false,
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -6513,6 +6663,7 @@ mod tests {
                 root: outside,
                 path: folder.path().join("sample").to_string_lossy().into_owned(),
                 max_bytes: 1,
+                ..Default::default()
             }))
             .await
             .map(drop)

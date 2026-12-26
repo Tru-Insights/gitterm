@@ -464,6 +464,7 @@ fn is_stream(path: &str) -> Option<bool> {
             | "ListWorkspaces"
             | "ListWorkerSummaries"
             | "ListDir"
+            | "ListDocuments"
             | "GitStatus"
             | "GitDiff"
             | "ListSessions"

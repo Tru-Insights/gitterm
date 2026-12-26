@@ -65,6 +65,15 @@ impl AgentConfig {
     /// Read `agent_home` (the user's `~/.claude`) and `workspace_dir`.
     /// Missing or malformed files contribute nothing.
     pub fn load(agent_home: &Path, workspace_dir: &Path) -> Self {
+        Self::load_with_json(agent_home, workspace_dir, read_json)
+    }
+
+    /// Use the same sidebar inventory with a caller-provided config reader.
+    pub fn load_with_json(
+        agent_home: &Path,
+        workspace_dir: &Path,
+        read_json: impl Fn(&Path) -> Option<serde_json::Value>,
+    ) -> Self {
         let mut config = Self::default();
 
         // --- Skills ---

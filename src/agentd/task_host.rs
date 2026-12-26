@@ -1203,6 +1203,59 @@ impl AgentTaskHost {
             .await
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn content_task_checkout(
+        &self,
+        task_id: &str,
+        workspace: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+    ) -> Option<(PathBuf, PathBuf)> {
+        use gitterm_core::tasks::{ExecutorTarget, TaskWorktreeState, WorkspaceLocationIdentity};
+
+        let (directory, checkout, common) = {
+            let exec = self.executor.blocking_lock();
+            if !self.owns_tasks() {
+                return None;
+            }
+            let task = exec.host.store().as_ref()?.get(task_id)?;
+            let WorkspaceLocationIdentity::Local { directory } = &task.workspace.location else {
+                return None;
+            };
+            if task.workspace.name != workspace.name
+                || task.executor != ExecutorTarget::Local
+                || task.archived_at.is_some()
+                || task.worktree.state != TaskWorktreeState::Ready
+            {
+                return None;
+            }
+            (
+                directory.clone(),
+                task.worktree.path.clone()?,
+                task.repository.common_dir.clone(),
+            )
+        };
+        // Tasks record the owning repository directory. Verify its grant and
+        // the live Git registration outside the executor lock.
+        let directory = directory.canonicalize().ok()?;
+        if !super::server::GitTermAgentService::checkout_grants(workspace).contains(&directory) {
+            return None;
+        }
+        let checkout = checkout.canonicalize().ok()?;
+        let repository = git2::Repository::open(&checkout).ok()?;
+        if repository.workdir()?.canonicalize().ok()? != checkout {
+            return None;
+        }
+        let common = common.canonicalize().ok()?;
+        if repository.is_worktree() {
+            let main = git2::Repository::open(&common).ok()?;
+            let name = repository.path().file_name()?.to_str()?;
+            let registered = main.find_worktree(name).ok()?;
+            registered.validate().ok()?;
+            (registered.path().canonicalize().ok()? == checkout).then_some((directory, checkout))
+        } else {
+            (repository.path().canonicalize().ok()? == common).then_some((directory, checkout))
+        }
+    }
+
     pub fn owns_tasks(&self) -> bool {
         self.lock.lock().unwrap().is_some()
     }

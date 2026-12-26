@@ -55,6 +55,7 @@ service GitTermAgent {
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
+  rpc ListDocuments(ListDocumentsRequest) returns (ListDocumentsResponse);
   rpc GitStatus(GitStatusRequest) returns (GitStatusResponse);
   rpc GitDiff(GitDiffRequest) returns (GitDiffResponse);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
@@ -228,6 +229,11 @@ message ListDirRequest {
   string root = 2;
   string current_dir = 3;
   bool show_hidden = 4;
+  string workspace_uid = 5;
+  // Grant identifier in the named workspace. See the Stage 8 content contract.
+  string root_id = 6;
+  // Empty selects the root directory itself.
+  string relative_path = 7;
 }
 
 message ListDirResponse {
@@ -252,6 +258,16 @@ message ReadFileRequest {
   string path = 3;
   // Stop streaming after this many bytes; 0 means the agent default cap.
   uint64 max_bytes = 4;
+  string workspace_uid = 5;
+  string root_id = 6;
+  string relative_path = 7;
+  FileSignature if_signature = 8;
+}
+
+message FileSignature {
+  uint64 size = 1;
+  int64 mtime_seconds = 2;
+  uint32 mtime_nanoseconds = 3;
 }
 
 message ReadFileChunk {
@@ -260,6 +276,24 @@ message ReadFileChunk {
   uint64 total_size = 2;
   // True when the stream stops before total_size due to max_bytes.
   bool truncated = 3;
+  // First chunk of the workspace-scoped read, including an empty file.
+  FileSignature signature = 4;
+  // An unchanged read contains one chunk with no data.
+  bool unchanged = 5;
+}
+
+message ListDocumentsRequest {
+  string workspace_uid = 1;
+}
+
+message ListDocumentsResponse {
+  repeated ContentDocument plans = 1;
+  repeated ContentDocument docs = 2;
+}
+
+message ContentDocument {
+  string name = 1;
+  string title = 2;
 }
 
 message GitStatusRequest {

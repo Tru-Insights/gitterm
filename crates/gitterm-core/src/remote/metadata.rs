@@ -6,6 +6,7 @@ pub const WORKSPACE_CAPABILITY: &str = "gitterm-workspace-catalog";
 pub const WORKSPACE_UID_SELECTOR: &str = "gitterm-workspace-uid";
 pub const PHONE_CAPABILITIES: &str = "x-gitterm-phone-capabilities";
 pub const STAGE7_CAPABILITY: &str = "gitterm-stage7";
+pub const STAGE8_CAPABILITY: &str = "gitterm-stage8";
 pub const STAGE4_CAPABILITY: &str = "gitterm-stage4";
 pub const STORES_HEADER: &str = "gitterm-stage4-stores";
 pub const CONNECTION: &str = "gitterm-connection";
@@ -21,6 +22,7 @@ pub const FORWARD: &[&str] = &[
     WORKSPACE_CAPABILITY,
     WORKSPACE_UID_SELECTOR,
     STAGE7_CAPABILITY,
+    STAGE8_CAPABILITY,
 ];
 
 pub const STRIP: &[&str] = &[

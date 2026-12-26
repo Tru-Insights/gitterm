@@ -240,7 +240,11 @@ Stage 8 extends both RPCs:
 - `ListDirRequest` and `ReadFileRequest` gain `workspace_uid`, `root_id` and
   `relative_path`. When `workspace_uid` is set, the agent resolves the
   workspace in its catalog and the root from the workspace's **grant set**,
-  never from a caller-supplied path.
+  never from a caller-supplied path. The fixed root IDs are `workspace`,
+  `plans`, `docs` and `guidelines`. `repo:<catalog path>`,
+  `task:<task ID>` and `provider:<listed file path>` select matching
+  agent-owned entries. The relative path for a named file grant is that
+  file's listed basename.
 - The **grant set** of a workspace is: its directory, its granted repos and
   its live task checkouts (Stage 3 admission), and its document roots
   (`workspace_config::document_roots`, today's plans and docs). It also
@@ -268,7 +272,9 @@ Stage 8 extends both RPCs:
      still work).
   3. Open `P`'s parent with `O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC`.
      `O_NOFOLLOW_ANY` (in `libc` for Apple targets) fails if any component
-     is a symlink. `P` is canonical, so a symlink found there was swapped
+     is a symlink. Use `O_SEARCH` for the parent and the ancestry walk so
+     v6 reads through search-only directories continue to work. `P` is
+     canonical, so a symlink found there was swapped
      in after step 2 and the open fails. Then open the leaf with
      `openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`
      (`O_DIRECTORY` for `ListDir`).
@@ -306,8 +312,10 @@ Stage 8 extends both RPCs:
 - `ListDocuments(workspace_uid)` returns `plans::list_documents` for the
   workspace's document roots. Documents are then read with `ReadFile`.
 - The **folder picker** keeps today's shape: `ListDir` with an absolute root,
-  directories only. That is what the remote picker already sends, and
-  CATALOG-PRINCIPALS keeps it for the desktop shared bearer. It stays
+  directories only. The remote picker already sends
+  `workspace_id = workspace-picker`. On a Stage 8 request the agent
+  filters the results to directories. CATALOG-PRINCIPALS keeps it for
+  the desktop shared bearer. It stays
   available to Stage 8 callers.
 - **Legacy file reads end for Stage 8 callers.** A caller that sends
   `gitterm-stage8: v1` is refused the legacy `ReadFile` shape (absolute
@@ -1195,8 +1203,8 @@ the slower measured restart plus store-open time (§3.4).
 - `reload_skips_unchanged`: a re-open with a matching `if_signature`
   returns `unchanged` and no bytes; after a same-length write with a new
   mtime, and after a length change with the mtime kept, it streams the new
-  content. At the GPUI level, the same file open in a pop-out window and in
-  an inactive workspace reloads on re-open with no `Repo` subscription.
+  content. Slice 5 covers reopening the same file in a pop-out window
+  and an inactive workspace without a `Repo` subscription.
 - `read_stream_bounded_and_cancellable`: a 50 MB file stops at the cap with
   `truncated`; dropping the stream stops reads within one chunk.
 - `legacy_shapes_unchanged`: the existing `list_dir_*` and `read_file_*`
