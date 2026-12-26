@@ -133,6 +133,13 @@ pub(crate) trait LocalAgentLink: Send + Sync {
     ) -> Result<gitterm_browser::browser_mcp::BrowserUiResponse, String> {
         Err("Agent browser controls unavailable".into())
     }
+    fn watch_task_presence(
+        &self,
+        _scope: gitterm_core::remote::client::TaskWorkspaceScope,
+    ) -> Result<WorkerEvents, String> {
+        Err("Update the GitTerm agent for task worktree status".into())
+    }
+
     fn watch_tasks(&self) -> Result<WorkerEvents, String> {
         Err("Agent task watch unavailable".into())
     }
@@ -498,7 +505,13 @@ impl LocalAgentLink for TransportLink {
         })
     }
     fn watch_tasks(&self) -> Result<WorkerEvents, String> {
-        watch_agent_tasks(system_backend()?)
+        watch_agent_tasks(system_backend()?, None)
+    }
+    fn watch_task_presence(
+        &self,
+        scope: gitterm_core::remote::client::TaskWorkspaceScope,
+    ) -> Result<WorkerEvents, String> {
+        watch_agent_tasks(system_backend()?, Some(scope))
     }
     fn connect(&self, hello: Hello) -> Result<Connection, String> {
         connect_system(system_agent()?, hello).map_err(|e| e.to_string())
@@ -523,7 +536,13 @@ impl LocalAgentLink for PreviewTaskLink {
     }
 
     fn watch_tasks(&self) -> Result<WorkerEvents, String> {
-        watch_agent_tasks(self.backend.clone())
+        watch_agent_tasks(self.backend.clone(), None)
+    }
+    fn watch_task_presence(
+        &self,
+        scope: gitterm_core::remote::client::TaskWorkspaceScope,
+    ) -> Result<WorkerEvents, String> {
+        watch_agent_tasks(self.backend.clone(), Some(scope))
     }
 }
 
@@ -545,6 +564,7 @@ fn task_control_at(
 
 fn watch_agent_tasks(
     backend: gitterm_core::remote::client::RemoteAgentBackend,
+    presence: Option<gitterm_core::remote::client::TaskWorkspaceScope>,
 ) -> Result<WorkerEvents, String> {
     let (send, receive) = tokio::sync::mpsc::unbounded_channel();
     std::thread::Builder::new()
@@ -561,7 +581,8 @@ fn watch_agent_tasks(
                         backend.watch_tasks_with_options(
                             gitterm_core::remote::client::WatchTasksRequest {
                                 pr_deltas: true,
-                                progress: true,
+                                progress: presence.is_none(),
+                                presence,
                             },
                         ),
                     );

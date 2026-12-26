@@ -57,6 +57,90 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn archive_finished_rechecks_the_folder_at_action_time() {
+    use super::super::task_presence::tests::fixture_task;
+
+    let desktop = tempfile::tempdir().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let workspace = desktop.path().canonicalize().unwrap();
+    let restored = workspace.join("restored");
+    let missing = workspace.join("missing");
+    let document = TaskStoreDocument {
+        tasks: vec![
+            fixture_task(0, &workspace, restored.clone()),
+            fixture_task(1, &workspace, missing),
+        ],
+        ..Default::default()
+    };
+    std::fs::write(
+        workspace.join("tasks.json"),
+        serde_json::to_vec(&document).unwrap(),
+    )
+    .unwrap();
+    let service = service(&workspace, agent.path());
+    let scope = TaskWorkspaceScope {
+        dir: workspace.to_str().unwrap().into(),
+        root: workspace.to_str().unwrap().into(),
+        remote_id: None,
+    };
+    let mut watch = service
+        .watch_tasks(request(WatchTasksRequest {
+            presence: Some(scope.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let missing = tokio::time::timeout(Duration::from_secs(5), watch.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .task_presence
+        .unwrap();
+    assert!(missing.replace);
+    assert_eq!(missing.rows.len(), 2);
+    std::fs::create_dir(restored).unwrap();
+
+    let action = HostActionRequest {
+        action: Some(host_action_request::Action::ArchiveFinishedTasks(
+            ArchiveFinishedTasksAction {
+                workspace: Some(scope),
+            },
+        )),
+    };
+    assert_eq!(
+        service
+            .host_action(Request::new(action.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let receipt = service
+        .host_action(request(action))
+        .await
+        .unwrap()
+        .into_inner();
+    let result: serde_json::Value = serde_json::from_str(&receipt.result_json).unwrap();
+    assert_eq!(result["archived"], serde_json::json!(["fixture-1"]));
+    assert_eq!(result["errors"], serde_json::json!([]));
+    let owner = service.task_host().unwrap();
+    let actual = TaskStore::load_read_only(owner.task_store_path()).unwrap();
+    assert_eq!(
+        actual.get("fixture-0").unwrap().lifecycle,
+        TaskLifecycle::Completed
+    );
+    assert_eq!(
+        actual.get("fixture-1").unwrap().lifecycle,
+        TaskLifecycle::Archived
+    );
+    drop(watch);
+    owner.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn cutover_needs_both_source_locks_and_the_destination_lease() {
     let desktop = tempfile::tempdir().unwrap();

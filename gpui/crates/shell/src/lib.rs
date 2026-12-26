@@ -122,6 +122,7 @@ mod task_host;
 #[cfg(test)]
 mod task_host_tests;
 mod task_panel;
+mod task_presence;
 pub mod task_switcher;
 pub mod tasks;
 mod terminal_setup;
@@ -216,6 +217,7 @@ type RailWorktreeWatch = (
 pub struct Shell {
     chrome: chrome_cache::Chrome,
     task_directories: Rc<task_panel::DirectorySnapshot>,
+    task_presence: task_presence::Presence,
     render_dirty: bool,
     render_viewport: Option<gpui::Size<gpui::Pixels>>,
     #[cfg(feature = "stt")]
@@ -844,6 +846,7 @@ impl Shell {
         subscriptions.push(cx.observe_self(|shell, cx| {
             shell.render_dirty = true;
             shell.sync_task_directories(cx);
+            shell.sync_task_presence(cx);
             shell
                 .chrome
                 .set_task_rail_visible(shell.task_rail_visible(cx), cx);
@@ -854,6 +857,7 @@ impl Shell {
             window,
             |shell, window, cx| {
                 shell.refresh_find_access(window, cx);
+                shell.sync_task_presence(cx);
                 let offline = task_host::actions_offline(cx);
                 if shell.usage_open {
                     shell
@@ -907,6 +911,7 @@ impl Shell {
         let mut shell = Self {
             chrome,
             task_directories: Default::default(),
+            task_presence: Default::default(),
             render_dirty: true,
             render_viewport: None,
             data,
@@ -1030,7 +1035,6 @@ impl Shell {
                         if safe_mode::active(cx) {
                             return;
                         }
-                        shell.sync_task_worktree_presence(cx);
                         shell.chrome.tick(cx);
                         shell.poll_work_overview(cx);
                     })
@@ -9582,6 +9586,7 @@ impl Shell {
         #[cfg(test)]
         typing_redraw_tests::PREPARES.set(typing_redraw_tests::PREPARES.get() + 1);
         self.ensure_task_panel(window, cx);
+        self.sync_task_presence(cx);
         if self.active_workspace(cx).is_some() {
             window.set_window_title(&self.active_window_title(cx));
         }

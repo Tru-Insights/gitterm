@@ -48,7 +48,11 @@ pub mod task_host;
 mod task_executor;
 
 mod task_panel;
+#[cfg(target_os = "macos")]
+mod task_presence;
 mod task_store_handoff;
+#[cfg(target_os = "macos")]
+mod vnode_watch;
 mod worker_recovery;
 pub mod workspace_catalog;
 

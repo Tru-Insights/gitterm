@@ -320,6 +320,8 @@ pub struct AgentTaskHost {
     attention: Option<Arc<super::attention_service::AttentionHub>>,
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
     progress: Arc<progress::Inbox>,
+    #[cfg(target_os = "macos")]
+    presence: Arc<super::task_presence::Hub>,
     prs: RwLock<Arc<gitterm_core::work::pr_watch::LivePrs>>,
     pr_runtime: Mutex<Option<PrRuntime>>,
     pr_commands: tokio::sync::RwLock<()>,
@@ -678,6 +680,23 @@ impl AgentTaskHost {
             }
         }
         #[cfg(target_os = "macos")]
+        let presence = {
+            let presence = Arc::new(super::task_presence::Hub::default());
+            let store = executor
+                .host
+                .store_mut()
+                .as_mut()
+                .expect("task store loaded");
+            presence.seed(store);
+            let observed = Arc::downgrade(&presence);
+            store.add_commit_observer(move |store, tasks, _| {
+                if let Some(presence) = observed.upgrade() {
+                    presence.committed(store, tasks);
+                }
+            });
+            presence
+        };
+        #[cfg(target_os = "macos")]
         let worker_index = {
             let store = executor
                 .host
@@ -716,6 +735,7 @@ impl AgentTaskHost {
             store_revision: 0,
             subsystems: task_subsystems("", ""),
             task_progress: None,
+            task_presence: None,
         });
         for (name, error) in [
             ("task_mcp", task_bind_error.as_deref()),
@@ -769,6 +789,8 @@ impl AgentTaskHost {
             attention,
             executor: executor.clone(),
             progress,
+            #[cfg(target_os = "macos")]
+            presence,
             prs: RwLock::new(prs.clone()),
             pr_runtime: Mutex::new(None),
             pr_commands: tokio::sync::RwLock::new(()),
@@ -852,6 +874,26 @@ impl AgentTaskHost {
                                 recovery.finish_background(&executor, &receipt_root, &lock, job.await).await;
                             }
                             let result = recovery.release_folder(&executor, &receipt_root, &lock, request).await;
+                            let _ = reply.send(result);
+                            let exec = executor.lock().await;
+                            if let Some(owner) = weak.upgrade() {
+                                owner.publish(&exec);
+                            }
+                            continue;
+                        }
+                        if let Some(Action::ArchiveFinishedTasks(request)) = action.action {
+                            #[cfg(target_os = "macos")]
+                            let result = {
+                                let executor = executor.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    super::task_panel::archive_finished(&mut executor.blocking_lock(), request)
+                                }).await.map_err(|error| format!("Archive finished tasks: {error}")).and_then(|result| result)
+                            };
+                            #[cfg(not(target_os = "macos"))]
+                            let result = {
+                                let _ = request;
+                                Err("Archive Finished requires a Mac agent".into())
+                            };
                             let _ = reply.send(result);
                             let exec = executor.lock().await;
                             if let Some(owner) = weak.upgrade() {
@@ -1236,6 +1278,16 @@ impl AgentTaskHost {
         self.commands.dispatch(operation, caller).await
     }
 
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn watch_presence(
+        &self,
+        scope: super::task_presence::Scope,
+    ) -> Result<tokio_stream::wrappers::ReceiverStream<Result<WatchTasksEvent, Status>>, Status>
+    {
+        self.presence.watch(scope, self.stopped.clone())
+    }
+
     #[allow(clippy::result_large_err)]
     pub fn watch(
         &self,
@@ -1303,6 +1355,7 @@ impl AgentTaskHost {
                                 readiness
                             },
                             task_progress: initial_progress.take(),
+                            task_presence: None,
                         };
                         seen = Some(WatchTasksEvent {
                             workers: snapshot.workers.clone(),

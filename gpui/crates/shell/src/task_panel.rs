@@ -125,6 +125,24 @@ impl Location {
             dir,
         }
     }
+    pub(crate) fn presence_scope(
+        &self,
+    ) -> Option<gitterm_core::remote::client::TaskWorkspaceScope> {
+        use gitterm_core::remote::client::TaskWorkspaceScope;
+        match self {
+            Self::Local { dir, root } => Some(TaskWorkspaceScope {
+                dir: dir.to_str()?.into(),
+                root: root.to_str()?.into(),
+                remote_id: None,
+            }),
+            Self::Remote { remote_id, root } => Some(TaskWorkspaceScope {
+                dir: String::new(),
+                root: root.clone(),
+                remote_id: Some(remote_id.clone()),
+            }),
+            Self::None => None,
+        }
+    }
     fn dir(&self) -> Option<&Path> {
         match self {
             Self::Local { dir, .. } => Some(dir),
@@ -148,6 +166,8 @@ pub(crate) struct RailWorktree {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Inputs {
     pub(crate) directories: Rc<DirectorySnapshot>,
+    pub(crate) presence: Rc<std::cell::RefCell<HashSet<String>>>,
+    pub(crate) presence_error: Option<String>,
     pub workspace_name: String,
     /// Whether a workspace is active at all (Iced `active_workspace()`).
     pub has_workspace: bool,
@@ -230,7 +250,6 @@ pub(crate) struct DirectorySnapshot {
     task_paths: Vec<PathBuf>,
     extra_paths: Vec<PathBuf>,
     paths: HashMap<PathBuf, PathBuf>,
-    missing_worktrees: HashSet<String>,
 }
 impl DirectorySnapshot {
     pub(crate) fn repo_key(&self, dir: &Path) -> gitterm_core::workspace_config::RepoKey {
@@ -255,7 +274,6 @@ impl DirectorySnapshot {
             task_paths: Vec::new(),
             extra_paths: Vec::new(),
             paths,
-            missing_worktrees: HashSet::new(),
         }
     }
     fn same_dir(&self, a: &Path, b: &Path) -> bool {
@@ -263,19 +281,6 @@ impl DirectorySnapshot {
             || self.paths.get(a).map_or(a, PathBuf::as_path)
                 == self.paths.get(b).map_or(b, PathBuf::as_path)
     }
-}
-
-fn missing_task_worktrees(store: Option<&TaskStore>) -> HashSet<String> {
-    store
-        .into_iter()
-        .flat_map(|store| {
-            store
-                .tasks()
-                .iter()
-                .filter(|task| store.task_worktree_missing(&task.task_id))
-                .map(|task| task.task_id.clone())
-        })
-        .collect()
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -327,10 +332,9 @@ pub(crate) struct Rail<'a> {
     pub rows: Vec<&'a TaskRecord>,
 }
 
-pub(crate) fn rail<'a>(store: &'a TaskStore, location: &Location, filter: RailFilter) -> Rail<'a> {
-    rail_by(store, location, filter, same_dir, |task| {
-        store.task_worktree_missing(&task.task_id)
-    })
+#[cfg(test)]
+fn rail<'a>(store: &'a TaskStore, location: &Location, filter: RailFilter) -> Rail<'a> {
+    rail_by(store, location, filter, same_dir, |_| false)
 }
 fn rail_by<'a>(
     store: &'a TaskStore,
@@ -389,7 +393,8 @@ struct RailProjection {
     active: usize,
     needs_you: usize,
     failed: usize,
-    finished: usize,
+    finished: std::cell::Cell<usize>,
+    finishable: HashSet<String>,
     rows: Vec<TaskRecord>,
     unmanaged: Vec<usize>,
 }
@@ -400,13 +405,40 @@ struct CachedRail {
     directories: Rc<DirectorySnapshot>,
     worktrees: Vec<RailWorktree>,
     projection: Rc<RailProjection>,
+    presence: Rc<std::cell::RefCell<HashSet<String>>>,
 }
 impl TaskPanel {
+    pub(crate) fn apply_presence(
+        &self,
+        presence: &Rc<std::cell::RefCell<HashSet<String>>>,
+        changes: &[(String, bool)],
+    ) -> bool {
+        let cached = self.rail_cache.borrow();
+        let Some(cached) = cached
+            .as_ref()
+            .filter(|cached| Rc::ptr_eq(presence, &cached.presence))
+        else {
+            return !changes.is_empty();
+        };
+        let model = &cached.projection;
+        let finishable = &model.finishable;
+        let change: isize = changes
+            .iter()
+            .filter(|(id, _)| finishable.contains(id))
+            .map(|(_, missing)| if *missing { 1 } else { -1 })
+            .sum();
+        model
+            .finished
+            .set(model.finished.get().saturating_add_signed(change));
+        change != 0
+    }
+
     fn rail_projection(&self, store: &TaskStore, inputs: &Inputs) -> Rc<RailProjection> {
         let mut cache = self.rail_cache.borrow_mut();
         if let Some(cached) = cache.as_ref()
             && cached.revision == store.revision()
             && cached.location == inputs.location
+            && Rc::ptr_eq(&cached.presence, &inputs.presence)
             && cached.filter == self.filter
             && Rc::ptr_eq(&cached.directories, &inputs.directories)
             && cached.worktrees == inputs.worktrees
@@ -414,14 +446,23 @@ impl TaskPanel {
             return cached.projection.clone();
         }
         let same = |a: &Path, b: &Path| inputs.directories.same_dir(a, b);
-        let model = rail_by(store, &inputs.location, self.filter, same, |task| {
-            inputs.directories.missing_worktrees.contains(&task.task_id)
-        });
+        let model = rail_by(store, &inputs.location, self.filter, same, |_| true);
+        let present = inputs.presence.borrow();
+        let finished = model
+            .finished
+            .iter()
+            .filter(|task| present.contains(&task.task_id))
+            .count();
         let projection = Rc::new(RailProjection {
             active: model.active,
             needs_you: model.needs_you,
             failed: model.failed.len(),
-            finished: model.finished.len(),
+            finished: std::cell::Cell::new(finished),
+            finishable: model
+                .finished
+                .into_iter()
+                .map(|task| task.task_id.clone())
+                .collect(),
             rows: model.rows.into_iter().cloned().collect(),
             unmanaged: inputs
                 .worktrees
@@ -446,6 +487,7 @@ impl TaskPanel {
             directories: inputs.directories.clone(),
             worktrees: inputs.worktrees.clone(),
             projection: projection.clone(),
+            presence: inputs.presence.clone(),
         });
         projection
     }
@@ -1555,8 +1597,17 @@ impl TaskPanel {
             })
         };
         Ok(match write {
-            Write::ArchiveFailed => archive(rail(store, &inputs.location, self.filter).failed),
-            Write::ArchiveFinished => archive(rail(store, &inputs.location, self.filter).finished),
+            Write::ArchiveFailed | Write::ArchiveFinished => {
+                let missing = inputs.presence.borrow();
+                let model = rail_by(store, &inputs.location, self.filter, same_dir, |task| {
+                    missing.contains(&task.task_id)
+                });
+                archive(if *write == Write::ArchiveFinished {
+                    model.finished
+                } else {
+                    model.failed
+                })
+            }
             Write::Archive(task_id) => {
                 store.get(task_id).map(|_| TaskMutationAction::ArchiveTask {
                     task_id: task_id.clone(),
@@ -1784,26 +1835,54 @@ impl TaskPanel {
         }
         let mut mutations = Vec::new();
         match &write {
-            Write::ArchiveFailed | Write::ArchiveFinished => {
-                if let Some(store) = owner.read(cx).host().store().as_ref() {
-                    // Iced batches every matching task in the workspace, regardless of rail filter.
-                    for task in store
-                        .tasks()
-                        .iter()
-                        .filter(|t| in_workspace(t, &inputs.location))
-                    {
-                        let matches = if write == Write::ArchiveFailed {
-                            task.lifecycle == TaskLifecycle::Failed
-                        } else {
-                            !task.lifecycle.is_active()
-                                && task.lifecycle != TaskLifecycle::Archived
-                                && store.task_worktree_missing(&task.task_id)
-                        };
-                        if matches {
-                            mutations.push(TaskMutation::Close {
-                                task_id: task.task_id.clone(),
-                            });
+            Write::ArchiveFinished => {
+                let Some(workspace) = inputs.location.presence_scope() else {
+                    return;
+                };
+                let key = (inputs.workspace_name.clone(), "archive-finished");
+                if self.in_flight.contains(&key) {
+                    return;
+                }
+                let result =
+                    match owner.update(cx, |owner, cx| owner.archive_finished(workspace, cx)) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            self.show_notice(error, cx);
+                            return;
                         }
+                    };
+                let selected = inputs.selected.clone();
+                self.in_flight.insert(key.clone());
+                cx.spawn(async move |panel, cx| {
+                    let result = result.await;
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.in_flight.remove(&key);
+                        match result {
+                            Ok(result) => {
+                                if selected.is_some_and(|id| result.archived.contains(&id)) {
+                                    cx.emit(TaskPanelOutcome::Back);
+                                }
+                                if !result.errors.is_empty() {
+                                    panel.show_notice(result.errors.join("\n"), cx);
+                                }
+                            }
+                            Err(error) => panel.show_notice(error, cx),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+            Write::ArchiveFailed => {
+                if let Some(store) = owner.read(cx).host().store().as_ref() {
+                    for task in store.tasks().iter().filter(|task| {
+                        task.lifecycle == TaskLifecycle::Failed
+                            && in_workspace(task, &inputs.location)
+                    }) {
+                        mutations.push(TaskMutation::Close {
+                            task_id: task.task_id.clone(),
+                        });
                     }
                 }
             }
@@ -2154,6 +2233,10 @@ pub(crate) fn rail_view(
             )
         });
 
+    if let Some(error) = &inputs.presence_error {
+        content = content.child(div().text_color(muted(&p)).child(error.clone()));
+    }
+
     let new_task = {
         let (panel, inputs) = (panel.clone(), inputs.clone());
         ghost("task-new", "+ New task")
@@ -2285,10 +2368,10 @@ pub(crate) fn rail_view(
                         Write::ArchiveFailed,
                     ))
                 })
-                .when(model.finished > 0, |row| {
+                .when(model.finished.get() > 0, |row| {
                     row.child(danger_chip(
                         "task-archive-finished",
-                        format!("Archive {} finished", model.finished),
+                        format!("Archive {} finished", model.finished.get()),
                         Write::ArchiveFinished,
                     ))
                 }),
@@ -3789,18 +3872,33 @@ impl crate::Shell {
             let mut snapshot = DirectorySnapshot::resolve(revision, all);
             snapshot.task_paths = task_paths;
             snapshot.extra_paths = paths;
-            snapshot.missing_worktrees = missing_task_worktrees(store);
             self.task_directories = Rc::new(snapshot);
         }
     }
 
-    /// Worktrees can disappear without a record write. Preserve Iced's missing
-    /// worktree affordance on its tick, without filesystem reads during render.
-    pub(crate) fn sync_task_worktree_presence(&mut self, cx: &mut Context<Self>) {
-        let missing = missing_task_worktrees(host(cx).and_then(|host| host.store().as_ref()));
-        if self.task_directories.missing_worktrees != missing {
-            Rc::make_mut(&mut self.task_directories).missing_worktrees = missing;
-            self.chrome.invalidate_task_rail(cx);
+    pub(crate) fn task_location(&self, workspace: crate::WorkspaceId, cx: &App) -> Location {
+        use gitterm_core::remote::config::WorkspaceLocationConfig;
+        let saved = self
+            .owner
+            .read(cx)
+            .iced_workspace(workspace)
+            .and_then(|saved| saved.location.as_ref());
+        match (saved, self.data.terminal_cwd(workspace, cx)) {
+            (
+                Some(WorkspaceLocationConfig::RemoteAgent {
+                    remote_id, root, ..
+                }),
+                _,
+            ) => Location::Remote {
+                remote_id: remote_id.clone(),
+                root: root.clone(),
+            },
+            (Some(WorkspaceLocationConfig::Local { root }), Some(dir)) => Location::Local {
+                dir,
+                root: root.into(),
+            },
+            (_, Some(dir)) => Location::local(dir),
+            (_, None) => Location::None,
         }
     }
 
@@ -3830,29 +3928,8 @@ impl crate::Shell {
                 Some(target)
             })
             .collect();
+        let location = self.task_location(workspace, cx);
         use gitterm_core::remote::config::WorkspaceLocationConfig;
-        let saved = self
-            .owner
-            .read(cx)
-            .iced_workspace(workspace)
-            .and_then(|saved| saved.location.as_ref());
-        let location = match (saved, self.data.terminal_cwd(workspace, cx)) {
-            (
-                Some(WorkspaceLocationConfig::RemoteAgent {
-                    remote_id, root, ..
-                }),
-                _,
-            ) => Location::Remote {
-                remote_id: remote_id.clone(),
-                root: root.clone(),
-            },
-            (Some(WorkspaceLocationConfig::Local { root }), Some(dir)) => Location::Local {
-                dir,
-                root: root.into(),
-            },
-            (_, Some(dir)) => Location::local(dir),
-            (_, None) => Location::None,
-        };
         let open_chats = self
             .workspaces
             .iter()
@@ -3884,6 +3961,8 @@ impl crate::Shell {
             .collect();
         Inputs {
             directories: self.task_directories.clone(),
+            presence: self.task_presence.missing.clone(),
+            presence_error: self.task_presence.notice.clone(),
             worktrees: self
                 .rail_worktrees
                 .as_ref()

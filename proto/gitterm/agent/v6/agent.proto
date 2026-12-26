@@ -749,6 +749,7 @@ message HostActionRequest {
     IndexOlderChatsAction index_older_chats = 13;
     ReleaseWorkerFolderAction release_worker_folder = 14;
     InspectTaskWorktreeAction inspect_task_worktree = 15;
+    ArchiveFinishedTasksAction archive_finished_tasks = 16;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -766,6 +767,12 @@ message PrWatchAction { string command_json = 1; }
 message SetRoutingPinAction { string pin_json = 1; }
 message IndexOlderChatsAction {}
 message ArchiveTaskAction { string task_id = 1; }
+message ArchiveFinishedTasksAction { TaskWorkspaceScope workspace = 1; }
+message TaskWorkspaceScope {
+  string dir = 1;
+  string root = 2;
+  optional string remote_id = 3;
+}
 message CancelTaskQueueAction { string task_id = 1; }
 message PublishTaskAction {
   enum Kind {
@@ -798,6 +805,8 @@ message WatchTasksRequest {
   bool pr_deltas = 1;
   // Opt in to standalone progress events. Older clients get worker snapshots only.
   bool progress = 2;
+  // A separate visibility-scoped stream. Only returns task_presence frames.
+  TaskWorkspaceScope presence = 3;
 }
 
 message SubsystemStatus {
@@ -920,6 +929,15 @@ message WatchTasksEvent {
   repeated SubsystemStatus subsystems = 6;
   // Local owner only. First snapshot replaces rows, later updates change individual rows.
   TaskProgressUpdate task_progress = 7;
+  TaskPresenceUpdate task_presence = 8;
+}
+message TaskPresenceUpdate {
+  bool replace = 1;
+  repeated TaskPresenceRow rows = 2;
+}
+message TaskPresenceRow {
+  string task_id = 1;
+  bool missing = 2;
 }
 message TaskProgressUpdate {
   bool replace = 1;

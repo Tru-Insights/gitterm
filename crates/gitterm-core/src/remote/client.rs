@@ -147,13 +147,13 @@ impl From<super::config::RemoteAgentConfig> for RemoteAgentClientConfig {
 /// P3 task API DTOs. JSON responses retain the task MCP result shape.
 /// These contracts are available before the agent advertises `task_host`.
 pub use super::protocol::v6::{
-    host_action_request::Action as HostAction, publish_task_action, ArchiveTaskAction,
-    CancelTaskQueueAction, CleanupTaskWorktreeAction, CloseWorkerAction, DismissDelegationAction,
-    HostActionRequest, HostActionResponse, IndexOlderChatsAction, LaunchFromUiAction,
-    PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction, ResumeTaskWorkerAction,
-    SendDelegationAction, SetRoutingPinAction, StopTaskAction, TaskControlRequest,
-    TaskControlResponse, TaskProgressRow, TaskProgressUpdate, TaskWorkerRow, WatchTasksEvent,
-    WatchTasksRequest,
+    host_action_request::Action as HostAction, publish_task_action, ArchiveFinishedTasksAction,
+    ArchiveTaskAction, CancelTaskQueueAction, CleanupTaskWorktreeAction, CloseWorkerAction,
+    DismissDelegationAction, HostActionRequest, HostActionResponse, IndexOlderChatsAction,
+    LaunchFromUiAction, PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction,
+    ResumeTaskWorkerAction, SendDelegationAction, SetRoutingPinAction, StopTaskAction,
+    TaskControlRequest, TaskControlResponse, TaskPresenceUpdate, TaskProgressRow,
+    TaskProgressUpdate, TaskWorkerRow, TaskWorkspaceScope, WatchTasksEvent, WatchTasksRequest,
 };
 
 pub const CHAT_FACTS_CAPABILITY: &str = "chat_facts_v1";

@@ -2414,6 +2414,14 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   changes arrive by event rather than by the next due scan. Cached rows may
   be stale during agent loss. Keep grouping, truncation, exclusions, plain
   folders, manual refresh and the existing remote Work policy.
+  The existing macOS agent soft limit is 4,096 descriptors. Watching only
+  the 201 top-level roots plus up to 2,000 files and 1,000 Tasks parents
+  would use 3,201 vnode descriptors. Direct-child kqueue events also
+  require one watch per visited document subdirectory. The walk can visit
+  up to 20,000 entries, so that workload can exceed the installed limit.
+  A proposed shared cap of 2,048 Work vnode descriptors leaves roughly
+  1,000 for ordinary agent activity at 1,000 Tasks parents. Over-cap
+  behavior needs a decision before Work can switch to the new feed.
 - **Regression.** `work_documents_visible_owner_only` exercises open,
   refresh, create, delete and linked worktrees at scale, closes the only
   visible Work rail, then stops the agent and advances past 60 s. Assert
@@ -2810,6 +2818,10 @@ changes.
     first one's environment. Discovery runs one folder probe at a time, so a
     folder that never answers holds up later repo joins until the agent
     restarts. It never holds up a save.
+14. **Task worktree badges follow watched parent directories.** Folder
+    changes that leave an external symlink entry unchanged can leave its
+    badge stale until the next show or an affected task write. Archive
+    Finished checks the current target directory when clicked.
 
 Kept as v6: status reducer constants; no git file watchers; Find coverage
 (Claude, Codex, Pi), order and matching; the watcher floor and 60 s safety

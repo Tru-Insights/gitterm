@@ -724,6 +724,56 @@ mod tests {
     }
 
     #[test]
+    fn find_equal_mtime_walk_order_publishes_and_counts_each_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let folder = home.join(".claude/projects/fixture");
+        std::fs::create_dir_all(&folder).unwrap();
+        for id in ["first", "second"] {
+            let path = folder.join(format!("{id}.jsonl"));
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "type": "user", "cwd": home,
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "message": {"role": "user", "content": id}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345))
+                .unwrap();
+        }
+        let owner = SharedLocalIndex::new(home.into());
+        let walk = |reverse| {
+            owner
+                .refresh_impl(
+                    false,
+                    std::time::Instant::now(),
+                    std::time::SystemTime::now(),
+                    |index, home, prior| index.test_ordered_walk(home, prior, reverse),
+                )
+                .unwrap()
+        };
+        let first = walk(false);
+        assert_eq!(first.entries[0].mtime, first.entries[1].mtime);
+        assert_eq!(&first.entries[0].id, "first");
+        assert_eq!(owner.counts().rows_materialized, 2);
+        let second = walk(true);
+        assert_eq!(&second.entries[0].id, "second");
+        assert_eq!(second.generation, first.generation + 1);
+        assert!(!Arc::ptr_eq(&first.entries, &second.entries));
+        assert_eq!(owner.counts().rows_materialized, 2);
+        assert_eq!(owner.counts().transcripts_parsed, 0);
+        assert!(Arc::ptr_eq(&second.entries, &walk(true).entries));
+        assert_eq!(owner.counts().rows_materialized, 0);
+    }
+
+    #[test]
     fn failed_queued_pass_returns_error_to_all_seventy_waiters_without_rewalking() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".claude")).unwrap();

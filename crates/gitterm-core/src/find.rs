@@ -1115,9 +1115,13 @@ pub mod index {
             home: &Path,
             prior: Option<&IndexSnapshot>,
         ) -> Result<Option<Vec<ChatIndexEntry>>, String> {
-            self.try_refresh_with(home, prior, crate::file_read_cache::stamp, |path| {
-                std::fs::File::open(path).map(drop)
-            })
+            self.try_refresh_with(
+                home,
+                prior,
+                crate::file_read_cache::stamp,
+                |path| std::fs::File::open(path).map(drop),
+                |_| {},
+            )
         }
         fn try_refresh_with(
             &mut self,
@@ -1125,6 +1129,7 @@ pub mod index {
             prior: Option<&IndexSnapshot>,
             mut stamp: impl FnMut(&Path) -> std::io::Result<Option<crate::file_read_cache::Stamp>>,
             mut open: impl FnMut(&Path) -> std::io::Result<()>,
+            order: impl FnOnce(&mut [(PathBuf, ChatBackend)]),
         ) -> Result<Option<Vec<ChatIndexEntry>>, String> {
             let mut sources = Vec::new();
             let mut fallback = false;
@@ -1134,6 +1139,7 @@ pub mod index {
                 collect_sources(&root, depth, &mut paths, &leaf, &mut fallback)?;
                 sources.extend(paths.into_iter().map(|path| (path, backend)));
             }
+            order(&mut sources);
             if self.home.as_deref() != Some(home) {
                 self.clear();
                 self.home = Some(home.to_owned());
@@ -1308,13 +1314,14 @@ pub mod index {
                     return Ok(None);
                 }
             }
-            self.counts.rows_materialized = entries.len();
+            let count = &mut self.counts.rows_materialized;
             self.counts.full_sorts += 1;
             let mut entries: Vec<_> = entries
                 .into_iter()
                 .map(|(entry, _)| {
                     let cwd = &self.cwds[&entry.cwd];
                     let mut row = entry.clone();
+                    *count += 1;
                     row.dead_cwd = !cwd.exists;
                     row.repo_root = cwd.repo_root().cloned();
                     row.is_worktree = cwd.is_worktree();
@@ -1323,6 +1330,27 @@ pub mod index {
                 .collect();
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.mtime));
             Ok(Some(entries))
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_ordered_walk(
+            &mut self,
+            home: &Path,
+            prior: Option<&IndexSnapshot>,
+            reverse: bool,
+        ) -> Result<Option<Vec<ChatIndexEntry>>, String> {
+            self.try_refresh_with(
+                home,
+                prior,
+                crate::file_read_cache::stamp,
+                |path| std::fs::File::open(path).map(drop),
+                |sources| {
+                    sources.sort_by(|a, b| a.0.cmp(&b.0));
+                    if reverse {
+                        sources.reverse();
+                    }
+                },
+            )
         }
 
         pub(super) fn mark_published(&mut self, snapshot: &IndexSnapshot) {
@@ -1387,6 +1415,7 @@ pub mod index {
                                 std::fs::File::open(input).map(drop)
                             }
                         },
+                        |_| {},
                     )
                     .unwrap()
                     .unwrap();

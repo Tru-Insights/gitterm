@@ -80,11 +80,11 @@ fn task_panel_form_creates_through_the_agent(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn task_panel_bulk_archive_sends_each_matching_task_to_the_agent(cx: &mut TestAppContext) {
-    if child("task_panel_bulk_archive_sends_each_matching_task_to_the_agent") {
+fn task_panel_archive_finished_sends_one_owner_request(cx: &mut TestAppContext) {
+    if child("task_panel_archive_finished_sends_one_owner_request") {
         return;
     }
-    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let _app = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();
     let (fixture, git) = fixture();
     let task = |id, lifecycle, worktree: &Path| {
@@ -128,9 +128,9 @@ fn task_panel_bulk_archive_sends_each_matching_task_to_the_agent(cx: &mut TestAp
         let actions = fake.actions.lock().unwrap();
         let mut ids: Vec<_> = actions
             .iter()
-            .map(|action| match action {
-                MirrorAction::ArchiveTask(request) => request.task_id.clone(),
-                _ => panic!("expected an archive command"),
+            .filter_map(|action| match action {
+                MirrorAction::ArchiveTask(request) => Some(request.task_id.clone()),
+                _ => None,
             })
             .collect();
         ids.sort();
@@ -141,11 +141,24 @@ fn task_panel_bulk_archive_sends_each_matching_task_to_the_agent(cx: &mut TestAp
     });
     mirror_wait(cx, |_| archive_ids().len() == 2);
     assert_eq!(archive_ids(), ["failed-a", "failed-b"]);
+    *fake.action_reply.lock().unwrap() = Some(json!({
+        "archived": ["missing"],
+        "errors": [],
+    }));
     panel.update(cx, |panel, cx| {
         panel.write(PanelWrite::ArchiveFinished, &inputs, cx)
     });
-    mirror_wait(cx, |_| archive_ids().len() == 3);
-    assert_eq!(archive_ids(), ["failed-a", "failed-b", "missing"]);
+    mirror_wait(cx, |_| fake.actions.lock().unwrap().len() == 3);
+    assert_eq!(archive_ids(), ["failed-a", "failed-b"]);
+    let actions = fake.actions.lock().unwrap();
+    let MirrorAction::ArchiveFinishedTasks(request) = &actions[2] else {
+        panic!("expected one workspace archive request");
+    };
+    let scope = request.workspace.as_ref().unwrap();
+    assert_eq!(scope.dir, git.repo.to_str().unwrap());
+    assert_eq!(scope.root, scope.dir);
+    assert!(scope.remote_id.is_none());
+    drop(actions);
     assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
     host.update(cx, |host, cx| host.quit(cx));
 }

@@ -4936,8 +4936,9 @@ mod tests {
         let options = WatchTasksRequest {
             pr_deltas: true,
             progress: true,
+            presence: None,
         };
-        let mut watch = owner.watch(options, phone.clone(), None);
+        let mut watch = owner.watch(options.clone(), phone.clone(), None);
         let initial = watch.next().await.unwrap().unwrap();
         assert!(initial.task_progress.unwrap().rows.is_empty());
         let bytes = std::fs::read(&path).unwrap();
@@ -5137,6 +5138,7 @@ mod tests {
             WatchTasksRequest {
                 pr_deltas: true,
                 progress: true,
+                presence: None,
             },
             phone,
             None,

@@ -46,14 +46,21 @@ fn stage4_proto_additive() {
         let mut current = current.clone();
         let added_fields: &[(i32, &str)] = match message.name() {
             "HandshakeResponse" => &[(10, "subsystems")],
-            "WatchTasksRequest" => &[(1, "pr_deltas"), (2, "progress")],
-            "WatchTasksEvent" => &[(6, "subsystems"), (7, "task_progress")],
+            "WatchTasksRequest" => &[(1, "pr_deltas"), (2, "progress"), (3, "presence")],
+            "WatchTasksEvent" => &[
+                (6, "subsystems"),
+                (7, "task_progress"),
+                (8, "task_presence"),
+            ],
             "StartSessionRequest" => &[(10, "local_browser")],
             "TerminalOutput" => &[(4, "run_url")],
             "TaskHostEvent" => &[(10, "task_host_error_changed")],
             "ReplayDone" => &[(2, "link_generation")],
             "ClaudeChatServerMessage" => &[(5, "followed_checkout")],
-            "HostActionRequest" => &[(15, "inspect_task_worktree")],
+            "HostActionRequest" => &[
+                (15, "inspect_task_worktree"),
+                (16, "archive_finished_tasks"),
+            ],
             _ => &[],
         };
         current

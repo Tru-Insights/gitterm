@@ -1229,8 +1229,24 @@ impl GitTermAgent for GitTermAgentService {
                 "WatchTasks requires local owner token",
             ));
         }
+        let options = request.into_inner();
+        if let Some(scope) = options.presence {
+            #[cfg(target_os = "macos")]
+            {
+                let scope = super::task_presence::Scope::from_wire(scope)
+                    .map_err(Status::invalid_argument)?;
+                return host.watch_presence(scope).map(Response::new);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = scope;
+                return Err(Status::unimplemented(
+                    "Worktree presence requires a Mac agent",
+                ));
+            }
+        }
         Ok(Response::new(host.watch(
-            request.into_inner(),
+            options,
             self.phone_readiness(),
             self.ranking_readiness(),
         )))
