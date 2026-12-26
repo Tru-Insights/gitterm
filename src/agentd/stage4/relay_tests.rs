@@ -778,13 +778,12 @@ async fn relay_owner_only() {
     assert_eq!(denied.code(), Code::Unauthenticated);
     let bound = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let public = bound.local_addr().unwrap();
-    drop(bound);
     let bearer_server = tokio::spawn(async move {
-        crate::agentd::server::serve_address(
+        crate::agentd::server::serve_bound(
             GitTermAgentService::new("Shared fixture".into()),
             Arc::new(REMOTE_TOKEN.into()),
             Arc::new(LOCAL_TOKEN.into()),
-            public,
+            bound,
         )
         .await
         .unwrap()
@@ -1889,7 +1888,7 @@ async fn relayed_stream_count_within_cap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_summary_watch_two_agents_and_access_table() {
     use crate::agentd::{
-        server::serve_address,
+        server::serve_bound,
         workspace_catalog::{initialize, Activation},
     };
     use gitterm_core::tasks::{
@@ -1992,15 +1991,13 @@ async fn worker_summary_watch_two_agents_and_access_table() {
         .with_stage4_fixture(fixture.services.clone(), Some(catalog))
         .with_find_fixture(&task_source, &root, home);
     let owner = service.task_host().unwrap();
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let upstream = tokio::spawn(serve_address(
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(serve_bound(
         service.clone(),
         Arc::new(REMOTE_TOKEN.into()),
         Arc::new("fixture-upstream-owner".into()),
-        addr,
+        listener,
     ));
     let local = Local::new(addr).await;
     let serving = local.serve().await;
