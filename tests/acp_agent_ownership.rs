@@ -23,7 +23,9 @@ use tonic::{client::Grpc, codec::ProstCodec, transport::Channel, Request, Stream
 const WORKSPACE: &str = "10000000-0000-4000-8000-000000000001";
 const SESSION: &str = "10000000-0000-4000-8000-000000000002";
 const PROVIDER_ID: &str = "fixture-acp-session";
-const TIMEOUT: Duration = Duration::from_secs(10);
+// Bounds waits for things that must happen, so a busy machine only makes
+// these tests slower.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn authenticate<T>(body: T, token: &str) -> Request<T> {
     let mut request = Request::new(body);

@@ -858,6 +858,7 @@ async fn repo_feed_principals_and_checkout_scope() {
 }
 
 #[tokio::test]
+#[allow(clippy::needless_update)] // One macro fills requests with and without other fields.
 async fn repo_feed_saved_external_tab_is_local_owner_only() {
     use super::super::{
         device_identity::{DesktopIdentity, MemoryBinding, OwnerProof},
