@@ -180,16 +180,22 @@ impl Shell {
         if cwd_dirty {
             self.schedule_cwd_save(cx);
         }
-        let chat = match &pane.read(cx).content {
+        let exited = pane.update(cx, |pane, _| std::mem::take(&mut pane.exit_pending));
+        #[cfg(test)]
+        let reason = match &pane.read(cx).content {
             crate::pane::PaneContent::PreviewChat(view) => Some(view.clone()),
             _ => None,
-        };
-        let reason = chat
-            .and_then(|view| view.update(cx, |chat, _| chat.notification_attention.wake.take()))
-            .or_else(|| {
-                pane.update(cx, |pane, _| std::mem::take(&mut pane.exit_pending))
-                    .then_some(park::WakeReason::Finished)
-            });
+        }
+        .and_then(|view| view.update(cx, |chat, _| chat.notification_attention.wake.take()))
+        .or_else(|| exited.then_some(park::WakeReason::Finished));
+        #[cfg(not(test))]
+        let reason = exited.then_some(park::WakeReason::Finished);
+        if cx
+            .try_global::<crate::workspace_config::LiveWorkspaces>()
+            .is_some()
+        {
+            return;
+        }
         let Some(reason) = reason else {
             return;
         };
@@ -199,84 +205,6 @@ impl Shell {
         });
         if let Some(state) = parked {
             let target = state.park_target(cx);
-            let workspace = state.workspace.id;
-            if let Some(store) = cx
-                .try_global::<crate::workspace_config::LiveWorkspaces>()
-                .map(|live| live.0.clone())
-                .filter(|store| store.uses_agent_catalog())
-                && let Some(saved) = self.owner.read(cx).iced_workspace(workspace)
-                && crate::workspace_config::workspace_remote_id(saved).is_none()
-            {
-                let main_session = pane
-                    .read(cx)
-                    .task_session(cx)
-                    .map(|session| session.session_uid);
-                let bottom_catalog_tab = pane
-                    .read(cx)
-                    .bottom_extra
-                    .as_ref()
-                    .and_then(|extra| extra.get(gitterm_core::remote::catalog::CATALOG_TAB_ID))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-                let Some((workspace_uid, park_id, session_uid)) = saved
-                    .workspace_uid
-                    .clone()
-                    .zip(
-                        saved
-                            .extra
-                            .get("running_park_id")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned),
-                    )
-                    .zip(bottom_catalog_tab.or(main_session))
-                    .map(|((workspace_uid, park_id), session_uid)| {
-                        (workspace_uid, park_id, session_uid)
-                    })
-                else {
-                    return;
-                };
-                let effect = self.park_projection(cx).reduce(Intent::Return {
-                    uid: target.uid,
-                    woke: Some(reason),
-                });
-                let command =
-                    store.catalog_action(gitterm_core::remote::catalog::Mutation::WakePark {
-                        workspace_uid: workspace_uid.clone(),
-                        park_id,
-                        session_uid,
-                        reason,
-                    });
-                let root = store.root().to_path_buf();
-                cx.spawn_in(window, async move |shell, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { command.wait_ordered() })
-                        .await;
-                    _ = shell.update_in(cx, |shell, window, cx| match result {
-                        Ok((order, (_, file))) => {
-                            let woke = file.workspaces.iter().any(|row| {
-                                row.workspace_uid.as_ref() == Some(&workspace_uid)
-                                    && row.active
-                                    && row.extra.contains_key("park_wake_reason")
-                            });
-                            if woke {
-                                shell.owner.update(cx, |owner, cx| {
-                                    owner.apply_desktop_ack(&root, (order, file), cx);
-                                });
-                                shell.apply_park_to(effect, Some(workspace), window, cx);
-                                shell.select_bar_workspace(cx);
-                                shell.sync_git_visibility(false, cx);
-                                cx.notify();
-                            }
-                        }
-                        Err(error) => {
-                            shell.bar_error(format!("Wake parked workspace: {error}"), cx)
-                        }
-                    });
-                })
-                .detach();
-                return;
-            }
             self.park_intent(
                 Some(&target),
                 Intent::Return {
@@ -537,6 +465,7 @@ impl Shell {
                     });
                 }
                 // Only events arriving after this park may wake this incarnation.
+                #[cfg(test)]
                 for pane in state.panes.values() {
                     if let crate::pane::PaneContent::PreviewChat(view) = &pane.read(cx).content {
                         view.clone()
@@ -567,13 +496,6 @@ impl Shell {
                         && let Some(reason) = woke
                     {
                         notifications.woke.insert(uid, reason);
-                        if reason != park::WakeReason::NeedsYou && notifications.enabled {
-                            notifications.parked_scripts.push(
-                                gitterm_core::attention_notifications::needs_you_notification_script(
-                                    &state.workspace.name, &format!("Back from parked: {}", reason.label())
-                                )
-                            );
-                        }
                     }
                 });
                 if activate {

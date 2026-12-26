@@ -46,6 +46,7 @@ pub struct Input {
     /// Core status::GitStatusState::branch_name, or the task branch.
     pub branch: String,
     pub pulse_bright: bool,
+    pub attention_status: Option<String>,
     pub mic: Option<News>,
     pub worktree_follow: Option<WorktreeFollow>,
 }
@@ -75,6 +76,7 @@ impl WorktreeFollow {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn attention(
     task: Option<&gitterm_core::tasks::TaskAttention>,
     workers: &[gitterm_core::tasks::Delegation],
@@ -288,6 +290,14 @@ pub fn render(input: &Input, c: Colors, emit: Handler<Outcome>) -> gpui::Statefu
                     .child(title),
             ),
     );
+    if let Some(status) = &input.attention_status {
+        stamp = stamp.child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(c.muted))
+                .child(format!("Attention: {status}")),
+        );
+    }
     if input.task.is_some() {
         stamp = stamp.child(
             control(
@@ -540,6 +550,7 @@ mod tests {
             task: None,
             branch: "v6".into(),
             pulse_bright: false,
+            attention_status: None,
             mic: None,
             worktree_follow: None,
         }

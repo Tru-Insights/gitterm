@@ -302,3 +302,127 @@ fn color_name(color: WorkspaceColor) -> &'static str {
         WorkspaceColor::Teal => "Teal",
     }
 }
+
+/// The Live desktop's notification preference is saved on its own host.
+pub(crate) fn open_notifications(
+    owner: gpui::Entity<crate::owner::WorkspaceOwner>,
+    cx: &mut gpui::App,
+) {
+    use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, size};
+
+    if owner.read(cx).notifications.is_none() {
+        return;
+    }
+    if let Err(error) = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(440.), px(210.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Notifications".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |window, cx| {
+            cx.new(|cx| {
+                let permission = cx.subscribe(
+                    &owner,
+                    |_, _, _: &crate::notifications::NotificationPermissionChanged, cx| cx.notify(),
+                );
+                let activation = cx.observe_window_activation(
+                    window,
+                    |settings: &mut NotificationSettings, window, cx| {
+                        if window.is_window_active() {
+                            settings.owner.update(cx, |owner, cx| {
+                                owner.refresh_notification_authorization(false, cx)
+                            });
+                        }
+                    },
+                );
+                owner.update(cx, |owner, cx| {
+                    owner.refresh_notification_authorization(false, cx)
+                });
+                NotificationSettings {
+                    owner,
+                    save: None,
+                    error: None,
+                    _observations: [permission, activation],
+                }
+            })
+        },
+    ) {
+        eprintln!("Open notifications settings: {error}");
+    }
+}
+
+struct NotificationSettings {
+    owner: gpui::Entity<crate::owner::WorkspaceOwner>,
+    save: Option<gpui::Task<()>>,
+    error: Option<String>,
+    _observations: [gpui::Subscription; 2],
+}
+
+impl NotificationSettings {
+    fn toggle(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.save.is_some() {
+            return;
+        }
+        let enabled = !self.owner.read(cx).notifications.as_ref().unwrap().enabled;
+        let Some(save) = crate::stage4_live::save_settings(cx, move |settings| {
+            settings.notifications.needs_you = enabled
+        }) else {
+            return;
+        };
+        self.error = None;
+        let saved = cx.background_executor().spawn(async move { save() });
+        self.save = Some(cx.spawn(async move |settings, cx| {
+            let result = saved.await;
+            _ = settings.update(cx, |settings, cx| {
+                settings.save = None;
+                match result {
+                    Ok(()) => settings
+                        .owner
+                        .update(cx, |owner, cx| owner.set_notifications_enabled(enabled, cx)),
+                    Err(error) => settings.error = Some(format!("Save notifications: {error}")),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+}
+
+impl gpui::Render for NotificationSettings {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui_component::{Disableable, button::Button};
+
+        let owner = self.owner.read(cx);
+        let enabled = owner
+            .notifications
+            .as_ref()
+            .is_some_and(|state| state.enabled);
+        let hint = owner.notification_permission_hint();
+        let online = owner.notification_settings_online();
+        let palette = crate::theme::Palette::current(cx);
+        div().size_full().p(px(20.)).flex().flex_col().gap(px(12.))
+            .bg(gpui::rgb(palette.base)).text_color(gpui::rgb(palette.text))
+            .child(div().flex().items_center().justify_between()
+                .child("Needs-you notifications")
+                .child(Button::new("needs-you").outline().label(if enabled { "Turn off" } else { "Turn on" })
+                    .disabled(self.save.is_some() || !online)
+                    .on_click(cx.listener(|settings, _, _, cx| settings.toggle(cx)))))
+            .when_some(hint, |view, (message, denied)| view.child(message).when(denied, |view| {
+                view.child(Button::new("notification-system-settings").outline().label("Open System Settings")
+                    .on_click(|_, _, cx| cx.open_url("x-apple.systempreferences:com.apple.Notifications-Settings.extension")))
+            }))
+            .when(!online, |view| view.child("This Mac’s agent is unavailable"))
+            .when_some(self.error.clone(), |view, error| view.child(error))
+    }
+}

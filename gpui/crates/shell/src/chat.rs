@@ -6,7 +6,9 @@ pub(crate) mod agent_fixture;
 #[cfg(test)]
 mod auth;
 mod background;
-pub(crate) use acp::{host_attention as acp_host_attention, live_acp_catalog};
+#[cfg(test)]
+pub(crate) use acp::host_attention as acp_host_attention;
+pub(crate) use acp::live_acp_catalog;
 mod checkout;
 mod controls;
 mod external;
@@ -519,6 +521,7 @@ pub(crate) struct ChatPane {
     /// Runtime UI tab ownership survives provider/chat identity resets.
     tab_context: Option<(crate::WorkspaceId, crate::data::SessionId)>,
     checkout_context: Option<gitterm_core::chat::types::CheckoutContext>,
+    #[cfg(test)]
     pub(crate) notification_attention: crate::notifications::ChatAttention,
     deferred_live: Option<DeferredLive>,
     remote: Option<remote::Binding>,
@@ -546,6 +549,7 @@ pub(crate) struct ChatPane {
     _history_load: Option<gpui::Task<()>>,
     saved: SavedChat,
     acp_visible: tokio::sync::watch::Sender<bool>,
+    #[cfg(test)]
     acp_attention_owner: Option<gpui::EntityId>,
     acp_read_only: Option<String>,
     view: Entity<ChatView>,
@@ -768,6 +772,7 @@ impl ChatPane {
             #[cfg(unix)]
             preview_start: None,
             durable_open_save: None,
+            #[cfg(test)]
             notification_attention: Default::default(),
             guidelines_status: None,
             live_claim: None,
@@ -783,6 +788,7 @@ impl ChatPane {
             _history_load: None,
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
+            #[cfg(test)]
             acp_attention_owner: None,
             acp_read_only: None,
             view,
@@ -1076,6 +1082,7 @@ impl ChatPane {
         let sending = matches!(&intent, ChatIntent::Send { .. });
         let (receipt, update) = self.controller.dispatch_from(intent, source);
         if sending && receipt.state == gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted {
+            #[cfg(test)]
             self.notification_attention.working();
         }
         self.pending.push(update);
@@ -1172,6 +1179,7 @@ impl ChatPane {
             #[cfg(unix)]
             preview_start: None,
             durable_open_save: None,
+            #[cfg(test)]
             notification_attention: Default::default(),
             guidelines_status: None,
             live_claim: None,
@@ -1187,6 +1195,7 @@ impl ChatPane {
             _history_load: None,
             saved,
             acp_visible: tokio::sync::watch::channel(false).0,
+            #[cfg(test)]
             acp_attention_owner: None,
             acp_read_only: None,
             view,
@@ -1375,6 +1384,7 @@ impl ChatPane {
             .update(cx, |view, cx| view.note_warning(notice, cx));
     }
     pub(crate) fn is_working(&self) -> bool {
+        #[cfg(test)]
         if !*self.acp_visible.borrow()
             && let Some(busy) = self.notification_attention.acp_busy()
         {
@@ -1507,12 +1517,14 @@ impl ChatPane {
         self._history_load = None;
         self.history_loading = false;
         self.live_claim = None;
+        #[cfg(test)]
         self.unregister_acp_attention(cx);
         self.controller.ready = false;
         self.shutdown_runtime(cx);
         true
     }
     pub(crate) fn quit_runtime(&mut self, cx: &gpui::App) {
+        #[cfg(test)]
         self.unregister_acp_attention(cx);
         #[cfg(unix)]
         {
@@ -1752,6 +1764,7 @@ impl ChatPane {
         ) {
             crate::task_host::revoke_caller(&self.controller.target.session_uid, cx);
         }
+        #[cfg(test)]
         let attention_event = match &event {
             RuntimeEvent::Harness(
                 event @ (HarnessEvent::RuntimeRequest { .. }
@@ -1797,6 +1810,7 @@ impl ChatPane {
                 self.remember_choice(change, cx);
             }
             self.queue_runtime_update(update);
+            #[cfg(test)]
             if let Some(event) = &attention_event {
                 self.notification_attention.event(
                     event,

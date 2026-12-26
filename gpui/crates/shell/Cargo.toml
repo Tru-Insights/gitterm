@@ -33,9 +33,11 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 block2 = "0.6.2"
+dispatch2 = "0.3"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
+objc2-user-notifications = "0.3.2"
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKSnapshotConfiguration", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKFrameInfo", "WKScriptMessage", "WKScriptMessageHandler", "WKUserContentController", "WKUserScript"] }
 raw-window-handle = "0.6"
 # Stage 4 desktop device secret in the login Keychain (also in the agent).

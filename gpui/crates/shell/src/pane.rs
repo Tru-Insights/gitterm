@@ -122,6 +122,7 @@ impl Pane {
         }
         cx.notify();
     }
+    #[cfg(test)]
     pub(crate) fn terminal_attention_reason(
         &self,
     ) -> Option<gitterm_core::attention::AttentionReason> {

@@ -7,10 +7,12 @@
 //! Apply snapshots, deltas and removals with `Rows::apply`, then use `Rows::get`
 //! or `Rows::iter` to read the current host rows, including the last rows while
 //! disconnected. Only the session IDs returned by `apply` changed.
+//! `Watch::set_front` and `Watch::set_notify` report this desktop's focus and
+//! mute. `Watch::ack` acknowledges a notice after the platform accepted it.
 
 use std::{collections::HashMap, time::Duration};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{transport::Channel, Code, Request, Status};
 
 use super::{
@@ -24,6 +26,7 @@ pub struct Host {
     viewer_id: String,
 }
 
+#[allow(clippy::result_large_err)] // Preserve the generated gRPC status across transport calls.
 impl Host {
     pub fn new(backend: RemoteAgentBackend, device_id: &str, host_id: &str) -> Self {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
@@ -46,19 +49,42 @@ impl Host {
         notify: bool,
     ) -> (Watch, mpsc::Receiver<Update>) {
         let (tx, rx) = mpsc::channel(32);
-        let worker = executor.spawn(self.run(notify, tx)).abort_handle();
-        (Watch { worker }, rx)
+        let (view, current) = watch::channel(View {
+            notify,
+            front: Front::default(),
+        });
+        let (ack, acknowledgements) = mpsc::unbounded_channel();
+        let worker = executor
+            .spawn(self.run(tx, current, acknowledgements))
+            .abort_handle();
+        (Watch { worker, view, ack }, rx)
     }
 
-    async fn run(self, notify: bool, tx: mpsc::Sender<Update>) {
+    async fn run(
+        self,
+        tx: mpsc::Sender<Update>,
+        mut view: watch::Receiver<View>,
+        mut acknowledgements: mpsc::UnboundedReceiver<String>,
+    ) {
         let mut cursor = None;
         let mut previous_error = None;
         let minimum = Duration::from_secs(1);
         let mut retry = minimum;
+        let mut pending_ack = None;
         loop {
-            let error = self
-                .serve(notify, &mut cursor, &tx, &mut previous_error, &mut retry)
+            let result = self
+                .serve(
+                    &mut cursor,
+                    &tx,
+                    &mut view,
+                    (&mut acknowledgements, &mut pending_ack),
+                    &mut previous_error,
+                )
                 .await;
+            let error = result.unwrap_err();
+            if previous_error.is_none() {
+                retry = minimum;
+            }
             let terminal = stops_reconnecting(&error);
             let detail = match error.code() {
                 Code::Unimplemented => "Update agent".into(),
@@ -83,48 +109,188 @@ impl Host {
 
     async fn serve(
         &self,
-        notify: bool,
         cursor: &mut Option<pb::AttentionCursor>,
         tx: &mpsc::Sender<Update>,
+        view: &mut watch::Receiver<View>,
+        (acks, pending_ack): (&mut mpsc::UnboundedReceiver<String>, &mut Option<String>),
         previous_error: &mut Option<String>,
-        retry: &mut Duration,
-    ) -> Status {
-        let result: Result<(), Status> = async {
-            let mut request = Request::new(pb::AttentionWatchRequest {
-                viewer_id: self.viewer_id.clone(),
-                notify,
-                from: cursor.clone(),
-            });
-            self.backend
-                .authorize_stage7(&mut request)
-                .map_err(unavailable)?;
-            let channel: Channel = self
-                .backend
-                .stream_channel(None)
-                .await
-                .map_err(unavailable)?;
-            let mut stream = AttentionClient::new(channel)
-                .watch(request)
-                .await?
-                .into_inner();
-            while let Some(frame) = stream.message().await? {
+    ) -> Result<(), Status> {
+        let notify = view.borrow().notify;
+        let request = self.request(pb::AttentionWatchRequest {
+            viewer_id: self.viewer_id.clone(),
+            notify,
+            from: cursor.clone(),
+        })?;
+        let channel: Channel = self
+            .backend
+            .stream_channel(None)
+            .await
+            .map_err(unavailable)?;
+        let mut client = AttentionClient::new(channel);
+        let mut stream = client.watch(request).await?.into_inner();
+        let (live, ready) = oneshot::channel();
+        let read = async {
+            let mut live = Some(live);
+            loop {
+                let frame = stream
+                    .message()
+                    .await?
+                    .ok_or_else(|| Status::unavailable("Attention stream ended"))?;
                 let (Some(next), Some(event)) = (frame.cursor, frame.event) else {
                     return Err(Status::data_loss(
                         "Attention event is missing its cursor or payload",
                     ));
                 };
-                if tx.send(Update::Event(event)).await.is_err() {
-                    return Err(Status::cancelled("Attention client closed"));
-                }
+                let snapshot = matches!(event, Event::Snapshot(_));
+                tx.send(Update::Event(event))
+                    .await
+                    .map_err(|_| Status::cancelled("Attention client closed"))?;
                 *cursor = Some(next);
                 *previous_error = None;
-                *retry = Duration::from_secs(1);
+                if snapshot {
+                    if let Some(live) = live.take() {
+                        _ = live.send(());
+                    }
+                }
             }
-            Err(Status::unavailable("Attention stream ended"))
+        };
+        let controls = async {
+            ready
+                .await
+                .map_err(|_| Status::unavailable("Attention stream ended before its snapshot"))?;
+            let mut applied = View {
+                notify,
+                front: Front::default(),
+            };
+            let next = view.borrow_and_update().clone();
+            self.apply_view(&mut client, &mut applied, next).await?;
+            if let Some(id) = pending_ack.as_ref() {
+                self.acknowledge(&mut client, id.clone()).await?;
+                *pending_ack = None;
+            }
+            loop {
+                tokio::select! {
+                    changed = view.changed() => {
+                        changed.map_err(|_| Status::cancelled("Attention client closed"))?;
+                        let next = view.borrow_and_update().clone();
+                        self.apply_view(&mut client, &mut applied, next).await?;
+                    }
+                    ack = acks.recv() => {
+                        let id = ack.ok_or_else(|| Status::cancelled("Attention client closed"))?;
+                        *pending_ack = Some(id.clone());
+                        self.acknowledge(&mut client, id).await?;
+                        *pending_ack = None;
+                    }
+                }
+            }
+        };
+        // A task acknowledgement can wait for the executor. Keep draining the
+        // stream in parallel so it cannot delay an unrelated notice.
+        tokio::select! {
+            biased;
+            result = read => result,
+            result = controls => result,
         }
-        .await;
-        result.unwrap_err()
     }
+
+    fn request<T>(&self, body: T) -> Result<Request<T>, Status> {
+        let mut request = Request::new(body);
+        self.backend
+            .authorize_stage7(&mut request)
+            .map_err(unavailable)?;
+        Ok(request)
+    }
+
+    async fn apply_view(
+        &self,
+        client: &mut AttentionClient<Channel>,
+        applied: &mut View,
+        next: View,
+    ) -> Result<(), Status> {
+        if applied.notify != next.notify {
+            let mut request = self.request(pb::AttentionSetNotifyRequest {
+                viewer_id: self.viewer_id.clone(),
+                enabled: next.notify,
+                request_id: request_id(),
+            })?;
+            request.set_timeout(Duration::from_secs(3));
+            client.set_notify(request).await?;
+            applied.notify = next.notify;
+        }
+        if applied.front != next.front {
+            let mut request = self.request(pb::AttentionSetFrontRequest {
+                viewer_id: self.viewer_id.clone(),
+                request_id: request_id(),
+                workspace_uid: next.front.workspace_uid.clone(),
+                session_uid: next.front.session_uid.clone(),
+                task_id: next.front.task_id.clone(),
+            })?;
+            request.set_timeout(Duration::from_secs(3));
+            match client.set_front(request).await {
+                Ok(_) => {
+                    if let Some(id) = next
+                        .front
+                        .session_uid
+                        .as_ref()
+                        .filter(|_| applied.front.session_uid != next.front.session_uid)
+                    {
+                        let mut request = self.request(pb::AttentionVisitRequest {
+                            request_id: request_id(),
+                            session_uid: id.clone(),
+                        })?;
+                        request.set_timeout(Duration::from_secs(3));
+                        match client.visit(request).await {
+                            Err(error)
+                                if !matches!(
+                                    error.code(),
+                                    Code::Unimplemented | Code::PermissionDenied | Code::NotFound
+                                ) =>
+                            {
+                                return Err(error)
+                            }
+                            _ => (),
+                        }
+                    }
+                    applied.front = next.front;
+                }
+                // A selected tab can close on the host before its catalog delta arrives.
+                Err(error) if matches!(error.code(), Code::PermissionDenied | Code::NotFound) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    async fn acknowledge(
+        &self,
+        client: &mut AttentionClient<Channel>,
+        id: String,
+    ) -> Result<(), Status> {
+        let mut request = self.request(pb::AttentionAckRequest {
+            request_id: id.clone(),
+            viewer_id: self.viewer_id.clone(),
+            notice_ids: vec![id],
+        })?;
+        request.set_timeout(Duration::from_secs(3));
+        client.ack(request).await.map(|_| ())
+    }
+}
+
+fn request_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Front {
+    pub workspace_uid: Option<String>,
+    pub session_uid: Option<String>,
+    pub task_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct View {
+    notify: bool,
+    front: Front,
 }
 
 fn unavailable(error: super::client::RemoteAgentClientError) -> Status {
@@ -138,6 +304,34 @@ fn stops_reconnecting(error: &Status) -> bool {
 
 pub struct Watch {
     worker: tokio::task::AbortHandle,
+    view: watch::Sender<View>,
+    ack: mpsc::UnboundedSender<String>,
+}
+
+impl Watch {
+    pub fn set_front(&self, front: Front) {
+        self.view.send_if_modified(|view| {
+            if view.front == front {
+                return false;
+            }
+            view.front = front;
+            true
+        });
+    }
+
+    pub fn set_notify(&self, notify: bool) {
+        self.view.send_if_modified(|view| {
+            if view.notify == notify {
+                return false;
+            }
+            view.notify = notify;
+            true
+        });
+    }
+
+    pub fn ack(&self, notice_id: String) {
+        _ = self.ack.send(notice_id);
+    }
 }
 
 impl Drop for Watch {

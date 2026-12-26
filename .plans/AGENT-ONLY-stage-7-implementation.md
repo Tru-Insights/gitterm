@@ -1455,6 +1455,60 @@ view for Find, and that re-pairing reconnects views under the same host ID.
 Repeat `laptop_notified_for_hidden_mini_workspace` against an older agent and
 run the current- and older-host cases of `agent_idle_cpu_budget` at the audit.
 
+### 5.7 Slice 6 desktop cutover (12-25)
+
+The desktop keeps one `Attention.Watch` for its own host and one for each
+remote host with an open workspace. The watch survives selection, hidden
+workspaces and window deactivation. It preserves the full viewer cursor and
+last rows during a disconnect. The client sends focus and mute through the
+same enrolled transport and acknowledges a notice after macOS accepts it.
+The Notifications window edits the local host setting and displays macOS
+permission status. Test builds use a fake notification center.
+
+A catalog scope refresh replaces the session snapshot and discards notices
+raised in the previous scope. A cursor still in the same viewer history can
+resume notices raised after the scope refresh. An invalid epoch, history or
+retention cursor still replays nothing. A cold replacement keeps the existing
+notifier and swallows regular edges during five seconds of launch grace.
+Removing a catalog tab removes its chat projection and fences late events
+until the tab returns or the runtime closes. An admitted runtime can still
+publish before its tab is saved. The executor acknowledges a task visit even
+if the viewer moves on while the write is waiting.
+
+One session delta does an indexed row update and checks only the affected
+session's chrome inputs. A strip-only change redraws the strip. The spine
+updates when reason, waiting age or running state changes. A chip updates
+when its attention kind changes. On redraw, the shared chrome projection
+walks the mounted tabs (71 in the budget fixture) and uses indexed row lookups.
+The update and redraw read no transcript and are independent of a 10,000-event
+history. The 500 ms pulse remains a rendering clock. Scope snapshots reconcile
+once per watch attach or reset.
+
+**Local verification.** The default root and full GPUI shell suites passed
+sequentially. The shell suite passed 1,184 tests, including the fake-center
+acceptance cases and the 71-pane gate with 20 pulses and two base clock ticks.
+The root guard rejected its planted desktop notifier. Root all-targets and
+GPUI shell Clippy passed with warnings denied.
+
+**Coordinator verification.** On the isolated gate, run the following with
+the fixture agent and the Stage 4 bench launchd label from §3.2:
+
+```sh
+export RUST_TEST_THREADS=4
+nice -n 10 scripts/cargo.sh test -j 3 -p gitterm-v6 --lib title_tracker_bench -- --ignored --nocapture
+nice -n 10 scripts/cargo.sh test -j 3 -p gitterm-v6 --lib older_host_poll_only_while_subscribed
+```
+
+Repeat the title bench from the laptop through the isolated relay, recording
+throughput and frame latency against the §3.2 bars. Run `scripts/bundle-gpui.sh`
+on the gate and use the coordinator's `docs/tools/sign-gpui-bundle.sh` to sign
+the bundle. Run `codesign --verify --deep --strict "gpui/target/GitTerm GPUI.app"`
+before the signed installs. Verify the frontmost banner, authorization on launch
+and enable, denied state, and that authorization stays granted across two
+installs. On both current and older mini agents, minimize the laptop window
+with a mini workspace open and raise an input request on the mini. Toggle the
+laptop's setting off and repeat while checking that the mini still presents.
+
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else

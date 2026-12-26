@@ -196,6 +196,8 @@ struct Viewer {
     history: String,
     seq: u64,
     floor: u64,
+    scope_floor: u64,
+    quiet_until: Instant,
     notifier: NeedsYouNotifier<TargetId>,
     notify: bool,
     front: Front,
@@ -211,6 +213,8 @@ impl Viewer {
             history: Uuid::new_v4().to_string(),
             seq: 0,
             floor: 1,
+            scope_floor: 1,
+            quiet_until: now.monotonic,
             notifier: NeedsYouNotifier::new(now.monotonic),
             notify,
             front: Front::default(),
@@ -306,7 +310,7 @@ impl Viewer {
                 target: (*id).clone(),
                 needs_you: row.label(),
                 running: row.running,
-                front: self.front.contains(id),
+                front: now.monotonic < self.quiet_until || self.front.contains(id),
                 requires_work: row.requires_work,
             }),
         );
@@ -343,9 +347,11 @@ struct State {
     task_workspaces: HashMap<String, String>,
     seeded_catalog: Option<String>,
     chats: HashMap<String, sources::Chat>,
+    removed_catalog_chats: HashSet<String>,
     workers: HashMap<String, sources::Worker>,
     delegation_status: HashMap<String, gitterm_core::tasks::DelegationStatus>,
     viewers: HashMap<ViewerKey, Viewer>,
+    pending_front_edges: HashSet<Uuid>,
     receipts: HashSet<(Principal, Mutation, String)>,
     receipt_order: VecDeque<(Principal, Mutation, String)>,
 }
@@ -554,32 +560,55 @@ impl AttentionHub {
                 let Some(hub) = weak.upgrade() else {
                     break;
                 };
-                let next = hub.catalog().ok();
-                let changed_scope = match (&previous, &next, delta) {
-                    (Some(old), Some(new), Some(delta))
-                        if old.catalog_id == new.catalog_id
-                            && old.revision == delta.from_revision
-                            && new.revision == delta.revision =>
-                    {
-                        delta
-                            .removed
-                            .iter()
-                            .map(String::as_str)
-                            .chain(delta.rows.iter().map(|row| row.workspace_uid.as_str()))
-                            .any(|uid| admitted(old, uid) != admitted(new, uid))
+                previous = match tokio::task::spawn_blocking(move || {
+                    let next = hub.catalog().ok();
+                    if let (Some(old), Some(new)) = (&previous, &next) {
+                        if old.catalog_id == new.catalog_id && old.revision == new.revision {
+                            return next;
+                        }
+                        let changed: HashSet<_> = match delta.as_deref() {
+                            Some(delta)
+                                if old.catalog_id == new.catalog_id
+                                    && old.revision == delta.from_revision
+                                    && new.revision == delta.revision =>
+                            {
+                                delta
+                                    .removed
+                                    .iter()
+                                    .map(String::as_str)
+                                    .chain(delta.rows.iter().map(|row| row.workspace_uid.as_str()))
+                                    .collect()
+                            }
+                            _ => old
+                                .row_positions
+                                .keys()
+                                .chain(new.row_positions.keys())
+                                .map(String::as_str)
+                                .collect(),
+                        };
+                        let now = Time::now();
+                        if old.catalog_id != new.catalog_id
+                            || changed
+                                .iter()
+                                .any(|uid| admitted(old, uid) != admitted(new, uid))
+                        {
+                            hub.reset_scope(Some(old), Some(new), now);
+                        }
+                        hub.reconcile_catalog_chats(old, new, &changed, now);
+                    } else if previous.is_some() || next.is_some() {
+                        hub.reset_scope(previous.as_deref(), next.as_deref(), Time::now());
                     }
-                    (Some(old), Some(new), _) if old.catalog_id == new.catalog_id => old
-                        .row_positions
-                        .keys()
-                        .chain(new.row_positions.keys())
-                        .any(|uid| admitted(old, uid) != admitted(new, uid)),
-                    (None, None, _) => false,
-                    _ => true,
+                    // Keep the last good catalog to reconcile changes after a temporary outage.
+                    next.or(previous)
+                })
+                .await
+                {
+                    Ok(next) => next,
+                    Err(error) => {
+                        eprintln!("[attention] reconcile workspace catalog: {error}");
+                        break;
+                    }
                 };
-                if changed_scope {
-                    hub.reset_scope(previous.as_deref(), next.as_deref(), Time::now());
-                }
-                previous = next;
             }
         });
     }
@@ -605,7 +634,7 @@ impl AttentionHub {
         // Queued deltas can still mention a removed workspace. End those
         // streams and force a fresh scoped snapshot on reconnect.
         for viewer in state.viewers.values_mut() {
-            viewer.floor = viewer.seq + 1;
+            viewer.scope_floor = viewer.seq + 1;
             viewer.notices.clear();
             viewer.detach(now, WatchEnd::Detached);
         }
@@ -650,7 +679,11 @@ impl AttentionHub {
         // A cursor below the replay floor can still identify this notifier.
         let resume = matching_cursor.is_some_and(|cursor| cursor.seq >= viewer.floor);
         let replacing = viewer.connection.is_some();
+        let scoped = matching_cursor.is_some_and(|cursor| cursor.seq < viewer.scope_floor);
         viewer.detach(now, WatchEnd::Replaced);
+        if replacing && matching_cursor.is_none() {
+            viewer.quiet_until = now.monotonic + NeedsYouNotifier::<TargetId>::LAUNCH_GRACE;
+        }
         if !resume {
             if matching_cursor.is_none() && !replacing {
                 *viewer = Viewer::new(request.notify, now);
@@ -682,7 +715,7 @@ impl AttentionHub {
             &self.epoch,
             Event::Snapshot(pb::AttentionSnapshot {
                 sessions,
-                reset: request.from.is_some() && !resume,
+                reset: request.from.is_some() && (!resume || scoped),
             }),
         )];
         if resume && viewer.notify {
@@ -1067,6 +1100,7 @@ impl AttentionHub {
         let task = front.task.clone();
         viewer.front = front;
         if let Some((task, pending)) = task.zip(viewer.task_ack_pending) {
+            state.pending_front_edges.insert(pending);
             return Ok(Some(FrontAcknowledgement {
                 key,
                 id,
@@ -1078,8 +1112,8 @@ impl AttentionHub {
         Ok(None)
     }
 
-    // The caller serializes store writes under the executor lock. Recheck
-    // focus after acquiring it, and release the hub lock before committing.
+    // The executor serializes store writes. A later selection can leave this
+    // task while the executor is busy, but the earlier visit still counts.
     pub(super) fn acknowledge_front(
         &self,
         ack: FrontAcknowledgement,
@@ -1092,10 +1126,22 @@ impl AttentionHub {
                 .and_then(|viewer| viewer.task_ack_pending)
                 == Some(ack.pending)
         };
-        if current(&self.state.lock().unwrap()) {
-            acknowledge(&ack.task)?;
+        let needs_ack = {
+            let state = self.state.lock().unwrap();
+            state.pending_front_edges.contains(&ack.pending) || current(&state)
+        };
+        if needs_ack {
+            if let Err(error) = acknowledge(&ack.task) {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .pending_front_edges
+                    .remove(&ack.pending);
+                return Err(error);
+            }
         }
         let mut state = self.state.lock().unwrap();
+        state.pending_front_edges.remove(&ack.pending);
         if current(&state) {
             state.viewers.get_mut(&ack.key).unwrap().task_ack_pending = None;
         }

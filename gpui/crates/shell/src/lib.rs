@@ -395,10 +395,9 @@ impl Shell {
     ) -> Result<Self> {
         cx.set_global(terminal_setup::Scrollback(settings.scrollback_lines));
         let client_height = f32::from(window.viewport_size().height);
-        owner.update(cx, |owner, _| {
-            if let Some(notifications) = &mut owner.notifications {
-                notifications.enabled = settings.notifications.needs_you;
-            }
+        owner.update(cx, |owner, cx| {
+            owner.set_notifications_enabled(settings.notifications.needs_you, cx);
+            owner.watch_notification_setting(cx);
         });
         let bottom = cx.new(|_| {
             bottom_panel::BottomPanel::new(bottom_panel::Input::from_settings(
@@ -578,6 +577,12 @@ impl Shell {
         ));
         subscriptions.push(cx.subscribe(
             &owner,
+            |shell, _, changed: &notifications::AttentionChanged, cx| {
+                shell.chrome.invalidate_attention(*changed, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &owner,
             |shell, _, event: &owner::RepoStatusChanged, cx| {
                 if shell.active_workspace(cx) != Some(event.workspace) {
                     return;
@@ -743,6 +748,7 @@ impl Shell {
         subscriptions.push(
             cx.observe_window_activation(window, move |shell, window, cx| {
                 if window.is_window_active() {
+                    shell.refresh_notification_permission(cx);
                     shell.retry_visible_read_only_acp(cx);
                     let now = Instant::now();
                     if focus_history.focused(now) && !safe_mode::active(cx) {
@@ -1011,6 +1017,7 @@ impl Shell {
                             if let Some(picker) = shell.folder_picker().cloned() {
                                 picker.update(cx, |picker, cx| picker.set_remotes(remotes, cx));
                             }
+                            shell.sync_notification_panes(cx);
                             shell.connect_remotes(cx);
                             shell.sync_machine_menus(cx);
                         })
@@ -1029,6 +1036,12 @@ impl Shell {
             .and_then(|id| shell.session_task(id, cx));
         shell.remember_context(shell.selected_task.clone());
         shell.restore_parked(saved_parked, cx);
+        if cx
+            .try_global::<stage4_live::Stage4Live>()
+            .is_some_and(stage4_live::Stage4Live::has_connection_service)
+        {
+            shell.sync_notification_panes(cx);
+        }
         shell.sync_machine_menus(cx);
         shell.sync_repo_snapshot(cx);
         if !safe_mode::active(cx) {
@@ -3336,6 +3349,7 @@ fn session_pane_id(id: SessionId) -> String {
 }
 /// Whether session `id` of `state` is a launched task terminal needing the
 /// user (Iced's tab attention `HumanInputRequired`).
+#[cfg(test)]
 fn session_needs_input(state: &WorkspaceDock, id: SessionId, cx: &App) -> bool {
     state
         .panes
@@ -4116,6 +4130,7 @@ impl Shell {
                 .map(|w| self.data.status(w.workspace.id, cx).branch)
                 .unwrap_or_default(),
             pulse_bright: self.attention_pulse(cx),
+            attention_status: state.and_then(|state| self.owner.read(cx).attention_status(state.workspace.id)).map(str::to_owned),
             mic: self.dictation_indicator(cx),
             worktree_follow: self.session_worktree_follow(cx),
         }
@@ -5625,6 +5640,9 @@ impl Shell {
             ))
             .on_action(Self::background(cx, |this, a: &SetChatWidth, _, cx| {
                 this.set_chat_width(a.width, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenNotificationSettings, _, cx| {
+                settings::open_notifications(this.owner.clone(), cx);
             }))
             .on_action(Self::background(cx, |this, _: &OpenPlansViewer, w, cx| {
                 this.toggle_plans(w, cx)
