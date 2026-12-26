@@ -1930,6 +1930,7 @@ message RepoAdoptedTab {
 
 // Stage 7, slice 3. Requires gitterm-stage7: v1.
 service Find {
+  rpc RecreateDirectory(FindRecreateDirectoryRequest) returns (FindRecreateDirectoryResponse);
   rpc Query(FindQueryRequest) returns (FindQueryResponse);
   rpc Watch(FindWatchRequest) returns (stream FindWatchEvent);
   rpc WatchOverview(FindWatchOverviewRequest) returns (stream FindOverviewEvent);
@@ -1966,6 +1967,12 @@ message FindEntry {
   optional string session_uid = 7;
   repeated string task_ids = 8;
 }
+
+message FindRecreateDirectoryRequest {
+  string conversation_id = 1;
+  string expected_cwd = 2;
+}
+message FindRecreateDirectoryResponse {}
 
 message FindQueryRequest {
   FindScope scope = 1;

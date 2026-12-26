@@ -28,6 +28,7 @@ pub(super) struct Controls {
     failed_ids: Mutex<HashSet<String>>,
     exact_lookups: Mutex<Vec<Vec<String>>>,
     watches: AtomicUsize,
+    local_recreate: AtomicBool,
     rank_requests: AtomicUsize,
     rank_calls: AtomicUsize,
     rank_aborts: AtomicUsize,
@@ -50,6 +51,10 @@ impl HeldQuery {
 }
 
 impl Controls {
+    pub(super) fn local_recreate(&self) -> bool {
+        self.local_recreate.load(Relaxed)
+    }
+
     pub(super) fn record_lookup(&self, request: &pb::FindQueryRequest) -> Result<(), Status> {
         if !request.ids.is_empty() {
             self.exact_lookups.lock().unwrap().push(request.ids.clone());
@@ -207,6 +212,10 @@ impl FindFixture {
             controls,
             backend,
         }
+    }
+
+    pub fn allow_recreate(&self) {
+        self.controls.local_recreate.store(true, Relaxed);
     }
 
     pub fn hold_query(&self, text: &str) -> Arc<HeldQuery> {

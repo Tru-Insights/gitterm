@@ -302,6 +302,7 @@ pub struct Shell {
     visible_chats: RefCell<HashMap<gpui::EntityId, gpui::WeakEntity<chat::ChatPane>>>,
     find_views: HashMap<String, find_sidebar::FindViews>,
     find_key: RefCell<Option<find_sidebar::FactsKey>>,
+    find_recreate_pending: HashSet<gitterm_core::chats::ChatRef>,
     find_expiry: std::cell::Cell<Option<std::time::SystemTime>>,
     #[cfg(test)]
     find_home: Option<std::path::PathBuf>,
@@ -1036,6 +1037,7 @@ impl Shell {
             visible_chats: RefCell::default(),
             find_views: HashMap::new(),
             find_key: RefCell::new(None),
+            find_recreate_pending: HashSet::new(),
             find_expiry: std::cell::Cell::new(None),
             #[cfg(test)]
             find_home: None,

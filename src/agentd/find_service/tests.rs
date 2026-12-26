@@ -1637,3 +1637,92 @@ async fn overview_lists_uncatalogued_running_chats() {
     server.abort();
     test.shutdown().await;
 }
+
+#[tokio::test]
+async fn find_recreate_directory_requires_owner_action() {
+    use std::os::unix::fs::symlink;
+
+    let desktop = Desktop::new().await;
+    let index = IndexFixture::new(0);
+    let root = &index.path;
+    let missing = root.join("missing/child");
+    let out = root.join("outside");
+    std::fs::create_dir(&out).unwrap();
+    let link = root.join("symlink");
+    symlink(&out, &link).unwrap();
+    transcript(&index.home, "recreate", &missing, "recorded missing folder");
+    transcript(
+        &index.home,
+        "escape",
+        &link.join("escape"),
+        "recorded symlink folder",
+    );
+    index.live.request_refresh();
+    index.refresh();
+    let publication = index.source();
+    let stopped = CancellationToken::new();
+    let find = FindService {
+        source: Arc::new(move || Some((publication.clone(), stopped.clone()))),
+        ..desktop.find(false)
+    };
+    let call = |id: &str, cwd: &Path| pb::FindRecreateDirectoryRequest {
+        conversation_id: format!("claude:{id}"),
+        expected_cwd: cwd.to_string_lossy().into_owned(),
+    };
+
+    assert_eq!(
+        desktop
+            .find(true)
+            .recreate_directory(desktop.request(call("recreate", &missing), true))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        find.recreate_directory(desktop.request(call("recreate", &out), true))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        find.recreate_directory(desktop.request(call("stale-id", &missing), true))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert!(!missing.exists());
+    for _ in 0..2 {
+        find.recreate_directory(desktop.request(call("recreate", &missing), true))
+            .await
+            .unwrap();
+    }
+    assert!(missing.is_dir());
+    assert_eq!(
+        find.recreate_directory(desktop.request(call("escape", &link.join("escape")), true))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert!(!out.join("escape").exists());
+    let identity = desktop.fixture.services.identity.as_ref().unwrap();
+    let proof = &desktop.fixture.proofs[0];
+    let device = identity.authenticate(Some(proof)).unwrap();
+    identity
+        .revoke(
+            &crate::agentd::device_identity::OwnerProof::from_local_owner_connection(),
+            Some(&desktop.fixture.proofs[1]),
+            &device.device_id,
+        )
+        .unwrap();
+    std::fs::remove_dir(&missing).unwrap();
+    assert!(find
+        .recreate_directory(desktop.request(call("recreate", &missing), true))
+        .await
+        .is_err());
+    assert!(!missing.exists());
+    desktop.shutdown().await;
+}

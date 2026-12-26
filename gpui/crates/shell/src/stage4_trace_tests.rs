@@ -18,6 +18,7 @@ const CHILD: &str = "stage4_trace_tests::stage4_trace_child";
 const CHILD_MODE: &str = "GITTERM_STAGE4_AUDIT_CHILD";
 const QUIT_DOWN: &str = "quit with agent down";
 const STAGE7_DOWN: &str = "Stage 7 agent stopped";
+const RECREATE_CANARY: &str = "recorded-missing-directory";
 
 const FILES: &[&str] = &[
     "settings.json",
@@ -230,7 +231,9 @@ fn inspect(roots: &Roots, stderr: &str, cold: bool, stage7: bool) -> Trace {
             continue;
         }
         if path.starts_with(&roots.checkout) {
-            if stage7_collection_input(roots, path) {
+            if stage7_collection_input(roots, path)
+                || path.starts_with(roots.checkout.join(RECREATE_CANARY))
+            {
                 trace
                     .violations
                     .push(format!("{phase}: {operation} {}\n{stack}", path.display()));
@@ -678,6 +681,14 @@ fn stage7_agent_down_trace() {
                 .is_some_and(|path| path == "git" || path.ends_with("/git"))
         }),
         "the restored status poll escaped the trace: {:?}",
+        restored.violations
+    );
+    assert!(
+        restored
+            .violations
+            .iter()
+            .any(|line| line.contains("mkdir ") && line.contains(RECREATE_CANARY)),
+        "the restored directory creation escaped the trace: {:?}",
         restored.violations
     );
     assert!(std::panic::catch_unwind(|| assert_clean(&restored)).is_err());
@@ -2029,6 +2040,67 @@ fn stage7_down(
                 .notification_agent_unavailable()
         })
     });
+    let missing = roots.checkout.join(RECREATE_CANARY);
+    let chat = gitterm_core::chats::ChatRef::local("fixture-recreate");
+    let recorded = gitterm_core::chats::ChatIndexEntry {
+        id: chat.id.clone(),
+        backend: gitterm_core::chats::ChatBackend::Claude,
+        path: missing.join("fixture.jsonl"),
+        cwd: missing.clone(),
+        repo_root: None,
+        is_worktree: false,
+        branch: None,
+        title: "Fixture recovery".into(),
+        latest: None,
+        mtime: std::time::UNIX_EPOCH,
+        size: 0,
+        dead_cwd: true,
+        facts: None,
+        root_id: None,
+    };
+    let mut pending = false;
+    let session_before = window
+        .update(&mut cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                let before = shell.active(cx).sessions.len();
+                match shell.resume_indexed_chat(
+                    &chat,
+                    Some(recorded),
+                    crate::find_sidebar::ResumeMode::RecreateDirectory,
+                    None,
+                    window,
+                    cx,
+                ) {
+                    Ok(()) => pending = true,
+                    Err(error) => assert!(error.to_string().contains("unavailable"), "{error:#}"),
+                }
+                before
+            })
+        })
+        .unwrap();
+    if pending {
+        wait_for("recreate reports the stopped owner", || {
+            cx.run_until_parked();
+            cx.read(|cx| {
+                shell
+                    .read(cx)
+                    .owner
+                    .read(cx)
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with("Resume chat:"))
+            })
+        });
+    }
+    cx.read(|cx| assert_eq!(shell.read(cx).active(cx).sessions.len(), session_before));
+    assert!(
+        !missing.exists(),
+        "the desktop created a directory with its owner stopped"
+    );
+
+    if restore_poll {
+        std::fs::create_dir_all(&missing).unwrap();
+    }
     let advance = |cx: &TestAppContext, seconds| {
         for _ in 0..seconds * 5 {
             cx.executor().advance_clock(Duration::from_millis(200));

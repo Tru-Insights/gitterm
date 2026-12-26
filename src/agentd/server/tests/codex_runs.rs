@@ -164,6 +164,8 @@ async fn next_run(
 }
 
 fn run_actor(root: PathBuf) {
+    // A login shell allows 256 open files; the agent raises that at startup.
+    gitterm_core::raise_open_file_limit().unwrap();
     let program = root.join("claude");
     fs::write(&program, FAKE_CLAUDE).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();

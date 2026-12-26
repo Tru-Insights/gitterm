@@ -28,6 +28,8 @@ const REPO_OPERATIONS: &[&str] = &[
 
 const FIND_OPERATIONS: &[&str] = &[
     "FixtureScope",
+    "create_dir_all(&entry.cwd)",
+    "entry.cwd.exists()",
     "find::shared_local_index",
     "claude_transcript_exists(",
     "load_claude_session_replay(",
