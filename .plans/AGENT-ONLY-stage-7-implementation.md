@@ -836,6 +836,30 @@ Find, 6 for the title tracker). The numbers go in that slice's PR.
   on v6. Slice 7 repeats it on the Stage 7 build with the same fixture and
   window. The bar: agent plus GPUI CPU after ≤ before. Recorded, gating, never
   asserted in CI.
+
+  From the repository root on the gate machine, build the sampler once. Keep
+  both builds' binaries under the bench root and use the isolated launchd
+  service and app roots from §3.2. For each build, wait for the same fixture
+  to settle with the same workspace, sidebar and window state. Use the PIDs
+  of the bench agent and GPUI for that build. Run the two samples in sequence.
+
+  ```sh
+  bench="$HOME/gt-gate"
+  /usr/bin/cc -std=c11 -Wall -Wextra -Werror scripts/stage7-idle-cpu.c -o "$bench/stage7-idle-cpu"
+
+  # With the v6 bench pair running, use its two PIDs.
+  "$bench/stage7-idle-cpu" "$bench" "$before_agent_pid" "$before_app_pid" > "$bench/stage7-before.ns"
+
+  # With the Stage 7 bench pair running, use its two PIDs.
+  "$bench/stage7-idle-cpu" "$bench" "$after_agent_pid" "$after_app_pid" > "$bench/stage7-after.ns"
+  before_ns=$(cat "$bench/stage7-before.ns")
+  after_ns=$(cat "$bench/stage7-after.ns")
+  test -n "$before_ns" && test -n "$after_ns" && test "$after_ns" -le "$before_ns"
+  ```
+
+  Keep the per-process values printed to stderr with the totals. The sampler
+  reads the existing processes and checks their start identities across the
+  120-second interval. The gate-machine result is pending.
 - **Desktop idle redraw budget:** the unchanged 71-pane
   `idle_redraw_tests::big_workspace_attention_pulse_budget` after slices 2, 4,
   5 and 6, plus a Stage 7 assertion in the same fixture: zero `Repo` or
@@ -1994,6 +2018,224 @@ To reproduce the settings render without opening a native window:
 export RUST_TEST_THREADS=4
 GITTERM_ATTENTION_RENDER_DIR=/tmp/tru150-r2-renders nice -n 10 scripts/cargo.sh test --manifest-path gpui/Cargo.toml -p gitterm-gpui-shell -j 3 render_notification_settings_offscreen -- --ignored
 ```
+
+### 5.10 Slice 7 ownership audit
+
+#### Open findings and gate work
+
+- **Work and Tasks still have local producers.** The shell's chrome clock
+  (`S/lib.rs:1025`) calls `sync_task_worktree_presence` even with the Tasks
+  rail hidden. That call builds missing-worktree state from the mirrored
+  task rows and checks local paths (`S/task_panel.rs:268,3799`,
+  `C/tasks/store.rs:1554`). Visible Work still schedules local document
+  collection (`S/work_sidebar.rs:1018`, `ScanDocuments`) and reads Git
+  worktree administrative files in `CatalogDocuments` (`S/data.rs:1980`).
+  The Repo worktree **count** feeds are agent-owned. Missing-worktree state
+  and the document scan need an agent-side source before these residual
+  paths can be retired.
+- **A no-change safety walk copies the cached index.** `LocalIndex` clones
+  each cached transcript row into a comparison vector (`C/find.rs:1108`),
+  then `SharedLocalIndex` compares the whole vector before keeping the
+  existing `Arc` (`C/find_index.rs:298`). The idle fixture verifies one
+  safety walk, zero reparses or checkout probes and stable publication
+  identities. The zero-full-index-copy requirement remains open. The
+  fixture exercises the native producer once in parallel with the four
+  paused-clock RPC cases. It does not instrument transient entry copies.
+- **More app work remains.** The four Repo guard exceptions in §1.6 still
+  run. The browser poll rebuilds pane labels and requests status every second
+  when the browser host is ready (`S/browser.rs:341,377,466`); the agent owns
+  the managed browser itself.
+  The app still reads directories for Files and folder picking
+  (`S/files.rs:203`, `S/folder_picker.rs`), discovers the agent and manages
+  app-facing repair flows (`S/agent_lifecycle.rs`), and writes the isolated
+  offline presentation outbox on quit (`stage4_trace_client_writes`). The
+  Stage 4/6 **historical** gaps recorded in §1.6 are tracked individually
+  below. Stage 8/9 and mobile release behavior remain outside this trace.
+- **The trace has a defined boundary.** It covers a bootstrapped Live shell
+  after its fixture agent stops. It traps subprocess, listener, FSEvents,
+  direct fixture-remote connect and selected repository, provider and
+  delivery-file effects through the Stage 4 interposer. It does not prove the
+  absence of an empty task, every watcher registration API, or untraced FFI
+  and metadata operations. The source guards and stream-lifetime fixtures
+  provide separate evidence. The native notification center is replaced by
+  the test platform. The signed-bundle and two-Mac notifications, real remote
+  Find latency, title tracker and relay measurements, and 120 s idle CPU
+  comparison still require the gate machine. The four on-machine bundle
+  checks in slice 6 remain open.
+- **Legacy Attention counts.** §3.4 defines one sample as a chat poll and
+  worker sample. The budget expects 30 `ListClaudeChats` and 30
+  `ListWorkerSummaries` calls per 90 s against a legacy host with the batch
+  worker capability. It expects zero other settled host RPCs and zero after
+  the last remote Attention lease closes. Worker RPC fan-out for hosts
+  without batch support remains covered by the compatibility source, not
+  that exact-count test.
+
+The five-second chrome callback no longer reprojects mirror worker state.
+Worker and health events still project to the affected sidebar, and view
+setup still seeds it. With 70 panes and a 10,000-event chat the idle callback
+does zero mirror projections, traverses zero chat events for this work, and
+redraws zero views for this work. The 71-pane fixture counts the projections,
+checks no Repo or Find requests reach its shared signer during the idle
+sample, and asserts one Attention Watch for the local host and one for the
+hidden remote workspace. Existing redraw ceilings stay in force. The
+remaining Tasks filesystem check is outside those projection counters.
+Set `GITTERM_STAGE7_RESTORE_REPO_POLL=1` when running `stage7_agent_down_trace`
+to make the test fail on the restored poll's Git launch. The ordinary run
+exercises the same control internally.
+
+#### Inventory evidence
+
+`[x]` means the stated ownership or replacement was verified at the cited
+path. `[ ]` identifies a residual or a missing proof. Paths use the §1
+abbreviations. Test names locate the specific assertion in the cited file.
+
+| Row | Status | Evidence |
+|---|---|---|
+| G1 | [x] | `stage7_agent_down_trace` rejects the restored five-second Git poll. `S/lib.rs:1025` is the separate chrome/Work clock, with no status intent. |
+| G2 | [x] | `S/owner.rs:1954–2048` retains one selected checkout. `inactive_workspace_no_repo_stream` and the 71-pane budget assert the scope. |
+| G3 | [x] | `A/repo_feed/checkout.rs`, `status_schedule` uses `C/status.rs:163–179`. `agent_idle_cpu_budget` verifies the settled 30 s clean status cadence. |
+| G4 | [x] | `S/repo_client.rs:156–200` mounts `WatchCheckout`, using the local owner or relay scope in `S/owner.rs:1891–1928`. `repo_agent_down_keeps_stale_data_and_recovers`, `repo_feed_relay_reads_upstream_and_refuses_worktree_actions` and the Repo guard cover both routes. |
+| G5 | [x] | `S/owner.rs`, `repo_demand`, and `S/repo_client.rs:188–205` send visibility, wake, input and context demand. `repo_feed_shared_by_two_clients` asserts advisory wake uses the shared collector. |
+| G6 | [x] | `A/repo_feed.rs:468` handles revision-bound review. `repo_diff_stale_revision_aborted` and `repo_feed_review_marks_escaping_symlink_and_continues` exercise authority and results. |
+| G7 | [x] | `A/repo_feed.rs:489` owns aggregate review. `repo_feed_aggregate_review_does_not_read_external_untracked_symlinks` exercises its path. |
+| G8 | [x] | `S/git_view.rs:174–208` gates its worktree watch. `git_sidebar_hidden_holds_no_stream` and `worktree_watch_reopens_after_catalog_scope_changes` exercise demand and scope. |
+| G9 | [x] | `S/task_panel.rs:3946`, `sync_task_rail_worktrees`, requests the worktree field. The separate `sync_task_worktree_presence` filesystem scan remains open above. |
+| G10 | [x] | `S/git_view.rs:1650–1666` calls `WorktreeAction`. `worktree_action_keeps_task_protection` and `repo_feed_shared_cannot_remove_worktrees` cover protections. Open uses the catalog. |
+| G11 | [x] | `S/task_panel.rs:1321` and `A/repo_feed.rs:504` use `ListBranches`. `repo_feed_lists_untracked_remote_branches_for_review` exercises the shared branch RPC. |
+| G12 | [x] | The old `folder_label` collector is gone from `S/task_host.rs`. The Repo guard scans GPUI production paths for Git collectors. |
+| G13 | [x] | `S/owner.rs`, `apply_session_checkout`, consumes host session metadata. The Repo guard checks GPUI no longer calls the Git worktree collector from chat events. |
+| G14 | [ ] | `S/work_sidebar.rs:846` uses `WatchBranches` and `work_overview_hidden_no_branch_stream` covers it. Local document/worktree reads at `S/data.rs:1980` and the `ScanDocuments` timer path remain. |
+| G15 | [x] | Checkout and review use typed Repo calls (`S/repo_client.rs:156`, `S/owner.rs:2315`). The old `WorkspaceSource` status/diff dispatch is absent from production GPUI and guarded by `tests/gpui_repo_guard.rs`. |
+| F1 | [x] | `C/find_index.rs:65–78` shares an `Arc` snapshot. `find_query_releases_mutex` exercises the Find read path. The safety comparison copy is a separate open finding. |
+| F2 | [x] | `find_query_never_walks` asserts no walk counter change. `C/work/pr_watch.rs:711–736` drives safety reads in the background. |
+| F3 | [x] | `C/find_watch.rs:14–16`, `build_watcher` and `controller_run_with` own the cadence and native watcher. `find_watch_changed_ids_only` covers publication. |
+| F4 | [x] | `read_local_chat_index` at `S/data.rs:1490` is a fixture under `cfg(test)`. `gpui_repo_guard` rejects production uses of the local index. |
+| F5 | [x] | `S/find_sidebar/search.rs:304–353,425–506` opens paged Query and Watch. `find_hidden_sidebar_no_stream` and `find_paged_large` exercise scope and paging. |
+| F6 | [x] | `S/find_sidebar/search.rs:97–114` picks the owning host via the Stage 4 session. `find_shared_transport_and_relay_keep_host_scope` tests the relay path. |
+| F7 | [x] | `S/find_sidebar/agent.rs` issues the preview/history requests, as does deferred load at `S/sessions.rs:1518`. `find_remote_workspace_previews_use_the_agent` and `terminal_restore_finds_unindexed_transcript` cover the two entrances. |
+| F8 | [x] | `S/find_sidebar.rs:4231` opens overview demand. `S/find_sidebar/agent.rs:292` sends `WatchOverview`. `overview_exact_looks_up_changed_open_ids_and_retries_failed_lookups` exercises bounded exact lookups. |
+| F9 | [x] | `S/find_sidebar.rs:926` calls Rank. `find_rank_owner_only`, `find_ranks_only_when_visible_ids_or_filter_change` and `find_ranking_off_shown` cover the key boundary and changed requests. |
+| F10 | [x] | `S/work_sidebar.rs:660–695` watches workspace Find publications with visibility gating. The Work job and PR streams supply the other data. G14 records the local document scan. |
+| F11 | [x] | `S/chat/background.rs:243,356` has the title watch and batched exact lookup. `strip_fixture_resolves_all_saved_tabs_and_facts_without_loading_history` checks startup result parity. Gate timing remains open. |
+| F12 | [x] | `S/sessions.rs:3498`, `index_older_chats`, calls the agent. `A/find_service.rs` carries resets from the publication. The completion also refreshes visible Find facts in GPUI at `S/sessions.rs:3563`. `find_cursor_gap_reset` checks cursor recovery. |
+| F13 | [x] | `A/server.rs:1100` registers phone push in the agent. `phone_and_worker_launch_only_under_serve` covers agent ownership. |
+| F14 | [x] | `S/lib.rs:6055` requests the usage report. `A/server.rs:1258,1277` serves plan limits and usage; `round6_usage_pin_uses_agent_result` covers the desktop action. |
+| F15 | [x] | `A/server.rs:1962` rejects old `ListChats`; `list_chats_retired_update_required` checks the status and message. |
+| F16 | [x] | `C/remote/phone/agent_host.rs:612,714` selects from the published snapshot. `workspace_catalog_scopes_recent_and_history_by_session_ownership` and the `RECENT_CHATS` bound cover scope and limit. |
+| F17 | [x] | `C/remote/phone/agent_host.rs:728` selects snapshot or admitted live history. The same ownership fixture and `agent_listed_chat_allows_history_send_answer_and_interrupt` exercise history. |
+| F18 | [x] | `C/work/pr_watch.rs:658,711–736` owns watcher registration and the safety walk. `stage6_idle_pr_owner_no_listing` and Slice 7's idle fixture exercise this source. |
+| M1 | [x] | The named mirror poll is gone. `gpui_mirrors_guard_rejects_planted_timer_and_snapshot_polls` checks the former polling shape. |
+| M2 | [x] | `S/remote_workspaces.rs:1046` derives view demand. `remote_views_hidden_no_streams` and `older_host_poll_only_while_subscribed` check modern and compatibility lifetimes. |
+| M3 | [x] | `S/remote_workspaces.rs:1406` applies worker deltas and `S/notifications.rs:726` handles host events. The 71-pane regression asserts zero idle mirror projections after removal of the redundant chrome-tick call. |
+| M4 | [x] | `S/remote_workspaces.rs:1046`, `sync_remote_view_streams`, uses the shared executor. `visible_catalog_and_worker_watches_reopen_after_stream_loss` verifies recovery. |
+| M5 | [x] | `S/remote_workspaces.rs`, `open_host_workspace`, uses relay/catalog data for an explicit open. `workspace_sheet_remote_groups_open_search_offline_browse_and_menu` exercises connected and stale choices. |
+| M6 | [x] | `S/remote_shell.rs:327` consumes `Hosts.Watch`. `watch_hosts_recovers_after_the_owner_agent_restarts` and `connect_remotes_rebinds_the_host_watch_to_a_new_device` exercise sharing and restart. |
+| M7 | [x] | `S/task_host_mirror.rs`, `start_task_mirror`, awaits events and ingress. `task_mirror_no_poll_sleep` checks the idle loop. |
+| M8 | [x] | `S/task_host_mirror.rs`, `mirror_control`, awaits the RPC reply and replies once. `resume_task_host` is fixture code. |
+| M9 | [x] | `S/local_agent.rs:314` uses `WatchPrs`. `stage6_client_boundary` and the mirrors guard cover the retired refresh path. |
+| M10 | [x] | `tru150_delivery_results_do_not_save_or_accumulate` verifies unchanged receipt storage and zero task-host notifications after delivery results. |
+| N1 | [x] | The 200 ms delivery loop is absent from `S/notifications.rs`, which consumes streams. `gpui_attention_guard` rejects desktop scripts and notifier policy; `stage7_agent_down_trace` traps helper launches and agent-owned file effects. |
+| N2 | [x] | `A/attention_service.rs:321,886` decides per viewer. `attention_timing_parity` covers transitions with the old decision timings. |
+| N3 | [x] | `A/attention_service.rs`, `acknowledge_front`, reacts to front changes. `front_task_ack_once_per_change` checks the write edge. |
+| N4 | [x] | `S/notifications.rs:823` sends notify policy to each host. Mute fixtures cover per-viewer and local presentation gates. |
+| N5 | [x] | `A/attention_service/sources.rs:127` ingests agent chat observations. `title_tracker_uses_processor` and `task_input_does_not_duplicate_a_catalog_tab_notice` cover terminal/task input. |
+| N6 | [x] | `S/notifications.rs:606–680` binds front state to each stream. `front_is_per_viewer` and `sync_attention_front_and_watch_follow_open_workspaces` exercise its scope. |
+| N7 | [x] | `hidden_chat_no_attention_ingest` and `attention_delta_redraws_strip_bar_and_spine_only` verify hidden behavior and targeted projection. |
+| N8 | [x] | `A/attention_service/sources.rs` projects delegation-blocked notices. `front_consumes_the_worker_blocked_marker_but_only_its_own_notice` checks the agent path. |
+| N9 | [x] | `parked_return_bypasses_notifier` and `finishing_a_parked_terminal_emits_notice_after_catalog_wake` exercise agent-owned park notices. |
+| N10 | [x] | The two 71-pane tests assert the existing 20 pulse and redraw ceilings. |
+| N11 | [x] | `Viewer::observe` (`A/attention_service.rs:321`) reuses `NeedsYouNotifier`. `attention_timing_parity` and `replay_only_with_cursor` check grace, repeat and replay behavior. |
+| N12 | [x] | `S/notifications/presenter.rs` uses `UNUserNotificationCenter`; `notification_presenter_never_requests_at_notice` checks its authorization contract. The four signed-bundle checks remain open. |
+| N13 | [x] | `A/attention_service/sources.rs` uses the glyph classifiers. `title_tracker_uses_processor` and `spawned_terminal_titles_use_saved_session_and_worker_ids` verify the output path. |
+| A1 | [x] | `A/server.rs:1839` retains scoped legacy GitStatus for older clients. Stage 7 uses `Repo`; `repo_feed_principals_and_checkout_scope` checks new admission. |
+| A2 | [x] | `A/server.rs:1888` retains scoped legacy GitDiff. `repo_feed_review_marks_escaping_symlink_and_continues` checks new Repo containment. |
+| A3 | [x] | `A/workspace_catalog/rpc.rs`, `watch`, keeps scoped snapshots/deltas. `remote_views_hidden_no_streams` covers the desktop relay subscription. |
+| A4 | [x] | `A/server.rs:1211` keeps owner WatchTasks. `task_mirror_no_poll_sleep` exercises its desktop consumer. |
+| A5 | [x] | `A/server.rs:1677,1688,1711` retains unary handlers and adds the worker stream. The legacy budget checks their observed cadence. |
+| A6 | [x] | `A/server.rs:1487` advertises capabilities. `handshake_returns_agent_capabilities` and `incompatible_capability_update_agent` verify negotiation. |
+
+Each §1.6 exception is still open as a transfer item. The Repo guard admits
+review context (`S/chat.rs:925`), terminal-restore libgit2 discovery
+(`S/remote_shell.rs:2924`), projected snapshot ref maintenance
+(`S/chat/background.rs:62`), and origin lookup for PR review links
+(`S/work_sidebar.rs:2870`). The 1(b) task executor and delivery guards are
+covered by `gpui_task_host_boundary` and the no-save delivery test. Ordinary
+terminal folder admission still checks Git worktrees
+(`C/preview/service.rs:599`). Task progress is projection-driven as described
+in §1.6. The historical Stage 6 gaps correspond to M9, M10, F10, and F14.
+Stage 4 Work notes now go through the host; its presentation, connections,
+and relay evidence is in `stage4_trace_client_writes`, `stage4::relay_tests`,
+and `stage4::work_jobs::tests`. The Stage 8 directory enumeration stays open.
+
+#### Master Done checklist cross-check
+
+Rows follow the order at `dcf7b315:.plans/AGENT-ONLY-master-plan.md:708`.
+Earlier-stage evidence is scoped to the named fixture or code path. An open
+release item remains open even when component tests are green.
+
+| Group | Item | Status and evidence |
+|---|---|---|
+| Runtime | Native Claude, local | [ ] `durable_open_launches_once_under_serve_and_rejects_the_test_parent` proves agent launch; a sweep of every local entrance is pending. |
+| Runtime | Native Claude, remote/mini | [ ] Mirror identity and hidden adoption fixtures exercise host scope; real paired Macs are pending. |
+| Runtime | Codex interactive/CLI | [x] `managed_ptys_keep_the_provider_under_serve_across_detach` covers agent PTYs and saved attach. |
+| Runtime | Antigravity, OpenCode and legacy ACP | [x] `antigravity_starts_once_under_the_agent`, `opencode_recovers_from_agent_kill_and_reopens_the_same_session`, `adopts_a_legacy_session_when_iced_is_gone`. |
+| Runtime | Plain terminal/CLI | [ ] `managed_ptys_keep_the_provider_under_serve_across_detach` covers the core PTY. The complete legacy transport migration was not traced. |
+| Runtime | Bottom terminals | [ ] Durable inventory paths remain in `S/remote_shell.rs`; restored bottom terminal behavior was not part of the Stage 7 trace. |
+| Runtime | Run-command terminals | [ ] `S/task_panel.rs` and the launch paths forward runs; the repo button and restart matrix was not traced. |
+| Runtime | Task workers | [x] `phone_and_worker_launch_only_under_serve`, `guarded_worker_recovers_and_resumes_after_hard_kill`, and `gpui_task_host_boundary` cover launch, recovery and ownership. |
+| Runtime | Review/consult runs | [ ] The managed executor is agent-owned. Harness-internal children and the review popover's remaining local Git work were not covered by the Stage 7 trace. |
+| Runtime | Chrome/CDP and HTML preview | [ ] The agent hosts the browser. The app browser status timer remains (`S/browser.rs:377`); browser/HTML release execution was not audited. |
+| Runtime | Task/browser MCP and Claude proxy | [ ] `gpui_task_host_boundary` checks task forwarding. Release checks of cross-backend proxy admission are pending. |
+| Runtime | Speech-to-text | [ ] Stage 9 and the selected iOS input path are pending. |
+| Runtime | Desktop content server and helpers | [ ] The stopped-agent trace and Stage 6 cold fixture check the exercised listeners/spawn paths. Stage 8 content/log/artifact boundaries and the §1.6 helpers remain. |
+| Switch | `run_chats_in_agent` | [ ] Source occurrences in GPUI are fixture metadata. Unknown legacy value round trips across all clients were not traced. |
+| Switch | New local Claude readiness | [ ] Agent admission is exercised by the Claude ownership fixture. Stage 8 repair/connect readiness is pending. |
+| Switch | `agent_local` and `agent_chat_session_id` | [ ] Agent attach and stable workspace identity are fixture-covered. Every saved legacy row and all resume variants remain unverified here. |
+| Switch | `agent_owns_tasks` | [x] `gpui_task_host_boundary` and `phone_and_worker_launch_only_under_serve` prove desktop forwarding and agent worker ownership. |
+| Switch | Task startup fallback | [x] `stage6_cold_live_has_no_agent_effects` and the task boundary guard exercise the absence of local task hosting. |
+| Switch | Task disconnect and return | [x] `S/task_host_mirror_tests.rs`, `tru150_mirror_disconnect_logs_cause_once`, and `task_mirror_no_poll_sleep` cover loss and the task stream. |
+| Switch | Old task lock/default-off drain | [ ] The old lock drain and direct relaunch require the retirement gate. |
+| Switch | Desktop lifetime lock | [ ] `gpui_lifetime_lock_does_not_fence_legacy_acp_adoption` covers one migration boundary. The complete lock transfer was not repeated. |
+| Switch | MCP binds and admission | [ ] Agent root ownership and fixture bind guards exist. All real bind settings, credentials and visible failures were not exercised here. |
+| Switch | Remote workspace legacy fields | [ ] `repo_feed_principals_and_checkout_scope` verifies Repo; full legacy wire-field parity across session entrances was not repeated. |
+| Switch | Phone listener policy and rollback | [ ] Server capability and disabled-state RPC fixture (`A/server.rs:7400`) cover one boundary. Rollback and live pairing are pending. |
+| Switch | Launch mode/roots/link discovery | [ ] Stage 4 and Stage 7 trace use isolated Live roots. Preview/Safe Mode and Stage 8 discovery across all configurations are pending. |
+| Switch | Feature and behavior settings | [ ] Stage 4 settings trace and N4 cover settings/notification behavior. Stage 9 policy and input remain. |
+| Writes | `workspaces.json` | [x] `stage4_trace_client_writes` checks activation and the GPUI write boundary. Repo-join tests exercise catalog writes and stable UIDs. |
+| Writes | `tasks.json` and attempts | [ ] Agent leases, no local writer and interrupted-worker recovery are covered. Full migration/recovery of uncertain attempts was not repeated. |
+| Writes | Dock layout and terminal inventory | [ ] `stage4_trace_client_writes` verifies layout and outbox. The full durable terminal inventory matrix was not exercised here. |
+| Writes | `settings.json` | [x] `stage4_trace_client_writes` and its restored writer control verify Live settings ownership. |
+| Writes | Agent chat/close/delivery stores | [ ] Explicit closes and delivery receipts have fixtures. All older records and restart states were not repeated. |
+| Writes | Activation backup and record | [x] `A/workspace_catalog/import.rs:93` activates through the writer, with the Stage 4 live-state trace and writer guard. |
+| Writes | Provider transcripts and `chat-meta/` | [ ] F1–F4 and the cold Live trace cover current discovery and the client boundary. The historical one-time transfer was not repeated. |
+| Writes | Find/chat index | [x] `find_query_releases_mutex`, `find_paged_large` and `list_chats_retired_update_required`. The safety copy remains an idle-budget gap. |
+| Writes | PR and plan-limit state | [x] `stage6_client_boundary`, `stage6_idle_pr_owner_no_listing` and F14 cover agent ownership. |
+| Writes | `mcp-tokens.json` | [ ] The Stage 6 cold trace guards desktop writes; service-side token creation and revocation were not repeated. |
+| Writes | Phone host and pairing | [ ] Agent owner and history/pairing scope fixtures exist. A real imported device and revocation were not exercised. |
+| Writes | Other desktop state | [ ] Stage 4 verifies settings, marks, connections and presentation. Stage 8 artifacts and the complete persistence sweep remain. |
+| Background | Git status/diffs/worktree polling | [ ] G1–G13 prove the Repo cutover. G14 and the remaining Tasks path check keep the broad item open. |
+| Background | PR watch/auto-tell | [x] `stage6_idle_pr_owner_no_listing`, `stage6_client_boundary` and `tru150_delivery_results_do_not_save_or_accumulate`. |
+| Background | Find watchers and refresh | [x] F1–F6 and F18 prove agent ownership. Idle full-index copies are still open. |
+| Background | Remote workspace/worker mirrors | [x] `remote_views_hidden_no_streams`, `older_host_poll_only_while_subscribed`, M1–M8 and the 71-pane projection check. Paired-device acceptance remains a release gate. |
+| Background | Phone listener and sleep prevention | [ ] Fixture phone ownership is proven; unattended power, pairing and listener behavior remain unverified on the gate machine. |
+| Background | Notifications and delivery | [ ] N1–N13 prove decision/presentation boundaries in fixtures. Signed-bundle, paired-Mac and authorization checks remain. |
+| Background | Worker queue/watchdogs/restart | [ ] Agent ownership and selected forced-restart paths are fixture-covered; real supervisor restart and every uncertain disposition remain. |
+| Background | Work notes, titles, focus and logs | [ ] Stage 4 Work and presentation streams cover notes/focus. Visible document scanning and Stage 8 log/artifact work remain. |
+| Background | Agent install/repair/upgrade | [ ] Stage 8 and installed-bundle verification remain. |
+| Creation | GPUI `+` → Create | [ ] Catalog create/seed paths live on the agent. Recoverable first-session intent with preselected repos was not exercised here. |
+| Creation | Workspace open/picker/empty startup | [ ] Cold Live waits for its agent and the catalog validates opens. Local directory enumeration remains. |
+| Creation | Reopen/unpark/restore | [ ] Mirror reopen and retained-close fixtures cover Stage 7 paths. Full durable restore across all clients was not repeated. |
+| Creation | Add repo/discovered joins/edits | [x] `repo_join_v6_ownership_parity_and_ordinary_catalog_delta`, `repo_join_conflicts_with_stale_desktop_edit_and_normal_retry_keeps_the_repo`, G10 and the catalog Repo admission path. |
+| Creation | Find/recent/Work/task link/native picker | [ ] Find ownership and its primary query, preview and resume paths are fixture-covered. The full cross-entry open matrix and real remote Find timing remain. |
+| Creation | Remote/mini workspace/folder/Find | [ ] `workspace_sheet_remote_groups_open_search_offline_browse_and_menu` and `find_shared_transport_and_relay_keep_host_scope` cover fixtures; real Mac-to-Mac open and admission remain. |
+| Creation | Plain/bottom/run/editor/replacement terminals | [ ] Agent PTY ownership is fixture-covered. Stage 8 editor/replacement and the full launch matrix remain. |
+| Creation | New task/MCP/start/Continue | [ ] Owner commands are forwarded and the worker launch fixture proves the agent parent. Every entrance was not traced. |
+| Creation | Delegation/retry/queued launches | [ ] Worker recovery tests cover selected durable attempts. A full controller-closed restart with uncertain receipts is pending. |
+| Creation | Phone/iOS | [ ] Phone history/attachment scope and agent ownership have fixtures. Real device pairing and Stage 9 remain. |
+| Creation | Legacy Iced | [ ] `no_iced_runtime` guards the build. Installed drain and relaunch proof were not rerun. |
+| Release | Shipped guards for every supported client/mode | [ ] Stage 7 guards and focused desktop traces do not cover the future Stage 8/9 and mobile release matrix. |
+| Release | Enabled, unavailable, outdated and restarted traces | [ ] Stage 4 plus Stage 7 cover these states in isolated desktop fixtures. Audio, signed app and the remaining local producers are open. |
+| Release | All clients closed, restart, budgets and receipts | [ ] The headless and 71-pane counters cover their settled samples. Gate CPU, the full-index copy finding, all-client restart proof and mobile verification remain. |
 
 ## 6. Behaviour changes versus v6
 

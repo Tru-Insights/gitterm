@@ -868,6 +868,7 @@ pub(crate) fn fixture_backend(config: RemoteAgentConfig) -> RemoteAgentBackend {
         config.into(),
         |reference| {
             use gitterm_core::remote::client::RemoteAgentClientError;
+            crate::repo_client::record_fixture_request(reference);
             let path = reference
                 .strip_prefix("file:")
                 .map(Path::new)

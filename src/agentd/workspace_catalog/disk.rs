@@ -16,6 +16,14 @@ use super::{Catalog, CatalogError, Result, SCHEMA};
 
 const FILE_NAME: &str = "workspace-catalog.json";
 
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::agentd) fn fixture_disk_stamp(root: &Path) -> (u64, std::time::SystemTime) {
+    use std::os::unix::fs::MetadataExt as _;
+    // An atomic rewrite changes inode even when the document is identical.
+    let stat = fs::metadata(root.join(FILE_NAME)).unwrap();
+    (stat.ino(), stat.modified().unwrap())
+}
+
 pub(super) fn lock_error(error: LockError) -> CatalogError {
     match error {
         LockError::Busy { .. } => CatalogError::Busy,

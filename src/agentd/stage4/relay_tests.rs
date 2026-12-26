@@ -28,6 +28,9 @@ use crate::agentd::protocol::v6 as pb;
 use crate::agentd::server::GitTermAgentService;
 use crate::agentd::workspace_catalog::{import::ImportPaths, rpc::CatalogService};
 
+#[path = "stage7_idle_budget_tests.rs"]
+mod stage7_idle_budget_tests;
+
 const LOCAL_TOKEN: &str = "synthetic-relay-owner";
 pub(super) const REMOTE_TOKEN: &str = "synthetic-relay-upstream";
 const ROTATED_TOKEN: &str = "synthetic-rotated-upstream";
@@ -51,10 +54,24 @@ struct Local {
 impl Local {
     async fn new(address: std::net::SocketAddr) -> Self {
         let fixture = fixture_with(b"{}", true).await;
+        let catalog = Self::catalog(&fixture, false).await;
+        Self::with_catalog(address, fixture, catalog).await
+    }
+
+    async fn catalog(fixture: &Fixture, seed: bool) -> CatalogService {
         let root = fixture.services.host.root().parent().unwrap();
         let relay_catalog = root.join("relay-catalog");
         std::fs::create_dir(&relay_catalog).unwrap();
-        let catalog = CatalogService::start(
+        if seed {
+            let snapshot = fixture.services.catalog.snapshot().unwrap();
+            crate::agentd::workspace_catalog::initialize(
+                &relay_catalog,
+                snapshot.activation.clone(),
+                snapshot.document.clone(),
+            )
+            .unwrap();
+        }
+        CatalogService::start(
             ImportPaths {
                 source: root.join("desktop"),
                 agent: relay_catalog,
@@ -66,7 +83,14 @@ impl Local {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn with_catalog(
+        address: std::net::SocketAddr,
+        fixture: Fixture,
+        catalog: CatalogService,
+    ) -> Self {
         let remote = RemoteAgentClientConfig {
             remote_id: "fixture".into(),
             name: "Fixture remote".into(),
@@ -109,6 +133,17 @@ impl Local {
         Running<std::net::SocketAddr>,
         Arc<super::rpc::Stage4Services>,
     ) {
+        let (running, services, _) = self.serve_with_agent().await;
+        (running, services)
+    }
+
+    async fn serve_with_agent(
+        &self,
+    ) -> (
+        Running<std::net::SocketAddr>,
+        Arc<super::rpc::Stage4Services>,
+        GitTermAgentService,
+    ) {
         let bound = local_owner_server::bind(self.fixture.services.host.root())
             .await
             .unwrap();
@@ -129,12 +164,13 @@ impl Local {
             .unwrap()
             .with_stage4_fixture(services.clone(), Some(self.catalog.clone()))
             .with_attention_fixture(self.catalog.writer());
+        let serving = service.clone();
         let task = tokio::spawn(async move {
-            local_owner_server::serve(service, identity, Arc::new(LOCAL_TOKEN.into()), bound)
+            local_owner_server::serve(serving, identity, Arc::new(LOCAL_TOKEN.into()), bound)
                 .await
                 .unwrap()
         });
-        (Running(address, task), services)
+        (Running(address, task), services, service)
     }
 
     async fn open(&self) -> Stage4Session {

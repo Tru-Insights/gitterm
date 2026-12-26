@@ -4502,7 +4502,6 @@ impl crate::Shell {
     }
 
     pub(crate) fn poll_work_overview(&self, cx: &mut Context<Self>) {
-        self.sync_mirror_workers(cx);
         let Some(workspace) = self.active_workspace(cx) else {
             return;
         };

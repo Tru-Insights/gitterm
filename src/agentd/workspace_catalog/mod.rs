@@ -5,6 +5,8 @@ pub(super) mod admission;
 mod creation;
 mod desktop_edits;
 mod disk;
+#[cfg(all(test, target_os = "macos"))]
+pub(super) use disk::fixture_disk_stamp;
 #[cfg(target_os = "macos")]
 pub mod import;
 #[cfg(target_os = "macos")]

@@ -40,6 +40,8 @@ pub(in crate::agentd) struct Feeds {
     pub(super) branches: super::branches::BranchFeeds,
     #[cfg(test)]
     pub collects: AtomicU64,
+    #[cfg(all(test, target_os = "macos"))]
+    pub completed_status: AtomicU64,
     #[cfg(test)]
     pub before_worktree_git: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -218,6 +220,8 @@ impl Feeds {
             branches: super::branches::BranchFeeds::default(),
             #[cfg(test)]
             collects: AtomicU64::new(0),
+            #[cfg(all(test, target_os = "macos"))]
+            completed_status: AtomicU64::new(0),
             #[cfg(test)]
             before_worktree_git: Mutex::new(None),
             #[cfg(test)]
@@ -737,6 +741,8 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
             }
             let worktrees = non_repo.map(|rows| (rows, WorktreeAccess::All));
             feed.publish(&registry, Some(status), worktrees, delta);
+            #[cfg(all(test, target_os = "macos"))]
+            registry.completed_status.fetch_add(1, Ordering::Relaxed);
             continue;
         }
 

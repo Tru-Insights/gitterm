@@ -168,6 +168,11 @@ impl GitTermAgentService {
     }
 
     #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn attention_observation_passes(&self) -> usize {
+        self.attention.observation_passes()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn with_attention_fixture(
         self,
         writer: super::workspace_catalog::CatalogWriter,
