@@ -181,6 +181,7 @@ done
 echo "GitTerm GPUI: $OLD_VERSION -> $NEW_VERSION"
 echo "Installed at: $CURRENT"
 
+AGENT_PENDING=false
 if [ -z "$ROLLBACK" ]; then
     agent="$CURRENT/Contents/MacOS/gitterm-v6-agent"
     set -- update --package "$CURRENT"
@@ -192,10 +193,11 @@ if [ -z "$ROLLBACK" ]; then
         agent_status=$?
         if [ "$agent_status" -eq 3 ]; then
             echo "GitTerm GPUI installed successfully. The agent update still needs a restart." >&2
-            exit "$agent_status"
+            AGENT_PENDING=true
+        else
+            echo "GitTerm GPUI installed successfully. The agent update failed." >&2
+            exit 1
         fi
-        echo "GitTerm GPUI installed successfully. The agent update failed." >&2
-        exit 1
     fi
 fi
 
@@ -214,3 +216,4 @@ if [ "$LAUNCH" = true ]; then
     fi
     open "$CURRENT"
 fi
+[ "$AGENT_PENDING" = false ] || exit 3

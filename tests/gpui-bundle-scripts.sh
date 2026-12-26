@@ -398,6 +398,11 @@ install_script_updates_agent() {
     "$SCRIPT_DIR/install-gpui.sh" "$app" > "$TEST_ROOT/update.log" 2>&1 || busy_status=$?
     [ "$busy_status" -eq 3 ] || fail "Expected an older busy agent to exit 3, got $busy_status"
     grep -Fq '1 open terminal' "$TEST_ROOT/update.log"
+    rm -f "$TEST_ROOT/opened"
+    busy_status=0
+    "$SCRIPT_DIR/install-gpui.sh" --launch "$app" > "$TEST_ROOT/update.log" 2>&1 || busy_status=$?
+    [ "$busy_status" -eq 3 ] || fail "Expected --launch with a busy agent to exit 3, got $busy_status"
+    [ -e "$TEST_ROOT/opened" ] || fail 'A waiting agent update kept --launch from opening GPUI'
     grep -Fq -- '--restart-agent' "$TEST_ROOT/update.log"
     grep -Fxq transition "$TEST_ROOT/update-actions"
     assert_version 101

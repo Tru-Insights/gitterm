@@ -130,7 +130,7 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
             if legacy {
                 if let Some(receipt) = existing {
                     let same = repeated_install(&receipt, &hash, retry);
-                    if same && !(restart && receipt.state.can_cancel()) {
+                    if same && !resumes_install(&receipt, restart) {
                         return Ok((hash, Some(receipt)));
                     }
                     if !same && (!receipt.state.is_end() || !receipt.finalized) {
@@ -515,6 +515,13 @@ fn repeated_install(receipt: &Receipt, hash: &str, retry: bool) -> bool {
     }
 }
 
+/// A staged transition has nobody else to apply it: the old agent knows no
+/// updates, so each repeated install checks its open work again.
+fn resumes_install(receipt: &Receipt, restart: bool) -> bool {
+    (restart && receipt.state.can_cancel())
+        || (receipt.kind == UpdateKind::Transition && receipt.state == UpdateState::Staged)
+}
+
 fn report_receipt(receipt: &Receipt) -> Result<()> {
     let state = receipt.state.as_str();
     match receipt.state {
@@ -642,6 +649,16 @@ mod tests {
         let mut receipt: Receipt = serde_json::from_value(bytes).unwrap();
         assert!(repeated_install(&receipt, hash, false));
         assert!(!repeated_install(&receipt, "another-hash", false));
+        assert!(!resumes_install(&receipt, false));
+        assert!(resumes_install(&receipt, true));
+        let mut transition = receipt.clone();
+        transition.kind = UpdateKind::Transition;
+        transition.request_id = update::automatic_id("0.0.0", AGENT_VERSION, hash);
+        transition.state = UpdateState::Staged;
+        assert!(repeated_install(&transition, hash, false));
+        assert!(resumes_install(&transition, false));
+        transition.state = UpdateState::Activating;
+        assert!(!resumes_install(&transition, false));
         receipt.state = UpdateState::RolledBack;
         receipt.finalized = true;
         assert!(repeated_install(&receipt, hash, false));
