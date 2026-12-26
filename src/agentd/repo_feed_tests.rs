@@ -69,15 +69,13 @@ impl Fixture {
             ));
         }
         let service = tests::workspace_test_service(service, temp.path()).await;
-        let address = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let server = tokio::spawn(serve_address(
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_bound(
             service.clone(),
             Arc::new("fixture-shared".into()),
             Arc::new("fixture-own".into()),
-            address,
+            listener,
         ));
         let client = timeout(Duration::from_secs(3), async {
             loop {
@@ -169,7 +167,8 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 async fn until(mut condition: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(3), async {
+    // Long enough for one retry after a slow Git start, shorter than the stubs' 30 s hang.
+    timeout(Duration::from_secs(20), async {
         while !condition() {
             sleep(Duration::from_millis(10)).await;
         }
@@ -414,7 +413,8 @@ exec /usr/bin/git "$@"
     .await;
     let bin = fixture._temp.path().join("bin");
     let mut feed = fixture.watch().await;
-    let initial_event = event(&mut feed).await;
+    // One slow healthy read is retried later than `event` waits.
+    let initial_event = recovery_event(&mut feed).await;
     let stream_id = initial_event.stream_id.clone();
     let initial = snapshot(initial_event);
     std::fs::write(fixture.checkout.join("recovered.txt"), "change").unwrap();
@@ -970,15 +970,13 @@ async fn repo_feed_saved_external_tab_is_local_owner_only() {
     let phones = PhoneRegistry::load(root.path()).unwrap();
     let pairing = phones.create_pairing("fixture", PhoneScope::Full).unwrap();
     let phone = phones.redeem(&pairing.code).unwrap();
-    let address = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let server = tokio::spawn(serve_address(
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_bound(
         service.clone(),
         Arc::new("fixture-shared".into()),
         Arc::new("fixture-owner".into()),
-        address,
+        listener,
     ));
     let mut client = timeout(Duration::from_secs(3), async {
         loop {

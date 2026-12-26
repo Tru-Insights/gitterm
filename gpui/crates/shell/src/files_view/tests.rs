@@ -54,10 +54,15 @@ fn wait_for(view: &Entity<FilesView>, label: &str, cx: &mut VisualTestContext) {
             draw(cx);
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "Directory did not publish {label}"
-        );
+        if Instant::now() >= deadline {
+            view.read_with(cx, |view, _| {
+                panic!(
+                    "Directory did not publish {label}: showing {}, rows {:?}",
+                    view.directory.display(),
+                    view.rows
+                )
+            });
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }

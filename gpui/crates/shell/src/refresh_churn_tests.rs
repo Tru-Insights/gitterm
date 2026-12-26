@@ -466,3 +466,27 @@ fn refresh_churn_child() {
         "GPUI reads must not invoke the PR owner"
     );
 }
+
+#[test]
+fn folder_inside_a_repo_lists_that_repos_worktrees() {
+    use gitterm_core::work::documents::GitDiscovery;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    let folder = repo.join("work/docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    git(&repo, &["init", "-qb", "main"]);
+    git(&repo, &["config", "user.name", "Fixture"]);
+    git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "fixture"]);
+    git(&repo, &["worktree", "add", "-qb", "side", "../side"]);
+
+    let rows = super::CatalogDocuments.list_worktrees(&folder).unwrap();
+    let paths: Vec<_> = rows.into_iter().map(|row| row.path).collect();
+    assert_eq!(paths, [repo.clone(), root.join("side")]);
+    assert_eq!(
+        super::CatalogDocuments.git_common_dir(&folder).unwrap(),
+        repo.join(".git")
+    );
+    assert!(super::CatalogDocuments.list_worktrees(&root).is_err());
+}

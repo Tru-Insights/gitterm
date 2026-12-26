@@ -2036,7 +2036,10 @@ impl gitterm_core::work::documents::GitDiscovery for CatalogDocuments {
     }
 
     fn git_common_dir(&mut self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        let gitdir = gitterm_core::workspace_overview::gitdir_of(root)
+        // A workspace folder may sit inside a larger repo.
+        let gitdir = root
+            .ancestors()
+            .find_map(gitterm_core::workspace_overview::gitdir_of)
             .ok_or_else(|| format!("Resolve repository metadata in {}", root.display()))?;
         let common = match std::fs::read_to_string(gitdir.join("commondir")) {
             Ok(common) => gitdir.join(common.trim_end()),

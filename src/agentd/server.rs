@@ -4068,13 +4068,34 @@ async fn task_shutdown_signal() -> Result<(), String> {
     }
 }
 
-#[allow(clippy::result_large_err)] // Tonic interceptors return Status by value.
-pub(super) async fn serve_address(
+async fn serve_address(
     service: GitTermAgentService,
     expected: Arc<String>,
     own: Arc<String>,
     address: SocketAddr,
 ) -> Result<(), tonic::transport::Error> {
+    bearer_router(service, expected, own).serve(address).await
+}
+
+/// The bearer listener on a port the test already holds, so nothing else can take it first.
+#[cfg(test)]
+pub(super) async fn serve_bound(
+    service: GitTermAgentService,
+    expected: Arc<String>,
+    own: Arc<String>,
+    listener: tokio::net::TcpListener,
+) -> Result<(), tonic::transport::Error> {
+    bearer_router(service, expected, own)
+        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+        .await
+}
+
+#[allow(clippy::result_large_err)] // Tonic interceptors return Status by value.
+fn bearer_router(
+    service: GitTermAgentService,
+    expected: Arc<String>,
+    own: Arc<String>,
+) -> tonic::transport::server::Router {
     #[cfg(target_os = "macos")]
     let catalog = service
         .catalog
@@ -4169,7 +4190,7 @@ pub(super) async fn serve_address(
             bearer,
         )
     }));
-    router.serve(address).await
+    router
 }
 
 fn has_workspace_capability(metadata: &MetadataMap) -> bool {
