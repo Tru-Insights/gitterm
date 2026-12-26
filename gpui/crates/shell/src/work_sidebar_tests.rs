@@ -2756,9 +2756,20 @@ fn partial_index_reads_saved_codex_children_and_acknowledged_repo_joins_without_
     let mut acknowledged = crate::workspace_config::read_iced_document(&fixture.config).unwrap();
     let target = gitterm_core::workspace_config::WorkspaceTarget::of(&fixture.workspace);
     let row = target.index(&acknowledged).unwrap();
-    acknowledged.workspaces[row]
+    let hand = fixture.root.path().join("manual");
+    let picker = fixture.root.path().join("picker");
+    let synced = fixture.root.path().join("synced");
+    let workspace = &mut acknowledged.workspaces[row];
+    workspace
         .repos
-        .push(extra.to_string_lossy().into_owned());
+        .extend([&extra, &hand, &picker, &synced].map(|path| path.to_string_lossy().into_owned()));
+    workspace
+        .repos_added
+        .extend([&hand, &picker].map(|path| path.to_string_lossy().into_owned()));
+    workspace.extra.insert(
+        gitterm_core::workspace_config::REPOS_AUTO_ADDED.into(),
+        serde_json::json!([extra]),
+    );
     let facts = crate::workspace_config::ChatFactsSource::fixture(&fixture.config);
     let entries = fixture_find_rows(&home, &facts);
     let data = crate::data::IcedWorkData::read_document(
@@ -2774,7 +2785,7 @@ fn partial_index_reads_saved_codex_children_and_acknowledged_repo_joins_without_
         |_| {},
     )
     .unwrap();
-    assert_eq!(data.facts.repos.len(), 3);
+    assert_eq!(data.facts.repos.len(), 6);
     assert!(data.facts.repos.iter().any(|repo| repo.dir == extra));
     assert_eq!(data.facts.auto_added, [extra]);
     assert_eq!(tree_snapshot(fixture.root.path()), before);

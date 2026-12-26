@@ -1562,35 +1562,58 @@ The direct comparison measured 173.709 ms and 3.764 ms respectively.
 The concurrent 10,000-entry publication fixture measured 2.321 ms p95
 for the no-match scan versus 2.256 ms without publication.
 
-The agent reconciles repos after Find publishes changed chat facts or paths.
-The desktop sends `claims_new_chats` on the owner write that creates the
-claim. When Find has already published, that write also schedules a
-join for the claimed workspace. Owned chats determine their workspace's
-scope. A claimed workspace with no owned chats uses its folder and the
-descendants of chats rooted there. The writer checks eligibility and
-manual removals on the same catalog revision it commits. Each successful
-join publishes an ordinary catalog delta to desktops and triggers zero
-follow-up index passes.
+The agent reconciles repos when Find publishes changed checkout inputs, a
+catalog activates or is replaced, or a committed task or delegation changes
+the inputs used for repo attribution. Task and delegation updates compare
+those inputs in the committed slots. Status and handoff updates alone do
+not schedule a join. Changing the chats, visibility, folder or removal list
+of an open local workspace queues that workspace. The desktop sends
+`claims_new_chats` with the owner write, including when publication must
+finish after a retry. Owned chats determine scope. A claimed workspace
+without owned chats includes descendants of chats rooted in its folder.
 
-The event loop picks up the latest publication and claim versions with
-shared references. It schedules one blocking join at a time. A
-publication with the same chat facts and paths schedules no join.
-The writer checks at most the eligible workspaces against the shared
-index, with one task ID lookup table per run. At 70 open panes, a join
-still makes a single catalog write for the changed workspaces. The
-desktop displays the new repos through its catalog subscription.
+One detached blocking worker at a time reads the published catalog, Find
+entries and committed tasks. It folds linked worktrees, resolves checkout
+identities and detects run commands. A blocked probe leaves the catalog
+writer and PR watcher free, logs once after five seconds, and does not hold
+up agent shutdown. Pending workspaces and the claim state are captured when
+the run starts. Changes while it runs stay pending for another pass. Reads
+and saves retry starting at five seconds and doubling up to five minutes.
+Fresh input replaces the waiting retry. A folder that appears later is
+picked up on the next relevant change.
 
-On the laptop, the shared `refresh_churn_start_and_three_minutes` fixture
-measured 60.1 ms with the default temporary directory and 59.0 ms with
-`TMPDIR=/tmp` to derive the joins for 10,000 chats, 20 eligible workspaces
-and 800 tasks. All candidates were already listed. Each pass launched zero
-Git processes and required zero catalog writes. The fixture also measured
-61 startup Git launches against the existing limit of 101.
+The writer checks the catalog and workspace identities, current eligibility,
+chats, folder, removal list and claim state before applying a result. Tab
+metadata revisions do not invalidate those inputs. A concurrent checkout
+edit that introduces an unresolved alias sends the work back to discovery.
+The writer keeps repo settings and manual removals and saves once for a
+batch of additions. A result without additions uses no writer command
+during normal operation. A save emits the ordinary catalog change for PR
+discovery and Find. Its index pass can cause at most one additional join,
+which saves and signals nothing. The catalog records which workspace repos
+came from discovery so Work can display the automatic-add notice.
 
-Both isolated Find benchmarks exited 0 after the repo join moved to the
-agent. Local owner TLS p95 was 2.067 ms to open and 2.249 ms for a
-no-match keystroke with wider counts. The 10,000-entry fixture measured
-1.626 ms p95 during publication and 1.636 ms without publication.
+The workspace writer publishes paths without probing them. Normalization
+needed for legacy repo settings runs in the task publish and backfill
+workers. Repo discovery scans the shared entries without copying the index.
+A full pass visits eligible workspaces, with one task lookup table for all
+of them. A workspace-only pass scans for that workspace. The save and its
+catalog delta affect only rows that gained repos, including with 70 panes
+open.
+
+The isolated 10,000-chat, 20-workspace, 800-task fixture measured
+60–71 ms for full discovery and 4–9 ms for one workspace. Discovery with
+no additions sent no writer command. The writer spent 35–114 ms on a save,
+including filesystem persistence and publication. The real Find publication test
+counted one initial discovery and zero after the resulting index pass,
+zero over 60 simulated seconds of a streaming chat, and zero over 60
+simulated seconds of worker status and task handoff updates. Both Find
+benchmarks passed. Local TLS p95 measured 2.785 ms to open and 3.116 ms
+for a no-match scan. The 10,000-entry fixture measured 2.119 ms during
+publication and 2.122 ms without it.
+
+The independent R4 plan review approved this split and the input, claim
+and retry rules. The coordinator arranges the independent diff review.
 
 For the coordinator, repeat the `find_bench` command on the gate machine.
 The launchd-backed `stage7_bench` runner described in §3.2 still needs a

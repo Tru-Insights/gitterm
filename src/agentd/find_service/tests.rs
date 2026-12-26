@@ -264,7 +264,8 @@ async fn find_repo_join_runs_for_a_claim_after_publication() {
         second.rows[0].row["repos"],
         json!([fixture.cwd, fixture.other])
     );
-    assert!(!index_refresh.has_changed().unwrap());
+    // A join that added a repo is an ordinary catalog change for PRs and Find.
+    assert!(index_refresh.has_changed().unwrap());
     assert_eq!(fixture.owner.passes_started(), walks);
     assert_eq!(fixture.source().snapshot().seq, seq);
     stopped.cancel();

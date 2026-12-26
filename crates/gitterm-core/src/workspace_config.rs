@@ -1,4 +1,8 @@
 //! The complete workspaces.json wire format shared by hosts.
+
+/// Workspace extra field recording repos joined from chat facts.
+pub const REPOS_AUTO_ADDED: &str = "repos_auto_added";
+
 use crate::remote::config::{RemoteAgentConfig, WorkspaceLocationConfig};
 use crate::settings::WorkspaceColor;
 use serde::{Deserialize, Serialize};
