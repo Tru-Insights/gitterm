@@ -5,9 +5,44 @@ package gitterm.agent.v6;
 // Health projection. Lifecycle actions are separate from this read-only watch.
 service Lifecycle {
   rpc Watch(WatchHealthRequest) returns (stream AgentHealth);
+  rpc RequestUpdate(RequestAgentUpdateRequest) returns (AgentUpdateReceipt);
+  rpc CancelUpdate(CancelAgentUpdateRequest) returns (AgentUpdateReceipt);
 }
 
 message WatchHealthRequest {}
+
+message RequestAgentUpdateRequest {
+  string request_id = 1;
+  AgentUpdatePolicy policy = 2;
+  bool retry_failed_package = 3;
+}
+
+message CancelAgentUpdateRequest {
+  string request_id = 1;
+}
+
+enum AgentUpdatePolicy {
+  AGENT_UPDATE_POLICY_UNSPECIFIED = 0;
+  AGENT_UPDATE_POLICY_WHEN_IDLE = 1;
+  AGENT_UPDATE_POLICY_NOW = 2;
+}
+
+message AgentUpdateReceipt {
+  string request_id = 1;
+  string from_version = 2;
+  string to_version = 3;
+  string sha256 = 4;
+  AgentUpdatePolicy policy = 5;
+  string state = 6;
+  AgentUpdateError last_error = 7;
+  repeated string blocked_by = 8;
+}
+
+message AgentUpdateError {
+  string code = 1;
+  string detail = 2;
+  string sha256 = 3;
+}
 
 message AgentHealth {
   string agent_version = 1;
@@ -18,11 +53,19 @@ message AgentHealth {
   optional string endpoint = 5;
   LifecycleState state = 6;
   AgentActivity activity = 7;
+  AgentUpdateReceipt pending_update = 8;
+  AgentUpdateReceipt last_update = 9;
+  AgentUpdateError last_error = 10;
 }
 
 enum LifecycleState {
   LIFECYCLE_STATE_UNSPECIFIED = 0;
   LIFECYCLE_STATE_READY = 1;
+  LIFECYCLE_STATE_UPDATE_PENDING = 2;
+  LIFECYCLE_STATE_DRAINING = 3;
+  LIFECYCLE_STATE_ACTIVATING = 4;
+  LIFECYCLE_STATE_STARTING = 5;
+  LIFECYCLE_STATE_RESTORING = 6;
 }
 
 message AgentActivity {

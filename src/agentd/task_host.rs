@@ -344,6 +344,8 @@ pub struct AgentTaskHost {
     #[cfg(target_os = "macos")]
     pr_index_hold: Mutex<Option<gitterm_core::work::pr_watch::BackgroundIndexHold>>,
     stopped: tokio_util::sync::CancellationToken,
+    #[cfg(target_os = "macos")]
+    update_drain: Arc<AtomicBool>,
     #[cfg(test)]
     pub(super) activity_enumerations: std::sync::atomic::AtomicUsize,
 }
@@ -798,6 +800,8 @@ impl AgentTaskHost {
             #[cfg(target_os = "macos")]
             pr_index_hold: Mutex::new(None),
             stopped: tokio_util::sync::CancellationToken::new(),
+            #[cfg(target_os = "macos")]
+            update_drain: Arc::default(),
             #[cfg(test)]
             activity_enumerations: Default::default(),
         });
@@ -848,6 +852,8 @@ impl AgentTaskHost {
             });
         }
         let driver_lock = owner.lock.lock().unwrap().as_ref().unwrap().clone();
+        #[cfg(target_os = "macos")]
+        let update_drain = owner.update_drain.clone();
         let driver = tokio::spawn(async move {
             let lock = driver_lock;
             let mut recovery_job: Option<tokio::task::JoinHandle<_>> = None;
@@ -991,16 +997,24 @@ impl AgentTaskHost {
             }
             // Also covers an owner dropped without the explicit clean barrier:
             // detached runtime drains accepted IO and reaps before unlocking.
+            #[cfg(target_os = "macos")]
+            let updating = update_drain.load(Ordering::Acquire);
+            #[cfg(not(target_os = "macos"))]
+            let updating = false;
             executor.lock().await.stop_effects();
             let drain_publishes = async {
-                let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                let work = async {
                     while let Some(event) = publishes.next().await {
                         let mut exec = executor.lock().await;
                         publishes.finish(&mut exec, event);
                     }
-                })
-                .await;
-                if drained.is_err() {
+                };
+                if updating {
+                    work.await;
+                } else if tokio::time::timeout(Duration::from_secs(5), work)
+                    .await
+                    .is_err()
+                {
                     publishes.stop_waiting();
                 }
             };
@@ -1016,12 +1030,26 @@ impl AgentTaskHost {
                     worktree_actions.finish(&mut *executor.lock().await, event);
                 }
             };
-            tokio::join!(
-                runs.shutdown(),
+            let (runs_drained, (), (), ()) = tokio::join!(
+                async {
+                    if updating {
+                        let ids = runs.shutdown_for_update().await;
+                        let executor = executor.clone();
+                        tokio::task::spawn_blocking(move || {
+                            executor.blocking_lock().interrupt_runs_for_update(&ids)
+                        })
+                        .await
+                        .map_err(|error| format!("record interrupted runs: {error}"))??;
+                    } else {
+                        runs.shutdown().await;
+                    }
+                    Ok::<(), String>(())
+                },
                 drain_publishes,
                 drain_cleanups,
                 drain_worktrees
             );
+            runs_drained?;
             let mut exec = executor.lock().await;
             if let Err(error) = exec.terminals.shutdown().await {
                 eprintln!("[agent] task shutdown failed; retaining ownership: {error}");
@@ -1667,6 +1695,11 @@ impl AgentTaskHost {
             snapshot.store_revision = revision;
             true
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn require_update_drain(&self) {
+        self.update_drain.store(true, Ordering::Release);
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {

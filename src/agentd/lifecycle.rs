@@ -7,7 +7,8 @@ use tonic::{Request, Response, Status};
 use super::{
     claude_chats::ChatActivity,
     protocol::v6::{
-        lifecycle_server::Lifecycle, AgentActivity, AgentHealth, LifecycleState, WatchHealthRequest,
+        lifecycle_server::Lifecycle, AgentActivity, AgentHealth, AgentUpdateReceipt,
+        CancelAgentUpdateRequest, LifecycleState, RequestAgentUpdateRequest, WatchHealthRequest,
     },
     server::{GitTermAgentService, PROTOCOL_VERSION},
 };
@@ -68,6 +69,11 @@ impl Activity {
         });
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn subscribe(&self) -> watch::Receiver<AgentActivity> {
+        self.0.subscribe()
+    }
+
     #[cfg(test)]
     pub(super) fn current(&self) -> AgentActivity {
         *self.0.borrow()
@@ -114,13 +120,7 @@ impl Lifecycle for HealthService {
         &self,
         request: Request<WatchHealthRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        let endpoint = if super::local_owner_server::owner_proof(&request).is_some() {
-            self.owner_endpoint
-        } else if self.distinct_legacy_owner && self.agent.is_local(&request) {
-            request.local_addr()
-        } else {
-            None
-        };
+        let endpoint = self.endpoint(&request);
         let owner = endpoint.is_some();
         let health = AgentHealth {
             agent_version: super::config::AGENT_VERSION.into(),
@@ -131,6 +131,16 @@ impl Lifecycle for HealthService {
             state: LifecycleState::Ready.into(),
             ..Default::default()
         };
+        #[cfg(target_os = "macos")]
+        if owner {
+            if let Some(updater) = &self.agent.updater {
+                return Ok(Response::new(watch_updates(
+                    health,
+                    self.agent.health_activity().subscribe(),
+                    updater.subscribe(),
+                )));
+            }
+        }
         let stream = if owner {
             watch_activity(health, self.agent.health_activity())
         } else {
@@ -138,6 +148,214 @@ impl Lifecycle for HealthService {
             Box::pin(stream::once(async move { Ok(health) }).chain(stream::pending()))
         };
         Ok(Response::new(stream))
+    }
+
+    async fn request_update(
+        &self,
+        request: Request<RequestAgentUpdateRequest>,
+    ) -> Result<Response<AgentUpdateReceipt>, Status> {
+        #[cfg(target_os = "macos")]
+        {
+            use super::protocol::v6::AgentUpdatePolicy;
+            use super::update::receipt::UpdatePolicy;
+            let updater = self.updater(&request)?;
+            let request = request.into_inner();
+            let policy = match request.policy() {
+                AgentUpdatePolicy::WhenIdle => UpdatePolicy::WhenIdle,
+                AgentUpdatePolicy::Now => UpdatePolicy::Now,
+                _ => return Err(Status::invalid_argument("update policy is required")),
+            };
+            let receipt = updater
+                .request(&request.request_id, policy, request.retry_failed_package)
+                .await
+                .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+            let current = *self.agent.health_activity().subscribe().borrow();
+            return Ok(Response::new(update_receipt(&receipt, &current)));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop(request);
+            Err(Status::unimplemented(
+                "this host uses its own service supervisor",
+            ))
+        }
+    }
+
+    async fn cancel_update(
+        &self,
+        request: Request<CancelAgentUpdateRequest>,
+    ) -> Result<Response<AgentUpdateReceipt>, Status> {
+        #[cfg(target_os = "macos")]
+        {
+            let updater = self.updater(&request)?;
+            let receipt = updater
+                .cancel(&request.into_inner().request_id)
+                .await
+                .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+            return Ok(Response::new(update_receipt(
+                &receipt,
+                &AgentActivity::default(),
+            )));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop(request);
+            Err(Status::unimplemented(
+                "this host uses its own service supervisor",
+            ))
+        }
+    }
+}
+
+impl HealthService {
+    fn endpoint<T>(&self, request: &Request<T>) -> Option<SocketAddr> {
+        if super::local_owner_server::owner_proof(request).is_some() {
+            self.owner_endpoint
+        } else if self.distinct_legacy_owner && self.agent.is_local(request) {
+            request.local_addr()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::result_large_err)] // Tonic's status contract.
+    fn updater<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<&super::update::driver::UpdateDriver, Status> {
+        self.endpoint(request)
+            .ok_or_else(|| Status::permission_denied("agent updates require the local owner"))?;
+        self.agent
+            .updater
+            .as_deref()
+            .ok_or_else(|| Status::unimplemented("this installation has no update supervisor"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn update_receipt(
+    receipt: &super::update::receipt::Receipt,
+    activity: &AgentActivity,
+) -> AgentUpdateReceipt {
+    use super::{
+        protocol::v6::{AgentUpdateError, AgentUpdatePolicy},
+        update::{
+            driver::blocked,
+            receipt::{UpdatePolicy, UpdateState},
+        },
+    };
+    let state = match receipt.state {
+        UpdateState::Staged => "staged",
+        UpdateState::UpdatePending => "update_pending",
+        UpdateState::Draining => "draining",
+        UpdateState::Activating => "activating",
+        UpdateState::Starting => "starting",
+        UpdateState::Restoring => "restoring",
+        UpdateState::Done => "done",
+        UpdateState::RolledBack => "rolled_back",
+        UpdateState::Failed => "failed",
+        UpdateState::Cancelled => "cancelled",
+    };
+    AgentUpdateReceipt {
+        request_id: receipt.request_id.clone(),
+        from_version: receipt.from.clone(),
+        to_version: receipt.to.clone(),
+        sha256: receipt.sha256.clone(),
+        policy: match receipt.policy {
+            UpdatePolicy::Now => AgentUpdatePolicy::Now,
+            UpdatePolicy::WhenIdle => AgentUpdatePolicy::WhenIdle,
+        }
+        .into(),
+        state: state.into(),
+        last_error: receipt.last_error.as_ref().map(|error| AgentUpdateError {
+            code: error.code.clone(),
+            detail: error.detail.clone(),
+            sha256: receipt.sha256.clone(),
+        }),
+        blocked_by: if receipt.state == UpdateState::UpdatePending
+            && receipt.policy == UpdatePolicy::WhenIdle
+        {
+            blocked(activity).into_iter().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn watch_updates(
+    mut health: AgentHealth,
+    mut activity: watch::Receiver<AgentActivity>,
+    mut updates: watch::Receiver<Option<super::update::receipt::Receipt>>,
+) -> HealthStream {
+    project_update(
+        &mut health,
+        *activity.borrow_and_update(),
+        updates.borrow_and_update().as_ref(),
+    );
+    let state = (
+        activity,
+        updates,
+        health.clone(),
+        Instant::now() + MIN_INTERVAL,
+    );
+    Box::pin(
+        stream::once(async move { Ok(health) }).chain(stream::unfold(
+            state,
+            |(mut activity, mut updates, mut last, mut deadline)| async move {
+                loop {
+                    tokio::select! {
+                        result = activity.changed() => result.ok()?,
+                        result = updates.changed() => result.ok()?,
+                    }
+                    tokio::time::sleep_until(deadline).await;
+                    let mut latest = last.clone();
+                    project_update(
+                        &mut latest,
+                        *activity.borrow_and_update(),
+                        updates.borrow_and_update().as_ref(),
+                    );
+                    if latest != last {
+                        last = latest.clone();
+                        deadline = Instant::now() + MIN_INTERVAL;
+                        return Some((Ok(latest), (activity, updates, last, deadline)));
+                    }
+                }
+            },
+        )),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn project_update(
+    health: &mut AgentHealth,
+    activity: AgentActivity,
+    receipt: Option<&super::update::receipt::Receipt>,
+) {
+    use super::update::receipt::UpdateState;
+    health.activity = Some(activity);
+    health.pending_update = None;
+    health.last_update = None;
+    health.last_error = None;
+    health.state = LifecycleState::Ready.into();
+    if let Some(receipt) = receipt {
+        let projection = update_receipt(receipt, &activity);
+        health.last_error.clone_from(&projection.last_error);
+        if receipt.state.is_end() {
+            health.last_update = Some(projection);
+            return;
+        }
+        health.pending_update = Some(projection);
+        health.state = match receipt.state {
+            UpdateState::Staged | UpdateState::UpdatePending => LifecycleState::UpdatePending,
+            UpdateState::Draining => LifecycleState::Draining,
+            UpdateState::Activating => LifecycleState::Activating,
+            UpdateState::Starting => LifecycleState::Starting,
+            UpdateState::Restoring => LifecycleState::Restoring,
+            _ => LifecycleState::Ready,
+        }
+        .into();
     }
 }
 

@@ -108,6 +108,8 @@ pub fn write_synced_from(
         if parent != temporary_directory {
             sync_directory(temporary_directory)?;
         }
+        #[cfg(test)]
+        super::guard::tests::durable_step();
         Ok(())
     })();
     result.with_context(|| format!("publish {}", path.display()))

@@ -84,6 +84,47 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             .await?;
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        Some("launchd-plist") => {
+            use std::{io::Write as _, path::Path};
+            let arguments: Vec<_> = args.collect();
+            let [flag, root] = arguments.as_slice() else {
+                return Err("usage: launchd-plist --root <absolute path>".into());
+            };
+            let root = Path::new(root);
+            if flag != "--root" || !root.is_absolute() {
+                return Err("usage: launchd-plist --root <absolute path>".into());
+            }
+            let home = gitterm::agentd::update::files::account_home()?;
+            std::io::stdout().write_all(&install::launchd_plist(&home, root)?)?;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("apply-update") => {
+            if args.next().is_some() {
+                return Err("apply-update takes no arguments".into());
+            }
+            tokio::task::spawn_blocking(gitterm::agentd::update::apply_update).await??;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("update-guard") => {
+            if args.next().is_some() {
+                return Err("update-guard takes no arguments".into());
+            }
+            tokio::task::spawn_blocking(gitterm::agentd::update::run_guard).await??;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Some("rollback") => {
+            let before_done = match args.next().as_deref() {
+                None => false,
+                Some("--before-done") if args.next().is_none() => true,
+                _ => return Err("usage: rollback [--before-done]".into()),
+            };
+            gitterm::agentd::update::rollback(before_done).await?;
+            Ok(())
+        }
         #[cfg(unix)]
         Some("install") => {
             if args.next().is_some() {

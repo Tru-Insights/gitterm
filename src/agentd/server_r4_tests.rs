@@ -145,6 +145,7 @@ for line in sys.stdin:
     let service = GitTermAgentService {
         agent_name: "fixture".into(),
         health_root: None,
+        updater: None,
         #[cfg(target_os = "macos")]
         artifacts: None,
         #[cfg(target_os = "macos")]

@@ -102,6 +102,8 @@ pub struct GitTermAgentService {
     agent_name: String,
     health_root: Option<Arc<PathBuf>>,
     #[cfg(target_os = "macos")]
+    pub(super) updater: Option<Arc<super::update::driver::UpdateDriver>>,
+    #[cfg(target_os = "macos")]
     artifacts: Option<Arc<artifacts::State>>,
     #[cfg(target_os = "macos")]
     terminal_logs: Option<Arc<super::terminal_logs::State>>,
@@ -289,6 +291,8 @@ impl GitTermAgentService {
             agent_name,
             health_root: None,
             #[cfg(target_os = "macos")]
+            updater: None,
+            #[cfg(target_os = "macos")]
             artifacts: None,
             #[cfg(target_os = "macos")]
             terminal_logs: None,
@@ -384,6 +388,10 @@ impl GitTermAgentService {
         ];
         if self.health_root.is_some() {
             capabilities.push(super::lifecycle::CAPABILITY.into());
+        }
+        #[cfg(target_os = "macos")]
+        if self.updater.is_some() {
+            capabilities.push(super::update::driver::CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
         if self.artifacts.is_some() {
@@ -4036,8 +4044,30 @@ pub async fn serve_at(
         return Err("auth token must not be empty".into());
     }
 
+    #[cfg(target_os = "macos")]
+    let starting_update = {
+        let root = config.store_dir.clone();
+        tokio::task::spawn_blocking(move || super::update::startup(&root)).await??
+    };
+    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
+    let local_listener =
+        if config.bind_addr.ip().is_loopback() || config.bind_addr.ip().is_unspecified() {
+            None
+        } else {
+            let address = gitterm_core::remote::task_host_link::local_address(config.bind_addr);
+            Some(tokio::net::TcpListener::bind(address).await?)
+        };
+    #[cfg(target_os = "macos")]
+    {
+        let root = config.store_dir.clone();
+        tokio::task::spawn_blocking(move || super::update::candidate_commit(&root)).await??;
+    }
     let expected_token = Arc::new(config.auth_token.clone());
     let own_token = super::local_host::own_token(&config.store_dir)?;
+    #[cfg(target_os = "macos")]
+    if starting_update == super::update::StartupMode::RepairOnly {
+        return serve_repair_only(config, expected_token, Arc::new(own_token), listener).await;
+    }
     // Hold the fence across recovery, serving and provider shutdown. A second
     // agent pointed at this store must never signal first agent's live providers.
     let _acp_store =
@@ -4075,6 +4105,12 @@ pub async fn serve_at(
     )
     .with_health(&config.store_dir)
     .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?;
+    #[cfg(target_os = "macos")]
+    {
+        service.updater =
+            super::update::driver::UpdateDriver::new(config.store_dir.clone()).await?;
+    }
+
     #[cfg(target_os = "macos")]
     {
         let root = config.store_dir.clone();
@@ -4297,30 +4333,58 @@ pub async fn serve_at(
         }
     };
     tokio::pin!(local_owner);
-    let remote = serve_address(
+    let remote = serve_bound(
         service.clone(),
         expected_token.clone(),
         Arc::new(own_token.clone()),
-        config.bind_addr,
+        listener,
     );
     let serving = async {
-        if config.bind_addr.ip().is_loopback() || config.bind_addr.ip().is_unspecified() {
-            remote.await
-        } else {
-            // A specific remote interface needs its own loopback listener; an
-            // unspecified bind above already accepts loopback on that port.
-            let local_addr = gitterm_core::remote::task_host_link::local_address(config.bind_addr);
-            let local = serve_address(service, expected_token, Arc::new(own_token), local_addr);
-            tokio::select! { result = remote => result, result = local => result }
+        match local_listener {
+            None => remote.await,
+            Some(listener) => {
+                let local = serve_bound(
+                    service.clone(),
+                    expected_token,
+                    Arc::new(own_token),
+                    listener,
+                );
+                tokio::select! { result = remote => result, result = local => result }
+            }
         }
     };
+    #[cfg(target_os = "macos")]
+    let (update_task, update_rx) = {
+        let (drain, update_rx) = tokio::sync::mpsc::channel(1);
+        let update_task = service.updater.clone().map(|updater| {
+            tokio::spawn(updater.drive(service.health_activity().clone(), drain, stopping.clone()))
+        });
+        (update_task, update_rx)
+    };
+    #[cfg(target_os = "macos")]
+    let mut update_rx = update_rx;
+    let update_request = async {
+        #[cfg(target_os = "macos")]
+        if let Some(drain) = update_rx.recv().await {
+            return drain;
+        }
+        std::future::pending().await
+    };
+    let mut update = None;
     let served = tokio::select! {
         result = serving => result.map_err(|e| e.to_string()),
         () = &mut local_owner => unreachable!("the local owner listener never ends the agent"),
         result = task_shutdown_signal() => result,
         () = &mut phone_server => unreachable!("phone monitor runs until server stops"),
         () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
+        drain = update_request => { update = Some(drain); Ok(()) },
     };
+    #[cfg(not(target_os = "macos"))]
+    let _: Option<()> = update;
+    #[cfg(target_os = "macos")]
+    if let Some(task) = update_task {
+        task.abort();
+    }
     reaper.abort();
     stopping.cancel();
     #[cfg(target_os = "macos")]
@@ -4339,6 +4403,10 @@ pub async fn serve_at(
     terminals.shutdown_terminals();
     let acp_drained = shutdown_chats.shutdown_acp().await;
     if let Some(tasks) = awake_service_for_shutdown.task_host() {
+        #[cfg(target_os = "macos")]
+        if update.is_some() {
+            tasks.require_update_drain();
+        }
         tasks.shutdown().await?;
     }
     #[cfg(target_os = "macos")]
@@ -4349,8 +4417,47 @@ pub async fn serve_at(
     logs_stopped?;
     acp_drained?;
     served?;
+    #[cfg(target_os = "macos")]
+    if let Some(update) = update {
+        update.activate().await?;
+    }
 
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn serve_repair_only(
+    config: AgentServerConfig,
+    expected_token: Arc<String>,
+    own_token: Arc<String>,
+    listener: tokio::net::TcpListener,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut service = GitTermAgentService::new(config.agent_name)
+        .with_health(&config.store_dir)
+        .with_local_host(&config.store_dir, own_token.as_ref().clone())?;
+    service.updater = super::update::driver::UpdateDriver::new(config.store_dir.clone()).await?;
+    let (drain, mut requested) = tokio::sync::mpsc::channel(1);
+    let stopping = tokio_util::sync::CancellationToken::new();
+    let _stop_update = stopping.clone().drop_guard();
+    let _driver = service.updater.clone().map(|updater| {
+        tokio::spawn(updater.drive(service.health_activity().clone(), drain, stopping))
+    });
+    let owner_proof = async {
+        let binding = super::device_identity::platform_binding()
+            .ok_or("repair requires the Mac's local-owner binding")?;
+        let identity = super::device_identity::DesktopIdentity::new(&config.store_dir, binding);
+        let bound = super::local_owner_server::bind(&config.store_dir).await?;
+        super::local_owner_server::serve(service.clone(), identity, own_token.clone(), bound)
+            .await?;
+        Ok::<(), Box<dyn Error + Send + Sync>>(())
+    };
+    let readonly = serve_bound(service.clone(), expected_token, own_token.clone(), listener);
+    tokio::select! {
+        result = readonly => result.map_err(Into::into),
+        result = owner_proof => result,
+        result = task_shutdown_signal() => result.map_err(Into::into),
+        Some(drain) = requested.recv() => drain.activate().await.map_err(Into::into),
+    }
 }
 
 /// The Stage 4 services for the local-owner listener. Their stores load
@@ -4398,17 +4505,6 @@ async fn task_shutdown_signal() -> Result<(), String> {
     }
 }
 
-async fn serve_address(
-    service: GitTermAgentService,
-    expected: Arc<String>,
-    own: Arc<String>,
-    address: SocketAddr,
-) -> Result<(), tonic::transport::Error> {
-    bearer_router(service, expected, own).serve(address).await
-}
-
-/// The bearer listener on a port the test already holds, so nothing else can take it first.
-#[cfg(test)]
 pub(super) async fn serve_bound(
     service: GitTermAgentService,
     expected: Arc<String>,
@@ -5773,6 +5869,8 @@ pub(super) mod tests {
         let service = GitTermAgentService {
             agent_name: "test-agent".to_string(),
             health_root: None,
+            #[cfg(target_os = "macos")]
+            updater: None,
             #[cfg(target_os = "macos")]
             artifacts: None,
             #[cfg(target_os = "macos")]

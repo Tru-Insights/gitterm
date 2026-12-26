@@ -120,6 +120,44 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     }
     atomic_write(&executable, &binary, 0o755)?;
 
+    let bytes = launchd_plist(home, &root)?;
+    atomic_write(&plist_path, &bytes, 0o600)?;
+    let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{AGENT_SERVICE_LABEL}");
+    // A loaded job retains its old ProgramArguments until it is booted out.
+    if launchctl.run(&["print", &service])? {
+        require_success(launchctl.run(&["bootout", &service])?, "bootout")?;
+        // bootout returns before launchd has removed the job; bootstrapping
+        // straight away fails with "Bootstrap failed: 5: Input/output error"
+        // and leaves the agent unloaded.
+        let mut waits = 0;
+        while launchctl.run(&["print", &service])? {
+            waits += 1;
+            if waits > 100 {
+                return Err(format!("launchctl bootout: {service} still loaded after 10s").into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    let plist_arg = plist_path.to_str().ok_or("non-UTF8 plist path")?;
+    let mut attempt = 1;
+    loop {
+        match launchctl
+            .run(&["bootstrap", &domain, plist_arg])
+            .and_then(|ok| require_success(ok, "bootstrap"))
+        {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt >= BOOTSTRAP_ATTEMPTS => return Err(error),
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+pub(super) fn launchd_plist(home: &Path, root: &Path) -> Result<Vec<u8>> {
+    let executable = home.join(".local/bin/gitterm-v6-agent");
     let mut dict = plist::Dictionary::new();
     dict.insert("Label".into(), AGENT_SERVICE_LABEL.into());
     dict.insert(
@@ -159,39 +197,7 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
     }
     let mut bytes = Vec::new();
     plist::Value::Dictionary(dict).to_writer_xml(&mut bytes)?;
-    atomic_write(&plist_path, &bytes, 0o600)?;
-    let domain = format!("gui/{uid}");
-    let service = format!("{domain}/{AGENT_SERVICE_LABEL}");
-    // A loaded job retains its old ProgramArguments until it is booted out.
-    if launchctl.run(&["print", &service])? {
-        require_success(launchctl.run(&["bootout", &service])?, "bootout")?;
-        // bootout returns before launchd has removed the job; bootstrapping
-        // straight away fails with "Bootstrap failed: 5: Input/output error"
-        // and leaves the agent unloaded.
-        let mut waits = 0;
-        while launchctl.run(&["print", &service])? {
-            waits += 1;
-            if waits > 100 {
-                return Err(format!("launchctl bootout: {service} still loaded after 10s").into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-    let plist_arg = plist_path.to_str().ok_or("non-UTF8 plist path")?;
-    let mut attempt = 1;
-    loop {
-        match launchctl
-            .run(&["bootstrap", &domain, plist_arg])
-            .and_then(|ok| require_success(ok, "bootstrap"))
-        {
-            Ok(()) => return Ok(()),
-            Err(error) if attempt >= BOOTSTRAP_ATTEMPTS => return Err(error),
-            Err(_) => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-        }
-    }
+    Ok(bytes)
 }
 
 const BOOTSTRAP_ATTEMPTS: u32 = 5;

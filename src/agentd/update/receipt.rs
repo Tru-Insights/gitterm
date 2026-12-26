@@ -12,6 +12,7 @@ use crate::agentd::state_handoff;
 const RECEIPT_FILE: &str = ".agent-update.json";
 const LOCK_FILE: &str = ".agent-update.lock";
 const FAILED_FILE: &str = ".agent-update-failed.json";
+const RETAINED_FILE: &str = ".agent-update-retained.json";
 const MAX_FAILURES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +83,22 @@ pub struct UpdateFailure {
     pub detail: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct RetainedBackup {
+    pub(super) sha256: String,
+    pub(super) plist_sha256: String,
+}
+
+impl RetainedBackup {
+    pub(super) fn read(root: &Path) -> Result<Option<Self>> {
+        read_json(&root.join(RETAINED_FILE))
+    }
+
+    pub(super) fn write(&self, lock: &UpdateLock) -> Result<()> {
+        lock.write_json(RETAINED_FILE, self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
     pub request_id: String,
@@ -94,6 +111,8 @@ pub struct Receipt {
     pub prev_sha256: Option<String>,
     pub prev_plist_sha256: Option<String>,
     pub candidate_plist_sha256: Option<String>,
+    #[serde(default)]
+    pub candidate_generation: Option<String>,
     pub policy: UpdatePolicy,
     pub state: UpdateState,
     pub deadline_secs: u64,
@@ -253,6 +272,7 @@ mod tests {
             prev_sha256: None,
             prev_plist_sha256: None,
             candidate_plist_sha256: None,
+            candidate_generation: None,
             policy: UpdatePolicy::WhenIdle,
             state: UpdateState::Staged,
             deadline_secs: 90,

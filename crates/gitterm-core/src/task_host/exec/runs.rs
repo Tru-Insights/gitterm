@@ -403,7 +403,26 @@ impl<W: WorkerTerminals, D: DeliverySink> Executor<W, D> {
         }
     }
 
-    /// Iced's `finish_delegation`. A run stopped by shutdown records nothing.
+    pub fn interrupt_runs_for_update(&mut self, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        let store = self.drain_store()?;
+        for id in ids {
+            if store
+                .delegation(id)
+                .is_some_and(|row| row.status.is_active())
+            {
+                store
+                    .set_delegation_status(id, DelegationStatus::Interrupted, &timestamp)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Iced's `finish_delegation`. A run stopped by normal shutdown records nothing.
     pub async fn finish_run(&mut self, id: &str, outcome: Outcome) -> Vec<ExecutorEffect> {
         self.effects.runs.remove(id);
         if !self.continues("finish") {

@@ -825,7 +825,8 @@ receipt uses the arm already recorded in it.
    retained `~/.local/bin/gitterm-v6-agent.prev` and its plist from the old
    inputs when finalizing a successful unequal-hash update. An equal-hash
    repair uses the currently installed plist for restore and keeps the
-   older retained pair. Its old executable hash is the candidate hash.
+   older retained pair and its recorded hashes. Its old executable hash
+   is the candidate hash.
    Under the lock, the activator re-reads the receipt and its arm,
    commits `activating` with the acknowledged nonce and kicks the guard.
    A live activator repeats the kick every few seconds until booted out.
@@ -851,7 +852,12 @@ zero if there is none.
   before bootstrap and boot out and wait for absence again if the job
   was loaded in the meantime.
 - **`starting`:** make sure the candidate job is loaded. Bootstrap
-  failure transitions to restore. Wait for any receipt state change
+  failure transitions to restore. The staged plist carries a generation
+  in its environment and the receipt records it. The guard checks that
+  value in launchd's loaded definition after a restart, and the candidate
+  checks its own environment before committing `done`. This closes the
+  interruption between writing `starting` and the final bootout if a
+  launcher loaded the old definition during activation. Wait for any receipt state change
   with a fresh awake-time deadline for each guard start. The default
   is 90 s until the measured deadline is set to at least three times
   the slower restart and store-open time (§5 slice 0).
@@ -958,7 +964,7 @@ serving agent, matching pair and `done` or `rolled_back`.
 | `activating` written, first post-commit kick pending | Installed `O`; both input pairs durable; old job may already be unloaded | The armed guard reads the receipt on its next check or on activator exit. Launchd restarts a killed guard. Recovery starts during this login even with no running old agent. | Installer interruption between activation commit and first guard action, loaded and unloaded; real-launchd handoff |
 | Explicit `restoring` written, first post-commit kick pending | Installed pair may be unloaded; the restore pair is durable | The acknowledged guard picks up `restoring` on the receipt check or activator exit. | Both rollback commands interrupted between arm, receipt commit and first guard action |
 | `activating`, guard after bootout or either rename | Job absent; `O`, partial pair or `C` installed | Launchd restarts the interrupted guard. It verifies and replays the copies; at login a Stage 8 agent waits and kicks the guard. | Guard interruption matrix and real-launchd bootout interruption |
-| `starting` before or after bootstrap | `C`; job may be absent, starting or hung | The guard ensures it is loaded and resumes the awake-time wait. It restores after failure or timeout, booting out a hung lock holder. | Guard interruption matrix and cold-login run |
+| `starting` before or after bootstrap | `C`; job may be absent, starting or hung, or still have the old definition | The guard verifies the loaded generation before waiting. It replaces a stale job definition and restores after failure or timeout, booting out a hung lock holder. | Guard interruption matrix, stale loaded plist on re-entry and cold-login run |
 | `starting`, deadline races `done` | `C`; job may have been booted out to release the lock | The candidate's locked commit wins if it got there first. The guard re-reads and loads `C`; otherwise it commits `restoring`. | `update_lock_sound`, `done_before_store_changes` |
 | `restoring`, bootout through failed-package write | `C`, partial pair or `O`; backups retained | The re-run guard repeats bootout and hash-checked restoring copies. A repeated failed-package write is idempotent by request ID. | Guard interruption matrix, `plist_change_ordering`, `no_update_loop` |
 | End state before bootstrap, cleanup or finalization marker | Matching `C` or `O` in the successful cases | The guard resumes finalization. It preserves a newer arm and considers it before going idle. A retry after a finalized failure starts fresh even with the same request ID. Later logins with neither unfinished work nor an arm leave the agent job alone. | Guard interruption matrix; B arms while A finishes; same-ID retry after rollback with guard restarted; idle login |
@@ -977,15 +983,16 @@ because the old preflight had already let the guard exit. Both labels
 were removed. The armed handoff keeps the guard available across that
 write; the 30 s acknowledgement bound allows for the measured throttle.
 
-The implementation's real-launchd check uses scratch labels and a scratch home.
-Kill the installer immediately after writing `activating` for an
-unloaded agent; kill the guard after agent bootout; separately
-cold-bootstrap both jobs with a failing candidate. All three cases
-must recover unattended. Record
-the results of a kick to a running guard, a kick inside its throttle,
-bootstrap of a disabled guard, and whether a guard binary refresh
-repeats the background item notice if that is observable. Remove both
-scratch jobs and verify absence with `launchctl list`.
+The scratch handoff probe recovered an unloaded agent after the installer
+wrote `activating` and died before issuing another kick. The compiled
+guard recovered after it was killed following agent bootout and after a
+cold bootstrap with a failing candidate. `launchctl list` confirmed
+cleanup. A kick to a running guard returned 0 and preserved its PID. A
+kick inside the throttle returned 0 after about 10 seconds. Bootstrapping
+a disabled unloaded job returned 5. Disabling an already loaded job
+preserved its PID and its process still restarted after a signal.
+`launchctl print` reported the loaded plist generation. The shell probe
+could not observe macOS background-item notifications.
 
 ### 3.5 Mixed versions
 
