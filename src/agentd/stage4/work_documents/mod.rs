@@ -10,6 +10,7 @@ use gitterm_core::{
     chat_facts::{self, ChatFacts},
     chats::{ChatBackend, ChatIndexEntry},
     find::publication::{Scope, Snapshot},
+    remote::catalog::CatalogDelta,
     tasks::{TaskLifecycle, TaskRecord, TaskStore},
     work::{
         documents::{GitDiscovery, ScanRequest},
@@ -167,7 +168,7 @@ impl RepoInput {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Demand {
     refresh: bool,
     rebind: bool,
@@ -365,6 +366,22 @@ impl Projector {
     }
 }
 
+/// What a catalog change asks of this workspace's documents. A plain row change
+/// (a tab switch writes one) only compares the scope: rebinding runs git once
+/// per repo.
+fn catalog_demand(delta: &CatalogDelta, uid: &str) -> Option<Demand> {
+    let rebind = delta.removed.iter().any(|removed| removed == uid)
+        || delta.repo.is_some()
+        || delta
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.repos.is_some());
+    (rebind || delta.rows.iter().any(|row| row.workspace_uid == uid)).then(|| Demand {
+        rebind,
+        ..Default::default()
+    })
+}
+
 async fn drive(
     uid: String,
     catalog: CatalogWriter,
@@ -434,11 +451,11 @@ async fn drive(
                     break;
                 }
                 event = catalogs.recv() => match event {
-                    Ok(delta) if delta.rows.iter().any(|row| row.workspace_uid == uid)
-                        || delta.removed.contains(&uid) || delta.repo.is_some()
-                        || delta.owner.as_ref().is_some_and(|owner| owner.repos.is_some()) => {
-                        demand.rebind = true;
-                        break;
+                    Ok(delta) => {
+                        if let Some(change) = catalog_demand(&delta, &uid) {
+                            demand = change;
+                            break;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         demand.rebind = true;
@@ -446,7 +463,6 @@ async fn drive(
                         break;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                    _ => {}
                 },
                 event = tasks.changed() => {
                     if event.is_err() { return; }
@@ -568,4 +584,29 @@ fn work_documents_rebind_for_repo_events_on_canonical_checkouts() {
     assert!(repo.matches(&alias));
     assert!(repo.matches(&checkout.canonicalize().unwrap()));
     assert!(!repo.matches(&root.path().join("elsewhere")));
+}
+
+#[test]
+fn a_tab_switch_does_not_rebind_document_roots() {
+    use gitterm_core::remote::catalog::ChangedRow;
+
+    let mut delta = CatalogDelta {
+        catalog_id: "host".into(),
+        from_revision: 1,
+        revision: 2,
+        rows: vec![ChangedRow {
+            workspace_uid: "w".into(),
+            row: serde_json::json!({"workspace_uid": "w", "active_tab": 1}),
+        }],
+        order: None,
+        removed: vec![],
+        active_workspace: Some(0),
+        phone_allow_auto_mode: None,
+        repo: None,
+        owner: None,
+    };
+    assert_eq!(catalog_demand(&delta, "w"), Some(Demand::default()));
+    assert_eq!(catalog_demand(&delta, "other"), None);
+    delta.removed.push("w".into());
+    assert!(catalog_demand(&delta, "w").unwrap().rebind);
 }

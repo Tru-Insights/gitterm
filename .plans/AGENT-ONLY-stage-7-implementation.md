@@ -2922,8 +2922,9 @@ changes.
     by a run wins even when the terminal later overwrites that line. Agents
     without RunUrl events leave the Open URL button unavailable.
 20. **Work documents follow native events while the sidebar is open.** A
-    catalog or Repo event or Refresh resolves a retargeted document-root
-    symlink. Until then, a path change above that root can leave its rows
+    Repo event, a change to the workspace's folders or repos, or Refresh
+    resolves a retargeted document-root symlink; a plain workspace row change,
+    such as a tab switch, does not run git. Until then, a path change above that root can leave its rows
     stale. The agent presents observable native stream failures and retries
     them with backoff. If the documents worker itself exits, the visible
     list retains its rows with a notice. Closing the last Work subscriber
@@ -2936,6 +2937,10 @@ changes.
     configuration on the next install. Agents without the document stream
     capability show an update notice in Documents. Their running counts are
     unavailable through Work.
+    The Documents heading and its notice can show above "Loading…" before the
+    summary arrives. Documents written by chats known only from saved facts
+    are listed. Worktrees come from git rather than registration files:
+    prunable ones are dropped and linked ones are sorted by path.
 
 Kept as v6: status reducer constants; no git file watchers; Find coverage
 (Claude, Codex, Pi), order and matching; the watcher floor and 60 s safety
