@@ -1356,7 +1356,11 @@ impl WorkSidebar {
                             this.previous_data = Some(data.clone());
                             this.pr_plans = plans;
                             this.pr_accounts = accounts;
+                            let roots = this.saved_root_activity();
                             data.apply(&mut this.state.borrow_mut());
+                            if roots != this.saved_root_activity() {
+                                cx.emit(SavedRootsChanged);
+                            }
                             #[cfg(not(test))]
                             this.state.borrow_mut().apply_repo_rows(
                                 this.workspace.id,
@@ -3249,6 +3253,21 @@ fn marker(expanded: bool) -> &'static str {
 }
 
 impl EventEmitter<WorkSidebarOutcome> for WorkSidebar {}
+
+pub(crate) struct SavedRootsChanged;
+impl EventEmitter<SavedRootsChanged> for WorkSidebar {}
+
+impl WorkSidebar {
+    fn saved_root_activity(&self) -> Vec<(String, std::time::SystemTime)> {
+        self.state
+            .borrow()
+            .pane(self.workspace.id)
+            .into_iter()
+            .flat_map(|pane| &pane.summary.coordinators)
+            .map(|root| (root.id.clone(), root.active))
+            .collect()
+    }
+}
 
 impl Render for WorkSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

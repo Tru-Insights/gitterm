@@ -123,7 +123,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     // Existing local process, browser telemetry, terminal and file sampling.
     ("shell/src/browser.rs", "start_browser_poll", "timer(Duration::from_secs(1))"),
     ("shell/src/chat/background.rs", "watch_chat_background", "timer(SNAPSHOT_SWEEP)"),
-    ("shell/src/lib.rs", "with_owner_settings", "timer(std::time::Duration::from_secs(15))"),
     ("shell/src/lib.rs", "run_repo", "timer(std::time::Duration::from_secs(2))"),
     ("shell/src/lifetime.rs", "watch_signals", "timer(Duration::from_millis(200))"),
     ("shell/src/view_preferences.rs", "sync_log_mirroring", "timer(std::time::Duration::from_millis(20))"),
@@ -438,6 +437,26 @@ fn gpui_mirrors_guard_rejects_planted_timer_and_snapshot_polls() {
             "{source}: {findings:?}"
         );
     }
+}
+
+#[test]
+fn gpui_mirrors_guard_rejects_the_removed_saved_facts_timer() {
+    let mut guard = Guard::default();
+    guard.add_source(
+        Path::new("shell/src/lib.rs"),
+        r#"
+        async fn with_owner_settings() {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(15)).await;
+                shell.refresh_saved_facts();
+            }
+        }
+    "#,
+    );
+    assert!(guard
+        .findings()
+        .iter()
+        .any(|finding| finding.contains("timer constructed")));
 }
 
 #[test]

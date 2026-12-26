@@ -564,6 +564,33 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     check_attention_pulse_budget(cx, false);
 }
 
+#[gpui::test]
+fn saved_facts_and_repo_keys_do_not_poll(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (_root, _checkouts, shell, _chats, cx) = big_fixture(cx);
+    cx.run_until_parked();
+    let reads = crate::roster_sync_tests::FACTS_READS.get();
+    let resolves = crate::typing_redraw_tests::REPO_KEY_RESOLVES.get();
+    let mirror_loads = |cx: &App| {
+        cx.try_global::<crate::task_host::GpuiTaskHost>()
+            .map(|host| host.0.read(cx).test_mirror_store_loads())
+    };
+    let old_store_loads = shell.read_with(cx, |_, cx| mirror_loads(cx));
+    for _ in 0..7 {
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+    }
+    assert_eq!(crate::roster_sync_tests::FACTS_READS.get(), reads);
+    assert_eq!(
+        crate::typing_redraw_tests::REPO_KEY_RESOLVES.get(),
+        resolves
+    );
+    assert_eq!(
+        shell.read_with(cx, |_, cx| mirror_loads(cx)),
+        old_store_loads
+    );
+}
+
 /// The same idle ceilings with a real Watch and production row projection.
 #[gpui::test]
 fn big_workspace_agent_attention_pulse_budget(cx: &mut TestAppContext) {

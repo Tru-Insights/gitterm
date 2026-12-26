@@ -2832,6 +2832,13 @@ changes.
     still-running cards finished when Claude exits. The old watcher followed
     those runs until their own exit. Up to 50 finished cards survive an app
     restart while the agent keeps that Claude chat alive.
+16. **Repo settings and workspace-bar facts follow their inputs.** Canonical
+    repo keys follow native changes to configured paths. Saved PR and chat
+    facts update from the owner stream, and recent Work roots expire at their
+    seven-day deadline. The agent's last repo-key projection remains on screen
+    during a disconnect. An older agent can leave repo settings unavailable
+    until it is updated. Roster membership after an external path alias change
+    can remain stale until the next affected task or catalog change.
 
 Kept as v6: status reducer constants; no git file watchers; Find coverage
 (Claude, Codex, Pi), order and matching; the watcher floor and 60 s safety

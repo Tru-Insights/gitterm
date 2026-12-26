@@ -434,13 +434,19 @@ impl WorkspaceCatalog for CatalogService {
     ) -> Result<Response<Self::WatchStream>, Status> {
         let access = self.read_access(&request).await?;
         let mut changes = self.writer.subscribe();
-        let initial = encode_snapshot(
-            self.writer.snapshot().map_err(status)?,
-            access.full,
-            access.connection_snapshot,
-        )
-        .await
-        .map_err(status)?;
+        let writer = self.writer.clone();
+        let mut current = writer.snapshot().map_err(status)?;
+        let (mut keys, mut keys_error) = if request.get_ref().repo_keys && access.full {
+            match super::repo_keys::Feed::open(current.clone()) {
+                Ok(feed) => (Some(feed), None),
+                Err(error) => (None, Some(error.to_string())),
+            }
+        } else {
+            (None, None)
+        };
+        let initial = encode_snapshot(current.clone(), access.full, access.connection_snapshot)
+            .await
+            .map_err(status)?;
         let mut projection = (!access.full)
             .then(|| WatchProjection::new(&initial.document_json))
             .transpose()
@@ -449,6 +455,8 @@ impl WorkspaceCatalog for CatalogService {
         tokio::spawn(async move {
             let mut revision = initial.revision;
             let mut sent_revision = revision;
+            let mut pending_keys: Option<gitterm_core::remote::protocol::v6::CatalogRepoKeys> =
+                None;
             let catalog_id = initial.catalog_id.clone();
             if send
                 .send(Ok(CatalogWatchEvent {
@@ -460,10 +468,52 @@ impl WorkspaceCatalog for CatalogService {
                 return;
             }
             loop {
+                if pending_keys
+                    .as_ref()
+                    .is_some_and(|update| update.revision <= revision)
+                {
+                    let event =
+                        Event::RepoKeys(pending_keys.take().expect("ready repo keys update"));
+                    if send
+                        .send(Ok(CatalogWatchEvent { event: Some(event) }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                if let Some(error) = keys_error.take() {
+                    let event =
+                        Event::RepoKeys(gitterm_core::remote::protocol::v6::CatalogRepoKeys {
+                            revision,
+                            error: Some(format!("Watch repo settings paths: {error}")),
+                            ..Default::default()
+                        });
+                    if send
+                        .send(Ok(CatalogWatchEvent { event: Some(event) }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 let next = tokio::select! {
                     result = changes.recv() => result,
                     () = send.closed() => break,
                     () = access.revoked.cancelled() => break,
+                    result = async { keys.as_mut().expect("repo keys watch").1.recv().await }, if keys.is_some() && pending_keys.is_none() => {
+                        match result {
+                            Some(Ok(update)) => {
+                                pending_keys = Some(update);
+                            }
+                            Some(Err(error)) => {
+                                keys_error = Some(error.to_string());
+                                keys = None;
+                            }
+                            None => keys = None,
+                        }
+                        continue;
+                    }
                 };
                 let result = match next {
                     Ok(delta) if delta.catalog_id == catalog_id && delta.revision <= revision => {
@@ -485,6 +535,41 @@ impl WorkspaceCatalog for CatalogService {
                         } else {
                             delta
                         };
+                        if let Some((feed, _)) = &keys {
+                            if let Ok(new) = writer.snapshot() {
+                                let changed = new.revision != delta.revision
+                                    || current.revision != delta.from_revision
+                                    || delta.repo.is_some()
+                                    || delta
+                                        .owner
+                                        .as_ref()
+                                        .is_some_and(|owner| owner.repos.is_some())
+                                    || !delta.removed.is_empty()
+                                    || delta.rows.iter().any(|row| {
+                                        current.workspace_row(&row.workspace_uid).is_none_or(
+                                            |prior| {
+                                                [
+                                                    "active",
+                                                    "dir",
+                                                    "home",
+                                                    "repos",
+                                                    "location",
+                                                    "remote_session",
+                                                ]
+                                                .into_iter()
+                                                .any(|field| prior.get(field) != row.row.get(field))
+                                            },
+                                        )
+                                    });
+                                if changed {
+                                    if let Err(error) = feed.catalog(new.clone()) {
+                                        keys_error = Some(error.to_string());
+                                        keys = None;
+                                    }
+                                }
+                                current = new;
+                            }
+                        }
                         sent_revision = revision;
                         match tokio::task::spawn_blocking(move || encode_delta(&delta)).await {
                             Ok(encoded) => encoded

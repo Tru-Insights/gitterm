@@ -40,6 +40,7 @@ use super::{
 pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, WorkerResultSink>;
 const CRASH_MARKER: &str = ".task-host-running";
 
+mod durable_changes;
 pub(super) mod progress;
 #[cfg(target_os = "macos")]
 mod transfer;
@@ -335,6 +336,7 @@ pub struct AgentTaskHost {
     runtime: Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>,
     connection: Mutex<Option<TaskMcpConnection>>,
     snapshots: watch::Sender<WatchTasksEvent>,
+    durable_changes: Arc<durable_changes::Changes>,
     prs_stream: Arc<super::pr_stream::PrStream>,
     legacy_prs: watch::Sender<Option<Arc<String>>>,
     browser: RwLock<Option<super::browser_host::BrowserHost>>,
@@ -651,7 +653,15 @@ impl AgentTaskHost {
         let prs = watch_legacy_workspaces(prs, root);
         #[cfg(target_os = "macos")]
         let attention = local.attention().filter(|_| !preview).cloned();
+        let durable_changes = Arc::new(durable_changes::Changes::default());
         if let Some(store) = executor.host.store_mut().as_mut() {
+            durable_changes.seed(store.revision());
+            let changes = Arc::downgrade(&durable_changes);
+            store.add_commit_observer(move |store, tasks, delegations| {
+                if let Some(changes) = changes.upgrade() {
+                    changes.committed(store, tasks, delegations);
+                }
+            });
             prs.use_committed_tasks(store);
             if !preview {
                 progress.reset_tasks();
@@ -736,6 +746,7 @@ impl AgentTaskHost {
             subsystems: task_subsystems("", ""),
             task_progress: None,
             task_presence: None,
+            durable_changes: None,
         });
         for (name, error) in [
             ("task_mcp", task_bind_error.as_deref()),
@@ -805,6 +816,7 @@ impl AgentTaskHost {
             connection: Mutex::new(Some(connection)),
             snapshots,
             prs_stream: Arc::default(),
+            durable_changes,
             legacy_prs: watch::channel(None).0,
             browser: RwLock::new(browser),
             browser_root: RwLock::new(browser_root.to_owned()),
@@ -1301,6 +1313,7 @@ impl AgentTaskHost {
             receiver
         });
         let mut snapshots = self.snapshots.subscribe();
+        let durable_changes = self.durable_changes.clone();
         let progress = self.progress.clone();
         let (mut initial_progress, mut progress_rx) = if options.progress {
             let (snapshot, receiver) = progress.subscribe();
@@ -1356,6 +1369,9 @@ impl AgentTaskHost {
                             },
                             task_progress: initial_progress.take(),
                             task_presence: None,
+                            durable_changes: seen.as_ref().and_then(|previous| {
+                                durable_changes.since(previous.store_revision, event.store_revision)
+                            }),
                         };
                         seen = Some(WatchTasksEvent {
                             workers: snapshot.workers.clone(),

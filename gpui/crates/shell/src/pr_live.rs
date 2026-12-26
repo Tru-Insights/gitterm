@@ -14,13 +14,28 @@ use gitterm_core::{
 };
 use gpui::{App, Global};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
 };
+
+#[derive(Default)]
+pub(crate) struct SavedFactsChange {
+    pub(crate) reset: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) prs: HashSet<String>,
+    pub(crate) plans: HashSet<String>,
+    pub(crate) facts: HashSet<(gitterm_core::chats::ChatBackend, String)>,
+}
+
+impl SavedFactsChange {
+    fn is_empty(&self) -> bool {
+        !self.reset && self.prs.is_empty() && self.plans.is_empty() && self.facts.is_empty()
+    }
+}
 
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Snapshot {
@@ -39,6 +54,7 @@ pub(crate) struct LivePrs {
     commands: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
     snapshot: Arc<Mutex<Snapshot>>,
     revision: Arc<AtomicU64>,
+    facts_changes: tokio::sync::broadcast::Sender<Arc<SavedFactsChange>>,
 }
 
 impl Global for LivePrs {}
@@ -64,6 +80,7 @@ impl LivePrs {
                 ..Default::default()
             })),
             revision: Default::default(),
+            facts_changes: tokio::sync::broadcast::channel(32).0,
         };
         if let Ok(link) = &live.link {
             pr_stream::start(live.clone(), link.clone(), cx);
@@ -78,6 +95,7 @@ impl LivePrs {
             commands: None,
             snapshot: Arc::new(Mutex::new(snapshot)),
             revision: Default::default(),
+            facts_changes: tokio::sync::broadcast::channel(32).0,
         }
     }
 
@@ -167,14 +185,27 @@ impl LivePrs {
         self.revision.load(Ordering::Acquire)
     }
 
+    pub(crate) fn saved_facts_changes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<Arc<SavedFactsChange>> {
+        self.facts_changes.subscribe()
+    }
+
     fn changed(&self) {
         self.revision.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn mirror_unavailable(&self, error: String) {
         if let Ok(mut snapshot) = self.snapshot.lock() {
+            let changed = !snapshot.offline || snapshot.error.as_ref() != Some(&error);
             snapshot.offline = true;
-            snapshot.error = Some(error);
+            snapshot.error = Some(error.clone());
+            if changed {
+                let _ = self.facts_changes.send(Arc::new(SavedFactsChange {
+                    error: Some(error),
+                    ..Default::default()
+                }));
+            }
         }
     }
 }

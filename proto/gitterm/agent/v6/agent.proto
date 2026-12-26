@@ -930,6 +930,16 @@ message WatchTasksEvent {
   // Local owner only. First snapshot replaces rows, later updates change individual rows.
   TaskProgressUpdate task_progress = 7;
   TaskPresenceUpdate task_presence = 8;
+  // Absent on the first snapshot or when the recipient needs a fresh seed.
+  TaskDurableChanges durable_changes = 9;
+}
+message TaskDurableChanges {
+  repeated TaskStoreRow tasks = 1;
+  repeated TaskStoreRow delegations = 2;
+}
+message TaskStoreRow {
+  uint64 slot = 1;
+  string id = 2;
 }
 message TaskPresenceUpdate {
   bool replace = 1;
@@ -1119,7 +1129,10 @@ message CatalogActivateRequest {
   optional string replace_catalog_id = 4;
 }
 
-message CatalogSnapshotRequest {}
+message CatalogSnapshotRequest {
+  // Opt in to the local owner's canonical path projection on Watch.
+  bool repo_keys = 1;
+}
 
 message CatalogDocument {
   string catalog_id = 1;
@@ -1132,7 +1145,21 @@ message CatalogWatchEvent {
   oneof event {
     CatalogDocument snapshot = 1;
     bytes delta_json = 2;
+    CatalogRepoKeys repo_keys = 3;
   }
+}
+
+message CatalogRepoKeys {
+  uint64 revision = 1;
+  bool replace = 2;
+  repeated CatalogRepoKey rows = 3;
+  optional string error = 4;
+}
+
+message CatalogRepoKey {
+  string configured_path = 1;
+  // Native Unix path bytes. Absent on removal.
+  optional bytes canonical_path = 2;
 }
 
 message CatalogMutationRequest {

@@ -232,6 +232,7 @@ pub(crate) fn fixture_with(
         shell.set_local_home(&local_home);
         shell
     });
+    shell.update(cx, |shell, cx| shell.connect_remotes(cx));
     cx.simulate_resize(size(px(1400.), px(800.)));
     draw(cx);
     (Fixture { root, shell, fake }, cx)

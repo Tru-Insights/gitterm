@@ -64,8 +64,15 @@ impl RosterFacts {
         tasks: &TaskSource,
     ) -> anyhow::Result<Self> {
         let store = tasks.load()?;
+        Ok(Self::from_store(catalog, &store))
+    }
+
+    pub(crate) fn from_store(
+        catalog: &crate::workspace_config::IcedCatalog,
+        store: &gitterm_core::tasks::TaskStore,
+    ) -> Self {
         let mut paths = CanonicalPathMemo::default();
-        Ok(Self {
+        Self {
             tasks: store.tasks().to_vec(),
             workspace_tasks: workspace_task_ids(catalog.open(), store.tasks(), &mut paths),
             workers: store.delegations().iter().rev().cloned().collect(),
@@ -78,7 +85,7 @@ impl RosterFacts {
                 })
                 .flat_map(|w| w.tabs.iter().cloned())
                 .collect(),
-        })
+        }
     }
 }
 
@@ -92,18 +99,59 @@ fn workspace_task_ids<'a>(
     tasks: &[gitterm_core::tasks::TaskRecord],
     paths: &mut CanonicalPathMemo,
 ) -> std::collections::HashMap<WorkspaceId, std::collections::HashSet<String>> {
-    workspaces
-        .map(|(id, workspace)| {
-            (
-                id,
-                tasks
-                    .iter()
-                    .filter(|task| task_in_workspace(task, workspace, paths))
-                    .map(|task| task.task_id.clone())
-                    .collect(),
-            )
-        })
-        .collect()
+    use gitterm_core::{
+        remote::config::WorkspaceLocationConfig,
+        tasks::{TaskLifecycle, WorkspaceLocationIdentity},
+    };
+    use std::{collections::HashMap, path::Path};
+    let mut local = HashMap::<_, Vec<_>>::new();
+    let mut remote = HashMap::<_, Vec<_>>::new();
+    let mut members: HashMap<_, std::collections::HashSet<_>> = HashMap::new();
+    for (id, workspace) in workspaces {
+        members.insert(id, Default::default());
+        if crate::work_focus::local(workspace) {
+            let dir = paths.canonicalized(Path::new(&workspace.dir));
+            let root = match &workspace.location {
+                Some(WorkspaceLocationConfig::Local { root }) => {
+                    paths.canonicalized(Path::new(root))
+                }
+                _ => dir.clone(),
+            };
+            if root != dir {
+                local.entry(root).or_default().push(id);
+            }
+            local.entry(dir).or_default().push(id);
+        } else if let Some(WorkspaceLocationConfig::RemoteAgent {
+            remote_id, root, ..
+        }) = &workspace.location
+        {
+            remote
+                .entry((remote_id.as_str(), root.as_str()))
+                .or_default()
+                .push(id);
+        }
+    }
+    for task in tasks
+        .iter()
+        .filter(|task| task.lifecycle != TaskLifecycle::Archived)
+    {
+        let matches = match &task.workspace.location {
+            WorkspaceLocationIdentity::Local { directory } if !local.is_empty() => {
+                local.get(&paths.canonicalized(directory))
+            }
+            WorkspaceLocationIdentity::RemoteAgent { remote_id, root } => {
+                remote.get(&(remote_id.as_str(), root.as_str()))
+            }
+            _ => None,
+        };
+        for id in matches.into_iter().flatten() {
+            members
+                .get_mut(id)
+                .expect("workspace was indexed")
+                .insert(task.task_id.clone());
+        }
+    }
+    members
 }
 
 /// Where the panes read tasks and delegations (H5b B8b): the preview task
@@ -637,7 +685,7 @@ pub(crate) struct IcedWorkData {
 }
 
 #[derive(Default)]
-struct CanonicalPathMemo {
+pub(super) struct CanonicalPathMemo {
     paths: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
     #[cfg(test)]
     calls: usize,
@@ -658,7 +706,7 @@ impl CanonicalPathMemo {
     }
 }
 
-fn task_in_workspace(
+pub(super) fn task_in_workspace(
     task: &gitterm_core::tasks::TaskRecord,
     saved: &gitterm_core::workspace_config::WorkspaceConfig,
     paths: &mut CanonicalPathMemo,

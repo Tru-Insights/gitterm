@@ -108,6 +108,7 @@ mod repo_client;
 mod review_reload;
 #[cfg(test)]
 mod roster_sync_tests;
+mod saved_facts;
 pub mod session_picker;
 pub mod session_strip;
 mod sessions;
@@ -167,8 +168,9 @@ use layout::{LayoutStore, SidebarMode};
 use pane::{PANEL_NAME, Pane, PaneKind};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 use theme::Palette;
 
@@ -277,7 +279,7 @@ pub struct Shell {
     selected_task: Option<String>,
     context_mru: Vec<Option<String>>,
     roster_subscriptions: HashMap<gpui::EntityId, (Subscription, Subscription)>,
-    roster_observers: HashMap<WorkspaceId, Subscription>,
+    roster_observers: HashMap<WorkspaceId, (Subscription, Subscription)>,
     roster_topology_seen: HashMap<String, RosterPane>,
     roster_inputs_seen: HashMap<gpui::EntityId, chat::RosterInputs>,
     roster_projections_seen: HashMap<gpui::EntityId, chat::RosterProjection>,
@@ -308,10 +310,18 @@ pub struct Shell {
     overview_reads: find_sidebar::OverviewReads,
     work_state: Rc<RefCell<gitterm_core::work::state::State>>,
     saved_facts: workspace_bar::SavedFactsCache,
+    saved_projection: Arc<std::sync::Mutex<saved_facts::Projection>>,
+    saved_pr_change: pr_live::SavedFactsChange,
+    saved_task_changes: Option<Option<gitterm_core::remote::protocol::v6::TaskDurableChanges>>,
+    saved_roster_catalog_key: Option<String>,
+    saved_roots_deadline: Option<(std::time::SystemTime, gpui::Task<()>)>,
     saved_facts_error: Option<workspace_bar::News>,
+    saved_pr_error: Option<String>,
     saved_facts_catalog_key: Option<String>,
     repo_snapshot: chrome_cache::RepoSnapshot,
     repo_snapshot_key: Option<String>,
+    repo_paths: HashMap<String, PathBuf>,
+    repo_paths_error: Option<String>,
     saved_facts_generation: u64,
     saved_facts_running: bool,
     saved_facts_dirty: bool,
@@ -813,11 +823,30 @@ impl Shell {
                 shell
                     .owner
                     .update(cx, |owner, cx| owner.sync_attention_pulse(cx));
-                shell.sync_rosters(cx);
-                if !safe_mode::active(cx) {
-                    shell.refresh_saved_facts(cx);
+                if !shell.owner_saved_facts(cx) {
+                    shell.sync_rosters(cx);
+                    if !safe_mode::active(cx) {
+                        shell.refresh_saved_facts(cx);
+                    }
                 }
             }));
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, _: &task_host::MirrorWorkersChanged, cx| {
+                    if shell.owner_saved_facts(cx) {
+                        shell.sync_rosters(cx);
+                    }
+                },
+            ));
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, change: &task_host::DurableStoreChanged, cx| {
+                    if !safe_mode::active(cx) && shell.owner_saved_facts(cx) {
+                        shell.queue_saved_task_changes(change.0.clone());
+                        shell.refresh_saved_facts(cx);
+                    }
+                },
+            ));
             subscriptions.push(cx.subscribe_in(
                 &host,
                 window,
@@ -1004,10 +1033,18 @@ impl Shell {
             overview_reads: Default::default(),
             work_state: Default::default(),
             saved_facts: workspace_bar::SavedFactsCache::default(),
+            saved_projection: Default::default(),
+            saved_pr_change: Default::default(),
+            saved_task_changes: None,
+            saved_roster_catalog_key: None,
+            saved_roots_deadline: None,
             saved_facts_error: None,
+            saved_pr_error: None,
             saved_facts_catalog_key: None,
             repo_snapshot: Default::default(),
             repo_snapshot_key: None,
+            repo_paths: Default::default(),
+            repo_paths_error: None,
             saved_facts_generation: 0,
             saved_facts_running: false,
             saved_facts_dirty: false,
@@ -1056,6 +1093,10 @@ impl Shell {
                 ._subscriptions
                 .push(cx.observe_global::<stage4_live::Stage4Live>(|shell, cx| {
                     shell.connect_remotes(cx);
+                    if shell.owner_saved_facts(cx) && !safe_mode::active(cx) {
+                        shell.saved_pr_change.reset = true;
+                        shell.refresh_saved_facts(cx);
+                    }
                 }));
             cx.spawn(async move |shell, cx| {
                 while updates.changed().await.is_ok() {
@@ -1068,6 +1109,9 @@ impl Shell {
                             shell.sync_notification_panes(cx);
                             shell.connect_remotes(cx);
                             shell.sync_machine_menus(cx);
+                            if shell.owner_saved_facts(cx) && !safe_mode::active(cx) {
+                                shell.refresh_saved_facts(cx);
+                            }
                         })
                         .is_err()
                     {
@@ -1099,28 +1143,18 @@ impl Shell {
         shell.sync_machine_menus(cx);
         shell.sync_repo_snapshot(cx);
         if !safe_mode::active(cx) {
+            shell.watch_repo_paths(cx);
+            shell.watch_saved_pr_facts(cx);
             shell.refresh_saved_facts(cx);
         }
-        let weak = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(15))
-                    .await;
-                if weak
-                    .update(cx, |shell, cx| {
-                        if !safe_mode::active(cx) {
-                            shell.refresh_repo_snapshot_in_background(cx);
-                            shell.refresh_saved_facts(cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
+        shell
+            ._subscriptions
+            .push(cx.observe_global::<gpui_component::Theme>(|shell, cx| {
+                if shell.owner_saved_facts(cx) && !safe_mode::active(cx) {
+                    shell.sync_machine_menus(cx);
+                    shell.refresh_saved_facts(cx);
                 }
-            }
-        })
-        .detach();
+            }));
         if shell.live_chat_enabled(cx) {
             let workspaces: Vec<_> = shell
                 .workspaces
@@ -3651,7 +3685,15 @@ impl Shell {
             active: self.active_workspace(cx),
             repos_on_bar: self.repos_on_bar(cx),
             all_workspaces_open: self.bar_menu == Some(workspace_bar::Menu::AllWorkspaces),
-            facts_error: self.saved_facts_error.clone(),
+            facts_error: self.saved_facts_error.clone().or_else(|| {
+                self.saved_pr_error
+                    .as_ref()
+                    .or(self.repo_paths_error.as_ref())
+                    .map(|error| workspace_bar::News {
+                        label: error.clone(),
+                        color: colors.muted,
+                    })
+            }),
             repo_machines: facts.repo_machines,
             remote_workspaces: facts.remote_workspaces,
             pulse_bright: self.attention_pulse(cx),
@@ -3723,12 +3765,26 @@ impl Shell {
         let catalog = self.owner.read(cx).iced_catalog();
         let key = catalog.map(chrome_cache::RepoSnapshot::catalog_key);
         if key != self.repo_snapshot_key {
-            self.repo_snapshot = catalog
-                .map(chrome_cache::RepoSnapshot::resolve)
-                .unwrap_or_default();
-            self.repo_snapshot_key = key;
+            let snapshot = match catalog {
+                Some(catalog)
+                    if cx
+                        .try_global::<workspace_config::LiveWorkspaces>()
+                        .is_some_and(|live| live.0.uses_agent_catalog()) =>
+                {
+                    chrome_cache::RepoSnapshot::project(catalog, |dir| {
+                        self.repo_paths.get(dir).cloned()
+                    })
+                }
+                Some(catalog) => Some(chrome_cache::RepoSnapshot::resolve(catalog)),
+                None => Some(Default::default()),
+            };
+            if let Some(snapshot) = snapshot {
+                self.repo_snapshot = snapshot;
+                self.repo_snapshot_key = key;
+            }
         }
     }
+    #[cfg(test)]
     fn apply_repo_snapshot(
         &mut self,
         key: &str,
@@ -3748,6 +3804,7 @@ impl Shell {
             cx.notify();
         }
     }
+    #[cfg(test)]
     fn refresh_repo_snapshot_in_background(&mut self, cx: &mut Context<Self>) {
         let Some(catalog) = self.owner.read(cx).iced_catalog().cloned() else {
             return;
@@ -3763,6 +3820,125 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    fn watch_repo_paths(&mut self, cx: &mut Context<Self>) {
+        let Some(paths) = cx
+            .try_global::<workspace_config::LiveWorkspaces>()
+            .and_then(|live| live.0.repo_keys())
+        else {
+            return;
+        };
+        let (initial, mut updates) = paths.subscribe();
+        self.apply_repo_paths(&initial, cx);
+        cx.spawn(async move |shell, cx| {
+            loop {
+                let update = match updates.recv().await {
+                    Ok(update) => update,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let (snapshot, channel) = paths.subscribe();
+                        updates = channel;
+                        std::sync::Arc::new(snapshot)
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if shell
+                    .update(cx, |shell, cx| shell.apply_repo_paths(&update, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_repo_paths(
+        &mut self,
+        update: &gitterm_core::remote::protocol::v6::CatalogRepoKeys,
+        cx: &mut Context<Self>,
+    ) {
+        use gitterm_core::{remote::config::WorkspaceLocationConfig, workspace_config::RepoKey};
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let error = update.error.clone().or_else(|| {
+            (self.repo_paths.is_empty() && !update.replace && update.rows.is_empty())
+                .then(|| "Repo settings need an updated agent".into())
+        });
+        let error_changed = self.repo_paths_error != error;
+        self.repo_paths_error = error;
+        let catalog = self.owner.read(cx).iced_catalog();
+        let mut changed = chrome_cache::ChangedRepoPaths::default();
+        if update.error.is_none() {
+            if update.replace {
+                self.repo_paths.clear();
+            }
+            for row in &update.rows {
+                let next: Option<PathBuf> = row
+                    .canonical_path
+                    .as_ref()
+                    .map(|path| OsString::from_vec(path.clone()).into());
+                let old = if let Some(path) = &next {
+                    self.repo_paths
+                        .insert(row.configured_path.clone(), path.clone())
+                } else {
+                    self.repo_paths.remove(&row.configured_path)
+                };
+                if old != next {
+                    changed.aliases.insert(row.configured_path.clone());
+                    if catalog.is_some_and(|catalog| {
+                        catalog.repos.iter().any(|repo| {
+                            repo.dir == row.configured_path
+                                && !matches!(
+                                    repo.location,
+                                    Some(WorkspaceLocationConfig::RemoteAgent { .. })
+                                )
+                        })
+                    }) {
+                        changed
+                            .settings
+                            .extend(old.into_iter().chain(next).map(RepoKey::Local));
+                    }
+                }
+            }
+        }
+        if let Some(catalog) = catalog
+            && (update.replace || !changed.aliases.is_empty())
+        {
+            let active = self.active_workspace(cx);
+            let key = chrome_cache::RepoSnapshot::catalog_key(catalog);
+            let resolve = |path: &str| self.repo_paths.get(path).cloned();
+            let bottom_changed = if update.replace || self.repo_snapshot_key.as_ref() != Some(&key)
+            {
+                if let Some(snapshot) = chrome_cache::RepoSnapshot::project(catalog, resolve) {
+                    let changed = active.is_some_and(|id| {
+                        self.repo_snapshot.workspaces.get(&id) != snapshot.workspaces.get(&id)
+                    });
+                    self.repo_snapshot = snapshot;
+                    self.repo_snapshot_key = Some(key);
+                    changed
+                } else {
+                    false
+                }
+            } else {
+                self.repo_snapshot
+                    .patch_paths(catalog, resolve, &changed, active)
+            };
+            if bottom_changed && self.bottom.read(cx).input.expanded {
+                let mut input = self.bottom.read(cx).input.clone();
+                let previous = std::mem::replace(&mut input.repos, self.bottom_repos(cx));
+                for repo in &mut input.repos {
+                    repo.url = previous
+                        .iter()
+                        .find(|old| old.key == repo.key)
+                        .and_then(|old| old.url.clone());
+                }
+                self.bottom
+                    .update(cx, |panel, cx| panel.set_input(input, cx));
+            }
+        }
+        if error_changed {
+            self.chrome.redraw_bar(cx);
+        }
     }
     fn saved_facts_catalog_key(catalog: &workspace_config::IcedCatalog) -> String {
         format!(
@@ -3784,6 +3960,11 @@ impl Shell {
         let Some(catalog) = self.owner.read(cx).iced_catalog() else {
             self.saved_facts_generation = self.saved_facts_generation.wrapping_add(1);
             self.saved_facts_catalog_key = None;
+            self.saved_roster_catalog_key = None;
+            self.saved_projection = Default::default();
+            self.saved_task_changes = None;
+            self.saved_roots_deadline = None;
+            self.saved_pr_error = None;
             let changed = self.roster_facts.is_some()
                 || self.roster_facts_error.is_some()
                 || self.saved_facts_error.is_some()
@@ -3815,9 +3996,13 @@ impl Shell {
         self.saved_facts_catalog_key = Some(key.clone());
         self.saved_facts_generation = self.saved_facts_generation.wrapping_add(1);
         let generation = self.saved_facts_generation;
-        let roots = {
+        let owner_facts = self.owner_saved_facts(cx);
+        let (roots, next_root_expiry) = {
             let state = self.work_state.borrow();
-            self.workspaces
+            let mut expiry = None;
+            let now = std::time::SystemTime::now();
+            let roots = self
+                .workspaces
                 .iter()
                 .map(|workspace| {
                     (
@@ -3828,22 +4013,54 @@ impl Shell {
                                 pane.summary
                                     .coordinators
                                     .iter()
-                                    .filter(|root| root.recent)
+                                    .filter(|root| {
+                                        if !owner_facts {
+                                            return root.recent;
+                                        }
+                                        let until = root.active
+                                            + gitterm_core::work::summary::RECENT_WINDOW;
+                                        if until <= now {
+                                            return false;
+                                        }
+                                        expiry = Some(
+                                            expiry.map_or(until, |prior: std::time::SystemTime| {
+                                                prior.min(until)
+                                            }),
+                                        );
+                                        true
+                                    })
                                     .map(|root| root.id.clone())
                                     .collect()
                             })
                             .unwrap_or_default(),
                     )
                 })
-                .collect()
+                .collect();
+            (roots, expiry)
         };
-        let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
+        if owner_facts {
+            self.schedule_saved_roots(next_root_expiry, cx);
+        }
+        let dark = gpui_component::Theme::global(cx).mode.is_dark();
+        let colors = workspace_bar::Colors::new(dark);
         let tasks = data::TaskSource::resolve(&source, cx);
+        let shared_tasks = owner_facts.then(|| {
+            crate::task_panel::host(cx)
+                .and_then(|host| host.store().as_ref())
+                .map(gitterm_core::tasks::TaskStore::shared_committed_view)
+                .unwrap_or_else(|| Arc::new(gitterm_core::tasks::TaskStore::empty_read_only()))
+        });
+        let projection = self.saved_projection.clone();
+        let pr_change = std::mem::take(&mut self.saved_pr_change);
+        let durable = self.saved_task_changes.take();
+        let seed_roster = !owner_facts
+            || self.saved_roster_catalog_key.as_ref() != Some(&key)
+            || matches!(durable, Some(None));
         let live_prs = cx.try_global::<pr_live::LivePrs>().cloned();
         let chat_facts = workspace_config::ChatFactsSource::resolve(cx);
         let cache = self.read_cache.clone();
         let previous_facts = self.saved_facts.shared_snapshot();
-        let previous_roster = self.roster_facts.clone();
+        let previous_roster = seed_roster.then(|| self.roster_facts.clone()).flatten();
         let previous_error = self.saved_facts_error.clone();
         let previous_roster_error = self.roster_facts_error.clone();
         let connections = cx
@@ -3855,16 +4072,57 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     cache.scope(|| {
-                        let facts = workspace_bar::SavedFacts::read_projected(
-                            &snapshot,
-                            &roots,
-                            colors,
-                            &tasks,
-                            live_prs.as_ref(),
-                            &chat_facts,
-                            connections.as_ref(),
-                        );
-                        let roster = data::RosterFacts::read(&snapshot, &tasks);
+                        let (facts, roster) = if let Some(store) = &shared_tasks {
+                            let facts = crate::lock(&projection, "Project saved workspace facts")
+                                .map_err(anyhow::Error::msg)
+                                .and_then(|mut projection| {
+                                    projection.project(saved_facts::Inputs {
+                                        catalog: &snapshot,
+                                        roots: &roots,
+                                        colors,
+                                        dark,
+                                        tasks: store,
+                                        task_changes: durable.as_ref().and_then(Option::as_ref),
+                                        prs: live_prs.as_ref(),
+                                        facts: &chat_facts,
+                                        connections: connections.as_ref(),
+                                        change: pr_change,
+                                    })
+                                });
+                            let roster = if seed_roster {
+                                Some(saved_facts::RosterUpdate::Complete(
+                                    data::RosterFacts::from_store(&snapshot, store),
+                                ))
+                            } else if let Some(Some(delta)) = durable {
+                                Some(
+                                    saved_facts::RosterDelta::prepare(&snapshot, store, delta)
+                                        .map_or_else(
+                                            || {
+                                                saved_facts::RosterUpdate::Complete(
+                                                    data::RosterFacts::from_store(&snapshot, store),
+                                                )
+                                            },
+                                            saved_facts::RosterUpdate::Delta,
+                                        ),
+                                )
+                            } else {
+                                None
+                            };
+                            (facts, Ok(roster))
+                        } else {
+                            let facts = workspace_bar::SavedFacts::read_projected(
+                                &snapshot,
+                                &roots,
+                                colors,
+                                &tasks,
+                                live_prs.as_ref(),
+                                &chat_facts,
+                                connections.as_ref(),
+                            );
+                            let roster = data::RosterFacts::read(&snapshot, &tasks)
+                                .map(|roster| Some(saved_facts::RosterUpdate::Complete(roster)));
+                            (facts, roster)
+                        };
                         let facts_error = facts
                             .as_ref()
                             .err()
@@ -3887,10 +4145,13 @@ impl Shell {
                             .as_ref()
                             .is_ok_and(|facts| facts != previous_facts.as_ref())
                             || facts_error != previous_error;
-                        let roster_changed = roster
-                            .as_ref()
-                            .is_ok_and(|facts| Some(facts) != previous_roster.as_deref())
-                            || roster_error != previous_roster_error;
+                        let roster_changed = match &roster {
+                            Ok(Some(saved_facts::RosterUpdate::Complete(facts))) => {
+                                Some(facts) != previous_roster.as_deref()
+                            }
+                            Ok(Some(saved_facts::RosterUpdate::Delta(_))) => true,
+                            _ => false,
+                        } || roster_error != previous_roster_error;
                         (
                             facts,
                             roster,
@@ -3915,29 +4176,37 @@ impl Shell {
                         return;
                     }
                     let source = catalog.source.clone();
-                    if result.0.is_ok() {
-                        shell.connect_remotes(cx);
+                    if owner_facts && result.1.is_ok() {
+                        shell.saved_roster_catalog_key = Some(key.clone());
                     }
                     if !result.4 && !result.5 {
                         return;
                     }
                     if result.5 {
                         shell.roster_facts_error = result.3;
-                        match result.1 {
-                            Ok(facts) => {
-                                shell.find_key.replace(None);
-                                shell.roster_facts = Some(std::sync::Arc::new(facts));
-                                #[cfg(test)]
-                                if shell.saved_facts_dirty {
-                                    roster_sync_tests::FACTS_APPLIED_WHILE_DIRTY.set(
-                                        roster_sync_tests::FACTS_APPLIED_WHILE_DIRTY.get() + 1,
-                                    );
-                                }
-                                shell.sync_rosters(cx);
+                        let changed = match result.1 {
+                            Ok(Some(saved_facts::RosterUpdate::Complete(facts))) => {
+                                shell.roster_facts = Some(Arc::new(facts));
+                                true
                             }
+                            Ok(Some(saved_facts::RosterUpdate::Delta(delta))) => shell
+                                .roster_facts
+                                .as_mut()
+                                .is_some_and(|roster| delta.apply(Arc::make_mut(roster))),
+                            Ok(None) => false,
                             Err(error) => {
-                                eprintln!("read Iced roster {}: {error:#}", source.display())
+                                eprintln!("read Iced roster {}: {error:#}", source.display());
+                                false
                             }
+                        };
+                        if changed {
+                            shell.find_key.replace(None);
+                            #[cfg(test)]
+                            if shell.saved_facts_dirty {
+                                roster_sync_tests::FACTS_APPLIED_WHILE_DIRTY
+                                    .set(roster_sync_tests::FACTS_APPLIED_WHILE_DIRTY.get() + 1);
+                            }
+                            shell.sync_rosters(cx);
                         }
                     }
                     if result.4 {
@@ -3959,7 +4228,15 @@ impl Shell {
                             }
                         }
                     }
-                    cx.notify();
+                    if owner_facts {
+                        shell.chrome.redraw_bar(cx);
+                        if shell.park_sheet.is_some() || result.5 {
+                            shell.render_dirty = true;
+                            cx.notify();
+                        }
+                    } else {
+                        cx.notify();
+                    }
                 })();
                 shell.saved_facts_running = false;
                 if std::mem::take(&mut shell.saved_facts_dirty) {
@@ -8286,7 +8563,15 @@ impl Shell {
                     }
                     cx.notify();
                 });
-                self.roster_observers.insert(*id, observer);
+                let roots = cx.subscribe(
+                    sidebar,
+                    |shell, _, _: &work_sidebar::SavedRootsChanged, cx| {
+                        if shell.owner_saved_facts(cx) && !safe_mode::active(cx) {
+                            shell.refresh_saved_facts(cx);
+                        }
+                    },
+                );
+                self.roster_observers.insert(*id, (observer, roots));
             }
         }
         for w in &self.workspaces {

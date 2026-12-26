@@ -3806,7 +3806,7 @@ mod parity_tests {
         assert_eq!(fake.attempts.load(Ordering::SeqCst), attempts);
     }
     #[gpui::test]
-    fn unchanged_saved_facts_refresh_still_connects_remotes(cx: &mut TestAppContext) {
+    fn connection_event_connects_remotes_independently_of_saved_facts(cx: &mut TestAppContext) {
         let _app = crate::test_app::Cleanup::new(cx);
         let (f, cx) = fixture(cx);
         cx.run_until_parked();
@@ -3818,6 +3818,9 @@ mod parity_tests {
             shell.refresh_saved_facts(cx);
             before
         });
+        draw(cx);
+        assert_eq!(fake.attempts.load(Ordering::SeqCst), 0);
+        f.shell.update(cx, |shell, cx| shell.connect_remotes(cx));
         settle(&f, 1, &fake, cx);
         f.shell.read_with(cx, |shell, _| {
             assert!(

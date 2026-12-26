@@ -2030,7 +2030,10 @@ async fn older_catalog_and_checkout_streams_keep_their_slot_on_transient_failure
     *upstream.catalog_error.lock().unwrap() = Some(Code::Internal);
     *upstream.status_error.lock().unwrap() = Some(Code::ResourceExhausted);
     let mut catalog = pb::workspace_catalog_client::WorkspaceCatalogClient::new(channel.clone())
-        .watch(stage7(selected(pb::CatalogSnapshotRequest {}, proof)))
+        .watch(stage7(selected(
+            pb::CatalogSnapshotRequest::default(),
+            proof,
+        )))
         .await
         .unwrap()
         .into_inner();
@@ -2203,7 +2206,10 @@ async fn relayed_stream_count_within_cap() {
         for _ in 0..2 {
             streams.push(Box::new(
                 catalog
-                    .watch(stage7(selected(pb::CatalogSnapshotRequest {}, proof)))
+                    .watch(stage7(selected(
+                        pb::CatalogSnapshotRequest::default(),
+                        proof,
+                    )))
                     .await
                     .unwrap()
                     .into_inner(),

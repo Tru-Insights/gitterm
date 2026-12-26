@@ -16,6 +16,8 @@ mod repo_command;
 #[cfg(target_os = "macos")]
 pub(super) mod repo_join;
 #[cfg(target_os = "macos")]
+mod repo_keys;
+#[cfg(target_os = "macos")]
 pub mod rpc;
 mod selection;
 mod tabs;

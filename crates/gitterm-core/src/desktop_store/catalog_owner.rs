@@ -186,6 +186,7 @@ impl CatalogOwner {
                 self.stale = None;
                 Ok(true)
             }
+            Some(catalog_watch_event::Event::RepoKeys(_)) => Ok(false),
             None => Err("Workspace catalog sent an empty update".into()),
         }
     }
@@ -421,7 +422,7 @@ pub(super) fn watch(
                 loop {
                     let connected = tokio::select! {
                         _ = stopped.changed() => return,
-                        result = backend.watch_catalog() => result,
+                        result = backend.watch_owner_catalog() => result,
                     };
                     let issue = match connected {
                         Ok(mut stream) => loop {
