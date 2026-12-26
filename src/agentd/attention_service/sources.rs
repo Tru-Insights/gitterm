@@ -126,8 +126,17 @@ impl AttentionHub {
         let now = Time::now();
         state.expire(now);
         let front = parent_is_front(&state, session);
+        let between_workspaces = state.removed_catalog_chats.contains(session);
+        let existing = state.chats.get(session);
+        let update_workspace = existing.is_none()
+            || existing.is_some_and(|chat| chat.workspace != workspace)
+                && self
+                    .catalog()
+                    .is_ok_and(|catalog| catalog_session(&catalog, Some(workspace), session));
+        // An admitted runtime can produce its first event before its tab is
+        // committed. Reconciliation only fences tabs that actually left.
         let chat = state.chats.entry(session.into()).or_default();
-        if chat.workspace != workspace {
+        if update_workspace {
             chat.workspace = workspace.into();
         }
         if chat.title != title {
@@ -166,6 +175,9 @@ impl AttentionHub {
                 now,
             );
         }
+        if between_workspaces {
+            return;
+        }
         let row = chat.project();
         if self.set_row(
             &mut state,
@@ -177,8 +189,75 @@ impl AttentionHub {
         }
     }
 
+    pub(super) fn reconcile_catalog_chats(
+        &self,
+        old: &Snapshot,
+        new: &Snapshot,
+        changed: &HashSet<&str>,
+        now: Time,
+    ) {
+        fn sessions<'a>(catalog: &'a Snapshot, uid: &str) -> impl Iterator<Item = &'a str> {
+            catalog
+                .workspace_row(uid)
+                .filter(|_| admitted(catalog, uid))
+                .and_then(|row| row["tabs"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|tab| tab["session_uid"].as_str())
+        }
+        let mut removed = Vec::new();
+        let mut added = HashMap::new();
+        for uid in changed {
+            let previous: HashSet<_> = sessions(old, uid).collect();
+            let next: HashSet<_> = sessions(new, uid).collect();
+            removed.extend(previous.difference(&next).map(|session| (*uid, *session)));
+            added.extend(next.difference(&previous).map(|session| (*session, *uid)));
+        }
+        if removed.is_empty() && added.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let mut observed = false;
+        for (workspace, session) in removed {
+            if state
+                .chats
+                .get(session)
+                .is_none_or(|chat| chat.workspace != workspace)
+            {
+                continue;
+            }
+            // Catalog saves may remove a tab before adding it to its new workspace.
+            // Keep the runtime facts until close, but publish only admitted tabs.
+            state.removed_catalog_chats.insert(session.into());
+            if !added.contains_key(session) {
+                observed |= self.set_row(&mut state, TargetId::Session(session.into()), None, now);
+            }
+        }
+        for (session, workspace) in added {
+            if let Some(chat) = state
+                .removed_catalog_chats
+                .remove(session)
+                .then(|| state.chats.get_mut(session))
+                .flatten()
+            {
+                chat.workspace = workspace.into();
+                let row = chat.project();
+                observed |= self.set_row(
+                    &mut state,
+                    TargetId::Session(session.into()),
+                    Some(row),
+                    now,
+                );
+            }
+        }
+        if observed {
+            self.observe(&mut state, now);
+        }
+    }
+
     pub(in crate::agentd) fn close_chat(&self, session: &str) {
         let mut state = self.state.lock().unwrap();
+        state.removed_catalog_chats.remove(session);
         let now = Time::now();
         if state.chats.remove(session).is_some()
             && self.set_row(&mut state, TargetId::Session(session.into()), None, now)
@@ -370,7 +449,7 @@ impl AttentionHub {
             }
             status.clone_from(&row.status);
             let session = &row.parent.session_uid;
-            if baseline {
+            if baseline || state.removed_catalog_chats.contains(session) {
                 continue;
             }
             let reason = match row.status {

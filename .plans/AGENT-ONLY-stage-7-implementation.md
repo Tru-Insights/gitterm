@@ -1561,6 +1561,99 @@ The §3.2 `stage7_bench` integration
 harness, the 90 s `agent_idle_cpu_budget` harness and the §3.5 120 s
 before/after CPU capture remain slice 7 work.
 
+### 5.8 Slice 6 desktop cutover (12-25)
+
+The desktop keeps one `Attention.Watch` for its own host and one for each
+remote host with an open workspace. The watch survives selection, hidden
+workspaces and window deactivation. It preserves the full viewer cursor and
+last rows during a disconnect. The client sends focus and mute through the
+same enrolled transport and acknowledges a notice after macOS accepts it.
+The Notifications window edits the local host setting and displays macOS
+permission status. Test builds use a fake notification center.
+
+A catalog scope refresh replaces the session snapshot and discards notices
+raised in the previous scope. A cursor still in the same viewer history can
+resume notices raised after the scope refresh. An invalid epoch, history or
+retention cursor still replays nothing. A cold replacement keeps the existing
+notifier and swallows regular edges during five seconds of launch grace.
+Removing a catalog tab removes its chat projection and fences late events
+until the tab returns or the runtime closes. An admitted runtime can still
+publish before its tab is saved. The executor acknowledges a task visit even
+if the viewer moves on while the write is waiting.
+
+One session delta does an indexed row update and checks only the affected
+session's chrome inputs. A strip-only change redraws the strip. The spine
+updates when reason, waiting age or running state changes. A chip updates
+when its attention kind changes. On redraw, the shared chrome projection
+walks the mounted tabs (71 in the budget fixture) and uses indexed row lookups.
+The update and redraw read no transcript and are independent of a 10,000-event
+history. The 500 ms pulse remains a rendering clock. Scope snapshots reconcile
+once per watch attach or reset.
+
+**Local verification.** The default root and full GPUI shell suites passed
+sequentially. The shell suite passed 1,184 tests, including the fake-center
+acceptance cases and the 71-pane gate with 20 pulses and two base clock ticks.
+The root guard rejected its planted desktop notifier. Root all-targets and
+GPUI shell Clippy passed with warnings denied.
+
+**Coordinator verification.** On the isolated gate, run the following with
+the fixture agent and the Stage 4 bench launchd label from §3.2:
+
+```sh
+export RUST_TEST_THREADS=4
+nice -n 10 scripts/cargo.sh test -j 3 -p gitterm-v6 --lib title_tracker_bench -- --ignored --nocapture
+nice -n 10 scripts/cargo.sh test -j 3 -p gitterm-v6 --lib older_host_poll_only_while_subscribed
+```
+
+Repeat the title bench from the laptop through the isolated relay, recording
+throughput and frame latency against the §3.2 bars. Run `scripts/bundle-gpui.sh`
+on the gate and use the coordinator's `docs/tools/sign-gpui-bundle.sh` to sign
+the bundle. Run `codesign --verify --deep --strict "gpui/target/GitTerm GPUI.app"`
+before the signed installs. Verify the frontmost banner, authorization on launch
+and enable, denied state, and that authorization stays granted across two
+installs. On both current and older mini agents, minimize the laptop window
+with a mini workspace open and raise an input request on the mini. Toggle the
+laptop's setting off and repeat while checking that the mini still presents.
+
+#### Slice 6 desktop review fixes (12-25)
+
+The agent removes an unmapped task from focus while retaining the admitted
+workspace and session. A rejected focus clears that viewer's previous selection.
+Desktop control calls have their own deadlines and retry on stream or catalog
+events. Scope detach reconnects immediately without a strip warning.
+An unimplemented Watch waits for the host feed or local session to report a
+different agent version or capabilities. Replayed notices targeting the current
+front are acknowledged without presentation. The settings toggle remains
+available when Attention is down.
+
+The strip and workspace chips merge the agent's task attention and undismissed
+parent delegation markers with live SessionAttention. The shared projection
+indexes the existing task and delegation rows once. Stored worker terminal
+bindings use their task-session ID to read Attention, while remote catalog
+hydration keeps the host's session UID. Open workspace ownership keeps a watch
+alive across an incomplete Connections refresh. The owning catalog determines
+whether a tab closed. Attention publishes per-host changed and removed
+session UIDs and reports elapsed waiting time on the sender's clock. A
+two-revision tab move withdraws its projection until the catalog admits the new
+workspace, with pending runtime requests retained through that gap.
+
+Each incoming session delta applies one indexed row update and checks that
+tab's strip, bar and spine facts. A chrome projection visits the 71 open tabs
+and the existing durable task and delegation rows once. Pulse frames reuse
+that projection between invalidations. This path does not read chat history,
+including when a tab retains 10,000 events. The wire-backed 71-pane test
+receives pending and removed rows through the production Attention watch
+and applies the same idle and pulse ceilings as the standing desktop gate.
+Both passed at 20 attention pulses, two base clock ticks and 22 spine
+renders. Each quiet period resulted in zero Shell or pane notifications.
+
+To reproduce the settings render without opening a native window:
+
+```sh
+export RUST_TEST_THREADS=4
+GITTERM_ATTENTION_RENDER_DIR=/tmp/tru150-r2-renders nice -n 10 scripts/cargo.sh test --manifest-path gpui/Cargo.toml -p gitterm-gpui-shell -j 3 render_notification_settings_offscreen -- --ignored
+```
+
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else

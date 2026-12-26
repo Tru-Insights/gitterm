@@ -356,9 +356,13 @@ impl crate::Shell {
         if !confirmed
             && !moved
             && !worker_attach
-            && chat
-                .as_ref()
-                .is_some_and(|chat| chat.read(cx).close_is_working(cx) || mirror_working)
+            && chat.as_ref().is_some_and(|chat| {
+                self.owner
+                    .read(cx)
+                    .notification_session_running(state.workspace.id, &requested.session_uid)
+                    || chat.read(cx).close_is_working(cx)
+                    || mirror_working
+            })
         {
             let workspace = state.workspace.id;
             self.show_session(workspace, id, true, window, cx);

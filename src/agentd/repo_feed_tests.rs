@@ -414,7 +414,8 @@ exec /usr/bin/git "$@"
     .await;
     let bin = fixture._temp.path().join("bin");
     let mut feed = fixture.watch().await;
-    let initial_event = event(&mut feed).await;
+    // One slow healthy read is retried later than `event` waits.
+    let initial_event = recovery_event(&mut feed).await;
     let stream_id = initial_event.stream_id.clone();
     let initial = snapshot(initial_event);
     std::fs::write(fixture.checkout.join("recovered.txt"), "change").unwrap();

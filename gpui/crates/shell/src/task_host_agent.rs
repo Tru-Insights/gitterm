@@ -363,11 +363,13 @@ impl TaskHostOwner {
             Event::State {
                 session_uid,
                 busy,
-                turn_ended: _,
-                rate_limit_json: _,
+                #[cfg(test)]
                 acp_awaiting_input,
+                #[cfg(test)]
                 acp_attention,
+                ..
             } => {
+                #[cfg(test)]
                 if let Some(awaiting) = acp_awaiting_input {
                     crate::chat::acp_host_attention(
                         &session_uid,

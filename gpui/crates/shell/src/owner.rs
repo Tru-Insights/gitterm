@@ -295,7 +295,7 @@ impl WorkspaceOwner {
         });
         let (file_sender, mut file_receiver) =
             tokio::sync::mpsc::unbounded_channel::<crate::files::Outcome>();
-        let mut tasks = vec![cx.spawn(async move |owner, cx| {
+        let tasks = vec![cx.spawn(async move |owner, cx| {
             while let Some(outcome) = file_receiver.recv().await {
                 if owner
                     .update(cx, |owner, cx| {
@@ -310,6 +310,8 @@ impl WorkspaceOwner {
                 }
             }
         })];
+        #[cfg(test)]
+        let mut tasks = tasks;
         let review_workers = Arc::new(std::sync::Mutex::new(ReviewWorkers::default()));
         let mut quit = None;
         let managed_shutdown = cx.try_global::<crate::lifetime::Barrier>().is_some();
@@ -410,10 +412,8 @@ impl WorkspaceOwner {
             }
             std::future::ready(())
         });
-        let notifications = crate::chat::policy::is_live(cx).then(|| {
-            tasks.push(crate::notifications::start(cx));
-            crate::notifications::Notifications::new(Instant::now())
-        });
+        let notifications = crate::chat::policy::is_live(cx)
+            .then(|| crate::notifications::Notifications::new(Instant::now()));
         Self {
             worktree_operations: Default::default(),
             notifications,
@@ -465,7 +465,7 @@ impl WorkspaceOwner {
             .iter()
             .filter_map(|(uid, chat)| {
                 let chat = chat.read(cx);
-                if !chat.is_working() {
+                if !chat.is_working(cx) {
                     return None;
                 }
                 let target = chat.target();

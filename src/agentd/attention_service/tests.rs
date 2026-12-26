@@ -702,7 +702,7 @@ async fn attention_authorization_table() {
                             pb::AttentionSetFrontRequest {
                                 request_id: format!("{name}-unscoped"),
                                 viewer_id: name.into(),
-                                task_id: Some("unknown-task".into()),
+                                session_uid: Some("foreign".into()),
                                 ..Default::default()
                             },
                             device
@@ -1287,6 +1287,25 @@ async fn replacement_aborts_old_watch_and_keeps_its_notifier() {
     assert_eq!(ended.code(), Code::Aborted);
     assert_eq!(ended.message(), "viewer replaced");
 
+    app.chat_event(input_request("fixture-launch-input"));
+    let launch_frame = replacement.message().await.unwrap().unwrap();
+    assert!(matches!(launch_frame.event, Some(Event::Session(_))));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), replacement.message())
+            .await
+            .is_err()
+    );
+    app.hub
+        .state
+        .lock()
+        .unwrap()
+        .viewers
+        .get_mut(&key(VIEWER))
+        .unwrap()
+        .quiet_until = Instant::now();
+    app.chat_event(HarnessEvent::RuntimeRequestResolved {
+        request_id: "fixture-launch-input".into(),
+    });
     app.chat_event(input_request("fixture-input"));
     let notice = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -1302,7 +1321,7 @@ async fn replacement_aborts_old_watch_and_keeps_its_notifier() {
 }
 
 #[tokio::test]
-async fn scope_reset_discards_replay_but_keeps_notifier_timing() {
+async fn scope_reset_keeps_notices_raised_after_reset_and_preserves_notifier_timing() {
     let app = Desktop::new().await;
     let old = app.hub.catalog().unwrap();
     let mut new = (*old).clone();
@@ -1313,10 +1332,21 @@ async fn scope_reset_discards_replay_but_keeps_notifier_timing() {
 
     app.hub.reset_scope(Some(&old), Some(&new), app.at(6));
     let mut old_end = viewer.ended;
-    assert!(matches!(old_end.try_recv(), Ok(WatchEnd::Detached)));
-    let mut resumed = app.watch(VIEWER, true, cursor, 7);
-    assert!(snapshot(&resumed.initial[0]).reset);
-    assert_eq!(resumed.initial.len(), 1);
+    assert!(matches!(old_end.try_recv(), Ok(WatchEnd::ScopeChanged)));
+    app.row("scope-gap", Some(INPUT_REQUIRED), 7);
+    let mut resumed = app.watch(VIEWER, true, cursor, 8);
+    let resumed_rows = snapshot(&resumed.initial[0]);
+    assert!(resumed_rows.reset);
+    assert!(resumed_rows
+        .sessions
+        .iter()
+        .any(|row| row.session_uid == SESSION && row.age_ms == 3_000));
+    assert_eq!(resumed.initial.len(), 2);
+    assert!(
+        matches!(resumed.initial[1].event, Some(Event::Notice(ref notice))
+        if notice.replayed &&
+            matches!(notice.target.as_ref().and_then(|target| target.target.as_ref()), Some(Target::SessionUid(uid)) if uid == "scope-gap"))
+    );
     app.row("fresh", Some(INPUT_REQUIRED), 8);
     assert_eq!(notices(&mut resumed).len(), 1);
     app.row(SESSION, None, 9);
@@ -1325,6 +1355,148 @@ async fn scope_reset_discards_replay_but_keeps_notifier_timing() {
         notices(&mut resumed).is_empty(),
         "the prior repeat interval survives too"
     );
+}
+
+#[tokio::test]
+async fn chat_attention_row_is_removed_when_its_tab_leaves_catalog() {
+    let app = Desktop::new().await;
+    app.chat_event(input_request("fixture-removal"));
+    let mut viewer = app.watch(VIEWER, false, None, 0);
+    assert_eq!(snapshot(&viewer.initial[0]).sessions.len(), 1);
+    let old = app.hub.catalog().unwrap();
+    let mut new = (*old).clone();
+    new.document.get_mut("workspaces").unwrap()[0]["tabs"] = json!([]);
+    app.hub
+        .reconcile_catalog_chats(&old, &new, &HashSet::from([WS]), app.at(1));
+    assert!(
+        matches!(viewer.events.try_recv().unwrap().event, Some(Event::RemovedSessionUid(uid)) if uid == SESSION)
+    );
+    assert!(app.hub.test_session(SESSION).is_none());
+    app.chat_event(input_request("fixture-late-event"));
+    assert!(app.hub.test_session(SESSION).is_none());
+    app.hub
+        .reconcile_catalog_chats(&new, &old, &HashSet::from([WS]), app.at(2));
+    assert!(app.hub.test_session(SESSION).is_some());
+    assert!(matches!(
+        viewer.events.try_recv().unwrap().event,
+        Some(Event::Session(row)) if row.pending == 2
+    ));
+    app.hub.close_chat(SESSION);
+    assert!(!app.hub.state.lock().unwrap().chats.contains_key(SESSION));
+}
+
+#[tokio::test]
+async fn unmapped_task_keeps_session_front_and_refused_focus_clears_it() {
+    let app = Desktop::new().await;
+    let _viewer = app.watch(VIEWER, true, None, 0);
+    let focus = Front {
+        workspace: Some(WS.into()),
+        session: Some(SESSION.into()),
+        task: Some("missing-task".into()),
+    };
+    assert!(app
+        .hub
+        .set_front(key(VIEWER), "focus".into(), focus.clone())
+        .unwrap()
+        .is_none());
+    {
+        let state = app.hub.state.lock().unwrap();
+        let front = &state.viewers[&key(VIEWER)].front;
+        assert_eq!(front.session, focus.session);
+        assert_eq!(front.task, None);
+    }
+    let refused = app.hub.set_front(
+        key(VIEWER),
+        "refused".into(),
+        Front {
+            workspace: Some("outside-catalog".into()),
+            ..focus
+        },
+    );
+    assert_eq!(refused.err().unwrap().code(), Code::PermissionDenied);
+    assert_eq!(
+        app.hub.state.lock().unwrap().viewers[&key(VIEWER)].front,
+        Front::default()
+    );
+}
+
+#[tokio::test]
+async fn a_tab_moved_in_two_catalog_revisions_keeps_pending_input() {
+    let app = Desktop::new().await;
+    app.chat_event(input_request("move-pending"));
+    let mut viewer = app.watch(VIEWER, false, None, 0);
+    let old = app.hub.catalog().unwrap();
+    let mut removed = (*old).clone();
+    let tabs = std::mem::replace(
+        &mut removed.document.get_mut("workspaces").unwrap()[0]["tabs"],
+        json!([]),
+    );
+    const DESTINATION: &str = "fixture-attention-destination";
+    // An already admitted destination is typical, as the two saves can be
+    // seen separately even when both workspaces existed before the move.
+    removed
+        .document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"workspace_uid": DESTINATION, "tabs":[]}));
+    removed.index_workspace_rows();
+    let mut moved = removed.clone();
+    moved
+        .document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["tabs"] = tabs;
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    assert!(
+        matches!(viewer.events.try_recv().unwrap().event, Some(Event::RemovedSessionUid(uid)) if uid == SESSION)
+    );
+    app.hub
+        .reconcile_catalog_chats(&removed, &moved, &HashSet::from([DESTINATION]), app.at(2));
+    let row = app.hub.state.lock().unwrap().rows[&TargetId::Session(SESSION.into())].clone();
+    assert_eq!(row.pending, 1);
+    assert_eq!(row.reason, Some(AttentionReason::HumanInputRequired));
+    assert_eq!(row.workspace, DESTINATION);
+}
+
+#[tokio::test]
+async fn front_task_is_acknowledged_after_leaving_it() {
+    let app = Desktop::new().await;
+    let mut store = app.task_store();
+    let mut task = task_fixture(&app, TASK);
+    task.attention.unread = true;
+    task.attention.reason = Some(TaskAttentionReason::CompletedUnread);
+    store.insert(task).unwrap();
+    app.hub.task_commits(&store, [], [], true);
+    let _viewer = app.watch(VIEWER, false, None, 0);
+    let pending = app
+        .hub
+        .set_front(
+            key(VIEWER),
+            "focus".into(),
+            Front {
+                workspace: Some(WS.into()),
+                task: Some(TASK.into()),
+                session: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    app.hub
+        .set_front(key(VIEWER), "leave".into(), Front::default())
+        .unwrap();
+    app.hub
+        .acknowledge_front(pending, |task| {
+            store.acknowledge_attention(task, STAMP).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(!store.get(TASK).unwrap().attention.unread);
 }
 
 #[tokio::test]

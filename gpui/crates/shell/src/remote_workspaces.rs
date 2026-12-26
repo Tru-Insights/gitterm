@@ -1290,6 +1290,9 @@ impl Shell {
                                         let recovered =
                                             s.remote.mirrors.catalog_errors.remove(&id).is_some();
                                         if changed || recovered {
+                                            s.owner
+                                                .read(cx)
+                                                .notification_catalog_changed(Some(id.clone()));
                                             s.notify_host_catalog(&id, cx);
                                             let active = s
                                                 .remote
@@ -4249,7 +4252,7 @@ mod tests {
         let token = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(token.path(), "fixture").unwrap();
         remote.auth = RemoteAgentAuthConfig::Token {
-            token_ref: format!("file:{}", token.path().display()),
+            token_ref: format!("file:{}", token.path().canonicalize().unwrap().display()),
         };
         let backend = crate::remote_client::fixture_backend(remote);
         let (link, online) = watch::channel(true);

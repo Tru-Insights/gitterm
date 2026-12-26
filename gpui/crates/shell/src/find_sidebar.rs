@@ -3082,7 +3082,7 @@ impl crate::Shell {
                                     harness: overview::Harness::Claude,
                                     conversation,
                                     pending_requests: state.pending_requests.len(),
-                                    streaming: view.is_working(),
+                                    streaming: view.is_working(cx),
                                     stopped: matches!(
                                         state.state,
                                         gitterm_core::chat::types::AgentSessionState::Stopped

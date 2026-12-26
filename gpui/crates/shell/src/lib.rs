@@ -395,10 +395,9 @@ impl Shell {
     ) -> Result<Self> {
         cx.set_global(terminal_setup::Scrollback(settings.scrollback_lines));
         let client_height = f32::from(window.viewport_size().height);
-        owner.update(cx, |owner, _| {
-            if let Some(notifications) = &mut owner.notifications {
-                notifications.enabled = settings.notifications.needs_you;
-            }
+        owner.update(cx, |owner, cx| {
+            owner.set_notifications_enabled(settings.notifications.needs_you, cx);
+            owner.watch_notification_setting(cx);
         });
         let bottom = cx.new(|_| {
             bottom_panel::BottomPanel::new(bottom_panel::Input::from_settings(
@@ -578,6 +577,12 @@ impl Shell {
         ));
         subscriptions.push(cx.subscribe(
             &owner,
+            |shell, _, changed: &notifications::AttentionChanged, cx| {
+                shell.chrome.invalidate_attention(*changed, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &owner,
             |shell, _, event: &owner::RepoStatusChanged, cx| {
                 if shell.active_workspace(cx) != Some(event.workspace) {
                     return;
@@ -609,7 +614,8 @@ impl Shell {
         subscriptions.push(cx.subscribe_in(
             &owner,
             window,
-            |shell, _, event: &owner::CatalogPublished, window, cx| {
+            |shell, owner, event: &owner::CatalogPublished, window, cx| {
+                owner.read(cx).notification_catalog_changed(None);
                 for (id, name) in &event.renamed {
                     if let Some(state) = shell
                         .workspaces
@@ -743,6 +749,7 @@ impl Shell {
         subscriptions.push(
             cx.observe_window_activation(window, move |shell, window, cx| {
                 if window.is_window_active() {
+                    shell.refresh_notification_permission(cx);
                     shell.retry_visible_read_only_acp(cx);
                     let now = Instant::now();
                     if focus_history.focused(now) && !safe_mode::active(cx) {
@@ -1016,6 +1023,7 @@ impl Shell {
                             if let Some(picker) = shell.folder_picker().cloned() {
                                 picker.update(cx, |picker, cx| picker.set_remotes(remotes, cx));
                             }
+                            shell.sync_notification_panes(cx);
                             shell.connect_remotes(cx);
                             shell.sync_machine_menus(cx);
                         })
@@ -1040,6 +1048,12 @@ impl Shell {
             .and_then(|id| shell.session_task(id, cx));
         shell.remember_context(shell.selected_task.clone());
         shell.restore_parked(saved_parked, cx);
+        if cx
+            .try_global::<stage4_live::Stage4Live>()
+            .is_some_and(stage4_live::Stage4Live::has_connection_service)
+        {
+            shell.sync_notification_panes(cx);
+        }
         shell.sync_machine_menus(cx);
         shell.sync_repo_snapshot(cx);
         if !safe_mode::active(cx) {
@@ -1540,7 +1554,8 @@ impl Shell {
             return;
         };
         let previous = session.has_capability(CAPABILITY);
-        let handshake = runtime.spawn(async move { session.handshake().await });
+        let handshaking = session.clone();
+        let handshake = runtime.spawn(async move { handshaking.handshake().await });
         cx.spawn(async move |shell, cx| {
             if let Ok(Ok(handshake)) = handshake.await {
                 let capable = handshake
@@ -1549,6 +1564,14 @@ impl Shell {
                     .any(|capability| capability == CAPABILITY);
                 _ = shell.update(cx, |shell, cx| {
                     if shell.owner.update(cx, |owner, cx| {
+                        if handshake.capabilities.iter().any(|cap| cap == "hosts_v1") {
+                            owner.watch_notification_hosts(session, cx);
+                        }
+                        owner.notification_agent_version(
+                            None,
+                            handshake.agent_version,
+                            handshake.capabilities,
+                        );
                         owner.set_repo_capability(capable, previous, cx)
                     }) {
                         shell.sync_git_visibility(false, cx);
@@ -3347,6 +3370,7 @@ fn session_pane_id(id: SessionId) -> String {
 }
 /// Whether session `id` of `state` is a launched task terminal needing the
 /// user (Iced's tab attention `HumanInputRequired`).
+#[cfg(test)]
 fn session_needs_input(state: &WorkspaceDock, id: SessionId, cx: &App) -> bool {
     state
         .panes
@@ -4127,6 +4151,7 @@ impl Shell {
                 .map(|w| self.data.status(w.workspace.id, cx).branch)
                 .unwrap_or_default(),
             pulse_bright: self.attention_pulse(cx),
+            attention_status: state.and_then(|state| self.owner.read(cx).attention_status(state.workspace.id)).map(str::to_owned),
             mic: self.dictation_indicator(cx),
             worktree_follow: self.session_worktree_follow(cx),
         }
@@ -5636,6 +5661,9 @@ impl Shell {
             ))
             .on_action(Self::background(cx, |this, a: &SetChatWidth, _, cx| {
                 this.set_chat_width(a.width, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenNotificationSettings, _, cx| {
+                settings::open_notifications(this.owner.clone(), cx);
             }))
             .on_action(Self::background(cx, |this, _: &OpenPlansViewer, w, cx| {
                 this.toggle_plans(w, cx)
@@ -7458,7 +7486,7 @@ impl Shell {
                 let streaming = self.workspaces.iter().flat_map(|w| &w.sessions)
                     .filter(|s| self.session_task(s.id, cx).as_deref() == Some(&task.task_id))
                     .any(|s| self.workspaces.iter().find_map(|w| w.panes.get(&session_pane_id(s.id))).is_some_and(|p| {
-                        matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working())
+                        matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working(cx))
                     }));
                 task_switcher::TaskRow::from_task(task, task_switcher::state_copy(task, &open, streaming))
             }).collect(),
@@ -7654,15 +7682,17 @@ impl Shell {
         let needs = |task: &gitterm_core::tasks::TaskRecord| {
             task.attention.reason.is_some() || task.attention.unread
         };
+        let attention = self.attention_snapshot(cx);
         let found = gitterm_core::workspace::next_attention(
             &self.visible_workspace_indices(cx),
             active,
             tab,
             |w| self.workspaces[w].sessions.len(),
             |w, t| {
-                self.session_attention(&self.workspaces[w], self.workspaces[w].sessions[t].id, cx)
-                    .kind
-                    .is_some()
+                attention
+                    .sessions
+                    .get(&self.workspaces[w].sessions[t].id)
+                    .is_some_and(|facts| facts.kind.is_some())
             },
         );
         if self.usage_open {
@@ -7809,7 +7839,7 @@ impl Shell {
             return WorkerTab::Closed;
         };
         let streaming = self.workspaces.iter().find_map(|w| w.panes.get(&session_pane_id(open.id))).is_some_and(|p| {
-            matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working())
+            matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working(cx))
         });
         if streaming {
             WorkerTab::Working
@@ -8236,9 +8266,9 @@ impl Shell {
                         }
                     },
                 );
-                let mut seen = view.read(cx).roster_activity();
+                let mut seen = view.read(cx).roster_activity(cx);
                 let activity = cx.observe(&view, move |shell, view, cx| {
-                    let next = view.read(cx).roster_activity();
+                    let next = view.read(cx).roster_activity(cx);
                     if next != seen {
                         seen = next;
                         shell.sync_rosters(cx);
