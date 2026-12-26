@@ -1378,7 +1378,6 @@ runs. The earlier full-suite timeout followed a completed fixture turn and
 was treated as load-sensitive. A separate earlier run failed catalog
 activation because the sandbox denied `/bin/ps`.
 
-||||||| a433c327
 ## 6. Behaviour changes versus v6
 
 Each is required by the master plan or by a decision in §7. Nothing else
