@@ -815,6 +815,15 @@ async fn watch_projection_per_principal() {
 
     agent.service.health_activity().runs_changed(1);
     let mut owner_client = LifecycleClient::new(owner);
+    let mut relayed = Request::new(WatchHealthRequest {});
+    relayed.metadata_mut().insert(
+        gitterm_core::remote::metadata::CONNECTION,
+        "fixture-remote".parse().unwrap(),
+    );
+    assert_eq!(
+        owner_client.watch(relayed).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
     let mut owner_watch = owner_client
         .watch(WatchHealthRequest {})
         .await
@@ -836,6 +845,15 @@ async fn watch_projection_per_principal() {
     assert_eq!(full.state, LifecycleState::Ready as i32);
 
     let mut shared_client = LifecycleClient::new(shared);
+    let mut relayed = with_bearer(WatchHealthRequest {}, "shared-bearer");
+    relayed.metadata_mut().insert(
+        gitterm_core::remote::metadata::CONNECTION,
+        "fixture-remote".parse().unwrap(),
+    );
+    assert_eq!(
+        shared_client.watch(relayed).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
     let mut shared_watch = shared_client
         .watch(with_bearer(WatchHealthRequest {}, "shared-bearer"))
         .await
@@ -875,26 +893,33 @@ async fn watch_projection_per_principal() {
     );
     // When the bearer credentials are identical, knowing that value on
     // loopback cannot replace the local-owner proof.
-    let ambiguous = agent.service.health_service(None, false).unwrap();
-    let mut request = with_bearer(WatchHealthRequest {}, TOKEN);
-    request
-        .extensions_mut()
-        .insert(tonic::transport::server::TcpConnectInfo {
-            local_addr: Some(agent.legacy),
-            remote_addr: Some(agent.legacy),
-        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let same_token = Arc::new(TOKEN.to_owned());
+    let server = tokio::spawn(crate::agentd::server::serve_bound(
+        agent.service.clone(),
+        same_token.clone(),
+        same_token,
+        listener,
+    ));
+    let ambiguous = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
     assert_eq!(
-        ambiguous
-            .watch(request)
+        LifecycleClient::new(ambiguous)
+            .watch(with_bearer(WatchHealthRequest {}, TOKEN))
             .await
             .unwrap()
             .into_inner()
-            .next()
+            .message()
             .await
             .unwrap()
             .unwrap(),
         public
     );
+    server.abort();
 
     agent.service.health_activity().runs_changed(2);
     assert_eq!(

@@ -65,8 +65,8 @@ commit above is the historical design reference.
 - After the Stage 7 cutover the old lifecycle probe still enumerates
   Claude chats and closed IDs. Its delegation walk depends on task
   ownership, and the production probe uses the authenticated endpoint.
-  Slice 1 advertises `lifecycle_v1` for Watch. The update contract and its
-  clients ship in the later slices, after the update RPCs are available.
+  Slice 1 advertises `lifecycle_v1` for Watch. Slice 4 advertises
+  `agent_update_v1` when the update RPCs are available.
 - D9 approved keeping `gpui.stderr.log` as GPUI's own diagnostic file.
   W7 remains the separately approved Safe Mode recovery marker.
   §5 slice 0 records scratch launchd results and the Rust clock source.
@@ -111,6 +111,7 @@ the code comes back.
 | W7 | `S/safe_mode.rs:33-39` (`LaunchMarker::begin` writes a UUID token to `<root>/startup-launch`; cleared after 60 s or at quit, `:40-56`) | GPUI, every launch | A marker left by a crashed launch starts the next launch in Safe Mode | **Exception, kept.** It detects GPUI's own crash loop and has to work while the agent is down. It is the guard's second client-file exception, after `gpui.stderr.log` (D9): one file of 36 bytes, written only by `S/safe_mode.rs` |
 | W8 | `S/task_host_preview.rs:41-60`; `S/task_host.rs:176-216` (fixture only) | GPUI Preview | The shipped path creates scratch directories and copies the desktop task seed into the child's scratch `desktop/tasks.json`. The old Iced seeder exists only in tests | Earlier-stage gap (§1.8). Move the production seed and scratch writes with Preview supervision (§3.6). The compatibility path needs an agent-side seed before the Stage 8 guard can close |
 | W9 | `S/task_host.rs:875-886,915-923` | GPUI | Removes the per-launch instance directory after the desktop log server and terminals drain | 1(b) gap (§1.8). Remove with the remaining desktop host/log lifecycle |
+| W10 | `S/sessions.rs:3225-3237` | GPUI | **Recreate directory & resume** creates the saved conversation directory when the user explicitly selects that action | Agent, in the resume operation for the owning host (§5 slice 5) |
 
 ### 1.3 Editor, URL and command launches
 
@@ -212,7 +213,7 @@ turn read is likewise test-only (`gpui/crates/review/src/host.rs:13-14`,
 - **Additive.** New fields and RPCs in `proto/gitterm/agent/v6/agent.proto`.
   No existing field, number or RPC changes meaning.
 - **Capabilities**, each advertised only when served: `content_v1`,
-  `artifacts_v1`, `logs_v1`, `lifecycle_v1`. Clients send
+  `artifacts_v1`, `logs_v1`, `lifecycle_v1`, `agent_update_v1`. Clients send
   `gitterm-stage8: v1`, following the Stage 7 pattern.
 - **Request IDs.** Every mutation (`CreateArtifact`, `OpenInEditor`,
   `RequestUpdate`, `CancelUpdate`) carries a principal-scoped `request_id`.
@@ -293,7 +294,7 @@ Stage 8 extends both RPCs:
   The same check applies to the legacy shapes, including those sent by
   older remote Macs. It only refuses paths that escaped through a race,
   and it never widens what the legacy shapes serve. Preserve the existing
-  private-service-credential denial (`A/server.rs:1780-1783`).
+  private-service-credential denial (`A/server.rs:1776-1777`).
 - **Reloads, as v6.** The client re-reads a file when it is opened again,
   never on a timer or a feed. `ReadFileRequest` gains `if_signature` (size
   and mtime), and the first `ReadFileChunk` carries `signature`. When the
@@ -440,6 +441,8 @@ principal a power it does not have in v6.
 | `PrepareImage` | yes | yes (a laptop composing to a mini chat prepares on its own local agent in practice; the host does not refuse) | no | no |
 | `OpenTerminalLogs` | yes | no | no | no |
 | `Lifecycle.Watch` | full | `agent_version`, `protocol`, `capabilities`, `state` only (as `Hosts.Watch` shows) | only through the phone status API: `ready` and a fixed `reason` code | no |
+| `Lifecycle.Watch` on loopback with a legacy owner bearer | full only when the owner and shared bearer tokens differ | shared projection when the tokens match | no | no |
+| `Lifecycle.Watch` with connection relay metadata | refused | refused | no | no |
 | `RequestUpdate`, `CancelUpdate`, rollback, repair | yes | no | no | no |
 | Preview child agent (§3.6) | yes | no | no | no |
 
@@ -448,6 +451,9 @@ loopback and over remote transport, a phone grant and an MCP token, plus an
 unrelated canonical root, a symlink escape, a `..` path, a file swapped for a
 symlink between check and open, a hard link, and a checkout of another host
 or workspace.
+`AgentHealth.capabilities` is a subset of Handshake capabilities. It
+contains the stable endpoint capabilities and omits per-principal and
+store/identity diagnostics.
 The terminal-log URL is tested without the token, with another start's
 token, with a token one byte off, with a foreign `Host` header, with `POST`
 and `OPTIONS`, and from a non-loopback address.
@@ -1035,11 +1041,11 @@ identical lines collapse per 60 s.
 - `health_event_renders_only_status_views`: at 70 panes and 40 workspaces,
   100 health changes cause zero renders outside the three status views.
 - `idle_lifecycle_does_no_work`: ten connected idle minutes (simulated
-  clock): zero lifecycle RPCs, zero process spawns, zero timers registered
-  by lifecycle code.
+  clock): zero repeat lifecycle RPCs after Watch connects, zero process
+  spawns, and zero timers registered by lifecycle code.
 - `idle_health_never_enumerates`: an agent with 5,000 closed chats and 3,000
   delegation records serves `Lifecycle.Watch` for ten idle minutes without
-  calling `ListClaudeChats`, the closed-UID set or a delegation walk
+  enumerating Claude chats, closed chat UIDs or task activity
   (instrumented counters).
 - `terminal_logs_idle_zero`: Mirror on, 70 sessions, no request for ten
   minutes: zero exports.
@@ -1145,8 +1151,9 @@ the slower measured restart plus store-open time (§3.4).
 **1. Health projection (agent, additive).** Counters, `Lifecycle.Watch`,
 `lifecycle_v1`.
 - `health_counters_match_enumeration`: random chat, worker, run,
-  delegation and PTY session transitions; counters equal a full
-  enumeration after each.
+  delegation and PTY session transitions with a reproducible seed; counters
+  equal a full enumeration after each, including failed start, crash,
+  cancel and shutdown.
 - `health_streams_only_on_change`: no event without a transition; a burst of
   50 transitions yields at most one event per 250 ms.
 - `idle_health_never_enumerates` (§4.4).
@@ -1238,7 +1245,10 @@ transition), `selfcheck`, `launchd-plist`, `update-watchdog`, `rollback`
 and `rollback --before-done`, `--store-support`,
 `package_path`, the failed-package record, the `install-gpui.sh` step and
 `--rollback-agent`, and the release rule in `README.md` and the mini deploy
-recipe (§3.1). Tests use a fake supervisor (the existing
+recipe (§3.1). Drain also waits for in-flight task publish, checkout
+cleanup, worktree actions, recovery jobs, worker exits still awaiting a
+commit, and delegation runs whose task panicked. The activity counters
+do not cover these operations. Tests use a fake supervisor (the existing
 `Launchctl` trait, `BIN/install.rs:14`) and package fixtures.
 - `update_waits_for_idle`: `when_idle` with two workers stays pending and
   reports `blocked_by`; it proceeds when the counters reach zero.
@@ -1327,7 +1337,7 @@ recipe (§3.1). Tests use a fake supervisor (the existing
   the current executable is a binary that exits at once.
 - `install_script_updates_agent` (`tests/gpui-bundle-scripts.sh`): no agent
   → `install`; busy old agent without `--restart-agent` → GPUI installed,
-  agent untouched, message printed; `lifecycle_v1` agent → `RequestUpdate`
+  agent untouched, message printed; `agent_update_v1` agent → `RequestUpdate`
   with the derived ID, then the final receipt state printed; a failed
   package hash is refused without `--retry-failed-package`. The script
   exits non-zero for `failed`, `rolled_back` and a refused package, with
@@ -1345,7 +1355,8 @@ logs** opens the URL; `AgentHealth` and §3.2's states replace the loop;
 `cx.open_url`; Preview uses `PreviewAgent` (agent side in this slice:
 `preview_agent_v1`, binary verification and the copy) and keeps the named
 compatibility spawn (§3.6). Delete L1–L4, W1–W3, E1, E4, M1, G2–G5 and the GPUI side of
-E5.
+E5. The owning agent recreates the recorded directory on the explicit
+**Recreate directory & resume** action (W10).
 - `viewer_reads_through_agent`: an isolated GPUI with a fixture agent opens a
   file, a plan and a folder; the agent records each request; the GPUI
   process opens no file under the fixture workspace (file-access probe).
@@ -1355,7 +1366,7 @@ E5.
   and action; **Start agent** calls the activation module once for two quick
   clicks; isolated roots and Preview never call it.
 - `gpui_requests_update_when_newer`: a newer GPUI build against an older
-  `lifecycle_v1` fixture sends one `RequestUpdate { when_idle }` per
+  `agent_update_v1` fixture sends one `RequestUpdate { when_idle }` per
   connection, with the same derived `request_id` across reconnects and GPUI
   restarts, never re-sends after `package_failed_before`, and never runs a
   binary.

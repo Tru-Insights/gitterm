@@ -1368,6 +1368,11 @@ impl SessionManager {
 }
 
 impl SessionHandle {
+    #[cfg(test)]
+    pub(super) fn has_exited(&self) -> bool {
+        self.output.exit_code().is_some()
+    }
+
     fn reap_ordinary(&self, child: &mut dyn portable_pty::Child) -> i32 {
         #[cfg(unix)]
         if let Some(group) = self.group {

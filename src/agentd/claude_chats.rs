@@ -33,11 +33,15 @@ impl ChatProcess for ClaudeSession {
         }
     }
 }
-pub struct ClaudeChatRegistry(Arc<Registry>);
+pub struct ClaudeChatRegistry {
+    registry: Arc<Registry>,
+    #[cfg(test)]
+    pub(super) enumerations: std::sync::atomic::AtomicUsize,
+}
 impl std::ops::Deref for ClaudeChatRegistry {
     type Target = Arc<Registry>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.registry
     }
 }
 impl ClaudeChatRegistry {
@@ -52,7 +56,25 @@ impl ClaudeChatRegistry {
         )
     }
     pub fn with_parts(limits: ChatLimits, spawner: ChatSpawner, clock: ChatClock) -> Arc<Self> {
-        Arc::new(Self(Registry::with_parts(limits, spawner, clock)))
+        Arc::new(Self {
+            registry: Registry::with_parts(limits, spawner, clock),
+            #[cfg(test)]
+            enumerations: Default::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn list(&self) -> Vec<ChatInfo> {
+        self.enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.registry.list()
+    }
+
+    #[cfg(test)]
+    pub fn list_with_acp(&self) -> Vec<ChatInfo> {
+        self.enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.registry.list_with_acp()
     }
 }
 

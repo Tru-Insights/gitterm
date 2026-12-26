@@ -173,7 +173,7 @@ for line in sys.stdin:
         desktop: None,
         desktop_listener: Arc::default(),
         summary_reads: Arc::default(),
-        health_enumerations: Arc::default(),
+        closed_chat_enumerations: Arc::default(),
     }
     .with_local_host(&agent, "own-token".into())
     .unwrap();

@@ -125,7 +125,7 @@ pub struct GitTermAgentService {
     #[cfg(test)]
     summary_reads: Arc<worker_summaries::SummaryReads>,
     #[cfg(test)]
-    health_enumerations: Arc<std::sync::atomic::AtomicUsize>,
+    closed_chat_enumerations: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -302,7 +302,7 @@ impl GitTermAgentService {
             #[cfg(test)]
             summary_reads: Arc::default(),
             #[cfg(test)]
-            health_enumerations: Arc::default(),
+            closed_chat_enumerations: Arc::default(),
         }
     }
 
@@ -317,6 +317,16 @@ impl GitTermAgentService {
 
     pub(super) fn health_activity(&self) -> &super::lifecycle::Activity {
         &self.sessions.activity
+    }
+
+    #[cfg(test)]
+    pub(super) fn rehearsal_owners(
+        &self,
+    ) -> (Arc<SessionManager>, Arc<super::local_host::LocalHost>) {
+        (
+            self.sessions.clone(),
+            self.local.as_ref().unwrap().0.clone(),
+        )
     }
 
     pub(super) fn health_service(
@@ -1064,7 +1074,7 @@ impl GitTermAgentService {
 
     pub(super) fn closed_chat_sessions(&self) -> Vec<String> {
         #[cfg(test)]
-        self.health_enumerations
+        self.closed_chat_enumerations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.local
             .as_ref()
@@ -1708,12 +1718,7 @@ impl GitTermAgent for GitTermAgentService {
                 Vec::new()
             },
             task_activity: match task_host {
-                Some(tasks) if owns_tasks => {
-                    #[cfg(test)]
-                    self.health_enumerations
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    tasks.task_activity().await
-                }
+                Some(tasks) if owns_tasks => tasks.task_activity().await,
                 _ => 0,
             },
         }))
@@ -2595,9 +2600,6 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         _request: Request<ListClaudeChatsRequest>,
     ) -> Result<Response<ListClaudeChatsResponse>, Status> {
-        #[cfg(test)]
-        self.health_enumerations
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let chats = self
             .claude_chats
             .list()
@@ -4934,31 +4936,80 @@ mod tests {
             .handshake(Request::new(HandshakeRequest::default()))
             .await
             .unwrap();
-        assert_eq!(service.health_enumerations.swap(0, Ordering::Relaxed), 3);
-
-        let endpoint = "127.0.0.1:0".parse().unwrap();
-        let mut request = Request::new(WatchHealthRequest {});
-        request
-            .extensions_mut()
-            .insert(super::super::local_owner_server::LocalOwnerConnection {
-                peer: endpoint,
-                #[cfg(target_os = "macos")]
-                stores: Arc::default(),
-            });
-        let service_watch = service.health_service(Some(endpoint), false).unwrap();
-        let mut watch = service_watch.watch(request).await.unwrap().into_inner();
-        assert_eq!(
-            watch.next().await.unwrap().unwrap().activity,
-            Some(AgentActivity::default())
-        );
-        tokio::time::pause();
-        for _ in 0..600 {
-            assert!(watch.next().now_or_never().is_none());
-            tokio::time::advance(Duration::from_secs(1)).await;
+        let enumerators = [
+            &service.claude_chats.enumerations,
+            &task_host.activity_enumerations,
+            &service.closed_chat_enumerations,
+        ];
+        for counter in enumerators {
+            assert_eq!(counter.swap(0, Ordering::Relaxed), 1);
         }
-        assert_eq!(service.health_enumerations.load(Ordering::Relaxed), 0);
-        tokio::time::resume();
+
+        // Advance only Watch's clock. The unrelated task-host background
+        // services run on the fixture's outer runtime.
+        let watcher = service.clone();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let endpoint = "127.0.0.1:0".parse().unwrap();
+                    let mut request = Request::new(WatchHealthRequest {});
+                    request.extensions_mut().insert(
+                        super::super::local_owner_server::LocalOwnerConnection {
+                            peer: endpoint,
+                            #[cfg(target_os = "macos")]
+                            stores: Arc::default(),
+                        },
+                    );
+                    let service_watch = watcher.health_service(Some(endpoint), false).unwrap();
+                    let mut watch = service_watch.watch(request).await.unwrap().into_inner();
+                    assert_eq!(
+                        watch.next().await.unwrap().unwrap().activity,
+                        Some(AgentActivity::default())
+                    );
+                    for _ in 0..600 {
+                        assert!(watch.next().now_or_never().is_none());
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                    }
+                });
+        })
+        .join()
+        .unwrap();
+        for counter in enumerators {
+            assert_eq!(counter.load(Ordering::Relaxed), 0);
+        }
         task_host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn with_health_counts_chat_until_process_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, spawned) = fake_chat_service();
+        let service = service.with_health(dir.path());
+        let config =
+            claude_chat_start_config(&start_json(dir.path().to_str().unwrap()).to_string())
+                .unwrap();
+        let mut attachment = service.claude_chats.start_or_attach(config, None);
+        assert_eq!(service.health_activity().current().chats_busy, 0);
+        attachment
+            .chat
+            .send(HarnessCommand::SendUserMessage("fixture".into()))
+            .unwrap();
+        assert_eq!(service.health_activity().current().chats_busy, 1);
+
+        let events = spawned.lock().unwrap()[0].0.clone();
+        events
+            .send(HarnessEvent::ProcessExited { code: Some(1) })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !attachment.live.recv().await.unwrap().exited {}
+        })
+        .await
+        .unwrap();
+        assert_eq!(service.health_activity().current().chats_busy, 0);
     }
 
     #[tokio::test]
@@ -5447,7 +5498,7 @@ mod tests {
             desktop_listener: Arc::default(),
             summary_reads: Arc::default(),
             #[cfg(test)]
-            health_enumerations: Arc::default(),
+            closed_chat_enumerations: Arc::default(),
         };
         (service, spawned)
     }

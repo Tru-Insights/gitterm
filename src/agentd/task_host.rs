@@ -344,6 +344,8 @@ pub struct AgentTaskHost {
     #[cfg(target_os = "macos")]
     pr_index_hold: Mutex<Option<gitterm_core::work::pr_watch::BackgroundIndexHold>>,
     stopped: tokio_util::sync::CancellationToken,
+    #[cfg(test)]
+    pub(super) activity_enumerations: std::sync::atomic::AtomicUsize,
 }
 
 struct PrRuntime {
@@ -796,6 +798,8 @@ impl AgentTaskHost {
             #[cfg(target_os = "macos")]
             pr_index_hold: Mutex::new(None),
             stopped: tokio_util::sync::CancellationToken::new(),
+            #[cfg(test)]
+            activity_enumerations: Default::default(),
         });
         {
             let mut exec = owner.executor.try_lock().expect("new executor");
@@ -1227,6 +1231,9 @@ impl AgentTaskHost {
 
     /// Read under the same lock as launches and completions, never a stale UI snapshot.
     pub async fn task_activity(&self) -> u64 {
+        #[cfg(test)]
+        self.activity_enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let exec = self.executor.lock().await;
         if !self.owns_tasks() {
             return 0;
