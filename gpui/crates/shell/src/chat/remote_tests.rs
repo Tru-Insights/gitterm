@@ -691,6 +691,7 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
 
 #[gpui::test]
 fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui::TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
     picker_new_remote_chat(cx, false);
 }
 
@@ -703,6 +704,7 @@ fn tru150_mirrored_session_picker_new_chat_uses_remote_claude(cx: &mut gpui::Tes
 fn legacy_ssh_claude_opens_through_the_configured_agents_durable_path(
     cx: &mut gpui::TestAppContext,
 ) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let f = Fixture::new(cx, true);
     let host_uid = "39000000-0000-4000-8000-000000000001";
     let agent_id = f.agent.id.clone();
@@ -1046,6 +1048,7 @@ fn golive20b_review_f2_close_during_history_load_stops(cx: &mut gpui::TestAppCon
 fn golive20b_review_f3_park_preserves_unloaded_remote_bottom_terminals(
     cx: &mut gpui::TestAppContext,
 ) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let f = Fixture::new(cx, true);
     let expected = vec![gitterm_core::workspace_config::BottomTerminalConfig {
         extra: Default::default(),

@@ -3603,6 +3603,7 @@ mod tests {
     use super::*;
     #[gpui::test]
     fn golive19_preview_remote_buttons_and_new_terminal_are_inert(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let (_root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |document| {
             document["workspaces"][0]["remote_session"] = serde_json::json!({"label":"Placeholder","host_name":"Remote","ssh_target":"user@remote.example","identity_file":"/tmp/placeholder-key","session_name":"placeholder","remote_dir":"/srv/root"});
             document["workspaces"][0]["tabs"] = serde_json::json!([]);
@@ -3644,6 +3645,7 @@ mod tests {
 
     #[gpui::test]
     fn golive10_preview_presets_remain_read_only(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let (_root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |_| {});
         let before = shell.read_with(cx, |shell, cx| shell.active(cx).sessions.len());
         shell.update_in(cx, |shell, window, cx| {

@@ -3731,6 +3731,7 @@ mod tests {
     }
     #[gpui::test]
     fn fifty_open_mirrors_adoption_does_no_worker_poll(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let active = 50;
         let capabilities = vec!["workspaces".into(), "worker_summaries_batch".into()];
         let mut file = WorkspacesFile::default();
@@ -3933,6 +3934,7 @@ mod tests {
     fn live_chat_before_catalog_tab_is_adopted_and_marked_while_hidden(
         cx: &mut gpui::TestAppContext,
     ) {
+        let _app = crate::test_app::Cleanup::new(cx);
         use gitterm_core::remote::protocol::v6::{self as pb, attention_watch_event::Event};
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -4321,6 +4323,7 @@ mod tests {
 
     #[gpui::test]
     fn mirror_chat_sample_crossing_a_save_is_read_again_once(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let remote = remote();
         let mut file = WorkspacesFile::default();
         open_mirror(&mut file, &remote, &host()).unwrap();
@@ -4396,6 +4399,7 @@ mod tests {
 
     #[gpui::test]
     fn mirror_chat_sample_cannot_undo_a_new_remote_handle(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let remote = remote();
         let started = chat();
         let host = host();
@@ -4446,6 +4450,7 @@ mod tests {
 
     #[gpui::test]
     fn mirror_chat_sample_checks_revision_in_the_store_queue(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let remote = remote();
         let mut file = WorkspacesFile::default();
         open_mirror(&mut file, &remote, &host()).unwrap();
@@ -4477,6 +4482,7 @@ mod tests {
     fn mirror_chat_close_during_adoption_removes_only_the_sending_hosts_tab(
         cx: &mut gpui::TestAppContext,
     ) {
+        let _app = crate::test_app::Cleanup::new(cx);
         use gitterm_core::remote::protocol::v6::attention_watch_event::Event;
         let remote = remote();
         let other = RemoteAgentConfig {
@@ -4533,6 +4539,7 @@ mod tests {
     fn mirror_chat_snapshot_removes_closed_adoptions_and_retains_ended_or_catalog_tabs(
         cx: &mut gpui::TestAppContext,
     ) {
+        let _app = crate::test_app::Cleanup::new(cx);
         use gitterm_core::remote::catalog::CATALOG_TAB_ID;
         let remote = remote();
         let mut file = WorkspacesFile::default();
@@ -4573,6 +4580,7 @@ mod tests {
     fn mirror_chat_read_and_write_failures_retry_scopes_on_the_next_host_event(
         cx: &mut gpui::TestAppContext,
     ) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let remote = remote();
         let mut file = WorkspacesFile::default();
         open_mirror(&mut file, &remote, &host()).unwrap();
@@ -4649,6 +4657,7 @@ mod tests {
 
     #[gpui::test]
     fn host_health_loss_return_omission_and_capability_change(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         use crate::remote_shell::Connection;
         use gitterm_core::remote::protocol::v6::{HostConnectionState, HostsWatchEvent};
         let cap = gitterm_core::remote::catalog::CAPABILITY;
@@ -4737,6 +4746,7 @@ mod tests {
 
     #[gpui::test]
     fn visible_catalog_and_worker_watches_reopen_after_stream_loss(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         use gitterm_core::remote::protocol::v6::HostConnectionState;
         let host = host();
         let uid = host.workspace_uid.as_deref().unwrap();
@@ -4972,6 +4982,7 @@ mod tests {
 
     #[gpui::test]
     fn mirror_projection_retries_without_another_catalog_event(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
         let remote = remote();
@@ -5059,6 +5070,7 @@ mod tests {
 
     #[gpui::test]
     fn remote_views_hidden_no_streams(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let mut file = WorkspacesFile::default();
         let index = open_mirror(&mut file, &remote(), &host()).unwrap();
         file.active_workspace = index;
@@ -5778,6 +5790,7 @@ mod tests {
     fn workspace_sheet_remote_groups_open_search_offline_browse_and_menu(
         cx: &mut gpui::TestAppContext,
     ) {
+        let _app = crate::test_app::Cleanup::new(cx);
         use crate::remote_shell::Connection;
         use crate::workspace_sheet::{RemoteRowAction, WorkspaceSheetOutcome};
         use gitterm_core::work::catalog::ExistingWorkAction;
@@ -5998,6 +6011,7 @@ mod tests {
 
     #[gpui::test]
     fn root_open_find_and_close_use_a_persistent_mirror(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
             file["remote_agents"] = serde_json::json!([remote()]);
             file["workspaces"] = serde_json::json!([{"name":"Mac Mini:remote","abbrev":"MM","dir":"/","color":"blue","location":{"kind":"remote_agent","remote_id":"mini","workspace_id":"/","root":"/"},"tabs":[]}]);

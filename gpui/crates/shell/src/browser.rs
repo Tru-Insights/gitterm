@@ -941,6 +941,7 @@ mod tests {
     }
     #[gpui::test]
     fn drawing_the_bar_records_what_the_poll_compares(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let (_root, shell, cx) = crate::h7_tests::fixture(cx);
         shell.update(cx, |shell, cx| {
             *shell.browser.drawn.borrow_mut() = None;
@@ -955,6 +956,7 @@ mod tests {
     }
     #[gpui::test]
     fn browser_evidence_blocks_background_and_escape_restores_focus(cx: &mut gpui::TestAppContext) {
+        let _app = crate::test_app::Cleanup::new(cx);
         let (_root, shell, cx) = crate::h7_tests::fixture(cx);
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {

@@ -4154,6 +4154,7 @@ fn remaining_work_pr_controls_live_save_iced_fields_and_preview_refuses(
 fn remaining_work_make_workspace_moves_retained_chat_and_saves_iced_contract(
     cx: &mut gpui::TestAppContext,
 ) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |file| {
         file["workspaces"][0]["tabs"][0] = serde_json::json!({"dir":"/fixture/folder","tab_kind":"agent","agent_config":{"backend":"claude","model":"default"},"chat_session_id":"orphan","session_uid":"orphan-tab","future_tab":true});
     });
@@ -4724,6 +4725,7 @@ fn waiting_work_refresh_keeps_only_latest_request(cx: &mut gpui::TestAppContext)
 fn mirrored_workers_stream_keeps_offline_rows_and_leaves_local_unchanged(
     cx: &mut gpui::TestAppContext,
 ) {
+    let _app = crate::test_app::Cleanup::new(cx);
     use gitterm_core::remote::protocol::v6::{
         WatchWorkerSummariesEvent, WorkerSummary, WorkerSummaryChange,
     };
