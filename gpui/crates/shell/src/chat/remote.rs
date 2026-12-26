@@ -216,7 +216,7 @@ impl ChatPane {
         self.detach_remote_runtime();
         self.shutdown_runtime(cx);
         if self.saved.session_id.is_some() {
-            self.deferred_history = Some((None, self.controller.config.clone()));
+            self.deferred_history = Some(self.controller.config.clone());
         }
         self.show_notice("Chat ended on the host".into(), cx);
     }

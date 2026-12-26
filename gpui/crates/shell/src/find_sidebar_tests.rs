@@ -92,6 +92,31 @@ fn fixture() -> (State, FindFacts) {
     )
 }
 
+#[test]
+fn empty_find_keeps_no_matches_while_the_next_text_is_pending() {
+    let mut state = State::default();
+    let facts = FindFacts::default();
+    let mut filter = state.filter().clone();
+    filter.scope = ChatScope::Machine;
+    filter.query = "first".into();
+    state.reduce(Intent::SetFilter(filter.clone()));
+    let note = |state: &State| {
+        rows(state, "tab", &facts, &Disclosures::default())
+            .into_iter()
+            .find_map(|row| match row {
+                Row::Note(note) => Some(note),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(note(&state), "indexing conversations…");
+    load(&mut state, None, vec![]);
+    filter.query.push('s');
+    state.reduce(Intent::SetFilter(filter));
+    assert!(!state.answered(&None));
+    assert_eq!(note(&state), "no matches in this scope");
+}
+
 #[gpui::test]
 fn open_find_sidebar_follows_live_chat_changes(cx: &mut TestAppContext) {
     use gitterm_core::chat::{runtime::RuntimeEvent, types::HarnessEvent};
@@ -685,6 +710,96 @@ fn answered(
                     .index(&machine)
                     .is_some_and(|index| index.entries.len() == expected)
         })
+    });
+}
+
+#[gpui::test]
+fn find_typing_cancels_superseded_requests_at_the_host(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = crate::h4_tests::fixture(cx);
+    let (_runtime, find) = attach_find_fixture(
+        cx,
+        &root.path().join("find-agent"),
+        &root.path().join("home"),
+        Default::default(),
+        true,
+    );
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_find_sidebar(window, cx);
+        let owner = shell.find_owner(cx);
+        shell.find_outcome(
+            &owner,
+            &FindOutcome::SetScope(ChatScope::Machine),
+            window,
+            cx,
+        );
+    });
+    answered(&shell, cx, None, 3);
+    let sidebar = shell.read_with(cx, |shell, cx| {
+        shell.find_views[&shell.find_owner(cx)].sidebar.clone()
+    });
+    sidebar.update_in(cx, |view, window, cx| {
+        view.query.update(cx, |input, cx| input.focus(window, cx));
+    });
+
+    let first = find.hold_query("Transcript");
+    let second = find.hold_query("Transcript f");
+    cx.simulate_input("Transcript");
+    wait_find(cx, |_| first.started());
+    cx.simulate_input(" f");
+    wait_find(cx, |_| second.started());
+    cx.simulate_input("irst");
+    answered(&shell, cx, None, 1);
+    wait_find(cx, |_| first.cancelled() && second.cancelled());
+    shell.read_with(cx, |shell, _| {
+        let state = shell.find_state.borrow();
+        assert_eq!(state.filter().query, "Transcript first");
+        assert_eq!(state.index(&None).unwrap().entries[0].id, "first");
+    });
+    assert!(cx.debug_bounds("find-chat-2").is_some());
+    assert!(cx.debug_bounds("find-chat-3").is_none());
+}
+
+#[gpui::test]
+fn find_overview_names_the_host_on_agent_errors(cx: &mut TestAppContext) {
+    use crate::remote_shell::Connection;
+    let _app = crate::test_app::Cleanup::new(cx);
+    let (root, shell, cx) = crate::h4_tests::fixture(cx);
+    let (_runtime, _find) = attach_find_fixture(
+        cx,
+        &root.path().join("find-agent"),
+        &root.path().join("home"),
+        Default::default(),
+        true,
+    );
+    shell.update_in(cx, |shell, window, cx| {
+        shell.remote.remotes.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "fixture-remote", "name": "Fixture Mac", "endpoint": "http://127.0.0.1:9",
+                "auth": {"type": "token", "token_ref": "fixture"},
+            }))
+            .unwrap(),
+        );
+        shell.remote.connections.insert(
+            "fixture-remote".into(),
+            Connection::Connected {
+                capabilities: vec![],
+            },
+        );
+        shell.open_find_sidebar(window, cx);
+        assert_eq!(
+            shell.find_facts(cx).overview_error.as_deref(),
+            Some("Fixture Mac · Update agent")
+        );
+        shell
+            .remote
+            .connections
+            .insert("fixture-remote".into(), Connection::Unreachable);
+        shell.sync_find_overview(window, cx);
+        assert_eq!(
+            shell.find_facts(cx).overview_error.as_deref(),
+            Some("Fixture Mac · Find results are stale · Agent unavailable")
+        );
     });
 }
 

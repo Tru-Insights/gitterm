@@ -537,10 +537,7 @@ pub(crate) struct ChatPane {
     failed_agent_open: Option<String>,
     awaiting_resume: bool,
     history_loading: bool,
-    deferred_history: Option<(
-        Option<PathBuf>,
-        gitterm_core::chat::types::AgentBackendConfig,
-    )>,
+    deferred_history: Option<gitterm_core::chat::types::AgentBackendConfig>,
     defaults_loading: bool,
     persisted_id: Option<String>,
     _history_load: Option<gpui::Task<()>>,

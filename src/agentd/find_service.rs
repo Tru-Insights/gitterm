@@ -7,6 +7,7 @@ pub(super) mod overview;
 pub(super) mod ranking;
 
 use std::{
+    collections::HashSet,
     path::{Component, PathBuf},
     sync::Arc,
 };
@@ -38,6 +39,8 @@ pub(super) struct FindService {
     agent: GitTermAgentService,
     shared: bool,
     source: Arc<dyn Fn() -> Option<(Arc<Publication>, CancellationToken)> + Send + Sync>,
+    #[cfg(feature = "find-test-fixture")]
+    controls: Option<Arc<fixture::Controls>>,
 }
 
 struct Access {
@@ -75,6 +78,8 @@ impl FindService {
             agent,
             shared,
             source,
+            #[cfg(feature = "find-test-fixture")]
+            controls: None,
         }
     }
 
@@ -316,6 +321,7 @@ fn rank_ids(
     }
     check_revision(query.revision.as_ref(), &revision(epoch, snapshot.seq))?;
     let mut ids = vec![];
+    let mut seen = HashSet::new();
     for chunk in snapshot.partition(&query.scope).chunks(FILTER_CHUNK) {
         if cancelled.is_cancelled() {
             return Err(Status::cancelled("Find ranking cancelled"));
@@ -324,7 +330,9 @@ fn rank_ids(
             chunk
                 .iter()
                 .filter(|&&position| query.matches(&snapshot.entries[position]))
-                .map(|&position| snapshot.rows[position].id.clone()),
+                .map(|&position| &snapshot.rows[position].id)
+                .filter(|&id| seen.insert(id))
+                .cloned(),
         );
     }
     Ok(ids)
@@ -471,6 +479,13 @@ impl Find for FindService {
         request: Request<pb::FindQueryRequest>,
     ) -> Result<Response<pb::FindQueryResponse>, Status> {
         let (mut access, request) = self.access(request).await?;
+        #[cfg(feature = "find-test-fixture")]
+        if let Some(controls) = &self.controls {
+            if controls.unchecked(&request) {
+                return Ok(Response::new(pb::FindQueryResponse::default()));
+            }
+            controls.wait_if_held(&request.text).await;
+        }
         let query = Query::decode(request)?;
         let (source, stopped) = self.source()?;
         let page = query_on(source, query, stopped, |_| {});

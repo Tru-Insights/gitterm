@@ -1,5 +1,12 @@
 //! In-process GPUI fixture using the same publication and gRPC service as the agent.
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+};
 
 use gitterm_core::{
     preview::service::ServiceContext,
@@ -11,12 +18,55 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 
 use super::{pb, CancellationToken, FindService, GitTermAgentService};
-use std::sync::Arc;
+
+#[derive(Default)]
+pub(super) struct Controls {
+    held: Mutex<HashMap<String, Arc<HeldQuery>>>,
+    unchecked_ids: Mutex<HashSet<String>>,
+}
+
+#[derive(Default)]
+pub struct HeldQuery {
+    started: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl HeldQuery {
+    pub fn started(&self) -> bool {
+        self.started.load(Relaxed)
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+}
+
+impl Controls {
+    pub(super) fn unchecked(&self, request: &pb::FindQueryRequest) -> bool {
+        let unchecked_ids = self.unchecked_ids.lock().unwrap();
+        matches!(request.ids.as_slice(), [id] if unchecked_ids.contains(id))
+    }
+
+    pub(super) async fn wait_if_held(&self, text: &str) {
+        let held = self.held.lock().unwrap().remove(text);
+        let Some(held) = held else { return };
+        struct UntilCancelled(Arc<HeldQuery>);
+        impl Drop for UntilCancelled {
+            fn drop(&mut self) {
+                self.0.cancelled.store(true, Relaxed);
+            }
+        }
+        let _pending = UntilCancelled(held.clone());
+        held.started.store(true, Relaxed);
+        std::future::pending::<()>().await;
+    }
+}
 
 pub struct FindFixture {
     live: LivePrs,
     server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     stopped: CancellationToken,
+    controls: Arc<Controls>,
     pub backend: RemoteAgentBackend,
 }
 
@@ -54,6 +104,7 @@ impl FindFixture {
             let stopped = stopped.clone();
             Arc::new(move || Some((publication.clone(), stopped.clone())))
         };
+        let controls = Arc::new(Controls::default());
         let (address, server) = executor.block_on(async {
             let listener = loop {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -66,6 +117,7 @@ impl FindFixture {
                 agent: agent.clone(),
                 shared: true,
                 source,
+                controls: Some(controls.clone()),
             };
             let server = tokio::spawn(
                 Server::builder()
@@ -89,8 +141,29 @@ impl FindFixture {
             live,
             server,
             stopped,
+            controls,
             backend,
         }
+    }
+
+    pub fn hold_query(&self, text: &str) -> Arc<HeldQuery> {
+        let held = Arc::new(HeldQuery::default());
+        let previous = self
+            .controls
+            .held
+            .lock()
+            .unwrap()
+            .insert(text.into(), held.clone());
+        assert!(previous.is_none());
+        held
+    }
+
+    pub fn omit_checked_id(&self, id: &str) {
+        self.controls
+            .unchecked_ids
+            .lock()
+            .unwrap()
+            .insert(id.into());
     }
 
     pub fn index_older_chats(&self) -> gitterm_core::chat_facts::runtime::BackfillReport {

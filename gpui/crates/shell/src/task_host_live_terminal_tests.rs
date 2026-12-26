@@ -1191,5 +1191,10 @@ fn terminal_restore_waits_for_exact_capability_and_publication(cx: &mut TestAppC
     expect(present, Some("saved-fixture"), vcx);
     let (absent, _) = restore("absent-fixture", vcx);
     expect(absent, None, vcx);
+
+    find.omit_checked_id("claude:unverified-fixture");
+    let (mut unverified, notice) = restore("unverified-fixture", vcx);
+    wait_until(vcx, |_| notice.borrow().as_deref() == Some("Update agent"));
+    assert!(matches!(unverified.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
     host.update(vcx, |host, cx| host.quit(cx));
 }

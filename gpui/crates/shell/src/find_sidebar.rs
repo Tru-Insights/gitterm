@@ -442,7 +442,7 @@ fn rows_ordered(
                 .index(&machine)
                 .is_none_or(|index| index.error.is_none())
         {
-            let note = if !state.answered(&machine) {
+            let note = if !state.has_agent_results(&machine) {
                 "indexing conversations…"
             } else if everywhere && searching {
                 "no matches"
@@ -3318,7 +3318,22 @@ impl crate::Shell {
         sessions.sort_by_key(|(class, _)| *class);
         FindFacts {
             overview: snapshot,
-            overview_error: self.overview_reads.errors.values().min().cloned(),
+            overview_error: self
+                .overview_reads
+                .errors
+                .iter()
+                .min_by_key(|((machine, _), error)| (*error, machine))
+                .map(|((machine, _), error)| {
+                    let name = match machine {
+                        None => "This Mac",
+                        Some(id) => self
+                            .configured_remotes()
+                            .iter()
+                            .find(|host| host.id == *id)
+                            .map_or(id.as_str(), |host| host.name.as_str()),
+                    };
+                    format!("{name} · {error}")
+                }),
             digests,
             machines: std::iter::once(MachineFacts {
                 id: None,

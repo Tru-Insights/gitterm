@@ -51,6 +51,7 @@ pub(crate) fn backend(cx: &App, machine: &Machine) -> Result<RemoteAgentBackend,
     {
         return capable.0.clone();
     }
+    #[cfg(test)]
     if let Some(fixture) = cx.try_global::<crate::repo_client::FixtureScope>() {
         return Ok(fixture.0.backend.clone());
     }

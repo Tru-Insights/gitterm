@@ -415,6 +415,42 @@ fn scoped_ranking_includes_matches_beyond_the_first_page() {
     assert_eq!(batches.len(), 3);
 }
 
+#[test]
+fn scoped_ranking_deduplicates_transcripts_with_the_same_id() {
+    let fixture = IndexFixture::new(1);
+    let project = fixture.home.join(".claude/projects");
+    std::fs::create_dir(project.join("duplicate")).unwrap();
+    std::fs::copy(
+        project.join("fixture/0.jsonl"),
+        project.join("duplicate/0.jsonl"),
+    )
+    .unwrap();
+    fixture.live.request_refresh();
+    fixture.refresh();
+    let source = fixture.source();
+    let snapshot = source.snapshot();
+    let query = Query::decode(pb::FindQueryRequest {
+        text: "orchard apples".into(),
+        scope: Some(pb::FindScope {
+            partition: Some(pb::find_scope::Partition::WorkspaceUid(
+                "find-fixture".into(),
+            )),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(snapshot.partition(&query.scope).len(), 2);
+    let cancelled = CancellationToken::new();
+    let ids = rank_ids(&snapshot, &source.epoch, &query, &cancelled).unwrap();
+    assert_eq!(ids, ["claude:0"]);
+    assert_eq!(
+        ranking::candidates(&snapshot, &query.text, &ids, &cancelled)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn find_cursor_gap_reset() {
     let fixture = IndexFixture::new(1);

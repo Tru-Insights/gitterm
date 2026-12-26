@@ -1,8 +1,6 @@
 //! Local Claude resume metadata and confirmed identity writes.
 use super::*;
 #[cfg(test)]
-use gitterm_core::chat::history::load_claude_session_replay;
-#[cfg(test)]
 use gitterm_core::chat::history::load_claude_session_with_delegations;
 use gitterm_core::{
     chat::types::{AgentBackend, AgentBackendConfig},
@@ -416,46 +414,6 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
-        Self::resume_configured(
-            shutdown,
-            preview,
-            workspace,
-            tab,
-            None,
-            remote,
-            workspace_handle,
-            window,
-            cx,
-        )
-    }
-    #[cfg(test)]
-    fn resume_from(
-        shutdown: Arc<RuntimeShutdown>,
-        preview: Arc<gitterm_core::preview::Preview>,
-        workspace: WorkspaceConfig,
-        tab: WorkspaceTabConfig,
-        projects: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<Self> {
-        let mut pane = Self::resume_configured(
-            shutdown, preview, workspace, tab, projects, None, None, window, cx,
-        )?;
-        pane.load_saved_history(cx);
-        Ok(pane)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn resume_configured(
-        shutdown: Arc<RuntimeShutdown>,
-        preview: Arc<gitterm_core::preview::Preview>,
-        workspace: WorkspaceConfig,
-        tab: WorkspaceTabConfig,
-        projects: Option<PathBuf>,
-        remote: Option<remote::Binding>,
-        workspace_handle: Option<crate::WorkspaceId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<Self> {
         let config = tab
             .agent_config
             .clone()
@@ -573,7 +531,7 @@ impl ChatPane {
         });
         if id.is_some() {
             pane.controller.config = config.clone();
-            pane.deferred_history = Some((projects, config));
+            pane.deferred_history = Some(config);
         } else {
             pane.controller.seed_launch(&settings);
         }
@@ -646,16 +604,10 @@ impl ChatPane {
             self.remote = Some(binding);
             self.controller.remote = true;
         }
-        if self.remote.is_none()
-            && (self.is_agent_local() || self.durable_host_workspace_uid().is_some())
-            && self
-                .deferred_history
-                .as_ref()
-                .is_some_and(|(projects, _)| projects.is_none())
-        {
+        if self.remote.is_none() && local && self.deferred_history.is_some() {
             return;
         }
-        let Some((_projects, config)) = self.deferred_history.clone() else {
+        let Some(config) = self.deferred_history.clone() else {
             if self.remote.is_some()
                 && (self.agent_chat_id().is_some()
                     || (self.saved.session_id.is_some()
@@ -685,9 +637,7 @@ impl ChatPane {
         });
         self.history_loading = true;
         let remote = self.remote.clone();
-        #[cfg(test)]
-        let cwd = self.saved.cwd.clone();
-        let delegations = if self.is_agent_local() || cfg!(test) && _projects.is_some() {
+        let delegations = if self.is_agent_local() {
             self.history_delegations(cx)
         } else {
             vec![]
@@ -697,11 +647,6 @@ impl ChatPane {
                 return remote
                     .client
                     .saved_chat_history(&remote.agent, &id, &delegations);
-            }
-            #[cfg(test)]
-            if let Some(projects) = _projects {
-                return load_claude_session_replay(&projects, &id, &cwd, &delegations)
-                    .map_err(SavedHistoryError::Failed);
             }
             Err(SavedHistoryError::Unavailable(
                 "Agent chat history unavailable".into(),
@@ -932,7 +877,7 @@ mod tests {
             ServiceContext::production(&dir.path().join("live"), "missing-history").unwrap();
         cx.update(|cx| policy::install_live(services, cx).unwrap());
         let (pane, cx) = cx.add_window_view(|window, cx| {
-            ChatPane::resume_configured(
+            ChatPane::resume_for_workspace(
                 RuntimeShutdown::new(),
                 preview,
                 workspace(dir.path()),
@@ -941,7 +886,6 @@ mod tests {
                     "missing-history-caller".into(),
                     Some("missing-history-id".into()),
                 ),
-                None,
                 None,
                 None,
                 window,
@@ -975,6 +919,13 @@ mod tests {
             client: Arc::new(crate::remote_client::AgentClient::default()),
             running_chats: Default::default(),
         };
+        let live = binding(backend.clone());
+        let replay = live
+            .client
+            .chat_history_replay(&live.agent, "missing-history-id", &[])
+            .expect("a live chat can have a stream gap before its first message");
+        assert!(replay.events.is_empty());
+        assert!(replay.source_times.is_empty());
         let mut offline = backend.clone();
         offline.endpoint = "http://127.0.0.1:9".into();
         pane.update(cx, |pane, cx| {
@@ -1025,7 +976,7 @@ mod tests {
         )
         .unwrap();
         let (pane, cx) = cx.add_window_view(|window, cx| {
-            ChatPane::resume_configured(
+            let mut pane = ChatPane::resume_for_workspace(
                 RuntimeShutdown::new(),
                 preview.clone(),
                 workspace(dir.path()),
@@ -1034,13 +985,14 @@ mod tests {
                     "placeholder-caller".into(),
                     Some("placeholder-history-bg33".into()),
                 ),
-                Some(projects),
                 None,
                 None,
                 window,
                 cx,
             )
-            .unwrap()
+            .unwrap();
+            history_fixture::bind(&mut pane, projects, vec![], cx);
+            pane
         });
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| {
@@ -1095,7 +1047,7 @@ mod tests {
         )
         .unwrap();
         let (pane, cx) = cx.add_window_view(|window, cx| {
-            ChatPane::resume_configured(
+            let mut pane = ChatPane::resume_for_workspace(
                 RuntimeShutdown::new(),
                 preview.clone(),
                 workspace(dir.path()),
@@ -1104,13 +1056,14 @@ mod tests {
                     "placeholder-caller".into(),
                     Some("placeholder-history-f3".into()),
                 ),
-                Some(projects),
                 None,
                 None,
                 window,
                 cx,
             )
-            .unwrap()
+            .unwrap();
+            history_fixture::bind(&mut pane, projects, vec![], cx);
+            pane
         });
         let expected = pane.update(cx, |pane, cx| {
             // The unselected pane's delivery receiver records a live exchange.
@@ -1508,6 +1461,7 @@ mod tests {
                     .contains("directory is missing")
             );
             assert!(pane.controller.runtime.is_none());
+            pane.bind_remote(None, cx);
             pane.fresh_chat(cx);
             assert_eq!(pane.saved.cwd, dir.path());
             assert!(pane.saved.session_id.is_none());
@@ -1515,6 +1469,116 @@ mod tests {
             assert!(pane.controller.runtime.is_none());
         });
         cx.run_until_parked();
+    }
+}
+
+#[cfg(test)]
+mod history_fixture {
+    use super::*;
+    use crate::remote_client::{Offline, RemoteClient, SavedHistoryError};
+    use gitterm_core::{
+        chat::history::{HistoryReplay, load_claude_session_replay},
+        remote::{
+            client::RemoteAgentHandshake,
+            config::{RemoteAgentAuthConfig, RemoteAgentConfig},
+            phone_panel::PairedPhoneInfo,
+            source::SourceDirListing,
+            ssh_sessions::{RemoteHostConfig, RemoteSessionsSnapshot},
+        },
+    };
+
+    struct Client {
+        projects: PathBuf,
+        cwd: PathBuf,
+        delegations: Vec<(String, String)>,
+    }
+
+    impl RemoteClient for Client {
+        fn handshake(&self, _: &RemoteAgentConfig) -> Result<RemoteAgentHandshake, String> {
+            Err("Fixture only serves saved history".into())
+        }
+
+        fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing {
+            Offline.list_dir(remote, dir)
+        }
+
+        fn list_sessions(&self, host: &RemoteHostConfig) -> RemoteSessionsSnapshot {
+            Offline.list_sessions(host)
+        }
+
+        fn list_phones(&self, remote: &RemoteAgentConfig) -> Result<Vec<PairedPhoneInfo>, String> {
+            Offline.list_phones(remote)
+        }
+
+        fn saved_chat_history(
+            &self,
+            _: &RemoteAgentConfig,
+            id: &str,
+            _: &[(String, String)],
+        ) -> Result<HistoryReplay, SavedHistoryError> {
+            load_claude_session_replay(&self.projects, id, &self.cwd, &self.delegations)
+                .map_err(SavedHistoryError::Failed)
+        }
+
+        fn running_chats(
+            &self,
+            _: &RemoteAgentConfig,
+        ) -> Result<crate::remote_client::RunningChatList, String> {
+            Ok(vec![])
+        }
+    }
+
+    pub(super) fn bind(
+        pane: &mut ChatPane,
+        projects: PathBuf,
+        delegations: Vec<(String, String)>,
+        cx: &mut Context<ChatPane>,
+    ) {
+        let client = Arc::new(Client {
+            projects,
+            cwd: pane.saved.cwd.clone(),
+            delegations,
+        });
+        pane.bind_remote(
+            Some(remote::Binding {
+                agent_local: false,
+                tools_workspace: None,
+                agent: RemoteAgentConfig {
+                    id: "history-fixture".into(),
+                    name: "History fixture".into(),
+                    endpoint: "http://127.0.0.1:9".into(),
+                    auth: RemoteAgentAuthConfig::Token {
+                        token_ref: String::new(),
+                    },
+                    shell_command: None,
+                    session_commands: Default::default(),
+                },
+                client,
+                running_chats: Default::default(),
+            }),
+            cx,
+        );
+    }
+}
+
+#[cfg(test)]
+impl ChatPane {
+    fn resume_from(
+        shutdown: Arc<RuntimeShutdown>,
+        preview: Arc<gitterm_core::preview::Preview>,
+        workspace: WorkspaceConfig,
+        tab: WorkspaceTabConfig,
+        projects: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self> {
+        let mut pane =
+            Self::resume_for_workspace(shutdown, preview, workspace, tab, None, None, window, cx)?;
+        if let Some(projects) = projects {
+            history_fixture::bind(&mut pane, projects, vec![], cx);
+        }
+        pane.load_saved_history(cx);
+        Ok(pane)
     }
 }
 
@@ -1551,12 +1615,14 @@ mod anchor_tests {
             "agent_config":{"backend":"claude", "model":"placeholder"}
         })).unwrap();
         let (pane, cx) = cx.add_window_view(|window, cx| {
-            let mut pane = ChatPane::resume_configured(RuntimeShutdown::new(), preview, workspace, tab, Some(projects), None, None, window, cx).unwrap();
+            let mut pane = ChatPane::resume_for_workspace(RuntimeShutdown::new(), preview, workspace, tab, None, None, window, cx).unwrap();
             pane.cards = vec![serde_json::from_value(serde_json::json!({
                 "delegation":{"delegation_id":"placeholder-worker", "kind":"implement", "parent":{"session_uid":"placeholder-parent", "workspace":"Placeholder", "cwd":dir.path()}, "child":{"runner":"task_session", "task_id":"placeholder-task", "preset_name":"Codex"}, "brief":"Placeholder", "status":{"state":"running"}, "created_at":"2026-01-01T10:00:01Z", "updated_at":"2026-01-01T10:00:01Z"}
             })).unwrap()];
             pane.cards_ready = true;
             pane.show_cards(cx);
+            let delegations = pane.history_delegations(cx);
+            history_fixture::bind(&mut pane, projects, delegations, cx);
             pane.load_saved_history(cx);
             pane
         });

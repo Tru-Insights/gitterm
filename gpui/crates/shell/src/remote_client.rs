@@ -323,6 +323,30 @@ impl AgentClient {
                 .and_then(crate::stage4_live::Stage4Live::agent_session),
         }
     }
+
+    fn read_claude_history(
+        &self,
+        remote: &RemoteAgentConfig,
+        id: &str,
+        delegations: &[(String, String)],
+    ) -> Result<Option<gitterm_core::chat::history::HistoryReplay>, SavedHistoryError> {
+        let backend = self
+            .backend(remote)
+            .map_err(SavedHistoryError::Unavailable)?;
+        let entries = block_on(backend.claude_chat_history(id.into()))
+            .map_err(SavedHistoryError::Failed)?
+            .map_err(|error| {
+                if error.is_transport_unavailable() {
+                    SavedHistoryError::Unavailable(error.to_string())
+                } else {
+                    SavedHistoryError::Failed(error.to_string())
+                }
+            })?;
+        Ok(
+            entries
+                .map(|entries| gitterm_core::chat::history::history_replay(entries, delegations)),
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -522,7 +546,8 @@ impl RemoteClient for AgentClient {
         id: &str,
         delegations: &[(String, String)],
     ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
-        self.saved_chat_history(remote, id, delegations)
+        self.read_claude_history(remote, id, delegations)
+            .map(Option::unwrap_or_default)
             .map_err(|error| match error {
                 SavedHistoryError::Unavailable(message) | SavedHistoryError::Failed(message) => {
                     message
@@ -535,25 +560,10 @@ impl RemoteClient for AgentClient {
         id: &str,
         delegations: &[(String, String)],
     ) -> Result<gitterm_core::chat::history::HistoryReplay, SavedHistoryError> {
-        let backend = self
-            .backend(remote)
-            .map_err(SavedHistoryError::Unavailable)?;
-        let entries = block_on(backend.claude_chat_history(id.into()))
-            .map_err(SavedHistoryError::Failed)?
-            .map_err(|error| {
-                if error.is_transport_unavailable() {
-                    SavedHistoryError::Unavailable(error.to_string())
-                } else {
-                    SavedHistoryError::Failed(error.to_string())
-                }
-            })?
+        self.read_claude_history(remote, id, delegations)?
             .ok_or_else(|| {
                 SavedHistoryError::Failed(format!("Saved Claude session not found: {id}"))
-            })?;
-        Ok(gitterm_core::chat::history::history_replay(
-            entries,
-            delegations,
-        ))
+            })
     }
     fn list_workspaces(
         &self,
