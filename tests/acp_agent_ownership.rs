@@ -700,6 +700,8 @@ async fn phone_lists_and_drives_a_detached_agent_acp_chat() {
     let fixture = Fixture::new("agy");
     let mut host = fixture.launch();
     let channel = wait_for_host(&mut host, fixture.address, &fixture.token).await;
+    // Legacy phone import briefly holds the desktop lifetime lock before serving.
+    phone_chat_list(&fixture).await;
     let start = fixture.start("antigravity", SESSION, Some(PROVIDER_ID));
     let (desktop_commands, mut desktop) = open(channel, &fixture.token, start.to_string()).await;
     let chat_id = next(&mut desktop).await.opened.unwrap().chat_id;
@@ -895,6 +897,8 @@ async fn busy_iced_gets_agent_history_with_no_write_commands_or_registration() {
         "initialize\nsession/load\n"
     );
     drop(iced);
+    // Legacy phone import briefly holds the desktop lifetime lock before serving.
+    phone_chat_list(&fixture).await;
     let (commands, mut resumed) = open(channel, &fixture.token, start.to_string()).await;
     assert_eq!(
         next(&mut resumed).await.opened.unwrap().chat_id,
