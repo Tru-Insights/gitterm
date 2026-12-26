@@ -258,10 +258,11 @@ impl crate::Shell {
     pub(crate) fn remove_closed_chat(
         &mut self,
         target: &Target,
+        tab: Option<(crate::WorkspaceId, crate::SessionId)>,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.close_target_saved(target, true, ClosePersistence::Moved, window, cx);
+        self.close_target_saved(target, true, ClosePersistence::Moved, tab, window, cx);
     }
     pub(crate) fn close_target(
         &mut self,
@@ -288,7 +289,14 @@ impl crate::Shell {
             return;
         }
         self.remote.mirrors.invalidate();
-        self.close_target_saved(requested, confirmed, ClosePersistence::Pending, window, cx);
+        self.close_target_saved(
+            requested,
+            confirmed,
+            ClosePersistence::Pending,
+            None,
+            window,
+            cx,
+        );
     }
 
     fn close_target_saved(
@@ -296,6 +304,7 @@ impl crate::Shell {
         requested: &Target,
         confirmed: bool,
         persistence: ClosePersistence,
+        tab: Option<(crate::WorkspaceId, crate::SessionId)>,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
@@ -303,17 +312,25 @@ impl crate::Shell {
             return;
         }
         let live = self.live_chat_enabled(cx);
-        let Some(state) = self.workspaces.iter_mut().find(|state| {
-            state
-                .panes
-                .values()
-                .any(|pane| pane.read(cx).session.as_ref() == Some(requested))
-        }) else {
-            return;
-        };
-        let Some(id) = state.sessions.iter().find_map(|session| {
-            let pane = state.panes.get(&crate::session_pane_id(session.id))?;
-            (pane.read(cx).session.as_ref() == Some(requested)).then_some(session.id)
+        let Some((state, id)) = self.workspaces.iter_mut().find_map(|state| {
+            let matches = |id| {
+                state
+                    .panes
+                    .get(&crate::session_pane_id(id))
+                    .is_some_and(|pane| pane.read(cx).session.as_ref() == Some(requested))
+            };
+            let id = match tab {
+                Some((workspace, id)) if workspace == state.workspace.id => {
+                    matches(id).then_some(id)
+                }
+                Some(_) => None,
+                None => state
+                    .sessions
+                    .iter()
+                    .find(|session| matches(session.id))
+                    .map(|session| session.id),
+            }?;
+            Some((state, id))
         }) else {
             return;
         };
@@ -343,22 +360,30 @@ impl crate::Shell {
                 ))
             })
             .is_some_and(|(id, name)| {
-                self.remote
-                    .remotes
-                    .iter()
-                    .find(|remote| remote.id == id)
-                    .is_some_and(|remote| {
-                        self.remote
-                            .mirrors
-                            .chat_is_working(remote, name, &requested.session_uid)
-                    })
+                self.owner.read(cx).remote_attention_unknown(&id)
+                    || self
+                        .remote
+                        .remotes
+                        .iter()
+                        .find(|remote| remote.id == id)
+                        .is_some_and(|remote| {
+                            self.remote.mirrors.chat_is_working(
+                                remote,
+                                name,
+                                &requested.session_uid,
+                            )
+                        })
             });
         if !confirmed
             && !moved
             && !worker_attach
-            && chat
-                .as_ref()
-                .is_some_and(|chat| chat.read(cx).close_is_working(cx) || mirror_working)
+            && chat.as_ref().is_some_and(|chat| {
+                self.owner
+                    .read(cx)
+                    .notification_session_running(state.workspace.id, &requested.session_uid)
+                    || chat.read(cx).close_is_working(cx)
+                    || mirror_working
+            })
         {
             let workspace = state.workspace.id;
             self.show_session(workspace, id, true, window, cx);
@@ -470,6 +495,7 @@ impl crate::Shell {
                                         &requested,
                                         true,
                                         ClosePersistence::Saved,
+                                        Some((workspace, id)),
                                         window,
                                         cx,
                                     );
@@ -549,7 +575,7 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.close_target_saved(target, true, ClosePersistence::Moved, window, cx);
+        self.close_target_saved(target, true, ClosePersistence::Moved, None, window, cx);
     }
 
     /// Iced's `close_task_tab` landing in `workspace` after a pane of `task`
@@ -1183,7 +1209,6 @@ impl crate::Shell {
         self.new_work_sheet = Some(sheet);
         self.refresh_new_work_recents(cx);
         self.refresh_sheet_remote_groups(cx);
-        self.poll_mirrors(window, cx);
         self.cover_sheet(true, window, cx);
         cx.notify();
     }
@@ -1376,10 +1401,11 @@ impl crate::Shell {
         // Labels belong to every open tab, independently of history availability.
         self.refresh_strip_titles(false, window, cx);
         if self.live_chat_enabled(cx) {
-            // Iced restores every open agent tab. Register background panes too,
-            // so delivery can reach them before they are ever selected. Resume
-            // loads ACP history only for the selected tab.
-            let selected = self.active_workspace(cx).and_then(|workspace| {
+            // Local background chats can receive delivery before a tab is
+            // selected. Remote placeholders use their host's Attention rows
+            // until the workspace is selected.
+            let active_workspace = self.active_workspace(cx);
+            let selected = active_workspace.and_then(|workspace| {
                 let state = self
                     .workspaces
                     .iter()
@@ -1401,6 +1427,19 @@ impl crate::Shell {
                         let tab = self
                             .data
                             .imported_chat(state.workspace.id, session.id, cx)?;
+                        if Some(state.workspace.id) != active_workspace
+                            && tab.agent_config.as_ref().is_some_and(|config| {
+                                config.backend() == gitterm_core::chat::types::AgentBackend::Claude
+                            })
+                            && self
+                                .owner
+                                .read(cx)
+                                .iced_workspace(state.workspace.id)
+                                .and_then(crate::workspace_config::workspace_remote_id)
+                                .is_some()
+                        {
+                            return None;
+                        }
                         Some((state.workspace.id, session.id, tab))
                     })
                 })
@@ -2333,7 +2372,7 @@ impl crate::Shell {
                     Ok(saved) => {
                         shell.cleanup_done_snapshots(&saved, cx);
                         // Register before publication: an immediate close must await summaries.
-                        shell.poll_activating_mirror(&saved.workspace, window, cx);
+                        shell.load_activating_mirror_workers(&saved.workspace, window, cx);
                         let claims_new_chats =
                             matches!(&completion, WorkspaceCompletion::Open { created: true });
                         let id = shell.owner.update(cx, |owner, cx| {

@@ -68,6 +68,7 @@ pub(crate) struct IngressPoll {
     last_activity: Option<std::time::Instant>,
 }
 impl IngressPoll {
+    #[cfg(test)]
     pub(crate) fn activity(&mut self) {
         self.next = Some(INGRESS_POLL_MIN);
         self.last_activity = Some(std::time::Instant::now());
@@ -376,7 +377,7 @@ impl TaskHostOwner {
                 _ = owner.update(cx, |owner, cx| match started {
                     Ok(link) if !owner.is_shut_down() => {
                         owner.mirror = mirror::Decision::Mirror(Arc::new(link)).into_mirror();
-                        owner._mirror_poll = owner.start_mirror_poll(None, cx);
+                        owner._mirror_poll = owner.start_task_mirror(None, cx);
                     }
                     Err(error) if !owner.is_shut_down() => {
                         owner.raise(format!("Preview tasks: {error:#}"), cx)
@@ -707,7 +708,7 @@ impl TaskHostOwner {
             {
                 owner._agent_lifecycle = Some(crate::local_agent::lifecycle::start(cx));
             }
-            owner._mirror_poll = owner.start_mirror_poll(mirror_connection, cx);
+            owner._mirror_poll = owner.start_task_mirror(mirror_connection, cx);
             owner
         }))
     }

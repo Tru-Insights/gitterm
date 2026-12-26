@@ -319,6 +319,57 @@ pub(crate) enum Connection {
     Connecting,
     Connected { capabilities: Vec<String> },
     Unreachable,
+    UpdateAgent,
+}
+
+pub(crate) const UPDATE_LOCAL_AGENT: &str = "Update agent on this Mac";
+
+pub(crate) async fn watch_hosts(
+    session: gitterm_core::remote::stage4_client::Stage4Session,
+    updates: tokio::sync::mpsc::Sender<Option<gitterm_core::remote::protocol::v6::HostsWatchEvent>>,
+) {
+    let mut delay = std::time::Duration::from_secs(1);
+    loop {
+        let opened = tokio::select! {
+            () = updates.closed() => return,
+            opened = session.watch_hosts(None) => opened,
+        };
+        match opened {
+            Ok(mut stream) => loop {
+                let event = tokio::select! {
+                    () = updates.closed() => return,
+                    event = stream.message() => event,
+                };
+                let event = match event {
+                    Ok(Some(event)) => event,
+                    Err(error)
+                        if error.code() == gitterm_core::remote::repo::Code::Unauthenticated =>
+                    {
+                        let _ = updates.send(None).await;
+                        return;
+                    }
+                    _ => break,
+                };
+                delay = std::time::Duration::from_secs(1);
+                if updates.send(Some(event)).await.is_err() {
+                    return;
+                }
+            },
+            Err(error) if error.is_revoked() => {
+                let _ = updates.send(None).await;
+                return;
+            }
+            Err(_) => {}
+        }
+        if updates.send(None).await.is_err() {
+            return;
+        }
+        tokio::select! {
+            () = updates.closed() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(std::time::Duration::from_secs(30));
+    }
 }
 
 /// Iced's machine-wide legacy remote-session facts.
@@ -343,7 +394,10 @@ pub(crate) struct RemoteState {
     pub phone: Option<(Entity<PhonePanel>, Subscription)>,
     /// Closed forms keep their completion subscriptions until their write ends.
     pending_connect: Vec<(Entity<ConnectForm>, Subscription)>,
+    #[cfg(test)]
     connection_generations: HashMap<String, u64>,
+    host_health: Option<gpui::Task<()>>,
+    host_health_device: Option<String>,
     pub sessions: RemoteSessions,
     pub mirrors: crate::remote_workspaces::State,
     pub remotes: Vec<RemoteAgentConfig>,
@@ -368,7 +422,10 @@ impl Default for RemoteState {
             connect: None,
             phone: None,
             pending_connect: Vec::new(),
+            #[cfg(test)]
             connection_generations: HashMap::new(),
+            host_health: None,
+            host_health_device: None,
             sessions: RemoteSessions::default(),
             mirrors: Default::default(),
             remotes: vec![],
@@ -377,6 +434,7 @@ impl Default for RemoteState {
     }
 }
 
+#[cfg(test)]
 impl RemoteState {
     fn begin_connection(&mut self, id: &str) -> u64 {
         let generation = self
@@ -498,10 +556,13 @@ impl Shell {
     pub(crate) fn reload_remotes(&mut self, cx: &mut Context<Self>) -> Vec<RemoteAgentConfig> {
         let remotes = crate::remote_client::read_remotes(cx, self.owner.read(cx).iced_catalog());
         if remotes != self.remote.remotes {
+            self.remote
+                .connections
+                .retain(|id, _| remotes.iter().any(|remote| &remote.id == id));
             self.remote.remotes = remotes;
+            self.sync_mirror_workers(cx);
             cx.notify();
         }
-        self.sync_mirror_workers(cx);
         self.remote.remotes.clone()
     }
 
@@ -1076,27 +1137,17 @@ impl Shell {
         form: Entity<ConnectForm>,
         cx: &mut Context<Self>,
     ) {
-        let generation = self.remote.begin_connection(&remote.id);
-        self.note_find_remote_connection(&remote.id, cx);
-        self.sync_machine_menus(cx);
-        let client = self.remote.client.clone();
         let live = cx.global::<crate::stage4_live::Stage4Live>().clone();
         cx.spawn(async move |shell, cx| {
             let request = remote.clone();
             let result =
                 cx.background_executor()
                     .spawn(async move {
-                        let result = live
-                            .test_connection(request.id.clone())
-                            .and_then(|()| client.handshake(&request));
+                        let result = live.test_connection(request.id.clone());
                         let current = live.remotes().iter().any(|agent| {
                             agent.id == request.id && agent.endpoint == request.endpoint
                         });
-                        if !current
-                            || result.as_ref().is_ok_and(|h| {
-                                h.remote_id != request.id || h.endpoint != request.endpoint
-                            })
-                        {
+                        if !current {
                             Err(gitterm_core::remote::connect::IDENTITY_CHANGED.into())
                         } else {
                             result
@@ -1111,20 +1162,6 @@ impl Shell {
                 {
                     return;
                 }
-                let connection = match &result {
-                    Ok(h) => Connection::Connected {
-                        capabilities: h.capabilities.clone(),
-                    },
-                    Err(_) => Connection::Unreachable,
-                };
-                if !shell
-                    .remote
-                    .finish_connection(&remote.id, generation, connection)
-                {
-                    return;
-                }
-                shell.sync_machine_menus(cx);
-                shell.note_find_remote_connection(&remote.id, cx);
                 if form.read(cx).saved_matches(&remote, attempt) {
                     let active = shell.connect_form() == Some(&form);
                     match result {
@@ -1151,13 +1188,172 @@ impl Shell {
         cx.notify();
     }
 
-    /// Startup's configured agents. Subsequent automatic triggers retry errors,
-    /// without a timer delay; Iced suppresses only Connecting and Connected.
+    #[cfg(test)]
+    pub(crate) fn has_fixture_host_health(&self) -> bool {
+        self.remote.host_health.is_some()
+    }
+
     pub(crate) fn connect_remotes(&mut self, cx: &mut Context<Self>) {
-        for remote in self.remote.remotes.clone() {
-            if !self.remote.connections.contains_key(&remote.id) {
-                self.ensure_remote_connection(&remote.id, false, cx);
+        if crate::safe_mode::active(cx) {
+            return;
+        }
+        let session = cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .and_then(crate::stage4_live::Stage4Live::agent_session);
+        let executor = self.owner.read(cx).repo_executor();
+        if let (Some(session), Some(executor)) = (session, executor) {
+            if !session.has_capability("hosts_v1") {
+                self.remote.host_health = None;
+                self.remote.host_health_device = None;
+                self.remote.mirrors.disconnect_all();
+                let mut changed = false;
+                for remote in &self.remote.remotes {
+                    let connection = self
+                        .remote
+                        .connections
+                        .entry(remote.id.clone())
+                        .or_insert_with(|| {
+                            changed = true;
+                            Connection::UpdateAgent
+                        });
+                    if *connection != Connection::UpdateAgent {
+                        *connection = Connection::UpdateAgent;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    for id in self.remote.connections.keys().cloned().collect::<Vec<_>>() {
+                        self.note_find_remote_connection(&id, cx);
+                    }
+                    self.sync_machine_menus(cx);
+                    if let Some(id) = self.active_workspace(cx) {
+                        self.sync_mirror_worker(id, false, cx);
+                    }
+                    cx.notify();
+                }
+                return;
             }
+            // Stage 4 re-enrollment issues a new device identity.
+            if self.remote.host_health_device.as_ref() == Some(&session.device_id) {
+                return;
+            }
+            self.remote.host_health = None;
+            self.apply_host_health(None, cx);
+            self.remote.host_health_device = Some(session.device_id.clone());
+            self.remote.client = Arc::new(crate::remote_client::AgentClient::for_app(cx));
+            let (send, mut updates) = tokio::sync::mpsc::channel(8);
+            executor.spawn(watch_hosts(session, send));
+            self.remote.host_health = Some(cx.spawn(async move |shell, cx| {
+                loop {
+                    let (event, receiver) = cx
+                        .background_spawn(async move { (updates.recv().await, updates) })
+                        .await;
+                    updates = receiver;
+                    let Some(event) = event else {
+                        let _ = shell.update(cx, |shell, _| shell.remote.host_health = None);
+                        break;
+                    };
+                    if shell
+                        .update(cx, |shell, cx| shell.apply_host_health(event, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        } else {
+            #[cfg(test)]
+            for remote in self.remote.remotes.clone() {
+                if !self.remote.connections.contains_key(&remote.id) {
+                    self.ensure_fixture_remote_connection(&remote.id, false, cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_host_health(
+        &mut self,
+        event: Option<gitterm_core::remote::protocol::v6::HostsWatchEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        use gitterm_core::remote::protocol::v6::HostConnectionState;
+        let mut changed = false;
+        let active = self.active_machine(cx);
+        let mut active_changed = false;
+        let mut find_hosts = Vec::new();
+        if event
+            .as_ref()
+            .is_none_or(|event| event.snapshot || event.reset)
+        {
+            let incoming = event
+                .as_ref()
+                .map(|event| &event.rows[..])
+                .unwrap_or_default();
+            for (id, connection) in &mut self.remote.connections {
+                if *connection != Connection::Unreachable
+                    && !incoming.iter().any(|row| row.connection_id == *id)
+                {
+                    *connection = Connection::Unreachable;
+                    self.remote.mirrors.host_disconnected(id);
+                    active_changed |= active.as_ref() == Some(id);
+                    find_hosts.push(id.clone());
+                    changed = true;
+                }
+            }
+        }
+        if let Some(event) = event {
+            for row in event.rows {
+                let id = row.connection_id.clone();
+                let connection = match row.state() {
+                    HostConnectionState::Connected => Connection::Connected {
+                        capabilities: row.capabilities,
+                    },
+                    HostConnectionState::Connecting => Connection::Connecting,
+                    _ => Connection::Unreachable,
+                };
+                if let Connection::Connected { capabilities } = &connection {
+                    let reconnected = !matches!(
+                        self.remote.connections.get(&id),
+                        Some(Connection::Connected { .. })
+                    );
+                    self.owner.update(cx, |owner, cx| {
+                        owner.notification_agent_version(
+                            Some(id.clone()),
+                            row.agent_version,
+                            capabilities.clone(),
+                        );
+                        if reconnected {
+                            owner.notification_remote_reconnected(id.clone(), cx);
+                        }
+                    });
+                }
+                if self.remote.connections.get(&id) != Some(&connection) {
+                    if !matches!(connection, Connection::Connected { .. }) {
+                        self.remote.mirrors.host_disconnected(&id);
+                    }
+                    active_changed |= active.as_ref() == Some(&id);
+                    find_hosts.push(id.clone());
+                    self.remote.connections.insert(id, connection);
+                    changed = true;
+                }
+            }
+        } else {
+            self.remote.mirrors.disconnect_all();
+        }
+        if changed {
+            for id in find_hosts {
+                self.note_find_remote_connection(&id, cx);
+            }
+            self.sync_machine_menus(cx);
+            if active_changed {
+                if let Some(id) = self.active_workspace(cx) {
+                    self.sync_mirror_worker(id, false, cx);
+                }
+                self.owner
+                    .update(cx, |owner, cx| owner.refresh_repo_scope(cx));
+                self.sync_git_visibility(false, cx);
+            }
+            cx.notify();
         }
     }
 
@@ -1181,6 +1377,20 @@ impl Shell {
         force: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.remote.host_health.is_some() {
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (id, force);
+            self.connect_remotes(cx);
+        }
+        #[cfg(test)]
+        self.ensure_fixture_remote_connection(id, force, cx);
+    }
+
+    #[cfg(test)]
+    fn ensure_fixture_remote_connection(&mut self, id: &str, force: bool, cx: &mut Context<Self>) {
         if !force
             && matches!(
                 self.remote.connections.get(id),
@@ -1284,6 +1494,7 @@ impl Shell {
                 Connection::Connecting => ("connecting", colors.yellow),
                 Connection::Connected { .. } => ("connected", colors.green),
                 Connection::Unreachable => ("unreachable", colors.red),
+                Connection::UpdateAgent => (UPDATE_LOCAL_AGENT, colors.yellow),
             };
             machine.status = Some(News {
                 label: label.into(),
@@ -2491,17 +2702,28 @@ impl Shell {
                 .await;
             let mut result = Some(result);
             loop {
-                let completed = shell.update_in(cx, |shell, window, cx| {
+                let wait = shell.update_in(cx, |shell, window, cx| {
                     // A closed/replaced workspace cannot receive this completion.
                     if !shell.workspaces.iter().any(|state| {
                         state.workspace.id == workspace
                             && state.runtime_uid == runtime_uid
                             && (state.on_bar() || state.parked.as_ref().is_some_and(|p| p.running))
                     }) {
-                        return true;
+                        return None;
                     }
-                    if shell.owner.read(cx).workspace_save_pending { return false; }
-                    let Some(result) = result.take() else { return true; };
+                    if shell.owner.read(cx).workspace_save_pending {
+                        let (finished, waiting) = tokio::sync::oneshot::channel();
+                        let mut finished = Some(finished);
+                        let subscription = cx.subscribe(&shell.owner,
+                            move |_, _, _: &crate::owner::WorkspaceSaveFinished, _| {
+                                if let Some(finished) = finished.take() {
+                                    _ = finished.send(());
+                                }
+                            },
+                        );
+                        return Some((waiting, subscription));
+                    }
+                    let result = result.take()?;
                     match result {
                         Ok((remote, start)) => {
                             if matches!(start, Start::RunningClaude) {
@@ -2515,7 +2737,7 @@ impl Shell {
                                         });
                                     }
                                 }
-                                return true;
+                                return None;
                             }
                             let owner_endpoint = remote.endpoint;
                             let Some(remote) = shell.fresh_remote_launch_config(&remote.id, cx)
@@ -2525,7 +2747,7 @@ impl Shell {
                                     owner.error = Some("The original remote agent configuration is unavailable".into());
                                     cx.notify();
                                 });
-                                return true;
+                                return None;
                             };
                             if shell.workspace(workspace).on_bar() {
                                 shell.select_workspace_id(workspace, window, cx);
@@ -2600,12 +2822,12 @@ impl Shell {
                             cx.notify();
                         }),
                     }
-                    true
-                }).unwrap_or(true);
-                if completed { break; }
-                // A second start may finish while the first tab is being saved.
-                // Wait for that receipt, then attach this already-started session.
-                cx.background_executor().timer(std::time::Duration::from_millis(10)).await;
+                    None
+                }).ok().flatten();
+                let Some((waiting, _subscription)) = wait else { break };
+                if waiting.await.is_err() {
+                    break;
+                }
             }
         })
         .detach();

@@ -161,6 +161,7 @@ impl GitTermAgentService {
     fn install_attention(&self, writer: super::workspace_catalog::CatalogWriter) {
         self.attention.install_catalog(writer);
         if let Some((local, _)) = &self.local {
+            self.attention.install_close_source(local);
             local.install_attention(self.attention.clone());
         }
         self.sessions.install_attention(self.attention.clone());
@@ -1574,6 +1575,7 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         if self.attention_service(!local_owner).is_some() {
             capabilities.push(super::attention_service::CAPABILITY.into());
+            capabilities.push(super::attention_service::CLOSE_CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
         if owns_tasks && self.catalog.is_some() && self.preview_session.is_none() {
@@ -5470,6 +5472,205 @@ mod tests {
         start["gitterm_tools"] = true.into();
         start["persist"] = true.into();
         start
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn live_chat_before_catalog_tab_has_attention_without_adoption_metadata() {
+        use super::super::protocol::v6::{
+            attention_server::Attention, attention_watch_event::Event,
+            workspace_catalog_server::WorkspaceCatalog, AttentionWatchRequest,
+            CatalogDesktopTabsRequest, SessionAttentionReason,
+        };
+        use futures_util::StreamExt;
+
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, spawned, server, service) =
+            fake_chat_agent_and_service(Some(root.path())).await;
+        let catalog = service.catalog.as_ref().unwrap();
+        service.install_attention(catalog.writer());
+        let uid = uuid::Uuid::new_v4().to_string();
+        let start = registered_open(root.path().to_str().unwrap(), &uid);
+        let workspace = start["workspace_uid"].as_str().unwrap();
+        let mut request = Request::new(AttentionWatchRequest {
+            viewer_id: "fixture-hidden-desktop".into(),
+            ..Default::default()
+        });
+        request.metadata_mut().insert(
+            gitterm_core::remote::metadata::STAGE7_CAPABILITY,
+            "v1".parse().unwrap(),
+        );
+        let mut attention = service
+            .attention_service(true)
+            .unwrap()
+            .watch(request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            attention.next().await.unwrap().unwrap().event,
+            Some(Event::Snapshot(snapshot)) if snapshot.sessions.is_empty()
+        ));
+        let (_commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("fixture-shared"),
+        )
+        .await
+        .unwrap();
+        let id = next_message(&mut stream).await.opened.unwrap().chat_id;
+        let events = spawned.lock().unwrap()[0].0.clone();
+        events.send(chat_ready("fixture-conversation")).unwrap();
+        events
+            .send(HarnessEvent::RuntimeRequest {
+                request_id: "fixture-question".into(),
+                tool_use_id: "fixture-question".into(),
+                kind: gitterm_core::chat::types::RuntimeRequestKind::Question {
+                    questions: serde_json::json!([]),
+                },
+            })
+            .unwrap();
+        let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match attention.next().await.unwrap().unwrap().event {
+                    Some(Event::Session(row))
+                        if row.reason() == SessionAttentionReason::HumanInputRequired =>
+                    {
+                        break row
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("Attention did not see the admitted live session");
+        assert_eq!(row.session_uid, uid);
+        assert_eq!(row.workspace_uid, workspace);
+
+        let mut request = catalog_capable(CatalogDesktopTabsRequest {
+            workspace_uids: vec![workspace.into()],
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer fixture-shared".parse().unwrap());
+        let tabs = catalog
+            .list_desktop_tabs(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let tabs: Vec<gitterm_core::remote::catalog::DesktopTabs> =
+            serde_json::from_slice(&tabs.rows_json).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].tabs.is_empty());
+
+        let chats = client
+            .list_claude_chats(ListClaudeChatsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let [chat] = chats.chats.as_slice() else {
+            panic!("expected one live Claude chat");
+        };
+        assert_eq!(chat.session_uid, uid);
+        assert_eq!(chat.chat_id, id);
+        assert_eq!(chat.workspace, "Example");
+        assert_eq!(
+            chat.state(),
+            super::super::protocol::v6::ClaudeChatState::AwaitingInput
+        );
+        assert!(!chat.cwd.is_empty());
+        server.abort();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn explicit_attention_close_is_replayed_or_in_the_snapshot_without_a_row() {
+        use super::super::protocol::v6::{
+            attention_server::Attention, attention_watch_event::Event, AttentionCursor,
+            AttentionWatchRequest,
+        };
+        use futures_util::StreamExt;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, _, server, service) =
+            fake_chat_agent_and_service(Some(root.path())).await;
+        service.install_attention(service.catalog.as_ref().unwrap().writer());
+        let attention = service.attention_service(true).unwrap();
+        let request = |from: Option<AttentionCursor>| {
+            let mut request = Request::new(AttentionWatchRequest {
+                viewer_id: "fixture-close-viewer".into(),
+                from,
+                ..Default::default()
+            });
+            request.metadata_mut().insert(
+                gitterm_core::remote::metadata::STAGE7_CAPABILITY,
+                "v1".parse().unwrap(),
+            );
+            request
+        };
+        let mut watch = attention.watch(request(None)).await.unwrap().into_inner();
+        let first = watch.next().await.unwrap().unwrap();
+        assert!(matches!(first.event, Some(Event::Snapshot(snapshot))
+            if snapshot.closed_session_uids.is_empty() && snapshot.sessions.is_empty()));
+        drop(watch);
+
+        let uid = uuid::Uuid::new_v4().to_string();
+        let start = registered_open(root.path().to_str().unwrap(), &uid);
+        let (commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("fixture-shared"),
+        )
+        .await
+        .unwrap();
+        let _ = next_message(&mut stream).await.opened.unwrap();
+        commands
+            .send(claude_command(HarnessCommand::CloseTab))
+            .unwrap();
+
+        // The commit must reach ListClaudeChats before it reaches Attention.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let chats = client
+                    .list_claude_chats(ListClaudeChatsRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner();
+                if chats.closed_session_uids.contains(&uid) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut resumed = attention
+            .watch(request(first.cursor.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        let snapshot = resumed.next().await.unwrap().unwrap();
+        assert!(matches!(snapshot.event, Some(Event::Snapshot(snapshot))
+            if !snapshot.reset && snapshot.closed_session_uids == [uid.clone()] && snapshot.sessions.is_empty()));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), resumed.next()).await.unwrap().unwrap().unwrap().event,
+            Some(Event::ClosedSessionUid(closed)) if closed == uid
+        ));
+        drop(resumed);
+        let mut old = first.cursor.unwrap();
+        old.agent_epoch = "fixture-prior-epoch".into();
+        let mut reset = attention
+            .watch(request(Some(old)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(reset.next().await.unwrap().unwrap().event,
+            Some(Event::Snapshot(snapshot)) if snapshot.reset && snapshot.closed_session_uids == [uid]));
+        server.abort();
     }
 
     #[tokio::test]

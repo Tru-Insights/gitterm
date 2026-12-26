@@ -2257,12 +2257,7 @@ fn n14_toggle_restores_recency_and_confident_order_keeps_adjacent_repo_groups(
     });
     let order = |view: &FindSidebar| {
         let state = view.state.borrow();
-        let rank = view
-            .relevance
-            .result
-            .as_ref()
-            .filter(|(_, _, confident)| view.relevant && *confident)
-            .map(|(_, order, _)| order.as_slice());
+        let rank = view.shown_rank(rank_key(&state).as_ref());
         chats(rows_ordered(&state, "tab", &view.facts, &view.folds, rank))
             .into_iter()
             .map(|r| r.id.id)
@@ -2277,6 +2272,18 @@ fn n14_toggle_restores_recency_and_confident_order_keeps_adjacent_repo_groups(
         view.read_with(cx, |v, _| order(v)),
         ["same", "second", "first"]
     );
+    view.update(cx, |v, _| {
+        v.relevance.in_flight = true;
+        let ids = std::mem::take(&mut v.relevance.result.as_mut().unwrap().0.ids);
+        assert_eq!(order(v), ["same", "second", "first"], "same search");
+        let key = &mut v.relevance.result.as_mut().unwrap().0;
+        let text = std::mem::replace(&mut key.text, "previous text".into());
+        assert_eq!(order(v), ["first", "same", "second"], "new text");
+        let key = &mut v.relevance.result.as_mut().unwrap().0;
+        key.text = text;
+        key.ids = ids;
+        v.relevance.in_flight = false;
+    });
     click("find-relevant", cx);
     assert_eq!(
         view.read_with(cx, |v, _| order(v)),

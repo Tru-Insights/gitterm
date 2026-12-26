@@ -7,6 +7,7 @@ thread_local! {
     pub(super) static TASK_PANE_SYNCS: Cell<usize> = const { Cell::new(0) };
     pub(super) static DIRECTORY_SCANS: Cell<usize> = const { Cell::new(0) };
     pub(super) static NOTIFICATION_SYNCS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static NOTIFICATION_BINDINGS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SPINE_CLOCK_TICKS: Cell<usize> = const { Cell::new(0) };
     pub(super) static PANE_RENDERS: RefCell<HashMap<gpui::EntityId, usize>> = RefCell::new(HashMap::new());
     pub(super) static SHELL_RENDERS: Cell<usize> = const { Cell::new(0) };
@@ -83,9 +84,6 @@ fn idle_live_shell_with_hidden_terminal_chat_and_sidebar_stops_notifying(cx: &mu
         shell.sync_notification_panes(cx);
         terminal
     });
-    let _attention_clock = shell.update(cx, |shell, cx| {
-        shell.owner.update(cx, |_, cx| notifications::start(cx))
-    });
     for _ in 0..5 {
         h2_tests::draw(cx);
         cx.executor().advance_clock(Duration::from_millis(20));
@@ -152,6 +150,9 @@ fn wait_for_idle_loads(
     // counting idle notifications.
     let fixture = crate::repo_client::attach_fixture_scope(cx, &checkout, &[]);
     owner.update(cx, |owner, cx| owner.refresh_repo_scope(cx));
+    // The fixture swaps the Repo scope after mounting Work. Apply the new
+    // scope now so the first unrelated branch reply cannot land in a sample.
+    shell.update(cx, |shell, cx| shell.sync_work_watch(cx));
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         cx.run_until_parked();
@@ -161,10 +162,12 @@ fn wait_for_idle_loads(
         let facts_ready = shell.read_with(cx, |shell, _| {
             shell.roster_facts.is_some() || shell.roster_facts_error.is_some()
         });
-        if status_ready
-            && facts_ready
-            && sidebar.read_with(cx, |sidebar, _| sidebar.initial_load_complete())
-        {
+        let work_ready = sidebar.read_with(cx, |sidebar, _| {
+            sidebar.initial_load_complete()
+                && (sidebar.fixture_branch_generation().is_none()
+                    || sidebar.fixture_has_branch_snapshot())
+        });
+        if status_ready && facts_ready && work_ready {
             break;
         }
         assert!(
@@ -216,9 +219,6 @@ fn live_like_running_roster_idle_measurement(cx: &mut TestAppContext) {
         shell.new_claude_chat(None, window, cx);
         shell.sync_notification_panes(cx);
         terminal
-    });
-    let _attention_clock = shell.update(cx, |shell, cx| {
-        shell.owner.update(cx, |_, cx| notifications::start(cx))
     });
     for _ in 0..5 {
         h2_tests::draw(cx);
@@ -432,6 +432,23 @@ fn cached_work_sidebar_is_told_when_running_chats_change(cx: &mut TestAppContext
     assert_eq!(notifies.get(), 1, "no change, no sidebar redraw");
 }
 
+#[gpui::test]
+fn work_sidebar_branch_decoration_does_not_publish_shell(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h5_tests::fixture(cx);
+    h2_tests::draw(cx);
+    let sidebar = shell.read_with(cx, |shell, cx| {
+        shell.work_sidebars[&shell.active_workspace(cx).unwrap()].clone()
+    });
+    let notifies = Rc::new(Cell::new(0));
+    let count = notifies.clone();
+    let _observer = cx.update(|_, cx| cx.observe(&shell, move |_, _| count.set(count.get() + 1)));
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.set_review_checkout(Some("/fixture/checkout".into()), cx);
+    });
+    assert_eq!(notifies.get(), 0);
+}
+
 type BigChats = Vec<(Entity<Pane>, Entity<chat::ChatPane>)>;
 
 /// Seven workspaces holding 71 retained chats, the first with a long history.
@@ -516,10 +533,21 @@ fn big_fixture(
     (root, checkouts, shell, chats, cx)
 }
 
-/// Standing performance gate: production attention wiring with 71 retained chats.
+/// Standing performance gate: 71 retained chats, including the hidden title mutation.
 #[gpui::test]
 fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
+    check_attention_pulse_budget(cx, false);
+}
+
+/// The same idle ceilings with a real Watch and production row projection.
+#[gpui::test]
+fn big_workspace_agent_attention_pulse_budget(cx: &mut TestAppContext) {
+    check_attention_pulse_budget(cx, true);
+}
+
+fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
+    let wire = agent_attention.then(|| notifications::tests::install_budget_watch(cx));
     let (root, _checkouts, shell, chats, cx) = big_fixture(cx);
     let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
     let pulse_events = Rc::new(Cell::new(0));
@@ -543,26 +571,43 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         );
     });
     let pending = &chats[70].1;
-    pending.update(cx, |chat, cx| {
-        let source = chat.runtime_source();
-        chat.receive_runtime_event(
-            &source,
-            gitterm_core::chat::runtime::RuntimeEvent::Harness(
-                gitterm_core::chat::types::HarnessEvent::RuntimeRequest {
-                    request_id: "budget-request".into(),
-                    tool_use_id: "budget-request".into(),
-                    kind: gitterm_core::chat::types::RuntimeRequestKind::Permission {
-                        tool_name: "fixture".into(),
-                        input: serde_json::json!({}),
-                        suggestions: vec![],
-                        decision_reason: None,
-                    },
+    let pending_uid = pending.read_with(cx, |chat, _| chat.target().session_uid);
+    let row_changes = Rc::new(Cell::new(0));
+    if let Some(wire) = &wire {
+        wire.wait_for_front(cx);
+        let changes = row_changes.clone();
+        observers.push(shell.update(cx, |shell, cx| {
+            cx.subscribe(
+                &shell.owner.clone(),
+                move |_, _, _: &notifications::HostAttentionChanged, _| {
+                    changes.set(changes.get() + 1);
                 },
-            ),
-            cx,
-        );
-    });
-    cx.run_until_parked();
+            )
+        }));
+        wire.emit(notifications::tests::watched_row(&pending_uid));
+        notifications::tests::settle(cx, || row_changes.get() == 1);
+    } else {
+        pending.update(cx, |chat, cx| {
+            let source = chat.runtime_source();
+            chat.receive_runtime_event(
+                &source,
+                gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                    gitterm_core::chat::types::HarnessEvent::RuntimeRequest {
+                        request_id: "budget-request".into(),
+                        tool_use_id: "budget-request".into(),
+                        kind: gitterm_core::chat::types::RuntimeRequestKind::Permission {
+                            tool_name: "fixture".into(),
+                            input: serde_json::json!({}),
+                            suggestions: vec![],
+                            decision_reason: None,
+                        },
+                    },
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
     cx.update(|window, cx| {
         let focus = shell.read(cx).focus.clone();
         focus.focus(window, cx);
@@ -582,6 +627,7 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         SPINE_CLOCK_TICKS.set(0);
         PANE_RENDERS.with_borrow_mut(|counts| counts.clear());
         typing_redraw_tests::PREPARES.set(0);
+        typing_redraw_tests::ATTENTION.set(0);
         typing_redraw_tests::TASK_INPUTS.set(0);
         typing_redraw_tests::SPINES.set(0);
         typing_redraw_tests::STRIPS.set(0);
@@ -628,6 +674,10 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let pulse = snapshot();
+    if let Some(wire) = &wire {
+        wire.assert_one_watch();
+        assert!((71..=213).contains(&typing_redraw_tests::ATTENTION.get()));
+    }
     assert_eq!(stage4.writes(), 0, "Stage 4 writes while idle");
     assert_eq!(
         crate::work_sidebar::WORK_UPDATES.get(),
@@ -641,19 +691,28 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         "TRU-274 pulse budget (owner/Shell/panes, frames, prepares, task inputs, notification syncs, spine/strip/bar, pane renders): {pulse:?}; base spine clock ticks={pulse_clock_ticks}"
     );
 
-    pending.update(cx, |chat, cx| {
-        let source = chat.runtime_source();
-        chat.receive_runtime_event(
-            &source,
-            gitterm_core::chat::runtime::RuntimeEvent::Harness(
-                gitterm_core::chat::types::HarnessEvent::RuntimeRequestResolved {
-                    request_id: "budget-request".into(),
-                },
+    if let Some(wire) = &wire {
+        wire.emit(
+            gitterm_core::remote::protocol::v6::attention_watch_event::Event::RemovedSessionUid(
+                pending_uid,
             ),
-            cx,
         );
-    });
-    cx.run_until_parked();
+        notifications::tests::settle(cx, || row_changes.get() == 2);
+    } else {
+        pending.update(cx, |chat, cx| {
+            let source = chat.runtime_source();
+            chat.receive_runtime_event(
+                &source,
+                gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                    gitterm_core::chat::types::HarnessEvent::RuntimeRequestResolved {
+                        request_id: "budget-request".into(),
+                    },
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
     reset();
     for _ in 0..500 {
         cx.executor().advance_clock(Duration::from_millis(20));
@@ -663,14 +722,27 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     let resolved_clock_ticks = SPINE_CLOCK_TICKS.get();
     let resolved_pulse_events = pulse_events.get();
     eprintln!("TRU-274 resolved budget: {resolved:?}");
-    reset();
-    chats[70].0.update(cx, |pane, cx| {
-        pane.title = "Changed hidden title".into();
-        cx.notify();
-    });
-    cx.run_until_parked();
-    let hidden = snapshot();
-    eprintln!("TRU-274 hidden mutation budget: {hidden:?}");
+    let hidden = {
+        reset();
+        NOTIFICATION_BINDINGS.set(0);
+        let fronts = wire.as_ref().map(notifications::tests::Wire::front_count);
+        chats[70].0.update(cx, |pane, cx| {
+            pane.title = "Changed hidden title".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            NOTIFICATION_BINDINGS.get(),
+            0,
+            "titles do not change bindings"
+        );
+        if let Some(wire) = &wire {
+            assert_eq!(Some(wire.front_count()), fronts);
+        }
+        let hidden = snapshot();
+        eprintln!("TRU-274 hidden mutation budget: {hidden:?}");
+        hidden
+    };
     reset();
     shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
     cx.run_until_parked();

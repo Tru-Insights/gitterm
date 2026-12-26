@@ -2065,6 +2065,8 @@ message SessionAttention {
   string workspace_uid = 5;
   AttentionDelegationKind delegation_kind = 6;
   bool running = 7;
+  // Elapsed on the sending host, for display without synchronized clocks.
+  uint64 age_ms = 8;
 }
 
 message AttentionTarget {
@@ -2084,11 +2086,13 @@ message AttentionNotice {
   // Unix milliseconds.
   uint64 raised_at = 6;
   uint64 expires_at = 7;
+  bool replayed = 8;
 }
 
 message AttentionSnapshot {
   repeated SessionAttention sessions = 1;
   bool reset = 2;
+  repeated string closed_session_uids = 3;
 }
 
 message AttentionWatchEvent {
@@ -2098,5 +2102,6 @@ message AttentionWatchEvent {
     SessionAttention session = 3;
     AttentionNotice notice = 4;
     string removed_session_uid = 5;
+    string closed_session_uid = 6;
   }
 }

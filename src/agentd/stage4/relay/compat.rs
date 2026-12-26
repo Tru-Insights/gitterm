@@ -21,26 +21,61 @@ use crate::agentd::stage7_stream::Stream;
 
 const INTERVAL: Duration = Duration::from_secs(3);
 
-fn retry_poll(
-    remote: &Remote,
-    status: Status,
-    delay: &mut Duration,
-    schedule: &mut tokio::time::Interval,
-) -> Result<(), Status> {
-    if !matches!(
-        status.code(),
-        tonic::Code::Unavailable
-            | tonic::Code::DeadlineExceeded
-            | tonic::Code::Unknown
-            | tonic::Code::Internal
-            | tonic::Code::ResourceExhausted
-            | tonic::Code::Cancelled
-    ) {
-        return Err(status);
+struct Retry {
+    delay: Duration,
+    recovered: tokio::sync::watch::Receiver<()>,
+    used_recovery: bool,
+}
+
+impl Retry {
+    fn new(remote: &Remote) -> Self {
+        Self {
+            delay: INTERVAL,
+            recovered: remote.transport.link.recoveries(),
+            used_recovery: false,
+        }
     }
-    remote.transport.link.lost(health::OFFLINE);
-    schedule.reset_after(next_retry(delay));
-    Ok(())
+
+    fn next(&mut self, remote: &Remote, status: Status) -> Result<Duration, Status> {
+        use tonic::Code;
+        match status.code() {
+            Code::Unavailable | Code::DeadlineExceeded => {
+                self.recovered.borrow_and_update();
+                remote.transport.link.lost(health::OFFLINE);
+            }
+            Code::Unknown | Code::Internal | Code::ResourceExhausted | Code::Cancelled => {
+                self.recovered.borrow_and_update();
+            }
+            _ => return Err(status),
+        }
+        Ok(next_retry(&mut self.delay))
+    }
+
+    fn reset(&mut self) {
+        self.delay = INTERVAL;
+        self.used_recovery = false;
+    }
+
+    fn backing_off(&self) -> bool {
+        self.delay != INTERVAL
+    }
+
+    async fn recovered(&mut self) {
+        if self.recovered.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn tick(&mut self, schedule: &mut tokio::time::Interval) {
+        tokio::select! {
+            biased;
+            () = self.recovered(), if self.backing_off() && !self.used_recovery => {
+                self.used_recovery = true;
+                schedule.reset();
+            }
+            _ = schedule.tick() => {}
+        }
+    }
 }
 
 pub(super) enum Method {
@@ -64,6 +99,10 @@ pub(super) enum Fallback {
 }
 
 impl Method {
+    pub fn is_attention_watch(&self) -> bool {
+        matches!(self, Self::Attention("Watch"))
+    }
+
     pub fn from_path(path: &str) -> Option<Self> {
         let (service, method) = path.strip_prefix('/')?.split_once('/')?;
         match (service, method) {
@@ -90,13 +129,15 @@ impl Method {
         use crate::agentd::{attention_service, find_service, repo_feed, server::worker_summaries};
         let fallback = match self {
             Self::Workers if !hello.has(worker_summaries::watch::CAPABILITY) => Fallback::Workers,
-            Self::Attention(method) if !hello.has(attention_service::CAPABILITY) => match *method {
-                "Watch" => Fallback::Attention,
-                "SetFront" => Fallback::AttentionFront,
-                "SetNotify" => Fallback::AttentionNotify,
-                "Ack" => Fallback::AttentionAck,
-                _ => return Err(update_agent()),
-            },
+            Self::Attention(method) if !hello.has(attention_service::CLOSE_CAPABILITY) => {
+                match *method {
+                    "Watch" => Fallback::Attention,
+                    "SetFront" => Fallback::AttentionFront,
+                    "SetNotify" => Fallback::AttentionNotify,
+                    "Ack" => Fallback::AttentionAck,
+                    _ => return Err(update_agent()),
+                }
+            }
             Self::Repo(method) if !hello.has(repo_feed::CAPABILITY) => match *method {
                 "WatchCheckout" => Fallback::Status,
                 "SetDemand" => Fallback::StatusDemand,
@@ -252,4 +293,63 @@ where
     Grpc::new(ProstCodec::default())
         .unary(Once(Some(method)), request)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_link_recovery_wakes_once_and_rpc_success_resets_delay() {
+        let relay = Relay::default();
+        let target = Target {
+            endpoint: "http://127.0.0.1:1".into(),
+            credential: Default::default(),
+            revision: 1,
+            credential_failed: false,
+            changed: Arc::default(),
+        };
+        let remote = Remote {
+            transport: relay.link("fixture", &target, false).await.unwrap(),
+            bearer: "Bearer fixture".parse().unwrap(),
+            header: "Bearer fixture".parse().unwrap(),
+            token: "fixture".into(),
+        };
+        let mut retry = Retry::new(&remote);
+        let (recovered, signal) = tokio::sync::watch::channel(());
+        retry.recovered = signal;
+        let mut schedule = tokio::time::interval(INTERVAL);
+        let error = || Status::unavailable("fixture RPC failed");
+
+        assert!(!retry.backing_off());
+        assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL);
+        assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL * 2);
+        let now = tokio::time::Instant::now();
+        schedule.reset_at(now + INTERVAL * 2);
+        recovered.send_replace(());
+        retry.tick(&mut schedule).await;
+        assert_eq!(tokio::time::Instant::now(), now);
+        assert!(retry.backing_off());
+        assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL * 4);
+
+        schedule.reset_at(now + INTERVAL * 4);
+        recovered.send_replace(());
+        retry.tick(&mut schedule).await;
+        assert_eq!(tokio::time::Instant::now(), now + INTERVAL * 4);
+        retry.reset();
+        assert!(!retry.backing_off());
+        assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL);
+        let now = tokio::time::Instant::now();
+        schedule.reset_at(now + INTERVAL);
+        recovered.send_replace(());
+        retry.tick(&mut schedule).await;
+        assert_eq!(tokio::time::Instant::now(), now);
+        assert_eq!(
+            retry
+                .next(&remote, Status::permission_denied("fixture"))
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied,
+        );
+    }
 }

@@ -505,6 +505,7 @@ impl ChatPane {
             }
             pane.configure_acp(config, cx);
             if pane.controller.config.read_only_note().is_none() {
+                #[cfg(test)]
                 pane.register_acp_attention(cx);
             }
             if restoring && !crate::safe_mode::active(cx) {

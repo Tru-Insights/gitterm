@@ -261,6 +261,7 @@ struct Inner {
     desktop_root: PathBuf,
     gpui_root: PathBuf,
     snapshot: Mutex<Snapshot>,
+    notifications: tokio::sync::watch::Sender<bool>,
     connections: crate::connections_live::Inventory,
     session_online: tokio::sync::watch::Sender<Option<bool>>,
     outbox: Mutex<Outbox>,
@@ -572,6 +573,7 @@ impl Stage4Live {
             desktop_root: desktop_root.to_path_buf(),
             gpui_root: gpui_root.to_path_buf(),
             snapshot: Mutex::new(Snapshot::default()),
+            notifications: tokio::sync::watch::Sender::new(false),
             connections: Default::default(),
             session_online: tokio::sync::watch::channel(None).0,
             outbox: Mutex::new(Outbox::default()),
@@ -652,6 +654,14 @@ impl Stage4Live {
     /// Readers in this process (`desktop_store::read_settings`,
     /// `load_iced_settings`, guidelines) see the agent's view.
     fn publish(&self, snapshot: &Snapshot) {
+        self.0.notifications.send_if_modified(|enabled| {
+            let next = snapshot.settings.notifications.needs_you;
+            if *enabled == next {
+                return false;
+            }
+            *enabled = next;
+            true
+        });
         gitterm_core::host_view::publish(
             &self.0.desktop_root,
             gitterm_core::host_view::HostView {
@@ -660,6 +670,10 @@ impl Stage4Live {
                 profiles: snapshot.groups.get(view::PROFILES_GROUP).cloned(),
             },
         );
+    }
+
+    pub(crate) fn notification_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.0.notifications.subscribe()
     }
 
     pub(crate) fn settings(&self) -> Arc<DesktopSettings> {

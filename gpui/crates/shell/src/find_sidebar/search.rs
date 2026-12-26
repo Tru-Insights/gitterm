@@ -155,7 +155,9 @@ impl Shell {
                 find: capabilities.iter().any(|cap| cap == CAPABILITY),
                 exact: capabilities.iter().any(|cap| cap == EXACT_CAPABILITY),
             },
-            Some(Connection::Unreachable) | None => RemoteFindAccess::Unreachable,
+            Some(Connection::Unreachable | Connection::UpdateAgent) | None => {
+                RemoteFindAccess::Unreachable
+            }
         };
         if previous != Some(access) {
             self.find_searches.remote_access.insert(id.into(), access);
@@ -176,6 +178,9 @@ impl Shell {
                         .any(|cap| cap == gitterm_core::remote::find::EXACT_CAPABILITY) => {}
                 Some(crate::remote_shell::Connection::Connected { .. }) => {
                     return Err("Update agent".into());
+                }
+                Some(crate::remote_shell::Connection::UpdateAgent) => {
+                    return Err(crate::remote_shell::UPDATE_LOCAL_AGENT.into());
                 }
                 Some(crate::remote_shell::Connection::Connecting)
                     if self

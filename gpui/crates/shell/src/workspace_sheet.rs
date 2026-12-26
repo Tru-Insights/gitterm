@@ -615,7 +615,11 @@ impl Render for WorkspaceSheet {
                             .px(px(10.))
                             .outline()
                             .border_color(rgb(button_border))
-                            .disabled(self.picking_folder)
+                            .disabled(
+                                self.picking_folder
+                                    || (!group.browse
+                                        && matches!(row.action, RemoteRowAction::OpenHost(_))),
+                            )
                             .on_click(cx.listener(
                                 move |this, _, _, cx| this.remote_outcome(outcome.clone(), cx),
                             )),

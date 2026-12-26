@@ -3,8 +3,7 @@
 
 pub(crate) mod source;
 
-pub use crate::remote_catalog::Event as WorkspaceCatalogEvent;
-
+use crate::local_agent::lifecycle::run_background_rpc as block_on;
 use std::path::Path;
 
 use anyhow::Result;
@@ -18,6 +17,8 @@ use gitterm_core::remote::{
 
 /// Conversation id and agent chat id pairs, from the complete running list.
 pub type RunningChatList = Vec<(String, String)>;
+pub(crate) type RemoteRead<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>;
 
 pub enum SavedHistoryError {
     Unavailable(String),
@@ -39,12 +40,6 @@ pub trait RemoteClient: Send + Sync {
         _remote: &RemoteAgentConfig,
     ) -> Result<Vec<gitterm_core::remote::client::AgentWorkspace>, String> {
         Err("Host workspace listing unavailable".into())
-    }
-    fn watch_workspaces(
-        &self,
-        _remote: &RemoteAgentConfig,
-    ) -> Result<tokio::sync::mpsc::Receiver<WorkspaceCatalogEvent>, String> {
-        Err("Host workspace watch unavailable".into())
     }
     fn workspace_tabs(
         &self,
@@ -230,18 +225,42 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<Vec<gitterm_core::remote::client::RunningClaudeChat>, String> {
         Err("Remote running chats unavailable".into())
     }
-    fn chat_snapshot(
+    fn live_chats_for_adoption(
         &self,
         remote: &RemoteAgentConfig,
-    ) -> Result<
-        (
-            Vec<gitterm_core::remote::client::RunningClaudeChat>,
-            Vec<String>,
-        ),
-        String,
-    > {
-        self.overview_running_chats(remote)
-            .map(|chats| (chats, vec![]))
+    ) -> RemoteRead<Vec<gitterm_core::remote::client::RunningClaudeChat>> {
+        let backend = self.backend(remote);
+        Box::pin(async move {
+            backend?
+                .claude_chat_snapshot()
+                .await
+                .map(|(chats, _)| chats)
+                .map_err(|error| error.to_string())
+        })
+    }
+    fn activation_workers(
+        &self,
+        remote: &RemoteAgentConfig,
+        uid: String,
+    ) -> RemoteRead<Vec<gitterm_core::remote::protocol::v6::WorkerSummary>> {
+        let backend = self.backend(remote);
+        Box::pin(async move {
+            let mut stream = backend?
+                .watch_worker_summaries(vec![uid.clone()], None)
+                .await
+                .map_err(|error| error.to_string())?;
+            let event = stream
+                .message()
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or("Host worker stream closed before activation")?;
+            if !event.snapshot && !event.reset
+                || event.rows.iter().any(|row| row.workspace_uid != uid)
+            {
+                return Err("Host worker stream returned an invalid activation snapshot".into());
+            }
+            Ok(event.rows.into_iter().filter_map(|edit| edit.row).collect())
+        })
     }
     /// Iced's picker source: the remote's whole filesystem (root "/").
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing;
@@ -360,14 +379,6 @@ impl SourceHost for PreviewSourceHost {
     fn local_display_dir(_root: &Path, dir: &Path) -> String {
         format!("{}/", dir.display())
     }
-}
-
-fn block_on<T>(future: impl std::future::Future<Output = T>) -> Result<T, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map(|runtime| runtime.block_on(future))
-        .map_err(|error| format!("start remote client runtime: {error}"))
 }
 
 impl RemoteClient for AgentClient {
@@ -589,12 +600,6 @@ impl RemoteClient for AgentClient {
                 .collect())
         })?
     }
-    fn watch_workspaces(
-        &self,
-        remote: &RemoteAgentConfig,
-    ) -> Result<tokio::sync::mpsc::Receiver<WorkspaceCatalogEvent>, String> {
-        super::remote_catalog::subscribe(self.backend(remote)?)
-    }
     fn workspace_tabs(
         &self,
         remote: &RemoteAgentConfig,
@@ -722,24 +727,6 @@ impl RemoteClient for AgentClient {
     ) -> Result<Vec<gitterm_core::remote::client::RunningClaudeChat>, String> {
         let backend = self.backend(remote)?;
         block_on(async { backend.list_claude_chats().await.map_err(|e| e.to_string()) })?
-    }
-    fn chat_snapshot(
-        &self,
-        remote: &RemoteAgentConfig,
-    ) -> Result<
-        (
-            Vec<gitterm_core::remote::client::RunningClaudeChat>,
-            Vec<String>,
-        ),
-        String,
-    > {
-        let backend = self.backend(remote)?;
-        block_on(async {
-            backend
-                .claude_chat_snapshot()
-                .await
-                .map_err(|e| e.to_string())
-        })?
     }
     fn running_chats(&self, remote: &RemoteAgentConfig) -> Result<RunningChatList, String> {
         let backend = self.backend(remote)?;

@@ -164,10 +164,16 @@ struct Upstream {
     worker_reads: RwLock<()>,
     worker_error: Mutex<Option<Code>>,
     chat_error: Mutex<Option<Code>>,
+    catalog_error: Mutex<Option<Code>>,
+    status_error: Mutex<Option<Code>>,
     worker_changed: std::sync::atomic::AtomicBool,
     rotate: std::sync::atomic::AtomicBool,
     needs_input: std::sync::atomic::AtomicBool,
     find_completed: std::sync::atomic::AtomicUsize,
+    chat_busy: std::sync::atomic::AtomicBool,
+    chats_closed: std::sync::atomic::AtomicBool,
+    old_attention: std::sync::atomic::AtomicBool,
+    attention_closes: std::sync::atomic::AtomicBool,
     shutdown: tokio_util::sync::CancellationToken,
 }
 
@@ -212,10 +218,16 @@ impl Upstream {
             worker_reads: Default::default(),
             worker_error: Default::default(),
             chat_error: Default::default(),
+            catalog_error: Default::default(),
+            status_error: Default::default(),
             worker_changed: Default::default(),
             rotate: Default::default(),
             needs_input: Default::default(),
             find_completed: Default::default(),
+            chat_busy: Default::default(),
+            chats_closed: Default::default(),
+            old_attention: Default::default(),
+            attention_closes: modern.into(),
             shutdown: Default::default(),
         });
         let fixture = state.clone();
@@ -273,7 +285,7 @@ impl Upstream {
             self.called.notify_waiters();
             let response = match path.rsplit('/').next().unwrap() {
                 "Handshake" => {
-                    let message = pb::HandshakeResponse {
+                    let mut message = pb::HandshakeResponse {
                         agent_name: "Fixture upstream".into(),
                         protocol_version: 1,
                         agent_version: "fixture-version".into(),
@@ -294,9 +306,18 @@ impl Upstream {
                         },
                         ..Default::default()
                     };
+                    if self.old_attention.load(Relaxed) && !self.modern {
+                        message.capabilities.push("attention_v1".into());
+                    }
+                    if self.attention_closes.load(Relaxed) {
+                        message.capabilities.push("attention_close_v1".into());
+                    }
                     response(tokio_stream::once(wire(&message)))
                 }
                 "ListWorkspaces" => {
+                    if let Some(code) = *self.catalog_error.lock().unwrap() {
+                        return Ok(Status::new(code, "fixture catalog error").into_http());
+                    }
                     response(tokio_stream::once(wire(&pb::ListWorkspacesResponse {
                         workspaces: vec![pb::AgentWorkspace {
                             workspace_uid: Some("fixture-workspace".into()),
@@ -334,28 +355,40 @@ impl Upstream {
                     if let Some(code) = *self.chat_error.lock().unwrap() {
                         return Ok(Status::new(code, "fixture chat error").into_http());
                     }
+                    let closed = self.chats_closed.load(Relaxed);
+                    let chats = (!closed).then(|| pb::ClaudeChatInfo {
+                        session_uid: "fixture-session".into(),
+                        workspace: "Fixture".into(),
+                        state: if self.needs_input.load(Relaxed) {
+                            pb::ClaudeChatState::AwaitingInput
+                        } else if self.chat_busy.load(Relaxed) {
+                            pb::ClaudeChatState::TurnRunning
+                        } else {
+                            pb::ClaudeChatState::Idle
+                        }
+                        .into(),
+                        ..Default::default()
+                    });
                     response(tokio_stream::once(wire(&pb::ListClaudeChatsResponse {
-                        chats: vec![pb::ClaudeChatInfo {
-                            session_uid: "fixture-session".into(),
-                            workspace: "Fixture".into(),
-                            state: if self.needs_input.load(Relaxed) {
-                                pb::ClaudeChatState::AwaitingInput
-                            } else {
-                                pb::ClaudeChatState::Idle
-                            }
-                            .into(),
-                            ..Default::default()
-                        }],
+                        chats: chats.into_iter().collect(),
+                        closed_session_uids: closed
+                            .then(|| "fixture-session".into())
+                            .into_iter()
+                            .collect(),
+                    })))
+                }
+                "GitStatus" => {
+                    if let Some(code) = *self.status_error.lock().unwrap() {
+                        return Ok(Status::new(code, "fixture checkout error").into_http());
+                    }
+                    response(tokio_stream::once(wire(&pb::GitStatusResponse {
+                        workspace_id: "fixture-workspace".into(),
+                        root: "/fixture".into(),
+                        branch_name: "fixture".into(),
+                        is_git_repo: true,
                         ..Default::default()
                     })))
                 }
-                "GitStatus" => response(tokio_stream::once(wire(&pb::GitStatusResponse {
-                    workspace_id: "fixture-workspace".into(),
-                    root: "/fixture".into(),
-                    branch_name: "fixture".into(),
-                    is_git_repo: true,
-                    ..Default::default()
-                }))),
                 "WatchWorkerSummaries" => response(
                     tokio_stream::once(wire(&pb::WatchWorkerSummariesEvent {
                         snapshot: true,
@@ -391,6 +424,28 @@ impl Upstream {
                 "WatchCheckout" | "WatchBranches" | "WatchOverview" => response(
                     tokio_stream::once(wire(&pb::Stage7Cursor::default()))
                         .chain(futures_util::stream::pending::<Bytes>()),
+                ),
+                "Watch" if path.starts_with("/gitterm.agent.v6.Attention/") => response(
+                    tokio_stream::once(wire(&pb::AttentionWatchEvent {
+                        event: Some(pb::attention_watch_event::Event::Snapshot(
+                            pb::AttentionSnapshot {
+                                sessions: vec![pb::SessionAttention {
+                                    session_uid: "fixture-session".into(),
+                                    workspace_uid: "fixture-workspace".into(),
+                                    running: self.chat_busy.load(Relaxed),
+                                    ..Default::default()
+                                }],
+                                reset: true,
+                                ..Default::default()
+                            },
+                        )),
+                        cursor: Some(pb::AttentionCursor {
+                            agent_epoch: "fixture-native-epoch".into(),
+                            history: "fixture-native-history".into(),
+                            seq: 1,
+                        }),
+                    }))
+                    .chain(futures_util::stream::pending::<Bytes>()),
                 ),
                 "Watch" if !path.starts_with("/gitterm.agent.v6.WorkspaceCatalog/") => response(
                     tokio_stream::once(wire(&pb::Stage7Cursor::default()))
@@ -1600,6 +1655,42 @@ async fn wait_for_transport_release(relay: &super::relay::Relay) {
 }
 
 #[tokio::test]
+async fn credential_reference_resave_preserves_open_stream() {
+    let remote = Upstream::start_kind(Duration::from_millis(25), true).await;
+    let local = Local::new(remote.0 .0).await;
+    let serving = local.serve().await;
+    let channel = proven(serving.0).await;
+    let proof = local.fixture.proofs[0].as_str();
+    let store = local.fixture.services.host.connections().unwrap();
+    let token = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(token.path(), REMOTE_TOKEN).unwrap();
+    let reference = format!("file:{}", token.path().display());
+    let save = |request_id: &str| {
+        store
+            .upsert(
+                "fixture",
+                pb::ConnectionUpsertRequest {
+                    request_id: request_id.into(),
+                    row: Some(store.row("fixture").unwrap().message("fixture")),
+                    credential: Some(pb::connection_upsert_request::Credential::TokenRef(
+                        reference.clone(),
+                    )),
+                },
+            )
+            .unwrap();
+    };
+    save("install-reference");
+    let original = store.target("fixture").unwrap();
+    let mut terminals = open_terminals(channel, proof, 1).await;
+    assert!(terminals[0].1.message().await.unwrap().is_some());
+
+    save("resave-reference");
+    assert!(!original.changed.is_cancelled());
+    assert!(terminals[0].1.message().await.unwrap().is_some());
+    assert_eq!(remote.0 .1.calls("AttachTerminal"), 1);
+}
+
+#[tokio::test]
 async fn credential_rotation_reattaches() {
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -1696,6 +1787,8 @@ async fn older_host_poll_only_while_subscribed() {
     let mut agent = pb::git_term_agent_client::GitTermAgentClient::new(channel.clone());
     let mut repo = pb::repo_client::RepoClient::new(channel);
     let upstream = &remote.0 .1;
+    upstream.old_attention.store(true, Relaxed);
+    upstream.chat_busy.store(true, Relaxed);
     assert_eq!(upstream.calls("ListWorkerSummaries"), 0);
     assert_eq!(upstream.calls("ListClaudeChats"), 0);
     let mut workers = agent
@@ -1721,7 +1814,8 @@ async fn older_host_poll_only_while_subscribed() {
         .unwrap();
     assert!(matches!(
         initial.event,
-        Some(pb::attention_watch_event::Event::Snapshot(_))
+        Some(pb::attention_watch_event::Event::Snapshot(snapshot))
+            if snapshot.closed_session_uids.is_empty() && snapshot.sessions.iter().any(|row| row.running)
     ));
     drop(gate);
     let mut repo = repo
@@ -1755,6 +1849,24 @@ async fn older_host_poll_only_while_subscribed() {
         .await;
     upstream.needs_input.store(true, Relaxed);
     input_notice(&mut attention).await;
+    upstream.chats_closed.store(true, Relaxed);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let event = attention.message().await.unwrap().unwrap().event;
+            if matches!(event, Some(pb::attention_watch_event::Event::ClosedSessionUid(uid))
+                if uid == "fixture-session")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        upstream.calls("Watch"),
+        0,
+        "Attention without closes must use the adapter"
+    );
     drop(attention);
     wait_for_transport_release(&services.relay).await;
 }
@@ -1782,6 +1894,142 @@ async fn input_notice(stream: &mut tonic::Streaming<pb::AttentionWatchEvent>) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn attention_upgrade_switches_sources_and_preserves_busy_state() {
+    use pb::attention_watch_event::Event;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let remote = Upstream::start(Duration::from_secs(1)).await;
+    let upstream = &remote.0 .1;
+    upstream.old_attention.store(true, Relaxed);
+    upstream.chat_busy.store(true, Relaxed);
+    let local = Local::new(remote.0 .0).await;
+    let serving = local.serve().await;
+    let channel = proven(serving.0).await;
+    let proof = Some(local.fixture.proofs[0].as_str());
+    let mut attention = pb::attention_client::AttentionClient::new(channel.clone());
+    let mut legacy = attention
+        .watch(stage7(selected(attention_watch(), proof)))
+        .await
+        .unwrap()
+        .into_inner();
+    let initial = legacy.message().await.unwrap().unwrap();
+    assert!(matches!(initial.event, Some(Event::Snapshot(snapshot))
+        if snapshot.closed_session_uids.is_empty() && snapshot.sessions[0].running));
+    assert_eq!(upstream.calls("Watch"), 0);
+
+    upstream.attention_closes.store(true, Relaxed);
+    // A second health subscriber requests a verified handshake on the same
+    // link, as a reconnect does after the upgraded agent starts.
+    let mut hosts = pb::hosts_client::HostsClient::new(channel);
+    let mut health_watch = hosts
+        .watch(health_request(proof))
+        .await
+        .unwrap()
+        .into_inner();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let frame = health_watch.message().await.unwrap().unwrap();
+            if frame.rows.iter().any(|row| {
+                row.capabilities
+                    .iter()
+                    .any(|cap| cap == "attention_close_v1")
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(3), legacy.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(ended.code(), Code::Unavailable);
+
+    let mut request = attention_watch();
+    request.from = initial.cursor;
+    let mut native = attention
+        .watch(stage7(selected(request, proof)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(native.message().await.unwrap().unwrap().event,
+        Some(Event::Snapshot(snapshot)) if snapshot.sessions[0].running && snapshot.closed_session_uids.is_empty()));
+    assert_eq!(upstream.calls("Watch"), 1);
+    let calls = upstream.calls("ListClaudeChats");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(3200), native.message())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        upstream.calls("ListClaudeChats"),
+        calls,
+        "the legacy adapter must stop before native delivery"
+    );
+}
+
+#[tokio::test]
+async fn older_catalog_and_checkout_streams_keep_their_slot_on_transient_failure() {
+    let remote = Upstream::start(Duration::from_millis(25)).await;
+    let local = Local::new(remote.0 .0).await;
+    let serving = local.serve().await;
+    let channel = proven(serving.0).await;
+    let proof = Some(local.fixture.proofs[0].as_str());
+    let mut hosts = pb::hosts_client::HostsClient::new(channel.clone());
+    let mut watch = hosts
+        .watch(health_request(proof))
+        .await
+        .unwrap()
+        .into_inner();
+    health(&mut watch, pb::HostConnectionState::Connected).await;
+    let upstream = &remote.0 .1;
+    *upstream.catalog_error.lock().unwrap() = Some(Code::Internal);
+    *upstream.status_error.lock().unwrap() = Some(Code::ResourceExhausted);
+    let mut catalog = pb::workspace_catalog_client::WorkspaceCatalogClient::new(channel.clone())
+        .watch(stage7(selected(pb::CatalogSnapshotRequest {}, proof)))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut repo = pb::repo_client::RepoClient::new(channel)
+        .watch_checkout(stage7(selected(
+            pb::RepoWatchCheckoutRequest {
+                workspace_uid: "fixture-workspace".into(),
+                checkout: "/fixture".into(),
+                focused: true,
+                ..Default::default()
+            },
+            proof,
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    upstream.wait_for_calls("ListWorkspaces", 1).await;
+    upstream.wait_for_calls("GitStatus", 1).await;
+    // Leave the failed calls time to report their status before allowing recovery.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), watch.message())
+            .await
+            .is_err()
+    );
+    *upstream.catalog_error.lock().unwrap() = None;
+    *upstream.status_error.lock().unwrap() = None;
+    let (catalog, checkout) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(catalog.message(), repo.message())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        catalog.unwrap().unwrap().event,
+        Some(pb::catalog_watch_event::Event::Snapshot(_))
+    ));
+    assert!(matches!(
+        checkout.unwrap().unwrap().update,
+        Some(pb::repo_checkout_event::Update::Snapshot(_))
+    ));
 }
 
 #[tokio::test]
@@ -1854,7 +2102,7 @@ async fn later_chat_rpc_failure_preserves_attention_until_it_recovers() {
         .into_inner();
     assert!(matches!(
         attention.message().await.unwrap().unwrap().event,
-        Some(pb::attention_watch_event::Event::Snapshot(_)),
+        Some(pb::attention_watch_event::Event::Snapshot(snapshot)) if snapshot.closed_session_uids.is_empty()
     ));
     let upstream = &remote.0 .1;
     *upstream.chat_error.lock().unwrap() = Some(Code::Unavailable);
@@ -1864,10 +2112,16 @@ async fn later_chat_rpc_failure_preserves_attention_until_it_recovers() {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let event = attention.message().await.unwrap().unwrap();
-            if let Some(pb::attention_watch_event::Event::Session(session)) = event.event {
-                assert_eq!(session.session_uid, "fixture-session");
-                assert_eq!(session.pending, 1);
-                break;
+            match event.event {
+                Some(pb::attention_watch_event::Event::Session(session)) => {
+                    assert_eq!(session.session_uid, "fixture-session");
+                    assert_eq!(session.pending, 1);
+                    break;
+                }
+                Some(pb::attention_watch_event::Event::ClosedSessionUid(_)) => {
+                    panic!("failed poll closed a live chat")
+                }
+                _ => {}
             }
         }
     })

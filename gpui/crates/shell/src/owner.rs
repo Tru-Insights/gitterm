@@ -113,6 +113,9 @@ impl EventEmitter<LocalCatalogVisibilityChanged> for WorkspaceOwner {}
 pub(crate) struct LocalCatalogReconnected;
 impl EventEmitter<LocalCatalogReconnected> for WorkspaceOwner {}
 
+pub(crate) struct WorkspaceSaveFinished;
+impl EventEmitter<WorkspaceSaveFinished> for WorkspaceOwner {}
+
 pub(crate) enum BottomTabTarget {
     CatalogId(String),
     LegacyPath(PathBuf, usize),
@@ -295,7 +298,7 @@ impl WorkspaceOwner {
         });
         let (file_sender, mut file_receiver) =
             tokio::sync::mpsc::unbounded_channel::<crate::files::Outcome>();
-        let mut tasks = vec![cx.spawn(async move |owner, cx| {
+        let tasks = vec![cx.spawn(async move |owner, cx| {
             while let Some(outcome) = file_receiver.recv().await {
                 if owner
                     .update(cx, |owner, cx| {
@@ -310,6 +313,8 @@ impl WorkspaceOwner {
                 }
             }
         })];
+        #[cfg(test)]
+        let mut tasks = tasks;
         let review_workers = Arc::new(std::sync::Mutex::new(ReviewWorkers::default()));
         let mut quit = None;
         let managed_shutdown = cx.try_global::<crate::lifetime::Barrier>().is_some();
@@ -410,10 +415,8 @@ impl WorkspaceOwner {
             }
             std::future::ready(())
         });
-        let notifications = crate::chat::policy::is_live(cx).then(|| {
-            tasks.push(crate::notifications::start(cx));
-            crate::notifications::Notifications::new(Instant::now())
-        });
+        let notifications = crate::chat::policy::is_live(cx)
+            .then(|| crate::notifications::Notifications::new(Instant::now()));
         Self {
             worktree_operations: Default::default(),
             notifications,
@@ -465,7 +468,7 @@ impl WorkspaceOwner {
             .iter()
             .filter_map(|(uid, chat)| {
                 let chat = chat.read(cx);
-                if !chat.is_working() {
+                if !chat.is_working(cx) {
                     return None;
                 }
                 let target = chat.target();
@@ -514,6 +517,13 @@ impl WorkspaceOwner {
         let callers = self.mounted_callers.entry(workspace).or_default();
         callers.retain(|_, id| *id != session);
         callers.insert(uid, session);
+    }
+    pub(crate) fn mounted_caller(
+        &self,
+        workspace: crate::WorkspaceId,
+        uid: &str,
+    ) -> Option<crate::SessionId> {
+        self.mounted_callers.get(&workspace)?.get(uid).copied()
     }
     pub(crate) fn unbind_mounted_caller(&mut self, workspace: crate::WorkspaceId, uid: &str) {
         if let Some(callers) = self.mounted_callers.get_mut(&workspace) {
@@ -665,6 +675,7 @@ impl WorkspaceOwner {
     /// user made while the save was running.
     pub(crate) fn finish_workspace_save(&mut self, cx: &mut Context<Self>) {
         self.workspace_save_pending = false;
+        cx.emit(WorkspaceSaveFinished);
         cx.notify();
     }
 

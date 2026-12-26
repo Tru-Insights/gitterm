@@ -641,6 +641,15 @@ struct RankKey {
     ids: Vec<(&'static str, String)>,
 }
 
+impl RankKey {
+    fn same_search(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.backend == other.backend
+            && self.scope == other.scope
+            && self.machine == other.machine
+    }
+}
+
 fn rank_key(state: &State) -> Option<RankKey> {
     let filter = state.filter();
     if filter.machine.is_some() && filter.scope != ChatScope::Everywhere {
@@ -1110,6 +1119,22 @@ fn header(id: String, parts: Vec<String>, cx: &gpui::App) -> gpui::Stateful<gpui
         }))
 }
 
+impl FindSidebar {
+    /// While a ranking is refreshed, the previous one stays only if the same
+    /// search now matches different chats. New text starts from recency.
+    fn shown_rank(&self, current: Option<&RankKey>) -> Option<&[String]> {
+        if !self.relevant || self.relevance.down {
+            return None;
+        }
+        let (key, order, confident) = self.relevance.result.as_ref()?;
+        let current = current?;
+        let refreshing =
+            self.relevance.in_flight || self.relevance.aborted.as_ref() == Some(current);
+        (*confident && (key == current || refreshing && key.same_search(current)))
+            .then_some(order.as_slice())
+    }
+}
+
 impl Render for FindSidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
@@ -1117,21 +1142,7 @@ impl Render for FindSidebar {
         let secondary = font_small - 1.;
         let state = self.state.borrow();
         let current_rank_key = self.relevant.then(|| rank_key(&state)).flatten();
-        let rank = self
-            .relevance
-            .result
-            .as_ref()
-            .filter(|(key, _, confident)| {
-                self.relevant
-                    && !self.relevance.down
-                    && *confident
-                    && current_rank_key.as_ref().is_some_and(|current| {
-                        key == current
-                            || self.relevance.in_flight
-                            || self.relevance.aborted.as_ref() == Some(current)
-                    })
-            })
-            .map(|(_, order, _)| order.as_slice());
+        let rank = self.shown_rank(current_rank_key.as_ref());
         let mut scope = div().flex().gap(px(2.));
         for (i, control) in scopes(&state, &self.facts).into_iter().enumerate() {
             let active = control.outcome == FindOutcome::SetScope(state.filter().scope);
@@ -3140,7 +3151,7 @@ impl crate::Shell {
                                     harness: overview::Harness::Claude,
                                     conversation,
                                     pending_requests: state.pending_requests.len(),
-                                    streaming: view.is_working(),
+                                    streaming: view.is_working(cx),
                                     stopped: matches!(
                                         state.state,
                                         gitterm_core::chat::types::AgentSessionState::Stopped

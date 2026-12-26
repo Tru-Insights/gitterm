@@ -341,8 +341,8 @@ impl Row {
 #[derive(Clone, PartialEq)]
 pub(crate) struct MirrorWorkers {
     pub machine: String,
-    pub rows: Vec<gitterm_core::remote::protocol::v6::WorkerSummary>,
-    pub offline: bool,
+    pub rows: Option<crate::remote_workspaces::WorkerRows>,
+    pub unavailable: Option<&'static str>,
 }
 
 const PR_STALE: &str = "Pull request state is stale. Start or reconnect the GitTerm agent.";
@@ -361,6 +361,7 @@ pub struct WorkSidebar {
     rename_subscription: Option<Subscription>,
     edit_subscription: Option<Subscription>,
     tasks: Vec<gitterm_core::tasks::TaskRecord>,
+    tasks_revision: u64,
     mirror_workers: Option<MirrorWorkers>,
     running_task_ids: HashSet<String>,
     running_chats: Vec<(PathBuf, Option<String>)>,
@@ -489,6 +490,7 @@ impl WorkSidebar {
             rename_subscription: None,
             edit_subscription: None,
             tasks: vec![],
+            tasks_revision: 0,
             mirror_workers: None,
             running_task_ids: HashSet::new(),
             running_chats: vec![],
@@ -576,6 +578,10 @@ impl WorkSidebar {
 
     pub fn tasks(&self) -> &[gitterm_core::tasks::TaskRecord] {
         &self.tasks
+    }
+
+    pub(crate) fn shell_inputs(&self) -> (u64, bool) {
+        (self.tasks_revision, self.confirm_open())
     }
 
     /// Distinct live repo roots in Iced's newest-chat order, with exact activity
@@ -1358,7 +1364,10 @@ impl WorkSidebar {
                                 data.branches.clone(),
                             );
                             this.workspace = data.facts;
-                            this.tasks = data.tasks;
+                            if this.tasks != data.tasks {
+                                this.tasks = data.tasks;
+                                this.tasks_revision += 1;
+                            }
                             this.running_task_ids = data.running_task_ids;
                             this.repo_recency = data.repo_recency;
                             this.pull_requests = data.pull_requests;
@@ -1968,9 +1977,10 @@ impl WorkSidebar {
     pub(crate) fn set_mirror_workers(
         &mut self,
         projection: Option<MirrorWorkers>,
+        rows_changed: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.mirror_workers != projection {
+        if rows_changed || self.mirror_workers != projection {
             self.mirror_workers = projection;
             cx.notify();
         }
@@ -1980,27 +1990,32 @@ impl WorkSidebar {
         if let Some(MirrorWorkers {
             machine,
             rows: workers,
-            offline,
+            unavailable,
         }) = &self.mirror_workers
         {
+            let workers = workers
+                .as_ref()
+                .map(crate::remote_workspaces::WorkerRows::read);
             let mut header = Row::text("Workers");
             header.heading = true;
-            header.badges.push(workers.len().to_string());
+            header
+                .badges
+                .push(workers.as_ref().map_or(0, |rows| rows.len()).to_string());
             rows.push(header);
             let mut note = Row::text(format!("Workers run on {machine}"));
             note.small = true;
             note.quiet = true;
-            if *offline {
-                note.badges.push("unreachable".into());
+            if let Some(label) = unavailable {
+                note.badges.push((*label).into());
             }
             rows.push(note);
-            for worker in workers {
+            for worker in workers.iter().flat_map(|rows| rows.values()) {
                 let mut row = Row::text(if worker.issue_key.is_empty() {
                     worker.title.clone()
                 } else {
                     format!("{} · {}", worker.issue_key, worker.title)
                 });
-                row.quiet = *offline;
+                row.quiet = unavailable.is_some();
                 row.badges.push(worker.state.clone());
                 if worker.attention {
                     row.badges.push("!".into());

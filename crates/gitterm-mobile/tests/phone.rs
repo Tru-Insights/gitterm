@@ -319,14 +319,15 @@ async fn only_negotiated_capabilities_enable_starts_and_a_retry_reuses_the_inten
             let receipt = result.unwrap();
             assert_eq!(receipt.session_uid, intent.session_uid);
             assert_eq!(receipt.settings.permission_mode, "plan");
-            let seen = starts.lock().unwrap();
-            assert_eq!(seen.len(), 2);
-            assert_eq!(seen[0], seen[1]);
-            assert_eq!(
-                seen[0]["launch_overrides"],
-                json!({"model":"sonnet","effort":"auto","permission_mode":"plan"})
-            );
-            drop(seen);
+            {
+                let seen = starts.lock().unwrap();
+                assert_eq!(seen.len(), 2);
+                assert_eq!(seen[0], seen[1]);
+                assert_eq!(
+                    seen[0]["launch_overrides"],
+                    json!({"model":"sonnet","effort":"auto","permission_mode":"plan"})
+                );
+            }
             let fresh = new_claude_start(intent.launch_overrides);
             assert_ne!(
                 client
