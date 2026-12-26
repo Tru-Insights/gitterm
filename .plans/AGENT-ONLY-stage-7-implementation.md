@@ -1481,18 +1481,31 @@ advances an idle mirror by 60 seconds and then verifies that a worker
 snapshot wakes it. Older-host repo and catalog adapters keep their streams
 and last samples across transient errors. Only `Unavailable` and
 `DeadlineExceeded` change host availability. Verified link recovery wakes
-a waiting compatibility feed for one immediate attempt. A successful RPC
-resets its backoff.
+a waiting compatibility feed for one immediate attempt per backoff episode.
+A successful RPC resets the backoff and allows another recovery wake.
 
 Visible catalog and worker subscriptions reopen after failures while host
-health stays connected. The one-shot delays grow from 1 to 30 seconds and
-reset on the first snapshot. Retry notices use the RPC code and message so
-changing response headers do not repeat the same notice. A rejected catalog
-delta drops that attempt and reopens from a snapshot. Projection errors keep the host notice and
-retry queued work on the same schedule without marking the stream stale.
+health stays connected. The one-shot delays grow from 1 to 30 seconds. A
+retry snapshot stays pending until a later event arrives or the stream
+outlives its current delay. Either resets the delay and clears the outage
+notice. A snapshot followed by the same early failure keeps the cached rows
+and notice without redrawing the visible view. Retry notices use the RPC
+code and message so changing response headers do not repeat the same
+notice. A rejected catalog delta drops that attempt and reopens from a
+snapshot. Projection errors keep the host notice and retry queued work on
+the same schedule without marking the stream stale.
 Changed catalog rows also hydrate non-active views of the visible host.
 The temporary chat sampler skips the host while workspace activation
 awaits worker summaries.
+
+Closing a chat prompts for confirmation while its workspace's worker
+state is unknown. Cached worker rows still determine the close decision
+while the watch is loading.
+
+`snapshot_then_failure_backs_off_until_a_quiet_stream_recovers` exercises
+the two gRPC watches through repeated snapshot failures, one outage
+notice per watch, quiet recovery and a prompt reconnect after the next
+loss.
 
 A settled render compares borrowed host identity and workspace fields.
 It does no serialization or remote configuration cloning for existing
@@ -1502,8 +1515,10 @@ delta still affects only its workspace sidebar. A catalog delta checks its
 changed rows and schedules device projection on the background executor.
 Retries close with the view or host connection.
 
-An older local agent shows **Update agent** for its hosts. Host health
-restarts when a new enrollment replaces a revoked device. Stage 4 enrolls
+An older local agent shows **Update agent on this Mac** in the workspace
+sheet and machine menu, and the workspace action uses the same wording.
+The owner-channel fixtures verify that host health resumes after an agent
+restart and rebinds to a new device enrollment. Stage 4 enrolls
 at startup today, so re-enrollment still follows its restart flow. Its
 settings and Work watches also end on revocation, and the presentation
 and connection inventory watches hold the session supplied at startup.

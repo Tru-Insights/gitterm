@@ -267,7 +267,7 @@ pub(super) fn measure(roots: &Roots, root: &Path, vault: &MemoryVault, scenario:
     }
     let start = Instant::now();
     let mut previous = start;
-    let mut first = refresh.then(&count);
+    let mut first = refresh.then(count);
     let mut next_edit = 161;
     while start.elapsed().as_secs() < if refresh { 180 } else { 220 } {
         let now = Instant::now();

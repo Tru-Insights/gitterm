@@ -322,7 +322,9 @@ pub(crate) enum Connection {
     UpdateAgent,
 }
 
-async fn watch_hosts(
+pub(crate) const UPDATE_LOCAL_AGENT: &str = "Update agent on this Mac";
+
+pub(crate) async fn watch_hosts(
     session: gitterm_core::remote::stage4_client::Stage4Session,
     updates: tokio::sync::mpsc::Sender<Option<gitterm_core::remote::protocol::v6::HostsWatchEvent>>,
 ) {
@@ -1402,7 +1404,7 @@ impl Shell {
                 Connection::Connecting => ("connecting", colors.yellow),
                 Connection::Connected { .. } => ("connected", colors.green),
                 Connection::Unreachable => ("unreachable", colors.red),
-                Connection::UpdateAgent => ("Update agent", colors.yellow),
+                Connection::UpdateAgent => (UPDATE_LOCAL_AGENT, colors.yellow),
             };
             machine.status = Some(News {
                 label: label.into(),

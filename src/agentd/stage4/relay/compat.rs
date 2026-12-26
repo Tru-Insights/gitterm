@@ -24,6 +24,7 @@ const INTERVAL: Duration = Duration::from_secs(3);
 struct Retry {
     delay: Duration,
     recovered: tokio::sync::watch::Receiver<()>,
+    used_recovery: bool,
 }
 
 impl Retry {
@@ -31,6 +32,7 @@ impl Retry {
         Self {
             delay: INTERVAL,
             recovered: remote.transport.link.recoveries(),
+            used_recovery: false,
         }
     }
 
@@ -51,6 +53,7 @@ impl Retry {
 
     fn reset(&mut self) {
         self.delay = INTERVAL;
+        self.used_recovery = false;
     }
 
     fn backing_off(&self) -> bool {
@@ -66,7 +69,8 @@ impl Retry {
     async fn tick(&mut self, schedule: &mut tokio::time::Interval) {
         tokio::select! {
             biased;
-            () = self.recovered(), if self.backing_off() => {
+            () = self.recovered(), if self.backing_off() && !self.used_recovery => {
+                self.used_recovery = true;
                 schedule.reset();
             }
             _ = schedule.tick() => {}
@@ -309,7 +313,7 @@ mod tests {
         let (recovered, signal) = tokio::sync::watch::channel(());
         retry.recovered = signal;
         let mut schedule = tokio::time::interval(INTERVAL);
-        let error = || Status::internal("fixture RPC failed");
+        let error = || Status::unavailable("fixture RPC failed");
 
         assert!(!retry.backing_off());
         assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL);
@@ -323,11 +327,17 @@ mod tests {
         assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL * 4);
 
         schedule.reset_at(now + INTERVAL * 4);
+        recovered.send_replace(());
         retry.tick(&mut schedule).await;
         assert_eq!(tokio::time::Instant::now(), now + INTERVAL * 4);
         retry.reset();
         assert!(!retry.backing_off());
         assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL);
+        let now = tokio::time::Instant::now();
+        schedule.reset_at(now + INTERVAL);
+        recovered.send_replace(());
+        retry.tick(&mut schedule).await;
+        assert_eq!(tokio::time::Instant::now(), now);
         assert_eq!(
             retry
                 .next(&remote, Status::permission_denied("fixture"))

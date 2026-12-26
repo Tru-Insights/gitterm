@@ -29,6 +29,7 @@ pub(super) async fn serve(
     listener: TcpListener,
     host: AgentWorkspace,
     online: watch::Receiver<bool>,
+    opened: Option<mpsc::UnboundedSender<&'static str>>,
 ) {
     let uid = host.workspace_uid.unwrap();
     let catalog = pb::CatalogWatchEvent {
@@ -58,6 +59,8 @@ pub(super) async fn serve(
             row_id: "fixture-worker".into(),
             row: Some(pb::WorkerSummary {
                 title: "Fixture worker".into(),
+                parent_session_uid: "idle".into(),
+                delegation_status: "completed".into(),
                 ..Default::default()
             }),
         }],
@@ -67,10 +70,12 @@ pub(super) async fn serve(
         .add_service(FixtureStream {
             initial: catalog,
             online: online.clone(),
+            opened: opened.clone(),
         })
         .add_service(FixtureStream {
             initial: workers,
             online,
+            opened,
         })
         .serve_with_incoming(TcpListenerStream::new(
             tokio::net::TcpListener::from_std(listener).unwrap(),
@@ -83,6 +88,7 @@ pub(super) async fn serve(
 struct FixtureStream<E> {
     initial: E,
     online: watch::Receiver<bool>,
+    opened: Option<mpsc::UnboundedSender<&'static str>>,
 }
 
 impl NamedService for FixtureStream<pb::CatalogWatchEvent> {
@@ -129,7 +135,10 @@ impl Service<http::Request<BoxBody>> for FixtureStream<pb::WatchWorkerSummariesE
     }
 }
 
-impl<Q, E: Clone + Send + 'static> ServerStreamingService<Q> for FixtureStream<E> {
+impl<Q, E: Clone + Send + 'static> ServerStreamingService<Q> for FixtureStream<E>
+where
+    Self: NamedService,
+{
     type Response = E;
     type ResponseStream = ReceiverStream<Result<E, Status>>;
     type Future = std::future::Ready<Result<Response<Self::ResponseStream>, Status>>;
@@ -141,6 +150,9 @@ impl<Q, E: Clone + Send + 'static> ServerStreamingService<Q> for FixtureStream<E
         }
         let (send, receive) = mpsc::channel(1);
         assert!(send.try_send(Ok(self.initial.clone())).is_ok());
+        if let Some(opened) = &self.opened {
+            let _ = opened.send(Self::NAME);
+        }
         tokio::spawn(async move {
             tokio::select! {
                 () = send.closed() => {}

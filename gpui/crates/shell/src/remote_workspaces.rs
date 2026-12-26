@@ -1,7 +1,7 @@
 //! Host workspace discovery and persistent mirrors. Only explicit opens create workspaces.
 use crate::{
     Shell, WorkspaceId,
-    remote_catalog::{WatchRetry, next_retry},
+    remote_catalog::{WatchRetry, next_retry, snapshot_deadline},
     remote_client::RemoteClient,
     workspace_config::{LiveWorkspaceSaved, LiveWorkspaces},
 };
@@ -167,28 +167,43 @@ async fn watch_workers(
             result = open => result,
         };
         let mut first = true;
+        let mut pending = None;
         let error = match opened {
             Ok(mut stream) => loop {
                 let result = tokio::select! {
+                    biased;
                     () = send.closed() => return,
-                    message = stream.message() => message,
+                    () = snapshot_deadline(&pending) => None,
+                    message = stream.message() => Some(message),
                 };
                 let event = match result {
-                    Ok(Some(event)) => event,
-                    Ok(None) => break "Host worker stream closed".into(),
-                    Err(error) => {
+                    None => retry
+                        .release_snapshot(&mut pending)
+                        .expect("snapshot deadline"),
+                    Some(Ok(Some(event))) => {
+                        if event.rows.iter().any(|edit| edit.workspace_uid != uid) {
+                            break "Host worker stream returned another workspace".into();
+                        }
+                        event
+                    }
+                    Some(Ok(None)) => break "Host worker stream closed".into(),
+                    Some(Err(error)) => {
                         break watch_rpc_failed("watch_worker_summaries", error).to_string();
                     }
                 };
-                if event.rows.iter().any(|edit| edit.workspace_uid != uid) {
-                    break "Host worker stream returned another workspace".into();
-                }
                 if first {
                     if !event.snapshot && !event.reset {
                         break "Host worker watch did not start with a snapshot".into();
                     }
-                    retry = WatchRetry::default();
                     first = false;
+                    if let Some(deadline) = retry.recovery_deadline() {
+                        pending = Some((deadline, event));
+                        continue;
+                    }
+                } else if let Some(snapshot) = retry.release_snapshot(&mut pending)
+                    && send.send(Ok(snapshot)).await.is_err()
+                {
+                    return;
                 }
                 if send.send(Ok(event)).await.is_err() {
                     return;
@@ -386,17 +401,15 @@ impl State {
         if self.worker_errors.contains(&key) {
             return true;
         }
-        self.workers
-            .get(&key)
-            .map_or(self.worker_loading.as_ref() != Some(&key), |rows| {
-                rows.read().values().any(|row| {
-                    row.parent_session_uid == uid
-                        && !matches!(
-                            row.delegation_status.as_str(),
-                            "completed" | "failed" | "cancelled"
-                        )
-                })
+        self.workers.get(&key).is_none_or(|rows| {
+            rows.read().values().any(|row| {
+                row.parent_session_uid == uid
+                    && !matches!(
+                        row.delegation_status.as_str(),
+                        "completed" | "failed" | "cancelled"
+                    )
             })
+        })
     }
 
     fn apply_workers(&mut self, remote: &RemoteAgentConfig, results: WorkerResults) {
@@ -944,6 +957,13 @@ pub(crate) fn hydrate_host_tabs(
         .collect();
 }
 
+fn update_local_workspace_agent() -> String {
+    format!(
+        "{} to open its workspaces",
+        crate::remote_shell::UPDATE_LOCAL_AGENT
+    )
+}
+
 impl Shell {
     pub(crate) fn refresh_sheet_remote_groups(&self, cx: &mut Context<Self>) {
         use crate::remote_shell::Connection;
@@ -997,7 +1017,7 @@ impl Shell {
                     Some(Connection::Connected { .. }) => "Update agent",
                     Some(Connection::Connecting) => "connecting",
                     Some(Connection::Unreachable) => "unreachable",
-                    Some(Connection::UpdateAgent) => "Update agent",
+                    Some(Connection::UpdateAgent) => crate::remote_shell::UPDATE_LOCAL_AGENT,
                     None => "offline",
                 };
                 let mut rows = here
@@ -2188,9 +2208,7 @@ impl Shell {
                 }
             }
             Some(Connection::Connecting) => Some(format!("Connecting to {host_name}…")),
-            Some(Connection::UpdateAgent) => {
-                Some("Update agent on this Mac to open its workspaces".into())
-            }
+            Some(Connection::UpdateAgent) => Some(update_local_workspace_agent()),
             _ => Some(format!("{host_name} unavailable")),
         };
         if let Some(error) = unavailable {
@@ -2320,6 +2338,9 @@ impl Shell {
             Some(crate::remote_shell::Connection::Connected { capabilities }) => {
                 (!capabilities.iter().any(|capability| capability == required))
                     .then(|| format!("Update agent on {} to open its workspaces", remote.name))
+            }
+            Some(crate::remote_shell::Connection::UpdateAgent) => {
+                Some(update_local_workspace_agent())
             }
             _ => Some(format!("{} unavailable", remote.name)),
         };
@@ -4123,7 +4144,12 @@ mod tests {
         enable_live_mirrors(cx, &state);
         let (link, connected) = tokio::sync::watch::channel(true);
         let executor = shell.read_with(cx, |s, cx| s.owner.read(cx).repo_executor().unwrap());
-        let server = executor.spawn(stream_fixture::serve(listener, host.clone(), connected));
+        let server = executor.spawn(stream_fixture::serve(
+            listener,
+            host.clone(),
+            connected,
+            None,
+        ));
         let key = worker_key(&remote, &host.name);
         let cap = gitterm_core::remote::catalog::CAPABILITY;
         shell.update_in(cx, |s, window, cx| {
@@ -4138,7 +4164,7 @@ mod tests {
             assert_eq!(s.remote.mirrors.worker_loading.as_ref(), Some(&key));
             assert!(!s.remote.mirrors.worker_errors.contains(&key));
             assert!(
-                !s.remote
+                s.remote
                     .mirrors
                     .chat_is_working(&remote, &host.name, "idle")
             );
@@ -4158,6 +4184,13 @@ mod tests {
                 && !s.remote.mirrors.worker_errors.contains(&key)
         };
         settle(cx, |cx| shell.read_with(cx, |s, _| ready(s)));
+        shell.read_with(cx, |s, _| {
+            assert!(
+                !s.remote
+                    .mirrors
+                    .chat_is_working(&remote, &host.name, "idle")
+            );
+        });
         link.send_replace(false);
         settle(cx, |cx| {
             shell.read_with(cx, |s, _| {
@@ -4175,6 +4208,142 @@ mod tests {
         });
         link.send_replace(true);
         settle(cx, |cx| shell.read_with(cx, |s, _| ready(s)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_then_failure_backs_off_until_a_quiet_stream_recovers() {
+        use crate::remote_catalog::{Event, subscribe};
+        use gitterm_core::remote::protocol::v6 as pb;
+        use tokio::{
+            sync::{mpsc, watch},
+            time::{Instant, sleep, timeout},
+        };
+        async fn assert_opened(
+            attempts: &mut mpsc::UnboundedReceiver<&'static str>,
+            limit: Duration,
+        ) {
+            let mut services = timeout(limit, async {
+                [
+                    attempts.recv().await.unwrap(),
+                    attempts.recv().await.unwrap(),
+                ]
+            })
+            .await
+            .expect("both watches must open");
+            services.sort_unstable();
+            assert_eq!(
+                services,
+                [
+                    pb::git_term_agent_server::SERVICE_NAME,
+                    pb::workspace_catalog_server::SERVICE_NAME,
+                ]
+            );
+        }
+
+        let host = host();
+        let uid = host.workspace_uid.clone().unwrap();
+        let listener = stream_fixture::listener();
+        let mut remote = remote();
+        remote.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let token = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token.path(), "fixture").unwrap();
+        remote.auth = RemoteAgentAuthConfig::Token {
+            token_ref: format!("file:{}", token.path().display()),
+        };
+        let backend = crate::remote_client::fixture_backend(remote);
+        let (link, online) = watch::channel(true);
+        let (opened, mut attempts) = mpsc::unbounded_channel();
+        let server = tokio::spawn(stream_fixture::serve(listener, host, online, Some(opened)));
+        let (catalog_out, mut catalog) = mpsc::channel(8);
+        let (_restart, rejected) = mpsc::unbounded_channel();
+        let catalog_backend = backend.clone();
+        let catalog_watch = tokio::spawn(subscribe(
+            move || Ok(catalog_backend.clone()),
+            catalog_out,
+            rejected,
+        ));
+        let (workers_out, mut workers) = mpsc::channel(8);
+        let worker_watch =
+            tokio::spawn(watch_workers(move || Ok(backend.clone()), uid, workers_out));
+        let prompt = Duration::from_secs(3);
+        assert_opened(&mut attempts, prompt).await;
+        assert!(matches!(
+            timeout(prompt, catalog.recv()).await.unwrap(),
+            Some((1, Event::Snapshot { .. }))
+        ));
+        assert!(
+            timeout(prompt, workers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .snapshot
+        );
+
+        let first_failure = Instant::now();
+        link.send_replace(true); // Fail existing streams, while accepting new subscriptions.
+        assert!(matches!(
+            timeout(prompt, catalog.recv()).await.unwrap(),
+            Some((1, Event::Unavailable(_)))
+        ));
+        assert!(
+            timeout(prompt, workers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert_opened(&mut attempts, prompt).await;
+        assert!(first_failure.elapsed() >= Duration::from_secs(1));
+
+        // Give the server time to deliver the snapshot before failing this attempt.
+        sleep(Duration::from_millis(150)).await;
+        let second_failure = Instant::now();
+        link.send_replace(true);
+        assert_opened(&mut attempts, Duration::from_secs(5)).await;
+        assert!(second_failure.elapsed() >= Duration::from_secs(2));
+        assert!(matches!(
+            catalog.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            workers.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // The third stream stays quiet. Its one-shot health deadline releases
+        // the snapshot and resets the retry state without a second wire event.
+        let quiet = Duration::from_secs(7);
+        assert!(matches!(
+            timeout(quiet, catalog.recv()).await.unwrap(),
+            Some((3, Event::Snapshot { .. }))
+        ));
+        assert!(
+            timeout(quiet, workers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .snapshot
+        );
+        link.send_replace(true);
+        assert!(matches!(
+            timeout(prompt, catalog.recv()).await.unwrap(),
+            Some((3, Event::Unavailable(_)))
+        ));
+        assert!(
+            timeout(prompt, workers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert_opened(&mut attempts, prompt).await;
+
+        drop((catalog, workers));
+        timeout(prompt, catalog_watch).await.unwrap().unwrap();
+        timeout(prompt, worker_watch).await.unwrap().unwrap();
         server.abort();
     }
 
@@ -5058,6 +5227,37 @@ mod tests {
                 assert!(!group.browse);
             });
         }
+        shell.update_in(cx, |s, window, cx| {
+            s.remote
+                .connections
+                .insert("mini".into(), Connection::UpdateAgent);
+            s.refresh_sheet_remote_groups(cx);
+            let colors = crate::workspace_bar::Colors::new(true);
+            let mut machines = crate::workspace_bar::repo_machines(&s.remote.remotes, colors);
+            s.apply_machine_connections(&mut machines, colors);
+            assert_eq!(
+                machines[0].status.as_ref().unwrap().label,
+                "Update agent on this Mac"
+            );
+            s.open_remote_workspace_chat(
+                "mini",
+                Some("Local study".into()),
+                None,
+                None,
+                window,
+                cx,
+            );
+            assert_eq!(
+                s.owner.read(cx).error.as_deref(),
+                Some("Update agent on this Mac to open its workspaces")
+            );
+        });
+        sheet.read_with(cx, |sheet, _| {
+            assert_eq!(
+                sheet.remote_groups_for_test()[0].status,
+                "Update agent on this Mac"
+            );
+        });
         shell.update_in(cx, |s, window, cx| {
             s.remote.connections.insert(
                 "mini".into(),
