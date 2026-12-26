@@ -68,6 +68,8 @@ struct Scope {
     checkout: PathBuf,
     is_repo: bool,
     allow_linked: bool,
+    // Every saved tab folder in the checkout. The grant lasts while one remains.
+    saved_tab_paths: Vec<String>,
     name: String,
 }
 
@@ -105,6 +107,13 @@ impl Scope {
                     authority_fields(row)
                         .zip(self.authority.iter())
                         .all(|(current, expected)| current == expected)
+                        && (self.saved_tab_paths.is_empty()
+                            || row["tabs"].as_array().is_some_and(|tabs| {
+                                tabs.iter()
+                                    .flat_map(|tab| [tab["dir"].as_str(), tab["repo_dir"].as_str()])
+                                    .flatten()
+                                    .any(|dir| self.saved_tab_paths.iter().any(|path| path == dir))
+                            }))
                 })
         })
     }
@@ -172,7 +181,7 @@ impl RepoService {
     ) -> Result<Scope, Status> {
         let writer = self.writer()?;
         let allow_linked = matches!(principal, Principal::Owner(_));
-        job(move || admit(writer, uid, &checkout, allow_linked)).await
+        job(move || admit(writer, uid, &checkout, allow_linked, allow_linked)).await
     }
 }
 
@@ -181,14 +190,23 @@ fn admit(
     uid: String,
     checkout: &str,
     allow_linked: bool,
+    allow_saved_tab: bool,
 ) -> Result<Scope, Status> {
     use workspace_catalog::{admission, rpc::status};
     let snapshot = writer.snapshot().map_err(status)?;
     let row = admission::workspace(&snapshot, &snapshot.catalog_id, &uid).map_err(status)?;
     let root = PathBuf::from(admission::canonical_checkout(checkout).map_err(status)?);
     let grants = GitTermAgentService::checkout_grants(&row);
+    let mut saved_tab_paths = Vec::new();
     let (checkout, is_repo) = if root.ancestors().any(|ancestor| grants.contains(ancestor)) {
         let (root, repo) = GitTermAgentService::workspace_git_checkout(root, &grants)?;
+        let is_repo = repo.is_some();
+        (repo.unwrap_or(root), is_repo)
+    } else if let Some((paths, repo)) = allow_saved_tab
+        .then(|| saved_tab_checkout(&row, &root))
+        .flatten()
+    {
+        saved_tab_paths = paths;
         let is_repo = repo.is_some();
         (repo.unwrap_or(root), is_repo)
     } else if allow_linked {
@@ -198,9 +216,11 @@ fn admit(
             .ok()
             .and_then(|repo| repo.workdir()?.canonicalize().ok())
             .filter(|checkout| {
-                grants.iter().any(|grant| {
-                    gitterm_core::task_worktree::check_open_worktree(grant, checkout).is_ok()
-                })
+                gitterm_core::workers::trust_main_repository(checkout)
+                    .is_ok_and(|main| grants.contains(&main))
+                    || grants.iter().any(|grant| {
+                        gitterm_core::task_worktree::check_open_worktree(grant, checkout).is_ok()
+                    })
             })
             .ok_or_else(|| status(workspace_catalog::CatalogError::Target))?;
         (repo, true)
@@ -215,9 +235,41 @@ fn admit(
         grants,
         is_repo,
         allow_linked,
+        saved_tab_paths,
         checkout,
         name: row.name,
     })
+}
+
+fn saved_tab_checkout(
+    row: &gitterm_core::workspace_config::WorkspaceConfig<String>,
+    requested: &Path,
+) -> Option<(Vec<String>, Option<PathBuf>)> {
+    let mut paths = Vec::new();
+    let mut checkout = None;
+    for path in row
+        .tabs
+        .iter()
+        .flat_map(|tab| std::iter::once(&tab.dir).chain(tab.repo_dir.as_ref()))
+    {
+        if paths.contains(path) {
+            continue;
+        }
+        let Ok(canonical) = Path::new(path).canonicalize() else {
+            continue;
+        };
+        if !canonical.starts_with(requested) {
+            continue;
+        }
+        let repo = git2::Repository::discover(&canonical)
+            .ok()
+            .and_then(|repo| repo.workdir()?.canonicalize().ok());
+        if canonical == requested || repo.as_deref() == Some(requested) {
+            paths.push(path.clone());
+            checkout = checkout.or(repo);
+        }
+    }
+    (!paths.is_empty()).then_some((paths, checkout))
 }
 
 // A Work view can have no owned branches. It still has to name a local
@@ -234,6 +286,7 @@ fn empty_branch_scope(writer: CatalogWriter, uid: String) -> Result<Scope, Statu
         grants: BTreeSet::new(),
         is_repo: false,
         allow_linked: false,
+        saved_tab_paths: Vec::new(),
         checkout: row.dir.into(),
         name: row.name,
     })
@@ -342,7 +395,12 @@ impl Repo for RepoService {
             let mut initial = true;
             loop {
                 if *subscription.updates.borrow_and_update() == u64::MAX {
-                    return Err(Status::unavailable("Repo checkout collection stopped"));
+                    let mut status = Status::unavailable("Repo checkout disappeared or moved");
+                    status.metadata_mut().insert(
+                        gitterm_core::remote::repo::CHECKOUT_MOVED,
+                        "true".parse().unwrap(),
+                    );
+                    return Err(status);
                 }
                 if let Some(next) = subscription.next(cursor.as_ref(), initial) {
                     let fields = subscription.output_fields();
@@ -452,9 +510,59 @@ impl Repo for RepoService {
         let scope = self
             .admit(request.workspace_uid, request.checkout, &access.principal)
             .await?;
-        let branches =
-            job(move || wire::branches(scope.repo()?).map_err(Status::failed_precondition)).await?;
-        Ok(Response::new(pb::RepoListBranchesResponse { branches }))
+        let shared = access.principal == Principal::Shared;
+        let response = job(move || {
+            if request.worktree_topology {
+                let mut rows = if scope.is_repo {
+                    wire::worktree_topology(scope.repo()?).map_err(Status::failed_precondition)?
+                } else {
+                    pb::RepoWorktrees::default()
+                };
+                if shared {
+                    let grants: Vec<_> = scope.grants.iter().cloned().collect();
+                    wire::project_worktrees(&mut rows, &grants);
+                }
+                return Ok(pb::RepoListBranchesResponse {
+                    is_git_repo: Some(scope.is_repo),
+                    worktree_topology: Some(rows),
+                    ..Default::default()
+                });
+            }
+            if !scope.is_repo {
+                return Ok(pb::RepoListBranchesResponse {
+                    is_git_repo: Some(false),
+                    ..Default::default()
+                });
+            }
+            let root = scope.repo()?;
+            if request.head_only {
+                let head = git2::Repository::open(root)
+                    .ok()
+                    .and_then(|repo| repo.head().ok()?.target().map(|head| head.to_string()));
+                return Ok(pb::RepoListBranchesResponse {
+                    head,
+                    is_git_repo: Some(true),
+                    checkout: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                });
+            }
+            let (branches, remote_refs) = wire::branches(root, request.include_remote_refs)
+                .map_err(Status::failed_precondition)?;
+            let head = branches
+                .iter()
+                .find(|row| row.current)
+                .map(|row| row.head.clone())
+                .or_else(|| gitterm_core::delegations::current_head(root).ok());
+            Ok(pb::RepoListBranchesResponse {
+                branches,
+                head,
+                remote_refs,
+                is_git_repo: Some(true),
+                ..Default::default()
+            })
+        })
+        .await?;
+        Ok(Response::new(response))
     }
 
     type WatchBranchesStream = Stream<pb::RepoBranchesEvent>;
@@ -506,6 +614,11 @@ impl Repo for RepoService {
         let scope = self
             .admit(request.workspace_uid, request.checkout, &access.principal)
             .await?;
+        if !scope.saved_tab_paths.is_empty() {
+            return Err(Status::permission_denied(
+                "Worktree actions need a workspace repository grant",
+            ));
+        }
         actions::submit(
             host,
             self.feeds().clone(),

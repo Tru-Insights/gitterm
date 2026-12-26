@@ -46,6 +46,39 @@ pub fn auto_repo_candidates(
     task_worktrees: &[PathBuf],
     delegated: &[PathBuf],
 ) -> Vec<PathBuf> {
+    auto_repo_candidates_with(work, workers, task_worktrees, delegated, main_checkout)
+}
+
+/// The desktop already has canonical checkout identities in its agent facts.
+pub fn auto_repo_candidates_from_facts(
+    work: &[&ChatIndexEntry],
+    workers: &[PathBuf],
+    task_worktrees: &[PathBuf],
+    delegated: &[PathBuf],
+) -> Vec<PathBuf> {
+    let roots: std::collections::HashMap<_, _> = work
+        .iter()
+        .filter_map(|chat| chat.facts.as_ref())
+        .flat_map(|facts| &facts.checkouts)
+        .map(|checkout| (checkout.dir.as_path(), checkout.repo.as_path()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    auto_repo_candidates_with(work, workers, task_worktrees, delegated, |path| {
+        roots.get(path).copied().unwrap_or(path).to_path_buf()
+    })
+    .into_iter()
+    .map(|path| gitterm_core::guidelines::repo_key(&path))
+    .filter(|path| seen.insert(path.clone()))
+    .collect()
+}
+
+fn auto_repo_candidates_with(
+    work: &[&ChatIndexEntry],
+    workers: &[PathBuf],
+    task_worktrees: &[PathBuf],
+    delegated: &[PathBuf],
+    main_checkout: impl Fn(&Path) -> PathBuf,
+) -> Vec<PathBuf> {
     let mut chats: Vec<&ChatIndexEntry> = work.to_vec();
     chats.sort_by_key(|entry| entry.mtime);
     let mut found: Vec<PathBuf> = Vec::new();

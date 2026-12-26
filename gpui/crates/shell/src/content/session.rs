@@ -105,12 +105,13 @@ impl Shell {
             }
         }
         let state = self.workspace_mut_for_context(workspace);
+        let previous_mode = state.store.regions.sidebar_mode;
         if let Some(previous) = previous {
             state
                 .store
                 .regions
                 .session_modes
-                .insert(previous, state.store.regions.sidebar_mode);
+                .insert(previous, previous_mode);
         }
         state.store.regions.sidebar_mode = state
             .store
@@ -119,6 +120,7 @@ impl Shell {
             .get(&id)
             .copied()
             .unwrap_or_default();
+        let mode_changed = previous_mode != state.store.regions.sidebar_mode;
         let pane = state.panes.get(&crate::session_pane_id(id)).cloned();
         let saved_tab = pane
             .as_ref()
@@ -169,9 +171,6 @@ impl Shell {
                         task_context: false,
                         panel_repo: None,
                         follow: Default::default(),
-                        observed_events: 0,
-                        follow_listing: false,
-                        follow_pending: Vec::new(),
                     }
                 });
                 tab.task_root = task_root;
@@ -221,6 +220,9 @@ impl Shell {
                 owner.reviews.insert(workspace, review);
                 owner.reload_review(workspace, cx);
             });
+        }
+        if mode_changed {
+            self.sync_work_watch(cx);
         }
     }
 
@@ -539,7 +541,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gitterm_gpui_review::ReviewHost {
         let owner = self.owner.read(cx);
-        let iced = owner.iced_catalog().map(|catalog| catalog.source.clone());
         let active_chat = self
             .workspaces
             .iter()
@@ -562,15 +563,10 @@ impl Shell {
         } else {
             gitterm_gpui_review::ReviewMarks::Memory
         };
+        let repo = owner.repo_scope(workspace, cx).ok();
         let events = self.owner.clone();
         gitterm_gpui_review::ReviewHost {
-            snapshot_roots: iced.as_ref().and_then(|dir| {
-                gitterm_core::turn_snapshots::SnapshotRoots::new(
-                    dir.join("turn-snapshots"),
-                    std::env::temp_dir(),
-                )
-                .ok()
-            }),
+            repo,
             marks,
             active_chat,
             open_file: Some(std::rc::Rc::new(move |path, cx| {

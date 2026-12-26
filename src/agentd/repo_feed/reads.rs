@@ -317,7 +317,13 @@ pub(super) fn admit_branches(
     let mut first = None;
     let mut admitted = BTreeMap::new();
     for mut branch in branches {
-        let scope = match admit(writer.clone(), uid.clone(), &branch.checkout, allow_linked) {
+        let scope = match admit(
+            writer.clone(),
+            uid.clone(),
+            &branch.checkout,
+            allow_linked,
+            false,
+        ) {
             Ok(scope) => {
                 scope.repo()?;
                 scope
@@ -390,6 +396,7 @@ fn missing_branch(
         grants,
         is_repo: false,
         allow_linked,
+        saved_tab_paths: Vec::new(),
         checkout,
         name: row.name,
     })

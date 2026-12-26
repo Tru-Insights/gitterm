@@ -106,7 +106,7 @@ fn fixture_before_lease(
             cx,
         )
         .unwrap();
-        host.update(cx, |host, _| host.pause_live_worker_tick());
+
         cx.set_global(task_host::GpuiTaskHost(host.clone()));
         policy::install_live((*services).clone(), cx).unwrap();
         if linked {
@@ -694,12 +694,11 @@ fn close_case(cx: &mut TestAppContext, busy: bool, worker: bool, app_hosted: boo
                     },
                     "2026-12-07T00:00:00Z",
                 );
+                let path = TaskStore::path_for_config_root(host.host().services().state_root());
+                let mut store = TaskStore::load(&path).unwrap();
+                store.insert_delegation(delegation).unwrap();
                 host.host_mut()
-                    .store_mut()
-                    .as_mut()
-                    .unwrap()
-                    .insert_delegation(delegation)
-                    .unwrap();
+                    .replace_store(Some(TaskStore::load_read_only(&path).unwrap()));
             });
         });
     }

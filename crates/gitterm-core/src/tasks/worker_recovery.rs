@@ -208,7 +208,7 @@ impl TaskStore {
                     TaskLifecycle::Running | TaskLifecycle::WaitingForInput
                 ) && active
                     .and_then(|attempt| attempt.session_ref.as_deref())
-                    .map_or_else(|| task.sessions.len() == 1, |id| Some(id) == session)
+                    .map_or(task.sessions.len() == 1, |id| Some(id) == session)
             };
             let target =
                 |session_id: Option<&str>, delegation_id: Option<&str>| WorkerRecoveryTarget {

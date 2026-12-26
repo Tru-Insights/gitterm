@@ -36,11 +36,14 @@ pub(in crate::agentd) struct Feeds {
     serial: AtomicU64,
     git: wire::Git,
     registry: Mutex<Registry>,
+    progress: std::sync::RwLock<std::sync::Weak<super::super::task_host::progress::Inbox>>,
     pub(super) branches: super::branches::BranchFeeds,
     #[cfg(test)]
     pub collects: AtomicU64,
     #[cfg(test)]
     pub before_worktree_git: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub after_status_git: Mutex<Option<watch::Sender<Instant>>>,
 }
 
 #[derive(Default)]
@@ -211,11 +214,14 @@ impl Feeds {
             serial: AtomicU64::new(0),
             git: wire::Git::with_timeout(REPO_GIT_TIMEOUT),
             registry: Mutex::default(),
+            progress: std::sync::RwLock::default(),
             branches: super::branches::BranchFeeds::default(),
             #[cfg(test)]
             collects: AtomicU64::new(0),
             #[cfg(test)]
             before_worktree_git: Mutex::new(None),
+            #[cfg(test)]
+            after_status_git: Mutex::new(None),
         }
     }
 
@@ -286,8 +292,9 @@ impl Feeds {
             })
             .clone();
         registry.streams.insert(id.clone(), root);
-        {
+        let reused_snapshot = {
             let mut state = feed.state.lock().unwrap();
+            let reused_snapshot = state.viewers.is_empty() && state.snapshot.is_some();
             state.focused += usize::from(focused);
             state.worktrees += usize::from(fields.worktrees);
             if fields.worktrees
@@ -309,6 +316,11 @@ impl Feeds {
                     pending: Demand::default(),
                 },
             );
+            reused_snapshot
+        };
+        drop(registry);
+        if reused_snapshot {
+            self.progress_status_changed(&feed.root);
         }
         feed.wake.notify_one();
         let updates = feed.published.subscribe();
@@ -381,6 +393,36 @@ impl Feeds {
         snapshot
     }
 
+    pub(in crate::agentd) fn progress_counts(&self, root: &Path) -> Option<[usize; 3]> {
+        let registry = self.registry.lock().unwrap();
+        let state = registry.feeds.get(root)?.state.lock().unwrap();
+        let status = &state.snapshot.as_ref()?.status;
+        if state.viewers.is_empty() || !status.is_git_repo {
+            return None;
+        }
+        Some([
+            status.staged.len(),
+            status.unstaged.len(),
+            status.untracked.len(),
+        ])
+    }
+
+    pub(in crate::agentd) fn install_progress(
+        &self,
+        progress: &Arc<super::super::task_host::progress::Inbox>,
+    ) {
+        *self.progress.write().unwrap() = Arc::downgrade(progress);
+    }
+
+    fn progress_status_changed(&self, root: &Path) {
+        // Call outside the feed locks. The inbox reads current status so a
+        // publish racing an unsubscribe cannot bring retired counts back.
+        let progress = self.progress.read().unwrap().upgrade();
+        if let Some(progress) = progress {
+            progress.repo_status_changed(root);
+        }
+    }
+
     pub fn status_at(&self, root: &Path, revision: u64) -> Result<Arc<RepoStatus>, Status> {
         let registry = self.registry.lock().unwrap();
         let feed = registry.feeds.get(root).ok_or_else(|| wire::stale(0))?;
@@ -412,12 +454,19 @@ impl Drop for Subscription {
         registry.streams.remove(&self.id);
         let mut state = self.feed.state.lock().unwrap();
         state.pending.remove(&self.id);
-        if let Some(viewer) = state.viewers.remove(&self.id) {
+        let removed = state.viewers.remove(&self.id);
+        let last_viewer = removed.is_some() && state.viewers.is_empty();
+        if let Some(viewer) = removed {
             state.focused -= usize::from(viewer.focused);
             state.worktrees -= usize::from(viewer.fields.worktrees);
             if let Some(sweep) = state.sweep.as_ref().filter(|_| state.worktrees == 0) {
                 sweep.cancel();
             }
+        }
+        drop(state);
+        drop(registry);
+        if last_viewer {
+            self.registry.progress_status_changed(&self.feed.root);
         }
         self.feed.wake.notify_one();
     }
@@ -556,7 +605,10 @@ fn status_schedule(
 }
 
 async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
-    let mut reducer = GitStatusState::new(String::new(), true, Instant::now().into_std());
+    let now = Instant::now().into_std();
+    let mut reducer = GitStatusState::new(String::new(), true, now);
+    // Opening a checkout collects immediately even when the sidebar is closed.
+    reducer.reduce(StatusEvent::Wake, now);
     let mut worktrees_collected = None;
     let mut sweeps = JoinSet::new();
     loop {
@@ -599,6 +651,8 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
             let git = registry.git.clone();
             #[cfg(test)]
             registry.collects.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            let after_status_git = registry.after_status_git.lock().unwrap().clone();
             let was_non_repo = previous
                 .as_ref()
                 .is_some_and(|prev| !prev.status.is_git_repo);
@@ -611,6 +665,10 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
                     Ok(status) => status,
                     Err(error) => return Err((false, error)),
                 };
+                #[cfg(test)]
+                if let Some(finished) = after_status_git {
+                    finished.send_replace(Instant::now());
+                }
                 reducer.reduce(
                     StatusEvent::Completed(GitStatusSnapshot {
                         tab_id: 0,
@@ -654,6 +712,9 @@ async fn run(registry: Arc<Feeds>, feed: Arc<CheckoutFeed>) {
                             state.streams.remove(viewer);
                         }
                         feed.published.send_replace(u64::MAX);
+                        drop(feed_state);
+                        drop(state);
+                        registry.progress_status_changed(&feed.root);
                         break;
                     }
                     reducer = retry_reducer;
@@ -809,6 +870,10 @@ impl CheckoutFeed {
             });
         }
         self.published.send_replace(revision);
+        drop(state);
+        if status_revision == revision {
+            registry.progress_status_changed(&self.root);
+        }
     }
 }
 
@@ -830,6 +895,10 @@ mod tests {
     use gitterm_core::status::GitFileStatus;
 
     async fn fixture() -> (tempfile::TempDir, Arc<Feeds>, Subscription) {
+        fixture_with_focus(true).await
+    }
+
+    async fn fixture_with_focus(focused: bool) -> (tempfile::TempDir, Arc<Feeds>, Subscription) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         assert!(std::process::Command::new("git")
@@ -846,7 +915,7 @@ mod tests {
                 status: true,
                 worktrees: false,
             },
-            true,
+            focused,
             None,
         );
         tokio::time::timeout(
@@ -857,6 +926,72 @@ mod tests {
         .unwrap()
         .unwrap();
         (temp, feeds, sub)
+    }
+
+    #[tokio::test]
+    async fn task_progress_reads_existing_repo_status_without_git() {
+        use crate::agentd::task_host::progress::{tests, Inbox};
+        use gitterm_core::tasks::TaskStore;
+
+        let (_temp, feeds, sub) = fixture_with_focus(false).await;
+        let root = &sub.feed.root;
+        let tasks = tempfile::tempdir().unwrap();
+        let alias = tasks.path().join("checkout-alias");
+        std::os::unix::fs::symlink(root, &alias).unwrap();
+        let mut store = TaskStore::load(tasks.path().join("tasks.json")).unwrap();
+        let inbox = Arc::new(Inbox::new());
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| tests::register_repo_fixture(&inbox, &mut store, alias))
+                .join()
+                .unwrap();
+        });
+        tests::install_repo_feed(&inbox, &feeds);
+        let mut status = (*feeds.current(root).unwrap().status).clone();
+        status.untracked.push(GitFileStatus {
+            path: "fixture.txt".into(),
+            status: "??".into(),
+            is_staged: false,
+        });
+        let before = feeds.collects.load(Ordering::Relaxed);
+        tokio::time::pause();
+        sub.feed.publish(
+            &feeds,
+            Some(status),
+            None,
+            RepoCheckoutDelta {
+                status: Some(Default::default()),
+                worktrees: None,
+            },
+        );
+        assert_eq!(feeds.progress_counts(root), Some([0, 0, 1]));
+        assert_eq!(feeds.progress_counts(&root.join("other")), None);
+        let row = tests::repo_progress_row(&inbox).await;
+        assert_eq!((row.changed, row.staged), (Some(1), Some(0)));
+        let mut status = (*feeds.current(root).unwrap().status).clone();
+        status.staged.push(GitFileStatus {
+            path: "staged-fixture.txt".into(),
+            status: "A".into(),
+            is_staged: true,
+        });
+        sub.feed.publish(
+            &feeds,
+            Some(status),
+            None,
+            RepoCheckoutDelta {
+                status: Some(Default::default()),
+                worktrees: None,
+            },
+        );
+        let row = tests::repo_progress_row(&inbox).await;
+        assert_eq!((row.changed, row.staged), (Some(1), Some(1)));
+
+        let root = root.clone();
+        drop(sub);
+        assert!(feeds.progress_counts(&root).is_none());
+        let row = tests::repo_progress_row(&inbox).await;
+        assert_eq!((row.changed, row.staged), (None, None));
+        assert_eq!(feeds.collects.load(Ordering::Relaxed), before);
     }
 
     #[tokio::test]

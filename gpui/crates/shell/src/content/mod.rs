@@ -284,6 +284,6 @@ impl Document {
 }
 
 #[cfg(test)]
-mod interactions;
+mod interactions_tests;
 #[cfg(test)]
 mod tests;

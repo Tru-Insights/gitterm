@@ -75,6 +75,20 @@ impl Snapshot {
         self.document.get("workspaces")?.as_array()?.get(position)
     }
 
+    pub(super) fn task_tab_sessions(&self, workspace: &str) -> impl Iterator<Item = (&str, &str)> {
+        self.workspace_row(workspace)
+            .filter(|row| projection::visible(row))
+            .and_then(|row| row["tabs"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|tab| {
+                Some((
+                    tab["session_uid"].as_str()?,
+                    tab["task_session_id"].as_str()?,
+                ))
+            })
+    }
+
     pub(crate) fn index_workspace_rows(&mut self) {
         let mut positions = BTreeMap::new();
         if let Some(rows) = self.document.get("workspaces").and_then(Value::as_array) {
@@ -809,6 +823,9 @@ enum Command {
 #[cfg(target_os = "macos")]
 type WorkHost = Arc<std::sync::RwLock<std::sync::Weak<super::stage4::host::Stage4Host>>>;
 
+#[cfg(target_os = "macos")]
+type TaskProgress = Arc<std::sync::OnceLock<std::sync::Weak<super::task_host::progress::Inbox>>>;
+
 #[derive(Clone)]
 pub struct CatalogWriter {
     queue: mpsc::Sender<Command>,
@@ -816,6 +833,8 @@ pub struct CatalogWriter {
     published: watch::Receiver<Result<Arc<Snapshot>>>,
     #[cfg(target_os = "macos")]
     work_host: WorkHost,
+    #[cfg(target_os = "macos")]
+    task_progress: TaskProgress,
 }
 
 impl CatalogWriter {
@@ -829,6 +848,10 @@ impl CatalogWriter {
         let work_host = WorkHost::default();
         #[cfg(target_os = "macos")]
         let work_writer = work_host.clone();
+        #[cfg(target_os = "macos")]
+        let task_progress = TaskProgress::default();
+        #[cfg(target_os = "macos")]
+        let progress_writer = task_progress.clone();
         std::thread::Builder::new()
             .name("workspace-catalog".into())
             .spawn(move || {
@@ -840,6 +863,7 @@ impl CatalogWriter {
                         #[cfg(target_os = "macos")]
                         let state = WriterState {
                             work_host: work_writer,
+                            task_progress: progress_writer,
                             ..state
                         };
                         if started.send(Ok(())).is_ok() {
@@ -859,12 +883,23 @@ impl CatalogWriter {
             published,
             #[cfg(target_os = "macos")]
             work_host,
+            #[cfg(target_os = "macos")]
+            task_progress,
         })
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn install_work_host(&self, host: &Arc<super::stage4::host::Stage4Host>) {
         *self.work_host.write().expect("Work host slot") = Arc::downgrade(host);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_task_progress(&self, inbox: &Arc<super::task_host::progress::Inbox>) {
+        assert!(
+            self.task_progress.set(Arc::downgrade(inbox)).is_ok(),
+            "catalog task progress already installed"
+        );
+        inbox.catalog_changed(|| self.snapshot().ok(), None);
     }
 
     /// Subscribe before fetching the snapshot, ignore already observed
@@ -1072,6 +1107,8 @@ struct WriterState {
     #[cfg(target_os = "macos")]
     work_host: WorkHost,
     #[cfg(target_os = "macos")]
+    task_progress: TaskProgress,
+    #[cfg(target_os = "macos")]
     pending_work_parks: Vec<PathBuf>,
 }
 
@@ -1090,6 +1127,8 @@ impl WriterState {
             recover_activation: false,
             #[cfg(target_os = "macos")]
             work_host: WorkHost::default(),
+            #[cfg(target_os = "macos")]
+            task_progress: TaskProgress::default(),
             #[cfg(target_os = "macos")]
             pending_work_parks: Vec::new(),
         };
@@ -1200,6 +1239,10 @@ impl WriterState {
                 })
                 .map_err(Clone::clone),
         );
+        #[cfg(target_os = "macos")]
+        if let Some(progress) = self.task_progress.get().and_then(std::sync::Weak::upgrade) {
+            progress.catalog_changed(|| self.published.borrow().as_ref().ok().cloned(), delta);
+        }
     }
 
     fn finish_pending(

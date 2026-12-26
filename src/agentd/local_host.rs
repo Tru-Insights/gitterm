@@ -238,6 +238,7 @@ pub struct LocalHost {
     closed: Mutex<HashMap<String, u64>>,
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
     task_owner: std::sync::RwLock<Weak<super::task_host::AgentTaskHost>>,
+    task_progress: Arc<super::task_host::progress::Inbox>,
     #[cfg(target_os = "macos")]
     pane_receipts: tokio::sync::Notify,
     pr_recipients: tokio::sync::watch::Sender<u64>,
@@ -420,6 +421,7 @@ impl LocalHost {
             acp_test_probe: None,
             workspace_root,
             task_owner: Default::default(),
+            task_progress: Default::default(),
             delivery_path,
             closed_path,
             closed: Mutex::new(closed),
@@ -496,6 +498,42 @@ impl LocalHost {
 
     pub(super) fn install_task_owner(&self, owner: &Arc<super::task_host::AgentTaskHost>) {
         *self.task_owner.write().unwrap() = Arc::downgrade(owner);
+    }
+
+    pub(super) fn task_progress(&self) -> &Arc<super::task_host::progress::Inbox> {
+        &self.task_progress
+    }
+
+    // Only a local-owner admission can bind a registered chat to a task session.
+    fn admit_task_progress(&self, record: &Record) {
+        if record.phone_start.is_none()
+            && !record.tools_rejected
+            && record.acp.as_ref().is_none_or(|acp| !acp.is_closed())
+        {
+            #[cfg(target_os = "macos")]
+            let workspace = match &record.acp {
+                Some(acp) => acp.attention_workspace(),
+                None => record.start.workspace_uid.as_deref(),
+            };
+            self.task_progress.admit_chat(
+                &record.chat_id,
+                &record.start.session_uid,
+                #[cfg(target_os = "macos")]
+                workspace,
+                #[cfg(target_os = "macos")]
+                self.workspace_catalog(),
+            );
+        }
+    }
+
+    fn observe_task_progress(&self, chat_id: &str, event: &HarnessEvent) {
+        if let Some(owner) = self.task_owner.read().unwrap().upgrade() {
+            owner.observe_chat_progress(chat_id, event);
+        }
+    }
+
+    fn discard_task_progress(&self, chat_id: &str) {
+        self.task_progress.discard_chat(chat_id);
     }
 
     pub(super) fn snapshot_facts_dir(
@@ -980,9 +1018,13 @@ impl LocalHost {
                 if let (Some(chat), Some(snapshots)) = (chats.get(&id), snapshots) {
                     chat.set_snapshots(snapshots);
                 }
-                return chats
+                let attachment = chats
                     .open_reserved(&id, after, true, launch)
-                    .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"));
+                    .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))?;
+                if local {
+                    self.admit_registered_task_chat(&id);
+                }
+                return Ok(attachment);
             }
 
             if records.values().any(|record| {
@@ -1075,11 +1117,17 @@ impl LocalHost {
             self.write_records(&records).map_err(Status::internal)?;
             return Err(Status::already_exists(error));
         }
+        if let Some(previous) = &previous {
+            self.task_progress.forget_chat(&previous.chat_id);
+        }
         // A replacement gets a new stream id so an in-flight attach authorized for
         // the old workspace cannot use its old chat id to reach this registration.
         let attachment = chats
             .open_reserved(&id, after, false, false)
             .ok_or_else(|| Status::unavailable("Claude chat exited while attaching"))?;
+        if local {
+            self.admit_task_progress(&records[&id]);
+        }
         drop(records);
         drop(link);
         if launch {
@@ -1120,6 +1168,26 @@ impl LocalHost {
         Ok(())
     }
 
+    pub(super) fn admit_registered_task_chat(&self, chat_id: &str) {
+        if let Some(record) = self.records.lock().unwrap().get(chat_id) {
+            if self
+                .chats
+                .upgrade()
+                .and_then(|chats| chats.get(chat_id))
+                .is_some_and(|chat| chat.info().is_some())
+            {
+                self.admit_task_progress(record);
+            }
+        }
+    }
+
+    fn task_progress_chat_ready(&self, chat_id: &str) -> bool {
+        self.chats
+            .upgrade()
+            .and_then(|chats| chats.get(chat_id))
+            .is_some_and(|chat| chat.has_reported_ready())
+    }
+
     pub(super) fn durable_start(&self, chat_id: &str) -> Option<RemoteClaudeChatStart> {
         self.records
             .lock()
@@ -1148,6 +1216,9 @@ impl LocalHost {
             self.workspace_catalog.set(writer).is_ok(),
             "catalog already installed"
         );
+        self.workspace_catalog()
+            .unwrap()
+            .install_task_progress(&self.task_progress);
     }
 
     #[cfg(test)]
@@ -1600,6 +1671,9 @@ impl LocalHost {
         } else {
             None
         };
+        if local && wake.is_none() && write_error.is_none() {
+            self.admit_task_progress(&records[&chat_id]);
+        }
         drop(records);
         drop(link);
         if let Some(error) = write_error {
@@ -1852,6 +1926,7 @@ impl LocalHost {
             // the next agent start launches the chat with tools again.
             record.start.gitterm_tools = false;
             record.tools_rejected = true;
+            self.discard_task_progress(&id);
         }
         drop(records);
         if without_tools {
@@ -2285,6 +2360,7 @@ impl ChatEventWatcher for LocalHost {
     }
 
     fn observe(&self, chat_id: &str, event: &HarnessEvent) {
+        self.observe_task_progress(chat_id, event);
         #[cfg(target_os = "macos")]
         self.observe_attention(chat_id, event);
         if !matches!(
@@ -2373,6 +2449,9 @@ impl ChatEventWatcher for LocalHost {
         let discard = exited
             && record.phone_start.is_none()
             && (!persistable || (!record.is_confirmed() && !record.recovery_required));
+        if exited && (discard || !self.task_progress_chat_ready(chat_id)) {
+            self.task_progress.forget_chat(chat_id);
+        }
         let removed = if discard { rows.remove(chat_id) } else { None };
         let write_error = if (persistable || phone_start) && (changed || removed.is_some()) {
             self.write_records(&rows).err()
@@ -2458,6 +2537,7 @@ impl ChatEventWatcher for LocalHost {
             rows.insert(chat_id.into(), record);
             return Err(error);
         }
+        self.discard_task_progress(chat_id);
         drop(rows);
         self.emit(task_host_event::Message::ChatClosed(
             super::protocol::v6::ChatClosed {
@@ -2484,6 +2564,7 @@ impl ChatEventWatcher for LocalHost {
             rows.insert(chat_id.into(), record);
             return Err(error);
         }
+        self.task_progress.forget_chat(chat_id);
         drop(rows);
         self.unregistered(record.start.session_uid);
         Ok(())
@@ -4760,6 +4841,556 @@ mod tests {
                 Some(task_host_event::Message::ChatRegistered(_))
             ))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn live_chat_events_update_task_progress_over_watch_tasks() {
+        use crate::agentd::{
+            protocol::v6::{SubsystemStatus, WatchTasksRequest},
+            sessions::SessionManager,
+            task_host::{progress::tests::fixture, AgentTaskHost},
+        };
+        use gitterm_core::{
+            chat::types::{ItemKind, RuntimeRequestKind, TurnStatus},
+            tasks::TaskStore,
+        };
+        use tokio_stream::StreamExt;
+
+        let desktop = tempfile::tempdir().unwrap();
+        let lease = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(Spawned::default()));
+        let chats = registry(&state);
+        let local = LocalHost::new(&chats, lease.path(), "fixture".into()).unwrap();
+        let task_id = "fixture-chat-task";
+        let chat_start = start(desktop.path());
+        let path = lease.path().join("tasks.json");
+        let mut store = TaskStore::load(&path).unwrap();
+        fixture(&mut store, task_id, &chat_start.session_uid);
+        let mut remote_start = chat_start.clone();
+        remote_start.session_uid = "10000000-0000-4000-8000-000000000002".into();
+        fixture(&mut store, "fixture-remote-task", &remote_start.session_uid);
+        drop(store);
+        let owner = AgentTaskHost::start(
+            desktop.path(),
+            lease.path(),
+            Arc::new(SessionManager::default()),
+            &local,
+        )
+        .unwrap();
+        chats.add_watcher(local.clone());
+        // The RPC passes false for a remote principal, even for a validated tools start.
+        let remote = local.start(remote_start, None, false).unwrap();
+        let attachment = local.start(chat_start, None, true).unwrap();
+        let (_phone, phone) = tokio::sync::watch::channel(SubsystemStatus::default());
+        let options = WatchTasksRequest {
+            pr_deltas: true,
+            progress: true,
+        };
+        let mut watch = owner.watch(options, phone.clone(), None);
+        let initial = watch.next().await.unwrap().unwrap();
+        assert!(initial.task_progress.unwrap().rows.is_empty());
+        let bytes = std::fs::read(&path).unwrap();
+        remote
+            .chat
+            .ingest(&HarnessEvent::TextDelta("Remote text".into()));
+        remote
+            .chat
+            .ingest(&HarnessEvent::ThinkingDelta("Remote thinking".into()));
+
+        let events = [
+            (
+                HarnessEvent::ThinkingDelta("Thinking text".into()),
+                Some("Thinking"),
+                None,
+            ),
+            (
+                HarnessEvent::ItemStarted {
+                    id: "tool-1".into(),
+                    kind: ItemKind::ToolCall {
+                        name: "Bash".into(),
+                        input: json!({}),
+                    },
+                },
+                Some("Running Bash"),
+                None,
+            ),
+            (
+                HarnessEvent::TextDelta("\n  Latest".into()),
+                Some("Responding"),
+                Some("Latest"),
+            ),
+            (
+                HarnessEvent::TextDelta(" line  \n ignored".into()),
+                Some("Responding"),
+                Some("Latest line"),
+            ),
+            (
+                HarnessEvent::RuntimeRequest {
+                    request_id: "request-1".into(),
+                    tool_use_id: "tool-1".into(),
+                    kind: RuntimeRequestKind::Question {
+                        questions: json!([]),
+                    },
+                },
+                Some("Waiting for approval"),
+                Some("Latest line"),
+            ),
+            (
+                HarnessEvent::RuntimeRequestResolved {
+                    request_id: "request-1".into(),
+                },
+                None,
+                Some("Latest line"),
+            ),
+            (
+                HarnessEvent::TurnStarted {
+                    session_id: None,
+                    model: None,
+                },
+                None,
+                Some("Latest line"),
+            ),
+            (
+                HarnessEvent::TextDelta("New reply".into()),
+                Some("Responding"),
+                Some("New reply"),
+            ),
+            (
+                HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Completed,
+                    usage: json!({}),
+                    cost_usd: None,
+                    rate_limit: None,
+                },
+                None,
+                Some("New reply"),
+            ),
+        ];
+        for (input, phase, line) in events {
+            match input {
+                HarnessEvent::TextDelta(_) => {
+                    std::thread::scope(|scope| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let records = local.records.lock().unwrap();
+                        let chat = &attachment.chat;
+                        scope.spawn(move || {
+                            chat.ingest(&input);
+                            let _ = tx.send(());
+                        });
+                        let read = rx.recv_timeout(Duration::from_secs(2));
+                        drop(records);
+                        read.expect("task text delta waited for the registry lock");
+                    });
+                }
+                HarnessEvent::TurnStarted { .. } => {
+                    attachment.chat.ingest(&input);
+                    // Resetting message assembly doesn't change the visible row.
+                    continue;
+                }
+                _ => event(&state, input),
+            }
+            let row = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let batch = watch.next().await.unwrap().unwrap();
+                    if let Some(progress) = batch.task_progress {
+                        assert_eq!(batch.revision, 0);
+                        assert_eq!(batch.store_revision, 0);
+                        assert!(batch.store_path.is_empty() && batch.workers.is_empty());
+                        assert_eq!(
+                            progress.rows.len(),
+                            1,
+                            "remote chat must not publish task progress"
+                        );
+                        break progress.rows.into_iter().next().unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(row.task_id, task_id);
+            assert_eq!(row.phase.as_deref(), phase);
+            assert_eq!(row.line.as_deref(), line);
+            assert!(row
+                .last_activity_at
+                .as_ref()
+                .unwrap()
+                .ends_with(":00+00:00"));
+        }
+        assert_eq!(bytes, std::fs::read(&path).unwrap());
+        let mut reconnected = owner.watch(options, phone, None);
+        let replay = reconnected
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .task_progress
+            .unwrap();
+        assert!(replay.replace);
+        assert_eq!(replay.rows.len(), 1);
+        assert_eq!(replay.rows[0].phase, None);
+        assert_eq!(replay.rows[0].line.as_deref(), Some("New reply"));
+        owner.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    struct ProgressFixture {
+        desktop: tempfile::TempDir,
+        lease: tempfile::TempDir,
+        chats: Arc<ClaudeChatRegistry>,
+        local: Arc<LocalHost>,
+    }
+
+    #[cfg(unix)]
+    impl ProgressFixture {
+        fn new() -> Self {
+            let desktop = tempfile::tempdir().unwrap();
+            let lease = tempfile::tempdir().unwrap();
+            let chats = registry(&Arc::new(Mutex::new(Spawned::default())));
+            let local = LocalHost::new(&chats, lease.path(), "fixture".into()).unwrap();
+            chats.add_watcher(local.clone());
+            Self {
+                desktop,
+                lease,
+                chats,
+                local,
+            }
+        }
+
+        fn start_owner(&self) -> Arc<crate::agentd::task_host::AgentTaskHost> {
+            crate::agentd::task_host::AgentTaskHost::start(
+                self.desktop.path(),
+                self.lease.path(),
+                Arc::new(crate::agentd::sessions::SessionManager::default()),
+                &self.local,
+            )
+            .unwrap()
+        }
+
+        fn start_chat(&self, uid: &str) -> ChatAttachment {
+            let mut request = start(self.desktop.path());
+            request.session_uid = uid.into();
+            self.local.start(request, None, true).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    async fn task_progress_stream(
+        owner: &crate::agentd::task_host::AgentTaskHost,
+    ) -> tokio_stream::wrappers::ReceiverStream<
+        Result<crate::agentd::protocol::v6::WatchTasksEvent, Status>,
+    > {
+        use crate::agentd::protocol::v6::{SubsystemStatus, WatchTasksRequest};
+        use tokio_stream::StreamExt;
+        let (_, phone) = tokio::sync::watch::channel(SubsystemStatus::default());
+        let mut watch = owner.watch(
+            WatchTasksRequest {
+                pr_deltas: true,
+                progress: true,
+            },
+            phone,
+            None,
+        );
+        let initial = watch.next().await.unwrap().unwrap().task_progress.unwrap();
+        assert!(initial.replace && initial.rows.is_empty());
+        watch
+    }
+
+    #[cfg(unix)]
+    async fn next_task_progress(
+        watch: &mut (impl tokio_stream::Stream<
+            Item = Result<crate::agentd::protocol::v6::WatchTasksEvent, Status>,
+        > + Unpin),
+    ) -> crate::agentd::protocol::v6::TaskProgressUpdate {
+        use tokio_stream::StreamExt;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(update) = watch.next().await.unwrap().unwrap().task_progress {
+                    return update;
+                }
+            }
+        })
+        .await
+        .expect("task progress event")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn task_progress_binds_early_chat_and_rebinds_it_on_a_new_attempt() {
+        use crate::agentd::task_host::progress::tests::fixture;
+        use gitterm_core::tasks::TaskLifecycle;
+
+        let f = ProgressFixture::new();
+        let owner = f.start_owner();
+        let mut watch = task_progress_stream(&owner).await;
+        let task = "fixture-task";
+        let uid = "fixture-session";
+        let chat = f.start_chat(uid);
+        let first_attempt = owner
+            .update_test_task_store(|store| {
+                fixture(store, task, uid);
+                store.get(task).unwrap().active_attempt_id.clone().unwrap()
+            })
+            .await;
+        chat.chat
+            .ingest(&HarnessEvent::TextDelta("First attempt".into()));
+        let update = next_task_progress(&mut watch).await;
+        assert_eq!(update.rows.len(), 1);
+        assert_eq!(update.rows[0].task_id, task);
+        assert_eq!(update.rows[0].line.as_deref(), Some("First attempt"));
+
+        owner
+            .update_test_task_store(|store| {
+                store
+                    .record_lifecycle_signal(
+                        task,
+                        TaskLifecycle::Stopped,
+                        None,
+                        "2026-01-02T00:00:00Z",
+                    )
+                    .unwrap();
+            })
+            .await;
+        let update = next_task_progress(&mut watch).await;
+        assert_eq!(update.removed_task_ids, [task]);
+        assert!(f.chats.get(&chat.opened.chat_id).is_some());
+        let new_attempt = owner
+            .update_test_task_store(|store| {
+                store
+                    .record_lifecycle_signal(
+                        task,
+                        TaskLifecycle::Running,
+                        None,
+                        "2026-01-03T00:00:00Z",
+                    )
+                    .unwrap();
+                store.get(task).unwrap().active_attempt_id.clone().unwrap()
+            })
+            .await;
+        assert_ne!(new_attempt, first_attempt);
+        chat.chat
+            .ingest(&HarnessEvent::TextDelta("Second attempt".into()));
+        let update = next_task_progress(&mut watch).await;
+        assert_eq!(update.rows.len(), 1);
+        assert_eq!(update.rows[0].task_id, task);
+        assert_eq!(update.rows[0].line.as_deref(), Some("Second attempt"));
+        owner.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn task_progress_binds_when_the_host_starts_after_the_chat() {
+        use crate::agentd::task_host::progress::tests::fixture;
+        use gitterm_core::tasks::TaskStore;
+
+        let f = ProgressFixture::new();
+        let task = "fixture-late-host-task";
+        let uid = "fixture-late-host-session";
+        let mut store = TaskStore::load(f.lease.path().join("tasks.json")).unwrap();
+        fixture(&mut store, task, uid);
+        drop(store);
+        let chat = f.start_chat(uid);
+        let owner = f.start_owner();
+        let mut watch = task_progress_stream(&owner).await;
+        chat.chat
+            .ingest(&HarnessEvent::TextDelta("Host is ready".into()));
+        let update = next_task_progress(&mut watch).await;
+        assert_eq!(update.rows.len(), 1);
+        assert_eq!(update.rows[0].task_id, task);
+        assert_eq!(update.rows[0].line.as_deref(), Some("Host is ready"));
+        owner.shutdown().await.unwrap();
+        drop(owner);
+
+        let restarted = f.start_owner();
+        let mut watch = task_progress_stream(&restarted).await;
+        chat.chat
+            .ingest(&HarnessEvent::TextDelta("Host restarted".into()));
+        let update = next_task_progress(&mut watch).await;
+        assert_eq!(update.rows.len(), 1);
+        assert_eq!(update.rows[0].task_id, task);
+        assert_eq!(update.rows[0].line.as_deref(), Some("Host restarted"));
+        restarted.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn task_progress_forgets_chats_closed_rejected_or_failed_before_registration() {
+        use crate::agentd::task_host::progress::tests::fixture;
+        use gitterm_core::chat::types::HarnessCommand;
+
+        let f = ProgressFixture::new();
+        let owner = f.start_owner();
+        let mut watch = task_progress_stream(&owner).await;
+        let closed = f.start_chat("fixture-closed");
+        let rejected = f.start_chat("fixture-rejected");
+        let failed = f.start_chat("fixture-failed");
+        let open = f.start_chat("fixture-open");
+        for chat in [&closed, &rejected, &failed, &open] {
+            assert!(f
+                .local
+                .task_progress
+                .test_chat_is_admitted(&chat.opened.chat_id));
+        }
+        closed.chat.send(HarnessCommand::CloseTab).unwrap();
+        f.local
+            .reject("fixture-rejected", "fixture rejection")
+            .unwrap();
+        failed
+            .chat
+            .ingest(&HarnessEvent::ProcessExited { code: Some(1) });
+        for chat in [&closed, &rejected, &failed] {
+            assert!(!f
+                .local
+                .task_progress
+                .test_chat_is_admitted(&chat.opened.chat_id));
+        }
+        owner
+            .update_test_task_store(|store| {
+                for uid in [
+                    "fixture-closed",
+                    "fixture-rejected",
+                    "fixture-failed",
+                    "fixture-open",
+                ] {
+                    fixture(store, uid, uid);
+                }
+            })
+            .await;
+        for chat in [&closed, &rejected, &failed, &open] {
+            chat.chat
+                .ingest(&HarnessEvent::TextDelta("Late text".into()));
+        }
+        let update = next_task_progress(&mut watch).await;
+        assert_eq!(update.rows.len(), 1);
+        assert_eq!(update.rows[0].task_id, "fixture-open");
+        owner.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn task_progress_binds_catalog_adoptions_and_excludes_remote_starts() {
+        use crate::agentd::task_host::progress::tests::fixture;
+        use gitterm_core::remote::catalog::{DesktopTab, Mutation};
+
+        const WORKSPACE: &str = "10000000-0000-4000-8000-000000000011";
+        const REMOTE_CHAT: &str = "10000000-0000-4000-8000-000000000031";
+        const REMOTE_SESSION: &str = "10000000-0000-4000-8000-000000000032";
+        let f = ProgressFixture::new();
+        let cwd = f.desktop.path().canonicalize().unwrap();
+        let saved_tabs = [
+            (
+                "10000000-0000-4000-8000-000000000021",
+                "fixture-adopted-chat",
+                Some("fixture-adopted-task"),
+            ),
+            (
+                "10000000-0000-4000-8000-000000000022",
+                "fixture-open-chat",
+                None,
+            ),
+            (
+                "10000000-0000-4000-8000-000000000023",
+                REMOTE_CHAT,
+                Some("fixture-remote-task"),
+            ),
+        ]
+        .map(|(catalog_tab_id, uid, task)| DesktopTab {
+            catalog_tab_id: catalog_tab_id.into(),
+            dir: cwd.to_str().unwrap().into(),
+            repo_dir: None,
+            tab_kind: Some("agent".into()),
+            session_uid: Some(uid.into()),
+            chat_session_id: None,
+            task_id: task.map(str::to_owned),
+            task_session_id: if uid == REMOTE_CHAT {
+                Some(REMOTE_SESSION.into())
+            } else {
+                task.map(str::to_owned)
+            },
+            terminal_session: None,
+        });
+        let document = json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "workspace_uid": WORKSPACE, "name": "fixture", "abbrev": "fx",
+                "dir": cwd, "color": "Blue", "tabs": saved_tabs
+            }]
+        });
+        std::fs::write(
+            f.desktop.path().join("workspaces.json"),
+            document.to_string(),
+        )
+        .unwrap();
+        f.local
+            .install_catalog_fixture(f.desktop.path(), f.lease.path());
+        let owner = f.start_owner();
+        owner
+            .update_test_task_store(|store| {
+                for (task, session) in [
+                    ("fixture-adopted-task", "fixture-adopted-task"),
+                    ("fixture-open-task", "fixture-open-task"),
+                    ("fixture-remote-task", REMOTE_SESSION),
+                ] {
+                    fixture(store, task, session);
+                }
+            })
+            .await;
+        let mut watch = task_progress_stream(&owner).await;
+        let open = |uid: &str, local: bool| {
+            let mut request = start(&cwd);
+            request.workspace_uid = Some(WORKSPACE.into());
+            request.session_uid = uid.into();
+            f.local
+                .open_durable(request, None, None, true, f.desktop.path(), local)
+                .unwrap()
+        };
+        let adopted = open("fixture-adopted-chat", true);
+        let late = open("fixture-open-chat", true);
+        let remote_alias = open(REMOTE_CHAT, false);
+        let remote_session = open(REMOTE_SESSION, false);
+        for remote in [&remote_alias, &remote_session] {
+            remote
+                .chat
+                .ingest(&HarnessEvent::TextDelta("Remote text".into()));
+        }
+        late.chat
+            .ingest(&HarnessEvent::TextDelta("Before adoption".into()));
+        adopted
+            .chat
+            .ingest(&HarnessEvent::TextDelta("Saved adoption".into()));
+        let update = next_task_progress(&mut watch).await;
+        assert_eq!(update.rows.len(), 1);
+        assert_eq!(update.rows[0].task_id, "fixture-adopted-task");
+        assert_eq!(update.rows[0].line.as_deref(), Some("Saved adoption"));
+
+        let mut tab = saved_tabs[1].clone();
+        tab.task_id = Some("fixture-open-task".into());
+        tab.task_session_id = Some("fixture-open-task".into());
+        let writer = f.local.workspace_catalog().unwrap();
+        let before = writer.snapshot().unwrap();
+        writer
+            .mutate(
+                Some(before.catalog_id.clone()),
+                "local-owner".into(),
+                "adopt-fixture-chat".into(),
+                before.revision,
+                Mutation::EditDesktopTabs {
+                    workspace_uid: WORKSPACE.into(),
+                    upsert: vec![tab],
+                    remove: vec![],
+                    order: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(f.chats.get(&late.opened.chat_id).is_some());
+        late.chat
+            .ingest(&HarnessEvent::TextDelta("Adopted while open".into()));
+        let update = next_task_progress(&mut watch).await;
+        assert_eq!(update.rows.len(), 1);
+        assert_eq!(update.rows[0].task_id, "fixture-open-task");
+        assert_eq!(update.rows[0].line.as_deref(), Some("Adopted while open"));
+        owner.shutdown().await.unwrap();
     }
 
     #[tokio::test]

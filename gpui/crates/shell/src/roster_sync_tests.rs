@@ -818,7 +818,7 @@ fn catalog_change_during_a_facts_read_invalidates_the_sidebars_once(cx: &mut Tes
             owner.set_iced_workspaces_for_test(workspaces, 0);
         });
         for _ in 0..5 {
-            shell.refresh_saved_facts_if_catalog_changed(cx);
+            shell.refresh_saved_facts_if_catalog_changed(true, cx);
         }
         assert_eq!(
             generations(shell, cx),

@@ -1418,7 +1418,7 @@ impl HandoffStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CleanupRisk {
     ActiveProcess,
     WorktreeMissing,
@@ -1428,7 +1428,7 @@ pub enum CleanupRisk {
     ExistingPullRequest { url: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanupInspection {
     pub path_exists: bool,
     pub registered: bool,

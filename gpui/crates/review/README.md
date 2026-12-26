@@ -27,25 +27,12 @@ selection across reorder, clearing viewed/expanded state for any entry whose
 exact patch changes. Removing an entry drops its state. There is no persistence
 or patch hashing; repo-backed replacement uses the complete collected patch too.
 
-## Local repository source
+## Live repository source
 
-`gitterm-gpui --review-repo /absolute/path/to/repo` opens a standalone repo-backed
-review. A host-owned Tokio executor runs status and per-file diff jobs through
-`gitterm-core` with `spawn_blocking`; there is no new polling clock. Untracked
-directory status entries expand into individual files. Staged and unstaged
-patches stay separate. Collection errors are displayed with the operation/path.
-This route reads the repo once; the shell file-click hook is a later change.
-Status retains the Iced collector's characterized unusual-filename limitations.
-
-The legacy Iced line-preview collector moved verbatim into `git_diff` and is
-re-exported by `agentd::git`. The full-patch API additionally retains rename and
-binary headers, whitespace, and content past the initial large-file display
-limits. `DiffRuntime::collect_diff` accepts an owner and `DiffRequest` and returns
-a correlation `JobId`; its receiver emits one completed/cancelled outcome.
-It shares status jobs' cancellation, removed-owner discard, and explicit teardown.
-
-Both lockfiles only gain edges to already-resolved packages: core's test-only
-`tempfile`, and review's `tokio` plus test-only `tempfile`. No package versions change.
+`gitterm-gpui --live --review-repo /absolute/path/to/repo` opens a standalone
+review for a checkout admitted by the local agent's workspace catalog. The
+viewer obtains one status revision and its patches from the agent's Repo
+service. Staged and unstaged patches stay separate.
 
 ## Aggregate branch review (Stage 4 PR 5)
 
@@ -56,15 +43,14 @@ also returns to that preview. No shell registration changes are required.
 
 The native toolbar offers **Uncommitted**, **Against base**, **Commits**, a
 **Base** branch picker, and **Refresh**. The initial base uses core's shared
-tracked/integration candidates and nearest-base policy. The picker lists local
-and remote branches. Source buttons emit `SelectBase`; a new branch reference
+tracked/integration candidates and nearest-base policy. The picker lists local branches and their advertised upstreams. Source buttons emit `SelectBase`; a new branch reference
 emits `Open` with the updated target because core's `SelectBase` only switches
 diff source. Commits opens through `IpcRequest(ShowCommits)`. Clicking one commit
 emits `SelectCommit` with `pending: true`; clicking another completes the range.
 Core validates and normalizes the endpoints. Refresh emits `Collect`.
 
 `AggregateModel` owns one core `State`; its projection borrows the accepted
-diff, commit metadata and marks. Collect effects use the bounded core collector
+diff, commit metadata and marks. Collect effects use the agent's bounded aggregate review RPC
 and return `CollectFinished` with the original stamp. The view never checks
 completion freshness. It renders collected hunk lines in a virtual list with
 old/new line numbers, additions/deletions, rename/binary/metadata notices, and

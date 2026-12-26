@@ -93,6 +93,10 @@ impl Chrome {
     }
     /// Only these three views read the attention phase. Navigation shares the
     /// bar input, so discard it even if the bar has not painted yet.
+    pub(super) fn redraw_strip(&self, cx: &mut App) {
+        self.strip.update(cx, |_, cx| cx.notify());
+    }
+
     pub(super) fn invalidate_pulse(&self, cx: &mut App) {
         self.attention.borrow_mut().take();
         self.bar_input.borrow_mut().take();

@@ -1,10 +1,9 @@
 //! Captured Iced workspace-source identity. All methods run on a worker.
 use super::{PreviewSourceHost, RemoteClient};
-use gitterm_core::{
-    remote::{config::RemoteAgentConfig, source::WorkspaceSource},
-    status::GitStatusSnapshot,
-};
-use std::{path::PathBuf, sync::Arc};
+use gitterm_core::remote::{config::RemoteAgentConfig, source::WorkspaceSource};
+use std::sync::Arc;
+#[cfg(test)]
+use {gitterm_core::status::GitStatusSnapshot, std::path::PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Spec {
@@ -29,6 +28,7 @@ pub(crate) struct RemoteSource {
     pub spec: Spec,
     pub client: Arc<dyn RemoteClient>,
 }
+#[cfg(test)]
 impl RemoteSource {
     pub fn status(&self, owner: usize) -> GitStatusSnapshot {
         gitterm_core::remote::source::source_git_status_snapshot(
@@ -37,6 +37,7 @@ impl RemoteSource {
             self.client.source_status(&self.spec),
         )
     }
+    #[cfg(test)]
     pub fn review(
         &self,
         owner: usize,
@@ -72,6 +73,7 @@ impl RemoteSource {
 
 // The agent returns Iced's line preview, not a unified file envelope. Supply
 // only the envelope required by GPUI's existing diff renderer.
+#[cfg(test)]
 fn remote_patch(path: &str, lines: &[gitterm_core::git_diff::FileDiffLine]) -> String {
     use gitterm_core::{git_diff::DiffLineKind, review::patch::quote_git_path};
     let old = quote_git_path("a/", path);

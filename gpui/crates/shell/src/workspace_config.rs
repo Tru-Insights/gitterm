@@ -995,6 +995,25 @@ impl IcedCatalog {
             .get(&session)
             .copied()
     }
+    pub(crate) fn tab_checkout_name(
+        &self,
+        workspace: WorkspaceId,
+        session: SessionId,
+    ) -> Option<&str> {
+        let saved = self.get(workspace)?;
+        let tab = saved.tabs.get(self.tab_index(workspace, session)?)?;
+        let checkout = Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir));
+        let home = Path::new(&saved.dir);
+        let repo = saved
+            .repos
+            .iter()
+            .map(Path::new)
+            .filter(|repo| checkout.starts_with(repo) && (tab.repo_dir.is_none() || *repo != home))
+            .max_by_key(|repo| repo.components().count())
+            .or_else(|| (tab.repo_dir.is_none() && checkout.starts_with(home)).then_some(home))
+            .unwrap_or(checkout);
+        repo.file_name()?.to_str()
+    }
     pub(crate) fn transfer_tab(
         &mut self,
         workspace: WorkspaceId,
@@ -3844,7 +3863,6 @@ mod folder_parity_tests {
 }
 
 pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], cx: &mut gpui::App) {
-    crate::task_host::chat_index_loaded(index, cx);
     let Some(desktop) = cx.try_global::<LiveWorkspaces>().cloned() else {
         return;
     };
@@ -3940,11 +3958,11 @@ pub(crate) fn sync_index_repos(
             .filter_map(|task| task.repository.common_dir.parent().map(Path::to_path_buf))
             .collect::<Vec<_>>();
         let delegated = repos::delegation_targets(&work, tasks.delegations(), tasks.tasks());
-        let dirs = repos::fold_worktrees(
-            repos::auto_repo_candidates(&work, &workers, &task_worktrees, &delegated)
+        let dirs =
+            repos::auto_repo_candidates_from_facts(&work, &workers, &task_worktrees, &delegated)
                 .into_iter()
-                .filter(|dir| dir.is_dir()),
-        );
+                .filter(|dir| dir.is_dir())
+                .collect::<Vec<_>>();
         let canonical = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         let listed = workspace
             .repos
@@ -3996,8 +4014,34 @@ mod w6b_tests {
         let root = tempfile::tempdir_in("/private/tmp").unwrap();
         let home = root.path().join("home");
         let repo = root.path().join("repo");
+        let linked = root.path().join("unowned-worktree");
         std::fs::create_dir(&home).unwrap();
         git2::Repository::init(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = gitterm_core::git_status::git_command()
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ]);
+        git(&[
+            "worktree",
+            "add",
+            "-qb",
+            "unowned",
+            linked.to_str().unwrap(),
+        ]);
         std::fs::write(root.path().join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","dir":home,"color":"blue","abbrev":"P","tabs":[],"chats":["placeholder-root"],"repos":[home]}]}).to_string()).unwrap();
         let desktop = gitterm_core::desktop_store::DesktopStore::open(root.path()).unwrap();
         let index = vec![ChatIndexEntry {
@@ -4017,7 +4061,7 @@ mod w6b_tests {
             facts: Some(ChatFacts {
                 repos_touched: vec![RepoTouch {
                     extra: Default::default(),
-                    dir: repo.clone(),
+                    dir: linked.clone(),
                     edits: 1,
                 }],
                 ..Default::default()
@@ -4033,6 +4077,26 @@ mod w6b_tests {
                 .contains(&repo.to_string_lossy().to_string())
         );
         assert!(saved.workspaces[0].repos_added.is_empty());
+        assert!(
+            !saved.workspaces[0]
+                .repos
+                .contains(&linked.to_string_lossy().to_string())
+        );
+
+        let plans = linked.join(".plans");
+        std::fs::create_dir(&plans).unwrap();
+        std::fs::write(plans.join("unowned.md"), "# Unowned worktree plan").unwrap();
+        let documents =
+            crate::data::scan_work_documents(&gitterm_core::work::documents::ScanRequest {
+                repos: vec![repo],
+                ..Default::default()
+            });
+        assert!(
+            documents
+                .documents
+                .iter()
+                .any(|doc| doc.title == "Unowned worktree plan")
+        );
     }
 }
 
@@ -4051,12 +4115,18 @@ mod runtime_identity_tests {
         let before = IcedCatalog::from_document(path, file.clone());
         let workspace = before.active.unwrap();
         let tabs = before.tab_ids(workspace).to_vec();
+        assert_eq!(before.tab_checkout_name(workspace, tabs[0]), Some("work"));
         file.workspaces[0].name = "After".into();
         file.workspaces[0].tabs[0].dir = "/fixture/work/nested".into();
+        let nested = IcedCatalog::from_document_after(path, file.clone(), Some(&before), None);
+        assert_eq!(nested.tab_checkout_name(workspace, tabs[0]), Some("work"));
+        file.workspaces[0].tabs[0].dir = "/fixture/work/new-repo/sub".into();
+        file.workspaces[0].tabs[0].repo_dir = Some("/fixture/work/new-repo".into());
         let next = IcedCatalog::from_document_after(path, file, Some(&before), None);
         assert_eq!(next.active, Some(workspace));
         assert_eq!(next.tab_ids(workspace), tabs);
         assert_eq!(next.get(workspace).unwrap().name, "After");
+        assert_eq!(next.tab_checkout_name(workspace, tabs[0]), Some("new-repo"));
     }
 
     #[test]

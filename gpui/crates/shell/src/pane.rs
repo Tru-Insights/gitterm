@@ -879,12 +879,3 @@ fn title_directory(title: &str, home: Option<&std::path::Path>) -> Option<std::p
     }
     None
 }
-
-pub(crate) fn task_progress_line(raw: &str) -> Option<String> {
-    let text = raw.lines().find(|line| !line.trim().is_empty())?.trim();
-    Some(if text.chars().count() > 120 {
-        format!("{}…", text.chars().take(120).collect::<String>().trim_end())
-    } else {
-        text.into()
-    })
-}

@@ -161,6 +161,17 @@ impl WorktreeFollow {
         before.as_deref() != self.panel_root()
     }
 
+    pub fn apply_checkout_context(&mut self, context: crate::chat::types::CheckoutContext) -> bool {
+        let decision = match context.checkout {
+            Some(path) => FollowDecision::Follow(ActiveWorktree {
+                path,
+                branch: context.branch,
+            }),
+            None => FollowDecision::ReturnToRoot,
+        };
+        self.apply(decision, context.label)
+    }
+
     /// Flips between following the worktree and the workspace root; true
     /// when the panel root changed.
     pub fn toggle(&mut self) -> bool {

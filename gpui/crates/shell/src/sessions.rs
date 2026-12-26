@@ -261,7 +261,7 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.close_target_saved(target, true, ClosePersistence::Moved, false, window, cx);
+        self.close_target_saved(target, true, ClosePersistence::Moved, window, cx);
     }
     pub(crate) fn close_target(
         &mut self,
@@ -288,14 +288,7 @@ impl crate::Shell {
             return;
         }
         self.remote.mirrors.invalidate();
-        self.close_target_saved(
-            requested,
-            confirmed,
-            ClosePersistence::Pending,
-            false,
-            window,
-            cx,
-        );
+        self.close_target_saved(requested, confirmed, ClosePersistence::Pending, window, cx);
     }
 
     fn close_target_saved(
@@ -303,7 +296,6 @@ impl crate::Shell {
         requested: &Target,
         confirmed: bool,
         persistence: ClosePersistence,
-        final_worker: bool,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
@@ -311,7 +303,6 @@ impl crate::Shell {
             return;
         }
         let live = self.live_chat_enabled(cx);
-        let active_workspace = self.active_workspace(cx);
         let Some(state) = self.workspaces.iter_mut().find(|state| {
             state
                 .panes
@@ -447,9 +438,7 @@ impl crate::Shell {
                         owner.error = Some(format!("Close terminal: {error}"));
                         cx.notify();
                     });
-                    if !final_worker {
-                        self.show_session(workspace, id, false, window, cx);
-                    }
+                    self.show_session(workspace, id, false, window, cx);
                     return;
                 }
                 Ok(Some(save)) => {
@@ -481,7 +470,6 @@ impl crate::Shell {
                                         &requested,
                                         true,
                                         ClosePersistence::Saved,
-                                        final_worker,
                                         window,
                                         cx,
                                     );
@@ -491,9 +479,7 @@ impl crate::Shell {
                                         owner.error = Some(format!("Close terminal: {error}"));
                                         cx.notify();
                                     });
-                                    if !final_worker {
-                                        shell.show_session(workspace, id, false, window, cx);
-                                    }
+                                    shell.show_session(workspace, id, false, window, cx);
                                 }
                             }
                         });
@@ -503,26 +489,6 @@ impl crate::Shell {
                 }
                 Ok(None) => {}
             }
-        }
-        // Capture Iced's FinalWorkerStopped context at the actual removal,
-        // after any asynchronous live save. Restoring before that save returns
-        // lets its continuation select the finished task over the user's chat.
-        let other_active = state
-            .active_session
-            .filter(|active| final_worker && *active != id);
-        let preserve_selection = final_worker
-            && (other_active.is_some() || active_workspace != Some(state.workspace.id));
-        let selection = self.selected_task.clone();
-        // Iced's `close_task_tab`: a launched task session's close folds into
-        // its task, then dropping the PTY hangs up its child and reaps it.
-        if let (Some(session), Some(host)) = (
-            requested.task_session_id.as_deref(),
-            cx.try_global::<crate::task_host::GpuiTaskHost>()
-                .map(|host| host.0.clone()),
-        ) && !worker_attach
-            && !moved
-        {
-            host.update(cx, |host, cx| host.session_closed(session, cx));
         }
         let pane = &state.panes[&pane_id];
         pane.update(cx, |pane, cx| {
@@ -572,13 +538,6 @@ impl crate::Shell {
             self.persist_remote_tabs(workspace, cx);
         }
         self.focus.focus(window, cx);
-        if let Some(active) = other_active {
-            self.show_session(workspace, active, true, window, cx);
-        }
-        if preserve_selection {
-            self.selected_task = selection;
-            self.remember_context(self.selected_task.clone());
-        }
         cx.notify();
     }
 
@@ -589,7 +548,7 @@ impl crate::Shell {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.close_target_saved(target, true, ClosePersistence::Moved, false, window, cx);
+        self.close_target_saved(target, true, ClosePersistence::Moved, window, cx);
     }
 
     /// Iced's `close_task_tab` landing in `workspace` after a pane of `task`
@@ -638,25 +597,13 @@ impl crate::Shell {
             }
             return;
         }
-        // Another workspace (a final worker's): Iced moves only its active tab.
+        // In another workspace, move only that workspace's active tab.
         let next = sibling
             .or(general)
             .or_else(|| state.sessions.first().map(|session| session.id));
         if let Some(next) = next {
             self.show_session(workspace, next, true, window, cx);
         }
-    }
-
-    /// Iced's `FinalWorkerStopped` around `close_task_tab`: another tab
-    /// that was active stays active, and the task selection stays when one
-    /// did or the workspace is not the active one.
-    pub(crate) fn close_final_worker(
-        &mut self,
-        target: &Target,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) {
-        self.close_target_saved(target, true, ClosePersistence::Pending, true, window, cx);
     }
 
     /// Makes session `id` of `workspace` its active session and the pane
@@ -947,6 +894,7 @@ impl crate::Shell {
                     state.store.regions.sidebar_mode = crate::layout::SidebarMode::Find;
                     state.store.regions.sidebar_collapsed = false;
                 }
+                self.sync_git_visibility(false, cx);
                 cx.notify();
             }
             O::OpenAgentConfig { workspace } => {
@@ -988,6 +936,7 @@ impl crate::Shell {
         }
         if let Some(active) = self.active_workspace(cx) {
             self.workspace_mut(active).store.regions.sidebar_mode = crate::SidebarMode::Work;
+            self.sync_git_visibility(false, cx);
         }
     }
 }

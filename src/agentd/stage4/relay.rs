@@ -446,7 +446,7 @@ const REPO_SERVICE: &str = "gitterm.agent.v6.Repo";
 const FIND_SERVICE: &str = "gitterm.agent.v6.Find";
 const MARKS_SERVICE: &str = "gitterm.agent.v6.ReviewMarks";
 
-/// Match streaming methods on the two surfaces GPUI already calls directly.
+/// Classify allowlisted remote methods for stream accounting.
 fn is_stream(path: &str) -> Option<bool> {
     let (service, method) = path.strip_prefix('/')?.split_once('/')?;
     if method.is_empty() || method.contains('/') {

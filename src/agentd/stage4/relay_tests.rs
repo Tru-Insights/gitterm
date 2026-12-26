@@ -1515,7 +1515,8 @@ async fn credential_rotation_reattaches() {
     let local = Local::new(remote.0 .0).await;
     let serving = local.serve().await;
     let channel = proven(serving.0).await;
-    let proof = Some(local.fixture.proofs[0].as_str());
+    let device = local.fixture.proofs[0].as_str();
+    let proof = Some(device);
     let mut hosts = pb::hosts_client::HostsClient::new(channel.clone());
     let mut watch = hosts
         .watch(health_request(proof))
@@ -1524,7 +1525,7 @@ async fn credential_rotation_reattaches() {
         .into_inner();
     let online = health(&mut watch, pb::HostConnectionState::Connected).await;
 
-    let mut terminals = open_terminals(channel.clone(), proof.unwrap(), 1).await;
+    let mut terminals = open_terminals(channel.clone(), device, 1).await;
     assert!(terminals[0].1.message().await.unwrap().is_some());
     let mut agent = pb::git_term_agent_client::GitTermAgentClient::new(channel);
     let mut stream = agent
@@ -1802,8 +1803,9 @@ async fn relayed_stream_count_within_cap() {
     let local = Local::new(remote.0 .0).await;
     let serving = local.serve().await;
     let channel = proven(serving.0).await;
-    let proof = Some(local.fixture.proofs[0].as_str());
-    let terminals = open_terminals(channel.clone(), proof.unwrap(), 70).await;
+    let device = local.fixture.proofs[0].as_str();
+    let proof = Some(device);
+    let terminals = open_terminals(channel.clone(), device, 70).await;
     let mut streams: Vec<Box<dyn std::any::Any>> = Vec::new();
     let mut agent = pb::git_term_agent_client::GitTermAgentClient::new(channel.clone());
     let mut attention = pb::attention_client::AttentionClient::new(channel.clone());

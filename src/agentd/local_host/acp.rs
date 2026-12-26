@@ -270,6 +270,9 @@ impl LocalHost {
                 eprintln!("[ACP] prune closed registry entries: {error}");
             }
         }
+        if changed {
+            self.discard_task_progress(chat_id);
+        }
         drop(records);
         if !changed {
             return Ok(());
@@ -357,12 +360,11 @@ impl LocalHost {
                 if let Some(chat) = chats.get(&id) {
                     drop(records);
                     drop(link);
-                    return chat
-                        .attach_acp(after, generation, true)
-                        .map(|attachment| OpenAcp::Live(Box::new(attachment)))
-                        .ok_or_else(|| {
-                            Status::unavailable("ACP provider is exiting; retry the same chat")
-                        });
+                    let attachment = chat.attach_acp(after, generation, true).ok_or_else(|| {
+                        Status::unavailable("ACP provider is exiting; retry the same chat")
+                    })?;
+                    self.admit_registered_task_chat(&id);
+                    return Ok(OpenAcp::Live(Box::new(attachment)));
                 }
                 if acp.unresolved {
                     return Err(Status::failed_precondition(RETRY_START_NOTE));
@@ -616,6 +618,7 @@ impl LocalHost {
                 return Err(Status::failed_precondition(error));
             }
         };
+        self.admit_task_progress(&records[&id]);
         drop(records);
         drop(link);
         self.registered(&id);
@@ -1014,9 +1017,10 @@ impl ChatEventWatcher for AcpWatcher {
     }
 
     fn observe(&self, chat_id: &str, event: &HarnessEvent) {
-        #[cfg(target_os = "macos")]
-        if super::super::attention_service::AttentionHub::observes_chat(event) {
-            if let Some(host) = self.host.upgrade() {
+        if let Some(host) = self.host.upgrade() {
+            host.observe_task_progress(chat_id, event);
+            #[cfg(target_os = "macos")]
+            if super::super::attention_service::AttentionHub::observes_chat(event) {
                 host.observe_attention(chat_id, event);
             }
         }
@@ -1068,6 +1072,11 @@ impl ChatEventWatcher for AcpWatcher {
             }));
         }
         if exited {
+            if !host.task_progress_chat_ready(chat_id) {
+                // Serialize removal with a concurrent registration or reopen.
+                let _records = host.records.lock().expect("registry poisoned");
+                host.task_progress.forget_chat(chat_id);
+            }
             host.unregistered(self.uid.clone());
         }
     }

@@ -4666,7 +4666,8 @@ mod tests {
             },
             client: std::sync::Arc::new(Fake::default()),
         };
-        let data = crate::data::IcedWorkData::read_remote(1, &file.workspaces[i], &source).unwrap();
+        let data =
+            crate::data::IcedWorkData::read_remote(1, &file.workspaces[i], Some(&source)).unwrap();
         assert_eq!(data.facts.repos.len(), 1);
         assert!(!data.facts.repos[0].local);
         assert!(data.tasks.is_empty());

@@ -321,10 +321,11 @@ fn tru274_live_empty_inventory_keeps_iced_default_shell(cx: &mut TestAppContext)
     host.update(cx, |host, cx| host.quit(cx));
 }
 
-#[gpui::test]
-fn tru274_f1_open_unmounted_worktree_reuses_persisted_identity(cx: &mut TestAppContext) {
+#[test]
+fn tru274_f1_open_unmounted_worktree_reuses_persisted_identity() {
     if child("tru274_f1_open_unmounted_worktree_reuses_persisted_identity") { return; }
     tru274_isolate_processes();
+    let cx = &mut TestAppContext::single();
     cx.background_executor.allow_parking();
     let (fixture, git) = fixture();
     let mut iced = tru274_document(&fixture, &git.repo);
@@ -332,19 +333,29 @@ fn tru274_f1_open_unmounted_worktree_reuses_persisted_identity(cx: &mut TestAppC
     let (host, _) = golive19_start(&fixture, cx);
     let specs = golive19_capture(&host, cx);
     let (shell, cx) = golive19_shell(&fixture, &host, cx);
+    let _repo = crate::repo_client::attach_fixture_scope(cx, &git.repo, &[&git.worktree]);
     let before = specs.borrow().len();
     let sub = git.repo.join("placeholder-subdir");
     std::fs::create_dir(&sub).unwrap();
     iced.workspaces[0].tabs[0].dir = sub.to_string_lossy().into_owned();
-    shell.update_in(cx, |s, window, cx| {
-        let workspace = s.active(cx).workspace.id;
+    let view = shell.update_in(cx, |s, _, cx| {
         let id = s.active(cx).active_session.unwrap();
         let pane = s.active(cx).panes[&crate::session_pane_id(id)].clone();
+        let view = s.active(cx).panes.values().find_map(|pane| pane.read(cx).git.clone()).unwrap();
         pane.update(cx, |pane, cx| {
             pane.terminal_cwd = Some(sub.clone());
             pane.terminal_saved_dir = None;
-            pane.git = Some(cx.new(|cx| crate::pane::git_view::GitView::new(workspace, s.data.clone(), cx)));
+            cx.notify();
         });
+        view.update(cx, |view, cx| {
+            view.set_visible(true, cx);
+            view.show_worktrees_for_test(cx);
+        });
+        view
+    });
+    wait_until(cx, |cx| view.read_with(cx, |view, _| view.available_worktree_for_test(&git.worktree)));
+    shell.update_in(cx, |s, window, cx| {
+        let workspace = s.active(cx).workspace.id;
         s.live_worktree_action(workspace, &crate::pane::git_view::GitAction::OpenWorktree(git.worktree.clone()), window, cx);
     });
     wait_until(cx, |cx| shell.read_with(cx, |s, cx| {
@@ -676,6 +687,8 @@ fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppC
         let crate::pane::PaneContent::Terminal(terminal) = &pane.content else { panic!("terminal mounted") };
         (s.owner.clone(), session, terminal.clone())
     });
+    let (_sandbox, _agent) = crate::repo_client::attach_fixture_scope(cx, &git.repo, &[&other]);
+    owner.update(cx, |owner, cx| owner.refresh_repo_scope(cx));
     tru274_terminal_title(&terminal, &format!("{} (shell)", cwd.display()), cx);
     wait_until(cx, |cx| owner.read_with(cx, |o, _| o.model.session_contexts[&session].cwd == cwd && o.model.workspaces[0].checked));
     owner.read_with(cx, |o, _| {
@@ -704,39 +717,6 @@ fn tru274_row41_terminal_cd_moves_files_git_and_resets_polling(cx: &mut TestAppC
     host.update(cx, |host, _| host.shutdown());
 }
 
-#[gpui::test]
-fn tru274_ev5_worker_change_title_records_progress_line(cx: &mut TestAppContext) {
-    if child("tru274_ev5_worker_change_title_records_progress_line") { return; }
-    tru274_isolate_processes();
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    worker_settings(&fixture);
-    fresh_limits(&fixture, false);
-    let (host, sender) = start(&fixture, cx);
-    host.update(cx, |host, _| {
-        host.pause_live_worker_tick();
-        host.terminal_spec_hook = Some(Box::new(|spec| {
-            spec.program = "/bin/sh".into();
-            spec.args = vec!["-c".into(), "exec /bin/cat".into()];
-        }));
-    });
-    let created = create(cx, &sender, &git.repo);
-    let task_id = created["task_id"].as_str().unwrap();
-    let launched = launch_live(cx, &sender, task_id, "Codex").unwrap();
-    let session = launched["session_id"].as_str().unwrap();
-    let terminal = host.update(cx, |host, _| host.take_terminal(session)).unwrap();
-    let (_, cx) = cx.add_window_view(|window, cx| gpui_component::Root::new(terminal.clone(), window, cx));
-    let title = format!("◑ {}", "é".repeat(130));
-    tru274_terminal_title(&terminal, &title, cx);
-    // Iced persists title progress on its five-second Tick.
-    host.update(cx, |host, cx| host.test_flush_progress(cx));
-    let line = host.read_with(cx, |h, _| h.host().store().as_ref().unwrap().get(task_id).unwrap().progress.as_ref().and_then(|p| p.last_update_line.clone()));
-    assert_eq!(line.as_deref(), Some(format!("{}…", "é".repeat(120)).as_str()));
-    tru274_terminal_title(&terminal, "/tmp/placeholder-shell", cx);
-    let after = host.read_with(cx, |h, _| h.host().store().as_ref().unwrap().get(task_id).unwrap().progress.as_ref().and_then(|p| p.last_update_line.clone()));
-    assert_eq!(after, line, "a shell cwd is not worker progress");
-    host.update(cx, |h, _| h.shutdown());
-}
 
 #[gpui::test]
 fn tru274_review_f3_open_folder_targets_second_identical_workspace(cx: &mut TestAppContext) {
@@ -837,106 +817,4 @@ fn tru274_review_f4_new_workspace_shares_repo_settings_iced_bytes(cx: &mut TestA
     tru274_assert_iced_bytes(&fixture, &expected);
     golive19_stop(&shell, cx);
     host.update(cx, |host, _| host.shutdown());
-}
-
-/// The real final-worker event closes only the worker after its live save;
-/// a coordinator chat in the same workspace keeps its tab and context.
-#[gpui::test]
-fn tru274_final_worker_close_keeps_active_chat_after_live_save(cx: &mut TestAppContext) {
-    let _cleanup = crate::test_app::Cleanup::new(cx);
-    if child("tru274_final_worker_close_keeps_active_chat_after_live_save") {
-        return;
-    }
-    tru274_isolate_processes();
-    cx.background_executor.allow_parking();
-    let (fixture, git) = fixture();
-    fixture.write_iced(
-        vec![task_at(
-            "placeholder-task",
-            TaskLifecycle::Completed,
-            &git.repo,
-        )],
-        vec![],
-    );
-    golive10_workspace(
-        &fixture,
-        &git.repo,
-        json!([
-            {"dir":git.repo,"session_uid":"placeholder-general"},
-            {"dir":git.repo,"session_uid":"placeholder-worker","task_id":"placeholder-task","task_session_id":"placeholder-worker-session"}
-        ]),
-        json!([]),
-    );
-    let (host, _) = golive19_start(&fixture, cx);
-    golive19_capture(&host, cx);
-    let (shell, cx) = golive19_shell(&fixture, &host, cx);
-    let chat = add_caller_chat(&shell, &host, &fixture, cx);
-    let chat_id = crate::SessionId::fixture(chat.read_with(cx, |chat, _| chat.target().tab_id as u64));
-    let target = shell.update_in(cx, |shell, window, cx| {
-        shell.activate_session_id(chat_id, window, cx).unwrap();
-        let state = shell.active(cx);
-        state.panes[&crate::session_pane_id(state.sessions[1].id)]
-            .read(cx)
-            .session
-            .clone()
-            .unwrap()
-    });
-    crate::h2_tests::draw(cx);
-    shell.read_with(cx, |shell, cx| {
-        assert_eq!(shell.active(cx).active_session, Some(chat_id));
-        assert_eq!(shell.selected_task, None);
-        assert!(
-            shell
-                .strip_input(cx)
-                .sessions
-                .iter()
-                .any(|s| s.id == chat_id)
-        );
-    });
-    // Emitted by close_live_final_workers after the finished worker stops.
-    host.update(cx, |_, cx| {
-        cx.emit(crate::task_host::FinalWorkerClose {
-            target: target.clone(),
-        })
-    });
-    tru274_wait(&shell, cx);
-    wait_until(cx, |cx| {
-        shell.read_with(cx, |shell, cx| {
-            !shell
-                .active(cx)
-                .panes
-                .values()
-                .any(|pane| pane.read(cx).session.as_ref() == Some(&target))
-        })
-    });
-    crate::h2_tests::draw(cx);
-    shell.read_with(cx, |shell, cx| {
-        assert_eq!(
-            shell.active(cx).active_session,
-            Some(chat_id),
-            "worker completion took the coordinator tab"
-        );
-        assert_eq!(
-            shell.selected_task, None,
-            "worker completion selected its task overview"
-        );
-        let strip = shell.strip_input(cx);
-        assert_eq!(strip.sessions.len(), 2, "General tabs remain in the strip");
-        assert!(strip.sessions.iter().any(|s| s.id == chat_id));
-        let pane = shell
-            .active_chat_pane(cx)
-            .expect("coordinator chat is visible");
-        let crate::pane::PaneContent::PreviewChat(view) = &pane.read(cx).content else {
-            panic!("coordinator chat")
-        };
-        assert_eq!(view, &chat);
-    });
-    assert!(
-        cx.debug_bounds(Box::leak(
-            format!("pstrip-session-{}", chat_id.token()).into_boxed_str()
-        ))
-        .is_some()
-    );
-    golive19_stop(&shell, cx);
-    host.update(cx, |host, cx| host.quit(cx));
 }
