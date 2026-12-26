@@ -708,6 +708,10 @@ principal a power it does not have in v6.
 | `Attention.Watch`, `SetFront`, `SetNotify`, `Visit`, `Ack` | yes, all host catalog workspaces | yes, all of this host's catalog workspaces (a laptop is told about mini chats whether or not they are on screen, as v6 does through its mirror panes) | no (APNs unchanged) |
 | `Hosts.Watch` | yes | no (relay is local-owner only, Stage 4) | no |
 
+Explicit tab closes on `Attention.Watch` use the same principal rules.
+They carry only host session UIDs, with the same scope as the retained
+close list in `ListClaudeChats`.
+
 Tests exercise each row with the local owner, the shared bearer over
 loopback and remote transport, and a phone grant, plus an unrelated canonical
 root, a symlink escape and a checkout of another host or workspace.
@@ -844,8 +848,9 @@ locally:
 - workers: a new host stream `WatchWorkerSummaries{workspace_uids[]}`
   (additive, same row shape as `ListWorkerSummaries`), published on task
   store change for those workspaces only;
-- busy and closed chats: carried by `Attention` snapshots and the catalog's
-  tab metadata, replacing `chat_snapshot` polling.
+- busy and closed chats: carried by the host's `Attention` snapshots and
+  deltas, replacing `chat_snapshot` polling. An unknown
+  session in an open view can request that workspace's tab metadata once.
 
 Each stream lives while a view that needs it is visible: the remote workspace
 on screen for its catalog rows, workers and repo feeds; the Find sidebar for
@@ -883,8 +888,8 @@ stream fails with Stage 4's `ResourceExhausted` and its view shows the
 existing reconnect state; `Attention.Watch` is opened before view streams, so
 it is never the one refused.
 
-**Older host agents.** For a host without `repo_feed_v1`, `find_v1` or
-`attention_v1`, the local agent serves the same stream to the client by
+**Older host agents.** When a host lacks the relevant capability
+(`repo_feed_v1`, `find_v1` or `attention_close_v1`), the local agent serves the same stream to the client by
 polling that host's existing RPCs, **only while subscribed**: one shared
 schedule per `(host, feed)` at v6's 3 s cadence (`GitStatus` at the status
 reducer cadence), cancelled on the last unsubscribe. The attention poller
@@ -892,8 +897,9 @@ follows `Attention.Watch`'s lifetime, so it runs while the client has any
 open workspace on that host, on screen or not: it polls the chat and worker
 RPCs v6's mirror poll uses for pane state (`ListClaudeChats` through
 `claude_chat_snapshot`, and `ListWorkerSummaries`, M2) every 3 s, derives
-`SessionAttention` and feeds the local agent's per-viewer notifier for that
-host. It stops when the last open workspace on that host closes. Find on a
+`SessionAttention`, forwards the retained close UIDs, and feeds the local
+agent's per-viewer notifier for that host. A host with `attention_v1` alone
+also uses this adapter. The relay selects one source per host. It stops when the last open workspace on that host closes. Find on a
 host without `find_v1` shows **Update agent** (a full-list-only agent cannot
 serve paged search). Mutations and runtime actions need the host's current
 capability.
@@ -922,7 +928,7 @@ rows, catalog rows) were moved by Stages 3 and 4.
 | 2 | GPUI repo cutover | `owner.rs` `CollectStatus` and review → `Repo`; G1 clock deleted; G5 → `SetDemand`; `git_view.rs` worktrees and actions → feed and `WorktreeAction`; review crate → `Review`/`AggregateReview`; task form → `ListBranches`; Work overview → `WatchBranches`; G12 from catalog; G13 from agent session metadata; G15 deleted. Guard (below). Bench bar for repo | `gpui_repo_guard` (§5.1); `git_sidebar_hidden_holds_no_stream`; `inactive_workspace_no_repo_stream`; `work_overview_hidden_no_branch_stream`; `repo_bench` (gate machine, recorded) |
 | 3 | Agent `Find` service | Partitioned snapshot, `Query` (with cancellation checks), `Watch`, `WatchOverview`, `Rank`, `SetRankingKey` into Stage 4's credential store, `ranking` readiness row; facts and task links joined on the agent; phone listing and history from the snapshot (F16, F17). `ListChats` unchanged in this slice | `find_query_never_walks` (walk counter stays 0 across 100 queries); `find_query_releases_mutex` (an update and an admission lookup proceed while a slow query filters); `find_paged_large` (10,000 entries, 200 per page, stable across an update by revision); `find_cursor_gap_reset`; `find_watch_changed_ids_only`; `find_missed_watch_event_recovered_by_safety_walk`; `find_burst_coalesced` (100 file events → one update); `find_query_cancelled_stops_filter` (a dropped query stops within one 1,000-entry chunk); `phone_listing_no_walk`; `find_rank_owner_only`; `ranking_key_stored_redacted` (0600 agent copy, absent from listings, logs and errors; the launch environment is never read); `ranking_key_missing_visible` (no key gives `key_missing` readiness and a typed `Rank` error, never a silent empty ranking) |
 | 4 | GPUI Find cutover; `ListChats` retired | **Preconditions:** the ranking key is in both Macs' agents (owner action, D5), and both Macs install this slice together (D4). `find_sidebar.rs`, `data.rs`, Work load, strip titles, overview, picker recents and remote Find → `Find`, with the remote debounce and supersede rule (§2.3); ranking state shown in Find; Settings ranking key field; F14 Codex limits → `GetPlanLimits`; GPUI index, `attach_facts` and preview readers deleted; `ListChats` handler → "Update GitTerm". Guard. Bench bars for Find | `gpui_find_guard`; `list_chats_retired_update_required`; `find_hidden_sidebar_no_stream`; `strip_titles_without_index`; `remote_find_supersedes` (10 keystrokes 30 ms apart: at most 3 host queries complete, every superseded one is cancelled on the host, only the last text renders); `find_ranking_off_shown` (key missing: Find shows the ranking-off state); `find_bench` (gate machine, recorded) |
-| 5 | Mirrors | Host `WatchWorkerSummaries`; local `Hosts.Watch` and the older-host poller on demand, with the attention poller on `Attention.Watch`'s lifetime; GPUI M1–M8 deleted and replaced by relayed streams tied to remote views on screen; `task_host_mirror.rs` loop made event-driven | `remote_views_hidden_no_streams` (catalog, worker and repo streams drop when the remote workspace leaves the screen; `Attention.Watch` stays); `older_host_poll_only_while_subscribed` (view feeds stop on last unsubscribe; the attention poll continues while a workspace on that host is open and stops when the last one closes); `relayed_stream_count_within_cap` (the §4 worst case opens 142 streams with no `ResourceExhausted`); `remote_rename_and_loss` (same host identity, stale marking); `incompatible_capability_update_agent`; `credential_rotation_reattaches` (Stage 4 relay); `stale_destructive_request_refused` (a worktree remove at an old revision gets `Aborted`); `task_mirror_no_poll_sleep` (no timer wakes with an idle stream) |
+| 5 | Mirrors | Host `WatchWorkerSummaries`; local `Hosts.Watch` and the older-host poller on demand, with the attention poller on `Attention.Watch`'s lifetime; GPUI M1–M8 replaced by relayed streams; catalog and worker demand follow visible views, and Attention supplies live busy state and explicit closes for all open mirrors; `task_host_mirror.rs` loop made event-driven | `remote_views_hidden_no_streams` (catalog, worker and repo streams drop when the remote workspace leaves the screen; `Attention.Watch` stays); `older_host_poll_only_while_subscribed` (view feeds stop on last unsubscribe; the attention poll continues while a workspace on that host is open and stops when the last one closes); `relayed_stream_count_within_cap` (the §4 worst case opens 142 streams with no `ResourceExhausted`); `remote_rename_and_loss` (same host identity, stale marking); `incompatible_capability_update_agent`; `credential_rotation_reattaches` (Stage 4 relay); `stale_destructive_request_refused` (a worktree remove at an old revision gets `Aborted`); `task_mirror_no_poll_sleep` (no timer wakes with an idle stream) |
 | 6 | Attention | `AttentionService` with a `NeedsYouNotifier` per viewer, PTY title tracker on the existing `Processor`, `Watch`, `SetFront`, `SetNotify`, `Visit`, `Ack`, cursor-only replay, parked-return notices, front-task acknowledgement; GPUI N1–N9 deleted and N12 no longer called; `UNUserNotificationCenter` presenter in GPUI with delegate, launch-time authorization and the denied state; client-lifetime `Attention.Watch` per host with an open workspace; tab markers and pulse from `SessionAttention`. Bench bar for the title tracker | `attention_timing_parity` (the three existing `attention_notifications` tests replayed through the service, per viewer, with the same clock); `laptop_notified_for_hidden_mini_workspace` (a laptop client with a mini workspace open but another workspace on screen, and the window minimized, receives a notice when a mini chat needs input; repeated against an older mini host through the attention poller); `front_is_per_viewer` (viewer A fronting a chat suppresses A's notice only; viewer B still gets it); `relayed_viewer_reconnect_no_duplicate` (a relayed viewer that reconnects with its cursor and stable `viewer_id` gets each notice once); `replay_only_with_cursor` (a resume with a cursor replays unacknowledged notices under 10 minutes old; a cold `Watch` with no cursor replays none; edges in the first 5 s of a cold viewer are swallowed, as v6); `mute_is_per_client` (viewer A muted, B not: only B gets notices; and a client whose own host setting is off presents nothing from any host, including a host that still sends); `attention_replay_expiry`; `parked_return_bypasses_notifier`; `front_task_ack_once_per_change`; `hidden_chat_no_attention_ingest`; `title_tracker_uses_processor` (an OSC 0/2 title on an ordinary and a worker session gives one observation per change, and the reader has no second scan); `title_tracker_bench` (gate machine, recorded: the §3.2 bar); `notification_presenter_never_requests_at_notice` (fake center: no authorization request on a notice; one at launch with the setting on, one on enabling it); `gpui_attention_guard`. **Real-bundle checks on the gate machine** (recorded in the PR, signed with the stable signing script): `bundle_banner_while_frontmost` (a notice posted while GitTerm is frontmost shows as a banner: `willPresent` called and the notice listed in delivered notifications); `bundle_authorization_at_launch` (with status not determined, the request is logged at launch with the setting on, and at enable with it off; never at a notice); `bundle_denied_state_visible` (after denial, the settings row shows the denied state and **Open System Settings**); `bundle_authorization_survives_two_installs` (two consecutive installs keep `authorized` with no prompt) |
 | 7 | Audit | Agent-down trace of the repo, Find, mirror and notification UI against isolated roots (`GITTERM_V6_CONFIG_DIR`, `GITTERM_V6_AGENT_CONFIG_DIR`, `GITTERM_GPUI_CONFIG_DIR`); the idle budgets and the gate-machine idle CPU comparison (§3.5); Done checklist ticks | `stage7_agent_down_trace`: no collection job, watcher, subprocess or delivery loop starts in GPUI, with a negative control (a test build re-enabling one deleted poll must fail it); `agent_idle_cpu_budget` (counters, 90 s); the 71-pane budget; idle CPU after ≤ before (gate machine, recorded) |
 
@@ -1485,15 +1491,12 @@ a waiting compatibility feed for one immediate attempt per backoff episode.
 A successful RPC resets the backoff and allows another recovery wake.
 
 Visible catalog and worker subscriptions reopen after failures while host
-health stays connected. The one-shot delays grow from 1 to 30 seconds. A
-retry snapshot stays pending until a later event arrives or the stream
-outlives its current delay. Either resets the delay and clears the outage
-notice. A snapshot followed by the same early failure keeps the cached rows
-and notice without redrawing the visible view. Retry notices use the RPC
-code and message so changing response headers do not repeat the same
-notice. A rejected catalog delta drops that attempt and reopens from a
-snapshot. Projection errors keep the host notice and retry queued work on
-the same schedule without marking the stream stale.
+health stays connected. The one-shot delays grow from 1 to 30 seconds.
+Part 2 publishes a fresh snapshot within three seconds of opening and
+resets the retry delay once the stream has outlived it. A rejected catalog
+delta drops that attempt and reopens from a snapshot. Projection errors
+keep the host notice and retry queued work on the same schedule without
+marking the stream stale.
 Changed catalog rows also hydrate non-active views of the visible host.
 The temporary chat sampler skips the host while workspace activation
 awaits worker summaries.
@@ -1524,18 +1527,34 @@ settings and Work watches also end on revocation, and the presentation
 and connection inventory watches hold the session supplied at startup.
 A future in-process enrollment flow would need to rebind those clients.
 
-Part 2 still owns the 3 s `start_mirror_poll`, the `chat_snapshot` job and
-the busy, closed and adopted chat publication that consumes its result.
-The part 1 chat snapshot refreshes known chats while their workspace's
-catalog is hidden. It needs a current catalog row to adopt a newly observed
-chat because the legacy chat listing carries workspace names. Part 2 moves
-this publication to Attention and completes the
-`remote_views_hidden_no_streams` check with the Attention exception,
-`laptop_notified_for_hidden_mini_workspace` and the desktop half of
-`older_host_poll_only_while_subscribed`. It also enables the mirrors guard.
-The remaining 3 s loop and the synchronous unary client runtime in
-`remote_client.rs` match the guard's proposed patterns. Its timer check
-must permit the bounded reconnect path and initial readiness deadline.
+Part 2 replaces the 3 s desktop chat sampler with indexed Attention updates.
+A removed row carries no close semantics. The host publishes an explicit
+`closed_session_uid` after registry removal commits, including for a chat
+that never had a row. A valid cursor replays missed retained closes, and all
+snapshots carry the current close set (30 days, at most 1,000, excluding
+live UIDs). Ordinary shutdown, restart and a tab move create no closes.
+The older-host adapter diffs successful `ListClaudeChats` close sets and
+uses the same wire events. A failed poll contributes no sample. Only hosts
+with `attention_close_v1` use the native relayed stream.
+
+The desktop applies closes to matching open tabs on the reporting host and
+keeps pending closes through workspace saves and revision changes. A new
+Attention row for an unknown session in an open workspace triggers one
+coalesced tab-metadata request for that workspace, including when hidden.
+A repeated unknown UID waits for a row or catalog change before retrying.
+The compatibility feed supplies the metadata from its existing sample when
+the host lacks the tab-metadata RPC. Local close and suppression decisions
+still apply. Notifications use the same `Hosts.Watch` as the mirror views.
+
+**Part 2 adoption contract pending.** The host admits a registered Claude
+chat before its catalog tab is committed. When that chat needs input and the
+view is hidden, `Attention.Watch` supplies the session and workspace UIDs.
+`ListDesktopTabs` has no tab to return, and the input request can remain
+unchanged. The v6 desktop adopted the running chat from `ListClaudeChats`
+using its workspace name, directory and live chat ID. The production-path
+fixture `live_chat_before_catalog_tab_has_attention_without_adoption_metadata`
+exercises all three reads. The cutover needs an approved source for the
+live adoption metadata in this case.
 
 On the coordinator's gate machine, run the 71-pane check with
 `RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test --manifest-path gpui/Cargo.toml -p gitterm-gpui-shell -j 3 idle_redraw_tests::big_workspace_attention_pulse_budget`.

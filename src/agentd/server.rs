@@ -5349,6 +5349,115 @@ mod tests {
         start
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn live_chat_before_catalog_tab_has_attention_without_adoption_metadata() {
+        use super::super::protocol::v6::{
+            attention_server::Attention, attention_watch_event::Event,
+            workspace_catalog_server::WorkspaceCatalog, AttentionWatchRequest,
+            CatalogDesktopTabsRequest, SessionAttentionReason,
+        };
+        use futures_util::StreamExt;
+
+        let root = tempfile::tempdir().unwrap();
+        write_saved_claude(root.path(), &[], vec![]);
+        let (mut client, _, spawned, server, service) =
+            fake_chat_agent_and_service(Some(root.path())).await;
+        let catalog = service.catalog.as_ref().unwrap();
+        service.install_attention(catalog.writer());
+        let uid = uuid::Uuid::new_v4().to_string();
+        let start = registered_open(root.path().to_str().unwrap(), &uid);
+        let workspace = start["workspace_uid"].as_str().unwrap();
+        let mut request = Request::new(AttentionWatchRequest {
+            viewer_id: "fixture-hidden-desktop".into(),
+            ..Default::default()
+        });
+        request.metadata_mut().insert(
+            gitterm_core::remote::metadata::STAGE7_CAPABILITY,
+            "v1".parse().unwrap(),
+        );
+        let mut attention = service
+            .attention_service(true)
+            .unwrap()
+            .watch(request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            attention.next().await.unwrap().unwrap().event,
+            Some(Event::Snapshot(snapshot)) if snapshot.sessions.is_empty()
+        ));
+        let (_commands, mut stream) = open_chat(
+            &mut client,
+            attach_message("", None, &start.to_string()),
+            Some("fixture-shared"),
+        )
+        .await
+        .unwrap();
+        let id = next_message(&mut stream).await.opened.unwrap().chat_id;
+        let events = spawned.lock().unwrap()[0].0.clone();
+        events.send(chat_ready("fixture-conversation")).unwrap();
+        events
+            .send(HarnessEvent::RuntimeRequest {
+                request_id: "fixture-question".into(),
+                tool_use_id: "fixture-question".into(),
+                kind: gitterm_core::chat::types::RuntimeRequestKind::Question {
+                    questions: serde_json::json!([]),
+                },
+            })
+            .unwrap();
+        let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match attention.next().await.unwrap().unwrap().event {
+                    Some(Event::Session(row))
+                        if row.reason() == SessionAttentionReason::HumanInputRequired =>
+                    {
+                        break row
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("Attention did not see the admitted live session");
+        assert_eq!(row.session_uid, uid);
+        assert_eq!(row.workspace_uid, workspace);
+
+        let mut request = catalog_capable(CatalogDesktopTabsRequest {
+            workspace_uids: vec![workspace.into()],
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer fixture-shared".parse().unwrap());
+        let tabs = catalog
+            .list_desktop_tabs(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let tabs: Vec<gitterm_core::remote::catalog::DesktopTabs> =
+            serde_json::from_slice(&tabs.rows_json).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].tabs.is_empty());
+
+        let chats = client
+            .list_claude_chats(ListClaudeChatsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let [chat] = chats.chats.as_slice() else {
+            panic!("expected one live Claude chat");
+        };
+        assert_eq!(chat.session_uid, uid);
+        assert_eq!(chat.chat_id, id);
+        assert_eq!(chat.workspace, "Example");
+        assert_eq!(
+            chat.state(),
+            super::super::protocol::v6::ClaudeChatState::AwaitingInput
+        );
+        assert!(!chat.cwd.is_empty());
+        server.abort();
+    }
+
     #[tokio::test]
     async fn claude_clear_rekeys_the_saved_identity_and_resumes_it() {
         use gitterm_core::harness::claude_parser::{ClaudeFrameParser, ParsedFrame};
