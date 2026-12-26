@@ -3,7 +3,9 @@ use crate::agentd::stage4::rpc_tests::{fixture_with_document, request as device_
 use crate::agentd::workspace_catalog::fixture_disk_stamp;
 use futures_util::FutureExt as _;
 use gitterm_core::{
-    find::shared_local_index, preview::service::ServiceContext, work::pr_watch::LivePrs,
+    find::{shared_local_index, watch::Domain},
+    preview::service::ServiceContext,
+    work::pr_watch::LivePrs,
 };
 use serde_json::{json, Value};
 use std::{path::Path, sync::atomic::Ordering::Relaxed};
@@ -312,11 +314,30 @@ fn idle_index(root: &Path, document: Value) {
         }
     };
     refresh();
-    // Let registration and the initial PR/facts publication settle before
-    // counting the native controller's idle work.
-    for _ in 0..2 {
-        std::thread::sleep(Duration::from_secs(5));
+    // FSEvents can deliver transcript writes from before registration. Start
+    // measuring only after both the input and the walk count have settled.
+    let interval = Duration::from_secs(5);
+    let quiet = Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let activity = || (owner.passes_started(), owner.inputs.token(Domain::Index));
+    let mut last = activity();
+    let mut quiet_since = Instant::now();
+    loop {
+        let next = Instant::now() + interval;
+        std::thread::sleep(next.min(deadline).saturating_duration_since(Instant::now()));
+        assert!(
+            Instant::now() < deadline,
+            "native index setup never settled"
+        );
         refresh();
+        let now = Instant::now();
+        let current = activity();
+        if current != last {
+            last = current;
+            quiet_since = now;
+        } else if now.duration_since(quiet_since) >= quiet {
+            break;
+        }
     }
     let initial = owner.snapshot();
     let publication = live.find_publication();
