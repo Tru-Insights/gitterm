@@ -548,6 +548,7 @@ pub(crate) struct ChatPane {
     external_runs_visible: bool,
     pending_external_runs:
         std::collections::BTreeMap<String, gitterm_core::chat::external::RunView>,
+    hidden_external_runs_exit: Option<i64>,
     #[cfg(test)]
     acp_attention_owner: Option<gpui::EntityId>,
     acp_read_only: Option<String>,
@@ -590,11 +591,20 @@ impl ChatPane {
             return;
         }
         self.external_runs_visible = visible;
-        let runs = visible.then(|| std::mem::take(&mut self.pending_external_runs));
+        let runs = visible.then(|| {
+            let mut runs: Vec<_> = std::mem::take(&mut self.pending_external_runs)
+                .into_values()
+                .collect();
+            runs.sort_by(|a, b| (a.started_at_ms, &a.key).cmp(&(b.started_at_ms, &b.key)));
+            (self.hidden_external_runs_exit.take(), runs)
+        });
         self.view.update(cx, |view, cx| {
             view.set_external_runs_visible(visible, cx);
-            if let Some(runs) = runs {
-                view.set_external_runs(runs.into_values().collect(), cx);
+            if let Some((exit, runs)) = runs {
+                if let Some(at_ms) = exit {
+                    view.finish_external_runs(at_ms, cx);
+                }
+                view.set_external_runs(runs, cx);
             }
         });
     }
@@ -805,6 +815,7 @@ impl ChatPane {
             acp_visible: tokio::sync::watch::channel(false).0,
             external_runs_visible: false,
             pending_external_runs: Default::default(),
+            hidden_external_runs_exit: None,
             #[cfg(test)]
             acp_attention_owner: None,
             acp_read_only: None,
@@ -1213,6 +1224,7 @@ impl ChatPane {
             acp_visible: tokio::sync::watch::channel(false).0,
             external_runs_visible: false,
             pending_external_runs: Default::default(),
+            hidden_external_runs_exit: None,
             #[cfg(test)]
             acp_attention_owner: None,
             acp_read_only: None,
@@ -1901,6 +1913,16 @@ impl ChatPane {
             cx.emit(TurnEnded);
         }
         if exited {
+            let at_ms = chrono::Utc::now().timestamp_millis();
+            if self.external_runs_visible {
+                self.view
+                    .update(cx, |view, cx| view.finish_external_runs(at_ms, cx));
+            } else {
+                self.hidden_external_runs_exit.get_or_insert(at_ms);
+                for run in self.pending_external_runs.values_mut() {
+                    run.finish(at_ms);
+                }
+            }
             if std::mem::take(&mut self.discarding_unconfirmed_launch) {
                 self.resume_error = None;
                 self.rejected_agent_open = false;

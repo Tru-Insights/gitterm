@@ -2559,10 +2559,16 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   forwards the client's opt-in header, so the same stream carries the
   cards to another Mac. The event stays outside the transcript cursor,
   and older peers continue using their existing history and event contract.
+  An attach includes running cards and the last 50 completed cards, in
+  start order. A Claude process exit ends any still-running cards in its pane.
 - **Cost and behavior.** Seventy idle chats schedule zero discovery scans.
   One admitted batch lists the user's processes once. Ordinary rollout
   writes target their owning run and read a bounded tail on the native
-  worker. A card update uses its row index even in a 10,000-event chat.
+  worker. An untracked modification is discarded at ingress. A pending card
+  update arms a one-shot timer for that run's 500 ms delivery interval.
+  Codex process exit reads the final tail and publishes it immediately.
+  The native reader restarts with backoff after errors. A card update uses
+  its row index even in a 10,000-event chat.
   Only a changed card and its chat view receive a projection update.
   Hidden panes retain the latest updates until shown.
 - **Regression.** `hosted_codex_cards_follow_the_launch_across_bash_and_reattach`
@@ -2822,6 +2828,10 @@ changes.
     changes that leave an external symlink entry unchanged can leave its
     badge stale until the next show or an affected task write. Archive
     Finished checks the current target directory when clicked.
+15. **External Codex cards follow the hosted chat lifetime.** The app marks
+    still-running cards finished when Claude exits. The old watcher followed
+    those runs until their own exit. Up to 50 finished cards survive an app
+    restart while the agent keeps that Claude chat alive.
 
 Kept as v6: status reducer constants; no git file watchers; Find coverage
 (Claude, Codex, Pi), order and matching; the watcher floor and 60 s safety

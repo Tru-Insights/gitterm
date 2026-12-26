@@ -310,6 +310,17 @@ fn run_actor(root: PathBuf) {
                         .unwrap()
                 )
             );
+            // The PID file comes from Bash, before the non-exec fixture
+            // program replaces it. Wait for the program's own readiness.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !fs::metadata(sessions.join("rollout-non-exec.jsonl"))
+                    .is_ok_and(|info| info.len() > 0)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("non-exec fixture did not start");
             assert!(Libproc.args_and_marker(non_pid).unwrap().1.is_some());
             assert_eq!(
                 Libproc.args_and_marker(fore_pid).unwrap().1,
@@ -357,12 +368,58 @@ fn run_actor(root: PathBuf) {
             assert_eq!(next_run(&mut second, fixture_activity).await, a_update);
             assert_eq!(registry.codex_scans(), scans);
 
+            let mut rollout = OpenOptions::new()
+                .append(true)
+                .open(sessions.join("rollout-background.jsonl"))
+                .unwrap();
+            let append = |file: &mut File, text: &str| {
+                writeln!(
+                    file,
+                    "{}",
+                    serde_json::json!({
+                        "type": "event_msg",
+                        "payload": { "type": "task_complete", "last_agent_message": text },
+                    })
+                )
+                .unwrap();
+            };
+            let write_burst = async {
+                for i in 0..50 {
+                    append(&mut rollout, &format!("burst {i}"));
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                }
+            };
+            let read_burst = async {
+                let mut updates = 0;
+                loop {
+                    let update = next_run(&mut b, |run| {
+                        run.activity
+                            .as_ref()
+                            .is_some_and(|a| a.text.starts_with("Finished: burst "))
+                    })
+                    .await;
+                    updates += 1;
+                    if update.activity.unwrap().text == "Finished: burst 49" {
+                        return updates;
+                    }
+                }
+            };
+            let ((), updates) = tokio::join!(write_burst, read_burst);
+            assert!(
+                (1..=4).contains(&updates),
+                "50 rapid writes sent {updates} updates"
+            );
+            append(&mut rollout, "exit tail");
             // This tool already finished. Its later process exit must not
             // rely on another Bash trigger or restart discovery.
             background.steps.write_all(b"3").unwrap();
             let finished = |run: &RunView| run.state == RunState::Finished;
             let b_end = next_run(&mut b, finished).await;
             assert_eq!(b_end.key, b_run.key);
+            assert_eq!(b_end.activity.as_ref().unwrap().text, "Finished: exit tail");
+            let (_reattach, mut reattached, _) =
+                open(&mut client, attach_message(&b_id, None, ""), true).await;
+            assert_eq!(next_run(&mut reattached, |_| true).await, b_end);
 
             foreground.steps.write_all(b"3").unwrap();
             terminal.steps.write_all(b"3").unwrap();

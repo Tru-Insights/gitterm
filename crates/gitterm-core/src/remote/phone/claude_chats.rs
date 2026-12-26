@@ -764,16 +764,47 @@ impl ChatState {
 type RunUpdate = Arc<HarnessEvent>;
 
 struct ExternalRuns {
-    latest: std::collections::BTreeMap<String, crate::chat::external::RunView>,
+    running: HashMap<String, crate::chat::external::RunView>,
+    finished: VecDeque<crate::chat::external::RunView>,
     updates: broadcast::Sender<RunUpdate>,
 }
 
 impl Default for ExternalRuns {
     fn default() -> Self {
         Self {
-            latest: Default::default(),
+            running: HashMap::new(),
+            finished: VecDeque::new(),
             updates: broadcast::channel(64).0,
         }
+    }
+}
+
+impl ExternalRuns {
+    fn remember(&mut self, run: &crate::chat::external::RunView) {
+        use crate::chat::external::RunState;
+        match run.state {
+            RunState::Running => {
+                self.running.insert(run.key.clone(), run.clone());
+            }
+            RunState::Finished => {
+                self.running.remove(&run.key);
+                self.finished.push_back(run.clone());
+                if self.finished.len() > 50 {
+                    self.finished.pop_front();
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Vec<crate::chat::external::RunView> {
+        let mut runs: Vec<_> = self
+            .running
+            .values()
+            .chain(&self.finished)
+            .cloned()
+            .collect();
+        runs.sort_by(|a, b| (a.started_at_ms, &a.key).cmp(&(b.started_at_ms, &b.key)));
+        runs
     }
 }
 
@@ -1427,7 +1458,7 @@ impl Chat {
         let mut state = self.external_runs.lock().unwrap();
         let state = state.get_or_insert_with(ExternalRuns::default);
         (
-            HarnessEvent::ExternalRuns(state.latest.values().cloned().collect()),
+            HarnessEvent::ExternalRuns(state.snapshot()),
             state.updates.subscribe(),
         )
     }
@@ -1436,7 +1467,7 @@ impl Chat {
         let mut state = self.external_runs.lock().unwrap();
         let state = state.get_or_insert_with(ExternalRuns::default);
         for run in &runs {
-            state.latest.insert(run.key.clone(), run.clone());
+            state.remember(run);
         }
         let _ = state
             .updates
@@ -2545,6 +2576,39 @@ pub(super) fn test_event_channel() -> (TestEvents, mpsc::UnboundedReceiver<Runti
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn external_run_snapshot_orders_starts_and_keeps_the_last_fifty_finished() {
+        use crate::chat::external::{RunState, RunView};
+
+        let run = |i| -> RunView {
+            serde_json::from_value(serde_json::json!({
+                "key": format!("fixture-{i}"), "pid": i, "started_at_ms": i,
+                "state": "running", "add_dirs": [], "subagents": []
+            }))
+            .unwrap()
+        };
+        let chat = Chat::external("fixture".into(), "/fixture/repo".into(), None);
+        chat.update_external_runs(vec![run(60), run(0)]);
+        for i in (1..=55).rev() {
+            let mut run = run(i);
+            run.finish(120 - i64::from(i));
+            chat.update_external_runs(vec![run]);
+        }
+        let (HarnessEvent::ExternalRuns(runs), _) = chat.watch_external_runs() else {
+            panic!("expected a run snapshot");
+        };
+        assert_eq!(
+            runs.iter().map(|run| run.started_at_ms).collect::<Vec<_>>(),
+            (0..=50).chain([60]).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            runs.iter()
+                .filter(|run| run.state == RunState::Finished)
+                .count(),
+            50
+        );
+    }
 
     #[test]
     fn replacing_history_keeps_process_settings_but_clears_turn_authority() {

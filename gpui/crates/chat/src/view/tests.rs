@@ -5348,11 +5348,8 @@ fn live_outside_tool_codex_run_updates_one_card_and_roster_without_persistence(
         );
         view.set_roster(vec![], cx);
         assert_eq!(view.roster.len(), 2);
-        let mut done = run;
-        done.state = RunState::Finished;
-        done.ended_at_ms = Some(2000);
-        done.subagents[0].state = "done".into();
-        view.set_external_runs(vec![done], cx);
+        view.finish_external_runs(2000, cx);
+        assert_eq!(view.external_runs[&run.key].ended_at_ms, Some(2000));
         assert_eq!(view.model.rows.len(), count + 1);
         assert!(view.model.rows[count].title.ends_with("finished"));
         assert!(

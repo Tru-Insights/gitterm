@@ -19,15 +19,17 @@ use std::{
         atomic::{AtomicU32, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 type Output = mpsc::UnboundedSender<RuntimeEvent>;
+const RUN_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct CodexRuns {
-    worker: OnceLock<Option<Arc<Inbox>>>,
+    worker: Mutex<Option<Arc<Inbox>>>,
     listener: OnceLock<Arc<CodexRolloutListener>>,
 }
 
@@ -37,16 +39,9 @@ impl CodexRuns {
             let owner = Arc::downgrade(self);
             Arc::new(move |path, new_file| {
                 let Some(owner) = owner.upgrade() else { return };
-                if let Some(Some(inbox)) = owner.worker.get() {
-                    if inbox.chats.load(Ordering::Acquire) == 0 {
-                        return;
-                    }
-                    inbox.submit(|work| {
-                        work.files
-                            .entry(path.to_path_buf())
-                            .and_modify(|created| *created |= new_file)
-                            .or_insert(new_file);
-                    });
+                let inbox = owner.worker.lock().unwrap().clone();
+                if let Some(inbox) = inbox {
+                    inbox.submit_file(path, new_file);
                 }
             })
         });
@@ -60,17 +55,20 @@ impl CodexRuns {
         config: ClaudeSessionConfig,
         resolve_program: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
     ) -> (ClaudeSession, mpsc::UnboundedReceiver<RuntimeEvent>) {
-        let worker = self.worker.get_or_init(|| match Inbox::start() {
-            Ok(inbox) => Some(inbox),
-            Err(error) => {
-                eprintln!("[codex-exec] start native run watcher: {error}");
-                None
+        let worker = {
+            let mut worker = self.worker.lock().unwrap();
+            if worker.is_none() {
+                match Inbox::start() {
+                    Ok(inbox) => *worker = Some(inbox),
+                    Err(error) => eprintln!("[codex-exec] start native run watcher: {error}"),
+                }
             }
-        });
+            worker.clone()
+        };
         let marker = worker.as_ref().map(|_| Uuid::new_v4());
         let (session, pid, mut events) =
             ClaudeSession::spawn_attributed_runtime(config, marker, resolve_program);
-        let Some((inbox, marker)) = worker.clone().zip(marker) else {
+        let Some((inbox, marker)) = worker.zip(marker) else {
             return (session, events);
         };
         let (output, receiver) = mpsc::unbounded_channel();
@@ -116,15 +114,16 @@ impl CodexRuns {
     #[cfg(test)]
     pub(super) fn scans(&self) -> u64 {
         self.worker
-            .get()
-            .and_then(Option::as_ref)
+            .lock()
+            .unwrap()
+            .as_ref()
             .map_or(0, |inbox| inbox.scans.load(Ordering::Relaxed))
     }
 }
 
 impl Drop for CodexRuns {
     fn drop(&mut self) {
-        if let Some(Some(inbox)) = self.worker.get() {
+        if let Some(inbox) = self.worker.get_mut().unwrap() {
             inbox.submit(|work| work.stop = true);
         }
     }
@@ -173,6 +172,7 @@ struct Inbox {
     queue: OwnedFd,
     chats: AtomicUsize,
     work: Mutex<Work>,
+    tracked_files: Mutex<HashSet<PathBuf>>,
     #[cfg(test)]
     scans: std::sync::atomic::AtomicU64,
 }
@@ -194,15 +194,55 @@ impl Inbox {
             queue,
             chats: AtomicUsize::new(0),
             work: Mutex::default(),
+            tracked_files: Mutex::default(),
             #[cfg(test)]
             scans: Default::default(),
         });
         inbox.change(0, libc::EVFILT_USER, libc::EV_ADD | libc::EV_CLEAR, 0, 0)?;
         let worker = inbox.clone();
         std::thread::Builder::new()
-            .name("codex-run-events".into())
-            .spawn(move || State::default().run(&worker))?;
+            .name("codex-run-supervisor".into())
+            .spawn(move || worker.supervise())?;
         Ok(inbox)
+    }
+
+    fn supervise(&self) {
+        let mut state = State::default();
+        let mut delay = Duration::from_millis(100);
+        loop {
+            let started = Instant::now();
+            let result = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("codex-run-events".into())
+                    .spawn_scoped(scope, || state.run(self))?
+                    .join()
+                    .map_err(|_| io::Error::other("native run watcher panicked"))?
+            });
+            let Err(error) = result else { return };
+            if self.work.lock().unwrap().stop {
+                return;
+            }
+            if started.elapsed() >= Duration::from_secs(30) {
+                delay = Duration::from_millis(100);
+            }
+            eprintln!("[codex-exec] restart native run watcher after {delay:?}: {error}");
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_secs(5));
+        }
+    }
+
+    fn submit_file(&self, path: &Path, new_file: bool) {
+        if self.chats.load(Ordering::Acquire) == 0
+            || (!new_file && !self.tracked_files.lock().unwrap().contains(path))
+        {
+            return;
+        }
+        self.submit(|work| {
+            work.files
+                .entry(path.to_path_buf())
+                .and_modify(|created| *created |= new_file)
+                .or_insert(new_file);
+        });
     }
 
     fn submit<T>(&self, update: impl FnOnce(&mut Work) -> T) {
@@ -224,12 +264,24 @@ impl Inbox {
         fflags: u32,
         birth: i64,
     ) -> io::Result<()> {
+        self.change_event(ident, filter, flags, fflags, birth, 0)
+    }
+
+    fn change_event(
+        &self,
+        ident: usize,
+        filter: i16,
+        flags: u16,
+        fflags: u32,
+        birth: i64,
+        data: isize,
+    ) -> io::Result<()> {
         let event = libc::kevent {
             ident,
             filter,
             flags,
             fflags,
-            data: 0,
+            data,
             udata: birth as usize as *mut libc::c_void,
         };
         // SAFETY: event is one complete change; no output buffer is requested.
@@ -262,6 +314,21 @@ impl Inbox {
     fn forget_exit(&self, key: RunKey) {
         let _ = self.change(key.0 as usize, libc::EVFILT_PROC, libc::EV_DELETE, 0, 0);
     }
+
+    fn arm_update(&self, key: RunKey, delay: Duration) -> io::Result<()> {
+        self.change_event(
+            key.0 as usize,
+            libc::EVFILT_TIMER,
+            libc::EV_ADD | libc::EV_ONESHOT,
+            libc::NOTE_NSECONDS,
+            key.1,
+            delay.as_nanos().max(1) as isize,
+        )
+    }
+
+    fn cancel_update(&self, key: RunKey) {
+        let _ = self.change(key.0 as usize, libc::EVFILT_TIMER, libc::EV_DELETE, 0, 0);
+    }
 }
 
 #[derive(Default)]
@@ -279,6 +346,13 @@ struct State {
     pending_paths: HashMap<RunKey, PathBuf>,
     incomplete_files: HashSet<PathBuf>,
     unlinked_subagents: HashMap<String, HashSet<PathBuf>>,
+    updates: HashMap<RunKey, RunPublication>,
+}
+
+struct RunPublication {
+    last_sent: Instant,
+    pending: Option<RunView>,
+    tab: usize,
 }
 
 #[derive(Default)]
@@ -316,7 +390,7 @@ fn same_process(key: RunKey) -> bool {
 }
 
 impl State {
-    fn run(&mut self, inbox: &Inbox) {
+    fn run(&mut self, inbox: &Inbox) -> io::Result<()> {
         // SAFETY: kevent records are plain data; only initialized results are read.
         let mut events: [libc::kevent; 32] = unsafe { std::mem::zeroed() };
         loop {
@@ -336,8 +410,7 @@ impl State {
                 if error.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                eprintln!("[codex-exec] read native run events: {error}");
-                break;
+                return Err(error);
             }
             let events = &events[..count as usize];
             let mut work = if events.iter().any(|event| event.filter == libc::EVFILT_USER) {
@@ -346,7 +419,7 @@ impl State {
                 Work::default()
             };
             if work.stop {
-                break;
+                return Ok(());
             }
             for event in events
                 .iter()
@@ -368,6 +441,20 @@ impl State {
                     );
                 }
             }
+            for event in events
+                .iter()
+                .filter(|event| event.filter == libc::EVFILT_TIMER)
+            {
+                let key = (event.ident as u32, event.udata as usize as i64);
+                if let Some(update) = self.updates.get_mut(&key) {
+                    if let Some(view) = update.pending.take() {
+                        update.last_sent = Instant::now();
+                        if let Some((output, _)) = self.outputs.get(&update.tab) {
+                            send_run(output, view);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -387,13 +474,14 @@ impl State {
                 for key in keys {
                     inbox.forget_exit(key);
                     self.watcher.forget(key);
-                    self.remove_paths(key);
+                    self.remove_paths(inbox, key);
+                    self.remove_update(inbox, key);
                 }
             }
         }
         if self.launches.is_empty() {
             self.seen.clear();
-            self.incomplete_files.clear();
+            self.clear_incomplete_files(inbox);
             self.unlinked_subagents.clear();
             return;
         }
@@ -420,7 +508,7 @@ impl State {
             } else if (created || self.incomplete_files.contains(&path))
                 && (!self.views.is_empty() || !updates.is_empty())
             {
-                self.route_new_file(path, &mut updates);
+                self.route_new_file(inbox, path, &mut updates);
             }
         }
         let mut updates: Vec<_> = updates.into_iter().collect();
@@ -554,14 +642,20 @@ impl State {
         true
     }
 
-    fn route_new_file(&mut self, path: PathBuf, updates: &mut HashMap<RunKey, Vec<PathBuf>>) {
+    fn route_new_file(
+        &mut self,
+        inbox: &Inbox,
+        path: PathBuf,
+        updates: &mut HashMap<RunKey, Vec<PathBuf>>,
+    ) {
         use gitterm_core::codex_exec::{read_session_meta, RolloutSource};
         match read_session_meta(&path) {
             Ok(None) => {
+                inbox.tracked_files.lock().unwrap().insert(path.clone());
                 self.incomplete_files.insert(path);
             }
             Ok(Some(meta)) => {
-                self.incomplete_files.remove(&path);
+                self.complete_file(inbox, &path);
                 if let RolloutSource::Subagent {
                     parent_thread_id, ..
                 } = meta.source
@@ -583,33 +677,51 @@ impl State {
                 }
             }
             Err(_) => {
-                self.incomplete_files.remove(&path);
+                self.complete_file(inbox, &path);
             }
         }
     }
 
-    fn remove_paths(&mut self, key: RunKey) {
+    fn complete_file(&mut self, inbox: &Inbox, path: &Path) {
+        if self.incomplete_files.remove(path) && !self.by_path.contains_key(path) {
+            inbox.tracked_files.lock().unwrap().remove(path);
+        }
+    }
+
+    fn clear_incomplete_files(&mut self, inbox: &Inbox) {
+        let mut tracked = inbox.tracked_files.lock().unwrap();
+        for path in self.incomplete_files.drain() {
+            if !self.by_path.contains_key(&path) {
+                tracked.remove(&path);
+            }
+        }
+    }
+
+    fn remove_paths(&mut self, inbox: &Inbox, key: RunKey) {
         self.pending.remove(&key);
         if let Some(path) = self.pending_paths.remove(&key) {
-            self.unwatch_file(&path, key);
+            self.unwatch_file(inbox, &path, key);
         }
         if let Some(view) = self.views.remove(&key) {
             for path in session_paths(&view) {
-                self.unwatch_file(path, key);
+                self.unwatch_file(inbox, path, key);
             }
         }
         if self.views.is_empty() {
-            self.incomplete_files.clear();
+            self.clear_incomplete_files(inbox);
             self.unlinked_subagents.clear();
         }
     }
 
-    fn unwatch_file(&mut self, path: &Path, key: RunKey) {
+    fn unwatch_file(&mut self, inbox: &Inbox, path: &Path, key: RunKey) {
         if let Some(file) = self.by_path.get_mut(path) {
             file.runs.remove(&key);
             if file.runs.is_empty() {
                 if let Some((cookie, _)) = self.by_path.remove(path).and_then(|file| file.watch) {
                     self.file_events.remove(&cookie);
+                }
+                if !self.incomplete_files.contains(path) {
+                    inbox.tracked_files.lock().unwrap().remove(path);
                 }
             }
         }
@@ -618,6 +730,11 @@ impl State {
     fn watch_file(&mut self, inbox: &Inbox, path: &Path, key: RunKey) {
         let file = self.by_path.entry(path.to_path_buf()).or_default();
         if file.runs.is_empty() {
+            inbox
+                .tracked_files
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf());
             // FSEvents supplies discovery. A vnode event also reports writes
             // while an open rollout is still being appended.
             self.next_file += 1;
@@ -673,7 +790,7 @@ impl State {
                 .chain(new_candidate.as_deref())
                 .collect();
             for path in old_paths.difference(&new_paths) {
-                self.unwatch_file(path, key);
+                self.unwatch_file(inbox, path, key);
             }
             let added: Vec<_> = new_paths
                 .difference(&old_paths)
@@ -705,17 +822,66 @@ impl State {
             self.views.insert(key, view.clone());
         } else {
             if let Some(path) = old_candidate {
-                self.unwatch_file(&path, key);
+                self.unwatch_file(inbox, &path, key);
             }
-            self.remove_paths(key);
+            self.remove_paths(inbox, key);
         }
-        if let Some((output, keys)) = self.outputs.get_mut(&tab) {
-            if !live {
+        if live {
+            self.publish(inbox, key, tab, view);
+        } else {
+            self.remove_update(inbox, key);
+            if let Some((output, keys)) = self.outputs.get_mut(&tab) {
                 keys.remove(&key);
+                send_run(output, view);
             }
-            let _ = output.send(RuntimeEvent::Harness(HarnessEvent::ExternalRuns(vec![
-                view,
-            ])));
         }
     }
+
+    fn publish(&mut self, inbox: &Inbox, key: RunKey, tab: usize, view: RunView) {
+        let now = Instant::now();
+        match self.updates.entry(key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(RunPublication {
+                    last_sent: now,
+                    pending: None,
+                    tab,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let update = entry.get_mut();
+                if update.pending.is_some() {
+                    update.pending = Some(view);
+                    return;
+                }
+                let delay = RUN_UPDATE_INTERVAL.saturating_sub(now - update.last_sent);
+                if !delay.is_zero() {
+                    match inbox.arm_update(key, delay) {
+                        Ok(()) => update.pending = Some(view),
+                        Err(error) => eprintln!("[codex-exec] defer run {} update: {error}", key.0),
+                    }
+                    return;
+                }
+                update.last_sent = now;
+            }
+        }
+        if let Some((output, _)) = self.outputs.get(&tab) {
+            send_run(output, view);
+        }
+    }
+
+    fn remove_update(&mut self, inbox: &Inbox, key: RunKey) {
+        if self
+            .updates
+            .remove(&key)
+            .is_some_and(|update| update.pending.is_some())
+        {
+            inbox.cancel_update(key);
+        }
+    }
+}
+
+fn send_run(output: &Output, view: RunView) {
+    let _ = output.send(RuntimeEvent::Harness(HarnessEvent::ExternalRuns(vec![
+        view,
+    ])));
 }

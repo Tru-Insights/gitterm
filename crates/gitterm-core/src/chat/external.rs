@@ -52,3 +52,15 @@ pub struct RunView {
     pub activity: Option<Activity>,
     pub subagents: Vec<SubagentView>,
 }
+
+impl RunView {
+    pub fn finish(&mut self, at_ms: i64) {
+        if self.state == RunState::Running {
+            self.state = RunState::Finished;
+            self.ended_at_ms = Some(at_ms);
+            for subagent in &mut self.subagents {
+                subagent.state = "done".into();
+            }
+        }
+    }
+}

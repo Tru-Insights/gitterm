@@ -3,6 +3,20 @@ use super::*;
 use gitterm_core::chat::external::{RunState, RunView};
 
 impl ChatView {
+    pub fn finish_external_runs(&mut self, at_ms: i64, cx: &mut Context<Self>) {
+        let runs = self
+            .external_runs
+            .values()
+            .filter(|run| run.state == RunState::Running)
+            .cloned()
+            .map(|mut run| {
+                run.finish(at_ms);
+                run
+            })
+            .collect();
+        self.set_external_runs(runs, cx);
+    }
+
     pub fn set_external_runs(&mut self, runs: Vec<RunView>, cx: &mut Context<Self>) {
         let count = self.model.rows.len();
         let following = self.scroller.read(cx).is_following_tail();
