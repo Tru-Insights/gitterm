@@ -38,7 +38,7 @@ impl Desktop {
                     {
                         "name": "Fixture", "abbrev": "F", "dir": dir, "color": "blue",
                         "workspace_uid": WS,
-                        "tabs": [{"dir": dir, "session_uid": SESSION, "task_id": "fixture-task"}],
+                        "tabs": [{"dir": dir, "session_uid": SESSION, "tab_kind": "agent", "task_id": "fixture-task"}],
                     },
                     {
                         "name": "Foreign", "abbrev": "X", "dir": dir, "color": "blue",
@@ -1421,6 +1421,78 @@ async fn unmapped_task_keeps_session_front_and_refused_focus_clears_it() {
 }
 
 #[tokio::test]
+async fn mapped_worker_terminal_without_a_row_suppresses_its_front_task_notice() {
+    let app = Desktop::new().await;
+    let mut store = app.task_store();
+    let mut task = task_fixture(&app, TASK);
+    const WORKER: &str = "fixture-worker-terminal";
+    task.sessions.push(TaskSessionRecord {
+        task_session_id: WORKER.into(),
+        label: "Fixture terminal".into(),
+        harness: None,
+        conversation: None,
+        objective_delivery: Default::default(),
+        worker: None,
+        extra: Default::default(),
+        launch_identity: None,
+        created_at: STAMP.into(),
+        updated_at: STAMP.into(),
+    });
+    store.insert(task).unwrap();
+    app.hub.task_commits(&store, [], [], true);
+    assert!(app.hub.test_session(WORKER).is_none());
+
+    let mut front = app.watch("front", true, None, 0);
+    let mut back = app.watch("back", true, None, 0);
+    let focus = Front {
+        workspace: Some(WS.into()),
+        session: Some(WORKER.into()),
+        task: Some(TASK.into()),
+    };
+    let wrong_task = app.hub.set_front(
+        key("front"),
+        "wrong-task".into(),
+        Front {
+            task: Some("other-task".into()),
+            ..focus.clone()
+        },
+    );
+    assert_eq!(wrong_task.err().unwrap().code(), Code::PermissionDenied);
+    assert!(app
+        .hub
+        .set_front(key("front"), "focus-worker".into(), focus)
+        .unwrap()
+        .is_some());
+    app.hub
+        .visit(
+            key("front").principal,
+            pb::AttentionVisitRequest {
+                request_id: "visit-worker".into(),
+                session_uid: WORKER.into(),
+            },
+            app.at(6),
+        )
+        .unwrap();
+    let now = app.at(6);
+    {
+        let mut state = app.hub.state.lock().unwrap();
+        app.hub.set_row(
+            &mut state,
+            TargetId::Task(TASK.into()),
+            Some(Projection {
+                workspace: WS.into(),
+                reason: Some(AttentionReason::HumanInputRequired),
+                ..Default::default()
+            }),
+            now,
+        );
+        app.hub.observe(&mut state, now);
+    }
+    assert!(notices(&mut front).is_empty());
+    assert_eq!(notices(&mut back).len(), 1);
+}
+
+#[tokio::test]
 async fn a_tab_moved_in_two_catalog_revisions_keeps_pending_input() {
     let app = Desktop::new().await;
     app.chat_event(input_request("move-pending"));
@@ -1462,6 +1534,82 @@ async fn a_tab_moved_in_two_catalog_revisions_keeps_pending_input() {
     assert_eq!(row.pending, 1);
     assert_eq!(row.reason, Some(AttentionReason::HumanInputRequired));
     assert_eq!(row.workspace, DESTINATION);
+}
+
+#[tokio::test]
+async fn a_delegation_completed_between_catalog_revisions_reaches_the_moved_parent() {
+    let app = Desktop::new().await;
+    let mut store = app.task_store();
+    let id = delegation_fixture(&app, &mut store, DelegationKind::Consult);
+    app.hub.task_commits(&store, [], [], true);
+    let old = app.hub.catalog().unwrap();
+    let mut removed = (*old).clone();
+    let tabs = std::mem::replace(&mut removed.document["workspaces"][0]["tabs"], json!([]));
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    store
+        .complete_delegation(&id, delegation_result(), STAMP)
+        .unwrap();
+    app.hub.task_commits(&store, [], [0], false);
+    assert!(app.hub.test_session(SESSION).is_none());
+
+    const DESTINATION: &str = "fixture-attention-destination";
+    let mut moved = removed.clone();
+    moved
+        .document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"workspace_uid": DESTINATION, "tabs": tabs}));
+    moved.index_workspace_rows();
+    app.hub
+        .reconcile_catalog_chats(&removed, &moved, &HashSet::from([DESTINATION]), app.at(2));
+    let row = app.hub.test_session(SESSION).unwrap();
+    assert_eq!(row.workspace_uid, DESTINATION);
+    assert_eq!(row.reason(), pb::SessionAttentionReason::DelegationReady);
+}
+
+#[tokio::test]
+async fn catalog_removal_releases_a_terminal_parents_delegation_marker() {
+    let app = Desktop::new().await;
+    let mut store = app.task_store();
+    let id = delegation_fixture(&app, &mut store, DelegationKind::Consult);
+    app.hub.task_commits(&store, [], [], true);
+    store
+        .complete_delegation(&id, delegation_result(), STAMP)
+        .unwrap();
+    app.hub.task_commits(&store, [], [0], false);
+    assert_eq!(reason(&app), pb::SessionAttentionReason::DelegationReady);
+    let mut old = (*app.hub.catalog().unwrap()).clone();
+    old.document["workspaces"][0]["tabs"][0]["tab_kind"] = "terminal".into();
+    let mut removed = old.clone();
+    removed.document["workspaces"][0]["tabs"] = json!([]);
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    assert!(app.hub.test_session(SESSION).is_none());
+    let state = app.hub.state.lock().unwrap();
+    assert!(!state.chats.contains_key(SESSION));
+    assert!(!state.removed_catalog_chats.contains_key(SESSION));
+}
+
+#[tokio::test]
+async fn explicit_chat_close_before_catalog_removal_never_becomes_a_pending_move() {
+    let app = Desktop::new().await;
+    app.chat_event(input_request("before-close"));
+    app.hub.close_chat(SESSION);
+    app.chat_event(input_request("late-event"));
+    assert!(app.hub.test_session(SESSION).is_none());
+
+    let old = app.hub.catalog().unwrap();
+    let mut removed = (*old).clone();
+    removed.document["workspaces"][0]["tabs"] = json!([]);
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    let state = app.hub.state.lock().unwrap();
+    assert!(!state.chats.contains_key(SESSION));
+    assert!(!state.removed_catalog_chats.contains_key(SESSION));
+    assert!(!state.closed_catalog_chats.contains(SESSION));
 }
 
 #[tokio::test]

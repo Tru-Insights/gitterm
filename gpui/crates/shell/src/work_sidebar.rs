@@ -361,6 +361,7 @@ pub struct WorkSidebar {
     rename_subscription: Option<Subscription>,
     edit_subscription: Option<Subscription>,
     tasks: Vec<gitterm_core::tasks::TaskRecord>,
+    tasks_revision: u64,
     mirror_workers: Option<MirrorWorkers>,
     running_task_ids: HashSet<String>,
     running_chats: Vec<(PathBuf, Option<String>)>,
@@ -484,6 +485,7 @@ impl WorkSidebar {
             rename_subscription: None,
             edit_subscription: None,
             tasks: vec![],
+            tasks_revision: 0,
             mirror_workers: None,
             running_task_ids: HashSet::new(),
             running_chats: vec![],
@@ -566,6 +568,10 @@ impl WorkSidebar {
 
     pub fn tasks(&self) -> &[gitterm_core::tasks::TaskRecord] {
         &self.tasks
+    }
+
+    pub(crate) fn shell_inputs(&self) -> (u64, bool) {
+        (self.tasks_revision, self.confirm_open())
     }
 
     /// Distinct live repo roots in Iced's newest-chat order, with exact activity
@@ -1274,7 +1280,10 @@ impl WorkSidebar {
                                 data.branches.clone(),
                             );
                             this.workspace = data.facts;
-                            this.tasks = data.tasks;
+                            if this.tasks != data.tasks {
+                                this.tasks = data.tasks;
+                                this.tasks_revision += 1;
+                            }
                             this.running_task_ids = data.running_task_ids;
                             this.repo_recency = data.repo_recency;
                             this.pull_requests = data.pull_requests;

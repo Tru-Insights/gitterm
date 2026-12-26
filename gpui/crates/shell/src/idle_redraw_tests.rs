@@ -7,6 +7,7 @@ thread_local! {
     pub(super) static TASK_PANE_SYNCS: Cell<usize> = const { Cell::new(0) };
     pub(super) static DIRECTORY_SCANS: Cell<usize> = const { Cell::new(0) };
     pub(super) static NOTIFICATION_SYNCS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static NOTIFICATION_BINDINGS: Cell<usize> = const { Cell::new(0) };
     pub(super) static SPINE_CLOCK_TICKS: Cell<usize> = const { Cell::new(0) };
     pub(super) static PANE_RENDERS: RefCell<HashMap<gpui::EntityId, usize>> = RefCell::new(HashMap::new());
     pub(super) static SHELL_RENDERS: Cell<usize> = const { Cell::new(0) };
@@ -149,6 +150,9 @@ fn wait_for_idle_loads(
     // counting idle notifications.
     let fixture = crate::repo_client::attach_fixture_scope(cx, &checkout, &[]);
     owner.update(cx, |owner, cx| owner.refresh_repo_scope(cx));
+    // The fixture swaps the Repo scope after mounting Work. Apply the new
+    // scope now so the first unrelated branch reply cannot land in a sample.
+    shell.update(cx, |shell, cx| shell.sync_work_watch(cx));
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         cx.run_until_parked();
@@ -158,10 +162,12 @@ fn wait_for_idle_loads(
         let facts_ready = shell.read_with(cx, |shell, _| {
             shell.roster_facts.is_some() || shell.roster_facts_error.is_some()
         });
-        if status_ready
-            && facts_ready
-            && sidebar.read_with(cx, |sidebar, _| sidebar.initial_load_complete())
-        {
+        let work_ready = sidebar.read_with(cx, |sidebar, _| {
+            sidebar.initial_load_complete()
+                && (sidebar.fixture_branch_generation().is_none()
+                    || sidebar.fixture_has_branch_snapshot())
+        });
+        if status_ready && facts_ready && work_ready {
             break;
         }
         assert!(
@@ -424,6 +430,23 @@ fn cached_work_sidebar_is_told_when_running_chats_change(cx: &mut TestAppContext
     );
     shell.update(cx, |shell, cx| shell.sync_work_running(cx));
     assert_eq!(notifies.get(), 1, "no change, no sidebar redraw");
+}
+
+#[gpui::test]
+fn work_sidebar_branch_decoration_does_not_publish_shell(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h5_tests::fixture(cx);
+    h2_tests::draw(cx);
+    let sidebar = shell.read_with(cx, |shell, cx| {
+        shell.work_sidebars[&shell.active_workspace(cx).unwrap()].clone()
+    });
+    let notifies = Rc::new(Cell::new(0));
+    let count = notifies.clone();
+    let _observer = cx.update(|_, cx| cx.observe(&shell, move |_, _| count.set(count.get() + 1)));
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.set_review_checkout(Some("/fixture/checkout".into()), cx);
+    });
+    assert_eq!(notifies.get(), 0);
 }
 
 type BigChats = Vec<(Entity<Pane>, Entity<chat::ChatPane>)>;
@@ -699,18 +722,26 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
     let resolved_clock_ticks = SPINE_CLOCK_TICKS.get();
     let resolved_pulse_events = pulse_events.get();
     eprintln!("TRU-274 resolved budget: {resolved:?}");
-    let hidden = if wire.is_none() {
+    let hidden = {
         reset();
+        NOTIFICATION_BINDINGS.set(0);
+        let fronts = wire.as_ref().map(notifications::tests::Wire::front_count);
         chats[70].0.update(cx, |pane, cx| {
             pane.title = "Changed hidden title".into();
             cx.notify();
         });
         cx.run_until_parked();
+        assert_eq!(
+            NOTIFICATION_BINDINGS.get(),
+            0,
+            "titles do not change bindings"
+        );
+        if let Some(wire) = &wire {
+            assert_eq!(Some(wire.front_count()), fronts);
+        }
         let hidden = snapshot();
         eprintln!("TRU-274 hidden mutation budget: {hidden:?}");
-        Some(hidden)
-    } else {
-        None
+        hidden
     };
     reset();
     shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
@@ -749,15 +780,13 @@ fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) 
             .iter()
             .all(|(id, count)| *id == visible && *count <= resolved_clock_ticks)
     );
-    if let Some(hidden) = hidden {
-        assert_eq!(hidden.0, [0, 1, 1]);
-        assert!(hidden.1 <= 1);
-        assert_eq!(
-            (hidden.2, hidden.4),
-            (1, 1),
-            "base prepare and notification synchronization semantics"
-        );
-    }
+    assert_eq!(hidden.0, [0, 1, 1]);
+    assert!(hidden.1 <= 1);
+    assert_eq!(
+        (hidden.2, hidden.4),
+        (1, 1),
+        "base prepare and notification synchronization semantics"
+    );
     assert_eq!(unchanged_facts, 0, "unchanged saved facts");
 }
 

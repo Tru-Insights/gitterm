@@ -58,6 +58,18 @@ pub(super) struct Worker {
     needs_input: bool,
 }
 
+impl Worker {
+    pub(super) fn mapped_workspace(&self) -> Option<&str> {
+        self.task.as_ref().map(|_| self.workspace.as_str())
+    }
+
+    pub(super) fn belongs_to(&self, workspace: Option<&str>, task: Option<&str>) -> bool {
+        self.mapped_workspace()
+            .is_some_and(|mapped| Some(mapped) == workspace)
+            && self.task.as_deref() == task
+    }
+}
+
 #[cfg(test)]
 impl Worker {
     pub(super) fn fixture(workspace: &str) -> Self {
@@ -123,10 +135,13 @@ impl AttentionHub {
             return;
         }
         let mut state = self.state.lock().unwrap();
+        if state.closed_catalog_chats.contains(session) {
+            return;
+        }
         let now = Time::now();
         state.expire(now);
         let front = parent_is_front(&state, session);
-        let between_workspaces = state.removed_catalog_chats.contains(session);
+        let between_workspaces = state.removed_catalog_chats.contains_key(session);
         let existing = state.chats.get(session);
         let update_workspace = existing.is_none()
             || existing.is_some_and(|chat| chat.workspace != workspace)
@@ -196,40 +211,64 @@ impl AttentionHub {
         changed: &HashSet<&str>,
         now: Time,
     ) {
-        fn sessions<'a>(catalog: &'a Snapshot, uid: &str) -> impl Iterator<Item = &'a str> {
+        fn sessions<'a>(catalog: &'a Snapshot, uid: &str) -> impl Iterator<Item = (&'a str, bool)> {
             catalog
                 .workspace_row(uid)
                 .filter(|_| admitted(catalog, uid))
                 .and_then(|row| row["tabs"].as_array())
                 .into_iter()
                 .flatten()
-                .filter_map(|tab| tab["session_uid"].as_str())
+                .filter_map(|tab| {
+                    Some((
+                        tab["session_uid"].as_str()?,
+                        tab["tab_kind"].as_str() == Some("agent"),
+                    ))
+                })
         }
         let mut removed = Vec::new();
         let mut added = HashMap::new();
         for uid in changed {
-            let previous: HashSet<_> = sessions(old, uid).collect();
-            let next: HashSet<_> = sessions(new, uid).collect();
-            removed.extend(previous.difference(&next).map(|session| (*uid, *session)));
-            added.extend(next.difference(&previous).map(|session| (*session, *uid)));
+            let previous: HashMap<_, _> = sessions(old, uid).collect();
+            let next: HashMap<_, _> = sessions(new, uid).collect();
+            removed.extend(
+                previous
+                    .iter()
+                    .filter(|(session, _)| !next.contains_key(*session))
+                    .map(|(session, chat_tab)| (*uid, *session, *chat_tab)),
+            );
+            added.extend(
+                next.keys()
+                    .filter(|session| !previous.contains_key(*session))
+                    .map(|session| (*session, *uid)),
+            );
         }
         if removed.is_empty() && added.is_empty() {
             return;
         }
         let mut state = self.state.lock().unwrap();
         let mut observed = false;
-        for (workspace, session) in removed {
+        for (workspace, session, chat_tab) in removed {
+            if state.closed_catalog_chats.remove(session) {
+                continue;
+            }
             if state
                 .chats
                 .get(session)
-                .is_none_or(|chat| chat.workspace != workspace)
+                .is_some_and(|chat| chat.workspace != workspace)
             {
                 continue;
             }
-            // Catalog saves may remove a tab before adding it to its new workspace.
-            // Keep the runtime facts until close, but publish only admitted tabs.
-            state.removed_catalog_chats.insert(session.into());
-            if !added.contains_key(session) {
+            let moves_now = added.contains_key(session);
+            // Chat moves can span two catalog saves. A terminal either moves
+            // in the same commit or closes without sending ChatClosed.
+            if chat_tab || moves_now {
+                state
+                    .removed_catalog_chats
+                    .insert(session.into(), workspace.into());
+            } else {
+                state.chats.remove(session);
+            }
+            if !moves_now {
                 observed |= self.set_row(&mut state, TargetId::Session(session.into()), None, now);
             }
         }
@@ -237,8 +276,7 @@ impl AttentionHub {
             if let Some(chat) = state
                 .removed_catalog_chats
                 .remove(session)
-                .then(|| state.chats.get_mut(session))
-                .flatten()
+                .and_then(|_| state.chats.get_mut(session))
             {
                 chat.workspace = workspace.into();
                 let row = chat.project();
@@ -257,11 +295,14 @@ impl AttentionHub {
 
     pub(in crate::agentd) fn close_chat(&self, session: &str) {
         let mut state = self.state.lock().unwrap();
-        state.removed_catalog_chats.remove(session);
+        let removed = state.removed_catalog_chats.remove(session).is_some();
+        let tracked = state.chats.remove(session).is_some();
+        // The runtime close can reach us before the catalog subscriber.
+        if tracked && !removed {
+            state.closed_catalog_chats.insert(session.into());
+        }
         let now = Time::now();
-        if state.chats.remove(session).is_some()
-            && self.set_row(&mut state, TargetId::Session(session.into()), None, now)
-        {
+        if tracked && self.set_row(&mut state, TargetId::Session(session.into()), None, now) {
             self.observe(&mut state, now);
         }
     }
@@ -290,6 +331,11 @@ impl AttentionHub {
             .rows
             .get(&target)
             .is_some_and(|row| admitted(&catalog, &row.workspace))
+            || state
+                .workers
+                .get(session)
+                .and_then(Worker::mapped_workspace)
+                .is_some_and(|workspace| admitted(&catalog, workspace))
             || workspace_for_session(&catalog, session).is_some();
         if !allowed {
             return Err(Status::permission_denied(
@@ -449,7 +495,7 @@ impl AttentionHub {
             }
             status.clone_from(&row.status);
             let session = &row.parent.session_uid;
-            if baseline || state.removed_catalog_chats.contains(session) {
+            if baseline || state.closed_catalog_chats.contains(session) {
                 continue;
             }
             let reason = match row.status {
@@ -460,7 +506,10 @@ impl AttentionHub {
                 DelegationStatus::Failed { .. } => AttentionReason::DelegationFailed(row.kind),
                 _ => continue,
             };
-            let front = parent_is_front(&state, session);
+            let move_source = state.removed_catalog_chats.get(session);
+            let moving = move_source.is_some();
+            let move_source = move_source.cloned();
+            let front = !moving && parent_is_front(&state, session);
             let notify_only = reason.label() == WORKER_BLOCKED && front;
             let chat = match state.chats.entry(session.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -468,7 +517,10 @@ impl AttentionHub {
                     if front && !notify_only {
                         continue;
                     }
-                    let Some(workspace) = workspace_for_session(&catalog, session) else {
+                    let Some(workspace) = move_source
+                        .as_deref()
+                        .or_else(|| workspace_for_session(&catalog, session))
+                    else {
                         continue;
                     };
                     entry.insert(Chat {
@@ -478,7 +530,7 @@ impl AttentionHub {
                     })
                 }
             };
-            if admitted(&catalog, &chat.workspace) {
+            if moving || admitted(&catalog, &chat.workspace) {
                 if front {
                     // A front viewer consumes the shared marker. Background
                     // viewers still need their own worker-blocked edge.
@@ -488,6 +540,9 @@ impl AttentionHub {
                     chat.blocked_in_front = notify_only;
                 } else {
                     chat.set_reason(Some(reason), now);
+                }
+                if moving {
+                    continue;
                 }
                 let row = chat.project();
                 changed |= self.set_row(

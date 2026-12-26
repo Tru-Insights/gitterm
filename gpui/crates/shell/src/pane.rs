@@ -505,9 +505,16 @@ impl Pane {
         }
     }
     pub(crate) fn session_target(&self, cx: &App) -> Option<gitterm_core::session::Target> {
+        self.session_target_ref(cx).cloned()
+    }
+
+    pub(crate) fn session_target_ref<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<&'a gitterm_core::session::Target> {
         match &self.content {
-            PaneContent::PreviewChat(view) => Some(view.read(cx).target()),
-            _ => self.session.clone(),
+            PaneContent::PreviewChat(view) => Some(view.read(cx).target_ref()),
+            _ => self.session.as_ref(),
         }
     }
     /// The task session this pane holds: a chat's live target, else the

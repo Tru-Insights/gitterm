@@ -653,6 +653,7 @@ impl Shell {
                 if event.repo_scope_changed {
                     shell.sync_git_visibility(false, cx);
                 }
+                shell.sync_notification_panes(cx);
                 shell.sync_task_panes(cx);
                 cx.notify();
             },
@@ -1616,7 +1617,7 @@ impl Shell {
     fn sync_task_panes(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         idle_redraw_tests::TASK_PANE_SYNCS.set(idle_redraw_tests::TASK_PANE_SYNCS.get() + 1);
-        self.sync_notification_panes(cx);
+        self.sync_notification_view(false, cx);
         let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
@@ -3968,7 +3969,7 @@ impl Shell {
                                 |r| r.label(),
                             )
                             .into(),
-                        waiting: facts.waiting,
+                        waiting: self.session_waiting_age(state, session.id, cx, &facts),
                     })
                 })
             })
@@ -8168,41 +8169,41 @@ impl Shell {
     }
 
     fn roster_topology(&self, cx: &App) -> HashMap<String, RosterPane> {
+        let owner = self.owner.read(cx);
         self.workspaces
             .iter()
             .flat_map(|w| {
-                let local = self
-                    .owner
-                    .read(cx)
-                    .iced_workspace(w.workspace.id)
-                    .is_some_and(|saved| {
-                        !saved.is_legacy_remote()
-                            && !matches!(saved.location,
+                let workspace = owner.iced_workspace(w.workspace.id);
+                let local = workspace.is_some_and(|saved| {
+                    !saved.is_legacy_remote()
+                        && !matches!(saved.location,
                     Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }))
-                    });
+                });
                 w.panes.iter().map(move |(key, pane)| {
-                    let tab = w
-                        .sessions
-                        .iter()
-                        .find(|s| session_pane_id(s.id) == *key)
-                        .and_then(|s| self.session_tab(s.id, cx));
+                    let pane = pane.read(cx);
+                    let tab = pane
+                        .runtime_session
+                        .and_then(|id| owner.iced_tab(w.workspace.id, id));
+                    let target = pane.session_target_ref(cx);
                     (
                         key.clone(),
                         RosterPane {
                             workspace: w.workspace.id,
-                            directory: self
-                                .owner
-                                .read(cx)
-                                .iced_workspace(w.workspace.id)
-                                .map(|w| w.dir.clone()),
+                            directory: workspace.map(|w| w.dir.clone()),
                             local,
-                            chat: match &pane.read(cx).content {
+                            chat: match &pane.content {
                                 pane::PaneContent::PreviewChat(view) => Some(view.entity_id()),
                                 _ => None,
                             },
-                            session_uid: tab.and_then(|t| t.session_uid.clone()),
-                            task_id: tab.and_then(|t| t.task_id.clone()),
-                            task_session_id: tab.and_then(|t| t.task_session_id.clone()),
+                            session_uid: tab
+                                .and_then(|t| t.session_uid.clone())
+                                .or_else(|| target.map(|t| t.session_uid.clone())),
+                            task_id: tab
+                                .and_then(|t| t.task_id.clone())
+                                .or_else(|| target.and_then(|t| t.task_id.clone())),
+                            task_session_id: tab
+                                .and_then(|t| t.task_session_id.clone())
+                                .or_else(|| target.and_then(|t| t.task_session_id.clone())),
                         },
                     )
                 })
@@ -8226,7 +8227,13 @@ impl Shell {
     fn ensure_rosters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (id, sidebar) in &self.work_sidebars {
             if !self.roster_observers.contains_key(id) {
-                let observer = cx.observe(sidebar, |shell, _, cx| {
+                let mut seen = sidebar.read(cx).shell_inputs();
+                let observer = cx.observe(sidebar, move |shell, sidebar, cx| {
+                    let next = sidebar.read(cx).shell_inputs();
+                    if seen == next {
+                        return;
+                    }
+                    seen = next;
                     if let Some(switcher) = &shell.task_switcher {
                         let inputs = shell.switcher_inputs(cx);
                         switcher.update(cx, |s, cx| s.set_inputs(inputs, cx));
@@ -8283,6 +8290,7 @@ impl Shell {
         if topology != self.roster_topology_seen {
             self.roster_topology_seen = topology;
             self.sync_rosters(cx);
+            self.sync_notification_panes(cx);
         }
     }
 

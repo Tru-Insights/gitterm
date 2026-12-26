@@ -278,9 +278,8 @@ fn hidden_chat_no_attention_ingest(cx: &mut TestAppContext) {
         let facts = &shell.attention_snapshot(cx).sessions[&id];
         assert_eq!(facts.pending, 1);
         assert!(facts.running);
-        assert!(
-            facts.waiting >= Duration::from_secs(42) && facts.waiting < Duration::from_secs(48)
-        );
+        let waiting = shell.session_waiting_age(workspace, id, cx, facts);
+        assert!(waiting >= Duration::from_secs(42) && waiting < Duration::from_secs(48));
     });
     assert!(hidden.read_with(cx, |chat, cx| chat.is_working(cx)));
     mini.emit(Event::RemovedSessionUid(MINI_SESSION.into()));
@@ -320,6 +319,7 @@ struct WireState {
     refuse_controls: bool,
     ack_attempts: usize,
     hold_front: Option<Arc<tokio::sync::Notify>>,
+    omit_snapshot: bool,
 }
 
 impl Wire {
@@ -395,8 +395,10 @@ impl Rpc for Wire {
             return Err(Status::unimplemented("fixture capability absent"));
         }
         let (send, receive) = mpsc::channel(16);
-        send.try_send(Ok(frame(Event::Snapshot(pb::AttentionSnapshot::default()))))
-            .unwrap();
+        if !state.omit_snapshot {
+            send.try_send(Ok(frame(Event::Snapshot(pb::AttentionSnapshot::default()))))
+                .unwrap();
+        }
         state.watchers.push(send);
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             receive,
@@ -561,6 +563,10 @@ impl Wire {
 
     pub(crate) fn assert_one_watch(&self) {
         assert_eq!(self.0.lock().unwrap().attempts, 1);
+    }
+
+    pub(crate) fn front_count(&self) -> usize {
+        self.0.lock().unwrap().fronts.len()
     }
 }
 
@@ -790,12 +796,14 @@ fn durable_task_and_worker_markers_merge_with_the_attention_feed(cx: &mut TestAp
     worker.status = DelegationStatus::Failed {
         message: "Fixture worker failed".into(),
     };
+    let mut terminal_parent = worker.clone();
+    terminal_parent.parent.session_uid = "separate-terminal-uid".into();
     shell.update(cx, |shell, _| {
         let workspace = shell.workspaces[1].workspace.id;
         shell.work_sidebars.remove(&workspace);
         shell.roster_facts = Some(Arc::new(crate::data::RosterFacts {
             tasks: vec![task],
-            workers: vec![worker],
+            workers: vec![worker, terminal_parent],
             ..Default::default()
         }));
     });
@@ -811,6 +819,19 @@ fn durable_task_and_worker_markers_merge_with_the_attention_feed(cx: &mut TestAp
             Some(AttentionKind::NeedsYou)
         );
         assert!(snapshot.task_sessions.contains("fixture-durable-task"));
+    });
+    shell.update(cx, |shell, _| {
+        Arc::get_mut(shell.roster_facts.as_mut().unwrap())
+            .unwrap()
+            .tasks
+            .clear();
+    });
+    shell.read_with(cx, |shell, cx| {
+        let worker = shell.workspaces[1].sessions[1].id;
+        assert_eq!(
+            shell.attention_snapshot(cx).sessions[&worker].kind,
+            Some(AttentionKind::Failed)
+        );
     });
     let count = Rc::new(Cell::new(0));
     let seen = count.clone();
@@ -886,6 +907,75 @@ fn slow_front_keeps_draining_the_watch(cx: &mut TestAppContext) {
     gate.notify_one();
     assert_eq!(mini.0.lock().unwrap().watchers.len(), 1);
     assert_eq!(mini.0.lock().unwrap().attempts, 1);
+}
+
+#[gpui::test]
+fn clean_attention_reconnects_after_each_snapshot_and_backs_off_without_one(
+    cx: &mut TestAppContext,
+) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx, local, _, _) = shell_fixture(cx);
+    let statuses = Rc::new(RefCell::new(Vec::new()));
+    let observed = statuses.clone();
+    let _subscription = shell.update(cx, |shell, cx| {
+        let workspace = shell.workspaces[0].workspace.id;
+        cx.subscribe(
+            &shell.owner.clone(),
+            move |_, owner, event: &AttentionChanged, cx| {
+                if event.strip {
+                    observed
+                        .borrow_mut()
+                        .push(owner.read(cx).attention_status(workspace));
+                }
+            },
+        )
+    });
+    for attempt in 2..=4 {
+        let fronts = local.front_count();
+        local.0.lock().unwrap().watchers.clear();
+        settle(cx, || local.front_count() > fronts);
+        assert!(statuses.borrow().is_empty());
+        assert_eq!(local.0.lock().unwrap().attempts, attempt);
+    }
+    {
+        let mut wire = local.0.lock().unwrap();
+        wire.omit_snapshot = true;
+        wire.watchers.clear();
+    }
+    settle(cx, || local.0.lock().unwrap().attempts == 5);
+    local.0.lock().unwrap().watchers.clear();
+    settle(cx, || !statuses.borrow().is_empty());
+    assert_eq!(*statuses.borrow(), [Some("Agent unavailable")]);
+    assert_eq!(local.0.lock().unwrap().attempts, 5);
+}
+
+#[gpui::test]
+fn waiting_age_advances_with_the_cached_attention_projection(cx: &mut TestAppContext) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx, _, mini, _) = shell_fixture(cx);
+    let seen = Rc::new(Cell::new(false));
+    let changed = seen.clone();
+    let _subscription = shell.update(cx, |shell, cx| {
+        cx.subscribe(
+            &shell.owner.clone(),
+            move |_, _, _: &HostAttentionChanged, _| changed.set(true),
+        )
+    });
+    mini.emit(watched_row(MINI_SESSION));
+    settle(cx, || seen.get());
+    let (snapshot, before) = shell.read_with(cx, |shell, cx| {
+        let snapshot = shell.chrome.attention(shell, cx);
+        let before = shell.spine_input_with_attention(cx, &snapshot).attention[0].waiting;
+        (snapshot, before)
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    shell.update(cx, |shell, cx| shell.chrome.invalidate_pulse(cx));
+    shell.read_with(cx, |shell, cx| {
+        let after = shell.chrome.attention(shell, cx);
+        assert!(Rc::ptr_eq(&snapshot, &after));
+        let waiting = shell.spine_input_with_attention(cx, &after).attention[0].waiting;
+        assert!(waiting >= before + Duration::from_millis(20));
+    });
 }
 
 #[gpui::test]
