@@ -271,6 +271,13 @@ pub async fn serve(
     let health = service.health_service(Some(endpoint), false).map(|health| {
         super::protocol::v6::lifecycle_server::LifecycleServer::with_interceptor(health, owner_only)
     });
+    #[cfg(target_os = "macos")]
+    let artifacts = service.artifact_service(false).map(|artifacts| {
+        let server = super::protocol::v6::artifacts_server::ArtifactsServer::new(artifacts)
+            .max_decoding_message_size(super::server::artifacts::MESSAGE_LIMIT);
+        let server = tonic::service::interceptor::InterceptedService::new(server, owner_only);
+        super::stage4::relay::Relayed::new(server, stage4.clone())
+    });
     let agent = GitTermAgentServer::with_interceptor(service, owner_only);
     #[cfg(target_os = "macos")]
     let agent = super::stage4::relay::Relayed::new(agent, stage4.clone());
@@ -283,6 +290,8 @@ pub async fn serve(
             DesktopIdentityService { identity },
             owner_only,
         ));
+    #[cfg(target_os = "macos")]
+    let router = router.add_optional_service(artifacts);
     // Stage 4 services: owner-only, like everything on this listener.
     #[cfg(target_os = "macos")]
     let router = {

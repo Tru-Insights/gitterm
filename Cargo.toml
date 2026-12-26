@@ -68,6 +68,8 @@ objc2 = "0.5"
 # The agent installation's Keychain binding (src/agentd/device_identity.rs).
 # Already in the tree through gitterm-mobile, so it adds no crates.
 security-framework = "3"
+# Owner-only temporary files and directories for Stage 8 artifacts.
+tempfile = "3"
 
 [features]
 find-test-fixture = []
@@ -76,6 +78,8 @@ stt = ["gitterm-core/stt"]
 excalidraw = ["gitterm-core/excalidraw"]
 
 [dev-dependencies]
+# Decode the same PNG fixture as the desktop to check the sips handoff.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # Keep the root workspace on its reviewed Codex trust parser. As a dev
 # constraint, this does not override the GPUI workspace’s reviewed lock.
 toml = "=0.8.2"

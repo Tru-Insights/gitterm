@@ -92,6 +92,48 @@ service GitTermAgent {
   rpc RevokePhone(RevokePhoneRequest) returns (RevokePhoneResponse);
 }
 
+// Separate from the legacy agent service so only this service accepts large
+// image and HTML requests.
+service Artifacts {
+  rpc CreateArtifact(CreateArtifactRequest) returns (CreateArtifactResponse);
+  rpc OpenInEditor(OpenInEditorRequest) returns (OpenInEditorResponse);
+  rpc PrepareImage(PrepareImageRequest) returns (PrepareImageResponse);
+}
+
+message CreateArtifactRequest {
+  string request_id = 1;
+  bytes html = 2;
+  string name_hint = 3;
+}
+
+message CreateArtifactResponse {
+  string path = 1;
+}
+
+message OpenInEditorRequest {
+  string request_id = 1;
+  string workspace_uid = 2;
+  string root_id = 3;
+  string relative_path = 4;
+  optional uint32 line = 5;
+}
+
+message OpenInEditorResponse {}
+
+message PrepareImageRequest {
+  string request_id = 1;
+  // The original source media type determines whether transparency is retained.
+  string media_type = 2;
+  // First-frame pixels encoded as uncompressed, top-left, 32-bit BGRA TGA,
+  // with no metadata. This is the input to the desktop's existing sips stage.
+  bytes bytes = 3;
+}
+
+message PrepareImageResponse {
+  string media_type = 1;
+  string data = 2;
+}
+
 message HandshakeRequest {
   string client_name = 1;
   string client_version = 2;

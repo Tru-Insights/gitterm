@@ -1,0 +1,403 @@
+use super::*;
+use crate::agentd::{
+    protocol::v6::{
+        artifacts_client::ArtifactsClient, git_term_agent_client::GitTermAgentClient,
+        HandshakeRequest,
+    },
+    server::{serve_bound, tests::workspace_test_service},
+    stage4::rpc_tests::{fixture_with, request},
+};
+use tonic::{transport::Channel, Code};
+
+const OWNER: &str = "fixture-owner";
+const SHARED: &str = "fixture-shared";
+
+fn create(id: &str) -> CreateArtifactRequest {
+    CreateArtifactRequest {
+        request_id: id.into(),
+        html: b"<p>fixture</p>".to_vec(),
+        name_hint: "../fixture name".into(),
+    }
+}
+
+fn bearer<T>(value: T, token: &str) -> Request<T> {
+    let mut request = Request::new(value);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+async fn connect(
+    service: GitTermAgentService,
+    shared: &str,
+) -> (Channel, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let shared = Arc::new(shared.to_owned());
+    let task = tokio::spawn(async move {
+        serve_bound(service, shared, Arc::new(OWNER.into()), listener)
+            .await
+            .unwrap();
+    });
+    let channel = Channel::from_shared(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    (channel, task)
+}
+
+#[tokio::test]
+async fn artifact_written_by_agent_and_swept() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dir = root.join("artifacts");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let now = SystemTime::now();
+    let stale = dir.join("stale-at-start");
+    let age = |path: &Path, seconds| {
+        fs::File::create(path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(seconds))
+            .unwrap();
+    };
+    age(&stale, 25 * 3600);
+    let state = Arc::new(State::open(&root).unwrap());
+    assert!(!stale.exists(), "startup must sweep");
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for i in 0..200 {
+        age(&dir.join(format!("entry-{i:03}")), 400 - i);
+    }
+    age(&stale, 25 * 3600);
+    let mut service = GitTermAgentService::new("fixture".into())
+        .with_local_host(&root, OWNER.into())
+        .unwrap();
+    service.artifacts = Some(state);
+    let (channel, server) = connect(service.clone(), SHARED).await;
+    let handshake = GitTermAgentClient::new(channel.clone())
+        .handshake(bearer(HandshakeRequest::default(), SHARED))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(handshake.capabilities.contains(&CAPABILITY.to_owned()));
+    let mut client = ArtifactsClient::new(channel.clone());
+    assert_eq!(
+        client
+            .create_artifact(bearer(create("write"), SHARED))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    for credential in ["fixture-phone", "fixture-mcp"] {
+        assert_eq!(
+            client
+                .create_artifact(bearer(create("write"), credential))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unauthenticated
+        );
+    }
+
+    let mut retry = ArtifactsClient::new(channel);
+    let (first, second) = tokio::join!(
+        client.create_artifact(bearer(create("write"), OWNER)),
+        retry.create_artifact(bearer(create("write"), OWNER))
+    );
+    let first = first.unwrap().into_inner();
+    assert_eq!(first, second.unwrap().into_inner());
+    let path = PathBuf::from(&first.path);
+    assert_eq!(path.parent(), Some(dir.as_path()));
+    assert!(path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .ends_with("----fixture-name.html"));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(&path).unwrap(), create("write").html);
+    assert!(!dir.join("entry-000").exists());
+    assert!(dir.join("entry-001").exists());
+    assert!(!stale.exists(), "create must sweep");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 200);
+    server.abort();
+    let (channel, server) = connect(service.clone(), SHARED).await;
+    assert_eq!(
+        ArtifactsClient::new(channel)
+            .create_artifact(bearer(create("write"), OWNER))
+            .await
+            .unwrap()
+            .into_inner(),
+        first
+    );
+    server.abort();
+    let (channel, server) = connect(service, OWNER).await;
+    assert_eq!(
+        ArtifactsClient::new(channel)
+            .create_artifact(bearer(create("write"), OWNER))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    server.abort();
+
+    let cancelled_token = CancellationToken::new();
+    cancelled_token.cancel();
+    assert_eq!(
+        write_artifact(&dir, &create("cancel"), &cancelled_token)
+            .unwrap_err()
+            .code(),
+        Code::Cancelled
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 200);
+}
+
+#[tokio::test]
+async fn editor_launch_from_settings() {
+    const PROBE: &str = "GITTERM_EDITOR_STAGE8_FIXTURE";
+    let Some(home) = std::env::var_os(PROBE).map(PathBuf::from) else {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        for program in ["code", "zed", "open"] {
+            let script = bin.join(program);
+            fs::write(
+                &script,
+                br#"#!/bin/sh
+printf '%s\n' "$0" "$HOME" "$PATH" "$@" >> "$GITTERM_EDITOR_STAGE8_FIXTURE/argv"
+if [ "$1" = "--fail" ]; then exit 7; fi
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(script, Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = format!(
+            "{}/.local/bin:{}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            home.path().display(), home.path().display()
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "agentd::server::artifacts::tests::editor_launch_from_settings",
+            ])
+            .env(PROBE, home.path())
+            .env("HOME", home.path())
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    };
+
+    for (setting, program, args, fails) in [
+        (
+            "code --goto '{path}:{line}'",
+            "code",
+            vec!["--goto", "PATH:17"],
+            false,
+        ),
+        ("zed", "open", vec!["-b", "dev.zed.Zed", "PATH"], false),
+        ("zed '{path}:{line}'", "zed", vec!["PATH:17"], false),
+        (
+            "open -a 'Fixture Editor' '{path}'",
+            "open",
+            vec!["-a", "Fixture Editor", "PATH"],
+            false,
+        ),
+        ("code --fail '{path}'", "code", vec!["--fail", "PATH"], true),
+    ] {
+        let fixture = fixture_with(
+            serde_json::json!({"editor": setting})
+                .to_string()
+                .as_bytes(),
+            false,
+        )
+        .await;
+        let root = fixture.services.host.root();
+        let source = root.parent().unwrap().join("desktop");
+        let workspace = source.join("Workspace");
+        fs::create_dir(&workspace).unwrap();
+        let path = workspace.join("file with spaces.rs");
+        fs::write(&path, "fixture").unwrap();
+        fs::write(source.join("outside"), "outside").unwrap();
+        std::os::unix::fs::symlink(source.join("outside"), workspace.join("escape")).unwrap();
+        fs::write(
+            source.join("workspaces.json"),
+            serde_json::json!({
+                "active_workspace": 0, "workspaces": [{
+                    "workspace_uid": "fixture-workspace", "name": "Fixture", "abbrev": "F",
+                    "color": "blue", "dir": workspace, "tabs": []
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut service =
+            workspace_test_service(GitTermAgentService::new("fixture".into()), &source).await;
+        let catalog = service.catalog.clone();
+        service = service.with_stage4_fixture(fixture.services.clone(), catalog);
+        service.artifacts = Some(Arc::new(State::open(root).unwrap()));
+        let endpoint = service.artifact_service(false).unwrap();
+        let input = OpenInEditorRequest {
+            request_id: "editor-open".into(),
+            workspace_uid: "fixture-workspace".into(),
+            root_id: "workspace".into(),
+            relative_path: "file with spaces.rs".into(),
+            line: Some(17),
+        };
+        let log = home.join("argv");
+        let _ = fs::remove_file(&log);
+        assert_eq!(
+            endpoint
+                .open_in_editor(request(input.clone(), false, None))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert!(endpoint
+            .open_in_editor(request(
+                OpenInEditorRequest {
+                    request_id: "outside".into(),
+                    relative_path: "escape".into(),
+                    ..input.clone()
+                },
+                true,
+                None
+            ))
+            .await
+            .is_err());
+        assert!(!log.exists());
+        let (first, retry) = tokio::join!(
+            endpoint.open_in_editor(request(input.clone(), true, None)),
+            endpoint.open_in_editor(request(input, true, None))
+        );
+        for result in [first, retry] {
+            if fails {
+                assert!(result.unwrap_err().message().contains("exit status: 7"));
+            } else {
+                result.unwrap();
+            }
+        }
+        let actual = fs::read_to_string(&log).unwrap();
+        let mut expected = vec![
+            home.join(".local/bin").join(program).display().to_string(),
+            home.display().to_string(),
+            std::env::var("PATH").unwrap(),
+        ];
+        expected.extend(
+            args.into_iter()
+                .map(|arg| arg.replace("PATH", path.to_str().unwrap())),
+        );
+        assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+    }
+}
+
+fn v6_tga(long: bool) -> Vec<u8> {
+    let png = include_bytes!("../../../../assets/icon.iconset/icon_32x32.png");
+    let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .unwrap()
+        .into_rgba8();
+    let rgba = if long {
+        image::imageops::resize(&rgba, 1700, 32, image::imageops::FilterType::Nearest)
+    } else {
+        rgba
+    };
+    let mut header = [0u8; 18];
+    header[2] = 2;
+    header[12..14].copy_from_slice(&(rgba.width() as u16).to_le_bytes());
+    header[14..16].copy_from_slice(&(rgba.height() as u16).to_le_bytes());
+    header[16] = 32;
+    header[17] = 0x28;
+    let mut result = header.to_vec();
+    for pixel in rgba.pixels() {
+        result.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+    result
+}
+
+#[tokio::test]
+async fn prepare_image_matches_v6() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("agent");
+    fs::create_dir(&root).unwrap();
+    let mut service = GitTermAgentService::new("fixture".into());
+    service.artifacts = Some(Arc::new(State::open(&root).unwrap()));
+    let (channel, server) = connect(service, SHARED).await;
+    let mut client = ArtifactsClient::new(channel);
+    for (long, input_type, format) in [(false, "image/png", "png"), (true, "image/gif", "jpeg")] {
+        let bytes = v6_tga(long);
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        fs::write(&input, &bytes).unwrap();
+        let mut sips = std::process::Command::new("/usr/bin/sips");
+        sips.args(["-s", "format", format]);
+        if format == "jpeg" {
+            sips.args(["-s", "formatOptions", "85"]);
+        }
+        if long {
+            sips.args(["-Z", "1568"]);
+        }
+        let result = sips.arg(&input).arg("--out").arg(&output).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let old = std::process::Command::new("/usr/bin/base64")
+            .arg("-i")
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(old.status.success());
+        let expected: String = String::from_utf8(old.stdout)
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let request = PrepareImageRequest {
+            request_id: "image".into(),
+            media_type: input_type.into(),
+            bytes,
+        };
+        let got = client
+            .prepare_image(bearer(request.clone(), SHARED))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.media_type, format!("image/{format}"));
+        assert_eq!(got.data, expected);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let cancelled_token = CancellationToken::new();
+        cancelled_token.cancel();
+        let response = prepare_image(root.clone(), request, cancelled_token)
+            .await
+            .unwrap_err();
+        assert_eq!(response.code(), Code::Cancelled);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+    let mut bad = v6_tga(false);
+    bad.pop();
+    assert_eq!(
+        client
+            .prepare_image(bearer(
+                PrepareImageRequest {
+                    request_id: "bad".into(),
+                    media_type: "image/png".into(),
+                    bytes: bad,
+                },
+                SHARED
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    server.abort();
+}

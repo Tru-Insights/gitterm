@@ -331,6 +331,9 @@ Stage 8 extends both RPCs:
 
 ### 2.3 Artifacts, editor and image preparation
 
+These RPCs use the additive `Artifacts` service, which has its own request
+size limit. The legacy agent service retains its existing limit.
+
 - **`CreateArtifact { request_id, html, name_hint }`** writes `html` (at
   most 16 MB) to `<agent root>/artifacts/` (directory 0700, file 0600,
   agent-chosen name `<random>-<sanitised hint>.html`) and returns its
@@ -350,7 +353,10 @@ Stage 8 extends both RPCs:
   plist's (`BIN/install.rs:146-150`); slice 3 tests `code`, `zed` and
   `open -a` under it.
 - **`PrepareImage { request_id, media_type, bytes }`** (at most 30 MB in)
-  runs today's `sips` pipeline in the agent, in a 0700 scratch directory
+  receives the original image's media type and the same first-frame BGRA
+  TGA bytes that the desktop already hands to `sips`. The desktop rasterizes
+  supported input formats in memory in slice 5, without writing scratch
+  files. The agent runs today's `sips` resize and encode in a 0700 directory
   under the agent root, and returns the prepared payload and its media type.
   `validate_images` runs on the result in the agent and again in the client
   before send.

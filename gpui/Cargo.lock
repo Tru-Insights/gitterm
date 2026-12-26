@@ -2752,6 +2752,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shell-words",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",

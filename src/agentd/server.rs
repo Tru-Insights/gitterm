@@ -39,6 +39,8 @@ pub(super) use gitterm_core::remote::phone::agent_host::canonical_dir;
 use gitterm_core::remote::phone::agent_host::workspace_cwd;
 
 #[cfg(target_os = "macos")]
+pub(super) mod artifacts;
+#[cfg(target_os = "macos")]
 mod content;
 #[cfg(target_os = "macos")]
 mod content_fd;
@@ -98,6 +100,8 @@ pub struct PhoneAccess {
 pub struct GitTermAgentService {
     agent_name: String,
     health_root: Option<Arc<PathBuf>>,
+    #[cfg(target_os = "macos")]
+    artifacts: Option<Arc<artifacts::State>>,
     sessions: Arc<SessionManager>,
     claude_chats: Arc<ClaudeChatRegistry>,
     phone: Option<PhoneAccess>,
@@ -281,6 +285,8 @@ impl GitTermAgentService {
         Self {
             agent_name,
             health_root: None,
+            #[cfg(target_os = "macos")]
+            artifacts: None,
             sessions: Arc::new(SessionManager::default()),
             claude_chats: ClaudeChatRegistry::new(limits),
             phone: None,
@@ -373,6 +379,10 @@ impl GitTermAgentService {
         ];
         if self.health_root.is_some() {
             capabilities.push(super::lifecycle::CAPABILITY.into());
+        }
+        #[cfg(target_os = "macos")]
+        if self.artifacts.is_some() {
+            capabilities.push(artifacts::CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
         if self.catalog.is_some() || self.preview_session.is_some() {
@@ -3994,6 +4004,14 @@ pub async fn serve_at(
     .with_health(&config.store_dir)
     .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?;
     #[cfg(target_os = "macos")]
+    {
+        let root = config.store_dir.clone();
+        match tokio::task::spawn_blocking(move || artifacts::State::open(&root)).await? {
+            Ok(state) => service.artifacts = Some(Arc::new(state)),
+            Err(error) => eprintln!("[artifacts] initialize storage: {error}"),
+        }
+    }
+    #[cfg(target_os = "macos")]
     let stage4_host: Option<Arc<super::stage4::host::Stage4Host>>;
     #[cfg(target_os = "macos")]
     {
@@ -4380,6 +4398,14 @@ fn bearer_router(
                 bearer.clone(),
             )
         });
+    #[cfg(target_os = "macos")]
+    let artifacts = service
+        .artifact_service(distinct_legacy_owner)
+        .map(|artifacts| {
+            let server = super::protocol::v6::artifacts_server::ArtifactsServer::new(artifacts)
+                .max_decoding_message_size(artifacts::MESSAGE_LIMIT);
+            tonic::service::interceptor::InterceptedService::new(server, bearer.clone())
+        });
     let authenticated_service = GitTermAgentServer::with_interceptor(service, bearer.clone());
     let mut server = Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
@@ -4389,6 +4415,7 @@ fn bearer_router(
         .add_optional_service(health);
     #[cfg(target_os = "macos")]
     let router = router
+        .add_optional_service(artifacts)
         .add_optional_service(catalog)
         .add_optional_service(repo)
         .add_optional_service(find)
@@ -5618,6 +5645,8 @@ mod tests {
         let service = GitTermAgentService {
             agent_name: "test-agent".to_string(),
             health_root: None,
+            #[cfg(target_os = "macos")]
+            artifacts: None,
             sessions: Arc::new(SessionManager::default()),
             claude_chats: registry,
             phone: None,
