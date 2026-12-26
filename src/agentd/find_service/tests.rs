@@ -816,15 +816,14 @@ async fn find_bench_10000() {
 #[tokio::test]
 async fn find_shared_transport_and_relay_keep_host_scope() {
     let test = Desktop::new().await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
     let endpoint = format!("http://{address}");
-    let remote = tokio::spawn(crate::agentd::server::serve_address(
+    let remote = tokio::spawn(crate::agentd::server::serve_bound(
         test.service.clone(),
         Arc::new("fixture-shared".into()),
         Arc::new("fixture-owner".into()),
-        address,
+        listener,
     ));
     let (channel, owner) = test.tls().await;
     let connection = test

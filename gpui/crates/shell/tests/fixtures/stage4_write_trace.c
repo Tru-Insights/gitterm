@@ -31,6 +31,9 @@ __attribute__((constructor))
 static void ready(void) {
     const char marker[] = "stage4-fs-ready\n";
     (void)write(STDERR_FILENO, marker, sizeof(marker) - 1);
+    // Trace this process only. Where System Integrity Protection is off
+    // (GitHub's runners) system tools such as git would load this and abort.
+    unsetenv("DYLD_INSERT_LIBRARIES");
 }
 
 static void trace(const char *operation, int dir, const char *path) {

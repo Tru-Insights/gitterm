@@ -142,16 +142,15 @@ impl Desktop {
     }
 
     async fn shared(&self) -> (String, Channel, Running) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
         let service = self.service.clone();
         let server = tokio::spawn(async move {
-            crate::agentd::server::serve_address(
+            crate::agentd::server::serve_bound(
                 service,
                 Arc::new(SHARED.into()),
                 Arc::new(OWNER.into()),
-                address,
+                listener,
             )
             .await
             .unwrap();
