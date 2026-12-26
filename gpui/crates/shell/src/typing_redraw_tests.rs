@@ -586,7 +586,7 @@ fn tab_only_catalog_edits_reuse_repo_snapshot(cx: &mut TestAppContext) {
                 owner.set_iced_workspaces_for_test(workspaces, 0);
                 cx.notify();
             });
-            shell.refresh_saved_facts_if_catalog_changed(cx);
+            shell.refresh_saved_facts_if_catalog_changed(true, cx);
             assert_eq!(shell.repo_snapshot_key, key);
             assert_eq!(format!("{:?}", shell.bottom_repos(cx)), before);
             assert_eq!(
@@ -636,7 +636,7 @@ fn repo_edit_immediately_preserves_run_focus_restart_and_shortcut(cx: &mut TestA
             owner.set_iced_workspaces_for_test(workspaces, 0);
             cx.notify();
         });
-        shell.refresh_saved_facts_if_catalog_changed(cx);
+        shell.refresh_saved_facts_if_catalog_changed(true, cx);
         let repos = shell.bottom_repos(cx);
         assert_eq!(
             repos[0].key,

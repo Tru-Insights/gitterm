@@ -377,6 +377,7 @@ fn work_branch_outcome_reviews_given_checkout_with_given_source(cx: &mut TestApp
     std::fs::write(repo.path().join("change.txt"), "branch\n").unwrap();
     git(&["commit", "-qam", "branch"]);
     let root = repo.path().to_owned();
+    let (_sandbox, _agent) = crate::repo_client::attach_fixture_scope(cx, &root, &[]);
     let before = tree_bytes(repo.path());
     for (vs_base, expected) in [
         (true, ReviewSource::VsBase),
@@ -513,6 +514,7 @@ fn chat_edit_review(cx: &mut TestAppContext, committed: bool) {
         git(&checkout, &["add", "."]);
         git(&checkout, &["commit", "-qm", "edit"]);
     }
+    let (_sandbox, _agent) = crate::repo_client::attach_fixture_scope(cx, &checkout, &[]);
     let before = tree_bytes(repo.path());
     let chat = cx.update(|window, cx| {
         shell.update(cx, |shell, cx| {
@@ -635,7 +637,7 @@ fn review_host_keeps_preview_marks_in_memory_and_opens_files_like_the_tree(
             shell.review_host(WorkspaceId::fixture(1), cx)
         })
     });
-    assert!(host.snapshot_roots.is_none() && host.active_chat.is_none());
+    assert!(host.repo.is_none() && host.active_chat.is_none());
     assert!(matches!(
         host.marks,
         gitterm_gpui_review::ReviewMarks::Memory

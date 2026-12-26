@@ -40,6 +40,7 @@ use super::{
 pub(super) type AgentExecutor = Executor<AgentWorkerTerminals, WorkerResultSink>;
 const CRASH_MARKER: &str = ".task-host-running";
 
+pub(super) mod progress;
 #[cfg(target_os = "macos")]
 mod transfer;
 
@@ -314,8 +315,11 @@ fn mcp_status(snapshots: &watch::Sender<WatchTasksEvent>, status: SubsystemStatu
 
 pub struct AgentTaskHost {
     #[cfg(target_os = "macos")]
+    worker_index: Arc<super::server::worker_summaries::watch::WorkerIndex>,
+    #[cfg(target_os = "macos")]
     attention: Option<Arc<super::attention_service::AttentionHub>>,
     executor: Arc<tokio::sync::Mutex<AgentExecutor>>,
+    progress: Arc<progress::Inbox>,
     prs: RwLock<Arc<gitterm_core::work::pr_watch::LivePrs>>,
     pr_runtime: Mutex<Option<PrRuntime>>,
     pr_commands: tokio::sync::RwLock<()>,
@@ -548,13 +552,19 @@ impl AgentTaskHost {
         super::local_host::atomic_write(&marker, b"agent task host running\n")?;
         let receipt_root = agent_root.join("worker-exit-receipts");
         #[cfg(test)]
-        let terminals = AgentWorkerTerminals::new(sessions);
+        let mut terminals = AgentWorkerTerminals::new(sessions);
         #[cfg(not(test))]
-        let terminals = if preview {
+        let mut terminals = if preview {
             AgentWorkerTerminals::new(sessions)
         } else {
             AgentWorkerTerminals::with_guard(sessions, agent_root)?
         };
+        let progress = local.task_progress().clone();
+        #[cfg(target_os = "macos")]
+        progress.install_runtime();
+        if !preview {
+            terminals.install_progress(progress.clone());
+        }
         let mut recovery = RecoverySchedule::default();
         if !preview {
             let checks = store
@@ -637,6 +647,16 @@ impl AgentTaskHost {
         let attention = local.attention().filter(|_| !preview).cloned();
         if let Some(store) = executor.host.store_mut().as_mut() {
             prs.use_committed_tasks(store);
+            if !preview {
+                progress.reset_tasks();
+                progress.task_commits(store, 0..store.tasks().len());
+                let progress = progress.clone();
+                store.add_commit_observer(move |store, tasks, _| {
+                    if !tasks.is_empty() {
+                        progress.task_commits(store, tasks.iter().copied());
+                    }
+                });
+            }
             #[cfg(target_os = "macos")]
             if let Some(attention) = &attention {
                 attention.task_commits(store, [], [], true);
@@ -653,6 +673,27 @@ impl AgentTaskHost {
                 });
             }
         }
+        #[cfg(target_os = "macos")]
+        let worker_index = {
+            let store = executor
+                .host
+                .store_mut()
+                .as_mut()
+                .expect("task store loaded");
+            let index = super::server::worker_summaries::watch::WorkerIndex::new(store);
+            let observed = Arc::downgrade(&index);
+            store.add_commit_observer(move |store, tasks, delegations| {
+                if let Some(index) = observed.upgrade() {
+                    index.update(
+                        store,
+                        tasks.iter().copied(),
+                        delegations.iter().copied(),
+                        false,
+                    );
+                }
+            });
+            index
+        };
         let prs = Arc::new(prs);
         executor.effects.prs = Some(prs.clone());
         let executor = Arc::new(tokio::sync::Mutex::new(executor));
@@ -670,6 +711,7 @@ impl AgentTaskHost {
             store_path: wire_store_path,
             store_revision: 0,
             subsystems: task_subsystems("", ""),
+            task_progress: None,
         });
         for (name, error) in [
             ("task_mcp", task_bind_error.as_deref()),
@@ -718,8 +760,11 @@ impl AgentTaskHost {
         }
         let owner = Arc::new(Self {
             #[cfg(target_os = "macos")]
+            worker_index,
+            #[cfg(target_os = "macos")]
             attention,
             executor: executor.clone(),
+            progress,
             prs: RwLock::new(prs.clone()),
             pr_runtime: Mutex::new(None),
             pr_commands: tokio::sync::RwLock::new(()),
@@ -753,6 +798,19 @@ impl AgentTaskHost {
         });
         owner.publish(&owner.executor.try_lock().expect("new executor"));
         let weak = Arc::downgrade(&owner);
+        if !preview {
+            let progress = owner.progress.clone();
+            let stopped = owner.stopped.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stopped.cancelled() => break,
+                        _ = progress.wait() => progress.flush(),
+                    }
+                }
+            });
+        }
         let driver_lock = owner.lock.lock().unwrap().as_ref().unwrap().clone();
         let driver = tokio::spawn(async move {
             let lock = driver_lock;
@@ -804,6 +862,12 @@ impl AgentTaskHost {
                                 let _ = reply.send(Err("Wait for this task's publish to finish before cleaning up its worktree".into()));
                             }
                             Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply),
+                            Some(Action::InspectTaskWorktree(action)) => match super::task_panel::inspect_worktree(&exec, &action.task_id, &action.expected_worktree) {
+                                Ok(job) => {
+                                    tokio::spawn(async move { let _ = reply.send(job.await); });
+                                }
+                                Err(error) => { let _ = reply.send(Err(error)); }
+                            },
                             _ => {
                                 let result = super::task_executor::action(&mut exec, action, conversation, &inputs, &mut runs).await;
                                 use super::task_executor::ActionResult;
@@ -1036,6 +1100,16 @@ impl AgentTaskHost {
         self.browser_root.read().unwrap().join("recordings")
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn worker_index(&self) -> &Arc<super::server::worker_summaries::watch::WorkerIndex> {
+        &self.worker_index
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn worker_index_stopped(&self) -> tokio_util::sync::CancellationToken {
+        self.stopped.clone()
+    }
+
     pub(super) fn task_store_path(&self) -> PathBuf {
         PathBuf::from(&self.snapshots.borrow().store_path)
     }
@@ -1161,16 +1235,23 @@ impl AgentTaskHost {
     #[allow(clippy::result_large_err)]
     pub fn watch(
         &self,
-        pr_deltas: bool,
+        options: super::protocol::v6::WatchTasksRequest,
         mut phone: watch::Receiver<SubsystemStatus>,
         mut ranking: Option<watch::Receiver<SubsystemStatus>>,
     ) -> tokio_stream::wrappers::ReceiverStream<Result<WatchTasksEvent, Status>> {
-        let mut legacy = (!pr_deltas).then(|| {
+        let mut legacy = (!options.pr_deltas).then(|| {
             let receiver = self.legacy_prs.subscribe();
             self.prs().notify_publication();
             receiver
         });
         let mut snapshots = self.snapshots.subscribe();
+        let progress = self.progress.clone();
+        let (mut initial_progress, mut progress_rx) = if options.progress {
+            let (snapshot, receiver) = progress.subscribe();
+            (Some(snapshot), Some(receiver))
+        } else {
+            (None, None)
+        };
         let stopped = self.stopped.clone();
         let (tx, rx) = mpsc::channel(1);
         tokio::spawn(async move {
@@ -1217,6 +1298,7 @@ impl AgentTaskHost {
                                 status.clone_from(&readiness);
                                 readiness
                             },
+                            task_progress: initial_progress.take(),
                         };
                         seen = Some(WatchTasksEvent {
                             workers: snapshot.workers.clone(),
@@ -1234,18 +1316,49 @@ impl AgentTaskHost {
                         sent = tx.send(Ok(event)) => if sent.is_err() { break; },
                     }
                 }
-                tokio::select! {
-                    _ = tx.closed() => break,
-                    _ = stopped.cancelled() => break,
-                    result = snapshots.changed() => if result.is_err() { break; },
-                    result = async { legacy.as_mut().expect("legacy subscription").changed().await }, if legacy.is_some() => {
-                        if result.is_err() { legacy = None; }
-                    },
-                    result = async { ranking.as_mut().expect("ranking subscription").changed().await }, if ranking.is_some() => {
-                        if result.is_err() { ranking = None; }
-                    },
-                    result = phone.changed(), if !phone_closed => {
-                        phone_closed = result.is_err();
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        _ = stopped.cancelled() => return,
+                        result = snapshots.changed() => {
+                            if result.is_err() { return; }
+                            break;
+                        },
+                        result = async { legacy.as_mut().expect("legacy subscription").changed().await }, if legacy.is_some() => {
+                            if result.is_err() { legacy = None; }
+                            break;
+                        },
+                        result = async { ranking.as_mut().expect("ranking subscription").changed().await }, if ranking.is_some() => {
+                            if result.is_err() { ranking = None; }
+                            break;
+                        },
+                        result = phone.changed(), if !phone_closed => {
+                            phone_closed = result.is_err();
+                            break;
+                        },
+                        result = async { progress_rx.as_mut().expect("progress subscription").recv().await }, if progress_rx.is_some() => {
+                            use tokio::sync::broadcast::error::RecvError;
+                            let update = match result {
+                                Ok(update) => (*update).clone(),
+                                Err(RecvError::Lagged(_)) => {
+                                    let (snapshot, receiver) = progress.subscribe();
+                                    progress_rx = Some(receiver);
+                                    snapshot
+                                }
+                                Err(RecvError::Closed) => {
+                                    progress_rx = None;
+                                    continue;
+                                }
+                            };
+                            let event = WatchTasksEvent {
+                                task_progress: Some(update),
+                                ..Default::default()
+                            };
+                            tokio::select! {
+                                _ = stopped.cancelled() => return,
+                                sent = tx.send(Ok(event)) => if sent.is_err() { return; },
+                            }
+                        }
                     }
                 }
             }
@@ -1341,6 +1454,21 @@ impl AgentTaskHost {
         self.executor.lock().await
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) async fn update_test_task_store<T>(
+        &self,
+        update: impl FnOnce(&mut TaskStore) -> T,
+    ) -> T {
+        let mut executor = self.executor.lock().await;
+        update(
+            executor
+                .host
+                .store_mut()
+                .as_mut()
+                .expect("fixture task store"),
+        )
+    }
+
     #[cfg(target_os = "macos")]
     #[allow(clippy::result_large_err)] // Preserve the RPC status at the blocking boundary.
     pub(super) fn set_attention_front(
@@ -1375,6 +1503,21 @@ impl AgentTaskHost {
             self.publish(&exec);
         }
         Ok(())
+    }
+
+    pub(super) fn observe_chat_progress(
+        &self,
+        chat_id: &str,
+        event: &gitterm_core::chat::types::HarnessEvent,
+    ) {
+        if !self.stopped.is_cancelled() {
+            self.progress.chat(chat_id, event);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_progress_feeds(&self, feeds: &Arc<super::repo_feed::checkout::Feeds>) {
+        self.progress.install_feeds(feeds);
     }
 
     fn publish(&self, exec: &AgentExecutor) {

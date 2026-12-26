@@ -1,7 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
 
-use gitterm_core::remote::{client::PROTOCOL_VERSION, metadata};
 use tonic::{Request, Response, Status};
 
 use super::connection_credentials::REENTER;
@@ -66,44 +64,19 @@ impl pb::connections_server::Connections for ConnectionsRpc {
         let row = store
             .row(&id)
             .ok_or_else(|| Status::not_found("Connection is unavailable"))?;
-        let token = row.credential.resolve(store.root()).await;
         let mut result = pb::ConnectionTestResult::default();
-        let mut credential_failed = token.is_none();
-        if let Some(token) = token {
-            let mut request = Request::new(pb::HandshakeRequest {
-                client_name: "GitTerm V6 desktop".into(),
-                client_version: env!("CARGO_PKG_VERSION").into(),
-                protocol_version: PROTOCOL_VERSION,
-            });
-            if let Ok(mut bearer) = format!("Bearer {token}")
-                .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
-            {
-                bearer.set_sensitive(true);
-                request
-                    .metadata_mut()
-                    .insert(metadata::AUTHORIZATION, bearer);
-                if let Ok(channel) = self.0.relay.channel(&id, &row.endpoint) {
-                    let mut client = pb::git_term_agent_client::GitTermAgentClient::new(channel);
-                    match tokio::time::timeout(Duration::from_secs(5), client.handshake(request))
-                        .await
-                    {
-                        Ok(Ok(hello)) => {
-                            let hello = hello.into_inner();
-                            result.ok = true;
-                            result.agent_name = hello.agent_name.replace(&token, "[redacted]");
-                            result.agent_version =
-                                hello.agent_version.replace(&token, "[redacted]");
-                        }
-                        Ok(Err(status)) => {
-                            credential_failed = status.code() == tonic::Code::Unauthenticated;
-                        }
-                        Err(_) => {}
-                    }
-                }
-            } else {
-                credential_failed = true;
+        let credential_failed = match self.0.relay.test_connection(&store, &id).await {
+            Ok((agent_name, agent_version)) => {
+                result.ok = true;
+                result.agent_name = agent_name;
+                result.agent_version = agent_version;
+                false
             }
-        }
+            Err(status) => matches!(
+                status.code(),
+                tonic::Code::Unauthenticated | tonic::Code::FailedPrecondition
+            ),
+        };
         if !result.ok {
             result.error = if credential_failed {
                 REENTER

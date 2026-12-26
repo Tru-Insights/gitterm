@@ -1,6 +1,6 @@
 //! Native aggregate review is a read-only projection of the shared authority.
 use gitterm_core::{
-    git_facts::{BaseChoice, DiffSource},
+    remote::repo::{BaseChoice, DiffSource},
     review::{
         budget::COMMIT_LIST_CAP,
         model::{ReviewFile, ReviewSource},

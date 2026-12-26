@@ -42,7 +42,6 @@ pub(crate) struct FilesView {
     session: Option<SessionId>,
     terminal_dir: Option<PathBuf>,
     navigation: HashMap<Option<SessionId>, Navigation>,
-    chat_observers: HashMap<EntityId, Subscription>,
 }
 #[cfg(test)]
 impl EventEmitter<crate::content::actions::OpenEditor> for FilesView {}
@@ -130,7 +129,6 @@ impl FilesView {
             session: None,
             terminal_dir: None,
             navigation: HashMap::new(),
-            chat_observers: HashMap::new(),
         };
         if let Some(owner) = this.owner.clone() {
             cx.observe(&owner, |this, _, cx| this.sync(cx)).detach();
@@ -325,7 +323,6 @@ impl FilesView {
             .map(|parent| parent.to_path_buf())
     }
     fn sync(&mut self, cx: &mut Context<Self>) {
-        self.sync_worktree_chats(cx);
         self.actions.clear();
         if let Some(owner) = self.owner.clone() {
             let (session, root, initial, terminal_dir, overridden) = {
@@ -509,46 +506,6 @@ impl FilesView {
             }
         }
         cx.notify();
-    }
-    fn sync_worktree_chats(&mut self, cx: &mut Context<Self>) {
-        let Some(owner) = self.owner.clone() else {
-            return;
-        };
-        let chats: Vec<_> = owner.read(cx).chats.values().cloned().collect();
-        self.chat_observers
-            .retain(|id, _| chats.iter().any(|chat| chat.entity_id() == *id));
-        for chat in chats {
-            self.chat_observers
-                .entry(chat.entity_id())
-                .or_insert_with(|| {
-                    cx.observe(&chat, |this, chat, cx| this.observe_worktree_chat(chat, cx))
-                });
-            // Also catch events received before mounting, or before the tab's
-            // context was installed. The owner consumes each tab's events once.
-            self.observe_worktree_chat(chat, cx);
-        }
-    }
-
-    fn observe_worktree_chat(&self, chat: Entity<crate::chat::ChatPane>, cx: &mut Context<Self>) {
-        let Some(owner) = self.owner.clone() else {
-            return;
-        };
-        let Some((workspace, session)) = chat.read(cx).tab_context() else {
-            return;
-        };
-        if workspace != self.workspace {
-            return;
-        }
-        chat.update(cx, |chat, cx| {
-            owner.update(cx, |owner, cx| {
-                owner.observe_session_worktree_events(
-                    self.workspace,
-                    session,
-                    chat.conversation_events(),
-                    cx,
-                )
-            });
-        });
     }
     fn activate(&mut self, id: &SharedString, cx: &mut Context<Self>) {
         match self.actions.get(id).cloned() {
@@ -833,7 +790,7 @@ mod tests;
 
 #[cfg(test)]
 #[path = "review_tests.rs"]
-mod review_tests;
+pub(crate) mod review_tests;
 
 // Iced lists the work's repositories first, then its docs directory, once each.
 fn work_roots(repos: &[String], docs: PathBuf) -> Vec<PathBuf> {

@@ -186,6 +186,7 @@ fn native_chat_phone_hello_and_optional_payload_compatibility() {
                 phone_json: None,
                 settings: None,
                 plan_exit: false,
+                checkout: None,
                 seq: i as u64 + 1,
                 json: serde_json::to_string(event).unwrap().into(),
                 exited: false,

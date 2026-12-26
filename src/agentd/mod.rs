@@ -35,6 +35,8 @@ mod pr_stream;
 mod pr_watch;
 #[cfg(target_os = "macos")]
 mod repo_feed;
+#[cfg(target_os = "macos")]
+mod stage7_stream;
 pub mod task_host;
 
 mod task_executor;

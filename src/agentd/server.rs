@@ -38,7 +38,7 @@ use gitterm_core::remote::phone::agent_host::workspace_cwd;
 #[cfg(unix)]
 mod preview_tasks;
 #[path = "worker_summaries.rs"]
-mod worker_summaries;
+pub(super) mod worker_summaries;
 #[cfg(unix)]
 pub use preview_tasks::serve as serve_preview_tasks;
 
@@ -311,6 +311,7 @@ impl GitTermAgentService {
     }
 
     /// The Stage 4 client floor, once the agent loaded it.
+    #[cfg(target_os = "macos")]
     pub(crate) fn stage4_floor(&self) -> Option<Arc<super::stage4::floor::Stage4Floor>> {
         self.stage4_floor.clone()
     }
@@ -897,6 +898,8 @@ impl GitTermAgentService {
         match super::task_host::AgentTaskHost::start(root, agent_root, self.sessions.clone(), local)
         {
             Ok(owner) => {
+                #[cfg(target_os = "macos")]
+                owner.install_progress_feeds(self.repo_feeds());
                 local.set_task_host_error(String::new());
                 *self.task_status.write().unwrap() = TaskHostStatus {
                     owner: Some(owner),
@@ -1178,7 +1181,7 @@ impl GitTermAgent for GitTermAgentService {
             ));
         }
         Ok(Response::new(host.watch(
-            request.into_inner().pr_deltas,
+            request.into_inner(),
             self.phone_readiness(),
             self.ranking_readiness(),
         )))
@@ -1494,6 +1497,10 @@ impl GitTermAgent for GitTermAgentService {
         if self.attention_service(!local_owner).is_some() {
             capabilities.push(super::attention_service::CAPABILITY.into());
         }
+        #[cfg(target_os = "macos")]
+        if owns_tasks && self.catalog.is_some() && self.preview_session.is_none() {
+            capabilities.push(worker_summaries::watch::CAPABILITY.into());
+        }
         if owns_tasks {
             capabilities.push(gitterm_core::remote::client::TASK_HOST_CAPABILITY.into());
             capabilities.push("pr_watch".into());
@@ -1550,6 +1557,9 @@ impl GitTermAgent for GitTermAgentService {
         if proven {
             if let Some(stage4) = &self.stage4 {
                 capabilities.extend(stage4.capabilities());
+                if stage4.host.connections().is_some() {
+                    capabilities.push(super::stage4::relay::HOSTS_CAPABILITY.into());
+                }
             }
         } else if self
             .stage4
@@ -1605,6 +1615,44 @@ impl GitTermAgent for GitTermAgentService {
         Ok(Response::new(response))
     }
 
+    type WatchWorkerSummariesStream = std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<
+                    Item = Result<super::protocol::v6::WatchWorkerSummariesEvent, Status>,
+                > + Send,
+        >,
+    >;
+
+    async fn watch_worker_summaries(
+        &self,
+        request: Request<super::protocol::v6::WatchWorkerSummariesRequest>,
+    ) -> Result<Response<Self::WatchWorkerSummariesStream>, Status> {
+        #[cfg(target_os = "macos")]
+        {
+            if self.preview_session.is_some() {
+                return Err(Status::unimplemented(
+                    "worker summaries are unavailable in Preview",
+                ));
+            }
+            if super::local_owner_server::owner_proof(&request).is_none() && self.is_local(&request)
+            {
+                return Err(Status::permission_denied(
+                    "a verified desktop device is required",
+                ));
+            }
+            worker_summaries::watch::watch(self, request)
+                .await
+                .map(|stream| Response::new(stream.into_inner()))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = request;
+            Err(Status::unimplemented(
+                "worker summary watches require a host catalog",
+            ))
+        }
+    }
+
     #[allow(clippy::result_large_err)] // Preserve the gRPC status through blocking admission.
     async fn list_dir(
         &self,
@@ -1648,7 +1696,7 @@ impl GitTermAgent for GitTermAgentService {
             if super::stage4::connection_credentials::is_private_service_path(&admitted.0) {
                 return Err(Status::permission_denied("service credential is private"));
             }
-            Ok(admitted)
+            Ok::<_, Status>(admitted)
         })
         .await
         .map_err(|error| Status::internal(format!("admit remote file read: {error}")))??;
@@ -2282,6 +2330,9 @@ impl GitTermAgent for GitTermAgentService {
                             if let Some(root) = root {
                                 host.admit_legacy_resume(&id, root)?;
                             }
+                            if local {
+                                host.admit_registered_task_chat(&id);
+                            }
                             if let (Some(chat), Some(snapshots)) =
                                 (service.claude_chats.get(&id), snapshots)
                             {
@@ -2717,6 +2768,19 @@ fn acp_history_stream(
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
+fn proto_session_checkout(
+    context: &gitterm_core::chat::types::CheckoutContext,
+) -> gitterm_core::remote::protocol::v6::RepoSessionCheckout {
+    gitterm_core::remote::protocol::v6::RepoSessionCheckout {
+        checkout: context
+            .checkout
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        branch: context.branch.clone(),
+        label: context.label.clone(),
+    }
+}
+
 /// A relayed event as this stream sends it.
 fn chat_event_message(event: &SeqEvent, redelivered: bool) -> ClaudeChatServerMessage {
     ClaudeChatServerMessage {
@@ -2724,6 +2788,7 @@ fn chat_event_message(event: &SeqEvent, redelivered: bool) -> ClaudeChatServerMe
         seq: event.seq,
         opened: None,
         redelivered,
+        followed_checkout: event.checkout.as_ref().map(proto_session_checkout),
     }
 }
 
@@ -2834,6 +2899,13 @@ async fn relay_claude_chat(
                 runtime_generation: opened.runtime_generation.clone(),
                 read_only_reason: opened.read_only_reason.clone(),
             }),
+            followed_checkout: Some(
+                attachment
+                    .checkout
+                    .as_ref()
+                    .map(proto_session_checkout)
+                    .unwrap_or_default(),
+            ),
             ..Default::default()
         };
         if tx.send(Ok(message)).await.is_err() {

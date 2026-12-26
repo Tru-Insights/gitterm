@@ -708,7 +708,13 @@ async fn ranking_key_missing_visible() {
     assert!(!row.ready);
     assert_eq!(row.reason, "key_missing");
     let mut tasks = agent
-        .watch_tasks(test.request(pb::WatchTasksRequest { pr_deltas: true }, false))
+        .watch_tasks(test.request(
+            pb::WatchTasksRequest {
+                pr_deltas: true,
+                ..Default::default()
+            },
+            false,
+        ))
         .await
         .unwrap()
         .into_inner();

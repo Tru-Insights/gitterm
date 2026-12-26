@@ -102,11 +102,19 @@ impl RawClient {
 
     /// The next event, or `None` when the stream ended.
     async fn next(&mut self) -> Result<Option<Seen>, String> {
-        let frame = tokio::time::timeout(STEP_TIMEOUT, self.stream.next())
-            .await
-            .map_err(|_| format!("[{}] timed out", self.name))?;
+        let frame = tokio::time::timeout(STEP_TIMEOUT, async {
+            loop {
+                let frame = self.stream.next().await;
+                if !matches!(frame, Some(Ok(ClaudeChatFrame::Checkout { .. }))) {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .map_err(|_| format!("[{}] timed out", self.name))?;
         match frame {
             None => Ok(None),
+            Some(Ok(ClaudeChatFrame::Checkout { .. })) => unreachable!("metadata was filtered"),
             Some(Err(e)) => Err(format!("[{}] stream failed: {e}", self.name)),
             Some(Ok(ClaudeChatFrame::Opened(opened))) => Err(format!(
                 "[{}] unexpected second opened: {opened:?}",

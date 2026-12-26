@@ -113,6 +113,7 @@ mod remote_shell;
 #[cfg(test)]
 mod remote_shell_tests;
 mod remote_workspaces;
+mod repo_client;
 mod review_reload;
 #[cfg(test)]
 mod roster_sync_tests;
@@ -215,6 +216,12 @@ struct RosterPane {
     task_id: Option<String>,
     task_session_id: Option<String>,
 }
+type RailWorktreeWatch = (
+    (WorkspaceId, std::path::PathBuf, u64),
+    repo_client::Watch,
+    gpui::Task<()>,
+);
+
 pub struct Shell {
     chrome: chrome_cache::Chrome,
     task_directories: Rc<task_panel::DirectorySnapshot>,
@@ -229,8 +236,10 @@ pub struct Shell {
     run_url_poll: Option<gpui::Task<()>>,
     cwd_save: Option<gpui::Task<()>>,
     rail_worktrees: Option<(std::path::PathBuf, Vec<task_panel::RailWorktree>)>,
-    rail_worktrees_poll: Option<(std::path::PathBuf, Instant)>,
-    rail_worktrees_loading: bool,
+    rail_worktrees_watch: Option<RailWorktreeWatch>,
+    rail_worktree_revision: Option<u64>,
+    #[cfg(test)]
+    rail_worktrees_agent_stream_id: Option<String>,
     terminal_mirror: Option<gpui::Task<()>>,
     plans_open: bool,
     plans_content: Entity<content::window::ContentWindow>,
@@ -567,6 +576,27 @@ impl Shell {
                 shell.chrome.invalidate_pulse(cx);
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &owner,
+            |shell, _, event: &owner::RepoStatusChanged, cx| {
+                if shell.active_workspace(cx) != Some(event.workspace) {
+                    return;
+                }
+                let state = shell.workspace(event.workspace);
+                if !state.store.regions.sidebar_collapsed
+                    && state.store.regions.sidebar_mode == SidebarMode::Git
+                    && let Some(view) = state
+                        .panes
+                        .get(&format!("workspace-{}-git", state.workspace.layout_key))
+                        .and_then(|pane| pane.read(cx).git.clone())
+                {
+                    view.update(cx, |_, cx| cx.notify());
+                }
+                if event.branch_changed {
+                    shell.chrome.redraw_strip(cx);
+                }
+            },
+        ));
         subscriptions.push(cx.observe(&owner, |this, _, cx| {
             for workspace in &this.workspaces {
                 for pane in workspace.panes.values() {
@@ -613,7 +643,10 @@ impl Shell {
                     }
                 }
                 shell.sync_machine_menus(cx);
-                shell.refresh_saved_facts_if_catalog_changed(cx);
+                shell.refresh_saved_facts_if_catalog_changed(event.work_catalog_changed, cx);
+                if event.repo_scope_changed {
+                    shell.sync_git_visibility(false, cx);
+                }
                 shell.sync_task_panes(cx);
                 cx.notify();
             },
@@ -725,14 +758,12 @@ impl Shell {
                 }
             }),
         );
-        // A fixture task launch's terminal becomes a pane here (H5b B10b).
+        // Adopt attached agent terminals and project task snapshots.
         if let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         {
-            if (host.read(cx).tasks_read_only() || host.read(cx).agent_task_failure.is_some())
-                && let Some(notice) = host.read(cx).notice.clone()
-            {
+            if let Some(notice) = host.read(cx).notice.clone() {
                 owner.update(cx, |owner, cx| {
                     owner.error = Some(notice);
                     cx.notify();
@@ -756,11 +787,6 @@ impl Shell {
                     shell.refresh_saved_facts(cx);
                 }
             }));
-            subscriptions.push(
-                cx.subscribe(&host, |shell, _, _: &task_host::RunOutcomeRecorded, cx| {
-                    shell.refresh_saved_facts(cx)
-                }),
-            );
             subscriptions.push(cx.subscribe_in(
                 &host,
                 window,
@@ -773,45 +799,6 @@ impl Shell {
                     prs.request_worker_scan(cx);
                 }
             }));
-            subscriptions.push(cx.subscribe(
-                &host,
-                |shell, _, exited: &task_host::TerminalExited, cx| {
-                    shell.task_terminal_exited(exited, cx);
-                },
-            ));
-            subscriptions.push(cx.subscribe(
-                &host,
-                |shell, _, found: &task_host::TerminalConversationFound, cx| {
-                    let mut changed = Vec::new();
-                    for state in &shell.workspaces {
-                        for pane in state.panes.values() {
-                            if pane.read(cx).session.as_ref().is_some_and(|target| {
-                                target.task_session_id.as_deref() == Some(&found.session_id)
-                            }) {
-                                pane.update(cx, |pane, cx| {
-                                    pane.chat_session_id = Some(found.conversation_id.clone());
-                                    cx.notify();
-                                });
-                                for session in &state.sessions {
-                                    if state.panes.get(&session_pane_id(session.id)) == Some(pane) {
-                                        changed.push((state.workspace.id, session.id));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for (workspace, session) in changed {
-                        shell.persist_live_local_terminal(workspace, session, false, cx);
-                    }
-                },
-            ));
-            subscriptions.push(cx.subscribe_in(
-                &host,
-                window,
-                |shell, _, close: &task_host::FinalWorkerClose, window, cx| {
-                    shell.close_final_worker(&close.target, window, cx);
-                },
-            ));
         }
         if local && !safe_mode::active(cx) {
             owner.update(cx, |owner, cx| {
@@ -885,8 +872,10 @@ impl Shell {
             run_url_poll: None,
             cwd_save: None,
             rail_worktrees: None,
-            rail_worktrees_poll: None,
-            rail_worktrees_loading: false,
+            rail_worktrees_watch: None,
+            rail_worktree_revision: None,
+            #[cfg(test)]
+            rail_worktrees_agent_stream_id: None,
             terminal_mirror: None,
             plans_open: false,
             plans_content,
@@ -998,19 +987,6 @@ impl Shell {
                         shell.sync_task_worktree_presence(cx);
                         shell.chrome.tick(cx);
                         shell.poll_chats_overview(window, cx);
-                        shell.poll_task_rail_worktrees(cx);
-                        shell.sync_git_visibility(false, cx);
-                        if let Some(id) = shell.active_workspace(cx) {
-                            let state = shell.workspace(id);
-                            if state.store.regions.sidebar_mode == SidebarMode::Git
-                                && let Some(view) = state
-                                    .panes
-                                    .get(&format!("workspace-{}-git", state.workspace.layout_key))
-                                    .and_then(|pane| pane.read(cx).git.clone())
-                            {
-                                view.update(cx, |view, cx| view.poll_worktrees(Instant::now(), cx));
-                            }
-                        }
                         shell.poll_work_overview(cx);
                     })
                     .is_err()
@@ -1473,18 +1449,35 @@ impl Shell {
         cx.notify();
         Ok(())
     }
-    fn sync_git_visibility(&self, enter: bool, cx: &mut Context<Self>) {
+    fn sync_git_visibility(&mut self, enter: bool, cx: &mut Context<Self>) {
+        self.sync_work_watch(cx);
         let visible = self
             .workspaces
             .iter()
             .find(|w| Some(w.workspace.id) == self.active_workspace(cx))
             .is_some_and(|w| {
-                w.store.regions.sidebar_mode == SidebarMode::Git
+                (!w.store.regions.sidebar_collapsed
+                    && w.store.regions.sidebar_mode == SidebarMode::Git)
                     || self
                         .selected_files
                         .get(&w.workspace.id)
                         .is_some_and(|file| file.changed.is_some())
             });
+        let active = self.active_workspace(cx);
+        for state in &self.workspaces {
+            if let Some(git) = state
+                .panes
+                .get(&format!("workspace-{}-git", state.workspace.layout_key))
+                .and_then(|pane| pane.read(cx).git.clone())
+            {
+                let shown = active == Some(state.workspace.id)
+                    && !state.store.regions.sidebar_collapsed
+                    && state.store.regions.sidebar_mode == SidebarMode::Git
+                    && !safe_mode::active(cx);
+                git.update(cx, |git, cx| git.set_visible(shown, cx));
+            }
+        }
+        self.sync_task_rail_worktrees(cx);
         let reviews: Vec<_> = self
             .workspaces
             .iter()
@@ -1523,31 +1516,63 @@ impl Shell {
             }
         });
     }
-    /// Every pane holding a task session, in Iced's tab order (workspaces,
-    /// then their sessions), as Iced's `task_control_value` lists a task's
-    /// tabs: labelled with the pane's title, as Iced's with the tab's
-    /// (`status.repo_name`, which a task launch sets to the same
-    /// `"{child} · {task}"`), until the host reads the pane `folder`'s git
-    /// root name as Iced's status poll sets it; and active when it is the
-    /// active workspace's active session.
+
+    fn refresh_repo_capability(&mut self, cx: &mut Context<Self>) {
+        use gitterm_core::remote::repo::CAPABILITY;
+        let Some(session) = cx
+            .try_global::<stage4_live::Stage4Live>()
+            .and_then(stage4_live::Stage4Live::agent_session)
+        else {
+            return;
+        };
+        let Some(runtime) = self.owner.read(cx).repo_executor() else {
+            return;
+        };
+        let previous = session.has_capability(CAPABILITY);
+        let handshake = runtime.spawn(async move { session.handshake().await });
+        cx.spawn(async move |shell, cx| {
+            if let Ok(Ok(handshake)) = handshake.await {
+                let capable = handshake
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == CAPABILITY);
+                _ = shell.update(cx, |shell, cx| {
+                    if shell.owner.update(cx, |owner, cx| {
+                        owner.set_repo_capability(capable, previous, cx)
+                    }) {
+                        shell.sync_git_visibility(false, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    /// Every pane holding a task session, in workspace and session order.
     fn task_panes(&self, cx: &App) -> Vec<task_host::TaskPane> {
         let active = self.active_workspace(cx);
+        let catalog = self.owner.read(cx).iced_catalog();
         self.workspaces
             .iter()
             .flat_map(|state| {
                 state.sessions.iter().filter_map(move |session| {
                     let pane = state.panes.get(&session_pane_id(session.id))?.read(cx);
                     let target = pane.task_session(cx)?;
+                    let task_id = target.task_id?;
+                    let label = catalog
+                        .and_then(|catalog| {
+                            catalog.tab_checkout_name(state.workspace.id, session.id)
+                        })
+                        .unwrap_or(&pane.title)
+                        .to_owned();
                     Some(task_host::TaskPane {
-                        task_id: target.task_id?,
+                        task_id,
                         session: gitterm_core::task_host::OpenSession {
                             session_id: target.task_session_id,
-                            label: pane.title.clone(),
+                            label,
                             workspace: state.workspace.name.clone(),
                             is_active: active == Some(state.workspace.id)
                                 && state.active_session == Some(session.id),
                         },
-                        folder: pane.task_folder(cx),
                     })
                 })
             })
@@ -2581,27 +2606,6 @@ impl Shell {
         }
         Some(pane)
     }
-    /// The pane holding an adopted task terminal whose child exited shows
-    /// it exited, as a pane's own terminal does.
-    fn task_terminal_exited(&mut self, exited: &task_host::TerminalExited, cx: &mut Context<Self>) {
-        let panes: Vec<_> = self
-            .workspaces
-            .iter()
-            .flat_map(|state| state.panes.values())
-            .filter(|pane| {
-                pane.read(cx).session.as_ref().is_some_and(|target| {
-                    target.task_session_id.as_deref() == Some(exited.session_id.as_str())
-                })
-            })
-            .cloned()
-            .collect();
-        for pane in panes {
-            pane.update(cx, |pane, cx| {
-                pane.mark_exited(cx);
-                cx.notify();
-            });
-        }
-    }
     /// [`Self::launch_run_terminal`] for a terminal that is already running.
     fn adopt_terminal_view(
         &mut self,
@@ -3601,7 +3605,11 @@ impl Shell {
             more_open: self.bar_menu == Some(workspace_bar::Menu::More),
         }
     }
-    fn refresh_saved_facts_if_catalog_changed(&mut self, cx: &mut Context<Self>) {
+    fn refresh_saved_facts_if_catalog_changed(
+        &mut self,
+        work_catalog_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_repo_snapshot(cx);
         if safe_mode::active(cx) {
             return;
@@ -3614,7 +3622,7 @@ impl Shell {
         if key != self.saved_facts_catalog_key {
             // A read already running only takes this key when it reruns.
             self.saved_facts_catalog_key = key;
-            if cx.try_global::<work_sidebar::IcedWorkSource>().is_some() {
+            if work_catalog_changed && cx.try_global::<work_sidebar::IcedWorkSource>().is_some() {
                 self.work_catalog_saved(cx);
             }
             self.refresh_saved_facts(cx);
@@ -6891,6 +6899,91 @@ impl LiveStartup {
     }
 }
 
+pub fn standalone_repo_review(
+    mode: launch::LaunchMode,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    use gitterm_core::remote::{protocol::v6 as pb, repo, stage4_client};
+    if mode != launch::LaunchMode::Live {
+        return Err(
+            "Repository review needs a Live agent. Use --live with an admitted checkout.".into(),
+        );
+    }
+    let checkout = std::fs::canonicalize(&path)
+        .map_err(|error| format!("Open checkout {}: {error}", path.display()))?;
+    let root = live_catalog_startup::live_agent_root().ok_or("Cannot resolve the agent root")?;
+    let config = local_agent::agent_from_config_dir(&root)?;
+    let agent = stage4_client::LocalAgent::read(&root).map_err(|error| error.to_string())?;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Start review executor: {error}"))?;
+    let (status, patches) = executor.block_on(async {
+        let session = stage4_client::open(
+            &agent,
+            &stage4_live::KeychainVault,
+            gitterm_core::stage4::CLIENT_STORES,
+            false,
+            "GitTerm",
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if !session.has_capability(repo::CAPABILITY) {
+            return Err("Update agent".into());
+        }
+        let backend = session.owner_backend(config.into());
+        let catalog = backend
+            .catalog_snapshot()
+            .await
+            .map_err(|error| error.to_string())?;
+        let checkout_string = checkout.to_string_lossy().into_owned();
+        let admission = backend
+            .resolve_catalog_checkout(catalog.catalog_id, checkout_string.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let scope = repo::Scope {
+            backend,
+            workspace_uid: admission.workspace_uid,
+        };
+        let mut stream = scope
+            .client()
+            .await
+            .map_err(repo::message)?
+            .watch_checkout(
+                scope
+                    .request(pb::RepoWatchCheckoutRequest {
+                        workspace_uid: scope.workspace_uid.clone(),
+                        checkout: checkout_string,
+                        fields: vec![pb::RepoField::Status as i32],
+                        focused: true,
+                        from: None,
+                    })
+                    .map_err(repo::message)?,
+            )
+            .await
+            .map_err(repo::message)?
+            .into_inner();
+        loop {
+            let snapshot = stream
+                .message()
+                .await
+                .map_err(repo::message)?
+                .ok_or("Repo stream ended")?;
+            if let Some(review) = gitterm_gpui_review::repo::review(
+                scope.clone(),
+                0,
+                checkout.clone(),
+                snapshot.revision,
+            )
+            .await?
+            {
+                break Ok::<_, String>(review);
+            }
+        }
+    })?;
+    gitterm_gpui_review::run_repo(&status, &patches)
+}
+
 pub fn run(
     mode: launch::LaunchMode,
     folders: Vec<std::path::PathBuf>,
@@ -7233,6 +7326,12 @@ fn open_shell(
                             .update(cx, |owner, cx| owner.watch_workspace_recovery(notices, cx));
                     }
                     if let Some((root, updates)) = local_catalog_watch {
+                        shell._subscriptions.push(cx.subscribe(
+                            &shell.owner,
+                            |shell, _, _: &owner::LocalCatalogReconnected, cx| {
+                                shell.refresh_repo_capability(cx);
+                            },
+                        ));
                         shell
                             .owner
                             .update(cx, |owner, cx| owner.watch_local_catalog(root, updates, cx));
@@ -7452,12 +7551,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(host) = cx
-            .try_global::<task_host::GpuiTaskHost>()
-            .map(|h| h.0.clone())
-        {
-            host.update(cx, |host, cx| host.probe_task_delivery(task, cx));
-        }
         let mru = self.context_mru.clone();
         if self.active_workspace(cx) != Some(workspace) {
             self.select_workspace_id(workspace, window, cx);
@@ -8761,6 +8854,7 @@ mod tests {
         });
         draw(cx); // Empty state is renderable and has no implicit workspace.
         assert!(cx.read(|cx| shell.read(cx).active_workspace(cx)).is_none());
+        let (_sandbox, _agent) = crate::repo_client::attach_fixture_scope(cx, repo.path(), &[]);
         cx.update(|window, cx| {
             shell.update(cx, |shell, cx| {
                 shell
@@ -8771,9 +8865,6 @@ mod tests {
                     )
                     .unwrap();
                 shell.select_workspace(0, window, cx);
-                shell.owner.update(cx, |owner, cx| {
-                    owner.dispatch(Intent::Maintenance { focused: true }, Instant::now(), cx)
-                });
             })
         });
         let (owner, dock, pane, git_id) = cx.read(|cx| {
@@ -8870,15 +8961,11 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        // A real subsequent maintenance request sees a filesystem change.
+        // A refresh request reaches the agent and sees a filesystem change.
         std::fs::write(repo.path().join("later.txt"), "later").unwrap();
         cx.update(|_, cx| {
             owner.update(cx, |owner, cx| {
-                owner.dispatch(
-                    Intent::Maintenance { focused: true },
-                    Instant::now() + std::time::Duration::from_secs(15),
-                    cx,
-                );
+                owner.dispatch(Intent::Wake, Instant::now(), cx);
             })
         });
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
@@ -8895,7 +8982,7 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "maintenance did not refresh the live pane"
+                "the refresh request did not reach the live pane"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

@@ -127,6 +127,7 @@ pub struct Pane {
     pub summary: WorkSummary,
     pub summary_stale: bool,
     pub branches: Vec<BranchStatus>,
+    repo_positions: std::collections::HashMap<std::path::PathBuf, usize>,
     pub errors: Vec<String>,
     pub last_refresh: Option<Instant>,
     pub last_full_refresh: Option<Instant>,
@@ -228,6 +229,76 @@ impl State {
     pub fn documents(&self, workspace: u64) -> Option<&Documents> {
         self.documents.get(&workspace)
     }
+    pub fn apply_repo_rows(
+        &mut self,
+        workspace: u64,
+        snapshot: bool,
+        branches: Vec<BranchStatus>,
+    ) -> bool {
+        let Some(pane) = self.pane_mut(workspace) else {
+            return false;
+        };
+        if snapshot {
+            pane.repo_positions = branches
+                .iter()
+                .enumerate()
+                .map(|(index, row)| (row.owned.checkout.clone(), index))
+                .collect();
+            let changed = pane.branches != branches;
+            pane.branches = branches;
+            return changed;
+        }
+        let mut changed = false;
+        for branch in branches {
+            let index = *pane
+                .repo_positions
+                .entry(branch.owned.checkout.clone())
+                .or_insert(pane.branches.len());
+            if let Some(current) = pane.branches.get_mut(index) {
+                if *current != branch {
+                    *current = branch;
+                    changed = true;
+                }
+            } else {
+                pane.branches.push(branch);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn apply_repo_activity<'a>(
+        &mut self,
+        workspace: u64,
+        candidates: impl Iterator<Item = &'a super::summary::BranchCandidate>,
+    ) -> bool {
+        let Some(pane) = self.pane_mut(workspace) else {
+            return false;
+        };
+        let mut changed = false;
+        for candidate in candidates {
+            let Some(row) = pane
+                .repo_positions
+                .get(&candidate.checkout)
+                .and_then(|&index| pane.branches.get_mut(index))
+            else {
+                continue;
+            };
+            if row.owned.last != candidate.last
+                || row.owned.edits != candidate.edits
+                || row.owned.owner != candidate.owner
+                || row.owned.task != candidate.task
+            {
+                row.owned.last.clone_from(&candidate.last);
+                row.owned.edits = candidate.edits;
+                row.owned.owner.clone_from(&candidate.owner);
+                row.owned.task.clone_from(&candidate.task);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn pane_mut(&mut self, workspace: u64) -> Option<&mut Pane> {
         let key = self.inputs.get(&workspace)?.key();
         self.panes.get_mut(&key)

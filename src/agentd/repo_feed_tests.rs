@@ -7,6 +7,7 @@ use tonic::transport::Channel;
 struct Fixture {
     _temp: tempfile::TempDir,
     checkout: PathBuf,
+    address: std::net::SocketAddr,
     service: GitTermAgentService,
     server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     client: RepoClient<Channel>,
@@ -24,6 +25,14 @@ impl Fixture {
     }
 
     async fn setup(nested: bool, stub: Option<(&str, Duration)>) -> Self {
+        Self::setup_with_saved_tab(nested, stub, false).await
+    }
+
+    async fn setup_with_saved_tab(
+        nested: bool,
+        stub: Option<(&str, Duration)>,
+        saved_tab: bool,
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -37,8 +46,15 @@ impl Fixture {
         }
         .canonicalize()
         .unwrap();
+        let mut tabs = Vec::new();
+        if saved_tab {
+            let external = temp.path().join("external");
+            std::fs::create_dir(&external).unwrap();
+            git(&external, &["init", "-qb", "external"]);
+            tabs.push(serde_json::json!({"dir":external, "session_uid":"external-tab"}));
+        }
         let document = serde_json::json!({"active_workspace":0, "workspaces":[{
-            "name":"Fixture", "abbrev":"F", "color":"Blue", "dir":checkout, "workspace_uid":"repo-fixture", "tabs":[]
+            "name":"Fixture", "abbrev":"F", "color":"Blue", "dir":checkout, "workspace_uid":"repo-fixture", "tabs":tabs
         }]});
         std::fs::write(temp.path().join("workspaces.json"), document.to_string()).unwrap();
         let mut service = GitTermAgentService::new("fixture".into());
@@ -76,6 +92,7 @@ impl Fixture {
         Self {
             _temp: temp,
             checkout,
+            address,
             service,
             server,
             client,
@@ -465,8 +482,8 @@ exec /usr/bin/git "$@"
     let mut feed = fixture
         .watch_fields(&[pb::RepoField::Status, pb::RepoField::Worktrees])
         .await;
-    let first = snapshot(event(&mut feed).await);
-    let rows = snapshot(event(&mut feed).await).worktrees.unwrap();
+    let first = snapshot(recovery_event(&mut feed).await);
+    let rows = snapshot(recovery_event(&mut feed).await).worktrees.unwrap();
     let prior = rows
         .worktrees
         .iter()
@@ -603,25 +620,9 @@ async fn repo_feed_shared_cannot_remove_worktrees() {
     assert_eq!(result.code(), tonic::Code::PermissionDenied);
 }
 
-#[tokio::test]
-async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path() {
-    use super::super::{
-        device_identity::{DesktopIdentity, MemoryBinding, OwnerProof},
-        local_owner_server::LocalOwnerConnection,
-    };
-    use gitterm_core::{
-        remote::local_owner::{device_proof, DEVICE_METADATA},
-        task_mcp::{CreateTaskRequest, ListTasksRequest, TaskControlOperation},
-    };
-    use pb::{repo_server::Repo, repo_worktree_action_request::Action};
-
-    let mut fixture = Fixture::new().await;
-    fixture.worktrees(&["trees/removable"]);
-    let worktree = fixture.checkout.join("trees/removable");
-    let mut checkout = fixture.watch().await;
-    let revision = event(&mut checkout).await.revision;
-    let agent_state = tempfile::tempdir().unwrap();
-    let agent_root = agent_state.path();
+fn fixture_worktree_owner(fixture: &Fixture, agent_root: &Path) -> (GitTermAgentService, String) {
+    use super::super::device_identity::{DesktopIdentity, MemoryBinding, OwnerProof};
+    use gitterm_core::remote::local_owner::device_proof;
     let identity = DesktopIdentity::new(agent_root, Arc::new(MemoryBinding::default()));
     let secret = [17; 32];
     let owner = identity
@@ -646,25 +647,85 @@ async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path()
         .0
         .install_workspace_catalog(service.workspace_catalog().unwrap().writer());
     let service = service.with_task_host(agent_root).unwrap();
-    let host = service.task_host().unwrap();
-    let repo = service.repo_service().unwrap();
-    let request = |id: &str, action| {
-        let mut request = shared(pb::RepoWorktreeActionRequest {
-            request_id: id.into(),
-            workspace_uid: "repo-fixture".into(),
-            checkout: fixture.checkout.to_string_lossy().into_owned(),
-            worktree: worktree.to_string_lossy().into_owned(),
-            action: Some(action),
-        });
-        request.extensions_mut().insert(LocalOwnerConnection {
+    (service, proof)
+}
+
+fn owner_worktree_request(
+    fixture: &Fixture,
+    worktree: &Path,
+    proof: &str,
+    id: &str,
+    action: pb::repo_worktree_action_request::Action,
+) -> Request<pb::RepoWorktreeActionRequest> {
+    let mut request = shared(pb::RepoWorktreeActionRequest {
+        request_id: id.into(),
+        workspace_uid: "repo-fixture".into(),
+        checkout: fixture.checkout.to_string_lossy().into_owned(),
+        worktree: worktree.to_string_lossy().into_owned(),
+        action: Some(action),
+    });
+    request
+        .extensions_mut()
+        .insert(super::super::local_owner_server::LocalOwnerConnection {
             peer: "127.0.0.1:12345".parse().unwrap(),
             stores: Default::default(),
         });
-        request
-            .metadata_mut()
-            .insert(DEVICE_METADATA, proof.parse().unwrap());
-        request
-    };
+    request.metadata_mut().insert(
+        gitterm_core::remote::local_owner::DEVICE_METADATA,
+        proof.parse().unwrap(),
+    );
+    request
+}
+
+#[tokio::test]
+async fn stale_destructive_request_refused() {
+    use pb::{repo_server::Repo, repo_worktree_action_request::Action};
+    let mut fixture = Fixture::new().await;
+    fixture.worktrees(&["trees/removable"]);
+    let worktree = fixture.checkout.join("trees/removable");
+    let mut checkout = fixture.watch().await;
+    let first = event(&mut checkout).await;
+    std::fs::write(fixture.checkout.join("advance.txt"), "advance revision").unwrap();
+    fixture.wake(first.stream_id).await;
+    let latest = event(&mut checkout).await;
+    let agent_state = tempfile::tempdir().unwrap();
+    let (service, proof) = fixture_worktree_owner(&fixture, agent_state.path());
+    let error = service
+        .repo_service()
+        .unwrap()
+        .worktree_action(owner_worktree_request(
+            &fixture,
+            &worktree,
+            &proof,
+            "stale-remove",
+            Action::Remove(pb::RepoRemoveWorktree {
+                revision: first.revision,
+                force: false,
+            }),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Aborted);
+    assert!(error.message().contains(&latest.revision.to_string()));
+    assert!(worktree.is_dir());
+    service.task_host().unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path() {
+    use gitterm_core::task_mcp::{CreateTaskRequest, ListTasksRequest, TaskControlOperation};
+    use pb::{repo_server::Repo, repo_worktree_action_request::Action};
+
+    let mut fixture = Fixture::new().await;
+    fixture.worktrees(&["trees/removable"]);
+    let worktree = fixture.checkout.join("trees/removable");
+    let mut checkout = fixture.watch().await;
+    let revision = event(&mut checkout).await.revision;
+    let agent_state = tempfile::tempdir().unwrap();
+    let (service, proof) = fixture_worktree_owner(&fixture, agent_state.path());
+    let host = service.task_host().unwrap();
+    let repo = service.repo_service().unwrap();
+    let request = |id, action| owner_worktree_request(&fixture, &worktree, &proof, id, action);
     let (started, worker_ready) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::channel();
     *service.repo_feeds().before_worktree_git.lock().unwrap() = Some(Box::new(move || {
@@ -704,7 +765,10 @@ async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path()
     .unwrap();
     let conflict = timeout(
         Duration::from_secs(3),
-        repo.worktree_action(request("adopt", Action::Adopt(pb::RepoAdoptWorktree {}))),
+        repo.worktree_action(request(
+            "adopt",
+            Action::Adopt(pb::RepoAdoptWorktree::default()),
+        )),
     )
     .await
     .unwrap()
@@ -761,6 +825,7 @@ async fn repo_feed_principals_and_checkout_scope() {
     let list = |workspace: &str, checkout: &Path| pb::RepoListBranchesRequest {
         workspace_uid: workspace.into(),
         checkout: checkout.to_string_lossy().into_owned(),
+        ..Default::default()
     };
     for (workspace, checkout) in [
         ("another-host-workspace", &fixture.checkout),
@@ -837,6 +902,213 @@ async fn repo_feed_principals_and_checkout_scope() {
 }
 
 #[tokio::test]
+#[allow(clippy::needless_update)] // One macro fills requests with and without other fields.
+async fn repo_feed_saved_external_tab_is_local_owner_only() {
+    use super::super::{
+        device_identity::{DesktopIdentity, MemoryBinding, OwnerProof},
+        local_owner_server::LocalOwnerConnection,
+        phones::{PhoneRegistry, PhoneScope},
+    };
+    use gitterm_core::remote::local_owner::{device_proof, DEVICE_METADATA};
+    use pb::repo_server::Repo;
+    use tonic::Code;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("workspace");
+    let other_repo = root.path().join("external");
+    let nested = other_repo.join("nested");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&other_repo, &["init", "-qb", "external-branch"]);
+    std::fs::write(other_repo.join("external.txt"), "fixture").unwrap();
+    let document = serde_json::json!({"active_workspace":0,"workspaces":[{
+        "workspace_uid":"fixture-saved-tab", "name":"Fixture", "abbrev":"F", "color":"blue", "dir":home,
+        "tabs":[
+            {"dir":nested,"session_uid":"external-tab","catalog_tab_id":"nested-tab"},
+            {"dir":other_repo,"session_uid":"other-tab","catalog_tab_id":"root-tab"}
+        ]
+    }]});
+    std::fs::write(root.path().join("workspaces.json"), document.to_string()).unwrap();
+    let identity = DesktopIdentity::new(root.path(), Arc::new(MemoryBinding::default()));
+    let secret = [23; 32];
+    let enrollment = identity
+        .enroll(
+            &OwnerProof::from_local_owner_connection(),
+            "fixture",
+            &secret,
+            "fixture",
+        )
+        .unwrap();
+    let proof = device_proof(&enrollment.device_id, &secret);
+    let agent_state = tempfile::tempdir().unwrap();
+    let service = GitTermAgentService::new("fixture".into())
+        .with_local_host(agent_state.path(), "fixture-owner".into())
+        .unwrap()
+        .with_desktop_identity(identity);
+    let service = tests::workspace_test_service(service, root.path())
+        .await
+        .with_task_host(agent_state.path())
+        .unwrap();
+    let repo = service.repo_service().unwrap();
+    fn owner_request<T>(message: T, proof: &str) -> Request<T> {
+        let mut request = shared(message);
+        request.extensions_mut().insert(LocalOwnerConnection {
+            peer: "127.0.0.1:12345".parse().unwrap(),
+            stores: Default::default(),
+        });
+        request
+            .metadata_mut()
+            .insert(DEVICE_METADATA, proof.parse().unwrap());
+        request
+    }
+    let request = |path: &Path| pb::RepoWatchCheckoutRequest {
+        workspace_uid: "fixture-saved-tab".into(),
+        checkout: path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let owner = |path: &Path| owner_request(request(path), &proof);
+    let phones = PhoneRegistry::load(root.path()).unwrap();
+    let pairing = phones.create_pairing("fixture", PhoneScope::Full).unwrap();
+    let phone = phones.redeem(&pairing.code).unwrap();
+    let address = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let server = tokio::spawn(serve_address(
+        service.clone(),
+        Arc::new("fixture-shared".into()),
+        Arc::new("fixture-owner".into()),
+        address,
+    ));
+    let mut client = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(client) = RepoClient::connect(format!("http://{address}")).await {
+                break client;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for (bearer, code) in [
+        ("Bearer fixture-shared".into(), Code::PermissionDenied),
+        (format!("Bearer {}", phone.token), Code::Unauthenticated),
+    ] {
+        macro_rules! refused {
+            ($method:ident, $message:ident) => {{
+                let mut request = shared(pb::$message {
+                    workspace_uid: "fixture-saved-tab".into(),
+                    checkout: nested.to_string_lossy().into_owned(),
+                    ..Default::default()
+                });
+                request
+                    .metadata_mut()
+                    .insert("authorization", bearer.parse().unwrap());
+                assert_eq!(client.$method(request).await.err().unwrap().code(), code);
+            }};
+        }
+        refused!(watch_checkout, RepoWatchCheckoutRequest);
+        refused!(get_diff, RepoGetDiffRequest);
+        refused!(review, RepoReviewRequest);
+        refused!(list_branches, RepoListBranchesRequest);
+    }
+    let unrelated = root.path().join("unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    assert_eq!(
+        repo.watch_checkout(owner(&unrelated))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        Code::PermissionDenied
+    );
+    for path in [&nested, &other_repo] {
+        use tokio_stream::StreamExt as _;
+        let mut stream = repo.watch_checkout(owner(path)).await.unwrap().into_inner();
+        let event = timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let revision = event.revision;
+        let status = snapshot(event).status.unwrap();
+        assert!(status.is_git_repo);
+        assert_eq!(Path::new(&status.root), other_repo.canonicalize().unwrap());
+        assert!(status
+            .untracked
+            .iter()
+            .any(|file| file.path == "external.txt"));
+        macro_rules! owner_read {
+            ($method:ident, $message:ident $(, $field:ident: $value:expr)* $(,)?) => {{
+                repo.$method(owner_request(pb::$message {
+                    workspace_uid: "fixture-saved-tab".into(),
+                    checkout: path.to_string_lossy().into_owned(),
+                    $($field: $value,)*
+                    ..Default::default()
+                }, &proof)).await
+            }};
+        }
+        owner_read!(get_diff, RepoGetDiffRequest, revision: revision, file: "external.txt".into())
+            .unwrap();
+        owner_read!(review, RepoReviewRequest, revision: revision).unwrap();
+        owner_read!(list_branches, RepoListBranchesRequest).unwrap();
+        let error = owner_read!(
+            worktree_action, RepoWorktreeActionRequest,
+            request_id: "saved-tab-adoption".into(),
+            worktree: other_repo.to_string_lossy().into_owned(),
+            action: Some(pb::repo_worktree_action_request::Action::Adopt(pb::RepoAdoptWorktree::default())),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), Code::PermissionDenied);
+        assert_eq!(
+            error.message(),
+            "Worktree actions need a workspace repository grant"
+        );
+    }
+    // Closing the first tab must not end the status of another tab in the
+    // same checkout. Closing the last one must.
+    use tokio_stream::StreamExt as _;
+    let mut stream = repo
+        .watch_checkout(owner(&other_repo))
+        .await
+        .unwrap()
+        .into_inner();
+    timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let catalog = service.workspace_catalog().unwrap().writer();
+    for (tab, ends) in [("nested-tab", false), ("root-tab", true)] {
+        let current = catalog.snapshot().unwrap();
+        catalog
+            .mutate(
+                Some(current.catalog_id.clone()),
+                "fixture".into(),
+                format!("close-{tab}"),
+                current.revision,
+                gitterm_core::remote::catalog::Mutation::EditDesktopTabs {
+                    workspace_uid: "fixture-saved-tab".into(),
+                    upsert: Vec::new(),
+                    remove: vec![tab.into()],
+                    order: None,
+                },
+            )
+            .await
+            .unwrap();
+        let next = timeout(Duration::from_secs(1), stream.next()).await;
+        if ends {
+            let error = next.unwrap().unwrap().unwrap_err();
+            assert_eq!(error.code(), Code::PermissionDenied);
+        } else {
+            assert!(next.is_err(), "closing another tab ended the stream");
+        }
+    }
+    server.abort();
+    service.task_host().unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn repo_feed_aggregate_review_does_not_read_external_untracked_symlinks() {
     let mut fixture = Fixture::new().await;
     let output = std::process::Command::new("git")
@@ -902,6 +1174,246 @@ async fn repo_feed_resumed_stream_has_a_fresh_demand_id() {
 }
 
 #[tokio::test]
+async fn repo_feed_relay_reads_upstream_and_refuses_worktree_actions() {
+    use crate::agentd::{local_owner_server, stage4::rpc_tests};
+    use gitterm_core::remote::{local_owner, metadata::CONNECTION};
+    use gitterm_core::stage4;
+
+    let upstream = Fixture::setup_with_saved_tab(false, None, true).await;
+    std::fs::write(upstream.checkout.join("upstream.txt"), "fixture").unwrap();
+    let desktop = rpc_tests::fixture_with(b"{}", true).await;
+    desktop.services.activate(None, true).await.unwrap();
+    let connection = desktop
+        .services
+        .host
+        .connections()
+        .unwrap()
+        .upsert(
+            "fixture",
+            pb::ConnectionUpsertRequest {
+                request_id: "fixture-repo-relay".into(),
+                row: Some(pb::ConnectionRow {
+                    name: "Repo upstream".into(),
+                    endpoint: format!("http://{}", upstream.address),
+                    ..Default::default()
+                }),
+                credential: Some(pb::connection_upsert_request::Credential::Token(
+                    "fixture-shared".into(),
+                )),
+            },
+        )
+        .unwrap()
+        .row
+        .unwrap()
+        .id;
+    let service = tests::workspace_test_service(
+        GitTermAgentService::new("fixture relay".into()),
+        &desktop._dir.path().join("desktop"),
+    )
+    .await;
+    let catalog = service.workspace_catalog_rpc();
+    let service = service.with_stage4_fixture(desktop.services.clone(), catalog);
+    let bound = local_owner_server::bind(desktop.services.host.root())
+        .await
+        .unwrap();
+    let address = bound.local_addr().unwrap();
+    let server = tokio::spawn(local_owner_server::serve(
+        service,
+        desktop.services.identity.clone().unwrap(),
+        Arc::new("fixture-owner".into()),
+        bound,
+    ));
+    let channel = local_owner::channel(address, "fixture-owner".into(), None)
+        .await
+        .unwrap();
+    let mut client = RepoClient::new(channel);
+    fn request<T>(message: T, proof: &str, connection: &str) -> Request<T> {
+        let mut request = rpc_tests::request(message, false, Some(proof));
+        let metadata = request.metadata_mut();
+        metadata.insert("gitterm-stage7", "v1".parse().unwrap());
+        metadata.insert(CONNECTION, connection.parse().unwrap());
+        metadata.insert(
+            stage4::STORES_HEADER,
+            stage4::stores_header_value(stage4::CLIENT_STORES)
+                .parse()
+                .unwrap(),
+        );
+        request
+    }
+    let proof = &desktop.proofs[0];
+    let mut stream = client
+        .watch_checkout(request(
+            pb::RepoWatchCheckoutRequest {
+                workspace_uid: "repo-fixture".into(),
+                checkout: upstream.checkout.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            proof,
+            &connection,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let snapshot = event(&mut stream).await;
+    let Some(pb::repo_checkout_event::Update::Snapshot(checkout)) = snapshot.update else {
+        panic!("expected upstream checkout snapshot");
+    };
+    assert_eq!(checkout.status.unwrap().untracked[0].path, "upstream.txt");
+    let external = upstream._temp.path().join("external");
+    macro_rules! refused {
+        ($method:ident, $message:ident) => {{
+            let response = client
+                .$method(request(
+                    pb::$message {
+                        workspace_uid: "repo-fixture".into(),
+                        checkout: external.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    },
+                    proof,
+                    &connection,
+                ))
+                .await;
+            assert_eq!(
+                response.err().unwrap().code(),
+                tonic::Code::PermissionDenied
+            );
+        }};
+    }
+    refused!(watch_checkout, RepoWatchCheckoutRequest);
+    refused!(get_diff, RepoGetDiffRequest);
+    refused!(review, RepoReviewRequest);
+    refused!(list_branches, RepoListBranchesRequest);
+    client
+        .set_demand(request(
+            pb::RepoSetDemandRequest {
+                stream_id: snapshot.stream_id,
+                focused: Some(true),
+                ..Default::default()
+            },
+            proof,
+            &connection,
+        ))
+        .await
+        .unwrap();
+    let error = client
+        .worktree_action(request(
+            pb::RepoWorktreeActionRequest::default(),
+            proof,
+            &connection,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert_eq!(error.message(), "service cannot be relayed");
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "isolated Repo latency benchmark"]
+async fn repo_bench() {
+    use gitterm_core::{
+        git_diff::collect_file_diff,
+        git_status::{collect_repo_status_with, StatusReadOptions},
+    };
+    use tokio::time::Instant;
+
+    let mut fixture = Fixture::new().await;
+    let files = fixture.checkout.join("files");
+    std::fs::create_dir(&files).unwrap();
+    for index in 0..3000 {
+        std::fs::write(files.join(format!("{index}.txt")), "fixture\n").unwrap();
+    }
+    let changed_path = fixture.checkout.join("changed.txt");
+    let base = "fixture line\n".repeat(1500);
+    let changed = "replacement line\n".repeat(1500);
+    std::fs::write(&changed_path, &base).unwrap();
+    git(&fixture.checkout, &["add", "."]);
+    fixture.worktrees(&[]);
+
+    let feeds = fixture.service.repo_feeds().clone();
+    let (record, collected) = tokio::sync::watch::channel(Instant::now());
+    *feeds.after_status_git.lock().unwrap() = Some(record);
+    let mut direct_status = Vec::new();
+    let mut feed_status = Vec::new();
+    let mut direct_diff = Vec::new();
+    let mut feed_diff = Vec::new();
+    let mut delta = Vec::new();
+
+    for iteration in 0..55 {
+        let started = Instant::now();
+        assert!(collect_repo_status_with(
+            &fixture.checkout,
+            StatusReadOptions { fsmonitor: false },
+        )
+        .unstaged
+        .is_empty());
+        let local_status = started.elapsed();
+        let started = Instant::now();
+        let mut stream = fixture.watch().await;
+        let snapshot = event(&mut stream).await;
+        let remote_status = started.elapsed();
+        assert!(matches!(
+            snapshot.update,
+            Some(pb::repo_checkout_event::Update::Snapshot(_))
+        ));
+
+        std::fs::write(&changed_path, &changed).unwrap();
+        fixture.wake(snapshot.stream_id).await;
+        let event = event(&mut stream).await;
+        let post_collect = collected.borrow().elapsed();
+        assert!(matches!(
+            event.update,
+            Some(pb::repo_checkout_event::Update::Delta(_))
+        ));
+        let started = Instant::now();
+        let lines = collect_file_diff(&fixture.checkout, "changed.txt", false, 3000);
+        let local_diff = started.elapsed();
+        let started = Instant::now();
+        let response = fixture
+            .client
+            .get_diff(shared(pb::RepoGetDiffRequest {
+                workspace_uid: "repo-fixture".into(),
+                checkout: fixture.checkout.to_string_lossy().into_owned(),
+                revision: event.revision,
+                file: "changed.txt".into(),
+                staged: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let remote_diff = started.elapsed();
+        assert!(!lines.is_empty());
+        assert!(!response.lines.is_empty());
+
+        drop(stream);
+        until(|| feeds.current_revision(&fixture.checkout) == 0).await;
+        std::fs::write(&changed_path, &base).unwrap();
+        if iteration >= 5 {
+            direct_status.push(local_status);
+            feed_status.push(remote_status);
+            direct_diff.push(local_diff);
+            feed_diff.push(remote_diff);
+            delta.push(post_collect);
+        }
+    }
+
+    fn percentiles(mut samples: Vec<Duration>) -> (f64, f64) {
+        samples.sort_unstable();
+        let millis = |index: usize| samples[index].as_secs_f64() * 1000.0;
+        (millis(24), millis(47))
+    }
+    let direct_status = percentiles(direct_status);
+    let feed_status = percentiles(feed_status);
+    let direct_diff = percentiles(direct_diff);
+    let feed_diff = percentiles(feed_diff);
+    let delta = percentiles(delta);
+    eprintln!("Repo fixture p50/p95 ms: clean status direct {direct_status:.3?}, feed {feed_status:.3?}; diff direct {direct_diff:.3?}, RPC {feed_diff:.3?}; delta after collect {delta:.3?}");
+    assert!(feed_status.1 <= direct_status.1 + 10.0);
+    assert!(feed_diff.1 <= direct_diff.1 + 10.0);
+    assert!(delta.1 <= 5.0);
+}
+
+#[tokio::test]
 async fn repo_feed_branch_watch_scoped_snapshot_and_reset() {
     let mut fixture = Fixture::new().await;
     std::fs::write(fixture.checkout.join("added.txt"), "test").unwrap();
@@ -945,4 +1457,66 @@ async fn repo_feed_branch_watch_scoped_snapshot_and_reset() {
     assert_eq!(snapshot.branches.len(), 1);
     assert_eq!(snapshot.branches[0].untracked, 1);
     assert!(snapshot.branches[0].status_available);
+}
+
+#[tokio::test]
+async fn repo_feed_lists_untracked_remote_branches_for_review() {
+    let mut fixture = Fixture::new().await;
+    fixture.worktrees(&[]);
+    git(
+        &fixture.checkout,
+        &["update-ref", "refs/remotes/origin/review-base", "HEAD"],
+    );
+    git(
+        &fixture.checkout,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/review-base",
+        ],
+    );
+    let reply = fixture
+        .client
+        .list_branches(shared(pb::RepoListBranchesRequest {
+            include_remote_refs: true,
+            workspace_uid: "repo-fixture".into(),
+            checkout: fixture.checkout.to_string_lossy().into_owned(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.remote_refs, ["origin/review-base"]);
+    assert!(reply
+        .branches
+        .iter()
+        .all(|branch| branch.upstream.is_none()));
+    let request = |head_only| {
+        shared(pb::RepoListBranchesRequest {
+            head_only,
+            workspace_uid: "repo-fixture".into(),
+            checkout: fixture.checkout.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+    };
+    let local = fixture
+        .client
+        .list_branches(request(false))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(local.branches, reply.branches);
+    assert!(local.remote_refs.is_empty());
+    let head = fixture
+        .client
+        .list_branches(request(true))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(head.head, reply.head);
+    assert!(head.head.is_some() && head.branches.is_empty() && head.remote_refs.is_empty());
+    assert_eq!(
+        head.checkout.as_deref().map(Path::new),
+        Some(fixture.checkout.as_path())
+    );
 }

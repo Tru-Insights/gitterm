@@ -305,15 +305,7 @@ impl ChatPane {
                                 );
                             }
                             pane.durable_open_saved = true;
-                            if std::mem::take(&mut pane.agent_delivery_after_save) {
-                                if let Err(error) = pane.launch_live(None, cx) {
-                                    pane.show_notice(
-                                        format!("Open agent chat for delivery: {error:#}"),
-                                        cx,
-                                    );
-                                    pane.agent_delivery_open_failed(cx);
-                                }
-                            } else if std::mem::take(&mut pane.attach_after_save) {
+                            if std::mem::take(&mut pane.attach_after_save) {
                                 pane.attach_running_remote(cx);
                             }
                             if let Some((intent, source)) = pane.send_after_save.take()
@@ -325,8 +317,6 @@ impl ChatPane {
                             }
                         }
                         Err(error) => {
-                            pane.agent_delivery_after_save = false;
-                            pane.agent_delivery_open_failed(cx);
                             let reason = format!("Save Claude tab: {error}");
                             if pane.send_after_save.take().is_some() {
                                 pane.failed_agent_open = Some(reason);
@@ -340,27 +330,6 @@ impl ChatPane {
             });
         }));
         Ok(())
-    }
-
-    pub(crate) fn open_local_agent_for_delivery(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        anyhow::ensure!(
-            self.is_agent_local(),
-            "Delivery requires a local agent chat"
-        );
-        anyhow::ensure!(
-            crate::local_agent::ready_binding(cx).is_some(),
-            "Agent unavailable on this Mac"
-        );
-
-        if self.controller.runtime.is_some() {
-            return Ok(());
-        }
-        if !self.is_live_acp() && !self.durable_open_saved {
-            self.save_durable_open(cx)?;
-            self.agent_delivery_after_save = true;
-            return Ok(());
-        }
-        self.launch_live(None, cx)
     }
 
     pub(super) fn launch_remote(

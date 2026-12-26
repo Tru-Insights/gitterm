@@ -1,5 +1,9 @@
 //! Narrow remote projection of the host's on-disk worker snapshot.
 use super::*;
+
+#[cfg(target_os = "macos")]
+#[path = "worker_summaries/watch.rs"]
+pub(in crate::agentd) mod watch;
 use gitterm_core::chat::tool_input::resolve_for_match;
 use gitterm_core::remote::protocol::v6::WorkerSummary;
 use gitterm_core::tasks::{
@@ -144,19 +148,7 @@ impl GitTermAgentService {
                 }
                 _ => None,
             };
-            let mut row = task.map(task_summary).unwrap_or_else(|| WorkerSummary {
-                // A review/consult has no task or safe title: its brief is an objective.
-                title: delegation.kind.label().into(),
-                state: delegation.status.label().into(),
-                ..Default::default()
-            });
-            row.parent_session_uid = delegation.parent.session_uid.clone();
-            row.delegation_id = safe_text(&delegation.delegation_id);
-            row.delegation_kind = delegation.kind.label().into();
-            row.delegation_status = delegation.status.label().into();
-            row.needs_input |= delegation.status == DelegationStatus::Blocked;
-            row.attention |= row.needs_input;
-            row.updated_at = safe_text(&delegation.updated_at);
+            let row = delegation_summary(delegation, task.map(task_summary));
             groups[i].workers.push(row);
         }
         if single {
@@ -171,6 +163,26 @@ impl GitTermAgentService {
             })
         }
     }
+}
+
+fn delegation_summary(
+    delegation: &gitterm_core::tasks::Delegation,
+    task: Option<WorkerSummary>,
+) -> WorkerSummary {
+    let mut row = task.unwrap_or_else(|| WorkerSummary {
+        // A review/consult has no task or safe title: its brief is an objective.
+        title: delegation.kind.label().into(),
+        state: delegation.status.label().into(),
+        ..Default::default()
+    });
+    row.parent_session_uid = delegation.parent.session_uid.clone();
+    row.delegation_id = safe_text(&delegation.delegation_id);
+    row.delegation_kind = delegation.kind.label().into();
+    row.delegation_status = delegation.status.label().into();
+    row.needs_input |= delegation.status == DelegationStatus::Blocked;
+    row.attention |= row.needs_input;
+    row.updated_at = safe_text(&delegation.updated_at);
+    row
 }
 
 fn provenance_path(path: &Path) -> Option<PathBuf> {
@@ -330,7 +342,7 @@ mod tests {
         });
         task
     }
-    fn document() -> TaskStoreDocument {
+    pub(super) fn document() -> TaskStoreDocument {
         let task = task();
         let mut other = task.clone();
         other.task_id = "other-task".into();

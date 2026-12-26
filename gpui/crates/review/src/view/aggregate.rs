@@ -1,8 +1,8 @@
 use crate::host::ReviewHost;
 use crate::model::AggregateModel;
 use gitterm_core::{
-    git_facts::{BaseChoice, DiffSource},
     remote::protocol::v6::{ReviewMarkChange, review_mark_change::Next},
+    remote::repo::{BaseChoice, DiffSource},
     review::{
         model::{EditReview, FileStatus, LineOp, ReviewFile, ReviewSource},
         state::{Effect, Intent},
@@ -77,8 +77,15 @@ impl AggregateView {
                 .expect("create aggregate review executor"),
         );
         let marks = host.marks.clone();
+        let repo = host.repo.clone();
         let worker = executor.spawn(async move {
-            let (target, bases) = crate::repo::aggregate_target(root).await?;
+            let (target, bases) = match repo {
+                Some(scope) => crate::repo::target(&scope, root).await?,
+                #[cfg(test)]
+                None => crate::repo::aggregate_target(root).await?,
+                #[cfg(not(test))]
+                None => return Err("Repository review needs an available agent".into()),
+            };
             let checkout = edit
                 .as_ref()
                 .map_or(&target.checkout, |open| &open.target.checkout);
@@ -192,10 +199,24 @@ impl AggregateView {
             match effect {
                 Effect::Collect(stamp) => {
                     self.error = None;
-                    let worker = self.executor.spawn(crate::repo::collect_aggregate_with(
-                        stamp.clone(),
-                        self.host.snapshot_roots.clone(),
-                    ));
+                    let repo = self.host.repo.clone();
+                    #[cfg(test)]
+                    let roots = self.host.snapshot_roots.clone();
+                    let job = stamp.clone();
+                    let worker = self.executor.spawn(async move {
+                        match repo {
+                            Some(scope) => crate::repo::aggregate(scope, job).await,
+                            #[cfg(test)]
+                            None => crate::repo::collect_aggregate_with(job, roots).await,
+                            #[cfg(not(test))]
+                            None => Intent::CollectFinished {
+                                stamp: job,
+                                result: Box::new(Err(
+                                    "Repository review needs an available agent".into()
+                                )),
+                            },
+                        }
+                    });
                     let lifetime = self.executor.clone();
                     cx.spawn(async move |view, cx| {
                         let intent = worker

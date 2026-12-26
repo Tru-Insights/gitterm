@@ -1,0 +1,255 @@
+//! Read-only adapters for older agents. All requests use the existing relay
+//! channel and bearer, and the resulting streams retain their Stage 4 slots.
+#![allow(clippy::result_large_err)] // Return typed tonic errors through the relay.
+
+mod attention;
+pub(super) mod poll;
+mod repo;
+mod workers;
+
+use std::{future::Future, time::Duration};
+
+use tonic::{
+    codec::ProstCodec,
+    server::{Grpc, ServerStreamingService, UnaryService},
+    Response,
+};
+use uuid::Uuid;
+
+use super::{health::Hello, *};
+use crate::agentd::stage7_stream::Stream;
+
+const INTERVAL: Duration = Duration::from_secs(3);
+
+fn retry_poll(
+    remote: &Remote,
+    status: Status,
+    delay: &mut Duration,
+    schedule: &mut tokio::time::Interval,
+) -> Result<(), Status> {
+    if !matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Unknown
+            | tonic::Code::Internal
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::Cancelled
+    ) {
+        return Err(status);
+    }
+    remote.transport.link.lost(health::OFFLINE);
+    schedule.reset_after(next_retry(delay));
+    Ok(())
+}
+
+pub(super) enum Method {
+    Workers,
+    Attention(&'static str),
+    Repo(&'static str),
+    Find,
+    CatalogWatch,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Fallback {
+    Workers,
+    Attention,
+    AttentionFront,
+    AttentionNotify,
+    AttentionAck,
+    Status,
+    StatusDemand,
+    Catalog,
+}
+
+impl Method {
+    pub fn from_path(path: &str) -> Option<Self> {
+        let (service, method) = path.strip_prefix('/')?.split_once('/')?;
+        match (service, method) {
+            (AGENT_SERVICE, "WatchWorkerSummaries") => Some(Self::Workers),
+            (ATTENTION_SERVICE, "Watch") => Some(Self::Attention("Watch")),
+            (ATTENTION_SERVICE, "SetFront") => Some(Self::Attention("SetFront")),
+            (ATTENTION_SERVICE, "SetNotify") => Some(Self::Attention("SetNotify")),
+            (ATTENTION_SERVICE, "Ack") => Some(Self::Attention("Ack")),
+            (ATTENTION_SERVICE, _) => Some(Self::Attention("Visit")),
+            (REPO_SERVICE, "WatchCheckout") => Some(Self::Repo("WatchCheckout")),
+            (REPO_SERVICE, "SetDemand") => Some(Self::Repo("SetDemand")),
+            (REPO_SERVICE, _) => Some(Self::Repo("Read")),
+            (FIND_SERVICE, _) => Some(Self::Find),
+            (CATALOG_SERVICE, "Watch") => Some(Self::CatalogWatch),
+            _ => None,
+        }
+    }
+
+    pub fn requires_metadata(&self) -> bool {
+        !matches!(self, Self::CatalogWatch)
+    }
+
+    pub fn fallback(&self, hello: &Hello) -> Result<Option<Fallback>, Status> {
+        use crate::agentd::{attention_service, find_service, repo_feed, server::worker_summaries};
+        let fallback = match self {
+            Self::Workers if !hello.has(worker_summaries::watch::CAPABILITY) => Fallback::Workers,
+            Self::Attention(method) if !hello.has(attention_service::CAPABILITY) => match *method {
+                "Watch" => Fallback::Attention,
+                "SetFront" => Fallback::AttentionFront,
+                "SetNotify" => Fallback::AttentionNotify,
+                "Ack" => Fallback::AttentionAck,
+                _ => return Err(update_agent()),
+            },
+            Self::Repo(method) if !hello.has(repo_feed::CAPABILITY) => match *method {
+                "WatchCheckout" => Fallback::Status,
+                "SetDemand" => Fallback::StatusDemand,
+                _ => return Err(update_agent()),
+            },
+            Self::Find if !hello.has(find_service::CAPABILITY) => return Err(update_agent()),
+            Self::CatalogWatch if !hello.has(gitterm_core::remote::catalog::CAPABILITY) => {
+                Fallback::Catalog
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(fallback))
+    }
+}
+
+fn update_agent() -> Status {
+    Status::with_details(
+        tonic::Code::FailedPrecondition,
+        "Update agent",
+        Bytes::from_static(b"update_required"),
+    )
+}
+
+#[derive(Default)]
+pub(super) struct Feeds {
+    workers: workers::Workers,
+    repo: repo::Repos,
+    attention: attention::Attention,
+    catalog: workers::Catalogs,
+}
+
+impl Feeds {
+    pub async fn serve(
+        &self,
+        fallback: Fallback,
+        device: String,
+        remote: Remote,
+        request: http::Request<BoxBody>,
+    ) -> http::Response<BoxBody> {
+        match fallback {
+            Fallback::Workers => {
+                streaming(request, move |request| self.workers.watch(remote, request)).await
+            }
+            Fallback::Attention => {
+                streaming(request, move |request| async move {
+                    self.attention
+                        .watch(&self.workers, remote, device, request)
+                        .await
+                })
+                .await
+            }
+            Fallback::AttentionFront => {
+                unary(request, move |request| async move {
+                    remote
+                        .transport
+                        .link
+                        .attention
+                        .remote_front(device, request)
+                })
+                .await
+            }
+            Fallback::AttentionNotify => {
+                unary(request, move |request| async move {
+                    remote
+                        .transport
+                        .link
+                        .attention
+                        .remote_notify(device, request)
+                })
+                .await
+            }
+            Fallback::AttentionAck => {
+                unary(request, move |request| async move {
+                    remote.transport.link.attention.remote_ack(device, request)
+                })
+                .await
+            }
+            Fallback::Status => {
+                streaming(request, move |request| {
+                    self.repo.watch(remote, device, request)
+                })
+                .await
+            }
+            Fallback::StatusDemand => {
+                unary(request, move |request| async move {
+                    self.repo
+                        .demand(remote.transport.link.generation, &device, request)
+                })
+                .await
+            }
+            Fallback::Catalog => {
+                streaming(request, move |request| self.catalog.watch(remote, request)).await
+            }
+        }
+    }
+}
+
+// Use tonic's normal framing, compression rejection and message limits for
+// adapters. Requests on current agents stay byte-for-byte relayed.
+struct Once<F>(Option<F>);
+
+impl<A, B, F, Fut> ServerStreamingService<A> for Once<F>
+where
+    F: FnOnce(A) -> Fut,
+    Fut: Future<Output = Result<Stream<B>, Status>>,
+{
+    type Response = B;
+    type ResponseStream = Stream<B>;
+    type Future = futures_util::future::MapOk<Fut, fn(Stream<B>) -> Response<Stream<B>>>;
+
+    fn call(&mut self, request: Request<A>) -> Self::Future {
+        use futures_util::TryFutureExt;
+        self.0.take().unwrap()(request.into_inner()).map_ok(Response::new)
+    }
+}
+
+impl<A, B, F, Fut> UnaryService<A> for Once<F>
+where
+    F: FnOnce(A) -> Fut,
+    Fut: Future<Output = Result<B, Status>>,
+{
+    type Response = B;
+    type Future = futures_util::future::MapOk<Fut, fn(B) -> Response<B>>;
+
+    fn call(&mut self, request: Request<A>) -> Self::Future {
+        use futures_util::TryFutureExt;
+        self.0.take().unwrap()(request.into_inner()).map_ok(Response::new)
+    }
+}
+
+async fn streaming<A, B, F, Fut>(
+    request: http::Request<BoxBody>,
+    method: F,
+) -> http::Response<BoxBody>
+where
+    A: prost::Message + Default + Send + 'static,
+    B: prost::Message + Send + 'static,
+    F: FnOnce(A) -> Fut,
+    Fut: Future<Output = Result<Stream<B>, Status>>,
+{
+    Grpc::new(ProstCodec::default())
+        .server_streaming(Once(Some(method)), request)
+        .await
+}
+
+async fn unary<A, B, F, Fut>(request: http::Request<BoxBody>, method: F) -> http::Response<BoxBody>
+where
+    A: prost::Message + Default + Send + 'static,
+    B: prost::Message + Send + 'static,
+    F: FnOnce(A) -> Fut,
+    Fut: Future<Output = Result<B, Status>>,
+{
+    Grpc::new(ProstCodec::default())
+        .unary(Once(Some(method)), request)
+        .await
+}

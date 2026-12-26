@@ -98,12 +98,14 @@ pub trait RemoteClient: Send + Sync {
     ) -> Result<gitterm_core::content::source::SourceFileContent, String> {
         Err("Remote file preview unavailable".into())
     }
+    #[cfg(test)]
     fn source_status(
         &self,
         _source: &source::Spec,
     ) -> Result<gitterm_core::content::source::SourceGitStatus, String> {
         Err("Remote Git status unavailable".into())
     }
+    #[cfg(test)]
     fn source_diff(
         &self,
         _source: &source::Spec,
@@ -381,6 +383,7 @@ impl RemoteClient for AgentClient {
                 ),
         )?
     }
+    #[cfg(test)]
     fn source_status(
         &self,
         source: &source::Spec,
@@ -391,6 +394,7 @@ impl RemoteClient for AgentClient {
                 .git_status(),
         )?
     }
+    #[cfg(test)]
     fn source_diff(
         &self,
         source: &source::Spec,

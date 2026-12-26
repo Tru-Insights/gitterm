@@ -28,6 +28,18 @@ impl Fixture {
 }
 #[tonic::async_trait]
 impl git_term_agent_server::GitTermAgent for Fixture {
+    type WatchWorkerSummariesStream =
+        tokio_stream::Empty<Result<WatchWorkerSummariesEvent, Status>>;
+
+    async fn watch_worker_summaries(
+        &self,
+        _: Request<WatchWorkerSummariesRequest>,
+    ) -> Result<Response<Self::WatchWorkerSummariesStream>, Status> {
+        Err(Status::unimplemented(
+            "fixture predates worker summary watches",
+        ))
+    }
+
     type WatchPrsStream = tokio_stream::Empty<Result<WatchPrsEvent, Status>>;
 
     async fn watch_prs(

@@ -125,30 +125,38 @@ fn idle_live_shell_with_hidden_terminal_chat_and_sidebar_stops_notifying(cx: &mu
     );
 }
 
-fn wait_for_idle_loads(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext) {
-    let (owner, workspace, sidebar) = shell.read_with(cx, |shell, cx| {
+fn wait_for_idle_loads(
+    shell: &gpui::Entity<Shell>,
+    cx: &mut gpui::VisualTestContext,
+) -> (tempfile::TempDir, crate::chat::agent_fixture::AgentFixture) {
+    let (owner, workspace, sidebar, checkout) = shell.read_with(cx, |shell, cx| {
         let workspace = shell.active_workspace(cx).unwrap();
+        let checkout = shell
+            .owner
+            .read(cx)
+            .model
+            .workspaces
+            .iter()
+            .find(|row| row.id == workspace)
+            .unwrap()
+            .root
+            .clone();
         (
             shell.owner.clone(),
             workspace,
             shell.work_sidebars[&workspace].clone(),
+            checkout,
         )
     });
     // Wait for startup Work, Git status and saved facts to publish before
     // counting idle notifications.
-    let requested_at = Instant::now();
-    owner.update(cx, |owner, cx| {
-        owner.dispatch(Intent::EnterGit, requested_at, cx)
-    });
+    let fixture = crate::repo_client::attach_fixture_scope(cx, &checkout, &[]);
+    owner.update(cx, |owner, cx| owner.refresh_repo_scope(cx));
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         cx.run_until_parked();
         let status_ready = owner.read_with(cx, |owner, _| {
-            owner.model.workspaces.iter().any(|local| {
-                local.id == workspace
-                    && !local.status.git_status_loading
-                    && local.status.last_poll >= requested_at
-            })
+            owner.repo_agent_stream().is_some() && !owner.model.status_view(workspace).loading
         });
         let facts_ready = shell.read_with(cx, |shell, _| {
             shell.roster_facts.is_some() || shell.roster_facts_error.is_some()
@@ -165,6 +173,7 @@ fn wait_for_idle_loads(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestCon
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    fixture
 }
 
 /// Wall time drives displayed labels; the executor drives production timers.
@@ -229,7 +238,7 @@ fn live_like_running_roster_idle_measurement(cx: &mut TestAppContext) {
         };
         chat.clone()
     });
-    wait_for_idle_loads(&shell, cx);
+    let _repo_fixture = wait_for_idle_loads(&shell, cx);
     chat.update(cx, |pane, cx| {
         let rows = (0..3)
             .map(|index| gitterm_gpui_chat::model::roster::RosterEntry {
@@ -430,22 +439,28 @@ fn big_fixture(
     cx: &mut TestAppContext,
 ) -> (
     tempfile::TempDir,
+    tempfile::TempDir,
     Entity<Shell>,
     BigChats,
     &mut gpui::VisualTestContext,
 ) {
+    let checkouts = tempfile::tempdir_in("/private/tmp").unwrap();
     let (root, shell, cx) = h2_tests::fixture_with(cx, false, |file| {
         file["workspaces"] = serde_json::json!(
             (0..7)
-                .map(|w| serde_json::json!({
+                .map(|w| {
+                    let dir = checkouts.path().join(format!("work-{w}"));
+                    std::fs::create_dir(&dir).unwrap();
+                    serde_json::json!({
                     "name": format!("Workspace {w}"), "abbrev": "W", "color": "blue",
-                    "dir": format!("/fixture/work-{w}"), "active_tab": 0,
+                    "dir": dir, "active_tab": 0,
                     "tabs": (0..if w == 0 {11} else {10}).map(|_| serde_json::json!({
-                        "dir": format!("/fixture/work-{w}"), "tab_kind": "agent",
+                        "dir": dir, "tab_kind": "agent",
                         "agent_config": {"backend":"claude", "model":"default"},
                         "chat_session_id":"saved-chat"
                     })).collect::<Vec<_>>()
-                }))
+                    })
+                })
                 .collect::<Vec<_>>()
         );
     });
@@ -498,14 +513,14 @@ fn big_fixture(
         chats
     });
     assert_eq!(chats.len(), 71);
-    (root, shell, chats, cx)
+    (root, checkouts, shell, chats, cx)
 }
 
 /// Standing performance gate: production attention wiring with 71 retained chats.
 #[gpui::test]
 fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let (root, shell, chats, cx) = big_fixture(cx);
+    let (root, _checkouts, shell, chats, cx) = big_fixture(cx);
     let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
     let pulse_events = Rc::new(Cell::new(0));
     let mut observers = Vec::new();
@@ -558,7 +573,7 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
     }
-    wait_for_idle_loads(&shell, cx);
+    let _repo_fixture = wait_for_idle_loads(&shell, cx);
     let reset = || {
         counts.iter().for_each(|c| c.set(0));
         pulse_events.set(0);
@@ -788,7 +803,7 @@ fn bare_shell_notification_preserves_base_preparation_and_sync(cx: &mut TestAppC
 #[ignore]
 fn whole_window_costs(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let (_root, shell, chats, cx) = big_fixture(cx);
+    let (_root, _checkouts, shell, chats, cx) = big_fixture(cx);
     workspace_navigation::settle_slide(cx, 0);
     cx.run_until_parked();
     fn time(name: &str, n: u32, mut f: impl FnMut()) {
@@ -832,7 +847,7 @@ fn whole_window_costs(cx: &mut TestAppContext) {
 #[gpui::test]
 fn slide_builds_only_the_panels_it_shows(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let (_root, shell, _chats, cx) = big_fixture(cx);
+    let (_root, _checkouts, shell, _chats, cx) = big_fixture(cx);
     workspace_navigation::settle_slide(cx, 0);
     let redraw = |cx: &mut gpui::VisualTestContext| {
         cx.run_until_parked();
@@ -862,7 +877,7 @@ fn slide_builds_only_the_panels_it_shows(cx: &mut TestAppContext) {
 #[gpui::test]
 fn picks_made_during_a_workspace_save_apply_when_it_ends(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
-    let (_root, shell, _chats, cx) = big_fixture(cx);
+    let (_root, _checkouts, shell, _chats, cx) = big_fixture(cx);
     workspace_navigation::settle_slide(cx, 0);
     let (first, second, third, tab) = shell.read_with(cx, |shell, _| {
         let id = |at: usize| shell.workspaces[at].workspace.id;

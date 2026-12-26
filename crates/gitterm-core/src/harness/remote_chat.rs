@@ -837,6 +837,7 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
 
         let mut out_tx = Some(out_tx);
         let mut opened = false;
+        let mut checkout_head = 0;
         let mut exited = false;
         loop {
             tokio::select! {
@@ -867,6 +868,7 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                             continue;
                         }
                         opened = true;
+                        checkout_head = info.head_seq;
                         if !self.on_opened(info) {
                             return StreamEnd::UiGone;
                         }
@@ -879,6 +881,13 @@ impl<B: RemoteChatTransport> RemoteChatLink<B> {
                         }
                         if self.handle_dropped {
                             out_tx = None;
+                        }
+                    }
+                    Some(Ok(ClaudeChatFrame::Checkout { context, seq })) => {
+                        if seq.is_none_or(|seq| seq > checkout_head)
+                            && self.events.send(HarnessEvent::CheckoutContext(context)).is_err()
+                        {
+                            return StreamEnd::UiGone;
                         }
                     }
                     Some(Ok(ClaudeChatFrame::Event { json, seq, redelivered })) => {

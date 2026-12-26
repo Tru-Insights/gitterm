@@ -85,6 +85,10 @@ pub struct ClaudeChatOpened {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeChatFrame {
     Opened(ClaudeChatOpened),
+    Checkout {
+        context: crate::chat::types::CheckoutContext,
+        seq: Option<u64>,
+    },
     /// A harness event as JSON. `seq` 0 is a notice for this stream only;
     /// `redelivered` repeats an event the stream's position covers.
     Event {
@@ -148,7 +152,8 @@ pub use super::protocol::v6::{
     HostActionRequest, HostActionResponse, IndexOlderChatsAction, LaunchFromUiAction,
     PrWatchAction, PublishTaskAction, ReleaseWorkerFolderAction, ResumeTaskWorkerAction,
     SendDelegationAction, SetRoutingPinAction, StopTaskAction, TaskControlRequest,
-    TaskControlResponse, TaskWorkerRow, WatchTasksEvent, WatchTasksRequest,
+    TaskControlResponse, TaskProgressRow, TaskProgressUpdate, TaskWorkerRow, WatchTasksEvent,
+    WatchTasksRequest,
 };
 
 pub const CHAT_FACTS_CAPABILITY: &str = "chat_facts_v1";
@@ -882,14 +887,26 @@ impl RemoteAgentBackend {
     pub async fn watch_tasks(
         &self,
     ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
-        self.watch_tasks_with_pr_deltas(false).await
+        self.watch_tasks_with_options(WatchTasksRequest::default())
+            .await
     }
 
     pub async fn watch_tasks_with_pr_deltas(
         &self,
         pr_deltas: bool,
     ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
-        let mut request = Request::new(WatchTasksRequest { pr_deltas });
+        self.watch_tasks_with_options(WatchTasksRequest {
+            pr_deltas,
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn watch_tasks_with_options(
+        &self,
+        options: WatchTasksRequest,
+    ) -> Result<tonic::Streaming<WatchTasksEvent>, RemoteAgentClientError> {
+        let mut request = Request::new(options);
         self.authorize(&mut request)?;
         let channel = self.channel().await?;
         GitTermAgentClient::new(channel)
@@ -1023,6 +1040,26 @@ impl RemoteAgentBackend {
             .map_err(|err| rpc_failed("list_worker_summaries_batch", err))?
             .into_inner()
             .groups)
+    }
+
+    pub async fn watch_worker_summaries(
+        &self,
+        workspace_uids: Vec<String>,
+        from: Option<super::protocol::v6::Stage7Cursor>,
+    ) -> Result<
+        tonic::Streaming<super::protocol::v6::WatchWorkerSummariesEvent>,
+        RemoteAgentClientError,
+    > {
+        let mut request = Request::new(super::protocol::v6::WatchWorkerSummariesRequest {
+            workspace_uids,
+            from,
+        });
+        self.authorize_stage7(&mut request)?;
+        GitTermAgentClient::new(self.stream_channel(None).await?)
+            .watch_worker_summaries(request)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|error| rpc_failed("watch_worker_summaries", error))
     }
 
     pub async fn list_sessions(
@@ -1503,25 +1540,50 @@ impl RemoteAgentBackend {
             }
             Err(err) => return Err(rpc_failed(operation, err)),
         };
-        Ok(Box::pin(stream.map(move |item| {
-            item.map(|message| match message.opened {
-                Some(opened) => ClaudeChatFrame::Opened(ClaudeChatOpened {
-                    chat_id: opened.chat_id,
-                    attached: opened.attached,
-                    claude_session_id: opened.claude_session_id,
-                    head_seq: opened.head_seq,
-                    gap: opened.gap,
-                    runtime_generation: opened.runtime_generation,
-                    read_only_reason: opened.read_only_reason,
-                }),
-                None => ClaudeChatFrame::Event {
-                    json: message.event_json,
-                    seq: message.seq,
-                    redelivered: message.redelivered,
-                },
-            })
-            .map_err(|err| RemoteAgentClientError::new(format!("{operation} stream: {err:?}")))
-        })))
+        Ok(Box::pin(futures_util::StreamExt::flat_map(
+            stream,
+            move |item| {
+                let (frame, checkout) = match item {
+                    Ok(message) => {
+                        let seq = message.opened.is_none().then_some(message.seq);
+                        let checkout = message.followed_checkout.map(|checkout| {
+                            Ok(ClaudeChatFrame::Checkout {
+                                context: crate::chat::types::CheckoutContext {
+                                    checkout: checkout.checkout.map(Into::into),
+                                    branch: checkout.branch,
+                                    label: checkout.label,
+                                },
+                                seq,
+                            })
+                        });
+                        let frame = match message.opened {
+                            Some(opened) => ClaudeChatFrame::Opened(ClaudeChatOpened {
+                                chat_id: opened.chat_id,
+                                attached: opened.attached,
+                                claude_session_id: opened.claude_session_id,
+                                head_seq: opened.head_seq,
+                                gap: opened.gap,
+                                runtime_generation: opened.runtime_generation,
+                                read_only_reason: opened.read_only_reason,
+                            }),
+                            None => ClaudeChatFrame::Event {
+                                json: message.event_json,
+                                seq: message.seq,
+                                redelivered: message.redelivered,
+                            },
+                        };
+                        (Ok(frame), checkout)
+                    }
+                    Err(error) => (
+                        Err(RemoteAgentClientError::new(format!(
+                            "{operation} stream: {error:?}"
+                        ))),
+                        None,
+                    ),
+                };
+                tokio_stream::iter(std::iter::once(frame).chain(checkout))
+            },
+        )))
     }
 
     /// The Claude chats the agent is running ("claude_chat_persistent").
@@ -1636,6 +1698,18 @@ impl RemoteAgentBackend {
         request.metadata_mut().insert(
             super::catalog::REQUEST_CAPABILITY,
             tonic::metadata::MetadataValue::from_static(super::catalog::CAPABILITY),
+        );
+        Ok(())
+    }
+
+    pub fn authorize_stage7<T>(
+        &self,
+        request: &mut Request<T>,
+    ) -> Result<(), RemoteAgentClientError> {
+        self.authorize(request)?;
+        request.metadata_mut().insert(
+            super::metadata::STAGE7_CAPABILITY,
+            tonic::metadata::MetadataValue::from_static("v1"),
         );
         Ok(())
     }

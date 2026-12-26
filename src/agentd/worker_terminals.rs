@@ -37,6 +37,7 @@ pub struct AgentWorkerTerminals {
     exit_tx: mpsc::UnboundedSender<WorkerExit>,
     exit_rx: Mutex<Option<mpsc::UnboundedReceiver<WorkerExit>>>,
     receipt_dir: Option<PathBuf>,
+    progress: Option<Arc<super::task_host::progress::Inbox>>,
 }
 
 #[derive(Default)]
@@ -59,7 +60,12 @@ impl AgentWorkerTerminals {
             exit_tx,
             exit_rx: Mutex::new(Some(exit_rx)),
             receipt_dir: None,
+            progress: None,
         }
+    }
+
+    pub(super) fn install_progress(&mut self, progress: Arc<super::task_host::progress::Inbox>) {
+        self.progress = Some(progress);
     }
 
     #[cfg(not(test))]
@@ -244,6 +250,7 @@ impl WorkerTerminals for AgentWorkerTerminals {
                 session_id,
                 exit_tx: self.exit_tx.clone(),
                 receipt_dir: self.receipt_dir.clone(),
+                progress: self.progress.clone(),
             };
             let workers = self.workers.clone();
             tokio::task::spawn_blocking(move || {
@@ -580,6 +587,7 @@ pub(crate) struct WorkerLaunch {
     pub session_id: String,
     pub exit_tx: mpsc::UnboundedSender<WorkerExit>,
     pub receipt_dir: Option<PathBuf>,
+    pub(super) progress: Option<Arc<super::task_host::progress::Inbox>>,
 }
 
 pub(crate) struct WorkerSession {

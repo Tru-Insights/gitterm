@@ -74,10 +74,15 @@ struct OutputHistory {
 /// mode-only parser calls the same tracker directly.
 #[derive(Default)]
 pub(crate) struct TerminalTitleListener {
+    progress: Option<Arc<WorkerProgress>>,
     #[cfg(target_os = "macos")]
     source: Option<Arc<TerminalTitleSource>>,
-    #[cfg(target_os = "macos")]
     last: std::cell::RefCell<Option<String>>,
+}
+
+struct WorkerProgress {
+    inbox: Arc<super::task_host::progress::Inbox>,
+    session: String,
 }
 
 #[cfg(target_os = "macos")]
@@ -88,43 +93,53 @@ struct TerminalTitleSource {
     fallback: String,
 }
 
-#[cfg(target_os = "macos")]
 impl TerminalTitleListener {
+    #[cfg(target_os = "macos")]
     fn new(source: Option<Arc<TerminalTitleSource>>) -> Self {
         Self {
             source,
-            last: Default::default(),
+            ..Self::default()
         }
     }
 
     fn set_title(&self, title: Option<String>) {
-        let Some(source) = &self.source else {
+        #[cfg(target_os = "macos")]
+        let attention = self.source.as_ref();
+        #[cfg(target_os = "macos")]
+        if attention.is_none() && self.progress.is_none() {
             return;
-        };
+        }
+        #[cfg(not(target_os = "macos"))]
+        if self.progress.is_none() {
+            return;
+        }
         let mut last = self.last.borrow_mut();
         if *last == title {
             return;
         }
         last.clone_from(&title);
-        source.hub.terminal_title(
-            &source.session,
-            source.workspace.as_deref(),
-            &source.fallback,
-            title,
-        );
+        if let Some((progress, title)) = self.progress.as_ref().zip(title.as_deref()) {
+            progress.inbox.title(&progress.session, title);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(source) = attention {
+            source.hub.terminal_title(
+                &source.session,
+                source.workspace.as_deref(),
+                &source.fallback,
+                title,
+            );
+        }
     }
 }
 
 impl alacritty_terminal::event::EventListener for TerminalTitleListener {
     fn send_event(&self, event: alacritty_terminal::event::Event) {
-        #[cfg(target_os = "macos")]
         match event {
             alacritty_terminal::event::Event::Title(title) => self.set_title(Some(title)),
             alacritty_terminal::event::Event::ResetTitle => self.set_title(None),
             _ => {}
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = event;
     }
 }
 
@@ -964,6 +979,14 @@ impl SessionManager {
                 None
             }
         });
+        let worker_progress = worker_launch.as_ref().and_then(|launch| {
+            launch.progress.as_ref().map(|inbox| {
+                Arc::new(WorkerProgress {
+                    inbox: inbox.clone(),
+                    session: launch.session_id.clone(),
+                })
+            })
+        });
         let (worker, ordinary_child, killer) = if let Some(launch) = &worker_launch {
             let child = spawn_worker_child(&*pty.master, &argv, &env, &cwd_canonical, launch)?;
             let killer = portable_pty::ChildKiller::clone_killer(&child);
@@ -973,9 +996,15 @@ impl SessionManager {
                     cols,
                     rows,
                     #[cfg(target_os = "macos")]
-                    TerminalTitleListener::new(title_source.clone()),
+                    TerminalTitleListener {
+                        progress: worker_progress.clone(),
+                        ..TerminalTitleListener::new(title_source.clone())
+                    },
                     #[cfg(not(target_os = "macos"))]
-                    TerminalTitleListener::default(),
+                    TerminalTitleListener {
+                        progress: worker_progress.clone(),
+                        ..TerminalTitleListener::default()
+                    },
                 ))),
                 None,
                 killer,
@@ -1125,6 +1154,9 @@ impl SessionManager {
                                 }
                                 Ok(n) => {
                                     let chunk = &buf[..n];
+                                    if let Some(progress) = &worker_progress {
+                                        progress.inbox.output(&progress.session);
+                                    }
                                     if let Some(screen) = &screen {
                                         parser.advance(
                                             &mut *screen.lock().expect("worker screen poisoned"),

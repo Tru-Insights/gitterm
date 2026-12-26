@@ -62,6 +62,8 @@ rmcp = { version = "2.2", features = ["server", "transport-streamable-http-serve
 # Finds and quits an installed Iced desktop (src/iced_retirement.rs and the
 # agent's desktop install route).
 [target.'cfg(target_os = "macos")'.dependencies]
+# Use the same HTTP connector and Tokio adapter as tonic for relay health events.
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
 objc2 = "0.5"
 # The agent installation's Keychain binding (src/agentd/device_identity.rs).
 # Already in the tree through gitterm-mobile, so it adds no crates.
@@ -76,6 +78,8 @@ excalidraw = ["gitterm-core/excalidraw"]
 # Already in the tree through tonic-build; decodes the proto descriptor sets
 # in the Stage 4 additive-contract test.
 prost-types = "0.13"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 rmcp = { version = "2.2", features = ["client", "transport-streamable-http-client-reqwest"] }

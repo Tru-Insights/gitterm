@@ -448,6 +448,24 @@ impl Stage4Session {
         super::client::RemoteAgentBackend::enrolled(config, self.clone(), false)
     }
 
+    pub fn repo_scope(
+        &self,
+        workspace_uid: String,
+        remote_id: Option<String>,
+    ) -> super::repo::Scope {
+        let relay = remote_id.is_some();
+        let config = super::client::RemoteAgentClientConfig {
+            remote_id: remote_id.unwrap_or_default(),
+            name: String::new(),
+            endpoint: String::new(),
+            token_ref: String::new(),
+        };
+        super::repo::Scope {
+            backend: super::client::RemoteAgentBackend::enrolled(config, self.clone(), relay),
+            workspace_uid,
+        }
+    }
+
     pub async fn connections(&self) -> Result<pb::ConnectionsSnapshot, Stage4Error> {
         Ok(
             pb::connections_client::ConnectionsClient::new(self.channel.clone())
@@ -466,6 +484,21 @@ impl Stage4Session {
                 .await?
                 .into_inner(),
         )
+    }
+
+    pub async fn watch_hosts(
+        &self,
+        from: Option<pb::Stage7Cursor>,
+    ) -> Result<tonic::Streaming<pb::HostsWatchEvent>, Stage4Error> {
+        let mut request = self.request(pb::HostsWatchRequest { from });
+        request.metadata_mut().insert(
+            super::metadata::STAGE7_CAPABILITY,
+            tonic::metadata::MetadataValue::from_static("v1"),
+        );
+        Ok(pb::hosts_client::HostsClient::new(self.channel.clone())
+            .watch(request)
+            .await?
+            .into_inner())
     }
 
     pub async fn upsert_connection(

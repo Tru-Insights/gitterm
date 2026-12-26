@@ -1647,7 +1647,8 @@ impl ChatModel {
             }
             HarnessEvent::RemoteChatRegistered { .. }
             | HarnessEvent::RemoteChatRecoveryRequired { .. }
-            | HarnessEvent::RemoteChatOpenFailed { .. } => {}
+            | HarnessEvent::RemoteChatOpenFailed { .. }
+            | HarnessEvent::CheckoutContext(_) => {}
             // The unchanged Error that follows carries the visible text.
             HarnessEvent::SettingRejected { .. } | HarnessEvent::ReadOnly { .. } => {}
         }

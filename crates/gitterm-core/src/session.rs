@@ -5,6 +5,8 @@
 //! Process handles, UUID generation, task admission and serializers stay in
 //! the host. Interruption never predicts the process's eventual state.
 
+pub use crate::worktree_follow::WorktreeFollow as SessionWorktree;
+
 // Older GPUI panes persisted process/counter IDs for their opaque caller
 // keys. Keep those identities when the agent takes over their conversations.
 pub fn valid_task_host_uid(uid: &str) -> bool {

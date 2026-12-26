@@ -354,6 +354,7 @@ impl crate::Shell {
             state.store.regions.sidebar_collapsed = false;
             crate::save_layout(state, cx);
         }
+        self.sync_git_visibility(false, cx);
         cx.notify();
     }
 

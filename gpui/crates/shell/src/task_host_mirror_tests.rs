@@ -30,15 +30,13 @@ struct MirrorFake {
     controls: MirrorMutex<Vec<gitterm_core::remote::client::TaskControlRequest>>,
     fail_action: std::sync::atomic::AtomicBool,
     action_reply: MirrorMutex<Option<serde_json::Value>>,
+    inspection_reply: MirrorMutex<Option<serde_json::Value>>,
     facts: MirrorMutex<Vec<gitterm_core::remote::client::ChatFact>>,
     limits: MirrorMutex<gitterm_core::plan_limits::PlanLimitsFile>,
     resumed: MirrorMutex<Option<serde_json::Value>>,
-    handshakes: std::sync::atomic::AtomicUsize,
 }
 impl MirrorLink for MirrorFake {
     fn handshake(&self) -> Result<MirrorHandshake, String> {
-        self.handshakes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.offline {
             return Err("fixture offline".into());
         }
@@ -94,6 +92,9 @@ impl MirrorLink for MirrorFake {
             .ok_or("fixture watch unavailable".into())
     }
     fn host_action(&self, action: MirrorAction) -> Result<serde_json::Value, String> {
+        if matches!(&action, MirrorAction::InspectTaskWorktree(_)) {
+            return self.inspection_reply.lock().unwrap().take().ok_or("missing fixture inspection".into());
+        }
         let resume = matches!(&action, MirrorAction::ResumeTaskWorker(_));
         let has_reply = matches!(&action, MirrorAction::SetRoutingPin(_) | MirrorAction::IndexOlderChats(_));
         self.actions.lock().unwrap().push(action);
@@ -148,7 +149,6 @@ fn mirror_peer(fake: &MirrorFake, fixture: &Fixture) -> MirrorPeer {
 fn start_mirror(
     fixture: &Fixture,
     fake: Arc<MirrorFake>,
-    enabled: bool,
     cx: &mut TestAppContext,
 ) -> (Entity<TaskHostOwner>, TaskControlSender) {
     let (config, sender) = fixture.config();
@@ -160,7 +160,7 @@ fn start_mirror(
     );
     let owner = cx
         .update(|cx| {
-            TaskHostOwner::start_agent_tasks_for_test(config, lock, services, enabled, fake, cx)
+            TaskHostOwner::start_agent_tasks_for_test(config, lock, services, fake, cx)
         })
         .unwrap();
     (owner, sender)
@@ -176,26 +176,6 @@ fn mirror_wait(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext
         cx.executor().advance_clock(Duration::from_millis(20));
         std::thread::sleep(Duration::from_millis(5));
     }
-}
-fn mirror_dispatch(
-    cx: &mut TestAppContext,
-    sender: &TaskControlSender,
-    operation: TaskControlOperation,
-) -> serde_json::Value {
-    let pending = sender.enqueue(operation, Some("caller".into())).unwrap();
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        send.send(runtime.block_on(pending)).unwrap();
-    });
-    let mut result = None;
-    mirror_wait(cx, |_| {
-        result = receive.try_recv().ok();
-        result.is_some()
-    });
-    result.unwrap().unwrap()
 }
 fn mirror_command(peer: &mut MirrorPeer, cx: &mut TestAppContext) -> MirrorCommand {
     let mut command = None;
@@ -236,10 +216,10 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
     let mut peer = mirror_peer(&fake, &fixture);
     let task_lock =
         HostLock::acquire_named(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE).unwrap();
-    let (owner, sender) = start_mirror(&fixture, fake.clone(), true, cx);
+    let (owner, sender) = start_mirror(&fixture, fake.clone(), cx);
     owner.read_with(cx, |owner, _| {
-        assert_eq!(owner.test_mirror_state(), (true, true, false, false));
-        assert!(owner.task_endpoint().is_none());
+        assert!(owner.mirrors_tasks());
+        assert!(owner.host().is_read_only());
         assert_eq!(owner.claude_mcp_servers("pane").len(), 0);
         assert!(!owner.chat_mcp_ready());
         assert!(!owner.has_browser_listener());
@@ -318,13 +298,14 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
         }
     )));
     assert_eq!(
-        mirror_dispatch(
+        fixture_control(
             cx,
             &sender,
             TaskControlOperation::List(ListTasksRequest {
                 include_archived: false
-            })
-        ),
+            }),
+            "caller",
+        ).unwrap(),
         json!({"agent_result": true})
     );
     assert_eq!(fake.controls.lock().unwrap().len(), 1);
@@ -340,7 +321,7 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
     };
     let mut reply = owner.update(cx, |owner, cx| {
         owner
-            .create_from_panel(create, "form-id".into(), cx)
+            .create_from_panel(create, cx)
             .unwrap()
     });
     mirror_wait(cx, |_| reply.try_recv().is_ok());
@@ -400,9 +381,15 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
         vec![task_at("updated", TaskLifecycle::Ready, &git.worktree)],
         vec![],
     );
-    owner.update(cx, |owner, cx| {
-        assert_eq!(owner.refresh_seed(cx), Reseed::Reseeded);
-    });
+    peer.workers.send(Ok(MirrorSnapshot {
+        revision: 2,
+        store_revision: 2,
+        store_path: fixture.source().to_string_lossy().into_owned(),
+        ..Default::default()
+    })).unwrap();
+    mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| {
+        owner.host().store().as_ref().unwrap().get("updated").is_some()
+    }));
     assert!(owner.read_with(cx, |owner, _| {
         owner
             .host()
@@ -414,6 +401,68 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
     }));
     owner.update(cx, |owner, _| owner.shutdown());
     drop(task_lock);
+}
+
+#[gpui::test]
+fn tru150_delivery_results_do_not_save_or_accumulate(cx: &mut TestAppContext) {
+    if child("tru150_delivery_results_do_not_save_or_accumulate") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let (fixture, _) = fixture();
+    let before = std::fs::read(fixture.source()).unwrap();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (owner, _) = start_mirror(&fixture, fake, cx);
+    peer.events
+        .send(MirrorEvent::ReplayDone {
+            task_host_error: String::new(),
+            link_generation: "fixture-link".into(),
+        })
+        .unwrap();
+    assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+
+    let updates = std::rc::Rc::new(std::cell::Cell::new(0));
+    let observer = cx.update(|cx| {
+        let updates = updates.clone();
+        cx.observe(&owner, move |_, _| updates.set(updates.get() + 1))
+    });
+    peer.events
+        .send(MirrorEvent::DeliveryResult {
+            id: "failed".into(),
+            status: "failed".into(),
+            detail: "fixture delivery failure".into(),
+        })
+        .unwrap();
+    for index in 0..100 {
+        peer.events
+            .send(MirrorEvent::DeliveryResult {
+                id: format!("delivery-{index}"),
+                status: "delivered".into(),
+                detail: String::new(),
+            })
+            .unwrap();
+    }
+    // The rejected registration fences the batch without a UI notification.
+    peer.events
+        .send(MirrorEvent::Registered {
+            session_uid: "invalid".into(),
+            agent_chat_id: String::new(),
+            claude_session_id: None,
+            workspace: String::new(),
+            cwd: PathBuf::new(),
+        })
+        .unwrap();
+    assert!(matches!(
+        mirror_command(&mut peer, cx),
+        MirrorCommand::Reject { .. }
+    ));
+    assert_eq!(updates.get(), 0);
+    assert!(peer.commands.try_recv().is_err());
+    assert_eq!(std::fs::read(fixture.source()).unwrap(), before);
+    drop(observer);
+    owner.update(cx, |owner, _| owner.shutdown());
 }
 
 #[gpui::test]
@@ -433,10 +482,10 @@ fn tru150_s6_lock_busy_unreachable_and_rejected_hello_stay_read_only(cx: &mut Te
             ..Default::default()
         });
         let before = std::fs::read(fixture.source()).unwrap();
-        let (owner, _) = start_mirror(&fixture, fake, true, cx);
+        let (owner, _) = start_mirror(&fixture, fake, cx);
         owner.read_with(cx, |owner, _| {
-            assert_eq!(owner.test_mirror_state(), (false, true, false, false));
-            assert!(owner.task_endpoint().is_none());
+            assert!(!owner.mirrors_tasks());
+        assert!(owner.host().is_read_only());
             assert!(owner.notice.as_ref().unwrap().contains("read-only"));
         });
         owner.update(cx, |owner, _| owner.shutdown());
@@ -450,41 +499,6 @@ fn tru150_s6_lock_busy_unreachable_and_rejected_hello_stay_read_only(cx: &mut Te
     drop(task_lock);
 }
 
-#[gpui::test]
-fn tru150_s6_switch_off_does_not_handshake_and_rejected_hello_can_host_with_lock(
-    cx: &mut TestAppContext,
-) {
-    if child("tru150_s6_switch_off_does_not_handshake_and_rejected_hello_can_host_with_lock") {
-        return;
-    }
-    cx.background_executor.allow_parking();
-    let _cleanup = crate::test_app::Cleanup::new(cx);
-    let (fixture, _git) = fixture();
-    for enabled in [false, true] {
-        let fake = Arc::new(MirrorFake {
-            reject: true,
-            ..Default::default()
-        });
-        let (owner, _) = start_mirror(&fixture, fake.clone(), enabled, cx);
-        owner.read_with(cx, |owner, _| {
-            assert_eq!(owner.test_mirror_state(), (false, false, false, true));
-            assert!(owner.task_endpoint().is_some());
-            assert!(!owner.has_browser_listener());
-        });
-        assert_eq!(
-            fake.handshakes.load(std::sync::atomic::Ordering::Relaxed),
-            usize::from(enabled)
-        );
-        if enabled {
-            assert!(
-                HostLock::try_acquire(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE)
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        owner.update(cx, |owner, _| owner.shutdown());
-    }
-}
 
 #[gpui::test]
 fn tru150_s6_rejected_reconnect_keeps_tasks_read_only(cx: &mut TestAppContext) {
@@ -501,7 +515,7 @@ fn tru150_s6_rejected_reconnect_keeps_tasks_read_only(cx: &mut TestAppContext) {
         });
         let fake = Arc::new(MirrorFake::default());
         let mut peer = mirror_peer(&fake, &fixture);
-        let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
+        let (owner, _) = start_mirror(&fixture, fake.clone(), cx);
         peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new(), link_generation: String::new(),}).unwrap();
         assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
         fake.reject_later
@@ -513,8 +527,8 @@ fn tru150_s6_rejected_reconnect_keeps_tasks_read_only(cx: &mut TestAppContext) {
             })
         });
         owner.read_with(cx, |owner, _| {
-            assert_eq!(owner.test_mirror_state(), (true, true, false, false));
-            assert!(owner.task_endpoint().is_none());
+            assert!(owner.mirrors_tasks());
+        assert!(owner.host().is_read_only());
         });
         assert_eq!(
             HostLock::try_acquire(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE)
@@ -556,26 +570,24 @@ fn tru150_s7_worker_rows_attach_detach_and_reopen(cx: &mut TestAppContext) {
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
     let fake = Arc::new(MirrorFake::default());
     let mut peer = mirror_peer(&fake, &fixture);
-    let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
+    let (owner, _) = start_mirror(&fixture, fake.clone(), cx);
     peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new(), link_generation: String::new(),}).unwrap();
     assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
     let (shell, vcx) = caller_shell(&fixture, &owner, cx);
     let workspace = shell.read_with(vcx, |shell, cx| shell.active(cx).workspace.name.clone());
-    peer.workers
-        .send(Ok(MirrorSnapshot {
-            pr_watch_json: None,
-            revision: 1,
-            workers: vec![MirrorWorker {
-                task_id: "worker".into(),
-                task_session_id: "child".into(),
-                workspace,
-                live: true,
-                needs_input: false,
-                agent_session_id: "worker pty's id".into(),
-            }],
-            ..Default::default()
-        }))
-        .unwrap();
+    let worker_snapshot = |revision, needs_input| MirrorSnapshot {
+        revision,
+        workers: vec![MirrorWorker {
+            task_id: "worker".into(),
+            task_session_id: "child".into(),
+            workspace: workspace.clone(),
+            live: true,
+            needs_input,
+            agent_session_id: "worker pty's id".into(),
+        }],
+        ..Default::default()
+    };
+    peer.workers.send(Ok(worker_snapshot(1, false))).unwrap();
     mirror_wait(vcx, |cx| {
         owner.read_with(cx, |owner, _| owner.mirror_worker("child").is_some())
     });
@@ -610,6 +622,26 @@ fn tru150_s7_worker_rows_attach_detach_and_reopen(cx: &mut TestAppContext) {
         matches!(view.backend().state(), gitterm_terminal::SessionState::Error(_))
     }));
     assert!(!sentinel.exists());
+    for (revision, blocked) in [(2, true), (3, false)] {
+        peer.workers.send(Ok(worker_snapshot(revision, blocked))).unwrap();
+        mirror_wait(vcx, |cx| {
+            owner.read_with(cx, |owner, _| owner.needs_input("child") == blocked)
+        });
+        pane.read_with(vcx, |pane, cx| {
+            let plain = pane.tab_title();
+            let expected = if blocked { format!("● {plain}") } else { plain };
+            assert_eq!(pane.dock_title(cx), expected);
+        });
+        shell.read_with(vcx, |shell, cx| {
+            let chip = shell.bar_input(cx).workspaces.into_iter()
+                .find(|row| Some(row.id) == shell.active_workspace(cx))
+                .expect("worker workspace on the bar");
+            assert_eq!(
+                chip.attention().map(|attention| (attention.count, attention.kind)),
+                blocked.then_some((1, crate::workspace_bar::AttentionKind::NeedsYou))
+            );
+        });
+    }
     shell.update_in(vcx, |shell, window, cx| {
         // Refresh the synthetic roster after the shell's background refresh.
         shell.roster_facts = Some(std::sync::Arc::new(crate::data::RosterFacts {
@@ -728,7 +760,7 @@ fn tru150_pr_watch_mirror_stream_and_controls_never_write_local_pr_files(cx: &mu
     let fake = Arc::new(MirrorFake::default());
     let mut peer = mirror_peer(&fake, &fixture);
     let _task_lock = HostLock::acquire_named(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE).unwrap();
-    let (owner, _sender) = start_mirror(&fixture, fake.clone(), true, cx);
+    let (owner, _sender) = start_mirror(&fixture, fake.clone(), cx);
     let (pr_send, pr_receive) = tokio::sync::mpsc::channel(1);
     fake.pr_watches.lock().unwrap().push_back(pr_receive);
     cx.update(|cx| {
@@ -785,8 +817,8 @@ fn tru150_pr_watch_capability_missing_never_claims_local_writer(cx: &mut TestApp
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (fixture, _git) = fixture();
     let fake = Arc::new(MirrorFake { no_pr_watch: true, ..Default::default() });
-    let (owner, _sender) = start_mirror(&fixture, fake, true, cx);
-    assert!(owner.read_with(cx, |owner, _| owner.tasks_read_only()));
+    let (owner, _sender) = start_mirror(&fixture, fake, cx);
+    assert!(owner.read_with(cx, |owner, _| owner.host().is_read_only()));
     assert!(!fixture.iced.join("pr-watch.json").exists());
     owner.update(cx, |owner, _| owner.shutdown());
 }
@@ -802,7 +834,7 @@ fn round6_usage_pin_uses_agent_result(cx: &mut TestAppContext) {
     golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
     let fake = Arc::new(MirrorFake::default());
     let mut peer = mirror_peer(&fake, &fixture);
-    let (host, _) = start_mirror(&fixture, fake.clone(), true, cx);
+    let (host, _) = start_mirror(&fixture, fake.clone(), cx);
     peer.events
         .send(MirrorEvent::ReplayDone {
             task_host_error: String::new(), link_generation: String::new(),
@@ -922,7 +954,7 @@ fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppConte
     let desktop = crate::workspace_config::live_desktop_store(lock.clone()).unwrap();
     let services = Arc::new(ServiceContext::production(&fixture.iced, "find-mirror-host").unwrap().for_gpui_live());
     let host = cx.update(|cx| {
-        TaskHostOwner::start_agent_tasks_for_test(config, lock, services, true, fake.clone(), cx)
+        TaskHostOwner::start_agent_tasks_for_test(config, lock, services, fake.clone(), cx)
     }).unwrap();
     peer.events.send(MirrorEvent::ReplayDone { task_host_error: String::new(), link_generation: String::new(),}).unwrap();
     mirror_until(&mut peer, cx, |command| matches!(command, MirrorCommand::Ready));
@@ -993,7 +1025,7 @@ fn stage6_task_rail_keeps_last_agent_rows_and_marks_them_stale(cx: &mut TestAppC
     golive10_workspace(&fixture, &git.repo, json!([]), json!([]));
     let fake = Arc::new(MirrorFake::default());
     let mut peer = mirror_peer(&fake, &fixture);
-    let (host, _) = start_mirror(&fixture, fake, true, cx);
+    let (host, _) = start_mirror(&fixture, fake, cx);
     peer.events.send(MirrorEvent::ReplayDone {
         task_host_error: String::new(),
         link_generation: String::new(),
@@ -1047,7 +1079,7 @@ fn tru150_mirror_disconnect_logs_cause_once(cx: &mut TestAppContext) {
     for cause in [Some("event stream error (invalid argument): fixture rejection"), None] {
         let fake = Arc::new(MirrorFake::default());
         let peer = mirror_peer(&fake, &fixture);
-        let (owner, _) = start_mirror(&fixture, fake, true, cx);
+        let (owner, _) = start_mirror(&fixture, fake, cx);
         drop(peer.commands);
         if let Some(cause) = cause {
             peer.events.send(MirrorEvent::Disconnected { reason: cause.into() }).unwrap();
@@ -1073,7 +1105,7 @@ fn tru150_mirror_readiness_timeout_logs_once(cx: &mut TestAppContext) {
     // Keep both halves alive without ReplayDone: only the readiness deadline
     // may end this connection, rather than an EOF or a transport error.
     let _peer = mirror_peer(&fake, &fixture);
-    let (owner, _) = start_mirror(&fixture, fake, true, cx);
+    let (owner, _) = start_mirror(&fixture, fake, cx);
     let start = Instant::now();
     loop {
         cx.run_until_parked();
@@ -1094,7 +1126,7 @@ fn tru150_ownership_refusal_has_no_mcp_failure_warning(cx: &mut TestAppContext) 
     let (fixture, _git) = fixture();
     let task_lock = HostLock::try_acquire(&fixture.iced, gitterm_core::state_lock::TASK_LOCK_FILE).unwrap().unwrap();
     let fake = Arc::new(MirrorFake { not_owner: true, ..Default::default() });
-    let (owner, _) = start_mirror(&fixture, fake, true, cx);
+    let (owner, _) = start_mirror(&fixture, fake, cx);
     owner.read_with(cx, |owner, _| {
         assert!(owner.agent_task_failure.is_none());
         let notice = owner.notice.as_ref().unwrap();
@@ -1107,8 +1139,8 @@ fn tru150_ownership_refusal_has_no_mcp_failure_warning(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn tru150_startup_failure_warning_survives_app_fallback(cx: &mut TestAppContext) {
-    if child("tru150_startup_failure_warning_survives_app_fallback") { return; }
+fn tru150_startup_failure_warning_survives_read_only_startup(cx: &mut TestAppContext) {
+    if child("tru150_startup_failure_warning_survives_read_only_startup") { return; }
     cx.background_executor.allow_parking();
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (fixture, _git) = fixture();
@@ -1116,21 +1148,134 @@ fn tru150_startup_failure_warning_survives_app_fallback(cx: &mut TestAppContext)
     let fake = Arc::new(MirrorFake { task_host_error: cause.into(), ..Default::default() });
     let _peer = mirror_peer(&fake, &fixture);
     let connection = fake.connections.lock().unwrap().pop_front().unwrap();
-    let (owner, _) = start_mirror(&fixture, fake, true, cx);
+    let (owner, _) = start_mirror(&fixture, fake, cx);
     owner.read_with(cx, |owner, _| {
-        assert_eq!(owner.test_mirror_state(), (false, false, false, true));
-        assert!(owner.task_endpoint().is_some());
+        assert!(!owner.mirrors_tasks());
+        assert!(owner.host().is_read_only());
         assert!(owner.notice.as_ref().unwrap().contains(cause));
         assert!(owner.notice.as_ref().unwrap().contains("need a restart"));
         assert_eq!(owner.notice, owner.agent_task_failure);
     });
-    // Replay after a reconnect must retain the warning despite successful app tools.
+    // Replay after a reconnect must retain the warning.
     owner.update(cx, |owner, cx| {
         let (generation, _events) = owner.agent_connected(connection, cx);
         owner.agent_event(generation, MirrorEvent::ReplayDone { task_host_error: cause.into(), link_generation: String::new(),}, cx);
         assert!(owner.agent_task_failure.as_ref().unwrap().contains(cause));
         assert!(owner.notice.as_ref().unwrap().contains(cause));
     });
+    owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn task_progress_snapshot_does_not_refresh_rosters(cx: &mut TestAppContext) {
+    if child("task_progress_snapshot_does_not_refresh_rosters") {
+        return;
+    }
+    use crate::{
+        idle_redraw_tests::{SHELL_RENDERS, SIDEBAR_RENDERS},
+        roster_sync_tests::{FACTS_READS, PROJECTIONS, SYNCS, WORKERS_VISITED, live_scale_fixture},
+        task_panel::PROGRESS_RENDERS,
+    };
+    use gitterm_core::remote::client::{TaskProgressRow, TaskProgressUpdate};
+
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (owner, _) = start_mirror(&fixture, fake, cx);
+    cx.update(|cx| cx.set_global(crate::task_host::GpuiTaskHost(owner.clone())));
+    peer.events.send(MirrorEvent::ReplayDone {
+        task_host_error: String::new(),
+        link_generation: String::new(),
+    }).unwrap();
+    mirror_until(&mut peer, cx, |command| matches!(command, MirrorCommand::Ready));
+    let (root, shell, _, cx) = live_scale_fixture(cx);
+    let path = root.path().join("tasks.json");
+    let task_id = "placeholder-task-0";
+    let mut document = shell.read_with(cx, |shell, _| {
+        let facts = shell.roster_facts.as_ref().unwrap();
+        TaskStoreDocument {
+            tasks: facts.tasks.clone(),
+            delegations: facts.workers.iter().rev().cloned().collect(),
+            ..Default::default()
+        }
+    });
+    document.tasks[0] = task(task_id, TaskLifecycle::Running);
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    peer.workers.send(Ok(MirrorSnapshot {
+        revision: 1,
+        store_path: path.to_string_lossy().into_owned(),
+        store_revision: 1,
+        ..Default::default()
+    })).unwrap();
+    mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| {
+        owner.test_worker_revision() == Some(1)
+    }));
+    cx.run_until_parked();
+
+    let counts = || [SYNCS.get(), WORKERS_VISITED.get(), PROJECTIONS.get(), FACTS_READS.get()];
+    let loads = owner.read_with(cx, |owner, _| owner.test_mirror_store_loads());
+    let send = |cx: &mut gpui::VisualTestContext, task_id: &str, phase: &str| {
+        peer.workers.send(Ok(MirrorSnapshot {
+            task_progress: Some(TaskProgressUpdate {
+                rows: vec![TaskProgressRow { task_id: task_id.into(), phase: Some(phase.into()), ..Default::default() }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })).unwrap();
+        mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| {
+            owner.live_task_progress(task_id).and_then(|row| row.phase.as_deref()) == Some(phase)
+        }));
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |owner, _| owner.test_mirror_store_loads()), loads);
+    };
+
+    let before = (counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get());
+    send(cx, task_id, "Thinking");
+    assert_eq!((counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get()), before,
+        "a hidden detail must leave the window idle");
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.ensure_task_panel(window, cx);
+        shell.selected_task = Some(task_id.into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(PROGRESS_RENDERS.get() > before.2, "the task detail must be mounted");
+    let before = (counts(), SHELL_RENDERS.get(), SIDEBAR_RENDERS.get(), PROGRESS_RENDERS.get());
+    send(cx, task_id, "Responding");
+    assert_eq!(counts(), before.0, "task progress must leave unrelated views idle");
+    // GPUI always renders the window root and marks ancestors of a dirty view.
+    assert_eq!(
+        [SHELL_RENDERS.get() - before.1, SIDEBAR_RENDERS.get() - before.2,
+            PROGRESS_RENDERS.get() - before.3],
+        [1, 0, 1],
+        "visible progress redraws [shell, sidebar, detail]",
+    );
+    let before = (counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get());
+    send(cx, "placeholder-task-1", "Thinking");
+    assert_eq!((counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get()), before,
+        "progress for a different task must leave the visible detail idle");
+
+    shell.update(cx, |shell, cx| {
+        shell.selected_task = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let before = (counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get());
+    send(cx, task_id, "Running Bash");
+    assert_eq!((counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get()), before);
+
+    peer.workers.send(Ok(MirrorSnapshot {
+        task_progress: Some(TaskProgressUpdate { replace: true, ..Default::default() }),
+        ..Default::default()
+    })).unwrap();
+    mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| {
+        owner.live_task_progress(task_id).is_none()
+            && owner.live_task_progress("placeholder-task-1").is_none()
+    }));
+    assert_eq!((counts(), SHELL_RENDERS.get(), PROGRESS_RENDERS.get()), before);
     owner.update(cx, |owner, _| owner.shutdown());
 }
 
@@ -1156,7 +1301,7 @@ fn roster_and_pr_snapshot_budgets_at_live_scale(cx: &mut TestAppContext) {
     let (fixture, _git) = fixture();
     let fake = Arc::new(MirrorFake::default());
     let mut peer = mirror_peer(&fake, &fixture);
-    let (owner, _) = start_mirror(&fixture, fake.clone(), true, cx);
+    let (owner, _) = start_mirror(&fixture, fake.clone(), cx);
     let (pr_send, pr_receive) = tokio::sync::mpsc::channel(8);
     fake.pr_watches.lock().unwrap().push_back(pr_receive);
     cx.update(|cx| {

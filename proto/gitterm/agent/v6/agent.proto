@@ -8,6 +8,7 @@ service GitTermAgent {
   // Enabled local host workspaces, capability "workspaces".
   rpc ListWorkspaces(ListWorkspacesRequest) returns (ListWorkspacesResponse);
   rpc ListWorkerSummaries(ListWorkerSummariesRequest) returns (ListWorkerSummariesResponse);
+  rpc WatchWorkerSummaries(WatchWorkerSummariesRequest) returns (stream WatchWorkerSummariesEvent);
   // P3 contracts, capability "task_host" (not advertised until implemented).
   rpc TaskControl(TaskControlRequest) returns (TaskControlResponse);
   rpc HostAction(HostActionRequest) returns (HostActionResponse);
@@ -500,6 +501,14 @@ message ClaudeChatServerMessage {
   // running turn's start, or an unanswered runtime request (so it can be
   // answered).
   bool redelivered = 4;
+  // Host-computed checkout metadata. An empty checkout means back at the tab root.
+  RepoSessionCheckout followed_checkout = 5;
+}
+
+message RepoSessionCheckout {
+  optional string checkout = 1;
+  optional string branch = 2;
+  optional string label = 3;
 }
 
 message ClaudeChatOpened {
@@ -737,6 +746,7 @@ message HostActionRequest {
     SetRoutingPinAction set_routing_pin = 12;
     IndexOlderChatsAction index_older_chats = 13;
     ReleaseWorkerFolderAction release_worker_folder = 14;
+    InspectTaskWorktreeAction inspect_task_worktree = 15;
   }
 }
 message StopTaskAction { string task_id = 1; }
@@ -766,6 +776,7 @@ message PublishTaskAction {
   string expected_worktree = 3;
   string expected_branch = 4;
 }
+message InspectTaskWorktreeAction { string task_id = 1; string expected_worktree = 2; }
 message CleanupTaskWorktreeAction {
   string task_id = 1;
   string expected_worktree = 2;
@@ -781,7 +792,11 @@ message ReleaseWorkerFolderAction {
 }
 message HostActionResponse { string result_json = 1; }
 
-message WatchTasksRequest { bool pr_deltas = 1; }
+message WatchTasksRequest {
+  bool pr_deltas = 1;
+  // Opt in to standalone progress events. Older clients get worker snapshots only.
+  bool progress = 2;
+}
 
 message SubsystemStatus {
   string name = 1;
@@ -884,8 +899,8 @@ message ListChatFactsResponse {
   repeated string snapshot_checkouts = 2;
 }
 
-// Full snapshot on subscription and each change; revision is monotonic within
-// an agent lifetime. Reconnect replaces the snapshot (revision may reset).
+// Worker snapshots have a positive revision, monotonic within the stream.
+// Standalone progress events have revision zero and only set task_progress.
 message WatchTasksEvent {
   uint64 revision = 1;
   repeated TaskWorkerRow workers = 2;
@@ -895,6 +910,21 @@ message WatchTasksEvent {
   string store_path = 4;
   uint64 store_revision = 5;
   repeated SubsystemStatus subsystems = 6;
+  // Local owner only. First snapshot replaces rows, later updates change individual rows.
+  TaskProgressUpdate task_progress = 7;
+}
+message TaskProgressUpdate {
+  bool replace = 1;
+  repeated TaskProgressRow rows = 2;
+  repeated string removed_task_ids = 3;
+}
+message TaskProgressRow {
+  string task_id = 1;
+  optional string phase = 2;
+  optional string line = 3;
+  optional string last_activity_at = 4;
+  optional uint32 changed = 5;
+  optional uint32 staged = 6;
 }
 message TaskWorkerRow {
   string task_id = 1;
@@ -972,6 +1002,63 @@ message ListWorkerSummariesResponse {
   // Single-name callers keep the original response shape.
   repeated WorkerSummary workers = 1;
   repeated WorkspaceWorkerSummaries groups = 2;
+}
+
+message Stage7Cursor {
+  string agent_epoch = 1;
+  uint64 seq = 2;
+  // Opaque binding to a scoped subscription. Echo the cursor as received.
+  string scope = 3;
+}
+
+message WatchWorkerSummariesRequest {
+  repeated string workspace_uids = 1;
+  Stage7Cursor from = 2;
+}
+
+message WorkerSummaryChange {
+  string workspace_uid = 1;
+  // Opaque row identity, stable within the stream epoch. An absent row removes it.
+  string row_id = 2;
+  WorkerSummary row = 3;
+}
+
+message WatchWorkerSummariesEvent {
+  Stage7Cursor cursor = 1;
+  bool snapshot = 2;
+  bool reset = 3;
+  repeated WorkerSummaryChange rows = 4;
+}
+
+// Local owner only. The connection ID survives rename and credential changes.
+service Hosts {
+  rpc Watch(HostsWatchRequest) returns (stream HostsWatchEvent);
+}
+
+message HostsWatchRequest {
+  Stage7Cursor from = 1;
+}
+
+enum HostConnectionState {
+  HOST_CONNECTION_STATE_UNSPECIFIED = 0;
+  HOST_CONNECTION_STATE_CONNECTING = 1;
+  HOST_CONNECTION_STATE_CONNECTED = 2;
+  HOST_CONNECTION_STATE_UNAVAILABLE = 3;
+}
+
+message HostConnectionHealth {
+  string connection_id = 1;
+  HostConnectionState state = 2;
+  repeated string capabilities = 3;
+  string agent_version = 4;
+  string last_error = 5;
+}
+
+message HostsWatchEvent {
+  Stage7Cursor cursor = 1;
+  bool snapshot = 2;
+  bool reset = 3;
+  repeated HostConnectionHealth rows = 4;
 }
 
 // Absent enabled reads current state. Only the local operator can change it.
@@ -1676,9 +1763,20 @@ message RepoAggregateReviewResponse {
 message RepoListBranchesRequest {
   string workspace_uid = 1;
   string checkout = 2;
+  // Request registered checkout paths and their branches without status counts.
+  bool worktree_topology = 3;
+  bool head_only = 4;
+  // Include advertised remote refs alongside local branches.
+  bool include_remote_refs = 5;
 }
 message RepoListBranchesResponse {
   repeated RepoBranchRow branches = 1;
+  optional string head = 2;
+  repeated string remote_refs = 3;
+  optional bool is_git_repo = 4;
+  RepoWorktrees worktree_topology = 5;
+  // Canonical Git checkout resolved for a head-only request.
+  optional string checkout = 6;
 }
 message RepoWatchBranch {
   string checkout = 1;
@@ -1718,7 +1816,10 @@ message RepoBranchesEvent {
   bool reset = 3;
   repeated RepoWorkBranch branches = 4;
 }
-message RepoAdoptWorktree {}
+message RepoAdoptWorktree {
+  // Parked catalog tabs whose panes are still mounted by the owning desktop.
+  repeated string mounted_parked_tab_ids = 1;
+}
 message RepoRemoveWorktree {
   bool force = 1;
   uint64 revision = 2;
@@ -1736,6 +1837,13 @@ message RepoWorktreeActionRequest {
 message RepoWorktreeReceipt {
   string request_id = 1;
   optional string task_id = 2;
+  repeated RepoAdoptedTab adopted_tabs = 3;
+}
+message RepoAdoptedTab {
+  string workspace_uid = 1;
+  string catalog_tab_id = 2;
+  string session_uid = 3;
+  string task_session_id = 4;
 }
 
 // Stage 7, slice 3. Requires gitterm-stage7: v1.

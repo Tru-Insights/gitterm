@@ -88,7 +88,13 @@ async fn preview_runs_isolated_agent() {
     let mut client = GitTermAgentClient::connect(format!("http://{address}"))
         .await
         .unwrap();
-    let request = authenticate(WatchTasksRequest { pr_deltas: true }, &token);
+    let request = authenticate(
+        WatchTasksRequest {
+            pr_deltas: true,
+            ..Default::default()
+        },
+        &token,
+    );
     let mut stream = client.watch_tasks(request).await.unwrap().into_inner();
     let snapshot = stream.message().await.unwrap().unwrap();
     assert_eq!(

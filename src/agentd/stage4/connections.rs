@@ -10,6 +10,7 @@ use gitterm_core::state_lock::StateLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use super::connection_credentials::{self as credentials, Credential};
 use super::writer::StoreWriter;
@@ -115,7 +116,16 @@ pub struct ConnectionsStore {
     credentials: Arc<StateLock>,
     data: Arc<RwLock<Data>>,
     changes: broadcast::Sender<pb::ConnectionRow>,
+    targets: Arc<std::sync::Mutex<BTreeMap<String, Arc<CancellationToken>>>>,
     pub jobs: StoreWriter,
+}
+
+pub(super) struct Target {
+    pub endpoint: String,
+    pub credential: Credential,
+    pub revision: u64,
+    pub credential_failed: bool,
+    pub changed: Arc<CancellationToken>,
 }
 
 fn invalid(message: &str) -> HandoffError {
@@ -145,6 +155,7 @@ impl ConnectionsStore {
             credentials: Arc::new(credentials),
             data: Arc::new(RwLock::new(data)),
             changes,
+            targets: Arc::default(),
             jobs: StoreWriter::spawn("connections")
                 .map_err(|err| HandoffError::Io(format!("start connections writer: {err}")))?,
         })
@@ -167,20 +178,33 @@ impl ConnectionsStore {
             .cloned()
     }
 
-    pub fn target(&self, id: &str) -> Option<(String, Credential, u64, bool)> {
+    pub(super) fn target(&self, id: &str) -> Option<Target> {
+        let data = self.data.read().expect("connections store poisoned");
+        let row = data.rows.get(id)?;
+        let changed = self
+            .targets
+            .lock()
+            .unwrap()
+            .entry(id.into())
+            .or_default()
+            .clone();
+        Some(Target {
+            endpoint: row.endpoint.clone(),
+            credential: row.credential.clone(),
+            revision: row.revision,
+            credential_failed: row.credential_failed,
+            changed,
+        })
+    }
+
+    pub(super) fn ids(&self) -> Vec<String> {
         self.data
             .read()
             .expect("connections store poisoned")
             .rows
-            .get(id)
-            .map(|row| {
-                (
-                    row.endpoint.clone(),
-                    row.credential.clone(),
-                    row.revision,
-                    row.credential_failed,
-                )
-            })
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn snapshot(&self) -> pb::ConnectionsSnapshot {
@@ -274,13 +298,18 @@ impl ConnectionsStore {
                 {
                     return Err(invalid("invalid connection token"));
                 }
-                // The row and its file become visible together on the row
-                // rename. A failed write cannot swap a live row's token.
-                credentials::write(
-                    &self.credentials,
-                    &uuid::Uuid::new_v4().to_string(),
-                    token.as_bytes(),
-                )?
+                if let Some(row) =
+                    previous.filter(|row| row.credential.matches_managed_token(&self.root, token))
+                {
+                    row.credential.clone()
+                } else {
+                    // The new file becomes visible to the relay with the row.
+                    credentials::write(
+                        &self.credentials,
+                        &uuid::Uuid::new_v4().to_string(),
+                        token.as_bytes(),
+                    )?
+                }
             }
             Some(pb::connection_upsert_request::Credential::TokenRef(reference)) => {
                 let credential = Credential::reference(&reference);
@@ -355,7 +384,18 @@ impl ConnectionsStore {
 
     fn commit(&self, data: Data, message: pb::ConnectionRow) -> Result<()> {
         state_handoff::persist(&self.lock, &self.root.join(FILE), &data)?;
-        *self.data.write().expect("connections store poisoned") = data;
+        let mut current = self.data.write().expect("connections store poisoned");
+        let before = current.rows.get(&message.id);
+        let after = data.rows.get(&message.id);
+        if before.map(|row| (&row.endpoint, &row.credential))
+            != after.map(|row| (&row.endpoint, &row.credential))
+        {
+            if let Some(target) = self.targets.lock().unwrap().remove(&message.id) {
+                target.cancel();
+            }
+        }
+        *current = data;
+        drop(current);
         let _ = self.changes.send(message);
         Ok(())
     }

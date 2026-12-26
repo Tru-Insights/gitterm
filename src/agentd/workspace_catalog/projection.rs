@@ -44,7 +44,7 @@ pub(super) fn visible(row: &Value) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn rows(snapshot: &Snapshot) -> Result<Vec<HostWorkspace>> {
+pub(in crate::agentd) fn rows(snapshot: &Snapshot) -> Result<Vec<HostWorkspace>> {
     snapshot
         .document
         .get("workspaces")
