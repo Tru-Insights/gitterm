@@ -711,15 +711,13 @@ async fn agent(os: &Arc<MemoryBinding>) -> Agent {
         listener,
     ));
     // The legacy listener exactly as `serve` runs it.
-    let legacy = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap()
-    };
-    tokio::spawn(crate::agentd::server::serve_address(
+    let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legacy = legacy_listener.local_addr().unwrap();
+    tokio::spawn(crate::agentd::server::serve_bound(
         service,
         Arc::new("shared-bearer".into()),
         Arc::new(TOKEN.into()),
-        legacy,
+        legacy_listener,
     ));
     for _ in 0..100 {
         if tokio::net::TcpStream::connect(legacy).await.is_ok() {
@@ -943,6 +941,52 @@ async fn local_owner_listener_refuses_a_wrong_token_and_plain_grpc() {
         .handshake(handshake_request())
         .await
         .is_ok());
+}
+
+/// The desktop holds no bearer for this Mac's agent, so a call that dials the
+/// configured endpoint itself is refused there ("missing or invalid bearer").
+#[tokio::test]
+async fn desktop_reads_reach_the_agent_over_the_local_owner_channel() {
+    use gitterm_core::remote::client::{RemoteAgentBackend, RemoteAgentClientConfig};
+    let os = Arc::new(MemoryBinding::default());
+    let agent = agent(&os).await;
+    std::fs::write(agent.records().join("token"), TOKEN).unwrap();
+    let desktop = RemoteAgentBackend::local_owner(
+        RemoteAgentClientConfig {
+            remote_id: "local".into(),
+            name: "This Mac's agent".into(),
+            endpoint: format!("http://{}", agent.legacy),
+            token_ref: String::new(),
+        },
+        agent.records().to_path_buf(),
+        "0",
+    );
+    desktop.handshake().await.unwrap();
+    // Past the owner check: this fixture has no task host behind the calls.
+    let error = desktop.watch_prs(None).await.unwrap_err().to_string();
+    assert!(error.contains("PR owner is unavailable"), "{error}");
+    let error = desktop.get_plan_limits().await.unwrap_err().to_string();
+    assert!(
+        error.contains("plan limits owner is unavailable"),
+        "{error}"
+    );
+    for error in [
+        desktop.list_chat_facts(Vec::new()).await.err(),
+        desktop.snapshot_checkouts().await.err(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        assert!(!error.to_string().contains("bearer"), "{error}");
+    }
+    // Only `channel()` may dial the endpoint; every call goes through it.
+    let source = include_str!("../../crates/gitterm-core/src/remote/client.rs");
+    assert_eq!(
+        source
+            .matches("connect_channel(&self.config.endpoint)")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

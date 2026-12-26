@@ -16,6 +16,12 @@
         (const void *)replacement, (const void *)original                     \
     }
 
+// Only the agent needs this library. Where System Integrity Protection is off
+// (GitHub's runners) system tools such as lsof would load it too and abort.
+__attribute__((constructor)) static void keep_from_children(void) {
+    unsetenv("DYLD_INSERT_LIBRARIES");
+}
+
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static SecKeychainRef keychain;
 static OSStatus status = errSecParam;

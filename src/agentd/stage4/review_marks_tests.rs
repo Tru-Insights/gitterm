@@ -272,13 +272,12 @@ async fn marks_bearer_containment() {
         .with_stage4_fixture(f.services.clone(), None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
     let token = "marks-fixture-bearer";
-    let server = tokio::spawn(crate::agentd::server::serve_address(
+    let server = tokio::spawn(crate::agentd::server::serve_bound(
         service,
         Arc::new(token.into()),
         Arc::new("owner-token".into()),
-        address,
+        listener,
     ));
     let mut client = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
