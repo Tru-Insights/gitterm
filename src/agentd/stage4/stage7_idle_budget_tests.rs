@@ -347,6 +347,8 @@ fn idle_index(root: &Path, document: Value) {
     }
     assert_eq!(owner.counts().transcripts_parsed, 0);
     assert_eq!(owner.counts().git_calls, 0);
+    assert_eq!(owner.counts().rows_materialized, 0);
+    assert_eq!(owner.counts().full_sorts, 0);
 }
 
 #[tokio::test]
