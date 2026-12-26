@@ -1222,7 +1222,7 @@ fn repo_audit(
             wait_for("agent Worktrees unsubscribe", || !subscribed(&stream));
             wait_for("active checkout still has a status subscriber", || {
                 cx.run_until_parked();
-                cx.read(|cx| owner.read(cx).repo_agent_stream().is_some_and(&subscribed))
+                cx.read(|cx| owner.read(cx).repo_agent_stream().is_some_and(subscribed))
             });
         }
         "repo-failed-tab" => {
@@ -1279,7 +1279,7 @@ fn repo_audit(
             wait_for("inactive checkout unsubscribe", || !subscribed(&old));
             wait_for("active checkout subscribe", || {
                 cx.run_until_parked();
-                cx.read(|cx| owner.read(cx).repo_agent_stream().is_some_and(&subscribed))
+                cx.read(|cx| owner.read(cx).repo_agent_stream().is_some_and(subscribed))
             });
         }
         "repo-hidden-work" | "repo-edits" | "repo-tab-churn" => {
@@ -1618,7 +1618,7 @@ fn repo_audit(
                 wait_for("Tasks rail snapshot", || {
                     cx.run_until_parked();
                     old = cx.read(|cx| shell.read(cx).rail_worktrees_agent_stream_id.clone());
-                    old.as_deref().is_some_and(&subscribed)
+                    old.as_deref().is_some_and(subscribed)
                 });
                 let old = old.unwrap();
                 let new_grant = temporary.join("grant-for-tasks");
