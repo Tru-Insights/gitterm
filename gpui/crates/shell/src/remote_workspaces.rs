@@ -187,27 +187,42 @@ struct MirrorClosedTab {
 impl gpui::Global for ClosedChats {}
 
 fn remove_closed_tabs(workspace: &mut WorkspaceConfig, closed: &[String]) {
-    let active = workspace.active_tab;
-    let mut before = 0;
-    let mut index = 0;
-    workspace.tabs.retain(|tab| {
-        let remove = tab
-            .session_uid
+    remove_closed_tabs_if(workspace, |tab| {
+        tab.session_uid
             .as_ref()
-            .is_some_and(|uid| closed.contains(uid));
-        if remove && active.is_some_and(|active| index < active) {
-            before += 1;
-        }
-        index += 1;
-        !remove
+            .is_some_and(|uid| closed.contains(uid))
     });
     for uid in closed {
         clear_suppression(workspace, uid);
     }
-    workspace.active_tab = active.and_then(|active| {
-        (!workspace.tabs.is_empty())
-            .then(|| active.saturating_sub(before).min(workspace.tabs.len() - 1))
+}
+
+fn remove_closed_tabs_if(
+    workspace: &mut WorkspaceConfig,
+    should_remove: impl Fn(&WorkspaceTabConfig) -> bool,
+) -> Vec<String> {
+    let active = workspace.active_tab;
+    let mut before = 0;
+    let mut index = 0;
+    let mut removed = Vec::new();
+    workspace.tabs.retain(|tab| {
+        let remove = should_remove(tab);
+        if remove && active.is_some_and(|active| index < active) {
+            before += 1;
+        }
+        if remove && let Some(uid) = &tab.session_uid {
+            removed.push(uid.clone());
+        }
+        index += 1;
+        !remove
     });
+    if !removed.is_empty() {
+        workspace.active_tab = active.and_then(|active| {
+            (!workspace.tabs.is_empty())
+                .then(|| active.saturating_sub(before).min(workspace.tabs.len() - 1))
+        });
+    }
+    removed
 }
 
 /// Only the agent's explicit requested-close event enters here. Unregister and
@@ -2203,8 +2218,7 @@ impl Shell {
             .then(|| self.new_work_sheet.clone())
             .flatten();
         self.remote.mirrors.invalidate();
-        self.owner
-            .update(cx, |o, _| o.workspace_save_pending = true);
+        self.owner.update(cx, |o, _| o.begin_workspace_save());
         let job = cx.background_executor().spawn(async move {
             let chats = client.overview_running_chats(&remote)?;
             let running = entry
@@ -3435,6 +3449,9 @@ mod tests {
         >,
         observations: std::sync::Mutex<Option<Vec<RunningClaudeChat>>>,
         adoption_requests: std::sync::atomic::AtomicUsize,
+        adoption_gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        adoption_error: std::sync::Mutex<Option<String>>,
+        adoption_closed: std::sync::Mutex<Vec<String>>,
         history_index: Vec<gitterm_core::chats::ChatIndexEntry>,
         stops: std::sync::Mutex<
             Vec<tokio::sync::mpsc::UnboundedReceiver<gitterm_core::chat::types::HarnessCommand>>,
@@ -3567,11 +3584,22 @@ mod tests {
         fn live_chats_for_adoption(
             &self,
             remote: &RemoteAgentConfig,
-        ) -> crate::remote_client::RemoteRead<Vec<RunningClaudeChat>> {
+        ) -> crate::remote_client::RemoteRead<crate::remote_client::AdoptionSnapshot> {
             self.adoption_requests
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let gate = self.adoption_gate.lock().unwrap().take();
+            let error = self.adoption_error.lock().unwrap().take();
             let chats = self.overview_running_chats(remote);
-            Box::pin(async move { chats })
+            let closed = self.adoption_closed.lock().unwrap().clone();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.await.map_err(|error| error.to_string())?;
+                }
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                Ok((chats?, closed))
+            })
         }
         fn activation_workers(
             &self,
@@ -4042,7 +4070,7 @@ mod tests {
         shell.update(cx, |shell, cx| {
             shell
                 .owner
-                .update(cx, |owner, _| owner.workspace_save_pending = true);
+                .update(cx, |owner, _| owner.begin_workspace_save());
         });
         wire.emit(Event::ClosedSessionUid(uid.clone()));
         settle(cx, |cx| {
@@ -4153,6 +4181,431 @@ mod tests {
             fixture["workspaces"] = serde_json::to_value(&file.workspaces).unwrap();
             fixture["active_workspace"] = 0.into();
         })
+    }
+
+    fn mirror_chat_fixture<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        mirrors: &[WorkspaceConfig],
+        remotes: &[RemoteAgentConfig],
+        fake: &Arc<Fake>,
+    ) -> (
+        tempfile::TempDir,
+        gpui::Entity<Shell>,
+        &'a mut gpui::VisualTestContext,
+        gitterm_core::desktop_store::DesktopStore,
+    ) {
+        use gitterm_core::remote::protocol::v6::HostConnectionState;
+        let (root, shell, cx) = crate::h2_tests::fixture_with(cx, false, |fixture| {
+            let workspaces = fixture["workspaces"].as_array_mut().unwrap();
+            workspaces.truncate(1);
+            workspaces.extend(mirrors.iter().map(|row| serde_json::to_value(row).unwrap()));
+            fixture["remote_agents"] = serde_json::json!(remotes);
+            fixture["active_workspace"] = 0.into();
+        });
+        let state = root.path().join("iced");
+        let store = gitterm_core::desktop_store::DesktopStore::open(&state).unwrap();
+        cx.update(|_, cx| cx.set_global(LiveWorkspaces(store.clone())));
+        enable_live_mirrors(cx, &state);
+        shell.update(cx, |shell, cx| {
+            shell.set_remote_client(fake.clone());
+            let mut health = host_health(HostConnectionState::Connected, &["workspaces"]);
+            let row = health.rows[0].clone();
+            health.rows = remotes
+                .iter()
+                .map(|remote| {
+                    let mut row = row.clone();
+                    row.connection_id.clone_from(&remote.id);
+                    row
+                })
+                .collect();
+            shell.apply_host_health(Some(health), cx);
+        });
+        (root, shell, cx, store)
+    }
+
+    fn request_mirror_sample(
+        shell: &gpui::Entity<Shell>,
+        cx: &mut gpui::VisualTestContext,
+        whole: bool,
+    ) {
+        shell.update_in(cx, |shell, window, cx| {
+            shell.mirror_attention_changed(
+                &crate::notifications::HostAttentionChanged {
+                    host: Some(remote().id),
+                    changed: vec![],
+                    removed: vec!["fixture-unrelated-session".into()],
+                    closed: vec![],
+                    reconnected: whole,
+                },
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn adoption_reads(fake: &Fake) -> usize {
+        fake.adoption_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn settle_mirror_chats(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext) {
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, _| {
+                shell
+                    .remote
+                    .mirrors
+                    .chat_changes
+                    .values()
+                    .all(|changes| changes.idle())
+            })
+        });
+    }
+
+    fn saved_mirror_tabs(
+        store: &gitterm_core::desktop_store::DesktopStore,
+        host: &str,
+    ) -> Vec<WorkspaceTabConfig> {
+        let snapshot = store.snapshot().wait().unwrap();
+        let gitterm_core::desktop_store::LoadState::Valid(file) = snapshot.workspaces.loaded else {
+            panic!("fixture workspaces not loaded");
+        };
+        file.workspaces
+            .iter()
+            .find(|row| remote_id(row) == Some(host))
+            .unwrap()
+            .tabs
+            .clone()
+    }
+
+    fn block_mirror_write(
+        store: &gitterm_core::desktop_store::DesktopStore,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (release, wait) = std::sync::mpsc::channel();
+        store.project_device_views_if(
+            move |_| {
+                wait.recv_timeout(Duration::from_secs(5))
+                    .map_err(|err| err.to_string())?;
+                Ok(None::<()>)
+            },
+            |_, ()| (),
+        );
+        release
+    }
+
+    fn settle_queued_mirror_write(shell: &gpui::Entity<Shell>, cx: &mut gpui::VisualTestContext) {
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, _| {
+                shell
+                    .remote
+                    .mirrors
+                    .chat_changes
+                    .get(&remote().id)
+                    .is_some_and(|changes| changes.write_pending())
+            })
+        });
+    }
+
+    fn assert_live_tab(tabs: &[WorkspaceTabConfig]) {
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].extra[crate::local_agent::CHAT_ID], chat().chat_id);
+        assert!(!tabs[0].extra.contains_key("agent_chat_ended"));
+    }
+
+    #[gpui::test]
+    fn mirror_chat_sample_crossing_a_save_is_read_again_once(cx: &mut gpui::TestAppContext) {
+        let remote = remote();
+        let mut file = WorkspacesFile::default();
+        open_mirror(&mut file, &remote, &host()).unwrap();
+        let fake = Arc::new(Fake {
+            observations: std::sync::Mutex::new(Some(vec![])),
+            ..Default::default()
+        });
+        let (_root, shell, cx, store) =
+            mirror_chat_fixture(cx, &file.workspaces, std::slice::from_ref(&remote), &fake);
+        settle_mirror_chats(&shell, cx);
+        let before = adoption_reads(&fake);
+        shell.update(cx, |shell, cx| {
+            shell
+                .owner
+                .update(cx, |owner, _| owner.begin_workspace_save())
+        });
+        request_mirror_sample(&shell, cx, true);
+        assert_eq!(
+            adoption_reads(&fake),
+            before,
+            "save must prevent a new read"
+        );
+
+        let (release, read) = tokio::sync::oneshot::channel();
+        *fake.adoption_gate.lock().unwrap() = Some(read);
+        shell.update(cx, |shell, cx| {
+            shell
+                .owner
+                .update(cx, |owner, cx| owner.finish_workspace_save(cx))
+        });
+        settle(cx, |_| adoption_reads(&fake) == before + 1);
+        shell.update(cx, |shell, cx| {
+            shell
+                .owner
+                .update(cx, |owner, _| owner.begin_workspace_save())
+        });
+        let ack = store
+            .project_device_views_with(
+                |file| {
+                    file.workspaces
+                        .iter_mut()
+                        .find(|row| remote_id(row) == Some("mini"))
+                        .unwrap()
+                        .tabs
+                        .push(tab(&chat()));
+                    Ok(())
+                },
+                |file, ()| file.clone(),
+            )
+            .wait_ordered()
+            .unwrap();
+        shell.update(cx, |shell, cx| {
+            shell.owner.update(cx, |owner, cx| {
+                owner.apply_desktop_ack(store.root(), ack, cx)
+            })
+        });
+        *fake.observations.lock().unwrap() = Some(vec![chat()]);
+        release.send(()).unwrap();
+        settle_mirror_chats(&shell, cx);
+        assert_eq!(adoption_reads(&fake), before + 1);
+        assert_live_tab(&saved_mirror_tabs(&store, &remote.id));
+
+        shell.update(cx, |shell, cx| {
+            shell
+                .owner
+                .update(cx, |owner, cx| owner.finish_workspace_save(cx))
+        });
+        settle(cx, |_| adoption_reads(&fake) == before + 2);
+        settle_mirror_chats(&shell, cx);
+        assert_live_tab(&saved_mirror_tabs(&store, &remote.id));
+        assert_eq!(adoption_reads(&fake), before + 2);
+    }
+
+    #[gpui::test]
+    fn mirror_chat_sample_cannot_undo_a_new_remote_handle(cx: &mut gpui::TestAppContext) {
+        let remote = remote();
+        let started = chat();
+        let host = host();
+        let mut draft = tab(&started);
+        draft.chat_session_id = None;
+        draft.extra.remove(crate::local_agent::CHAT_ID);
+        draft.extra.insert(
+            crate::local_agent::HOST_WORKSPACE_UID.into(),
+            host.workspace_uid.clone().unwrap().into(),
+        );
+        let mut file = WorkspacesFile::default();
+        open_mirror(&mut file, &remote, &host).unwrap();
+        file.workspaces[0].tabs.push(draft.clone());
+        let fake = Arc::new(Fake {
+            observations: std::sync::Mutex::new(Some(vec![])),
+            ..Default::default()
+        });
+        let (_root, shell, cx, store) =
+            mirror_chat_fixture(cx, &file.workspaces, std::slice::from_ref(&remote), &fake);
+        let pane = shell.update_in(cx, |shell, window, cx| {
+            let workspace = shell.workspaces[1].workspace.id;
+            let existing = shell
+                .owner
+                .read(cx)
+                .iced_catalog()
+                .unwrap()
+                .tab_ids(workspace)[0];
+            shell
+                .mount_live_chat(workspace, draft, Some(existing), false, window, cx)
+                .unwrap();
+            shell.owner.read(cx).chats[&started.session_uid].clone()
+        });
+        settle_mirror_chats(&shell, cx);
+        let before = adoption_reads(&fake);
+        let (release, read) = tokio::sync::oneshot::channel();
+        *fake.adoption_gate.lock().unwrap() = Some(read);
+        request_mirror_sample(&shell, cx, true);
+        settle(cx, |_| adoption_reads(&fake) == before + 1);
+
+        pane.update(cx, |pane, cx| pane.agent_registered(&started.chat_id, cx));
+        assert_live_tab(&saved_mirror_tabs(&store, &remote.id));
+        *fake.observations.lock().unwrap() = Some(vec![started]);
+        release.send(()).unwrap();
+        settle_mirror_chats(&shell, cx);
+        assert_eq!(adoption_reads(&fake), before + 2);
+        assert_live_tab(&saved_mirror_tabs(&store, &remote.id));
+    }
+
+    #[gpui::test]
+    fn mirror_chat_sample_checks_revision_in_the_store_queue(cx: &mut gpui::TestAppContext) {
+        let remote = remote();
+        let mut file = WorkspacesFile::default();
+        open_mirror(&mut file, &remote, &host()).unwrap();
+        file.workspaces[0].tabs.push(tab(&chat()));
+        let fake = Arc::new(Fake::default());
+        let (_root, shell, cx, store) =
+            mirror_chat_fixture(cx, &file.workspaces, std::slice::from_ref(&remote), &fake);
+        settle_mirror_chats(&shell, cx);
+        let before = adoption_reads(&fake);
+
+        *fake.observations.lock().unwrap() = Some(vec![]);
+        let open_store = block_mirror_write(&store);
+        request_mirror_sample(&shell, cx, true);
+        settle_queued_mirror_write(&shell, cx);
+        shell.update(cx, |shell, _| shell.remote.mirrors.invalidate());
+        *fake.observations.lock().unwrap() = Some(vec![chat()]);
+        let (release, read) = tokio::sync::oneshot::channel();
+        *fake.adoption_gate.lock().unwrap() = Some(read);
+        open_store.send(()).unwrap();
+
+        settle(cx, |_| adoption_reads(&fake) == before + 2);
+        assert_live_tab(&saved_mirror_tabs(&store, &remote.id));
+        release.send(()).unwrap();
+        settle_mirror_chats(&shell, cx);
+        assert_eq!(adoption_reads(&fake), before + 2);
+    }
+
+    #[gpui::test]
+    fn mirror_chat_close_during_adoption_removes_only_the_sending_hosts_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gitterm_core::remote::protocol::v6::attention_watch_event::Event;
+        let remote = remote();
+        let other = RemoteAgentConfig {
+            id: "fixture-other".into(),
+            name: "Other".into(),
+            ..remote.clone()
+        };
+        let mut file = WorkspacesFile::default();
+        open_mirror(&mut file, &remote, &host()).unwrap();
+        let other_index = open_mirror(&mut file, &other, &host()).unwrap();
+        file.workspaces[other_index].tabs.push(tab(&chat()));
+        let fake = Arc::new(Fake {
+            observations: std::sync::Mutex::new(Some(vec![])),
+            ..Default::default()
+        });
+        let (_root, shell, cx, store) = mirror_chat_fixture(
+            cx,
+            &file.workspaces,
+            &[remote.clone(), other.clone()],
+            &fake,
+        );
+        let wire = crate::notifications::tests::install_mirror_watch(&shell, &remote.id, cx);
+        settle_mirror_chats(&shell, cx);
+        *fake.observations.lock().unwrap() = Some(vec![chat()]);
+        shell.update_in(cx, |shell, window, cx| {
+            let other_workspace = shell.workspaces[2].workspace.id;
+            shell.select_workspace_id(other_workspace, window, cx);
+            assert_eq!(shell.active_workspace(cx), Some(other_workspace));
+        });
+        settle_mirror_chats(&shell, cx);
+        assert_live_tab(&saved_mirror_tabs(&store, &other.id));
+        let before = adoption_reads(&fake);
+
+        let release = block_mirror_write(&store);
+        request_mirror_sample(&shell, cx, true);
+        settle_queued_mirror_write(&shell, cx);
+        let uid = chat().session_uid;
+        wire.emit(Event::ClosedSessionUid(uid.clone()));
+        settle(cx, |cx| {
+            shell.read_with(cx, |shell, _| {
+                shell.remote.mirrors.chat_changes[&remote.id].has_pending_close(&uid)
+            })
+        });
+        release.send(()).unwrap();
+        settle_mirror_chats(&shell, cx);
+        assert!(saved_mirror_tabs(&store, &remote.id).is_empty());
+        let other_tabs = saved_mirror_tabs(&store, &other.id);
+        assert_live_tab(&other_tabs);
+        assert_eq!(other_tabs[0].session_uid.as_deref(), Some(uid.as_str()));
+        assert_eq!(adoption_reads(&fake), before + 1);
+    }
+
+    #[gpui::test]
+    fn mirror_chat_snapshot_removes_closed_adoptions_and_retains_ended_or_catalog_tabs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gitterm_core::remote::catalog::CATALOG_TAB_ID;
+        let remote = remote();
+        let mut file = WorkspacesFile::default();
+        open_mirror(&mut file, &remote, &host()).unwrap();
+        let mut ended = tab(&chat());
+        ended.session_uid = Some("fixture-ended".into());
+        let mut catalog_tab = tab(&chat());
+        catalog_tab.session_uid = Some("fixture-catalog".into());
+        catalog_tab
+            .extra
+            .insert(CATALOG_TAB_ID.into(), "fixture-saved-tab".into());
+        file.workspaces[0].tabs = vec![tab(&chat()), ended, catalog_tab];
+        file.workspaces[0].active_tab = Some(1);
+        let fake = Arc::new(Fake {
+            observations: std::sync::Mutex::new(Some(vec![])),
+            adoption_closed: std::sync::Mutex::new(vec![
+                chat().session_uid,
+                "fixture-catalog".into(),
+            ]),
+            ..Default::default()
+        });
+        let (_root, shell, cx, store) =
+            mirror_chat_fixture(cx, &file.workspaces, std::slice::from_ref(&remote), &fake);
+        request_mirror_sample(&shell, cx, true);
+        settle_mirror_chats(&shell, cx);
+        let tabs = saved_mirror_tabs(&store, &remote.id);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].session_uid.as_deref(), Some("fixture-ended"));
+        assert_eq!(tabs[0].extra["agent_chat_ended"], true);
+        assert_eq!(
+            tabs[0].chat_session_id.as_deref(),
+            Some(chat().claude_session_id.as_str())
+        );
+        assert_eq!(tabs[1].extra[CATALOG_TAB_ID], "fixture-saved-tab");
+    }
+
+    #[gpui::test]
+    fn mirror_chat_read_and_write_failures_retry_scopes_on_the_next_host_event(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let remote = remote();
+        let mut file = WorkspacesFile::default();
+        open_mirror(&mut file, &remote, &host()).unwrap();
+        let fake = Arc::new(Fake {
+            observations: std::sync::Mutex::new(Some(vec![])),
+            ..Default::default()
+        });
+        let (_root, shell, cx, store) =
+            mirror_chat_fixture(cx, &file.workspaces, std::slice::from_ref(&remote), &fake);
+        settle_mirror_chats(&shell, cx);
+        let before = adoption_reads(&fake);
+        *fake.observations.lock().unwrap() = Some(vec![chat()]);
+        *fake.adoption_error.lock().unwrap() = Some("fixture read failed".into());
+        request_mirror_sample(&shell, cx, true);
+        settle_mirror_chats(&shell, cx);
+        assert_eq!(adoption_reads(&fake), before + 1);
+        assert!(saved_mirror_tabs(&store, &remote.id).is_empty());
+        shell.update(cx, |shell, cx| {
+            shell.owner.update(cx, |owner, cx| {
+                owner.begin_workspace_save();
+                owner.finish_workspace_save(cx);
+            });
+        });
+        settle_mirror_chats(&shell, cx);
+        assert_eq!(adoption_reads(&fake), before + 1);
+
+        let path = store.root().join("workspaces.json");
+        let backup = store.root().join("fixture-workspaces-backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        request_mirror_sample(&shell, cx, false);
+        settle_mirror_chats(&shell, cx);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        assert_eq!(adoption_reads(&fake), before + 2);
+        assert!(saved_mirror_tabs(&store, &remote.id).is_empty());
+
+        request_mirror_sample(&shell, cx, false);
+        settle_mirror_chats(&shell, cx);
+        assert_eq!(adoption_reads(&fake), before + 3);
+        assert_live_tab(&saved_mirror_tabs(&store, &remote.id));
     }
 
     fn enable_live_mirrors(cx: &mut gpui::VisualTestContext, root: &Path) {

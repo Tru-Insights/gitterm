@@ -1923,6 +1923,40 @@ fn terminal_launch(app: &Desktop) -> AgentSessionLaunch {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn permanently_closed_terminal_releases_retained_attention_before_exit() {
+    let app = Desktop::new().await;
+    let manager = SessionManager::default();
+    manager.install_attention(app.hub.clone());
+    let mut viewer = app.watch(VIEWER, false, None, 0);
+    let terminal = manager
+        .start_managed_terminal(WS.into(), terminal_launch(&app), SESSION, true, None)
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), viewer.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame.event, Some(Event::Session(row)) if row.session_uid == SESSION));
+
+    let mut old = (*app.hub.catalog().unwrap()).clone();
+    old.document["workspaces"][0]["tabs"][0]["tab_kind"] = "terminal".into();
+    let mut removed = old.clone();
+    removed.document["workspaces"][0]["tabs"] = json!([]);
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    {
+        let state = app.hub.state.lock().unwrap();
+        assert!(state.terminals.contains_key(SESSION));
+        assert!(state.removed_catalog_chats.contains_key(SESSION));
+    }
+    // The current-thread PTY reader cannot deliver an exit until this test yields.
+    assert!(manager.stop_session(&terminal.session_id).unwrap());
+    let state = app.hub.state.lock().unwrap();
+    assert!(!state.terminals.contains_key(SESSION));
+    assert!(!state.removed_catalog_chats.contains_key(SESSION));
+    assert!(!state.chats.contains_key(SESSION));
+}
+
 #[tokio::test]
 async fn spawned_terminal_titles_use_saved_session_and_worker_ids() {
     use crate::agentd::worker_terminals::WorkerLaunch;

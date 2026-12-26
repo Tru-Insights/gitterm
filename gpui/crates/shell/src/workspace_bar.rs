@@ -1674,7 +1674,7 @@ impl crate::Shell {
             Outcome::ToggleReposZone(key) => {
                 let root = store.root().to_path_buf();
                 self.owner
-                    .update(cx, |owner, _| owner.workspace_save_pending = true);
+                    .update(cx, |owner, _| owner.begin_workspace_save());
                 let save = cx.background_executor().spawn(async move {
                     store
                         .try_edit_workspaces(move |file| {
@@ -1702,7 +1702,7 @@ impl crate::Shell {
             }
             Outcome::OpenRemoteWorkspace(session_name) => {
                 self.owner
-                    .update(cx, |owner, _| owner.workspace_save_pending = true);
+                    .update(cx, |owner, _| owner.begin_workspace_save());
                 let home = dirs::home_dir().unwrap_or_else(|| ".".into());
                 let save = cx.background_executor().spawn(async move {
                     crate::workspace_config::LiveWorkspaceSaved::wait(

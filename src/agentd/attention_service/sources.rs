@@ -259,8 +259,8 @@ impl AttentionHub {
                 continue;
             }
             let moves_now = added.contains_key(session);
-            // Keep state for a live terminal while its tab is between
-            // workspaces. The session's exit releases this retained state.
+            // Separate device edits can move a live terminal between
+            // workspaces. An explicit stop or exit releases its state.
             if chat_tab || moves_now || state.terminals.contains_key(session) {
                 state
                     .removed_catalog_chats
@@ -428,8 +428,10 @@ impl AttentionHub {
                 worker.terminal = None;
                 worker.title_observed = false;
             }
-        } else if state.terminals.remove(session).is_some() {
-            state.removed_catalog_chats.remove(session);
+        } else if state.terminals.remove(session).is_some()
+            && state.removed_catalog_chats.remove(session).is_some()
+        {
+            state.chats.remove(session);
         }
         if self.set_row(&mut state, TargetId::Session(session.into()), None, now) {
             self.observe(&mut state, now);

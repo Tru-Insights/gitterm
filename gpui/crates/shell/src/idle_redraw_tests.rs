@@ -965,7 +965,7 @@ fn picks_made_during_a_workspace_save_apply_when_it_ends(cx: &mut TestAppContext
         shell.update(cx, |shell, cx| {
             shell
                 .owner
-                .update(cx, |owner, _| owner.workspace_save_pending = true)
+                .update(cx, |owner, _| owner.begin_workspace_save())
         });
     };
     let finish = |cx: &mut gpui::VisualTestContext| {

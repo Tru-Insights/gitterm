@@ -944,7 +944,7 @@ impl crate::Shell {
             })
             .flatten();
         self.owner.update(cx, |owner, cx| {
-            owner.workspace_save_pending = true;
+            owner.begin_workspace_save();
             cx.notify();
         });
         self.sync_settings_sheet_pending(cx);

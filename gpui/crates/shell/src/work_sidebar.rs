@@ -3702,7 +3702,7 @@ impl crate::Shell {
             None
         };
         let pending = self.owner.update(cx, |owner, cx| {
-            owner.workspace_save_pending = true;
+            owner.begin_workspace_save();
             cx.notify();
             renamed.then(|| owner.register_workspace_rename(workspace))
         });
@@ -4119,8 +4119,7 @@ impl crate::Shell {
                 }
             }
         }
-        self.owner
-            .update(cx, |o, _| o.workspace_save_pending = true);
+        self.owner.update(cx, |o, _| o.begin_workspace_save());
         let root = store.0.root().to_path_buf();
         let save = cx.background_executor().spawn(async move {
             store

@@ -812,7 +812,7 @@ impl Shell {
             .collect();
         let dir = dir.to_string();
         self.owner
-            .update(cx, |owner, _| owner.workspace_save_pending = true);
+            .update(cx, |owner, _| owner.begin_workspace_save());
         let client = self.remote.client.clone();
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
@@ -1800,7 +1800,7 @@ impl Shell {
             return;
         };
         self.owner
-            .update(cx, |owner, _| owner.workspace_save_pending = true);
+            .update(cx, |owner, _| owner.begin_workspace_save());
         let saved = cx
             .background_executor()
             .spawn(async move { save_remote_tabs(&store, save) });
@@ -2500,7 +2500,7 @@ impl Shell {
             return;
         }
         self.owner
-            .update(cx, |owner, _| owner.workspace_save_pending = true);
+            .update(cx, |owner, _| owner.begin_workspace_save());
         let client = self.remote.client.clone();
         let requested = remote.clone();
         let cwd = entry.cwd.clone();

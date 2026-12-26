@@ -1564,7 +1564,7 @@ Notifications and mirror views consume the desktop's single `Hosts.Watch`.
 A change to `attention_close_v1` ends the prior relay source. The client
 keeps the last busy rows through the transition. An unknown Attention event
 advances the cursor. Live terminal title state is retained through a gap
-between removal and insertion, and is released on terminal exit. ACP
+between removal and insertion, and is released on explicit stop or exit. ACP
 registry closes use the same durable close log as Claude.
 
 With 71 panes and three hosts, a one-session Attention delta looks up just
@@ -1573,6 +1573,49 @@ transcript reads or pane scans. Only chrome that shows a changed marker
 invalidates. An unknown row schedules at most one in-flight read on that
 host. A matched close saves device views off the foreground executor and
 detaches the indexed pane after publication.
+
+The closing round checks three revisions on an adoption snapshot: the
+mirror scope, the host connection and the desktop workspace save. A pending
+save prevents new reads. The desktop checks the sample before submitting the
+edit and the store checks it when the edit reaches the serial queue. A
+stale sample restores its scopes so save completion can read again. A
+failed read keeps its scopes until another event for that host or its
+reconnect. A failed write can also retry at save completion. A newly
+registered remote chat handle advances the
+save revision before its background write. The desktop resolves closes
+received during adoption after the write publishes. Reconciliation uses that host's
+current `ListClaudeChats` close set, capped at 1,000 UIDs, to remove
+adopted tabs without a catalog tab ID. A tab for an ended conversation
+remains resumable. The agent filters expired close records in memory and
+persists the prune on the next recorded close.
+
+**Decision H.** A paired-device workspace edit that removes a terminal
+from one mirror row and inserts it in another can send **two commits**.
+`commit_host_edits` submits a separate `EditDesktopTabs` for each changed
+row (`crates/gitterm-core/src/desktop_store/device_views.rs:616` and
+`:640`). A host-local multi-row edit goes through one `CommitOwnerEdit`
+(`crates/gitterm-core/src/desktop_store/catalog_owner.rs:310`), and the
+dedicated `MoveTab` RPC also commits both rows together
+(`src/agentd/workspace_catalog/mod.rs:540`). GPUI's explicit cross-workspace
+transfer action is for conversations (`gpui/crates/shell/src/work_sidebar.rs:4038`).
+Attention retains terminal titles through the two-revision case. On a
+permanent desktop close the pane stops the terminal
+(`gpui/crates/shell/src/sessions.rs:524`), and the agent releases the retained
+state when it handles the stop, before the terminal exit arrives
+(`src/agentd/sessions.rs:1293`). A row deletion by itself can represent the
+first half of a move.
+
+The mirrors guard scans both GPUI source trees. It checks timer construction
+in `loop`, `while` and `for` bodies and follows named calls from timed
+loops to known mirror snapshots. Its callsite exceptions cover the
+TaskHost stream initialization and drain deadlines, stream backoff,
+event-driven demand deadlines, animation clocks, existing local sampling
+and finite catalog batches. Outside loop bodies, `schedule_cwd_save`
+debounces terminal directory writes and `retry_mirror_projection` schedules
+one retry after a catalog projection error. The visible Find overview sample is tracked
+separately in Slice 4. Indirect calls through function values, aliases,
+ambiguous names, macro-generated loops and cadence implemented outside a
+lexical timer loop require diff review.
 
 The default and Excalidraw root suites, the full GPUI workspace suite,
 both root all-target Clippy variants and GPUI all-target Clippy on Rust

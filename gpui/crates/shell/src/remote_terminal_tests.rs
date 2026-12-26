@@ -618,7 +618,7 @@ fn review19_f2_parked_running_keeps_inflight_completion(cx: &mut TestAppContext)
         // Hold completion at the same admission boundary as a park save.
         shell
             .owner
-            .update(cx, |owner, _| owner.workspace_save_pending = true);
+            .update(cx, |owner, _| owner.begin_workspace_save());
     });
     wait_until(vcx, |_| remote.starts.lock().unwrap().len() == 1);
     let store = vcx.update(|_, cx| {
