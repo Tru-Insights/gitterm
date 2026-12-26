@@ -58,8 +58,8 @@ impl Retry {
     }
 
     async fn recovered(&mut self) {
-        if self.recovered.changed().await.is_ok() {
-            self.reset();
+        if self.recovered.changed().await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -283,4 +283,57 @@ where
     Grpc::new(ProstCodec::default())
         .unary(Once(Some(method)), request)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_link_recovery_wakes_once_and_rpc_success_resets_delay() {
+        let relay = Relay::default();
+        let target = Target {
+            endpoint: "http://127.0.0.1:1".into(),
+            credential: Default::default(),
+            revision: 1,
+            credential_failed: false,
+            changed: Arc::default(),
+        };
+        let remote = Remote {
+            transport: relay.link("fixture", &target, false).await.unwrap(),
+            bearer: "Bearer fixture".parse().unwrap(),
+            header: "Bearer fixture".parse().unwrap(),
+            token: "fixture".into(),
+        };
+        let mut retry = Retry::new(&remote);
+        let (recovered, signal) = tokio::sync::watch::channel(());
+        retry.recovered = signal;
+        let mut schedule = tokio::time::interval(INTERVAL);
+        let error = || Status::internal("fixture RPC failed");
+
+        assert!(!retry.backing_off());
+        assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL);
+        assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL * 2);
+        let now = tokio::time::Instant::now();
+        schedule.reset_at(now + INTERVAL * 2);
+        recovered.send_replace(());
+        retry.tick(&mut schedule).await;
+        assert_eq!(tokio::time::Instant::now(), now);
+        assert!(retry.backing_off());
+        assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL * 4);
+
+        schedule.reset_at(now + INTERVAL * 4);
+        retry.tick(&mut schedule).await;
+        assert_eq!(tokio::time::Instant::now(), now + INTERVAL * 4);
+        retry.reset();
+        assert!(!retry.backing_off());
+        assert_eq!(retry.next(&remote, error()).unwrap(), INTERVAL);
+        assert_eq!(
+            retry
+                .next(&remote, Status::permission_denied("fixture"))
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied,
+        );
+    }
 }

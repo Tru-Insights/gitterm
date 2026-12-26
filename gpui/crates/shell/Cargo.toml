@@ -47,6 +47,8 @@ gitterm-browser = { path = "../../../crates/gitterm-browser", features = ["agent
 gitterm-terminal = { path = "../terminal", features = ["test-local-pty"] }
 gpui_test = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
 gpui-component = { version = "=0.11.0", features = ["test-support"] }
+# Protocol fixtures for the remote mirror reconnect paths.
+tonic = "0.12"
 # tests/codex_trust.rs: core's trust cases under this workspace's toml.
 toml = "0.8"
 

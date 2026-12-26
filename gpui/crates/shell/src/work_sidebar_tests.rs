@@ -4861,7 +4861,7 @@ fn mirrored_workers_stream_keeps_offline_rows_and_leaves_local_unchanged(
                 snapshot.rows.is_none(),
                 "exported previous remote identity's workers"
             );
-            assert!(!snapshot.offline);
+            assert_eq!(snapshot.unavailable, None);
         }
     });
     store.drain().wait().unwrap();

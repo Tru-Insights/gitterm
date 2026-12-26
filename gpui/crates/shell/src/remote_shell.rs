@@ -319,6 +319,7 @@ pub(crate) enum Connection {
     Connecting,
     Connected { capabilities: Vec<String> },
     Unreachable,
+    UpdateAgent,
 }
 
 async fn watch_hosts(
@@ -337,7 +338,16 @@ async fn watch_hosts(
                     () = updates.closed() => return,
                     event = stream.message() => event,
                 };
-                let Ok(Some(event)) = event else { break };
+                let event = match event {
+                    Ok(Some(event)) => event,
+                    Err(error)
+                        if error.code() == gitterm_core::remote::repo::Code::Unauthenticated =>
+                    {
+                        let _ = updates.send(None).await;
+                        return;
+                    }
+                    _ => break,
+                };
                 delay = std::time::Duration::from_secs(1);
                 if updates.send(Some(event)).await.is_err() {
                     return;
@@ -383,6 +393,7 @@ pub(crate) struct RemoteState {
     #[cfg(test)]
     connection_generations: HashMap<String, u64>,
     host_health: Option<gpui::Task<()>>,
+    host_health_device: Option<String>,
     pub sessions: RemoteSessions,
     pub mirrors: crate::remote_workspaces::State,
     pub remotes: Vec<RemoteAgentConfig>,
@@ -408,6 +419,7 @@ impl Default for RemoteState {
             #[cfg(test)]
             connection_generations: HashMap::new(),
             host_health: None,
+            host_health_device: None,
             sessions: RemoteSessions::default(),
             mirrors: Default::default(),
             remotes: vec![],
@@ -1117,7 +1129,7 @@ impl Shell {
     }
 
     pub(crate) fn connect_remotes(&mut self, cx: &mut Context<Self>) {
-        if self.remote.host_health.is_some() || crate::safe_mode::active(cx) {
+        if crate::safe_mode::active(cx) {
             return;
         }
         let session = cx
@@ -1126,13 +1138,41 @@ impl Shell {
         let executor = self.owner.read(cx).repo_executor();
         if let (Some(session), Some(executor)) = (session, executor) {
             if !session.has_capability("hosts_v1") {
+                self.remote.host_health = None;
+                self.remote.host_health_device = None;
+                self.remote.mirrors.disconnect_all();
+                let mut changed = false;
                 for remote in &self.remote.remotes {
-                    self.remote
+                    let connection = self
+                        .remote
                         .connections
-                        .insert(remote.id.clone(), Connection::Unreachable);
+                        .entry(remote.id.clone())
+                        .or_insert_with(|| {
+                            changed = true;
+                            Connection::UpdateAgent
+                        });
+                    if *connection != Connection::UpdateAgent {
+                        *connection = Connection::UpdateAgent;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.sync_machine_menus(cx);
+                    if let Some(id) = self.active_workspace(cx) {
+                        self.sync_mirror_worker(id, false, cx);
+                    }
+                    cx.notify();
                 }
                 return;
             }
+            // Stage 4 re-enrollment issues a new device identity.
+            if self.remote.host_health_device.as_ref() == Some(&session.device_id) {
+                return;
+            }
+            self.remote.host_health = None;
+            self.apply_host_health(None, cx);
+            self.remote.host_health_device = Some(session.device_id.clone());
+            self.remote.client = Arc::new(crate::remote_client::AgentClient::for_app(cx));
             let (send, mut updates) = tokio::sync::mpsc::channel(8);
             executor.spawn(watch_hosts(session, send));
             self.remote.host_health = Some(cx.spawn(async move |shell, cx| {
@@ -1141,7 +1181,10 @@ impl Shell {
                         .background_spawn(async move { (updates.recv().await, updates) })
                         .await;
                     updates = receiver;
-                    let Some(event) = event else { break };
+                    let Some(event) = event else {
+                        let _ = shell.update(cx, |shell, _| shell.remote.host_health = None);
+                        break;
+                    };
                     if shell
                         .update(cx, |shell, cx| shell.apply_host_health(event, cx))
                         .is_err()
@@ -1160,7 +1203,7 @@ impl Shell {
         }
     }
 
-    fn apply_host_health(
+    pub(crate) fn apply_host_health(
         &mut self,
         event: Option<gitterm_core::remote::protocol::v6::HostsWatchEvent>,
         cx: &mut Context<Self>,
@@ -1182,6 +1225,7 @@ impl Shell {
                     && !incoming.iter().any(|row| row.connection_id == *id)
                 {
                     *connection = Connection::Unreachable;
+                    self.remote.mirrors.host_disconnected(id);
                     active_changed |= active.as_ref() == Some(id);
                     changed = true;
                 }
@@ -1212,6 +1256,9 @@ impl Shell {
         if changed {
             self.sync_machine_menus(cx);
             if active_changed {
+                if let Some(id) = self.active_workspace(cx) {
+                    self.sync_mirror_worker(id, false, cx);
+                }
                 self.owner
                     .update(cx, |owner, cx| owner.refresh_repo_scope(cx));
                 self.sync_git_visibility(false, cx);
@@ -1355,6 +1402,7 @@ impl Shell {
                 Connection::Connecting => ("connecting", colors.yellow),
                 Connection::Connected { .. } => ("connected", colors.green),
                 Connection::Unreachable => ("unreachable", colors.red),
+                Connection::UpdateAgent => ("Update agent", colors.yellow),
             };
             machine.status = Some(News {
                 label: label.into(),

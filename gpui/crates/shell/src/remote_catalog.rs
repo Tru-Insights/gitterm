@@ -1,10 +1,13 @@
 //! Display projection of the owning Mac's catalog, streamed through the agent.
 use gitterm_core::remote::{
     catalog::{CatalogDelta, HostWorkspace},
-    client::{AgentWorkspace, RemoteAgentBackend},
+    client::{AgentWorkspace, RemoteAgentBackend, watch_rpc_failed},
     protocol::v6::{CatalogWatchEvent, catalog_watch_event::Event as Wire},
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 pub enum Event {
@@ -203,34 +206,114 @@ fn decode(event: CatalogWatchEvent) -> Result<Event, String> {
     }
 }
 
-pub(crate) async fn subscribe(backend: RemoteAgentBackend, send: mpsc::Sender<Event>) {
-    let open = backend.watch_catalog_stage7();
-    let result = tokio::select! {
-        () = send.closed() => return,
-        result = open => result,
-    };
-    let error = match result {
-        Ok(mut stream) => loop {
-            let result = tokio::select! {
-                () = send.closed() => return,
-                event = stream.message() => event,
-            };
-            match result {
-                Ok(Some(event)) => match decode(event) {
-                    Ok(event) => {
-                        if send.send(event).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(error) => break error,
-                },
-                Ok(None) => break "Host workspace stream closed".into(),
-                Err(error) => break error.message().to_owned(),
+const MIN_RETRY: Duration = Duration::from_secs(1);
+
+pub(crate) fn next_retry(delay: &mut Duration) -> Duration {
+    let wait = *delay;
+    *delay = (wait * 2).min(Duration::from_secs(30));
+    wait
+}
+
+pub(crate) struct WatchRetry {
+    delay: Duration,
+    last_error: Option<String>,
+}
+
+impl Default for WatchRetry {
+    fn default() -> Self {
+        Self {
+            delay: MIN_RETRY,
+            last_error: None,
+        }
+    }
+}
+
+impl WatchRetry {
+    pub(crate) async fn wait<T>(
+        &mut self,
+        send: &mpsc::Sender<T>,
+        error: String,
+        unavailable: impl FnOnce(String) -> T,
+    ) -> bool {
+        if self.last_error.as_ref() != Some(&error) {
+            self.last_error = Some(error.clone());
+            if send.send(unavailable(error)).await.is_err() {
+                return false;
             }
-        },
-        Err(error) => error.to_string(),
-    };
-    let _ = send.send(Event::Unavailable(error)).await;
+        }
+        tokio::select! {
+            () = send.closed() => false,
+            () = tokio::time::sleep(next_retry(&mut self.delay)) => true,
+        }
+    }
+}
+
+pub(crate) async fn subscribe(
+    backend: impl Fn() -> Result<RemoteAgentBackend, String>,
+    send: mpsc::Sender<(u64, Event)>,
+    mut restart: mpsc::UnboundedReceiver<(u64, String)>,
+) {
+    let mut retry = WatchRetry::default();
+    let mut generation = 0;
+    loop {
+        generation += 1;
+        let open = async {
+            backend()?
+                .watch_catalog_stage7()
+                .await
+                .map_err(|error| error.to_string())
+        };
+        let result = tokio::select! {
+            () = send.closed() => return,
+            result = open => result,
+        };
+        let mut first = true;
+        let error = match result {
+            Ok(mut stream) => loop {
+                let result = tokio::select! {
+                    biased;
+                    () = send.closed() => return,
+                    rejected = restart.recv() => match rejected {
+                        Some((attempt, error)) if attempt == generation => break error,
+                        Some(_) => continue,
+                        None => return,
+                    },
+                    event = stream.message() => event,
+                };
+                match result {
+                    Ok(Some(event)) => match decode(event) {
+                        Ok(event) => {
+                            if first {
+                                if !matches!(event, Event::Snapshot { .. }) {
+                                    break "Host workspace watch did not start with a snapshot"
+                                        .into();
+                                }
+                                retry = WatchRetry::default();
+                                first = false;
+                            }
+                            if send.send((generation, event)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(error) => break error,
+                    },
+                    Ok(None) => break "Host workspace stream closed".into(),
+                    Err(error) => {
+                        break watch_rpc_failed("watch workspace catalog", error).to_string();
+                    }
+                }
+            },
+            Err(error) => error,
+        };
+        if !retry
+            .wait(&send, error, |error| {
+                (generation, Event::Unavailable(error))
+            })
+            .await
+        {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

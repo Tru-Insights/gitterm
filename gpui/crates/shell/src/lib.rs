@@ -1003,6 +1003,11 @@ impl Shell {
         {
             let mut updates = live.connection_changes();
             shell.remote.client = std::sync::Arc::new(remote_client::AgentClient::for_app(cx));
+            shell
+                ._subscriptions
+                .push(cx.observe_global::<stage4_live::Stage4Live>(|shell, cx| {
+                    shell.connect_remotes(cx);
+                }));
             cx.spawn(async move |shell, cx| {
                 while updates.changed().await.is_ok() {
                     if shell

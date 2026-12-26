@@ -342,7 +342,7 @@ impl Row {
 pub(crate) struct MirrorWorkers {
     pub machine: String,
     pub rows: Option<crate::remote_workspaces::WorkerRows>,
-    pub offline: bool,
+    pub unavailable: Option<&'static str>,
 }
 
 const PR_STALE: &str = "Pull request state is stale. Start or reconnect the GitTerm agent.";
@@ -1891,7 +1891,7 @@ impl WorkSidebar {
         if let Some(MirrorWorkers {
             machine,
             rows: workers,
-            offline,
+            unavailable,
         }) = &self.mirror_workers
         {
             let workers = workers
@@ -1906,8 +1906,8 @@ impl WorkSidebar {
             let mut note = Row::text(format!("Workers run on {machine}"));
             note.small = true;
             note.quiet = true;
-            if *offline {
-                note.badges.push("unreachable".into());
+            if let Some(label) = unavailable {
+                note.badges.push((*label).into());
             }
             rows.push(note);
             for worker in workers.iter().flat_map(|rows| rows.values()) {
@@ -1916,7 +1916,7 @@ impl WorkSidebar {
                 } else {
                     format!("{} · {}", worker.issue_key, worker.title)
                 });
-                row.quiet = *offline;
+                row.quiet = unavailable.is_some();
                 row.badges.push(worker.state.clone());
                 if worker.attention {
                     row.badges.push("!".into());

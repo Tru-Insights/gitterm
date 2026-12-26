@@ -1466,9 +1466,9 @@ keeps the last rows, renders them as stale and disables host actions that
 require current catalog data. The same connection ID can reattach.
 
 Catalog changes apply to the changed rows. Tab metadata is fetched after
-catalog events or a workspace activation. The legacy migration runs when
-the streamed catalog opens. Worker deltas change the affected workspace's
-row map and notify only its Work sidebar. A one-row worker delta is one
+catalog events or a workspace activation. Legacy migration completes once
+per host identity. Worker deltas change the affected workspace's row map
+and notify only its Work sidebar. A one-row worker delta is one
 row lookup and one sidebar notification at most, regardless of 70 panes
 or a 10,000-event chat. A catalog snapshot is proportional to that host's
 catalog. Snapshot decoding, reconciliation and desk-store projection run
@@ -1480,8 +1480,34 @@ and action replies await their background tasks. `task_mirror_no_poll_sleep`
 advances an idle mirror by 60 seconds and then verifies that a worker
 snapshot wakes it. Older-host repo and catalog adapters keep their streams
 and last samples across transient errors. Only `Unavailable` and
-`DeadlineExceeded` change host availability. Verified link recovery resets
-the backoff for a waiting compatibility feed.
+`DeadlineExceeded` change host availability. Verified link recovery wakes
+a waiting compatibility feed for one immediate attempt. A successful RPC
+resets its backoff.
+
+Visible catalog and worker subscriptions reopen after failures while host
+health stays connected. The one-shot delays grow from 1 to 30 seconds and
+reset on the first snapshot. Retry notices use the RPC code and message so
+changing response headers do not repeat the same notice. A rejected catalog
+delta drops that attempt and reopens from a snapshot. Projection errors keep the host notice and
+retry queued work on the same schedule without marking the stream stale.
+Changed catalog rows also hydrate non-active views of the visible host.
+The temporary chat sampler skips the host while workspace activation
+awaits worker summaries.
+
+A settled render compares borrowed host identity and workspace fields.
+It does no serialization or remote configuration cloning for existing
+watches. The cost is bounded by visible scopes and configured hosts, with
+no pane or chat-history scan at 70 panes or 10,000 chat events. A worker
+delta still affects only its workspace sidebar. A catalog delta checks its
+changed rows and schedules device projection on the background executor.
+Retries close with the view or host connection.
+
+An older local agent shows **Update agent** for its hosts. Host health
+restarts when a new enrollment replaces a revoked device. Stage 4 enrolls
+at startup today, so re-enrollment still follows its restart flow. Its
+settings and Work watches also end on revocation, and the presentation
+and connection inventory watches hold the session supplied at startup.
+A future in-process enrollment flow would need to rebind those clients.
 
 Part 2 still owns the 3 s `start_mirror_poll`, the `chat_snapshot` job and
 the busy, closed and adopted chat publication that consumes its result.
