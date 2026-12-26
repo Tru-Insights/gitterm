@@ -269,6 +269,11 @@ impl LocalHost {
             changed = true;
         }
         changed |= self.record_tab_close(uid)?;
+        let closed_start = changed
+            .then(|| records.get(chat_id))
+            .flatten()
+            .filter(|record| record.acp.is_some())
+            .map(|record| record.start.clone());
         if changed {
             if let Err(error) = self.prune_acp_records(&mut records, close_time()) {
                 eprintln!("[ACP] prune closed registry entries: {error}");
@@ -280,6 +285,9 @@ impl LocalHost {
         drop(records);
         if !changed {
             return Ok(());
+        }
+        if let Some(start) = closed_start {
+            self.maintain_closed_snapshots(chat_id, &start);
         }
         #[cfg(target_os = "macos")]
         if let Some(attention) = self.attention() {

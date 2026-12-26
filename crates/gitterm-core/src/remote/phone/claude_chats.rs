@@ -179,6 +179,9 @@ impl EventBuffer {
 /// The process behind a chat. `ClaudeSession` in the agent; a fake in
 /// tests.
 pub trait ChatProcess: Send + Sync {
+    fn has_started(&self) -> bool {
+        true
+    }
     fn start(&self) {}
     fn set_launch_allowed(&self, _allowed: bool, _without_tools: bool) {}
     fn set_snapshots(&self, _snapshots: crate::harness::claude::ClaudeSnapshots) {}
@@ -268,6 +271,10 @@ struct LazyProcess {
     launch: Mutex<Option<LazyLaunch>>,
 }
 impl ChatProcess for LazyProcess {
+    fn has_started(&self) -> bool {
+        self.inner.lock().expect("lazy process poisoned").is_some()
+    }
+
     fn start(&self) {
         self.requested
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1544,6 +1551,11 @@ impl Chat {
                 || state.standing.ready.is_some()
                 || state.claude_session_id.is_some());
         (available && !state.exited && !state.stopping).then(|| state.activity())
+    }
+
+    pub fn has_live_process(&self) -> bool {
+        let exited = self.lock().exited;
+        !exited && self.process.has_started()
     }
 
     pub fn info(&self) -> Option<ChatInfo> {

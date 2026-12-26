@@ -241,6 +241,8 @@ pub struct LocalHost {
     closed_path: PathBuf,
     closed: Mutex<HashMap<String, u64>>,
     task_events: Mutex<Option<mpsc::UnboundedSender<ChatState>>>,
+    snapshot_maintenance:
+        std::sync::OnceLock<mpsc::UnboundedSender<super::server::maintenance::ClosedChat>>,
     task_owner: std::sync::RwLock<Weak<super::task_host::AgentTaskHost>>,
     task_progress: Arc<super::task_host::progress::Inbox>,
     #[cfg(target_os = "macos")]
@@ -430,6 +432,7 @@ impl LocalHost {
             closed_path,
             closed: Mutex::new(closed),
             task_events: Mutex::default(),
+            snapshot_maintenance: Default::default(),
             #[cfg(target_os = "macos")]
             pane_receipts: tokio::sync::Notify::new(),
             pr_recipients: tokio::sync::watch::channel(0).0,
@@ -551,6 +554,38 @@ impl LocalHost {
                 .and_then(|host| host.task_owner.read().unwrap().upgrade())
                 .map_or_else(|| historical.clone(), |owner| owner.chat_facts_dir())
         }))
+    }
+
+    pub(super) fn install_snapshot_maintenance(
+        &self,
+        sender: mpsc::UnboundedSender<super::server::maintenance::ClosedChat>,
+    ) {
+        let _ = self.snapshot_maintenance.set(sender);
+    }
+
+    fn maintain_closed_snapshots(&self, chat_id: &str, start: &RemoteClaudeChatStart) {
+        let Some((sender, id)) = self.snapshot_maintenance.get().zip(start.resume.as_ref()) else {
+            return;
+        };
+        // A running recorder already cancels publication and performs its
+        // close cleanup. Cover saved and never-launched chats here.
+        if self
+            .chats
+            .upgrade()
+            .and_then(|chats| chats.get(chat_id))
+            .is_some_and(|chat| chat.has_live_process())
+        {
+            return;
+        }
+        if sender
+            .send(super::server::maintenance::ClosedChat {
+                id: id.clone(),
+                checkout: PathBuf::from(&start.cwd),
+            })
+            .is_err()
+        {
+            eprintln!("[turns] could not enqueue closed chat snapshot maintenance");
+        }
     }
 
     fn record_tab_close(&self, uid: &str) -> Result<bool, String> {
@@ -2559,6 +2594,9 @@ impl ChatEventWatcher for LocalHost {
         }
         self.discard_task_progress(chat_id);
         drop(rows);
+        if record.is_durable() {
+            self.maintain_closed_snapshots(chat_id, &record.start);
+        }
         #[cfg(target_os = "macos")]
         if let Some(attention) = self.attention() {
             attention.close_chat(&record.start.session_uid);

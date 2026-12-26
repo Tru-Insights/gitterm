@@ -44,6 +44,7 @@ pub(super) mod artifacts;
 mod content;
 #[cfg(target_os = "macos")]
 mod content_fd;
+pub(super) mod maintenance;
 #[cfg(unix)]
 mod preview_tasks;
 #[path = "worker_summaries.rs"]
@@ -3986,6 +3987,18 @@ pub async fn serve_at(
     let _acp_store =
         gitterm_core::state_lock::StateLock::acquire_named(&config.store_dir, ".acp-chats.lock")
             .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "macos")]
+    let logs = {
+        let root = config.store_dir.clone();
+        match tokio::task::spawn_blocking(move || super::agent_logs::AgentLogs::open(&root)).await?
+        {
+            Ok(logs) => Some(Arc::new(logs)),
+            Err(error) => {
+                std::eprintln!("[agent] initialize launchd log rotation: {error}");
+                None
+            }
+        }
+    };
     let acp_workspace_root = config
         .phone
         .as_ref()
@@ -4101,6 +4114,11 @@ pub async fn serve_at(
         }
     }
     let task_service = service.clone();
+    let (closed_snapshots, maintenance_closes) = tokio::sync::mpsc::unbounded_channel();
+    if let Some((host, _)) = &service.local {
+        host.install_snapshot_maintenance(closed_snapshots);
+    }
+    let maintenance_desktop = service.workspace_config_root()?.to_path_buf();
     if let Some(phone_config) = &config.phone {
         service = service.with_phone_listener(
             phone_config,
@@ -4116,9 +4134,20 @@ pub async fn serve_at(
         loop {
             tick.tick().await;
             claude_chats.reap_idle();
+            #[cfg(target_os = "macos")]
+            super::agent_logs::flush_errors().await;
         }
     });
     let stopping = tokio_util::sync::CancellationToken::new();
+    let _stop_background = stopping.clone().drop_guard();
+    let maintenance = maintenance::spawn(
+        task_service.clone(),
+        maintenance_desktop,
+        #[cfg(target_os = "macos")]
+        logs,
+        stopping.clone(),
+        maintenance_closes,
+    );
     let task_retry =
         tokio::spawn(task_service.retry_task_host(config.store_dir.clone(), stopping.clone()));
     let terminals = service.sessions.clone();
@@ -4229,12 +4258,16 @@ pub async fn serve_at(
         work.shutdown().await;
     }
     let retry = task_retry.await;
+    let maintained = maintenance.await;
     terminals.shutdown_terminals();
     let acp_drained = shutdown_chats.shutdown_acp().await;
     if let Some(tasks) = awake_service_for_shutdown.task_host() {
         tasks.shutdown().await?;
     }
+    #[cfg(target_os = "macos")]
+    super::agent_logs::flush_errors().await;
     retry??;
+    maintained??;
     acp_drained?;
     served?;
 

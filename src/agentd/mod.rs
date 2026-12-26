@@ -1,3 +1,14 @@
+// Keep the daemon's existing diagnostic sites on the same minute window.
+// Commands and non-launchd instances still use their inherited stderr.
+#[cfg(target_os = "macos")]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        $crate::agentd::agent_logs::error(format_args!($($arg)*))
+    };
+}
+
+#[cfg(target_os = "macos")]
+mod agent_logs;
 pub mod claude_chats;
 #[cfg(unix)]
 mod claude_preview;
