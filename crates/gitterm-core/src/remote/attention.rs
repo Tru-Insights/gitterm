@@ -10,7 +10,11 @@
 //! `Watch::set_front` and `Watch::set_notify` report this desktop's focus and
 //! mute. `Watch::ack` acknowledges a notice after the platform accepted it.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{transport::Channel, Code, Request, Status};
@@ -54,10 +58,19 @@ impl Host {
             front: Front::default(),
         });
         let (ack, acknowledgements) = mpsc::unbounded_channel();
+        let (capability, capability_changes) = watch::channel(());
         let worker = executor
-            .spawn(self.run(tx, current, acknowledgements))
+            .spawn(self.run(tx, current, acknowledgements, capability_changes))
             .abort_handle();
-        (Watch { worker, view, ack }, rx)
+        (
+            Watch {
+                worker,
+                view,
+                ack,
+                capability,
+            },
+            rx,
+        )
     }
 
     async fn run(
@@ -65,39 +78,66 @@ impl Host {
         tx: mpsc::Sender<Update>,
         mut view: watch::Receiver<View>,
         mut acknowledgements: mpsc::UnboundedReceiver<String>,
+        mut capability: watch::Receiver<()>,
     ) {
         let mut cursor = None;
-        let mut previous_error = None;
         let minimum = Duration::from_secs(1);
         let mut retry = minimum;
-        let mut pending_ack = None;
+        let mut pending_acks = VecDeque::new();
+        let mut unavailable = None;
+        let mut retry_clean_end = true;
         loop {
-            let result = self
+            capability.borrow_and_update();
+            let end = self
                 .serve(
                     &mut cursor,
                     &tx,
                     &mut view,
-                    (&mut acknowledgements, &mut pending_ack),
-                    &mut previous_error,
+                    (&mut acknowledgements, &mut pending_acks),
+                    &mut unavailable,
                 )
                 .await;
-            let error = result.unwrap_err();
-            if previous_error.is_none() {
-                retry = minimum;
-            }
-            let terminal = stops_reconnecting(&error);
-            let detail = match error.code() {
-                Code::Unimplemented => "Update agent".into(),
-                _ => error.message().to_owned(),
+
+            let error = match end {
+                // Scope resets end a live stream without an error on earlier agents.
+                Ok(()) if retry_clean_end => {
+                    retry_clean_end = false;
+                    continue;
+                }
+                Ok(()) => Status::unavailable("Attention stream ended"),
+                Err(error)
+                    if error.code() == Code::Aborted && error.message() == "scope changed" =>
+                {
+                    continue;
+                }
+                Err(error) => error,
             };
-            if previous_error.as_ref() != Some(&detail) {
-                previous_error = Some(detail.clone());
+            retry_clean_end = true;
+            if error.code() == Code::Aborted && error.message() == "viewer replaced" {
+                return;
+            }
+            let missing = error.code() == Code::Unimplemented;
+            let detail = if missing {
+                "Update agent"
+            } else {
+                "Agent unavailable"
+            };
+            if unavailable != Some(detail) {
+                if unavailable.is_none() {
+                    retry = minimum;
+                }
+                unavailable = Some(detail);
                 if tx.send(Update::Unavailable(detail)).await.is_err() {
                     return;
                 }
             }
-            if terminal {
-                return;
+            if missing {
+                // The host feed or local handshake will wake us after an upgrade.
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    result = capability.changed() => if result.is_err() { return; },
+                }
+                continue;
             }
             tokio::select! {
                 _ = tx.closed() => return,
@@ -112,8 +152,8 @@ impl Host {
         cursor: &mut Option<pb::AttentionCursor>,
         tx: &mpsc::Sender<Update>,
         view: &mut watch::Receiver<View>,
-        (acks, pending_ack): (&mut mpsc::UnboundedReceiver<String>, &mut Option<String>),
-        previous_error: &mut Option<String>,
+        (acks, pending_acks): (&mut mpsc::UnboundedReceiver<String>, &mut VecDeque<String>),
+        unavailable: &mut Option<&'static str>,
     ) -> Result<(), Status> {
         let notify = view.borrow().notify;
         let request = self.request(pb::AttentionWatchRequest {
@@ -125,17 +165,14 @@ impl Host {
             .backend
             .stream_channel(None)
             .await
-            .map_err(unavailable)?;
+            .map_err(unavailable_status)?;
         let mut client = AttentionClient::new(channel);
         let mut stream = client.watch(request).await?.into_inner();
         let (live, ready) = oneshot::channel();
+        let (progress, mut events) = watch::channel(());
         let read = async {
             let mut live = Some(live);
-            loop {
-                let frame = stream
-                    .message()
-                    .await?
-                    .ok_or_else(|| Status::unavailable("Attention stream ended"))?;
+            while let Some(frame) = stream.message().await? {
                 let (Some(next), Some(event)) = (frame.cursor, frame.event) else {
                     return Err(Status::data_loss(
                         "Attention event is missing its cursor or payload",
@@ -146,40 +183,42 @@ impl Host {
                     .await
                     .map_err(|_| Status::cancelled("Attention client closed"))?;
                 *cursor = Some(next);
-                *previous_error = None;
                 if snapshot {
+                    *unavailable = None;
                     if let Some(live) = live.take() {
                         _ = live.send(());
                     }
                 }
+                progress.send_replace(());
             }
+            Ok(())
         };
         let controls = async {
-            ready
-                .await
-                .map_err(|_| Status::unavailable("Attention stream ended before its snapshot"))?;
-            let mut applied = View {
-                notify,
-                front: Front::default(),
-            };
-            let next = view.borrow_and_update().clone();
-            self.apply_view(&mut client, &mut applied, next).await?;
-            if let Some(id) = pending_ack.as_ref() {
-                self.acknowledge(&mut client, id.clone()).await?;
-                *pending_ack = None;
+            if ready.await.is_err() {
+                return;
             }
+            let mut applied = AppliedView {
+                notify,
+                front: None,
+                visit: None,
+            };
             loop {
-                tokio::select! {
-                    changed = view.changed() => {
-                        changed.map_err(|_| Status::cancelled("Attention client closed"))?;
-                        let next = view.borrow_and_update().clone();
-                        self.apply_view(&mut client, &mut applied, next).await?;
+                events.borrow_and_update();
+                let next = view.borrow_and_update().clone();
+                self.apply_view(&mut client, &mut applied, next).await;
+                for _ in 0..pending_acks.len() {
+                    let id = pending_acks.front().unwrap().clone();
+                    if self.acknowledge(&mut client, id).await.is_err() {
+                        break;
                     }
-                    ack = acks.recv() => {
-                        let id = ack.ok_or_else(|| Status::cancelled("Attention client closed"))?;
-                        *pending_ack = Some(id.clone());
-                        self.acknowledge(&mut client, id).await?;
-                        *pending_ack = None;
+                    pending_acks.pop_front();
+                }
+                tokio::select! {
+                    result = view.changed() => if result.is_err() { break; },
+                    result = events.changed() => if result.is_err() { break; },
+                    ack = acks.recv() => match ack {
+                        Some(id) => pending_acks.push_back(id),
+                        None => break,
                     }
                 }
             }
@@ -189,7 +228,7 @@ impl Host {
         tokio::select! {
             biased;
             result = read => result,
-            result = controls => result,
+            _ = controls => Err(Status::cancelled("Attention client closed")),
         }
     }
 
@@ -197,68 +236,64 @@ impl Host {
         let mut request = Request::new(body);
         self.backend
             .authorize_stage7(&mut request)
-            .map_err(unavailable)?;
+            .map_err(unavailable_status)?;
         Ok(request)
     }
 
     async fn apply_view(
         &self,
         client: &mut AttentionClient<Channel>,
-        applied: &mut View,
+        applied: &mut AppliedView,
         next: View,
-    ) -> Result<(), Status> {
-        if applied.notify != next.notify {
-            let mut request = self.request(pb::AttentionSetNotifyRequest {
+    ) {
+        if let Some(Ok(mut request)) = (applied.notify != next.notify).then(|| {
+            self.request(pb::AttentionSetNotifyRequest {
                 viewer_id: self.viewer_id.clone(),
                 enabled: next.notify,
                 request_id: request_id(),
-            })?;
-            request.set_timeout(Duration::from_secs(3));
-            client.set_notify(request).await?;
-            applied.notify = next.notify;
+            })
+        }) {
+            request.set_timeout(CONTROL_TIMEOUT);
+            if control(client.set_notify(request)).await {
+                applied.notify = next.notify;
+            }
         }
-        if applied.front != next.front {
-            let mut request = self.request(pb::AttentionSetFrontRequest {
+        if let Some(Ok(mut request)) = (applied.front.as_ref() != Some(&next.front)).then(|| {
+            self.request(pb::AttentionSetFrontRequest {
                 viewer_id: self.viewer_id.clone(),
                 request_id: request_id(),
                 workspace_uid: next.front.workspace_uid.clone(),
                 session_uid: next.front.session_uid.clone(),
                 task_id: next.front.task_id.clone(),
-            })?;
-            request.set_timeout(Duration::from_secs(3));
-            match client.set_front(request).await {
-                Ok(_) => {
-                    if let Some(id) = next
-                        .front
-                        .session_uid
-                        .as_ref()
-                        .filter(|_| applied.front.session_uid != next.front.session_uid)
-                    {
-                        let mut request = self.request(pb::AttentionVisitRequest {
-                            request_id: request_id(),
-                            session_uid: id.clone(),
-                        })?;
-                        request.set_timeout(Duration::from_secs(3));
-                        match client.visit(request).await {
-                            Err(error)
-                                if !matches!(
-                                    error.code(),
-                                    Code::Unimplemented | Code::PermissionDenied | Code::NotFound
-                                ) =>
-                            {
-                                return Err(error)
-                            }
-                            _ => (),
-                        }
-                    }
-                    applied.front = next.front;
+            })
+        }) {
+            request.set_timeout(CONTROL_TIMEOUT);
+            if control(client.set_front(request)).await {
+                if applied
+                    .front
+                    .as_ref()
+                    .and_then(|front| front.session_uid.as_ref())
+                    != next.front.session_uid.as_ref()
+                {
+                    applied.visit = next.front.session_uid.clone();
                 }
-                // A selected tab can close on the host before its catalog delta arrives.
-                Err(error) if matches!(error.code(), Code::PermissionDenied | Code::NotFound) => (),
-                Err(error) => return Err(error),
+                applied.front = Some(next.front);
+            } else {
+                applied.front = None;
+                applied.visit = None;
             }
         }
-        Ok(())
+        if let Some(Ok(mut request)) = applied.visit.as_ref().map(|id| {
+            self.request(pb::AttentionVisitRequest {
+                request_id: request_id(),
+                session_uid: id.clone(),
+            })
+        }) {
+            request.set_timeout(CONTROL_TIMEOUT);
+            if control(client.visit(request)).await {
+                applied.visit = None;
+            }
+        }
     }
 
     async fn acknowledge(
@@ -271,8 +306,12 @@ impl Host {
             viewer_id: self.viewer_id.clone(),
             notice_ids: vec![id],
         })?;
-        request.set_timeout(Duration::from_secs(3));
-        client.ack(request).await.map(|_| ())
+        request.set_timeout(CONTROL_TIMEOUT);
+        if control(client.ack(request)).await {
+            Ok(())
+        } else {
+            Err(Status::unavailable("Attention acknowledgement failed"))
+        }
     }
 }
 
@@ -293,19 +332,29 @@ struct View {
     front: Front,
 }
 
-fn unavailable(error: super::client::RemoteAgentClientError) -> Status {
-    Status::unavailable(error.to_string())
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn control<T>(rpc: impl Future<Output = Result<T, Status>>) -> bool {
+    tokio::time::timeout(CONTROL_TIMEOUT, rpc)
+        .await
+        .is_ok_and(|result| result.is_ok())
 }
 
-fn stops_reconnecting(error: &Status) -> bool {
-    matches!(error.code(), Code::Unimplemented | Code::InvalidArgument)
-        || (error.code() == Code::Aborted && error.message() == "viewer replaced")
+struct AppliedView {
+    notify: bool,
+    front: Option<Front>,
+    visit: Option<String>,
+}
+
+fn unavailable_status(error: super::client::RemoteAgentClientError) -> Status {
+    Status::unavailable(error.to_string())
 }
 
 pub struct Watch {
     worker: tokio::task::AbortHandle,
     view: watch::Sender<View>,
     ack: mpsc::UnboundedSender<String>,
+    capability: watch::Sender<()>,
 }
 
 impl Watch {
@@ -329,6 +378,16 @@ impl Watch {
         });
     }
 
+    /// Retry unapplied controls after a catalog change.
+    pub fn catalog_changed(&self) {
+        self.view.send_modify(|_| {});
+    }
+
+    /// Wake a subscription suspended by a missing Watch capability.
+    pub fn host_changed(&self) {
+        self.capability.send_replace(());
+    }
+
     pub fn ack(&self, notice_id: String) {
         _ = self.ack.send(notice_id);
     }
@@ -342,50 +401,137 @@ impl Drop for Watch {
 
 pub enum Update {
     Event(Event),
-    Unavailable(String),
+    Unavailable(&'static str),
 }
 
+/// Attention owns running, reason, pending and waiting age. A removed row
+/// means Attention no longer reports it. Use the owning host's catalog (and
+/// its closed-tab metadata) to tell a closed tab from one with no row yet.
 #[derive(Default)]
-pub struct Rows(HashMap<String, pb::SessionAttention>);
+pub struct Rows(HashMap<String, Row>);
+
+struct Row {
+    data: pb::SessionAttention,
+    received: Instant,
+}
+
+pub struct RowChange {
+    pub session_uid: String,
+    pub previous: Option<pb::SessionAttention>,
+}
 
 impl Rows {
-    pub fn apply(&mut self, event: Event) -> Vec<String> {
+    pub fn apply(&mut self, event: Event) -> Vec<RowChange> {
+        let received = Instant::now();
         match event {
             Event::Snapshot(snapshot) => {
-                let previous = std::mem::take(&mut self.0);
-                self.0.extend(
-                    snapshot
-                        .sessions
-                        .into_iter()
-                        .map(|row| (row.session_uid.clone(), row)),
-                );
-                previous
-                    .keys()
-                    .filter(|id| !self.0.contains_key(*id))
-                    .chain(
-                        self.0
-                            .iter()
-                            .filter_map(|(id, row)| (previous.get(id) != Some(row)).then_some(id)),
-                    )
-                    .cloned()
-                    .collect()
+                let mut previous = std::mem::take(&mut self.0);
+                let mut changes = Vec::new();
+                for data in snapshot.sessions {
+                    let id = data.session_uid.clone();
+                    let old = previous.remove(&id);
+                    let (row, change) = Self::replace(old, data, received);
+                    self.0.insert(id, row);
+                    changes.extend(change);
+                }
+                changes.extend(previous.into_iter().map(|(session_uid, row)| RowChange {
+                    session_uid,
+                    previous: Some(row.data),
+                }));
+                changes
             }
-            Event::Session(row) if self.0.get(&row.session_uid) != Some(&row) => {
-                let id = row.session_uid.clone();
-                self.0.insert(id.clone(), row);
-                vec![id]
+            Event::Session(data) => {
+                use std::collections::hash_map::Entry;
+                match self.0.entry(data.session_uid.clone()) {
+                    Entry::Occupied(mut entry) if Self::same(&entry.get().data, &data) => {
+                        if entry.get().data.age_ms == 0 && data.age_ms != 0 {
+                            entry.insert(Row { data, received });
+                        }
+                        Vec::new()
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let session_uid = entry.key().clone();
+                        let previous = entry.insert(Row { data, received });
+                        vec![RowChange {
+                            session_uid,
+                            previous: Some(previous.data),
+                        }]
+                    }
+                    Entry::Vacant(entry) => {
+                        let session_uid = entry.key().clone();
+                        entry.insert(Row { data, received });
+                        vec![RowChange {
+                            session_uid,
+                            previous: None,
+                        }]
+                    }
+                }
             }
-            Event::RemovedSessionUid(id) if self.0.remove(&id).is_some() => vec![id],
+            Event::RemovedSessionUid(session_uid) => self
+                .0
+                .remove(&session_uid)
+                .map(|row| RowChange {
+                    session_uid,
+                    previous: Some(row.data),
+                })
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         }
     }
 
+    fn replace(
+        old: Option<Row>,
+        data: pb::SessionAttention,
+        received: Instant,
+    ) -> (Row, Option<RowChange>) {
+        match old {
+            Some(old) if Self::same(&old.data, &data) => {
+                if old.age() >= Duration::from_millis(data.age_ms) {
+                    (old, None)
+                } else {
+                    (Row { data, received }, None)
+                }
+            }
+            old => {
+                let change = RowChange {
+                    session_uid: data.session_uid.clone(),
+                    previous: old.map(|row| row.data),
+                };
+                (Row { data, received }, Some(change))
+            }
+        }
+    }
+
+    fn same(left: &pb::SessionAttention, right: &pb::SessionAttention) -> bool {
+        left.since == right.since
+            && left.session_uid == right.session_uid
+            && left.workspace_uid == right.workspace_uid
+            && left.reason == right.reason
+            && left.delegation_kind == right.delegation_kind
+            && left.pending == right.pending
+            && left.running == right.running
+    }
+
     pub fn get(&self, session_uid: &str) -> Option<&pb::SessionAttention> {
-        self.0.get(session_uid)
+        Some(&self.0.get(session_uid)?.data)
+    }
+
+    pub fn waiting(&self, session_uid: &str) -> Duration {
+        self.0.get(session_uid).map_or(Duration::ZERO, Row::age)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &pb::SessionAttention> {
-        self.0.values()
+        self.0.values().map(|row| &row.data)
+    }
+}
+
+impl Row {
+    fn age(&self) -> Duration {
+        if self.data.since == 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(self.data.age_ms).saturating_add(self.received.elapsed())
     }
 }
 
@@ -396,11 +542,17 @@ mod tests {
     #[test]
     fn attention_rows_report_only_the_sessions_that_changed() {
         let mut rows = Rows::default();
+        let ids = |changes: Vec<RowChange>| {
+            changes
+                .into_iter()
+                .map(|change| change.session_uid)
+                .collect::<Vec<_>>()
+        };
         let row = pb::SessionAttention {
             session_uid: "one".into(),
             ..Default::default()
         };
-        assert_eq!(rows.apply(Event::Session(row.clone())), ["one"]);
+        assert_eq!(ids(rows.apply(Event::Session(row.clone()))), ["one"]);
         assert!(rows.apply(Event::Session(row.clone())).is_empty());
         let other = pb::SessionAttention {
             session_uid: "two".into(),
@@ -411,21 +563,17 @@ mod tests {
             sessions: vec![row.clone(), other],
             reset: true,
         });
-        assert_eq!(rows.apply(snapshot), ["two"]);
+        assert_eq!(ids(rows.apply(snapshot)), ["two"]);
         assert_eq!(rows.get("one"), Some(&row));
         assert_eq!(rows.iter().count(), 2);
-        assert_eq!(rows.apply(Event::RemovedSessionUid("one".into())), ["one"]);
+        assert_eq!(
+            ids(rows.apply(Event::RemovedSessionUid("one".into()))),
+            ["one"]
+        );
         assert!(rows.get("one").is_none());
         assert_eq!(
-            rows.apply(Event::Snapshot(pb::AttentionSnapshot::default())),
+            ids(rows.apply(Event::Snapshot(pb::AttentionSnapshot::default()))),
             ["two"]
         );
-    }
-
-    #[test]
-    fn attention_viewer_replacement_stops_reconnects() {
-        assert!(stops_reconnecting(&Status::aborted("viewer replaced")));
-        assert!(!stops_reconnecting(&Status::aborted("scope changed")));
-        assert!(!stops_reconnecting(&Status::unavailable("agent down")));
     }
 }

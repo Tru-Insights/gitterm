@@ -2683,6 +2683,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit",
  "gpui-pre",
+ "gpui-pre-apple",
  "image",
  "libc",
  "objc2 0.6.5",
@@ -2699,6 +2700,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "toml 0.8.23",
+ "tonic",
  "uuid",
 ]
 

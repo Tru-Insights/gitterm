@@ -997,6 +997,9 @@ impl Shell {
                                                 .remove(&id)
                                                 .is_some();
                                             if changed || recovered {
+                                                s.owner
+                                                    .read(cx)
+                                                    .notification_catalog_changed(Some(id.clone()));
                                                 s.remote
                                                     .mirrors
                                                     .pending_migration

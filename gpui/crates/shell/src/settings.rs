@@ -409,20 +409,20 @@ impl gpui::Render for NotificationSettings {
             .as_ref()
             .is_some_and(|state| state.enabled);
         let hint = owner.notification_permission_hint();
-        let online = owner.notification_settings_online();
+        let unavailable = owner.notification_agent_unavailable();
         let palette = crate::theme::Palette::current(cx);
         div().size_full().p(px(20.)).flex().flex_col().gap(px(12.))
             .bg(gpui::rgb(palette.base)).text_color(gpui::rgb(palette.text))
             .child(div().flex().items_center().justify_between()
                 .child("Needs-you notifications")
                 .child(Button::new("needs-you").outline().label(if enabled { "Turn off" } else { "Turn on" })
-                    .disabled(self.save.is_some() || !online)
+                    .disabled(self.save.is_some())
                     .on_click(cx.listener(|settings, _, _, cx| settings.toggle(cx)))))
             .when_some(hint, |view, (message, denied)| view.child(message).when(denied, |view| {
                 view.child(Button::new("notification-system-settings").outline().label("Open System Settings")
                     .on_click(|_, _, cx| cx.open_url("x-apple.systempreferences:com.apple.Notifications-Settings.extension")))
             }))
-            .when(!online, |view| view.child("This Mac’s agent is unavailable"))
+            .when(unavailable, |view| view.child("This Mac’s agent is unavailable"))
             .when_some(self.error.clone(), |view, error| view.child(error))
     }
 }

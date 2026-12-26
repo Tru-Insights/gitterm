@@ -702,7 +702,7 @@ async fn attention_authorization_table() {
                             pb::AttentionSetFrontRequest {
                                 request_id: format!("{name}-unscoped"),
                                 viewer_id: name.into(),
-                                task_id: Some("unknown-task".into()),
+                                session_uid: Some("foreign".into()),
                                 ..Default::default()
                             },
                             device
@@ -1332,14 +1332,20 @@ async fn scope_reset_keeps_notices_raised_after_reset_and_preserves_notifier_tim
 
     app.hub.reset_scope(Some(&old), Some(&new), app.at(6));
     let mut old_end = viewer.ended;
-    assert!(matches!(old_end.try_recv(), Ok(WatchEnd::Detached)));
+    assert!(matches!(old_end.try_recv(), Ok(WatchEnd::ScopeChanged)));
     app.row("scope-gap", Some(INPUT_REQUIRED), 7);
     let mut resumed = app.watch(VIEWER, true, cursor, 8);
-    assert!(snapshot(&resumed.initial[0]).reset);
+    let resumed_rows = snapshot(&resumed.initial[0]);
+    assert!(resumed_rows.reset);
+    assert!(resumed_rows
+        .sessions
+        .iter()
+        .any(|row| row.session_uid == SESSION && row.age_ms == 3_000));
     assert_eq!(resumed.initial.len(), 2);
     assert!(
         matches!(resumed.initial[1].event, Some(Event::Notice(ref notice))
-        if matches!(notice.target.as_ref().and_then(|target| target.target.as_ref()), Some(Target::SessionUid(uid)) if uid == "scope-gap"))
+        if notice.replayed &&
+            matches!(notice.target.as_ref().and_then(|target| target.target.as_ref()), Some(Target::SessionUid(uid)) if uid == "scope-gap"))
     );
     app.row("fresh", Some(INPUT_REQUIRED), 8);
     assert_eq!(notices(&mut resumed).len(), 1);
@@ -1366,13 +1372,96 @@ async fn chat_attention_row_is_removed_when_its_tab_leaves_catalog() {
         matches!(viewer.events.try_recv().unwrap().event, Some(Event::RemovedSessionUid(uid)) if uid == SESSION)
     );
     assert!(app.hub.test_session(SESSION).is_none());
-    assert!(!app.hub.state.lock().unwrap().chats.contains_key(SESSION));
     app.chat_event(input_request("fixture-late-event"));
     assert!(app.hub.test_session(SESSION).is_none());
     app.hub
         .reconcile_catalog_chats(&new, &old, &HashSet::from([WS]), app.at(2));
-    app.chat_event(input_request("fixture-return"));
     assert!(app.hub.test_session(SESSION).is_some());
+    assert!(matches!(
+        viewer.events.try_recv().unwrap().event,
+        Some(Event::Session(row)) if row.pending == 2
+    ));
+    app.hub.close_chat(SESSION);
+    assert!(!app.hub.state.lock().unwrap().chats.contains_key(SESSION));
+}
+
+#[tokio::test]
+async fn unmapped_task_keeps_session_front_and_refused_focus_clears_it() {
+    let app = Desktop::new().await;
+    let _viewer = app.watch(VIEWER, true, None, 0);
+    let focus = Front {
+        workspace: Some(WS.into()),
+        session: Some(SESSION.into()),
+        task: Some("missing-task".into()),
+    };
+    assert!(app
+        .hub
+        .set_front(key(VIEWER), "focus".into(), focus.clone())
+        .unwrap()
+        .is_none());
+    {
+        let state = app.hub.state.lock().unwrap();
+        let front = &state.viewers[&key(VIEWER)].front;
+        assert_eq!(front.session, focus.session);
+        assert_eq!(front.task, None);
+    }
+    let refused = app.hub.set_front(
+        key(VIEWER),
+        "refused".into(),
+        Front {
+            workspace: Some("outside-catalog".into()),
+            ..focus
+        },
+    );
+    assert_eq!(refused.err().unwrap().code(), Code::PermissionDenied);
+    assert_eq!(
+        app.hub.state.lock().unwrap().viewers[&key(VIEWER)].front,
+        Front::default()
+    );
+}
+
+#[tokio::test]
+async fn a_tab_moved_in_two_catalog_revisions_keeps_pending_input() {
+    let app = Desktop::new().await;
+    app.chat_event(input_request("move-pending"));
+    let mut viewer = app.watch(VIEWER, false, None, 0);
+    let old = app.hub.catalog().unwrap();
+    let mut removed = (*old).clone();
+    let tabs = std::mem::replace(
+        &mut removed.document.get_mut("workspaces").unwrap()[0]["tabs"],
+        json!([]),
+    );
+    const DESTINATION: &str = "fixture-attention-destination";
+    // An already admitted destination is typical, as the two saves can be
+    // seen separately even when both workspaces existed before the move.
+    removed
+        .document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"workspace_uid": DESTINATION, "tabs":[]}));
+    removed.index_workspace_rows();
+    let mut moved = removed.clone();
+    moved
+        .document
+        .get_mut("workspaces")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["tabs"] = tabs;
+    app.hub
+        .reconcile_catalog_chats(&old, &removed, &HashSet::from([WS]), app.at(1));
+    assert!(
+        matches!(viewer.events.try_recv().unwrap().event, Some(Event::RemovedSessionUid(uid)) if uid == SESSION)
+    );
+    app.hub
+        .reconcile_catalog_chats(&removed, &moved, &HashSet::from([DESTINATION]), app.at(2));
+    let row = app.hub.state.lock().unwrap().rows[&TargetId::Session(SESSION.into())].clone();
+    assert_eq!(row.pending, 1);
+    assert_eq!(row.reason, Some(AttentionReason::HumanInputRequired));
+    assert_eq!(row.workspace, DESTINATION);
 }
 
 #[tokio::test]

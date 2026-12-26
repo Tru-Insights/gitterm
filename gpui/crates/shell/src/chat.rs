@@ -1383,12 +1383,43 @@ impl ChatPane {
         self.view
             .update(cx, |view, cx| view.note_warning(notice, cx));
     }
-    pub(crate) fn is_working(&self) -> bool {
-        #[cfg(test)]
-        if !*self.acp_visible.borrow()
-            && let Some(busy) = self.notification_attention.acp_busy()
-        {
-            return busy;
+    #[cfg(test)]
+    pub(crate) fn fixture_hosted_acp(
+        &mut self,
+        workspace: crate::WorkspaceId,
+        id: crate::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        use gitterm_core::chat::types::{AcpAgent, AgentBackendConfig};
+
+        self.controller.live = true;
+        self.controller
+            .target
+            .session_uid
+            .clone_from(&self.saved.uid);
+        self.controller.config = AgentBackendConfig::Acp {
+            agent: AcpAgent::OpenCode,
+            model: "fixture".into(),
+            mode: None,
+            effort: None,
+        };
+        self.bind_tab_context(workspace, id, cx);
+    }
+
+    pub(crate) fn is_working(&self, cx: &gpui::App) -> bool {
+        if self.is_live_acp() && !*self.acp_visible.borrow() {
+            let owner = cx
+                .try_global::<crate::work_sidebar::IcedWorkSource>()
+                .and_then(|source| source.owner.upgrade());
+            return self
+                .tab_context
+                .zip(owner)
+                .is_some_and(|((workspace, _), owner)| {
+                    owner.read(cx).notification_session_running(
+                        workspace,
+                        &self.controller.target.session_uid,
+                    )
+                });
         }
         matches!(
             self.controller.adapter.state().state,
@@ -1396,7 +1427,7 @@ impl ChatPane {
         )
     }
     pub(crate) fn close_is_working(&self, cx: &gpui::App) -> bool {
-        if self.is_working() {
+        if self.is_working(cx) {
             return true;
         }
         if self.remote.as_ref().is_some_and(|r| !r.agent_local) {
@@ -1422,12 +1453,12 @@ impl ChatPane {
     pub(crate) fn chat_session_id(&self) -> Option<String> {
         self.saved.session_id.clone()
     }
-    pub(crate) fn roster_activity(&self) -> RosterActivity {
+    pub(crate) fn roster_activity(&self, cx: &gpui::App) -> RosterActivity {
         RosterActivity {
             uid: self.saved.uid.clone(),
             session_id: self.saved.session_id.clone(),
             cwd: self.saved.cwd.clone(),
-            working: self.is_working(),
+            working: self.is_working(cx),
         }
     }
     pub(crate) fn roster_identity(&self) -> (&str, &str, Option<&str>) {

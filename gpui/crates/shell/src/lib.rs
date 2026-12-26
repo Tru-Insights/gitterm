@@ -614,7 +614,8 @@ impl Shell {
         subscriptions.push(cx.subscribe_in(
             &owner,
             window,
-            |shell, _, event: &owner::CatalogPublished, window, cx| {
+            |shell, owner, event: &owner::CatalogPublished, window, cx| {
+                owner.read(cx).notification_catalog_changed(None);
                 for (id, name) in &event.renamed {
                     if let Some(state) = shell
                         .workspaces
@@ -1542,7 +1543,8 @@ impl Shell {
             return;
         };
         let previous = session.has_capability(CAPABILITY);
-        let handshake = runtime.spawn(async move { session.handshake().await });
+        let handshaking = session.clone();
+        let handshake = runtime.spawn(async move { handshaking.handshake().await });
         cx.spawn(async move |shell, cx| {
             if let Ok(Ok(handshake)) = handshake.await {
                 let capable = handshake
@@ -1551,6 +1553,14 @@ impl Shell {
                     .any(|capability| capability == CAPABILITY);
                 _ = shell.update(cx, |shell, cx| {
                     if shell.owner.update(cx, |owner, cx| {
+                        if handshake.capabilities.iter().any(|cap| cap == "hosts_v1") {
+                            owner.watch_notification_hosts(session, cx);
+                        }
+                        owner.notification_agent_version(
+                            None,
+                            handshake.agent_version,
+                            handshake.capabilities,
+                        );
                         owner.set_repo_capability(capable, previous, cx)
                     }) {
                         shell.sync_git_visibility(false, cx);
@@ -7465,7 +7475,7 @@ impl Shell {
                 let streaming = self.workspaces.iter().flat_map(|w| &w.sessions)
                     .filter(|s| self.session_task(s.id, cx).as_deref() == Some(&task.task_id))
                     .any(|s| self.workspaces.iter().find_map(|w| w.panes.get(&session_pane_id(s.id))).is_some_and(|p| {
-                        matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working())
+                        matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working(cx))
                     }));
                 task_switcher::TaskRow::from_task(task, task_switcher::state_copy(task, &open, streaming))
             }).collect(),
@@ -7661,15 +7671,17 @@ impl Shell {
         let needs = |task: &gitterm_core::tasks::TaskRecord| {
             task.attention.reason.is_some() || task.attention.unread
         };
+        let attention = self.attention_snapshot(cx);
         let found = gitterm_core::workspace::next_attention(
             &self.visible_workspace_indices(cx),
             active,
             tab,
             |w| self.workspaces[w].sessions.len(),
             |w, t| {
-                self.session_attention(&self.workspaces[w], self.workspaces[w].sessions[t].id, cx)
-                    .kind
-                    .is_some()
+                attention
+                    .sessions
+                    .get(&self.workspaces[w].sessions[t].id)
+                    .is_some_and(|facts| facts.kind.is_some())
             },
         );
         if self.usage_open {
@@ -7816,7 +7828,7 @@ impl Shell {
             return WorkerTab::Closed;
         };
         let streaming = self.workspaces.iter().find_map(|w| w.panes.get(&session_pane_id(open.id))).is_some_and(|p| {
-            matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working())
+            matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working(cx))
         });
         if streaming {
             WorkerTab::Working
@@ -8243,9 +8255,9 @@ impl Shell {
                         }
                     },
                 );
-                let mut seen = view.read(cx).roster_activity();
+                let mut seen = view.read(cx).roster_activity(cx);
                 let activity = cx.observe(&view, move |shell, view, cx| {
-                    let next = view.read(cx).roster_activity();
+                    let next = view.read(cx).roster_activity(cx);
                     if next != seen {
                         seen = next;
                         shell.sync_rosters(cx);

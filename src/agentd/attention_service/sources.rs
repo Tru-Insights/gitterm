@@ -126,9 +126,7 @@ impl AttentionHub {
         let now = Time::now();
         state.expire(now);
         let front = parent_is_front(&state, session);
-        if state.removed_catalog_chats.contains(session) {
-            return;
-        }
+        let between_workspaces = state.removed_catalog_chats.contains(session);
         let existing = state.chats.get(session);
         let update_workspace = existing.is_none()
             || existing.is_some_and(|chat| chat.workspace != workspace)
@@ -177,6 +175,9 @@ impl AttentionHub {
                 now,
             );
         }
+        if between_workspaces {
+            return;
+        }
         let row = chat.project();
         if self.set_row(
             &mut state,
@@ -216,33 +217,38 @@ impl AttentionHub {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        for session in added.keys() {
-            state.removed_catalog_chats.remove(*session);
-        }
         let mut observed = false;
         for (workspace, session) in removed {
-            let Some(chat) = state
+            if state
                 .chats
-                .get_mut(session)
-                .filter(|chat| chat.workspace == workspace)
-            else {
+                .get(session)
+                .is_none_or(|chat| chat.workspace != workspace)
+            {
                 continue;
-            };
-            let replacement = if let Some(next) = added.get(session) {
-                chat.workspace = (*next).into();
-                Some(chat.project())
-            } else {
-                state.chats.remove(session);
-                state.removed_catalog_chats.insert(session.into());
-                None
-            };
-            // The old workspace can still be admitted after its tab was removed.
-            observed |= self.set_row(
-                &mut state,
-                TargetId::Session(session.into()),
-                replacement,
-                now,
-            );
+            }
+            // Catalog saves may remove a tab before adding it to its new workspace.
+            // Keep the runtime facts until close, but publish only admitted tabs.
+            state.removed_catalog_chats.insert(session.into());
+            if !added.contains_key(session) {
+                observed |= self.set_row(&mut state, TargetId::Session(session.into()), None, now);
+            }
+        }
+        for (session, workspace) in added {
+            if let Some(chat) = state
+                .removed_catalog_chats
+                .remove(session)
+                .then(|| state.chats.get_mut(session))
+                .flatten()
+            {
+                chat.workspace = workspace.into();
+                let row = chat.project();
+                observed |= self.set_row(
+                    &mut state,
+                    TargetId::Session(session.into()),
+                    Some(row),
+                    now,
+                );
+            }
         }
         if observed {
             self.observe(&mut state, now);
@@ -443,7 +449,7 @@ impl AttentionHub {
             }
             status.clone_from(&row.status);
             let session = &row.parent.session_uid;
-            if baseline {
+            if baseline || state.removed_catalog_chats.contains(session) {
                 continue;
             }
             let reason = match row.status {

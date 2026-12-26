@@ -88,6 +88,7 @@ impl Chrome {
     /// worker snapshots, pane attention/title/running state, usage and pulse.
     pub(super) fn invalidate(&self, cx: &mut App) {
         self.invalidate_task_rail(cx);
+        self.attention.borrow_mut().take();
         self.invalidate_pulse(cx);
     }
     /// Only these three views read the attention phase. Navigation shares the
@@ -114,7 +115,6 @@ impl Chrome {
         }
     }
     pub(super) fn invalidate_pulse(&self, cx: &mut App) {
-        self.attention.borrow_mut().take();
         self.bar_input.borrow_mut().take();
         for view in [&self.spine, &self.strip, &self.bar] {
             view.update(cx, |_, cx| cx.notify());

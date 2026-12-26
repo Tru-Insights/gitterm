@@ -654,7 +654,7 @@ impl Shell {
             .panes
             .values()
             .any(|pane| match &pane.read(cx).content {
-                crate::pane::PaneContent::PreviewChat(view) => view.read(cx).is_working(),
+                crate::pane::PaneContent::PreviewChat(view) => view.read(cx).is_working(cx),
                 _ => false,
             });
         let owner = self.owner.read(cx);

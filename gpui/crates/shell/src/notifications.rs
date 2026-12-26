@@ -1,15 +1,16 @@
 //! Client-lifetime Attention watches and desktop notice presentation.
+//!
+//! `Notifications::rows` exposes the last Attention rows (running, reason,
+//! pending and waiting age), including during reconnect. Subscribe to
+//! `HostAttentionChanged` for per-host changes and removals. A missing row
+//! alone does not mean a chat closed. The owning catalog supplies open tab
+//! identities and closed-tab metadata, including for a hidden remote workspace.
 #[cfg(test)]
 #[path = "notifications/fixtures_tests.rs"]
 mod fixtures;
 mod presenter;
 #[cfg(test)]
 pub(crate) use fixtures::ChatAttention;
-
-#[cfg(test)]
-pub(crate) fn start(cx: &mut Context<WorkspaceOwner>) -> gpui::Task<()> {
-    cx.spawn(async |_, _| std::future::pending().await)
-}
 
 use crate::{
     Shell, WorkspaceDock, data::SessionId, owner::WorkspaceOwner, workspace_bar::AttentionKind,
@@ -27,7 +28,7 @@ use gpui::{App, Context};
 use presenter::{Authorization, Presenter};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub(crate) struct AttentionPulse;
@@ -51,6 +52,15 @@ struct Tab {
 }
 
 type HostId = Option<String>;
+
+#[cfg_attr(not(test), allow(dead_code))] // Consumed by the host mirror cutover.
+pub(crate) struct HostAttentionChanged {
+    pub(crate) host: Option<String>,
+    pub(crate) changed: Vec<String>,
+    pub(crate) removed: Vec<String>,
+}
+impl gpui::EventEmitter<HostAttentionChanged> for WorkspaceOwner {}
+
 const NOTICE_HISTORY: Duration = Duration::from_secs(600);
 
 struct Host {
@@ -59,10 +69,12 @@ struct Host {
     rows: Rows,
     tabs: HashMap<String, Tab>,
     pulsing: HashSet<String>,
-    unavailable: Option<String>,
+    unavailable: Option<&'static str>,
     active: bool,
+    front: attention::Front,
+    version: Option<(String, Vec<String>)>,
     posting: HashSet<String>,
-    presented: HashSet<String>,
+    handled: HashSet<String>,
     discarded: HashSet<String>,
     presentation_order: VecDeque<(Instant, String)>,
 }
@@ -71,6 +83,7 @@ impl Host {
     fn replace_tabs(&mut self, tabs: HashMap<String, Tab>) {
         if self.tabs != tabs {
             self.tabs = tabs;
+            self.watch.catalog_changed();
             self.pulsing = self
                 .tabs
                 .keys()
@@ -80,41 +93,53 @@ impl Host {
         }
     }
 
-    fn apply(&mut self, event: Event) -> AttentionChanged {
-        let previous = match &event {
-            Event::Session(row) => self.rows.get(&row.session_uid).cloned(),
-            Event::RemovedSessionUid(uid) => self.rows.get(uid).cloned(),
-            _ => None,
-        };
-        let snapshot = matches!(event, Event::Snapshot(_));
-        let mut changed = AttentionChanged::default();
-        for uid in self.rows.apply(event) {
-            let Some(tab) = self.tabs.get(&uid) else {
-                continue;
-            };
+    fn apply(&mut self, event: Event) -> (AttentionChanged, Vec<String>, Vec<String>) {
+        let mut chrome = AttentionChanged::default();
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        for change in self.rows.apply(event) {
+            let uid = change.session_uid;
             let next = self.rows.get(&uid);
-            if needs_input(next) {
-                self.pulsing.insert(uid);
-            } else {
-                self.pulsing.remove(&uid);
+            if let Some(tab) = self.tabs.get(&uid) {
+                if needs_input(next) {
+                    self.pulsing.insert(uid.clone());
+                } else {
+                    self.pulsing.remove(&uid);
+                }
+                let previous = change.previous.as_ref();
+                let before = previous.map(SessionAttention::from_row).unwrap_or_default();
+                let after = next.map(SessionAttention::from_row).unwrap_or_default();
+                chrome.spine |= before.reason != after.reason
+                    || before.running != after.running
+                    || previous.map_or(0, |row| row.since) != next.map_or(0, |row| row.since);
+                chrome.bar |= tab.bar && before.kind != after.kind;
+                chrome.strip |= tab.strip
+                    && (before.kind != after.kind
+                        || before.pending != after.pending
+                        || before.running != after.running);
             }
-            let before = previous
-                .as_ref()
-                .map(SessionAttention::from_row)
-                .unwrap_or_default();
-            let after = next.map(SessionAttention::from_row).unwrap_or_default();
-            changed.spine |= snapshot
-                || before.reason != after.reason
-                || before.running != after.running
-                || previous.as_ref().map_or(0, |row| row.since) != next.map_or(0, |row| row.since);
-            changed.bar |= tab.bar && (snapshot || before.kind != after.kind);
-            changed.strip |= tab.strip
-                && (snapshot
-                    || before.kind != after.kind
-                    || before.pending != after.pending
-                    || before.running != after.running);
+            if next.is_some() {
+                changed.push(uid);
+            } else {
+                removed.push(uid);
+            }
         }
-        changed
+        (chrome, changed, removed)
+    }
+
+    fn replay_targets_front(&self, notice: &pb::AttentionNotice) -> bool {
+        use pb::attention_target::Target;
+        notice.replayed
+            && match notice
+                .target
+                .as_ref()
+                .and_then(|target| target.target.as_ref())
+            {
+                Some(Target::SessionUid(uid)) => self.front.session_uid.as_ref() == Some(uid),
+                Some(Target::TaskId(id)) => self.front.task_id.as_ref() == Some(id),
+                Some(Target::WorkspaceUid(uid)) => self.front.workspace_uid.as_ref() == Some(uid),
+                None => false,
+            }
     }
 
     fn forget_expired_notices(&mut self, now: Instant) {
@@ -124,7 +149,7 @@ impl Host {
             .is_some_and(|(expires, _)| *expires <= now)
         {
             let (_, id) = self.presentation_order.pop_front().unwrap();
-            self.presented.remove(&id);
+            self.handled.remove(&id);
             self.discarded.remove(&id);
         }
     }
@@ -138,6 +163,7 @@ pub(crate) struct Notifications {
     pub(crate) enabled: bool,
     initialized: bool,
     settings_watch: Option<gpui::Task<()>>,
+    health_watch: Option<gpui::Task<()>>,
     presenter: Presenter,
     auth_revision: u64,
     authorization_in_progress: bool,
@@ -155,6 +181,7 @@ impl Notifications {
             enabled: false,
             initialized: false,
             settings_watch: None,
+            health_watch: None,
             presenter: Presenter::new(presenter::system_center()),
             auth_revision: 0,
             authorization_in_progress: false,
@@ -172,13 +199,6 @@ impl Notifications {
         let host = remote.map(str::to_owned);
         Some(&self.hosts.get(&host)?.rows)
     }
-}
-
-fn millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -227,11 +247,7 @@ impl SessionAttention {
             pending: row.pending as usize,
             running: row.running,
             reason,
-            waiting: if row.since == 0 {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(millis().saturating_sub(row.since))
-            },
+            waiting: Duration::ZERO,
         }
     }
 }
@@ -249,6 +265,66 @@ fn workspace_host(
     }
 }
 
+fn tab_focus(
+    owner: &WorkspaceOwner,
+    state: &WorkspaceDock,
+    id: SessionId,
+    cx: &App,
+) -> (Option<String>, Option<String>) {
+    let tab = owner.iced_tab(state.workspace.id, id);
+    let pane = state
+        .panes
+        .get(&crate::session_pane_id(id))
+        .map(|pane| pane.read(cx));
+    let target = pane.and_then(|pane| pane.session_target(cx));
+    let is_chat = tab.is_some_and(|tab| tab.tab_kind.as_deref() == Some("agent"))
+        || pane
+            .is_some_and(|pane| matches!(pane.content, crate::pane::PaneContent::PreviewChat(_)));
+    // Worker terminal rows use the durable task session ID. Chats are
+    // registered under the catalog session UID even when they belong to a task.
+    let worker = (!is_chat)
+        .then(|| {
+            tab.and_then(|tab| tab.task_session_id.as_ref())
+                .or_else(|| {
+                    target
+                        .as_ref()
+                        .and_then(|target| target.task_session_id.as_ref())
+                })
+        })
+        .flatten();
+    let uid = worker
+        .or_else(|| tab.and_then(|tab| tab.session_uid.as_ref()))
+        .or_else(|| target.as_ref().map(|target| &target.session_uid))
+        .cloned();
+    let task = tab
+        .and_then(|tab| tab.task_id.clone())
+        .or_else(|| target.and_then(|target| target.task_id));
+    (uid, task)
+}
+
+fn priority(kind: AttentionKind) -> u8 {
+    match kind {
+        AttentionKind::NeedsYou => 0,
+        AttentionKind::Failed => 1,
+        AttentionKind::Review => 2,
+    }
+}
+
+fn strongest(left: Option<AttentionKind>, right: Option<AttentionKind>) -> Option<AttentionKind> {
+    left.into_iter()
+        .chain(right)
+        .min_by_key(|kind| priority(*kind))
+}
+
+fn index_tasks(
+    tasks: &[gitterm_core::tasks::TaskRecord],
+) -> HashMap<&str, &gitterm_core::tasks::TaskAttention> {
+    tasks
+        .iter()
+        .map(|task| (task.task_id.as_str(), &task.attention))
+        .collect()
+}
+
 impl Shell {
     pub(crate) fn projected_session_attention(
         &self,
@@ -259,9 +335,8 @@ impl Shell {
     ) -> SessionAttention {
         #[cfg(test)]
         if crate::typing_redraw_tests::LEGACY_PROJECTION.get() {
-            return self.session_attention(state, id, cx);
+            return self.fixture_session_attention(state, id, cx);
         }
-        #[cfg(not(test))]
         let _ = (state, cx);
         snapshot.sessions.get(&id).cloned().unwrap_or_default()
     }
@@ -281,15 +356,89 @@ impl Shell {
         {
             return self.fixture_attention_snapshot(cx);
         }
+        #[cfg(test)]
+        crate::typing_redraw_tests::DELEGATION_SCANS
+            .set(crate::typing_redraw_tests::DELEGATION_SCANS.get() + 1);
         let owner = self.owner.read(cx);
+        let store = crate::task_panel::host(cx)
+            .filter(|host| !host.services().is_preview())
+            .and_then(|host| host.store().as_ref());
+        let tasks = index_tasks(
+            store
+                .map(|store| store.tasks())
+                .or_else(|| {
+                    self.roster_facts
+                        .as_ref()
+                        .map(|facts| facts.tasks.as_slice())
+                })
+                .unwrap_or_default(),
+        );
+        let workers = store
+            .map(|store| store.delegations())
+            .or_else(|| {
+                self.roster_facts
+                    .as_ref()
+                    .map(|facts| facts.workers.as_slice())
+            })
+            .unwrap_or_default();
+        let mut parent_markers = HashMap::new();
+        for worker in workers {
+            let uid = worker.parent.session_uid.as_str();
+            if let Some(marker) =
+                crate::session_strip::attention(None, std::slice::from_ref(worker), Some(uid))
+            {
+                parent_markers
+                    .entry(uid)
+                    .and_modify(|kind: &mut AttentionKind| {
+                        *kind = strongest(Some(*kind), Some(marker)).unwrap();
+                    })
+                    .or_insert(marker);
+            }
+        }
         let mut snapshot = AttentionSnapshot::default();
         for workspace in &self.workspaces {
+            let rows = owner
+                .iced_workspace(workspace.workspace.id)
+                .and_then(|saved| {
+                    let host = workspace_host(saved).0;
+                    owner.notifications.as_ref()?.rows(host.as_deref())
+                });
+            let sidebar_tasks = store
+                .is_none()
+                .then(|| self.work_sidebars.get(&workspace.workspace.id))
+                .flatten()
+                .map(|sidebar| index_tasks(sidebar.read(cx).tasks()));
+            let tasks = sidebar_tasks.as_ref().unwrap_or(&tasks);
             for session in &workspace.sessions {
-                let attention = self.session_attention(workspace, session.id, cx);
+                #[cfg(test)]
+                crate::typing_redraw_tests::ATTENTION
+                    .set(crate::typing_redraw_tests::ATTENTION.get() + 1);
+                let (uid, task) = tab_focus(owner, workspace, session.id, cx);
+                let mut attention = uid
+                    .as_deref()
+                    .zip(rows)
+                    .and_then(|(uid, rows)| {
+                        let mut facts = SessionAttention::from_row(rows.get(uid)?);
+                        facts.waiting = rows.waiting(uid);
+                        Some(facts)
+                    })
+                    .unwrap_or_default();
+                let task_marker = crate::session_strip::attention(
+                    task.as_deref().and_then(|id| tasks.get(id).copied()),
+                    &[],
+                    None,
+                );
+                let worker_marker = uid
+                    .as_deref()
+                    .and_then(|uid| parent_markers.get(uid).copied());
+                let merged = strongest(attention.kind, strongest(task_marker, worker_marker));
+                if merged != attention.kind {
+                    attention.kind = merged;
+                    attention.reason = None;
+                    attention.waiting = Duration::ZERO;
+                }
                 if attention.kind.is_some()
-                    && let Some(task) = owner
-                        .iced_tab(workspace.workspace.id, session.id)
-                        .and_then(|tab| tab.task_id.clone())
+                    && let Some(task) = task
                 {
                     snapshot.task_sessions.insert(task);
                 }
@@ -301,50 +450,14 @@ impl Shell {
         snapshot
     }
 
+    #[cfg(test)]
     pub(crate) fn session_attention(
         &self,
         state: &WorkspaceDock,
         id: SessionId,
         cx: &App,
     ) -> SessionAttention {
-        let owner = self.owner.read(cx);
-        #[cfg(test)]
-        if cx
-            .try_global::<crate::stage4_live::Stage4Live>()
-            .and_then(crate::stage4_live::Stage4Live::agent_session)
-            .is_none()
-            && owner
-                .notifications
-                .as_ref()
-                .is_none_or(|n| n.hosts.is_empty())
-        {
-            return self.fixture_session_attention(state, id, cx);
-        }
-        let Some(saved) = owner.iced_workspace(state.workspace.id) else {
-            return SessionAttention::default();
-        };
-        let (host, _) = workspace_host(saved);
-        let uid = owner
-            .iced_tab(state.workspace.id, id)
-            .and_then(|tab| tab.session_uid.clone())
-            .or_else(|| {
-                state
-                    .panes
-                    .get(&crate::session_pane_id(id))?
-                    .read(cx)
-                    .task_session(cx)
-                    .map(|target| target.session_uid)
-            });
-        uid.as_deref()
-            .and_then(|uid| {
-                owner
-                    .notifications
-                    .as_ref()?
-                    .rows(host.as_deref())?
-                    .get(uid)
-            })
-            .map(SessionAttention::from_row)
-            .unwrap_or_default()
+        self.fixture_session_attention(state, id, cx)
     }
 
     pub(crate) fn attention_pulse(&self, cx: &App) -> bool {
@@ -363,21 +476,42 @@ impl Shell {
         if owner.notifications.is_none() {
             return;
         }
-        let Some(session) = cx
+        let session = cx
             .try_global::<crate::stage4_live::Stage4Live>()
-            .and_then(crate::stage4_live::Stage4Live::agent_session)
-        else {
+            .and_then(crate::stage4_live::Stage4Live::agent_session);
+        #[cfg(test)]
+        let fake_hosts = cx.try_global::<tests::FixtureHosts>().cloned();
+        let backend = |key: &HostId| {
+            #[cfg(test)]
+            if let Some(fake) = &fake_hosts {
+                return fake.backend(key);
+            }
+            let session = session.as_ref()?;
+            let target = session.repo_scope(String::new(), key.clone()).backend;
+            let host_id = key.as_deref().unwrap_or(&session.installation_id);
+            Some(attention::Host::new(target, &session.device_id, host_id))
+        };
+        let has_backend = session.is_some();
+        #[cfg(test)]
+        let has_backend = has_backend || fake_hosts.is_some();
+        if !has_backend {
             #[cfg(test)]
             if owner
                 .notifications
                 .as_ref()
-                .is_some_and(|notifications| notifications.hosts.is_empty())
+                .is_some_and(|state| state.hosts.is_empty())
             {
                 self.sync_fixture_notification_panes(cx);
             }
             return;
-        };
-        let Some(executor) = owner.repo_executor() else {
+        }
+        let executor = owner.repo_executor();
+        #[cfg(test)]
+        let executor = fake_hosts
+            .as_ref()
+            .map(|fake| fake.runtime.clone())
+            .or(executor);
+        let Some(executor) = executor else {
             return;
         };
         let active = self.active_workspace(cx);
@@ -402,30 +536,21 @@ impl Shell {
                 continue;
             }
             let (host, workspace_uid) = workspace_host(saved);
-            if host
-                .as_deref()
-                .is_some_and(|host| !remote_ids.contains(host))
-            {
-                continue;
-            }
             let host_tabs = tabs.entry(host.clone()).or_default();
             let is_active = active == Some(id);
             if is_active {
                 active_uid = Some(state.runtime_uid);
                 active_host = Some(host.clone());
+                front = Some((
+                    host.clone(),
+                    attention::Front {
+                        workspace_uid: workspace_uid.clone(),
+                        ..Default::default()
+                    },
+                ));
             }
             for session in &state.sessions {
-                let tab = owner.iced_tab(id, session.id);
-                let target = state
-                    .panes
-                    .get(&crate::session_pane_id(session.id))
-                    .and_then(|pane| pane.read(cx).task_session(cx));
-                let uid = tab
-                    .and_then(|tab| tab.session_uid.clone())
-                    .or_else(|| target.as_ref().map(|target| target.session_uid.clone()));
-                let task = tab
-                    .and_then(|tab| tab.task_id.clone())
-                    .or_else(|| target.and_then(|target| target.task_id));
+                let (uid, task) = tab_focus(owner, state, session.id, cx);
                 if let Some(uid) = &uid {
                     host_tabs.insert(
                         uid.clone(),
@@ -454,46 +579,65 @@ impl Shell {
                 state.woke.remove(&uid);
             }
             for (key, tabs) in tabs {
-                let host = state.hosts.entry(key.clone()).or_insert_with(|| {
-                    let target = session.repo_scope(String::new(), key.clone()).backend;
-                    let host_id = key.as_deref().unwrap_or(&session.installation_id);
-                    let (watch, mut incoming) =
-                        attention::Host::new(target, &session.device_id, host_id)
-                            .watch(executor.handle(), state.enabled);
-                    let key = key.clone();
-                    let updates = cx.spawn(async move |owner, cx| {
-                        while let Some(update) = incoming.recv().await {
-                            if owner
-                                .update(cx, |owner, cx| owner.attention_update(&key, update, cx))
-                                .is_err()
-                            {
-                                break;
+                if key.as_deref().is_some_and(|id| !remote_ids.contains(id))
+                    && !state.hosts.contains_key(&key)
+                {
+                    continue;
+                }
+                let entry = state.hosts.entry(key.clone());
+                let host = match entry {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Some(target) = backend(&key) else {
+                            continue;
+                        };
+                        let (watch, mut incoming) = target.watch(executor.handle(), state.enabled);
+                        let key = key.clone();
+                        let updates = cx.spawn(async move |owner, cx| {
+                            while let Some(update) = incoming.recv().await {
+                                if owner
+                                    .update(cx, |owner, cx| {
+                                        owner.attention_update(&key, update, cx)
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
-                        }
-                    });
-                    Host {
-                        watch,
-                        _updates: updates,
-                        rows: Rows::default(),
-                        tabs: HashMap::new(),
-                        pulsing: HashSet::new(),
-                        unavailable: Some("Connecting to agent".into()),
-                        active: false,
-                        posting: HashSet::new(),
-                        presented: HashSet::new(),
-                        discarded: HashSet::new(),
-                        presentation_order: VecDeque::new(),
+                        });
+                        entry.insert(Host {
+                            watch,
+                            _updates: updates,
+                            rows: Rows::default(),
+                            tabs: HashMap::new(),
+                            pulsing: HashSet::new(),
+                            unavailable: None,
+                            active: false,
+                            front: attention::Front::default(),
+                            version: None,
+                            posting: HashSet::new(),
+                            handled: HashSet::new(),
+                            discarded: HashSet::new(),
+                            presentation_order: VecDeque::new(),
+                        })
                     }
-                });
+                };
                 host.active = active_host.as_ref() == Some(&key);
                 host.replace_tabs(tabs);
-                host.watch.set_front(
-                    front
-                        .as_ref()
-                        .filter(|(id, _)| id == &key)
-                        .map(|(_, front)| front.clone())
-                        .unwrap_or_default(),
-                );
+                host.front = front
+                    .as_ref()
+                    .filter(|(id, _)| id == &key)
+                    .map(|(_, front)| front.clone())
+                    .unwrap_or_default();
+                host.watch.set_front(host.front.clone());
+            }
+            if state.hosts.keys().all(Option::is_none) {
+                state.health_watch = None;
+            } else if let Some(session) = session
+                .as_ref()
+                .filter(|session| session.has_capability("hosts_v1"))
+            {
+                owner.watch_notification_hosts(session.clone(), cx);
             }
             owner.sync_attention_pulse(cx);
         });
@@ -507,6 +651,95 @@ impl Shell {
 }
 
 impl WorkspaceOwner {
+    pub(crate) fn watch_notification_hosts(
+        &mut self,
+        session: gitterm_core::remote::stage4_client::Stage4Session,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(executor) = self.repo_executor() else {
+            return;
+        };
+        let Some(state) = &mut self.notifications else {
+            return;
+        };
+        if state.health_watch.is_some() || state.hosts.keys().all(Option::is_none) {
+            return;
+        }
+        let (send, mut receive) = tokio::sync::mpsc::channel(8);
+        executor.spawn(async move {
+            let mut cursor = None;
+            loop {
+                let watching = async {
+                    let mut stream = session.watch_hosts(cursor.clone()).await?;
+                    while let Some(frame) = stream.message().await? {
+                        cursor = frame.cursor;
+                        if send.send(frame.rows).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok::<(), gitterm_core::remote::stage4_client::Stage4Error>(())
+                };
+                tokio::select! {
+                    _ = send.closed() => return,
+                    _ = watching => {}
+                }
+                tokio::select! {
+                    _ = send.closed() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+            }
+        });
+        state.health_watch = Some(cx.spawn(async move |owner, cx| {
+            while let Some(rows) = receive.recv().await {
+                if owner
+                    .update(cx, |owner, _| {
+                        for row in rows {
+                            if row.state() == pb::HostConnectionState::Connected {
+                                owner.notification_agent_version(
+                                    Some(row.connection_id),
+                                    row.agent_version,
+                                    row.capabilities,
+                                );
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn notification_agent_version(
+        &mut self,
+        host: HostId,
+        version: String,
+        capabilities: Vec<String>,
+    ) {
+        if let Some(host) = self
+            .notifications
+            .as_mut()
+            .and_then(|state| state.hosts.get_mut(&host))
+        {
+            let next = (version, capabilities);
+            if host.version.as_ref() != Some(&next) {
+                host.version = Some(next);
+                host.watch.host_changed();
+            }
+        }
+    }
+
+    pub(crate) fn notification_catalog_changed(&self, host: HostId) {
+        if let Some(host) = self
+            .notifications
+            .as_ref()
+            .and_then(|state| state.hosts.get(&host))
+        {
+            host.watch.catalog_changed();
+        }
+    }
+
     pub(crate) fn watch_notification_setting(&mut self, cx: &mut Context<Self>) {
         let Some(state) = &mut self.notifications else {
             return;
@@ -531,14 +764,16 @@ impl WorkspaceOwner {
         }
     }
 
-    pub(crate) fn attention_status(&self, workspace: crate::WorkspaceId) -> Option<&str> {
+    pub(crate) fn attention_status(&self, workspace: crate::WorkspaceId) -> Option<&'static str> {
         let (host, _) = workspace_host(self.iced_workspace(workspace)?);
+        self.notifications.as_ref()?.hosts.get(&host)?.unavailable
+    }
+
+    pub(crate) fn notification_agent_unavailable(&self) -> bool {
         self.notifications
-            .as_ref()?
-            .hosts
-            .get(&host)?
-            .unavailable
-            .as_deref()
+            .as_ref()
+            .and_then(|state| state.hosts.get(&None))
+            .is_some_and(|host| host.unavailable == Some("Agent unavailable"))
     }
 
     pub(crate) fn notification_session_running(
@@ -554,13 +789,6 @@ impl WorkspaceOwner {
                 .and_then(|rows| rows.get(session_uid))
                 .is_some_and(|row| row.running)
         })
-    }
-
-    pub(crate) fn notification_settings_online(&self) -> bool {
-        self.notifications
-            .as_ref()
-            .and_then(|state| state.hosts.get(&None))
-            .is_some_and(|host| host.unavailable.is_none())
     }
 
     pub(crate) fn set_notifications_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -646,21 +874,27 @@ impl WorkspaceOwner {
         };
         match update {
             Update::Unavailable(detail) => {
-                host.unavailable = Some(detail);
+                let previous = host.unavailable.replace(detail);
+                if key.is_none()
+                    && (previous == Some("Agent unavailable")) != (detail == "Agent unavailable")
+                {
+                    cx.emit(NotificationPermissionChanged);
+                }
                 if host.active {
                     cx.emit(AttentionChanged {
                         strip: true,
                         ..Default::default()
                     });
                 }
-                if key.is_none() {
-                    cx.emit(NotificationPermissionChanged);
-                }
             }
             Update::Event(Event::Notice(notice)) => {
                 let now = Instant::now();
                 host.forget_expired_notices(now);
-                if host.presented.contains(&notice.notice_id) {
+                if host.replay_targets_front(&notice) || host.handled.contains(&notice.notice_id) {
+                    if host.handled.insert(notice.notice_id.clone()) {
+                        host.presentation_order
+                            .push_back((now + NOTICE_HISTORY, notice.notice_id.clone()));
+                    }
                     host.watch.ack(notice.notice_id);
                 } else if !host.posting.contains(&notice.notice_id)
                     && !host.discarded.contains(&notice.notice_id)
@@ -688,7 +922,7 @@ impl WorkspaceOwner {
                             {
                                 host.posting.remove(&notice.notice_id);
                                 if posted {
-                                    host.presented.insert(notice.notice_id.clone());
+                                    host.handled.insert(notice.notice_id.clone());
                                     host.presentation_order.push_back((
                                         Instant::now() + NOTICE_HISTORY,
                                         notice.notice_id.clone(),
@@ -704,15 +938,23 @@ impl WorkspaceOwner {
                 }
             }
             Update::Event(event) => {
-                let recovered =
-                    matches!(event, Event::Snapshot(_)) && host.unavailable.take().is_some();
-                let mut changed = host.apply(event);
-                changed.strip |= recovered && host.active;
-                if recovered && key.is_none() {
+                let recovered = matches!(event, Event::Snapshot(_))
+                    .then(|| host.unavailable.take())
+                    .flatten();
+                let (mut chrome, changed, removed) = host.apply(event);
+                chrome.strip |= recovered.is_some() && host.active;
+                if key.is_none() && recovered == Some("Agent unavailable") {
                     cx.emit(NotificationPermissionChanged);
                 }
-                if changed.spine || changed.bar || changed.strip {
-                    cx.emit(changed);
+                if !changed.is_empty() || !removed.is_empty() {
+                    cx.emit(HostAttentionChanged {
+                        host: key.clone(),
+                        changed,
+                        removed,
+                    });
+                }
+                if chrome.spine || chrome.bar || chrome.strip {
+                    cx.emit(chrome);
                     self.sync_attention_pulse(cx);
                 }
             }
@@ -770,4 +1012,4 @@ impl WorkspaceOwner {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

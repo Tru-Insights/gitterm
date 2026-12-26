@@ -83,9 +83,6 @@ fn idle_live_shell_with_hidden_terminal_chat_and_sidebar_stops_notifying(cx: &mu
         shell.sync_notification_panes(cx);
         terminal
     });
-    let _attention_clock = shell.update(cx, |shell, cx| {
-        shell.owner.update(cx, |_, cx| notifications::start(cx))
-    });
     for _ in 0..5 {
         h2_tests::draw(cx);
         cx.executor().advance_clock(Duration::from_millis(20));
@@ -216,9 +213,6 @@ fn live_like_running_roster_idle_measurement(cx: &mut TestAppContext) {
         shell.new_claude_chat(None, window, cx);
         shell.sync_notification_panes(cx);
         terminal
-    });
-    let _attention_clock = shell.update(cx, |shell, cx| {
-        shell.owner.update(cx, |_, cx| notifications::start(cx))
     });
     for _ in 0..5 {
         h2_tests::draw(cx);
@@ -516,10 +510,21 @@ fn big_fixture(
     (root, checkouts, shell, chats, cx)
 }
 
-/// Standing performance gate: production attention wiring with 71 retained chats.
+/// Standing performance gate: 71 retained chats, including the hidden title mutation.
 #[gpui::test]
 fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
+    check_attention_pulse_budget(cx, false);
+}
+
+/// The same idle ceilings with a real Watch and production row projection.
+#[gpui::test]
+fn big_workspace_agent_attention_pulse_budget(cx: &mut TestAppContext) {
+    check_attention_pulse_budget(cx, true);
+}
+
+fn check_attention_pulse_budget(cx: &mut TestAppContext, agent_attention: bool) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
+    let wire = agent_attention.then(|| notifications::tests::install_budget_watch(cx));
     let (root, _checkouts, shell, chats, cx) = big_fixture(cx);
     let counts = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
     let pulse_events = Rc::new(Cell::new(0));
@@ -543,26 +548,43 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         );
     });
     let pending = &chats[70].1;
-    pending.update(cx, |chat, cx| {
-        let source = chat.runtime_source();
-        chat.receive_runtime_event(
-            &source,
-            gitterm_core::chat::runtime::RuntimeEvent::Harness(
-                gitterm_core::chat::types::HarnessEvent::RuntimeRequest {
-                    request_id: "budget-request".into(),
-                    tool_use_id: "budget-request".into(),
-                    kind: gitterm_core::chat::types::RuntimeRequestKind::Permission {
-                        tool_name: "fixture".into(),
-                        input: serde_json::json!({}),
-                        suggestions: vec![],
-                        decision_reason: None,
-                    },
+    let pending_uid = pending.read_with(cx, |chat, _| chat.target().session_uid);
+    let row_changes = Rc::new(Cell::new(0));
+    if let Some(wire) = &wire {
+        wire.wait_for_front(cx);
+        let changes = row_changes.clone();
+        observers.push(shell.update(cx, |shell, cx| {
+            cx.subscribe(
+                &shell.owner.clone(),
+                move |_, _, _: &notifications::HostAttentionChanged, _| {
+                    changes.set(changes.get() + 1);
                 },
-            ),
-            cx,
-        );
-    });
-    cx.run_until_parked();
+            )
+        }));
+        wire.emit(notifications::tests::watched_row(&pending_uid));
+        notifications::tests::settle(cx, || row_changes.get() == 1);
+    } else {
+        pending.update(cx, |chat, cx| {
+            let source = chat.runtime_source();
+            chat.receive_runtime_event(
+                &source,
+                gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                    gitterm_core::chat::types::HarnessEvent::RuntimeRequest {
+                        request_id: "budget-request".into(),
+                        tool_use_id: "budget-request".into(),
+                        kind: gitterm_core::chat::types::RuntimeRequestKind::Permission {
+                            tool_name: "fixture".into(),
+                            input: serde_json::json!({}),
+                            suggestions: vec![],
+                            decision_reason: None,
+                        },
+                    },
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
     cx.update(|window, cx| {
         let focus = shell.read(cx).focus.clone();
         focus.focus(window, cx);
@@ -582,6 +604,7 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         SPINE_CLOCK_TICKS.set(0);
         PANE_RENDERS.with_borrow_mut(|counts| counts.clear());
         typing_redraw_tests::PREPARES.set(0);
+        typing_redraw_tests::ATTENTION.set(0);
         typing_redraw_tests::TASK_INPUTS.set(0);
         typing_redraw_tests::SPINES.set(0);
         typing_redraw_tests::STRIPS.set(0);
@@ -628,6 +651,10 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let pulse = snapshot();
+    if let Some(wire) = &wire {
+        wire.assert_one_watch();
+        assert!((71..=213).contains(&typing_redraw_tests::ATTENTION.get()));
+    }
     assert_eq!(stage4.writes(), 0, "Stage 4 writes while idle");
     assert_eq!(
         crate::work_sidebar::WORK_UPDATES.get(),
@@ -641,19 +668,28 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
         "TRU-274 pulse budget (owner/Shell/panes, frames, prepares, task inputs, notification syncs, spine/strip/bar, pane renders): {pulse:?}; base spine clock ticks={pulse_clock_ticks}"
     );
 
-    pending.update(cx, |chat, cx| {
-        let source = chat.runtime_source();
-        chat.receive_runtime_event(
-            &source,
-            gitterm_core::chat::runtime::RuntimeEvent::Harness(
-                gitterm_core::chat::types::HarnessEvent::RuntimeRequestResolved {
-                    request_id: "budget-request".into(),
-                },
+    if let Some(wire) = &wire {
+        wire.emit(
+            gitterm_core::remote::protocol::v6::attention_watch_event::Event::RemovedSessionUid(
+                pending_uid,
             ),
-            cx,
         );
-    });
-    cx.run_until_parked();
+        notifications::tests::settle(cx, || row_changes.get() == 2);
+    } else {
+        pending.update(cx, |chat, cx| {
+            let source = chat.runtime_source();
+            chat.receive_runtime_event(
+                &source,
+                gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                    gitterm_core::chat::types::HarnessEvent::RuntimeRequestResolved {
+                        request_id: "budget-request".into(),
+                    },
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
     reset();
     for _ in 0..500 {
         cx.executor().advance_clock(Duration::from_millis(20));
@@ -663,14 +699,19 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     let resolved_clock_ticks = SPINE_CLOCK_TICKS.get();
     let resolved_pulse_events = pulse_events.get();
     eprintln!("TRU-274 resolved budget: {resolved:?}");
-    reset();
-    chats[70].0.update(cx, |pane, cx| {
-        pane.title = "Changed hidden title".into();
-        cx.notify();
-    });
-    cx.run_until_parked();
-    let hidden = snapshot();
-    eprintln!("TRU-274 hidden mutation budget: {hidden:?}");
+    let hidden = if wire.is_none() {
+        reset();
+        chats[70].0.update(cx, |pane, cx| {
+            pane.title = "Changed hidden title".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let hidden = snapshot();
+        eprintln!("TRU-274 hidden mutation budget: {hidden:?}");
+        Some(hidden)
+    } else {
+        None
+    };
     reset();
     shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
     cx.run_until_parked();
@@ -708,13 +749,15 @@ fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
             .iter()
             .all(|(id, count)| *id == visible && *count <= resolved_clock_ticks)
     );
-    assert_eq!(hidden.0, [0, 1, 1]);
-    assert!(hidden.1 <= 1);
-    assert_eq!(
-        (hidden.2, hidden.4),
-        (1, 1),
-        "base prepare and notification synchronization semantics"
-    );
+    if let Some(hidden) = hidden {
+        assert_eq!(hidden.0, [0, 1, 1]);
+        assert!(hidden.1 <= 1);
+        assert_eq!(
+            (hidden.2, hidden.4),
+            (1, 1),
+            "base prepare and notification synchronization semantics"
+        );
+    }
     assert_eq!(unchanged_facts, 0, "unchanged saved facts");
 }
 

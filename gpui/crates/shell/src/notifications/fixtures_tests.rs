@@ -58,9 +58,6 @@ impl ChatAttention {
             self.working();
         }
     }
-    pub(crate) fn acp_busy(&self) -> Option<bool> {
-        self.acp.map(|(busy, _)| busy)
-    }
 
     pub(crate) fn acp_state(
         &mut self,
@@ -150,7 +147,7 @@ fn live_attention(pane: &Pane, cx: &App) -> SessionAttention {
                 pending: attention.pending.len().max(usize::from(
                     attention.acp.is_some_and(|(_, awaiting)| awaiting),
                 )),
-                running: chat.is_working(),
+                running: chat.is_working(cx),
                 reason: attention.reason,
                 waiting: attention
                     .since
@@ -397,21 +394,21 @@ impl Shell {
                             chat.notification_attention.visit();
                         }
                     });
-                    let status = |chat: &crate::chat::ChatPane| {
+                    let status = |chat: &crate::chat::ChatPane, cx: &App| {
                         let attention = &chat.notification_attention;
                         (
                             attention.reason,
                             attention.pending.len(),
                             attention.since,
                             attention.wake,
-                            chat.is_working(),
+                            chat.is_working(cx),
                         )
                     };
-                    let mut previous = status(chat.read(cx));
+                    let mut previous = status(chat.read(cx), cx);
                     let mut find_revision = chat.read(cx).find_revision;
                     cx.observe(&chat, move |shell, chat, cx| {
                         let chat = chat.read(cx);
-                        let current = status(chat);
+                        let current = status(chat, cx);
                         let find_changed = find_revision != chat.find_revision;
                         find_revision = chat.find_revision;
                         if current == previous {
@@ -743,7 +740,6 @@ mod chrome_tests {
         let (_root, shell, chat, cx) = fixture(cx);
         event(&chat, super::tests::request("request", false), cx);
         let owner = cx.read(|cx| shell.read(cx).owner.clone());
-        let _task = owner.update(cx, |_, cx| start(cx));
         cx.run_until_parked();
         let owner_notifies = std::rc::Rc::new(std::cell::Cell::new(0));
         let count = owner_notifies.clone();

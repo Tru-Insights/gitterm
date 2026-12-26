@@ -76,7 +76,6 @@ impl WorktreeFollow {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn attention(
     task: Option<&gitterm_core::tasks::TaskAttention>,
     workers: &[gitterm_core::tasks::Delegation],

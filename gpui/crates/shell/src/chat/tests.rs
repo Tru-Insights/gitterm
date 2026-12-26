@@ -1367,11 +1367,11 @@ fn shell_hookup_reports_chat_identity_and_actual_working_state(cx: &mut gpui::Te
     };
     let (pane, cx) = cx
         .add_window_view(|window, cx| ChatPane::history(RuntimeShutdown::new(), saved, window, cx));
-    pane.update(cx, |pane, _| {
+    pane.update(cx, |pane, cx| {
         assert!(pane.matches_chat("hosted-uid"));
         assert!(pane.matches_chat("provider-id"));
         assert!(!pane.matches_chat("another-chat"));
-        assert!(!pane.is_working());
+        assert!(!pane.is_working(cx));
         let source = pane.controller.source.clone();
         pane.controller
             .apply_runtime_outcome(
@@ -1382,7 +1382,7 @@ fn shell_hookup_reports_chat_identity_and_actual_working_state(cx: &mut gpui::Te
                 }),
             )
             .unwrap();
-        assert!(pane.is_working());
+        assert!(pane.is_working(cx));
         pane.controller
             .apply_runtime_outcome(
                 &source,
@@ -1394,7 +1394,7 @@ fn shell_hookup_reports_chat_identity_and_actual_working_state(cx: &mut gpui::Te
                 }),
             )
             .unwrap();
-        assert!(!pane.is_working());
+        assert!(!pane.is_working(cx));
     });
 }
 
@@ -1444,7 +1444,7 @@ fn received_turn_end_notifies_after_the_pane_is_idle(cx: &mut gpui::TestAppConte
             }),
             cx,
         );
-        assert!(!pane.is_working());
+        assert!(!pane.is_working(cx));
     });
     assert_eq!(*readings.borrow(), vec![()]);
 }

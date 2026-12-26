@@ -151,6 +151,13 @@ impl Projection {
             pending: self.pending,
             since: self.since,
             running: self.running,
+            age_ms: 0,
+        }
+    }
+
+    fn age(row: &mut pb::SessionAttention, now: Time) {
+        if row.since != 0 {
+            row.age_ms = now.millis.saturating_sub(row.since);
         }
     }
 }
@@ -189,6 +196,7 @@ struct Connection {
 
 enum WatchEnd {
     Detached,
+    ScopeChanged,
     Replaced,
 }
 
@@ -495,6 +503,7 @@ impl Watch {
                     _ = revoked(&mut signal) => return None,
                     end = &mut ended => return match end {
                         Ok(WatchEnd::Replaced) => Some((Err(Status::aborted("viewer replaced")), None)),
+                        Ok(WatchEnd::ScopeChanged) => Some((Err(Status::aborted("scope changed")), None)),
                         _ => None,
                     },
                     next = async {
@@ -636,7 +645,7 @@ impl AttentionHub {
         for viewer in state.viewers.values_mut() {
             viewer.scope_floor = viewer.seq + 1;
             viewer.notices.clear();
-            viewer.detach(now, WatchEnd::Detached);
+            viewer.detach(now, WatchEnd::ScopeChanged);
         }
     }
 
@@ -706,7 +715,11 @@ impl AttentionHub {
         let mut sessions: Vec<_> = inputs
             .iter()
             .filter_map(|(id, row)| match id {
-                TargetId::Session(id) => Some(row.wire(id)),
+                TargetId::Session(id) => {
+                    let mut wire = row.wire(id);
+                    Projection::age(&mut wire, now);
+                    Some(wire)
+                }
                 _ => None,
             })
             .collect();
@@ -726,7 +739,10 @@ impl AttentionHub {
                     now.monotonic.duration_since(entry.raised) < WINDOW
                         && admitted(&catalog, &entry.workspace)
                 })
-                .map(|entry| entry.notice.clone())
+                .map(|entry| pb::AttentionNotice {
+                    replayed: true,
+                    ..entry.notice.clone()
+                })
                 .collect();
             initial.extend(
                 replay
@@ -770,7 +786,8 @@ impl AttentionHub {
                             .filter(|row| admitted(&catalog, &row.workspace))
                             .map(|row| row.wire(uid));
                         match (previous, next) {
-                            (old, Some(next)) if old.as_ref() != Some(&next) => {
+                            (old, Some(mut next)) if old.as_ref() != Some(&next) => {
+                                Projection::age(&mut next, now);
                                 Some(Event::Session(next))
                             }
                             (Some(_), None) => Some(Event::RemovedSessionUid(uid.clone())),
@@ -917,21 +934,12 @@ impl Attention for AttentionService {
         request: Request<pb::AttentionSetFrontRequest>,
     ) -> Result<Response<pb::AttentionReceipt>, Status> {
         let (principal, signal, request) = self.access(request).await?;
-        validate_id(&request.request_id)?;
         validate_id(&request.viewer_id)?;
         let front = Front {
             workspace: request.workspace_uid,
             session: request.session_uid,
             task: request.task_id,
         };
-        for id in front
-            .workspace
-            .iter()
-            .chain(&front.session)
-            .chain(&front.task)
-        {
-            validate_id(id)?;
-        }
         let key = ViewerKey {
             principal,
             id: request.viewer_id,
@@ -1054,14 +1062,24 @@ impl AttentionHub {
             return Ok(None);
         }
         active_viewer(&mut state, &key)?;
-        let catalog = self.catalog()?;
-        if front.workspace.is_none() {
-            front.workspace = front
+        let mut validate = || {
+            for id in std::iter::once(&id)
+                .chain(&front.workspace)
+                .chain(&front.session)
+                .chain(&front.task)
+            {
+                validate_id(id)?;
+            }
+            let catalog = self.catalog()?;
+            let mapped_task = front
                 .task
                 .as_ref()
-                .and_then(|task| state.task_workspaces.get(task).cloned())
-                .or_else(|| {
-                    front.session.as_ref().and_then(|session| {
+                .and_then(|task| state.task_workspaces.get(task));
+            if front.workspace.is_none() {
+                front.workspace = front
+                    .session
+                    .as_ref()
+                    .and_then(|session| {
                         state
                             .rows
                             .get(&TargetId::Session(session.clone()))
@@ -1070,28 +1088,32 @@ impl AttentionHub {
                                 sources::workspace_for_session(&catalog, session).map(str::to_owned)
                             })
                     })
-                });
-        }
-        let workspace = front.workspace.as_deref();
-        let in_workspace = |target: &TargetId| {
-            state
-                .rows
-                .get(target)
-                .is_some_and(|row| Some(row.workspace.as_str()) == workspace)
+                    .or_else(|| mapped_task.cloned());
+            }
+            let workspace = front.workspace.as_deref();
+            if mapped_task.map(String::as_str) != workspace || mapped_task.is_none() {
+                front.task = None;
+            }
+            if workspace.is_some_and(|uid| !admitted(&catalog, uid))
+                || front.session.as_ref().is_some_and(|session| {
+                    state
+                        .rows
+                        .get(&TargetId::Session(session.clone()))
+                        .is_none_or(|row| Some(row.workspace.as_str()) != workspace)
+                        && !sources::catalog_session(&catalog, workspace, session)
+                })
+            {
+                return Err(Status::permission_denied(
+                    "Attention focus is outside the host catalog",
+                ));
+            }
+            Ok(())
         };
-        if workspace.is_some_and(|uid| !admitted(&catalog, uid))
-            || front.task.as_ref().is_some_and(|task| {
-                workspace.is_none()
-                    || state.task_workspaces.get(task).map(String::as_str) != workspace
-            })
-            || front.session.as_ref().is_some_and(|session| {
-                !in_workspace(&TargetId::Session(session.clone()))
-                    && !sources::catalog_session(&catalog, workspace, session)
-            })
-        {
-            return Err(Status::permission_denied(
-                "Attention focus is outside the host catalog",
-            ));
+        if let Err(error) = validate() {
+            let viewer = active_viewer(&mut state, &key)?;
+            viewer.front = Front::default();
+            viewer.task_ack_pending = None;
+            return Err(error);
         }
         let viewer = active_viewer(&mut state, &key)?;
         if viewer.front.task != front.task {

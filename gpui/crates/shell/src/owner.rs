@@ -465,7 +465,7 @@ impl WorkspaceOwner {
             .iter()
             .filter_map(|(uid, chat)| {
                 let chat = chat.read(cx);
-                if !chat.is_working() {
+                if !chat.is_working(cx) {
                     return None;
                 }
                 let target = chat.target();

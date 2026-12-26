@@ -345,10 +345,10 @@ fn tru274_first_provider_ack_confirms_mounted_live_chat(cx: &mut gpui::TestAppCo
             );
         });
         wait(cx, |cx| {
-            pane.read_with(cx, |pane, _| {
+            pane.read_with(cx, |pane, cx| {
                 pane.saved.session_id.as_deref() == Some("placeholder-turn-chat")
                     && pane.user_prompts().len() == turn
-                    && !pane.is_working()
+                    && !pane.is_working(cx)
             })
         });
         pane.read_with(cx, |pane, _| {
@@ -401,8 +401,8 @@ fn first_live_send_waits_for_durable_save_then_dispatches(cx: &mut gpui::TestApp
         assert!(pane.controller.runtime.is_none());
     });
     wait(cx, |cx| {
-        pane.read_with(cx, |pane, _| {
-            pane.user_prompts().len() == 1 && !pane.is_working()
+        pane.read_with(cx, |pane, cx| {
+            pane.user_prompts().len() == 1 && !pane.is_working(cx)
         })
     });
     pane.update(cx, |pane, cx| {
@@ -464,7 +464,7 @@ fn row26_exit_preserves_history_and_resumes_owned_chat(cx: &mut gpui::TestAppCon
         );
     });
     wait(cx, |cx| {
-        pane.read_with(cx, |p, _| p.user_prompts().len() == 2 && !p.is_working())
+        pane.read_with(cx, |p, cx| p.user_prompts().len() == 2 && !p.is_working(cx))
     });
     assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "2");
     pane.update(cx, |pane, cx| {
@@ -495,8 +495,8 @@ fn row26_exit_preserves_history_and_resumes_owned_chat(cx: &mut gpui::TestAppCon
         );
     });
     wait(cx, |cx| {
-        pane.read_with(cx, |pane, _| {
-            pane.user_prompts().len() == 3 && !pane.is_working()
+        pane.read_with(cx, |pane, cx| {
+            pane.user_prompts().len() == 3 && !pane.is_working(cx)
         })
     });
     assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "3");
@@ -690,7 +690,9 @@ fn send_turn(pane: &Entity<ChatPane>, cx: &mut gpui::VisualTestContext) {
         );
     });
     wait(cx, |cx| {
-        pane.read_with(cx, |p, _| p.saved.session_id.is_some() && !p.is_working())
+        pane.read_with(cx, |p, cx| {
+            p.saved.session_id.is_some() && !p.is_working(cx)
+        })
     });
 }
 
