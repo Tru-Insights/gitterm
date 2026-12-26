@@ -1,9 +1,5 @@
 use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::RecvTimeoutError,
-        Arc,
-    },
+    sync::{mpsc::RecvTimeoutError, Arc},
     time::Duration,
 };
 
@@ -26,7 +22,6 @@ pub(in crate::agentd) struct UpdateDriver {
     paths: Paths,
     changes: watch::Sender<Option<Receipt>>,
     operations: Mutex<()>,
-    draining: AtomicBool,
 }
 
 impl UpdateDriver {
@@ -43,14 +38,9 @@ impl UpdateDriver {
                 paths,
                 changes: watch::channel(receipt).0,
                 operations: Mutex::new(()),
-                draining: AtomicBool::new(false),
             })))
         })
         .await?
-    }
-
-    pub(in crate::agentd) fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
     }
 
     pub(in crate::agentd) fn subscribe(&self) -> watch::Receiver<Option<Receipt>> {
@@ -136,12 +126,13 @@ impl UpdateDriver {
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<()> {
         let mut changes = self.subscribe();
-        let mut task_work = activity.subscribe_task_work();
-        let mut activity = activity.subscribe();
+        let gate = activity;
+        let mut task_work = gate.subscribe_task_work();
+        let mut activity = gate.subscribe();
         loop {
             let pending = changes.borrow_and_update().clone();
             let current = *activity.borrow_and_update();
-            let work = *task_work.borrow_and_update();
+            let work = task_work.borrow_and_update().count;
             let pending = pending.filter(|r| r.kind == UpdateKind::Update && r.state.can_cancel());
             if let Some(pending) = pending.as_ref() {
                 if can_drain(pending.policy, &current, work) {
@@ -188,24 +179,25 @@ impl UpdateDriver {
                     }
                     let paths = self.paths.clone();
                     let input = pending.clone();
-                    let now_activity = activity.clone();
-                    let now_work = task_work.clone();
+                    let gate = gate.clone();
                     let result = tokio::task::spawn_blocking(move || {
                         let mut armed = activation::arm(&paths, &input, &Launchd::current())?;
-                        if !can_drain(input.policy, &now_activity.borrow(), *now_work.borrow()) {
+                        if !gate.close_for_update(input.policy == UpdatePolicy::Now) {
                             armed.disarm(&paths)?;
                             return Ok(None);
                         }
-                        armed.draining(&paths)?;
-                        Ok::<_, anyhow::Error>(Some((
-                            armed,
-                            Receipt::read(&paths.root)?.context("draining receipt missing")?,
-                        )))
+                        match armed.draining(&paths) {
+                            Ok(receipt) => Ok(Some((armed, receipt))),
+                            Err(error) => {
+                                gate.reopen_after_failed_drain();
+                                armed.disarm(&paths)?;
+                                Err(error)
+                            }
+                        }
                     })
                     .await?;
                     match result {
                         Ok(Some((armed, receipt))) => {
-                            self.draining.store(true, Ordering::Release);
                             self.changes.send_replace(Some(receipt));
                             drain
                                 .send(Drain {
@@ -302,13 +294,35 @@ impl Drain {
         }
     }
 
-    pub(in crate::agentd) async fn activate(self) -> Result<()> {
-        tokio::task::spawn_blocking(move || {
-            let supervisor = Launchd::current();
-            let receipt = self.armed.activate(&self.paths, &supervisor)?;
-            activation::wait_for_finish(&self.paths, &receipt, &supervisor)
+    pub(in crate::agentd) async fn activate(
+        self,
+        stop: impl std::future::Future<Output = Result<(), String>>,
+    ) -> Result<()> {
+        let Drain { paths, armed } = self;
+        let (paths, receipt) = tokio::task::spawn_blocking(move || {
+            let receipt = armed.activate(&paths, &Launchd::current())?;
+            Ok::<_, anyhow::Error>((paths, receipt))
         })
-        .await?
+        .await??;
+        let finish = tokio::task::spawn_blocking(move || {
+            activation::wait_for_finish(&paths, &receipt, &Launchd::current())
+        });
+        if stop_after_drain(async { finish.await? }, stop).await? {
+            // The update is durable and all writers have drained. Exit
+            // immediately so launchd can complete bootout.
+            std::process::exit(0);
+        }
+        Ok(())
+    }
+}
+
+async fn stop_after_drain(
+    finish: impl std::future::Future<Output = Result<()>>,
+    stop: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<bool> {
+    tokio::select! {
+        result = finish => result.map(|()| false),
+        result = stop => result.map(|()| true).map_err(anyhow::Error::msg),
     }
 }
 
@@ -337,6 +351,75 @@ pub(in crate::agentd) fn can_drain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn drained_agent_honors_shutdown_before_guard_finishes() {
+        assert!(
+            stop_after_drain(std::future::pending(), std::future::ready(Ok(())))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !stop_after_drain(std::future::ready(Ok(())), std::future::pending())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn drained_agent_accepts_sigterm() {
+        let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("GITTERM_SLICE4_TEST_SIGTERM_CHILD", "1")
+            .args([
+                "--ignored",
+                "--exact",
+                "agentd::update::driver::tests::drained_sigterm_child",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            outcome.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&outcome.stdout),
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "receives SIGTERM only in the isolated child test process"]
+    async fn drained_sigterm_child() {
+        if std::env::var_os("GITTERM_SLICE4_TEST_SIGTERM_CHILD").is_none() {
+            return;
+        }
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        // SAFETY: Signal only this explicitly spawned child after installing its handler.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        let stop = async {
+            term.recv().await;
+            Ok(())
+        };
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(2),
+            stop_after_drain(std::future::pending(), stop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(stopped);
+    }
+
+    #[test]
+    fn draining_and_admitting_share_the_same_fence() {
+        let activity = Activity::default();
+        let admitted = activity.admit_task_work().unwrap();
+        assert!(!activity.close_for_update(false));
+        drop(admitted);
+        assert!(activity.close_for_update(false));
+        assert!(activity.admit_task_work().is_none());
+        activity.reopen_after_failed_drain();
+        assert!(activity.admit_task_work().is_some());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn hung_update_shutdown_fails_and_disarms_the_receipt() {
@@ -374,13 +457,13 @@ mod tests {
     fn idle_update_waits_for_task_operations_to_commit() {
         let activity = Activity::default();
         let task_work = activity.subscribe_task_work();
-        let first = activity.begin_task_work();
-        let second = activity.begin_task_work();
+        let first = activity.admit_task_work().unwrap();
+        let second = activity.admit_task_work().unwrap();
         let can_drain_now = || {
             can_drain(
                 UpdatePolicy::WhenIdle,
                 &activity.current(),
-                *task_work.borrow(),
+                task_work.borrow().count,
             )
         };
         assert!(!can_drain_now());

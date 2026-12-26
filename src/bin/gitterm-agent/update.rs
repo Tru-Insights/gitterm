@@ -36,6 +36,24 @@ struct Options {
     legacy_install: bool,
 }
 
+/// The app was installed, but this agent cannot schedule the upgrade.
+pub(super) const UPDATE_NEEDS_RESTART: i32 = 3;
+
+#[derive(Debug)]
+pub(super) struct UpdateNeedsRestart(String);
+
+impl std::fmt::Display for UpdateNeedsRestart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} Rerun the installer with --restart-agent to end that work and apply the update.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UpdateNeedsRestart {}
+
 fn options(mut args: impl Iterator<Item = String>, install: bool) -> Result<Options> {
     let mut options = Options {
         legacy_install: install,
@@ -99,42 +117,53 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
         Ok(app)
     })
     .await??;
-    let hash = {
+    let (hash, repeated) = {
         let paths = paths.clone();
         let app = app.clone();
         let legacy = options.legacy_install;
         let retry = options.retry_failed;
-        tokio::task::spawn_blocking(move || -> Result<String> {
+        let restart = options.restart;
+        tokio::task::spawn_blocking(move || -> Result<_> {
             let lock = UpdateLock::acquire(&paths.root, Duration::from_secs(10))?;
             let existing = lock.read()?;
-            if legacy
-                && existing
-                    .as_ref()
-                    .is_some_and(|receipt| !receipt.state.is_end() || !receipt.finalized)
-            {
-                return Err("another agent update is unfinished".into());
-            }
             let hash = package::package_hash(&app)?;
+            if legacy {
+                if let Some(receipt) = existing {
+                    let same = repeated_install(&receipt, &hash, retry);
+                    if same && !(restart && receipt.state.can_cancel()) {
+                        return Ok((hash, Some(receipt)));
+                    }
+                    if !same && (!receipt.state.is_end() || !receipt.finalized) {
+                        return Err("another agent update is unfinished".into());
+                    }
+                }
+            }
             if let Some(failure) = previous_failure(&paths.root, &hash)? {
                 if !retry {
                     return Err(format!("package_failed_before {hash}: {}", failure.detail).into());
                 }
             }
-            Ok(hash)
+            Ok((hash, None))
         })
         .await??
     };
+    if let Some(receipt) = repeated {
+        return report_receipt(&receipt);
+    }
     let connection = tokio::time::timeout(Duration::from_secs(6), inspect(&paths)).await;
     let (running, connection) = match connection {
         Ok(Ok(value)) => value,
         _ => (None, None),
     };
-    if let Some(running) = running.as_ref().filter(|running| {
-        running
-            .capabilities
-            .iter()
-            .any(|value| value == "agent_update_v1")
-    }) {
+    let install_paths = paths.clone();
+    let installed =
+        tokio::task::spawn_blocking(move || install::installed_files(&install_paths)).await??;
+    // A serving process whose installation files disappeared cannot prepare
+    // its own backup. Use the installer's guarded repair from the retained pair.
+    if let Some(running) = running
+        .as_ref()
+        .filter(|running| can_request_update(running, installed))
+    {
         let connection = connection
             .as_ref()
             .ok_or("the running agent's update listener is unavailable")?;
@@ -185,20 +214,23 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
         options.legacy_install,
     )
     .await?;
-    if let Some(running) = running.as_ref() {
-        let Some(connection) = connection else {
-            return Err("agent status channel disappeared".into());
-        };
-        let activity = read_legacy_activity(running, connection).await?;
-        if activity.busy() && !options.restart {
-            println!("Agent update pending. Run the installer with --restart-agent when ready to interrupt the active work.");
-            return Ok(());
+    if !options.restart {
+        if let Some((running, connection)) = running.as_ref().zip(connection) {
+            match tokio::time::timeout(
+                Duration::from_secs(6),
+                read_legacy_activity(running, connection),
+            )
+            .await
+            {
+                Ok(Ok(activity)) if !activity.busy() => (),
+                Ok(Ok(activity)) => {
+                    return Err(UpdateNeedsRestart(activity.open_work_message()).into())
+                }
+                _ => return Err(unreported_agent_work().into()),
+            }
+        } else if tokio::task::spawn_blocking(update::installed_agent_running).await?? {
+            return Err(unreported_agent_work().into());
         }
-    } else if !options.restart
-        && tokio::task::spawn_blocking(update::installed_agent_running).await??
-    {
-        println!("Agent update pending. The running agent did not report its activity. Use --restart-agent to approve a restart.");
-        return Ok(());
     }
     if receipt.state == UpdateState::Staged {
         tokio::task::spawn_blocking(update::apply_update).await??;
@@ -208,6 +240,14 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
         retire_iced(home).await?;
     }
     Ok(())
+}
+
+fn can_request_update(info: &HandshakeResponse, files: (bool, bool)) -> bool {
+    files == (true, true)
+        && info
+            .capabilities
+            .iter()
+            .any(|value| value == "agent_update_v1")
 }
 
 async fn try_first_install(
@@ -228,7 +268,7 @@ async fn try_first_install(
     let (job, both_missing) = tokio::task::spawn_blocking(move || -> Result<_> {
         Ok((
             update::installed_agent_job(&probe_paths)?,
-            install::missing_pair(&probe_paths)?,
+            install::installed_files(&probe_paths)? == (false, false),
         ))
     })
     .await??;
@@ -241,10 +281,7 @@ async fn try_first_install(
         let connection = connection.ok_or("running agent connection unavailable")?;
         read_legacy_activity(&running, connection).await
     };
-    if !may_reinstall(job, options.restart, activity).await {
-        println!("Agent reinstall pending. Rerun with --restart-agent to end open agent work.");
-        return Ok(true);
-    }
+    check_reinstall(job, options.restart, activity).await?;
 
     let paths = paths.clone();
     let source = source.to_owned();
@@ -270,17 +307,23 @@ async fn try_first_install(
     Ok(true)
 }
 
-async fn may_reinstall(
+async fn check_reinstall(
     job: Option<Option<i32>>,
     restart: bool,
     activity: impl std::future::Future<Output = Result<LegacyActivity>>,
-) -> bool {
-    restart
-        || job.flatten().is_none()
-        || matches!(
-            tokio::time::timeout(Duration::from_secs(6), activity).await,
-            Ok(Ok(status)) if !status.busy()
-        )
+) -> Result<()> {
+    if restart || job.flatten().is_none() {
+        return Ok(());
+    }
+    match tokio::time::timeout(Duration::from_secs(6), activity).await {
+        Ok(Ok(status)) if !status.busy() => Ok(()),
+        Ok(Ok(status)) => Err(UpdateNeedsRestart(status.open_work_message()).into()),
+        _ => Err(unreported_agent_work().into()),
+    }
+}
+
+fn unreported_agent_work() -> UpdateNeedsRestart {
+    UpdateNeedsRestart("The running agent could not report its open work.".into())
 }
 
 #[derive(Default)]
@@ -293,6 +336,13 @@ struct LegacyActivity {
 impl LegacyActivity {
     fn busy(&self) -> bool {
         self.tasks != 0 || self.chats != 0 || self.terminals != 0
+    }
+
+    fn open_work_message(&self) -> String {
+        format!(
+            "The agent still has {} active tasks, {} busy chats and {} open terminals.",
+            self.tasks, self.chats, self.terminals,
+        )
     }
 }
 
@@ -451,6 +501,41 @@ async fn handshake(channel: Channel, bearer: Option<&str>) -> Result<HandshakeRe
         .into_inner())
 }
 
+fn repeated_install(receipt: &Receipt, hash: &str, retry: bool) -> bool {
+    if receipt.sha256 != hash || (retry && receipt.finalized && receipt.state.is_end()) {
+        return false;
+    }
+    let id = update::automatic_id(&receipt.from, AGENT_VERSION, hash);
+    match receipt.kind {
+        UpdateKind::Update => receipt.request_id.strip_prefix("install:") == Some(id.as_str()),
+        UpdateKind::Transition => {
+            receipt.request_id == update::automatic_id(&receipt.from, &receipt.to, hash)
+        }
+        UpdateKind::Rollback => false,
+    }
+}
+
+fn report_receipt(receipt: &Receipt) -> Result<()> {
+    let state = receipt.state.as_str();
+    match receipt.state {
+        UpdateState::RolledBack | UpdateState::Failed | UpdateState::Cancelled => {
+            let detail = receipt
+                .last_error
+                .as_ref()
+                .map_or("no cause recorded", |error| error.detail.as_str());
+            Err(format!("{state}: {detail}").into())
+        }
+        UpdateState::Done => {
+            println!("done {}", receipt.to);
+            Ok(())
+        }
+        _ => {
+            println!("{state}");
+            Ok(())
+        }
+    }
+}
+
 async fn wait_and_report(paths: &Paths, request: &str, blocked_by: &[String]) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
@@ -460,27 +545,8 @@ async fn wait_and_report(paths: &Paths, request: &str, blocked_by: &[String]) ->
         if receipt.request_id != request {
             return Err("the agent update receipt was superseded".into());
         }
-        match receipt.state {
-            UpdateState::Done if receipt.finalized => {
-                println!("done {}", receipt.to);
-                return Ok(());
-            }
-            UpdateState::RolledBack | UpdateState::Failed | UpdateState::Cancelled
-                if receipt.finalized =>
-            {
-                let detail = receipt
-                    .last_error
-                    .as_ref()
-                    .map(|error| error.detail.as_str())
-                    .unwrap_or("no cause recorded");
-                let state = match receipt.state {
-                    UpdateState::RolledBack => "rolled_back",
-                    UpdateState::Cancelled => "cancelled",
-                    _ => "failed",
-                };
-                return Err(format!("{state}: {detail}").into());
-            }
-            _ => {}
+        if receipt.finalized && receipt.state.is_end() {
+            return report_receipt(&receipt);
         }
         if tokio::time::Instant::now() >= deadline {
             if matches!(
@@ -544,6 +610,46 @@ async fn read_receipt(paths: &Paths) -> Result<Option<Receipt>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn missing_files_use_guarded_installer_repair_instead_of_the_running_agent() {
+        let current = HandshakeResponse {
+            capabilities: vec!["agent_update_v1".into()],
+            ..Default::default()
+        };
+        assert!(can_request_update(&current, (true, true)));
+        for files in [(true, false), (false, true), (false, false)] {
+            assert!(!can_request_update(&current, files));
+        }
+    }
+
+    #[test]
+    fn repeated_install_matches_the_original_request_and_package() {
+        let hash = "fixture-digest";
+        let bytes = serde_json::json!({
+            "request_id": format!("install:{}", update::automatic_id("0.0.0", AGENT_VERSION, hash)),
+            "kind": "update",
+            "from": "0.0.0",
+            "to": AGENT_VERSION,
+            "package": "/fixture.app",
+            "sha256": hash,
+            "staged_identity": { "device": 1, "inode": 1 },
+            "use_retained_backup": false,
+            "policy": "when_idle",
+            "state": "update_pending",
+            "deadline_secs": 90,
+            "finalized": false,
+        });
+        let mut receipt: Receipt = serde_json::from_value(bytes).unwrap();
+        assert!(repeated_install(&receipt, hash, false));
+        assert!(!repeated_install(&receipt, "another-hash", false));
+        receipt.state = UpdateState::RolledBack;
+        receipt.finalized = true;
+        assert!(repeated_install(&receipt, hash, false));
+        assert!(!repeated_install(&receipt, hash, true));
+        receipt.request_id = "another-request".into();
+        assert!(!repeated_install(&receipt, hash, false));
+    }
+
     #[tokio::test]
     async fn missing_installation_files_do_not_bypass_a_loaded_agents_idle_gate() {
         let loaded = Some(Some(123));
@@ -553,10 +659,24 @@ mod tests {
                 ..Default::default()
             })
         };
-        assert!(!may_reinstall(loaded, false, terminals()).await);
-        assert!(may_reinstall(loaded, true, terminals()).await);
-        assert!(!may_reinstall(loaded, false, async { Err("unreachable".into()) }).await);
-        assert!(may_reinstall(loaded, false, async { Ok(LegacyActivity::default()) }).await);
-        assert!(may_reinstall(None, false, std::future::pending()).await);
+        let error = check_reinstall(loaded, false, terminals())
+            .await
+            .unwrap_err();
+        assert!(error.is::<UpdateNeedsRestart>());
+        assert!(error.to_string().contains("1 open terminals"));
+        assert!(check_reinstall(loaded, true, terminals()).await.is_ok());
+        assert!(
+            check_reinstall(loaded, false, async { Err("unreachable".into()) })
+                .await
+                .is_err()
+        );
+        assert!(
+            check_reinstall(loaded, false, async { Ok(LegacyActivity::default()) })
+                .await
+                .is_ok()
+        );
+        assert!(check_reinstall(None, false, std::future::pending())
+            .await
+            .is_ok());
     }
 }

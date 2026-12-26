@@ -868,14 +868,23 @@ impl AgentTaskHost {
                 tokio::select! {
                     envelope = input.recv() => {
                         let Some(envelope) = envelope else { break };
-                        if preview && !matches!(envelope.operation, TaskControlOperation::Create(_)) {
-                            use gitterm_core::preview::service::{classify_operation, preview_notice, Access};
-                            let class = classify_operation(&envelope.operation);
-                            if class.access != Access::Read {
-                                envelope.reply.send(Err(preview_notice(class.label)));
-                                continue;
-                            }
+                        use gitterm_core::preview::service::{classify_operation, preview_notice, Access};
+                        let class = classify_operation(&envelope.operation);
+                        if preview && !matches!(envelope.operation, TaskControlOperation::Create(_))
+                            && class.access != Access::Read
+                        {
+                            envelope.reply.send(Err(preview_notice(class.label)));
+                            continue;
                         }
+                        let _launch = if class.access == Access::Process {
+                            let Some(launch) = activity.admit_task_work() else {
+                                envelope.reply.send(Err("Agent updating".into()));
+                                continue;
+                            };
+                            Some(launch)
+                        } else {
+                            None
+                        };
                         let mut exec = executor.lock().await;
                         super::task_executor::dispatch(
                             &mut exec, envelope, &inputs, &mut runs,
@@ -885,8 +894,11 @@ impl AgentTaskHost {
                     }
                     Some((action, conversation, reply)) = action_rx.recv() => {
                         use super::protocol::v6::host_action_request::Action;
+                        let Some(work) = activity.admit_task_work() else {
+                            let _ = reply.send(Err("Agent updating".into()));
+                            continue;
+                        };
                         if let Some(Action::ReleaseWorkerFolder(request)) = action.action {
-                            let _work = activity.begin_task_work();
                             if let Some((job, _recovery_work)) = recovery_job.take() {
                                 recovery.finish_background(&executor, &receipt_root, &lock, job.await).await;
                             }
@@ -900,11 +912,11 @@ impl AgentTaskHost {
                         }
                         let mut exec = executor.lock().await;
                         match action.action {
-                            Some(Action::PublishTask(action)) => publishes.start(&exec, action, reply, activity.begin_task_work()),
+                            Some(Action::PublishTask(action)) => publishes.start(&exec, action, reply, work),
                             Some(Action::CleanupTaskWorktree(ref cleanup)) if publishes.busy(&cleanup.task_id) => {
                                 let _ = reply.send(Err("Wait for this task's publish to finish before cleaning up its worktree".into()));
                             }
-                            Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply, activity.begin_task_work()),
+                            Some(Action::CleanupTaskWorktree(action)) => cleanups.start(&mut exec, action, reply, work),
                             Some(Action::InspectTaskWorktree(action)) => match super::task_panel::inspect_worktree(&exec, &action.task_id, &action.expected_worktree) {
                                 Ok(job) => {
                                     tokio::spawn(async move { let _ = reply.send(job.await); });
@@ -929,8 +941,10 @@ impl AgentTaskHost {
                     Some(worktree_action) = worktree_rx.recv() => {
                         #[cfg(target_os = "macos")]
                         {
-                            let work = activity.begin_task_work();
-                            worktree_actions.start(&*executor.lock().await, worktree_action, work);
+                            match activity.admit_task_work() {
+                                Some(work) => worktree_actions.start(&*executor.lock().await, worktree_action, work),
+                                None => worktree_action.refuse_for_update(),
+                            }
                         }
                         #[cfg(not(target_os = "macos"))]
                         let () = worktree_action;
@@ -973,7 +987,7 @@ impl AgentTaskHost {
                         let due = recovery.take_due(Instant::now());
                         let receipts = receipt_root.clone();
                         let executor = executor.clone();
-                        let work = activity.begin_task_work();
+                        let Some(work) = activity.admit_task_work() else { continue };
                         let job = tokio::spawn(async move {
                             RecoverySchedule::sweep(&executor, &receipts, due, true).await
                         });

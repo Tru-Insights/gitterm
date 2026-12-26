@@ -46,6 +46,21 @@ pub enum UpdateState {
 }
 
 impl UpdateState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::UpdatePending => "update_pending",
+            Self::Draining => "draining",
+            Self::Activating => "activating",
+            Self::Starting => "starting",
+            Self::Restoring => "restoring",
+            Self::Done => "done",
+            Self::RolledBack => "rolled_back",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
     pub fn can_cancel(self) -> bool {
         matches!(self, Self::Staged | Self::UpdatePending | Self::Draining)
     }
@@ -99,7 +114,7 @@ impl RetainedBackup {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub request_id: String,
     pub kind: UpdateKind,
@@ -134,6 +149,7 @@ impl Receipt {
     pub(super) fn repair_only_hash(&self) -> Option<&str> {
         self.repair_only_sha256.as_deref().or_else(|| {
             (self.state == UpdateState::Failed
+                && self.prev_sha256.as_deref() != Some(&self.sha256)
                 && self
                     .last_error
                     .as_ref()

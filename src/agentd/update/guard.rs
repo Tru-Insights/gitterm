@@ -98,15 +98,22 @@ struct Attempts {
     count: u8,
 }
 
+fn attempts_for(root: &Path, receipt: &Receipt) -> Result<Option<Attempts>> {
+    Ok(read_json::<Attempts>(&root.join(ATTEMPTS_FILE))?
+        .filter(|row| row.nonce == receipt.arm_nonce && row.state == receipt.state))
+}
+
+pub(super) fn current_attempt(root: &Path, receipt: &Receipt) -> Result<u8> {
+    Ok(attempts_for(root, receipt)?.map_or(0, |attempt| attempt.count))
+}
+
 fn count_attempt(root: &Path, receipt: &Receipt) -> Result<u8> {
     let file = root.join(ATTEMPTS_FILE);
-    let mut attempts = read_json::<Attempts>(&file)?
-        .filter(|row| row.nonce == receipt.arm_nonce && row.state == receipt.state)
-        .unwrap_or(Attempts {
-            nonce: receipt.arm_nonce.clone(),
-            state: receipt.state,
-            count: 0,
-        });
+    let mut attempts = attempts_for(root, receipt)?.unwrap_or(Attempts {
+        nonce: receipt.arm_nonce.clone(),
+        state: receipt.state,
+        count: 0,
+    });
     attempts.count = attempts.count.saturating_add(1);
     write_synced(&file, 0o600, |output| {
         serde_json::to_writer(output, &attempts)?;
@@ -163,7 +170,30 @@ fn run_state(
             }
             Ok(())
         }
-        Done | RolledBack | Failed => finalize(paths, supervisor, snapshot),
+        Done => {
+            let outcome = if attempt <= ATTEMPT_LIMIT {
+                finalize(paths, supervisor, snapshot)
+            } else {
+                Err(anyhow::anyhow!("interrupted finalization"))
+            };
+            match outcome {
+                Err(error) if attempt >= ATTEMPT_LIMIT => {
+                    let Some((lock, mut latest)) = reacquire(paths, snapshot)? else {
+                        return Ok(());
+                    };
+                    consume_arm(&lock, &latest)?;
+                    latest.finalized = true;
+                    lock.write(&latest)?;
+                    eprintln!(
+                        "[update guard] {} done finalization exhausted its attempts: {error:#}",
+                        latest.request_id
+                    );
+                    Ok(())
+                }
+                result => result,
+            }
+        }
+        RolledBack | Failed => finalize(paths, supervisor, snapshot),
         state => bail!("unexpected state {state:?} in the update guard"),
     }
 }
@@ -438,7 +468,9 @@ fn restore_failed(
 }
 
 fn mark_repair_only(paths: &Paths, receipt: &mut Receipt) {
-    if hash_file(&paths.binary).is_ok_and(|installed| installed == receipt.sha256) {
+    if receipt.prev_sha256.as_deref() != Some(&receipt.sha256)
+        && hash_file(&paths.binary).is_ok_and(|installed| installed == receipt.sha256)
+    {
         receipt.repair_only_sha256 = Some(receipt.sha256.clone());
     }
 }

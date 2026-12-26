@@ -344,20 +344,30 @@ impl GitTermAgentService {
     }
 
     #[allow(clippy::result_large_err)] // Tonic handlers return Status by value.
-    fn admit_launch(&self) -> Result<(), Status> {
+    fn check_update_admission(&self) -> Result<(), Status> {
         #[cfg(target_os = "macos")]
         if self.repair_only {
             return Err(Status::failed_precondition("Agent update needs repair"));
         }
         #[cfg(target_os = "macos")]
-        if self
-            .updater
-            .as_ref()
-            .is_some_and(|updater| updater.is_draining())
-        {
+        if self.health_activity().is_draining() {
             return Err(Status::unavailable("Agent updating"));
         }
         Ok(())
+    }
+
+    #[allow(clippy::result_large_err)] // Tonic handlers return Status by value.
+    fn admit_launch(&self) -> Result<Option<super::lifecycle::TaskWork>, Status> {
+        self.check_update_admission()?;
+        #[cfg(target_os = "macos")]
+        if self.updater.is_some() {
+            return self
+                .health_activity()
+                .admit_task_work()
+                .map(Some)
+                .ok_or_else(|| Status::unavailable("Agent updating"));
+        }
+        Ok(None)
     }
 
     pub(super) fn health_activity(&self) -> &super::lifecycle::Activity {
@@ -1283,7 +1293,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<super::protocol::v6::TaskControlRequest>,
     ) -> Result<Response<super::protocol::v6::TaskControlResponse>, Status> {
-        self.admit_launch()?;
+        let _launch = self.admit_launch()?;
         let host = self
             .task_host()
             .filter(|h| h.owns_tasks())
@@ -1310,7 +1320,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<super::protocol::v6::HostActionRequest>,
     ) -> Result<Response<super::protocol::v6::HostActionResponse>, Status> {
-        self.admit_launch()?;
+        let _launch = self.admit_launch()?;
         let host = self
             .task_host()
             .filter(|h| h.owns_tasks())
@@ -1802,7 +1812,17 @@ impl GitTermAgent for GitTermAgentService {
                 Vec::new()
             },
             task_activity: match task_host {
-                Some(tasks) if owns_tasks => tasks.task_activity().await,
+                Some(tasks) if owns_tasks => {
+                    let count = tasks.task_activity().await;
+                    #[cfg(target_os = "macos")]
+                    if local_owner {
+                        count + self.health_activity().task_work_count() as u64
+                    } else {
+                        count
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    count
+                }
                 _ => 0,
             },
         }))
@@ -2277,7 +2297,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<StartSessionRequest>,
     ) -> Result<Response<Session>, Status> {
-        self.admit_launch()?;
+        let _launch = self.admit_launch()?;
         self.check_workspace_request(&request)?;
         let catalog_workspace = request
             .metadata()
@@ -2575,11 +2595,12 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<tonic::Streaming<ClaudeChatClientMessage>>,
     ) -> Result<Response<Self::ClaudeChatStream>, Status> {
-        self.admit_launch()?;
+        self.check_update_admission()?;
         let local = self.is_local(&request);
         let workspace_client = has_workspace_capability(request.metadata());
         let mut input = request.into_inner();
         let first = input.message().await?;
+        let _launch = self.admit_launch()?;
         let local_start = match first.as_ref().and_then(|message| message.message.as_ref()) {
             Some(claude_chat_client_message::Message::StartJson(json)) => {
                 Some((json.as_str(), None, false))
@@ -2739,7 +2760,7 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<tonic::Streaming<ClaudeChatClientMessage>>,
     ) -> Result<Response<Self::AcpChatStream>, Status> {
-        self.admit_launch()?;
+        self.check_update_admission()?;
         self.refuse_acp_in_preview()?;
         if !self.is_local(&request) {
             return Err(Status::permission_denied(
@@ -2761,6 +2782,7 @@ impl GitTermAgent for GitTermAgentService {
                 "ACP stream requires a sequenced open",
             ));
         };
+        let _launch = self.admit_launch()?;
         use super::local_host::acp::OpenAcp;
         let opened = tokio::task::spawn_blocking(move || {
             if attach.chat_id.is_empty() {
@@ -4399,10 +4421,12 @@ pub async fn serve_at(
         std::future::pending().await
     };
     let mut update = None;
+    let shutdown_signal = task_shutdown_signal();
+    tokio::pin!(shutdown_signal);
     let served = tokio::select! {
         result = &mut serving => result.map_err(|e| e.to_string()),
         () = &mut local_owner => unreachable!("the local owner listener never ends the agent"),
-        result = task_shutdown_signal() => result,
+        result = &mut shutdown_signal => result,
         () = &mut phone_server => unreachable!("phone monitor runs until server stops"),
         () = &mut keep_awake => unreachable!("keep-awake monitor runs until server stops"),
         drain = update_request => { update = Some(drain); Ok(()) },
@@ -4456,7 +4480,7 @@ pub async fn serve_at(
             () = &mut local_owner => unreachable!("the local owner listener never ends the agent"),
         };
         served?;
-        return drained.activate().await.map_err(Into::into);
+        return drained.activate(shutdown_signal).await.map_err(Into::into);
     } else {
         shutdown.await?;
     }
@@ -4499,11 +4523,13 @@ async fn serve_repair_only(
         std::future::pending::<Result<(), Box<dyn Error + Send + Sync>>>().await
     };
     let readonly = serve_bound(service.clone(), expected_token, own_token.clone(), listener);
+    let shutdown_signal = task_shutdown_signal();
+    tokio::pin!(shutdown_signal);
     tokio::select! {
         result = readonly => result.map_err(Into::into),
         result = owner_proof => result,
-        result = task_shutdown_signal() => result.map_err(Into::into),
-        Some(drain) = requested.recv() => drain.activate().await.map_err(Into::into),
+        result = &mut shutdown_signal => result.map_err(Into::into),
+        Some(drain) = requested.recv() => drain.activate(shutdown_signal).await.map_err(Into::into),
     }
 }
 

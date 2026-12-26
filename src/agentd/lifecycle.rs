@@ -19,14 +19,14 @@ const MIN_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Clone)]
 pub(super) struct Activity {
     sessions: watch::Sender<AgentActivity>,
-    task_work: watch::Sender<usize>,
+    task_work: watch::Sender<TaskWorkState>,
 }
 
 impl Default for Activity {
     fn default() -> Self {
         Self {
             sessions: watch::Sender::new(AgentActivity::default()),
-            task_work: watch::Sender::new(0),
+            task_work: watch::Sender::new(TaskWorkState::default()),
         }
     }
 }
@@ -80,16 +80,50 @@ impl Activity {
         self.sessions.subscribe()
     }
 
-    pub(super) fn begin_task_work(&self) -> TaskWork {
-        self.task_work.send_if_modified(|count| {
-            *count += 1;
-            *count == 1
+    pub(super) fn admit_task_work(&self) -> Option<TaskWork> {
+        let mut accepted = false;
+        self.task_work.send_if_modified(|state| {
+            if state.draining {
+                return false;
+            }
+            accepted = true;
+            state.count += 1;
+            state.count == 1
         });
-        TaskWork(self.task_work.clone())
+        accepted.then(|| TaskWork(self.task_work.clone()))
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn subscribe_task_work(&self) -> watch::Receiver<usize> {
+    pub(super) fn close_for_update(&self, force: bool) -> bool {
+        let sessions = self.sessions.borrow();
+        self.task_work.send_if_modified(|state| {
+            if state.draining
+                || !(force || (state.count == 0 && *sessions == AgentActivity::default()))
+            {
+                return false;
+            }
+            state.draining = true;
+            true
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn reopen_after_failed_drain(&self) {
+        self.task_work.send_modify(|state| state.draining = false);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_draining(&self) -> bool {
+        self.task_work.borrow().draining
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn task_work_count(&self) -> usize {
+        self.task_work.borrow().count
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn subscribe_task_work(&self) -> watch::Receiver<TaskWorkState> {
         self.task_work.subscribe()
     }
 
@@ -99,13 +133,19 @@ impl Activity {
     }
 }
 
-pub(super) struct TaskWork(watch::Sender<usize>);
+#[derive(Default)]
+pub(super) struct TaskWorkState {
+    pub(super) count: usize,
+    draining: bool,
+}
+
+pub(super) struct TaskWork(watch::Sender<TaskWorkState>);
 
 impl Drop for TaskWork {
     fn drop(&mut self) {
-        self.0.send_if_modified(|count| {
-            *count -= 1;
-            *count == 0
+        self.0.send_if_modified(|state| {
+            state.count -= 1;
+            state.count == 0
         });
     }
 }
@@ -239,6 +279,12 @@ impl Lifecycle for HealthService {
 
 impl HealthService {
     fn endpoint<T>(&self, request: &Request<T>) -> Option<SocketAddr> {
+        if request
+            .metadata()
+            .contains_key(gitterm_core::remote::metadata::CONNECTION)
+        {
+            return None;
+        }
         if super::local_owner_server::owner_proof(request).is_some() {
             self.owner_endpoint
         } else if self.distinct_legacy_owner && self.agent.is_local(request) {
@@ -275,18 +321,6 @@ fn update_receipt(
             receipt::{UpdatePolicy, UpdateState},
         },
     };
-    let state = match receipt.state {
-        UpdateState::Staged => "staged",
-        UpdateState::UpdatePending => "update_pending",
-        UpdateState::Draining => "draining",
-        UpdateState::Activating => "activating",
-        UpdateState::Starting => "starting",
-        UpdateState::Restoring => "restoring",
-        UpdateState::Done => "done",
-        UpdateState::RolledBack => "rolled_back",
-        UpdateState::Failed => "failed",
-        UpdateState::Cancelled => "cancelled",
-    };
     AgentUpdateReceipt {
         request_id: receipt.request_id.clone(),
         from_version: receipt.from.clone(),
@@ -297,7 +331,7 @@ fn update_receipt(
             UpdatePolicy::WhenIdle => AgentUpdatePolicy::WhenIdle,
         }
         .into(),
-        state: state.into(),
+        state: receipt.state.as_str().into(),
         last_error: receipt.last_error.as_ref().map(|error| AgentUpdateError {
             code: error.code.clone(),
             detail: error.detail.clone(),

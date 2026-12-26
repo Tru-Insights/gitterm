@@ -41,7 +41,9 @@ Use `--restart-agent` to approve interrupting active work. Use
 `--retry-failed-package` to retry a package that already failed, or
 `--rollback-agent` to ask the update guard to restore the previous compatible
 agent. A failed update or automatic rollback exits nonzero after the app
-installs.
+installs. If an older agent still has active work, the installer lists that
+work and exits with status 3. Rerun once the work finishes, or rerun with
+`--restart-agent` to end it and apply the update immediately.
 
 Roll out a release on the laptop first. Install the same package on the Mac
 mini only after the laptop reports `done <version>` for that package or

@@ -65,6 +65,21 @@ pub async fn stage(
         Ok((package, hash, lock, active, failure, armed))
     })
     .await?;
+    if let Some(active) = active.as_ref() {
+        let unfinished = !active.finalized || !active.state.is_end();
+        let same_request = requested_id == Some(active.request_id.as_str())
+            || (requested_id.is_none()
+                && active.kind == UpdateKind::Transition
+                && active.request_id == automatic_id(&active.from, &active.to, &hash));
+        if refuse_unfinished
+            && active.kind == kind
+            && active.sha256 == hash
+            && same_request
+            && (!retry || unfinished)
+        {
+            return Ok(active.clone());
+        }
+    }
     if let Some(error) = prior_failure {
         if !retry {
             bail!("package_failed_before {hash}: {}", error.detail);
@@ -362,7 +377,7 @@ impl Armed {
         self.arm.remove_if_current(&lock)
     }
 
-    pub(super) fn draining(&mut self, paths: &Paths) -> Result<()> {
+    pub(super) fn draining(&mut self, paths: &Paths) -> Result<Receipt> {
         let lock = UpdateLock::acquire(&paths.root, LOCK_TIMEOUT)?;
         let mut latest = self.current(&lock)?;
         if latest.state == UpdateState::Staged {
@@ -372,8 +387,8 @@ impl Armed {
             latest.transition(UpdateState::Draining)?;
         }
         lock.write(&latest)?;
-        self.receipt = latest;
-        Ok(())
+        self.receipt = latest.clone();
+        Ok(latest)
     }
 
     pub(super) fn activate(self, paths: &Paths, supervisor: &impl Supervisor) -> Result<Receipt> {
@@ -614,7 +629,11 @@ pub(in crate::agentd) fn startup(root: &Path) -> Result<StartupMode> {
         return Ok(StartupMode::Normal);
     }
     let supervisor = Launchd::current();
-    let begin = Instant::now();
+    let mut progress = StartupProgress {
+        last: None,
+        since: Instant::now(),
+    };
+    let mut process_digest = None;
     loop {
         let Some(receipt) = Receipt::read(root)? else {
             return Ok(StartupMode::Normal);
@@ -625,6 +644,7 @@ pub(in crate::agentd) fn startup(root: &Path) -> Result<StartupMode> {
         ) {
             return Ok(StartupMode::Normal);
         }
+        let attempt = guard::current_attempt(root, &receipt);
         let label = paths.guard_label();
         let outcome = (|| {
             if supervisor.job(&label)?.is_none() {
@@ -632,16 +652,63 @@ pub(in crate::agentd) fn startup(root: &Path) -> Result<StartupMode> {
             }
             supervisor.kick(&label)
         })();
-        if let Err(error) = outcome {
-            if begin.elapsed() >= Duration::from_secs(30)
-                && Some(running_sha256()?.as_str()) == receipt.prev_sha256.as_deref()
-            {
-                eprintln!("[agent update] guard unavailable after acknowledgement: {error:#}");
-                return Ok(StartupMode::GuardUnavailable);
+        let timeout = if outcome.is_err() { 30 } else { 60 };
+        if progress.stalled(
+            receipt.clone(),
+            attempt.as_ref().ok().copied(),
+            Instant::now(),
+            Duration::from_secs(timeout),
+        ) && process_digest
+            .get_or_insert_with(running_sha256)
+            .as_ref()
+            .is_ok_and(|digest| {
+                is_previous_process(
+                    &receipt,
+                    digest,
+                    std::env::var(GENERATION_ENV).ok().as_deref(),
+                )
+            })
+        {
+            if let Err(error) = attempt {
+                eprintln!("[agent update] could not read guard attempts: {error:#}");
             }
+            match outcome {
+                Err(error) => {
+                    eprintln!("[agent update] guard unavailable after acknowledgement: {error:#}")
+                }
+                Ok(()) => eprintln!("[agent update] guard made no progress for 60 seconds"),
+            }
+            return Ok(StartupMode::GuardUnavailable);
         }
         std::thread::sleep(Duration::from_secs(3));
     }
+}
+
+struct StartupProgress {
+    last: Option<(Receipt, Option<u8>)>,
+    since: Instant,
+}
+
+impl StartupProgress {
+    fn stalled(
+        &mut self,
+        receipt: Receipt,
+        attempt: Option<u8>,
+        now: Instant,
+        timeout: Duration,
+    ) -> bool {
+        let current = (receipt, attempt);
+        if self.last.as_ref() != Some(&current) {
+            self.last = Some(current);
+            self.since = now;
+        }
+        now.duration_since(self.since) >= timeout
+    }
+}
+
+fn is_previous_process(receipt: &Receipt, digest: &str, generation: Option<&str>) -> bool {
+    receipt.prev_sha256.as_deref() == Some(digest)
+        && (digest != receipt.sha256 || generation != receipt.candidate_generation.as_deref())
 }
 
 pub(in crate::agentd) fn candidate_commit(
@@ -752,6 +819,41 @@ pub(super) fn wait_for_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_image_may_serve_only_after_guard_progress_stalls() {
+        let start = Instant::now();
+        let mut progress = StartupProgress {
+            last: None,
+            since: start,
+        };
+        let timeout = Duration::from_secs(60);
+        let mut receipt = super::super::receipt::tests::sample();
+        receipt.state = UpdateState::Activating;
+        receipt.prev_sha256 = Some("previous".into());
+        receipt.candidate_generation = Some("next launch".into());
+        assert!(!progress.stalled(receipt.clone(), Some(1), start, timeout));
+        assert!(!progress.stalled(
+            receipt.clone(),
+            Some(1),
+            start + Duration::from_secs(59),
+            timeout
+        ));
+        assert!(!progress.stalled(receipt.clone(), Some(2), start + timeout, timeout));
+        let changed = start + Duration::from_secs(100);
+        receipt.state = UpdateState::Restoring;
+        assert!(!progress.stalled(receipt.clone(), Some(2), changed, timeout));
+        assert!(progress.stalled(receipt.clone(), Some(2), changed + timeout, timeout));
+        assert!(is_previous_process(&receipt, "previous", None));
+        assert!(!is_previous_process(&receipt, &receipt.sha256, None));
+        receipt.prev_sha256 = Some(receipt.sha256.clone());
+        assert!(!is_previous_process(
+            &receipt,
+            &receipt.sha256,
+            Some("next launch")
+        ));
+        assert!(is_previous_process(&receipt, &receipt.sha256, None));
+    }
 
     #[tokio::test]
     async fn first_install_repairs_a_half_present_pair_without_a_backup() {

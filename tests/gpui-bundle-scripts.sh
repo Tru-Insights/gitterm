@@ -119,7 +119,8 @@ case "$1" in
             first) echo install >> "$GPUI_TEST_ROOT/update-actions"; echo "done fixture" ;;
             busy)
                 echo transition >> "$GPUI_TEST_ROOT/update-actions"
-                echo "Agent update pending. Run the installer with --restart-agent."
+                echo "The agent has 1 open terminal. Rerun the installer with --restart-agent to end that work." >&2
+                exit 3
                 ;;
             lifecycle)
                 echo RequestUpdate >> "$GPUI_TEST_ROOT/update-actions"
@@ -393,8 +394,11 @@ install_script_updates_agent() {
     grep -Fxq install "$TEST_ROOT/update-actions"
     grep -Fxq 'done fixture' "$TEST_ROOT/update.log"
     printf 'busy\n' > "$TEST_ROOT/update-mode"
-    "$SCRIPT_DIR/install-gpui.sh" "$app" > "$TEST_ROOT/update.log"
-    grep -Fq 'Agent update pending' "$TEST_ROOT/update.log"
+    local busy_status=0
+    "$SCRIPT_DIR/install-gpui.sh" "$app" > "$TEST_ROOT/update.log" 2>&1 || busy_status=$?
+    [ "$busy_status" -eq 3 ] || fail "Expected an older busy agent to exit 3, got $busy_status"
+    grep -Fq '1 open terminal' "$TEST_ROOT/update.log"
+    grep -Fq -- '--restart-agent' "$TEST_ROOT/update.log"
     grep -Fxq transition "$TEST_ROOT/update-actions"
     assert_version 101
     printf 'lifecycle\n' > "$TEST_ROOT/update-mode"

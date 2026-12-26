@@ -60,6 +60,7 @@ fn install_with_package(
     uid: u32,
     launchctl: &dyn Launchctl,
     package: Option<&Path>,
+    job_loaded: impl FnOnce(&str) -> Result<bool>,
 ) -> Result<()> {
     if !home.is_absolute() {
         return Err("agent install requires an absolute HOME".into());
@@ -77,7 +78,7 @@ fn install_with_package(
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/{AGENT_SERVICE_LABEL}");
     // A loaded job retains its old ProgramArguments until it is booted out.
-    if launchctl.run(&["print", &service])? {
+    if job_loaded(&service)? {
         require_success(launchctl.run(&["bootout", &service])?, "bootout")?;
         // bootout returns before launchd has removed the job; bootstrapping
         // straight away fails with "Bootstrap failed: 5: Input/output error"
@@ -215,7 +216,16 @@ pub(super) fn install_first(
     gitterm::agentd::update::reset_for_first_install(paths, lock)?;
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
-    install_with_package(&paths.home, source, uid, &SystemLaunchctl, package)?;
+    install_with_package(&paths.home, source, uid, &SystemLaunchctl, package, |_| {
+        let current = gitterm::agentd::update::installed_agent_job(paths)?;
+        if current.is_some() && current != permitted_job {
+            return Err(
+                "The agent job changed before replacement. Rerun the installer to check its work."
+                    .into(),
+            );
+        }
+        Ok(current.is_some())
+    })?;
     super::desktop_install::retire_if_iced_closed(
         &paths.home,
         None,
@@ -225,18 +235,22 @@ pub(super) fn install_first(
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn missing_pair(paths: &gitterm::agentd::update::paths::Paths) -> Result<bool> {
-    let missing = |path: &Path| match fs::symlink_metadata(path) {
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+pub(super) fn installed_files(
+    paths: &gitterm::agentd::update::paths::Paths,
+) -> Result<(bool, bool)> {
+    let present = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     };
-    Ok(missing(&paths.binary)? && missing(&paths.plist)?)
+    Ok((present(&paths.binary)?, present(&paths.plist)?))
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
-    install_with_package(home, source, uid, launchctl, None)
+    install_with_package(home, source, uid, launchctl, None, |service| {
+        launchctl.run(&["print", service])
+    })
 }
 
 pub(super) fn launchd_plist(home: &Path, root: &Path) -> Result<Vec<u8>> {

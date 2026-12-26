@@ -48,6 +48,10 @@ fn main() {
 async fn agent_main() {
     if let Err(err) = run().await {
         eprintln!("gitterm-v6-agent: {err}");
+        #[cfg(target_os = "macos")]
+        if err.is::<update::UpdateNeedsRestart>() {
+            std::process::exit(update::UPDATE_NEEDS_RESTART);
+        }
         std::process::exit(1);
     }
 }

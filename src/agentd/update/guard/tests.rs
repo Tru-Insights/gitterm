@@ -695,6 +695,33 @@ fn scratch_launchd_recovers_without_manual_kick() {
 }
 
 #[test]
+fn done_finalization_stops_after_five_failures() {
+    let fixture = Fixture::new(Candidate::Good);
+    let paths = &fixture.paths;
+    let receipt = Receipt::read(&paths.root).unwrap().unwrap();
+    activate(paths, &fixture.supervisor, &receipt).unwrap();
+    fs::remove_file(paths.old_binary()).unwrap();
+    for attempt in 1..=ATTEMPT_LIMIT {
+        let outcome = supervise(paths, &fixture.supervisor);
+        let current = Receipt::read(&paths.root).unwrap().unwrap();
+        assert_eq!(current.state, UpdateState::Done);
+        assert_eq!(current.finalized, attempt == ATTEMPT_LIMIT);
+        assert_eq!(outcome.is_ok(), attempt == ATTEMPT_LIMIT);
+    }
+    let done = Receipt::read(&paths.root).unwrap().unwrap();
+    assert!(!actionable(&done));
+    let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+    let arm = Arm::claim(&lock).unwrap();
+    drop(lock);
+    let mut watched = None;
+    assert!(watch_arm(paths, &mut watched).unwrap());
+    let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+    arm.remove_if_current(&lock).unwrap();
+    drop(lock);
+    assert!(!watch_arm(paths, &mut watched).unwrap());
+}
+
+#[test]
 fn repair_keeps_good_prev() {
     let fixture = Fixture::new(Candidate::Exits);
     let paths = &fixture.paths;
@@ -709,6 +736,14 @@ fn repair_keeps_good_prev() {
     fixture.run();
     let receipt = Receipt::read(&paths.root).unwrap().unwrap();
     assert_eq!(receipt.state, UpdateState::Failed);
+    assert!(receipt.repair_only_hash().is_none());
+    let mut restore_failed = receipt.clone();
+    restore_failed.last_error = Some(UpdateFailure {
+        code: "restore_failed".into(),
+        detail: "fixture equal-hash repair failed".into(),
+    });
+    mark_repair_only(paths, &mut restore_failed);
+    assert!(restore_failed.repair_only_hash().is_none());
     assert_eq!(
         fs::read_to_string(paths.prev_binary()).unwrap(),
         "earlier backup"

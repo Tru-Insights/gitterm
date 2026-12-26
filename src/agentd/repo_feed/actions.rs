@@ -33,6 +33,12 @@ pub(in crate::agentd) struct WorktreeJob {
     reply: Reply,
 }
 
+impl WorktreeJob {
+    pub(in crate::agentd) fn refuse_for_update(self) {
+        let _ = self.reply.send(Err(Status::unavailable("Agent updating")));
+    }
+}
+
 type Reply = oneshot::Sender<Result<RepoWorktreeReceipt, Status>>;
 type WorktreeResult = Result<Option<Adoption>, Status>;
 pub(in crate::agentd) struct Adoption {

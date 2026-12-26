@@ -186,7 +186,14 @@ if [ -z "$ROLLBACK" ]; then
     set -- update --package "$CURRENT"
     [ "$RESTART_AGENT" = false ] || set -- "$@" --restart-agent
     [ "$RETRY_FAILED" = false ] || set -- "$@" --retry-failed-package
-    if ! "$agent" "$@"; then
+    if "$agent" "$@"; then
+        :
+    else
+        agent_status=$?
+        if [ "$agent_status" -eq 3 ]; then
+            echo "GitTerm GPUI installed successfully. The agent update still needs a restart." >&2
+            exit "$agent_status"
+        fi
         echo "GitTerm GPUI installed successfully. The agent update failed." >&2
         exit 1
     fi
