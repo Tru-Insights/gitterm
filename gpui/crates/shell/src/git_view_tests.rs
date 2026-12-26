@@ -1,5 +1,9 @@
 use super::*;
-use crate::{WorkspaceOwner, data::LocalData, workspace_status::WorkspaceStatus};
+use crate::{
+    WorkspaceOwner,
+    data::LocalData,
+    workspace_status::{Intent, WorkspaceStatus},
+};
 use ::core::prelude::v1::test;
 use gpui::{TestAppContext, VisualTestContext};
 use std::{
@@ -51,26 +55,85 @@ impl Fixture {
         this
     }
     fn git(&self, args: &[&str]) {
-        git(&self.root, args).unwrap();
+        let result = gitterm_core::git_status::git_command()
+            .current_dir(&self.root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "fixture git {args:?}: {result:?}");
     }
-    fn model(&self) -> (WorkspaceStatus, WorkspaceId) {
+    fn mount<'a>(&self, cx: &'a mut TestAppContext) -> Mounted<'a> {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_component::init);
         let mut model = WorkspaceStatus::default();
-        let id = model.add(self.root.clone(), Instant::now());
-        let status = gitterm_core::git_status::collect_repo_status(&self.root);
-        let workspace = &mut model.workspaces[0];
-        workspace.checked = true;
-        workspace.status.is_git_repo = status.is_git_repo;
-        workspace.status.branch_name = status.branch_name;
-        workspace.status.staged = status.staged;
-        workspace.status.unstaged = status.unstaged;
-        workspace.status.untracked = status.untracked;
-        (model, id)
+        let workspace = model.add(self.root.clone(), Instant::now());
+        let owner = cx.new(|cx| {
+            WorkspaceOwner::new(
+                model,
+                Some(crate::preview::tests::guarded_store(
+                    &self.dir.path().join("desktop"),
+                )),
+                cx,
+            )
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            GitView::new(workspace, Rc::new(LocalData(owner.clone())), cx)
+        });
+        let (sandbox, agent) =
+            crate::repo_client::attach_fixture_scope(cx, &self.root, &[&self.linked]);
+        owner.update(cx, |owner, cx| {
+            owner.dispatch(Intent::Activate(workspace), Instant::now(), cx)
+        });
+        view.update(cx, |view, cx| view.set_visible(true, cx));
+        wait(cx, |cx| owner.read(cx).model.status_view(workspace).checked);
+        Mounted {
+            workspace,
+            view,
+            owner,
+            cx,
+            _agent: agent,
+            _sandbox: sandbox,
+        }
     }
 }
 
+struct Mounted<'a> {
+    workspace: WorkspaceId,
+    view: Entity<GitView>,
+    owner: Entity<WorkspaceOwner>,
+    cx: &'a mut VisualTestContext,
+    _agent: crate::chat::agent_fixture::AgentFixture,
+    _sandbox: tempfile::TempDir,
+}
+
+fn wait(cx: &mut VisualTestContext, ready: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.run_until_parked();
+        if cx.read(&ready) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Repo fixture update did not arrive"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn worktrees(fixture: &mut Mounted<'_>, verify: impl FnOnce(&Snapshot)) {
+    let view = &fixture.view;
+    view.update(fixture.cx, |view, cx| view.show_worktrees_for_test(cx));
+    wait(fixture.cx, |cx| view.read(cx).revision.is_some());
+    view.read_with(fixture.cx, |view, _| {
+        verify(view.snapshot.as_ref().unwrap())
+    });
+}
+
 #[cfg(unix)]
-#[test]
-fn git_view_status_read_never_runs_fsmonitor_hook() {
+#[gpui::test]
+fn git_view_status_read_never_runs_fsmonitor_hook(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     let hooks = tempfile::tempdir().unwrap();
@@ -86,20 +149,24 @@ fn git_view_status_read_never_runs_fsmonitor_hook() {
     .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     fixture.git(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
-    let snapshot = collect(fixture.root.clone());
-    assert!(snapshot.worktrees.iter().any(|row| row.available));
+    worktrees(&mut fixture.mount(cx), |snapshot| {
+        assert!(snapshot.worktrees.iter().any(|row| row.available));
+    });
     assert!(!marker.exists(), "git view ran the fsmonitor hook");
     assert!(!fixture.root.join(".git/fsmonitor--daemon").exists());
     // Control: a plain status in the same repo does run the hook.
-    gitterm_core::git_status::collect_repo_status(&fixture.root);
+    fixture.git(&["status", "--porcelain=v2"]);
     assert!(marker.exists());
 }
 
-#[test]
-fn fixture_changes_have_iced_order_labels_counts_and_badges() {
+#[gpui::test]
+fn fixture_changes_have_iced_order_labels_counts_and_badges(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let fixture = Fixture::new();
-    let (model, id) = fixture.model();
-    let status = model.status_view(id);
+    let fixture = fixture.mount(cx);
+    let status = fixture.owner.read_with(fixture.cx, |owner, _| {
+        owner.model.status_view(fixture.workspace)
+    });
     let groups = sections(&status);
     assert_eq!(
         groups
@@ -127,38 +194,40 @@ fn fixture_changes_have_iced_order_labels_counts_and_badges() {
     assert!(sections(&empty).is_empty());
 }
 
-#[test]
-fn fixture_worktrees_and_branches_match_iced_sort_and_badges() {
+#[gpui::test]
+fn fixture_worktrees_and_branches_match_iced_sort_and_badges(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let fixture = Fixture::new();
-    let snapshot = collect(fixture.root.clone());
-    assert_eq!(snapshot.error, None);
-    assert_eq!(
-        snapshot.section_counts(),
-        [("W O R K T R E E S", 2), ("B R A N C H E S", 3)]
-    );
-    assert_eq!(snapshot.worktrees.len(), 2);
-    assert_eq!(
-        snapshot
-            .worktrees
-            .iter()
-            .map(|w| w.label())
-            .collect::<Vec<_>>(),
-        ["main", "linked"]
-    );
-    assert_eq!(snapshot.worktrees[0].badge(), "5 changed");
-    assert_eq!(snapshot.worktrees[0].counts, [2, 2, 1]);
-    assert!(snapshot.worktrees[0].current);
-    assert_eq!(snapshot.worktrees[1].badge(), "clean");
-    assert_eq!(snapshot.worktrees[1].path, fixture.linked);
-    assert_eq!(
-        snapshot
-            .branches
-            .iter()
-            .map(|b| (b.name.as_str(), b.marker()))
-            .collect::<Vec<_>>(),
-        [("main", "◆"), ("linked", "◇"), ("unused", "∙")]
-    );
-    assert_eq!(snapshot.branches[1].worktree, Some(fixture.linked));
+    worktrees(&mut fixture.mount(cx), |snapshot| {
+        assert_eq!(snapshot.error, None);
+        assert_eq!(
+            snapshot.section_counts(),
+            [("W O R K T R E E S", 2), ("B R A N C H E S", 3)]
+        );
+        assert_eq!(snapshot.worktrees.len(), 2);
+        assert_eq!(
+            snapshot
+                .worktrees
+                .iter()
+                .map(|w| w.label())
+                .collect::<Vec<_>>(),
+            ["main", "linked"]
+        );
+        assert_eq!(snapshot.worktrees[0].badge(), "5 changed");
+        assert_eq!(snapshot.worktrees[0].counts, [2, 2, 1]);
+        assert!(snapshot.worktrees[0].current);
+        assert_eq!(snapshot.worktrees[1].badge(), "clean");
+        assert_eq!(snapshot.worktrees[1].path, fixture.linked);
+        assert_eq!(
+            snapshot
+                .branches
+                .iter()
+                .map(|b| (b.name.as_str(), b.marker()))
+                .collect::<Vec<_>>(),
+            [("main", "◆"), ("linked", "◇"), ("unused", "∙")]
+        );
+        assert_eq!(snapshot.branches[1].worktree, Some(fixture.linked.clone()));
+    });
     let mut row = Worktree {
         detached: true,
         head: "1234567890".into(),
@@ -189,21 +258,23 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 #[gpui::test]
 fn toggle_clicks_switch_and_row_click_emits_existing_file_open(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    cx.background_executor.allow_parking();
-    cx.update(gpui_component::init);
     let fixture = Fixture::new();
-    let (model, workspace) = fixture.model();
-    let owner = cx.new(|cx| WorkspaceOwner::new(model, None, cx));
+    let Mounted {
+        workspace,
+        view,
+        owner,
+        cx,
+        _agent,
+        _sandbox,
+    } = fixture.mount(cx);
     let events = Rc::new(RefCell::new(Vec::new()));
     let received = events.clone();
-    cx.update(|cx| {
+    cx.update(|_, cx| {
         cx.subscribe(&owner, move |_, event: &crate::FileOpen, _| {
             received.borrow_mut().push(event.clone())
         })
         .detach();
     });
-    let (view, cx) =
-        cx.add_window_view(|_, cx| GitView::new(workspace, Rc::new(LocalData(owner.clone())), cx));
     cx.simulate_resize(size(px(360.), px(900.)));
     draw(cx);
     assert_eq!(view.read_with(cx, |view, _| view.mode), Mode::Changes);

@@ -4,14 +4,17 @@ use gitterm_gpui_review::model::Group;
 use gpui::{TestAppContext, VisualTestContext};
 use std::time::Duration;
 
-fn wait(cx: &mut VisualTestContext, predicate: impl Fn(&App) -> bool) {
+fn wait(cx: &mut VisualTestContext, what: &str, predicate: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         cx.run_until_parked();
         if cx.read(&predicate) {
             return;
         }
-        assert!(Instant::now() < deadline, "review outcome did not arrive");
+        assert!(
+            Instant::now() < deadline,
+            "review outcome did not arrive: {what}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -85,7 +88,9 @@ fn exercise_review(cx: &mut TestAppContext, git_first: bool) {
     });
     let owner = cx.read(|cx| shell.read(cx).owner.clone());
     let workspace = WorkspaceId::fixture(1);
-    wait(cx, |cx| {
+    let (_sandbox, _agent) = crate::repo_client::attach_fixture_scope(cx, &root, &[]);
+    owner.update(cx, |owner, cx| owner.refresh_repo_scope(cx));
+    wait(cx, "first status", |cx| {
         owner.read(cx).model.status_view(workspace).files.len() == 2
     });
     let review_id = format!("workspace-{}-review", layout::workspace_layout_key(&root));
@@ -142,7 +147,7 @@ fn exercise_review(cx: &mut TestAppContext, git_first: bool) {
         };
         (pane.clone(), review.clone())
     });
-    wait(cx, |cx| !review.read(cx).is_loading());
+    wait(cx, "first review", |cx| !review.read(cx).is_loading());
     cx.read(|cx| {
         let model = review.read(cx).model();
         assert!(model.error.is_none(), "{:?}", model.error);
@@ -172,14 +177,10 @@ fn exercise_review(cx: &mut TestAppContext, git_first: bool) {
     std::fs::write(root.join("first.txt"), "new patch\n").unwrap();
     cx.update(|_, cx| {
         owner.update(cx, |owner, cx| {
-            owner.dispatch(
-                Intent::Maintenance { focused: true },
-                Instant::now() + Duration::from_secs(60),
-                cx,
-            )
+            owner.dispatch(Intent::Wake, Instant::now(), cx)
         })
     });
-    wait(cx, |cx| {
+    wait(cx, "same-status content edit", |cx| {
         !owner.read(cx).model.status_view(workspace).loading
     });
     cx.read(|cx| {
@@ -196,14 +197,10 @@ fn exercise_review(cx: &mut TestAppContext, git_first: bool) {
     std::fs::write(root.join("added.txt"), "added\n").unwrap();
     cx.update(|_, cx| {
         owner.update(cx, |owner, cx| {
-            owner.dispatch(
-                Intent::Maintenance { focused: true },
-                Instant::now() + Duration::from_secs(120),
-                cx,
-            )
+            owner.dispatch(Intent::Wake, Instant::now(), cx)
         });
     });
-    wait(cx, |cx| {
+    wait(cx, "changed files reload", |cx| {
         let model = review.read(cx).model();
         model.files.iter().any(|f| f.key.1 == "added.txt")
             && model
@@ -221,15 +218,17 @@ fn exercise_review(cx: &mut TestAppContext, git_first: bool) {
     std::fs::write(root.join("hidden.txt"), "hidden\n").unwrap();
     cx.update(|_, cx| {
         owner.update(cx, |owner, cx| {
-            owner.dispatch(
-                Intent::Maintenance { focused: true },
-                Instant::now() + Duration::from_secs(180),
-                cx,
-            )
+            owner.dispatch(Intent::Wake, Instant::now(), cx)
         });
     });
-    wait(cx, |cx| {
-        !owner.read(cx).model.status_view(workspace).loading
+    wait(cx, "hidden status", |cx| {
+        owner
+            .read(cx)
+            .model
+            .status_view(workspace)
+            .files
+            .iter()
+            .any(|f| f.path == "hidden.txt")
     });
     cx.read(|cx| {
         assert!(
@@ -256,7 +255,7 @@ fn exercise_review(cx: &mut TestAppContext, git_first: bool) {
             shell.show_workspace_pane(workspace, &review_id, window, cx);
         })
     });
-    wait(cx, |cx| {
+    wait(cx, "reopened review", |cx| {
         review
             .read(cx)
             .model()
@@ -294,50 +293,4 @@ fn exercise_review(cx: &mut TestAppContext, git_first: bool) {
         assert!(!state.panes.contains_key(&review_id));
         state.store.save(&state.dock.read(cx).dump(cx)).unwrap();
     });
-}
-
-pub(crate) fn fixture_review(
-    owner: usize,
-    root: std::path::PathBuf,
-) -> Result<
-    (
-        gitterm_core::status::GitStatusSnapshot,
-        gitterm_gpui_review::model::Patches,
-    ),
-    String,
-> {
-    use gitterm_core::git_diff::{DiffRequest, collect_review_patches};
-    let status = gitterm_core::git_status::collect_repo_status(&root);
-    let snapshot = gitterm_core::status::GitStatusSnapshot {
-        tab_id: owner,
-        repo_path: status.root,
-        repo_name: status.repo_name,
-        branch_name: status.branch_name,
-        is_git_repo: status.is_git_repo,
-        staged: status.staged,
-        unstaged: status.unstaged,
-        untracked: status.untracked,
-        error: None,
-    };
-    if !snapshot.is_git_repo {
-        return Err(format!("not a Git repository: {}", root.display()));
-    }
-    let mut patches = gitterm_gpui_review::model::Patches::new();
-    for (group, files) in [
-        (Group::Staged, &snapshot.staged),
-        (Group::Unstaged, &snapshot.unstaged),
-        (Group::Untracked, &snapshot.untracked),
-    ] {
-        for file in files {
-            let request = DiffRequest {
-                root: root.clone(),
-                file_path: file.path.clone(),
-                staged: file.is_staged,
-            };
-            for patch in collect_review_patches(&request, 100, 20_000, 4 * 1024 * 1024)? {
-                patches.insert((group, patch.path), patch.patch.into());
-            }
-        }
-    }
-    Ok((snapshot, patches))
 }

@@ -792,10 +792,6 @@ impl ChatPane {
                 if let Some((workspace, session)) = self.tab_context {
                     owner.bind_mounted_caller(workspace, self.saved.uid.clone(), session);
                     if let Some(tab) = owner.model.session_contexts.get_mut(&session) {
-                        #[cfg(test)]
-                        {
-                            tab.observed_events = 0;
-                        }
                         tab.follow.tracker = Default::default();
                     }
                 }
@@ -1232,7 +1228,7 @@ mod tests {
     fn tab_context_chat_identity_reset_keeps_tab_and_restarts_follow_events(
         cx: &mut gpui::TestAppContext,
     ) {
-        use gitterm_core::chat::types::{HarnessEvent, ItemKind};
+        use gitterm_core::chat::types::HarnessEvent;
         let _test_app = crate::test_app::Cleanup::new(cx);
         cx.background_executor.allow_parking();
         let temp = tempfile::tempdir().unwrap();
@@ -1299,14 +1295,14 @@ mod tests {
                 chat.clone(),
             )
         });
-        let event = |path: &Path| {
-            RuntimeEvent::Harness(HarnessEvent::ItemStarted {
-                id: "same-tool-id".into(),
-                kind: ItemKind::ToolCall {
-                    name: "Read".into(),
-                    input: serde_json::json!({"file_path": path.join("fixture.txt")}),
+        let event = |path: Option<&Path>| {
+            RuntimeEvent::Harness(HarnessEvent::CheckoutContext(
+                gitterm_core::chat::types::CheckoutContext {
+                    checkout: path.map(Path::to_path_buf),
+                    branch: path.map(|_| "feature".into()),
+                    label: path.map(|_| "linked".into()),
                 },
-            })
+            ))
         };
         let wait_root = |path: &Path, cx: &mut gpui::VisualTestContext| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -1324,7 +1320,7 @@ mod tests {
             }
         };
         chat.update(cx, |chat, cx| {
-            chat.receive_runtime_event(&chat.runtime_source(), event(&linked), cx);
+            chat.receive_runtime_event(&chat.runtime_source(), event(Some(&linked)), cx);
             // An established conversation is longer than the reset's settings.
             for index in 0..8 {
                 chat.receive_runtime_event(
@@ -1339,16 +1335,20 @@ mod tests {
             }
         });
         wait_root(&linked, cx);
-        let (old_uid, count) = chat.read_with(cx, |chat, _| {
-            (chat.target().session_uid, chat.conversation_events().len())
+        let (old_uid, stamp, count) = chat.read_with(cx, |chat, _| {
+            (
+                chat.target().session_uid,
+                chat.runtime_source(),
+                chat.conversation_events().len(),
+            )
         });
         let new_count = chat.update(cx, |chat, cx| {
             chat.fresh_chat(cx);
             assert_eq!(chat.tab_context(), Some(binding));
             assert_ne!(chat.target().session_uid, old_uid);
             assert!(chat.controller.runtime.is_none());
-            // Reuse the tool id before observers see the shorter new stream.
-            chat.receive_runtime_event(&chat.runtime_source(), event(&repo), cx);
+            chat.receive_runtime_event(&chat.runtime_source(), event(None), cx);
+            chat.receive_runtime_event(&stamp, event(Some(&linked)), cx);
             chat.conversation_events().len()
         });
         assert!(new_count < count);
@@ -1358,10 +1358,6 @@ mod tests {
         wait_root(&repo, cx);
         shell.read_with(cx, |shell, cx| {
             assert_eq!(shell.active(cx).active_session, Some(binding.1));
-            assert_eq!(
-                owner.read(cx).model.session_contexts[&binding.1].observed_events,
-                new_count
-            );
         });
     }
 

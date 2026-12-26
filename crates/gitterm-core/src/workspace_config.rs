@@ -4,6 +4,52 @@ use crate::settings::WorkspaceColor;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+/// Canonicalize a directory and fold a linked worktree into its main checkout,
+/// preserving the relative subdirectory.
+/// A path that does not exist is compared as given.
+pub fn fold_worktree_checkout_path(path: &Path) -> PathBuf {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for dir in path.ancestors() {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return path;
+        }
+        if dot_git.is_file() {
+            let Some(main) = linked_worktree_main(&dot_git) else {
+                return path;
+            };
+            // `join("")` would add a trailing separator to the stored key.
+            return match path.strip_prefix(dir) {
+                Ok(below) if !below.as_os_str().is_empty() => main.join(below),
+                _ => main,
+            };
+        }
+    }
+    path
+}
+
+/// For a linked worktree's `.git` file (`gitdir: <main>/.git/worktrees/<n>`
+/// whose `commondir` names `<main>/.git`), the main checkout's root. `None`
+/// for anything else (a submodule's `.git` file has no `commondir`).
+fn linked_worktree_main(dot_git_file: &Path) -> Option<PathBuf> {
+    let contents = std::fs::read_to_string(dot_git_file).ok()?;
+    let gitdir = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))?;
+    let gitdir = PathBuf::from(gitdir.trim());
+    let gitdir = if gitdir.is_absolute() {
+        gitdir
+    } else {
+        dot_git_file.parent()?.join(gitdir)
+    };
+    let commondir = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = gitdir.join(commondir.trim());
+    let common = std::fs::canonicalize(&common).ok()?;
+    (common.file_name()? == ".git")
+        .then(|| common.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
 // Workspace persistence
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename = "WorkspacesFile")]
@@ -932,6 +978,7 @@ impl<C> WorkspacesFile<C> {
         let index = target.index(self)?;
         let manual = self.workspaces[index].repos_added.clone();
         for dir in dirs {
+            let dir = fold_worktree_checkout_path(&dir);
             let key = RepoKey::local(&dir);
             let workspace = &self.workspaces[index];
             if workspace

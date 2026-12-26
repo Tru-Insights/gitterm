@@ -26,7 +26,7 @@ pub(super) fn stale(revision: u64) -> Status {
     ));
     status
         .metadata_mut()
-        .insert("gitterm-repo-revision", revision.into());
+        .insert(gitterm_core::remote::repo::REVISION, revision.into());
     status
 }
 
@@ -208,38 +208,57 @@ impl Git {
     }
 }
 
-pub(super) fn branches(root: &Path) -> Result<Vec<RepoBranchRow>, String> {
-    read_branches(&Git::default(), root)
+pub(super) fn branches(
+    root: &Path,
+    include_remote_refs: bool,
+) -> Result<(Vec<RepoBranchRow>, Vec<String>), String> {
+    read_branch_refs(&Git::default(), root, include_remote_refs)
 }
 
 fn read_branches(git: &Git, root: &Path) -> Result<Vec<RepoBranchRow>, String> {
-    let text = git.text(
-        root,
-        &[
-            "--no-optional-locks",
-            "for-each-ref",
-            "refs/heads",
-            "--format=%(refname:short)%00%(objectname)%00%(HEAD)%00%(upstream:short)",
-        ],
-    )?;
-    text.lines()
-        .map(|line| {
-            let parts: Vec<_> = line.split('\0').collect();
-            let [name, head, marker, upstream] = parts.as_slice() else {
-                return Err(format!(
-                    "Read branches in {}: invalid ref record",
-                    root.display()
-                ));
-            };
-            Ok(RepoBranchRow {
+    read_branch_refs(git, root, false).map(|(branches, _)| branches)
+}
+
+fn read_branch_refs(
+    git: &Git,
+    root: &Path,
+    include_remotes: bool,
+) -> Result<(Vec<RepoBranchRow>, Vec<String>), String> {
+    let mut args = vec![
+        "--no-optional-locks",
+        "for-each-ref",
+        "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(HEAD)%00%(upstream:short)",
+        "refs/heads",
+    ];
+    if include_remotes {
+        args.push("refs/remotes");
+    }
+    let text = git.text(root, &args)?;
+    let mut branches = Vec::new();
+    let mut remote_refs = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<_> = line.split('\0').collect();
+        let [reference, name, head, marker, upstream] = parts.as_slice() else {
+            return Err(format!(
+                "Read branches in {}: invalid ref record",
+                root.display()
+            ));
+        };
+        if let Some(remote) = reference.strip_prefix("refs/remotes/") {
+            if !remote.ends_with("/HEAD") {
+                remote_refs.push(remote.to_owned());
+            }
+        } else {
+            branches.push(RepoBranchRow {
                 name: (*name).into(),
                 head: (*head).into(),
                 current: *marker == "*",
                 upstream: (!upstream.is_empty()).then(|| (*upstream).into()),
                 worktree: None,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok((branches, remote_refs))
 }
 
 pub(super) fn collect_worktrees(
@@ -261,60 +280,17 @@ fn read_worktrees(
     stop: &CancellationToken,
     allowed: impl Fn(&Path) -> bool,
 ) -> Result<Option<RepoWorktrees>, String> {
-    if stop.is_cancelled() {
+    let Some(rows) = read_worktree_topology(git, root, stop)? else {
         return Ok(None);
-    }
-    if root.canonicalize().ok().as_deref() != Some(root) {
-        return Err(format!("Repo checkout moved: {}", root.display()));
-    }
-    let output = git.text(
-        root,
-        &[
-            "--no-optional-locks",
-            "worktree",
-            "list",
-            "--porcelain",
-            "-z",
-        ],
-    )?;
+    };
     let mut snapshot = RepoWorktrees::default();
-    for records in output.split("\0\0") {
+    for RegisteredWorktree { mut row, canonical } in rows {
         if stop.is_cancelled() {
             return Ok(None);
         }
-        let mut records = records.split('\0');
-        let Some(path) = records
-            .next()
-            .and_then(|record| record.strip_prefix("worktree "))
-        else {
-            continue;
-        };
-        let path = PathBuf::from(path);
-        let canonical = path.canonicalize().ok();
-        let is_current = canonical.as_deref() == Some(root);
-        let mut row = RepoWorktreeRow {
-            path: canonical
-                .as_deref()
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned(),
-            current: is_current,
-            ..Default::default()
-        };
-        for record in records {
-            if let Some(head) = record.strip_prefix("HEAD ") {
-                row.head = head.into();
-            } else if let Some(branch) = record.strip_prefix("branch ") {
-                row.branch = branch.strip_prefix("refs/heads/").unwrap_or(branch).into();
-            } else if record == "detached" {
-                row.detached = true;
-            } else if record.starts_with("prunable") {
-                row.prunable = true;
-            }
-        }
         if let Some(path) = canonical.filter(|path| allowed(path) && path.is_dir()) {
             let collected;
-            let status = if is_current {
+            let status = if row.current {
                 current
             } else {
                 collected = git.checkout_status(&path);
@@ -372,6 +348,81 @@ fn read_worktrees(
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(Some(snapshot))
+}
+
+pub(super) fn worktree_topology(root: &Path) -> Result<RepoWorktrees, String> {
+    let rows = read_worktree_topology(&Git::default(), root, &CancellationToken::new())?
+        .ok_or("Repo worktree read cancelled")?;
+    Ok(RepoWorktrees {
+        worktrees: rows.into_iter().map(|worktree| worktree.row).collect(),
+        ..Default::default()
+    })
+}
+
+struct RegisteredWorktree {
+    row: RepoWorktreeRow,
+    canonical: Option<PathBuf>,
+}
+
+fn read_worktree_topology(
+    git: &Git,
+    root: &Path,
+    stop: &CancellationToken,
+) -> Result<Option<Vec<RegisteredWorktree>>, String> {
+    if stop.is_cancelled() {
+        return Ok(None);
+    }
+    if root.canonicalize().ok().as_deref() != Some(root) {
+        return Err(format!("Repo checkout moved: {}", root.display()));
+    }
+    let output = git.text(
+        root,
+        &[
+            "--no-optional-locks",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ],
+    )?;
+    let mut rows = Vec::new();
+    for records in output.split("\0\0") {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
+        let mut records = records.split('\0');
+        let Some(path) = records
+            .next()
+            .and_then(|record| record.strip_prefix("worktree "))
+        else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        let canonical = path.canonicalize().ok();
+        let is_current = canonical.as_deref() == Some(root);
+        let mut row = RepoWorktreeRow {
+            path: canonical
+                .as_deref()
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned(),
+            current: is_current,
+            ..Default::default()
+        };
+        for record in records {
+            if let Some(head) = record.strip_prefix("HEAD ") {
+                row.head = head.into();
+            } else if let Some(branch) = record.strip_prefix("branch ") {
+                row.branch = branch.strip_prefix("refs/heads/").unwrap_or(branch).into();
+            } else if record == "detached" {
+                row.detached = true;
+            } else if record.starts_with("prunable") {
+                row.prunable = true;
+            }
+        }
+        rows.push(RegisteredWorktree { row, canonical });
+    }
+    Ok(Some(rows))
 }
 
 fn changes<'a, T>(

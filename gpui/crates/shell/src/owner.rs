@@ -27,6 +27,8 @@ struct StatusWatch {
     revision: Option<u64>,
     review_revision: u64,
     root: PathBuf,
+    #[cfg(test)]
+    agent_stream_id: Option<String>,
 }
 
 pub(crate) struct RepoStatusChanged {
@@ -83,6 +85,8 @@ pub struct WorkspaceOwner {
     repo_watches: std::collections::HashMap<PathBuf, StatusWatch>,
     repo_workspace: Option<crate::WorkspaceId>,
     repo_authority: Option<(String, String)>,
+    pub(crate) repo_scope_generation: u64,
+    repo_capable: Option<bool>,
     repo_selected: Option<PathBuf>,
     #[cfg(test)]
     jobs: Arc<StatusRuntime>,
@@ -105,6 +109,9 @@ impl EventEmitter<WorkspaceRecoveryNotice> for WorkspaceOwner {}
 
 pub(crate) struct LocalCatalogVisibilityChanged(pub Vec<crate::WorkspaceId>);
 impl EventEmitter<LocalCatalogVisibilityChanged> for WorkspaceOwner {}
+
+pub(crate) struct LocalCatalogReconnected;
+impl EventEmitter<LocalCatalogReconnected> for WorkspaceOwner {}
 
 pub(crate) enum BottomTabTarget {
     CatalogId(String),
@@ -223,6 +230,7 @@ impl WorkspaceOwner {
                             if stale {
                                 owner.workspace_recovery_notice = None;
                                 cx.emit(WorkspaceRecoveryNotice);
+                                cx.emit(LocalCatalogReconnected);
                                 stale = false;
                             }
                         }
@@ -435,6 +443,8 @@ impl WorkspaceOwner {
             repo_watches: Default::default(),
             repo_workspace: None,
             repo_authority: None,
+            repo_scope_generation: 0,
+            repo_capable: None,
             repo_selected: None,
             #[cfg(test)]
             jobs,
@@ -763,18 +773,49 @@ impl WorkspaceOwner {
         for (&workspace, callers) in &self.mounted_callers {
             catalog.bind_mounted_tabs(workspace, callers);
         }
-        let repo_scope_changed = self.model.active().is_some_and(|id| {
-            match (self.iced_workspace(id), catalog.get(id)) {
+        let active = self.model.active();
+        let repo_scope_changed =
+            active.is_some_and(|id| match (self.iced_workspace(id), catalog.get(id)) {
                 (Some(old), Some(next)) => {
-                    old.dir != next.dir
+                    old.workspace_uid != next.workspace_uid
+                        || old.dir != next.dir
                         || old.repos != next.repos
                         || old.location != next.location
                         || old.remote_session != next.remote_session
                 }
                 _ => true,
-            }
-        });
+            });
+        let status_grant_changed = !repo_scope_changed
+            && (|| {
+                let id = active?;
+                let checkout = self.repo_selected.as_ref()?;
+                let session = *self.model.active_sessions.get(&id)?;
+                let next = catalog.get(id)?;
+                let old_tab = self.iced_tab(id, session);
+                let next_tab = catalog
+                    .tab_index(id, session)
+                    .and_then(|index| next.tabs.get(index));
+                if old_tab.map(|tab| (&tab.dir, &tab.repo_dir))
+                    == next_tab.map(|tab| (&tab.dir, &tab.repo_dir))
+                {
+                    return None;
+                }
+                // Only status follows a tab into a checkout outside the workspace
+                // grants. The catalog can acknowledge its new folder after the
+                // first status request has already been refused.
+                Some(
+                    !std::iter::once(&next.dir)
+                        .chain(&next.repos)
+                        .any(|dir| checkout.starts_with(dir)),
+                )
+            })()
+            .unwrap_or(false);
         let mut renamed = Vec::new();
+        let mut work_catalog_changed = self.iced_catalog().is_none_or(|old| {
+            old.source != catalog.source
+                || old.repos != catalog.repos
+                || old.claims != catalog.claims
+        });
         let changed_files: std::collections::HashSet<_> = self
             .model
             .workspaces
@@ -800,14 +841,44 @@ impl WorkspaceOwner {
                                 }
                             }
                         }
-                        old.dir != new.dir
+                        let files_changed = old.dir != new.dir
                             || old.location != new.location
                             || old.repos != new.repos
                             || old.home != new.home
-                            || old.chats != new.chats
+                            || old.chats != new.chats;
+                        work_catalog_changed = work_catalog_changed
+                            || files_changed
+                            || old.workspace_uid != new.workspace_uid
+                            || old.name != new.name
+                            || old.active != new.active
+                            || old.remote_session != new.remote_session
+                            || old.repos_added != new.repos_added
+                            || old.repos_removed != new.repos_removed
+                            || old.collapsed_issue_groups != new.collapsed_issue_groups
+                            || {
+                                let old_chats = old.tabs.iter().filter_map(|tab| {
+                                    Some((
+                                        tab.session_uid.as_deref(),
+                                        tab.chat_session_id.as_deref()?,
+                                    ))
+                                });
+                                let new_chats = new.tabs.iter().filter_map(|tab| {
+                                    Some((
+                                        tab.session_uid.as_deref(),
+                                        tab.chat_session_id.as_deref()?,
+                                    ))
+                                });
+                                !old_chats.clone().eq(new_chats.clone())
+                                    && old_chats.collect::<std::collections::HashSet<_>>()
+                                        != new_chats.collect()
+                            };
+                        files_changed
                     }
                     (None, None) => false,
-                    _ => true,
+                    _ => {
+                        work_catalog_changed = true;
+                        true
+                    }
                 };
                 changed.then_some(state.id)
             })
@@ -855,14 +926,19 @@ impl WorkspaceOwner {
             cx.notify();
         }
         if repo_scope_changed {
-            self.repo_watches.clear();
-            self.repo_selected = None;
+            self.refresh_repo_scope(cx);
+        } else if status_grant_changed {
+            if let Some(checkout) = self.repo_selected.take() {
+                self.repo_watches.remove(&checkout);
+            }
             self.sync_repo_status(cx);
         }
         cx.emit(CatalogPublished {
             mount_new,
             changed_files,
             renamed,
+            repo_scope_changed,
+            work_catalog_changed,
         });
     }
 
@@ -1321,9 +1397,81 @@ impl WorkspaceOwner {
         }
         tab.terminal_dir = Some(cwd.clone());
         tab.cwd = cwd.clone();
-        tab.repo = cwd;
+        tab.repo = cwd.clone();
         if self.model.active_sessions.get(&workspace) == Some(&session) {
             let root = tab.panel_root();
+            if self.repo_workspace == Some(workspace)
+                && root == cwd
+                && self.repo_selected.as_ref().is_some_and(|selected| {
+                    self.repo_watches.get(selected).is_some_and(|watch| {
+                        watch.state.is_git_repo
+                            && watch.revision.is_some()
+                            && (cwd.starts_with(&watch.root) || cwd.starts_with(selected))
+                    })
+                })
+                && let Some(executor) = self.executor.as_ref()
+                && let Ok(scope) = self.repo_scope(workspace, cx)
+            {
+                let directory = cwd.to_string_lossy().into_owned();
+                let discovery = executor.spawn(async move {
+                    let request = scope
+                        .request(pb::RepoListBranchesRequest {
+                            workspace_uid: scope.workspace_uid.clone(),
+                            checkout: directory,
+                            head_only: true,
+                            ..Default::default()
+                        })
+                        .ok()?;
+                    scope
+                        .client()
+                        .await
+                        .ok()?
+                        .list_branches(request)
+                        .await
+                        .ok()?
+                        .into_inner()
+                        .checkout
+                        .map(PathBuf::from)
+                });
+                let request = self
+                    .files
+                    .entry(workspace)
+                    .or_default()
+                    .refresh(workspace, cwd.clone());
+                self.run_file_job(request, cx);
+                cx.spawn(async move |owner, cx| {
+                    let checkout = discovery.await.ok().flatten();
+                    _ = owner.update(cx, |owner, cx| {
+                        let still_selected = owner.model.active() == Some(workspace)
+                            && owner.model.active_sessions.get(&workspace) == Some(&session);
+                        let existing = owner.repo_selected.as_ref().filter(|selected| {
+                            owner.repo_watches.get(*selected).is_some_and(|watch| {
+                                watch.revision.is_some() && checkout.as_ref() == Some(&watch.root)
+                            })
+                        });
+                        let Some(tab) = owner.model.session_contexts.get_mut(&session) else {
+                            return;
+                        };
+                        if tab.cwd != cwd || tab.panel_root() != root {
+                            return;
+                        }
+                        if let Some(selected) = existing.filter(|_| still_selected) {
+                            tab.repo.clone_from(selected);
+                        } else if still_selected {
+                            owner.dispatch(
+                                Intent::ContextChanged { workspace, root },
+                                Instant::now(),
+                                cx,
+                            );
+                        } else {
+                            owner.model.invalidate_session_status(session);
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
             self.dispatch(
                 Intent::ContextChanged { workspace, root },
                 Instant::now(),
@@ -1455,7 +1603,11 @@ impl WorkspaceOwner {
         );
         let sync_repo = refresh_files || matches!(&intent, Intent::Opened);
         #[cfg(test)]
-        let _commands = self.model.dispatch(intent, now);
+        let _commands = if sync_repo || self.repo_workspace.is_none() {
+            self.model.dispatch(intent, now)
+        } else {
+            Vec::new()
+        };
         #[cfg(not(test))]
         if sync_repo {
             self.model.dispatch(intent, now);
@@ -1557,16 +1709,6 @@ impl WorkspaceOwner {
                         target,
                     ) {
                         self.error = Some(error.to_string());
-                    } else {
-                        if let Some(job) = self.jobs.execute_with(
-                            executor.handle(),
-                            owner,
-                            command,
-                            gitterm_core::git_status::StatusReadOptions { fsmonitor: false },
-                        ) {
-                            let context = *self.status_contexts.entry(workspace).or_default();
-                            self.status_requests.insert(job, (workspace, context));
-                        }
                     }
                 }
             }
@@ -1698,6 +1840,26 @@ impl WorkspaceOwner {
         self.executor.clone()
     }
 
+    pub(crate) fn refresh_repo_scope(&mut self, cx: &mut Context<Self>) {
+        self.repo_scope_generation = self.repo_scope_generation.wrapping_add(1);
+        self.repo_watches.clear();
+        self.repo_selected = None;
+        self.sync_repo_status(cx);
+    }
+
+    pub(crate) fn set_repo_capability(
+        &mut self,
+        capable: bool,
+        previous: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.repo_capable.replace(capable).unwrap_or(previous) == capable {
+            return false;
+        }
+        self.refresh_repo_scope(cx);
+        true
+    }
+
     pub(crate) fn repo_scope(
         &self,
         workspace: crate::WorkspaceId,
@@ -1729,7 +1891,10 @@ impl WorkspaceOwner {
             .try_global::<crate::stage4_live::Stage4Live>()
             .and_then(crate::stage4_live::Stage4Live::agent_session)
             .ok_or("This Mac's agent is unavailable")?;
-        if !session.has_capability(gitterm_core::remote::repo::CAPABILITY) {
+        if !self
+            .repo_capable
+            .unwrap_or_else(|| session.has_capability(gitterm_core::remote::repo::CAPABILITY))
+        {
             return Err("Update agent".into());
         }
         Ok(session.repo_scope(uid, remote))
@@ -1749,6 +1914,14 @@ impl WorkspaceOwner {
     pub(crate) fn repo_subscription(&self) -> Option<(crate::WorkspaceId, usize)> {
         self.repo_workspace
             .map(|workspace| (workspace, self.repo_watches.len()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn repo_agent_stream(&self) -> Option<&str> {
+        self.repo_watches
+            .get(self.repo_selected.as_ref()?)?
+            .agent_stream_id
+            .as_deref()
     }
 
     fn sync_repo_status(&mut self, cx: &mut Context<Self>) {
@@ -1796,46 +1969,19 @@ impl WorkspaceOwner {
             .and_then(|id| self.model.session_contexts.get(id))
             .map(|tab| tab.panel_root())
             .unwrap_or_else(|| local.root.clone());
-        let mut roots = std::collections::HashSet::from([current.clone()]);
-        if let Some(saved) = self.iced_workspace(workspace) {
-            for (session, tab) in self
-                .iced_catalog()
-                .unwrap()
-                .tab_ids(workspace)
-                .iter()
-                .zip(&saved.tabs)
-            {
-                let root = self
-                    .model
-                    .session_contexts
-                    .get(session)
-                    .map(|context| context.panel_root())
-                    .unwrap_or_else(|| tab.repo_dir.as_ref().unwrap_or(&tab.dir).into());
-                roots.insert(root);
-            }
-        }
+        // Only the selected checkout has a visible status consumer. The
+        // workspace reducer retains the previous status for each saved tab.
         let selected = current;
-        if self.repo_selected.as_ref() != Some(&selected) {
-            if let Some(old) = self
-                .repo_selected
-                .take()
-                .and_then(|path| self.repo_watches.get(&path))
-            {
-                old.watch.demand(false, pb::RepoDemandEvent::Unspecified);
-            }
-            self.repo_selected = Some(selected.clone());
-        }
-        self.repo_watches.retain(|root, _| roots.contains(root));
-        for path in roots {
-            if self.repo_watches.contains_key(&path) {
-                continue;
-            }
+        self.repo_selected = Some(selected.clone());
+        self.repo_watches.retain(|root, _| root == &selected);
+        if !self.repo_watches.contains_key(&selected) {
+            let path = selected.clone();
             let (watch, mut updates) = repo_client::Watch::start(
                 executor.handle(),
                 scope.clone(),
                 path.to_string_lossy().into_owned(),
                 vec![pb::RepoField::Status],
-                self.git_visible && path == selected,
+                self.git_visible,
             );
             let root = path.clone();
             let _delivery = cx.spawn(async move |owner, cx| {
@@ -1863,15 +2009,21 @@ impl WorkspaceOwner {
                     revision: None,
                     review_revision: 0,
                     root: path,
+                    #[cfg(test)]
+                    agent_stream_id: None,
                 },
             );
         }
-        if self
-            .repo_watches
-            .get(&selected)
-            .is_some_and(|entry| entry.revision.is_some())
-        {
-            self.publish_repo_status(workspace, &selected, cx);
+        if let Some(entry) = self.repo_watches.get(&selected) {
+            if let Some(error) = &entry.state.git_status_error {
+                if entry.review_revision != 0 {
+                    self.publish_repo_status(workspace, &selected, cx);
+                } else {
+                    self.mark_repo_unavailable(workspace, error.clone(), cx);
+                }
+            } else if entry.revision.is_some() {
+                self.publish_repo_status(workspace, &selected, cx);
+            }
         }
     }
 
@@ -1923,7 +2075,12 @@ impl WorkspaceOwner {
                 checkout_moved,
             } => {
                 entry.revision = None;
-                entry.state.git_status_error = Some(detail.clone());
+                entry.state.git_status_loading = false;
+                entry.state.git_status_error = Some(if entry.review_revision != 0 {
+                    format!("Stale · {detail}")
+                } else {
+                    detail.clone()
+                });
                 if selected {
                     if checkout_moved
                         && let Some(session) = self.model.active_sessions.get(&workspace)
@@ -1963,6 +2120,10 @@ impl WorkspaceOwner {
                 return;
             }
             repo_client::Update::Event(event) => {
+                #[cfg(test)]
+                {
+                    entry.agent_stream_id = Some(event.stream_id.clone());
+                }
                 match event.update {
                     Some(CheckoutUpdate::Snapshot(snapshot)) => {
                         let Some(status) = snapshot.status else {
@@ -2043,6 +2204,7 @@ impl WorkspaceOwner {
             || branch_changed
             || local.status.repo_name != state.repo_name
             || local.status.is_git_repo != state.is_git_repo
+            || local.status.git_status_loading != state.git_status_loading
             || local.status.git_status_error != state.git_status_error
             || local.status.staged != state.staged
             || local.status.unstaged != state.unstaged
@@ -2170,15 +2332,16 @@ impl WorkspaceOwner {
                     .await
                 }
                 #[cfg(test)]
-                (Err(_), _) => {
+                (Err(error), _) => {
                     let owner = workspace.token() as usize;
                     tokio::task::spawn_blocking(move || match fixture_source? {
                         Some(source) => source.review(owner),
-                        None => crate::files_view::review_tests::fixture_review(owner, root),
+                        None => Err(error),
                     })
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|result| result)
+                    .map(Some)
                 }
                 (Ok(_), None) => {
                     Err(unavailable.unwrap_or_else(|| "Repository status is unavailable".into()))
@@ -2203,6 +2366,22 @@ impl WorkspaceOwner {
                     return;
                 }
                 state.finish();
+                let result = match result {
+                    Ok(Some(result)) => Ok(result),
+                    Err(error) => Err(error),
+                    Ok(None) => {
+                        state.retry_on_snapshot();
+                        let latest = owner
+                            .repo_selected
+                            .as_ref()
+                            .and_then(|path| owner.repo_watches.get(path))
+                            .and_then(|watch| watch.revision);
+                        if latest != revision {
+                            owner.request_review(workspace, false, cx);
+                        }
+                        return;
+                    }
+                };
                 let alive = view
                     .update(cx, |view, cx| view.finish_load(generation, result, cx))
                     .is_ok();
@@ -2272,6 +2451,8 @@ pub(crate) struct CatalogPublished {
     pub mount_new: bool,
     pub changed_files: std::collections::HashSet<crate::WorkspaceId>,
     pub renamed: Vec<(crate::WorkspaceId, String)>,
+    pub repo_scope_changed: bool,
+    pub work_catalog_changed: bool,
 }
 impl EventEmitter<CatalogPublished> for WorkspaceOwner {}
 impl EventEmitter<RepoStatusChanged> for WorkspaceOwner {}
@@ -2549,9 +2730,6 @@ mod parity_tests {
                 task_context: false,
                 panel_repo: None,
                 follow,
-                observed_events: 0,
-                follow_listing: false,
-                follow_pending: vec![],
             },
         );
         let owner = cx.new(|cx| WorkspaceOwner::new(model, None, cx));

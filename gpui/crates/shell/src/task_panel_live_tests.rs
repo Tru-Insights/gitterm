@@ -205,7 +205,7 @@ fn task_panel_delete_modal_sends_only_safe_cleanup(cx: &mut TestAppContext) {
         return;
     }
     use gitterm_core::remote::client::CleanupTaskWorktreeAction;
-    use gitterm_core::tasks::{CleanupInspection, WorkspaceLocationIdentity};
+    use gitterm_core::tasks::{CleanupInspection, CleanupRisk, WorkspaceLocationIdentity};
 
     let _cleanup = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();
@@ -261,7 +261,8 @@ fn task_panel_delete_modal_sends_only_safe_cleanup(cx: &mut TestAppContext) {
     let (shell, cx) = golive10_shell(&fixture, &host, cx);
     let panel = shell.update_in(cx, |shell, window, cx| shell.ensure_task_panel(window, cx));
     let inputs = panel_inputs(repo);
-    let inspect = |id, cx: &mut gpui::VisualTestContext| -> CleanupInspection {
+    let inspect = |id, reply, cx: &mut gpui::VisualTestContext| {
+        *fake.inspection_reply.lock().unwrap() = Some(reply);
         panel.update(cx, |panel, cx| panel.open_delete(id, &inputs, cx));
         let mut result = None;
         mirror_wait(cx, |cx| {
@@ -272,10 +273,31 @@ fn task_panel_delete_modal_sends_only_safe_cleanup(cx: &mut TestAppContext) {
             result.is_some()
         });
         crate::h2_tests::draw(cx);
-        result.unwrap().unwrap()
+        result.unwrap()
     };
-    for (id, dirty, unpushed) in [("dirty", true, 0), ("unpushed", false, 1)] {
-        let inspection = inspect(id, cx);
+    let reply = |id, dirty, unpushed_commits, risks| {
+        serde_json::to_value(CleanupInspection {
+            path_exists: id != "missing",
+            registered: id != "missing",
+            dirty,
+            unpushed_commits,
+            upstream: None,
+            risks,
+        })
+        .unwrap()
+    };
+    let mut old_reply = reply("clean", false, 0, vec![]);
+    old_reply.as_object_mut().unwrap().remove("path_exists");
+    assert!(inspect("clean", old_reply, cx).unwrap_err().contains("path_exists"));
+    assert!(cx.debug_bounds("task-delete-confirm").is_none());
+    panel.update(cx, |panel, cx| panel.write(PanelWrite::DeleteConfirm, &inputs, cx));
+    crate::h2_tests::click(cx, "task-delete-keep");
+
+    for (id, dirty, unpushed, risk) in [
+        ("dirty", true, 0, CleanupRisk::UncommittedChanges),
+        ("unpushed", false, 1, CleanupRisk::UnpushedCommits { count: 1 }),
+    ] {
+        let inspection = inspect(id, reply(id, dirty, unpushed, vec![risk]), cx).unwrap();
         assert_eq!(
             (inspection.dirty, inspection.unpushed_commits),
             (dirty, unpushed)
@@ -293,7 +315,12 @@ fn task_panel_delete_modal_sends_only_safe_cleanup(cx: &mut TestAppContext) {
         .into_iter()
         .enumerate()
     {
-        let inspection = inspect(id, cx);
+        let risks = if remove_checkout {
+            vec![]
+        } else {
+            vec![CleanupRisk::WorktreeMissing, CleanupRisk::WorktreeNotRegistered]
+        };
+        let inspection = inspect(id, reply(id, false, 0, risks), cx).unwrap();
         assert_eq!(
             (inspection.path_exists, inspection.registered),
             (remove_checkout, remove_checkout)

@@ -30,6 +30,7 @@ struct MirrorFake {
     controls: MirrorMutex<Vec<gitterm_core::remote::client::TaskControlRequest>>,
     fail_action: std::sync::atomic::AtomicBool,
     action_reply: MirrorMutex<Option<serde_json::Value>>,
+    inspection_reply: MirrorMutex<Option<serde_json::Value>>,
     facts: MirrorMutex<Vec<gitterm_core::remote::client::ChatFact>>,
     limits: MirrorMutex<gitterm_core::plan_limits::PlanLimitsFile>,
     resumed: MirrorMutex<Option<serde_json::Value>>,
@@ -91,6 +92,9 @@ impl MirrorLink for MirrorFake {
             .ok_or("fixture watch unavailable".into())
     }
     fn host_action(&self, action: MirrorAction) -> Result<serde_json::Value, String> {
+        if matches!(&action, MirrorAction::InspectTaskWorktree(_)) {
+            return self.inspection_reply.lock().unwrap().take().ok_or("missing fixture inspection".into());
+        }
         let resume = matches!(&action, MirrorAction::ResumeTaskWorker(_));
         let has_reply = matches!(&action, MirrorAction::SetRoutingPin(_) | MirrorAction::IndexOlderChats(_));
         self.actions.lock().unwrap().push(action);

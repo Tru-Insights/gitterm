@@ -4480,7 +4480,8 @@ fn refresh_runtime_failure_keeps_rows_and_allows_next_poll() {
         .expect("refresh due");
     let previous = format!("{:?}", plan.previous);
     assert!(!plan.previous.is_empty());
-    let result = refresh_branches(plan, Err(std::io::Error::other("fixture runtime failure")));
+    let result =
+        fixture_refresh_completion(plan, Err(std::io::Error::other("fixture runtime failure")));
     assert_eq!(format!("{:?}", result.branches), previous);
     assert_eq!(
         result.errors,

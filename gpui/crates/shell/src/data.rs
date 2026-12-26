@@ -914,18 +914,8 @@ impl IcedWorkData {
         previous: Option<&Self>,
         publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
-        let mut document = crate::workspace_config::read_iced_document(config)?;
-        document.normalize_repos();
-        Self::read_document(
-            config,
-            &document,
-            tasks,
-            id,
-            saved,
-            focus,
-            previous,
-            &crate::workspace_config::ChatFactsSource::fixture(config),
-            publish,
+        Self::read_with_progress(
+            config, tasks, None, id, saved, focus, previous, true, publish,
         )
     }
 
@@ -1008,11 +998,11 @@ impl IcedWorkData {
         focus: gitterm_core::work::summary::Focus,
         previous: Option<&Self>,
         measure_branches: bool,
-        publish: impl FnMut(&Self),
+        mut publish: impl FnMut(&Self),
     ) -> anyhow::Result<Self> {
         let mut document = crate::workspace_config::read_iced_document(config)?;
         document.normalize_repos();
-        Self::read_projected(
+        let mut data = Self::read_projected(
             config,
             &document,
             task_source,
@@ -1023,8 +1013,44 @@ impl IcedWorkData {
             previous,
             measure_branches,
             &crate::workspace_config::ChatFactsSource::fixture(config),
-            publish,
-        )
+            &mut publish,
+        )?;
+        if data.facts.local && measure_branches {
+            use gitterm_core::work::summary::{BranchStatus, GitdirStamp};
+            let summary = data.summary.clone();
+            let repositories: Vec<_> = data.facts.repos.iter().map(|row| row.dir.clone()).collect();
+            let mut publish_ownership = |owned: &[gitterm_core::work::summary::OwnedBranch]| {
+                data.branches = owned
+                    .iter()
+                    .cloned()
+                    .map(|mut owned| {
+                        owned.gone = !owned.checkout.is_dir();
+                        BranchStatus {
+                            owned,
+                            base: None,
+                            status: None,
+                            vs_base: None,
+                            error: None,
+                            stamp: GitdirStamp::default(),
+                            checked_at: std::time::SystemTime::now(),
+                        }
+                    })
+                    .collect();
+                data.publish_partial(previous, &mut publish);
+            };
+            data.branches = if summary.candidates.is_empty() && summary.issue_keys.is_empty() {
+                publish_ownership(&[]);
+                Vec::new()
+            } else {
+                crate::work_sidebar::fixture_branch_snapshot(
+                    saved,
+                    &summary,
+                    repositories,
+                    publish_ownership,
+                )?
+            };
+        }
+        Ok(data)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1227,12 +1253,6 @@ impl IcedWorkData {
             .iter()
             .filter_map(|t| t.worktree.path.clone())
             .collect();
-        #[cfg(test)]
-        let mut git = WorkGit(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
-        );
         let branches = vec![];
         if local {
             for dir in &saved.repos {
@@ -1297,8 +1317,7 @@ impl IcedWorkData {
                 {
                     continue;
                 }
-                #[cfg(test)]
-                let dir = git.main_checkout(&dir);
+                let dir = gitterm_core::guidelines::repo_key(&dir);
                 if facts.home.starts_with(&dir)
                     || facts.removed.contains(&dir)
                     || facts.repos.iter().any(|repo| repo.dir == dir)
@@ -1319,12 +1338,8 @@ impl IcedWorkData {
             }
         }
         for repo in &facts.repos {
-            #[cfg(test)]
             let common =
-                gitterm_core::work::documents::GitDiscovery::git_common_dir(&mut git, &repo.dir)
-                    .ok();
-            #[cfg(not(test))]
-            let common = Some(repo.dir.join(".git"));
+                documents::GitDiscovery::git_common_dir(&mut CatalogDocuments, &repo.dir).ok();
             let running = store
                 .tasks()
                 .iter()
@@ -1352,11 +1367,7 @@ impl IcedWorkData {
             task_worktrees,
         };
         let documents = if local && measure_branches {
-            #[cfg(test)]
-            let result = documents::scan(&request, &mut git);
-            #[cfg(not(test))]
-            let result = documents::scan(&request, &mut CatalogDocuments::default());
-            result
+            scan_work_documents(&request)
         } else {
             previous
                 .filter(|data| local && data.facts.id == id && data.facts.dir == facts.dir)
@@ -1444,47 +1455,9 @@ impl IcedWorkData {
             started.elapsed()
         );
         data.publish_partial(previous, &mut publish);
-        #[cfg(test)]
-        if local && measure_branches {
-            let result = git
-                .0
-                .block_on(gitterm_core::workspace_overview::refresh_with_discovery(
-                    gitterm_core::work::state::RefreshPlan {
-                        mode: gitterm_core::work::state::RefreshMode::Full,
-                        candidates: data.summary.candidates.clone(),
-                        issue_keys: data.summary.issue_keys.clone(),
-                        key_repos: data.summary.key_repos.clone(),
-                        previous: previous
-                            .map(|data| data.branches.clone())
-                            .unwrap_or_default(),
-                    },
-                    |owned| {
-                        data.branches = owned
-                            .iter()
-                            .cloned()
-                            .map(|mut owned| {
-                                owned.gone = !owned.checkout.is_dir();
-                                BranchStatus {
-                                    owned,
-                                    base: None,
-                                    status: None,
-                                    vs_base: None,
-                                    error: None,
-                                    stamp: GitdirStamp::default(),
-                                    checked_at: SystemTime::now(),
-                                }
-                            })
-                            .collect();
-                        data.publish_partial(previous, &mut publish);
-                    },
-                ));
-            data.branches = result.branches;
-            data.errors.extend(result.errors);
-        }
         if !measure_branches {
             data.retain_repos(previous);
         }
-        #[cfg(not(test))]
         if let Some(previous) = previous {
             data.branches.clone_from(&previous.branches);
         }
@@ -1584,84 +1557,6 @@ pub(crate) fn iced_chat_links(
         }
     }
     gitterm_core::chat_facts::runtime::store_links(store.delegations(), store.tasks(), &uid_to_chat)
-}
-
-#[cfg(test)]
-struct WorkGit(tokio::runtime::Runtime);
-#[cfg(test)]
-impl gitterm_core::work::documents::GitDiscovery for WorkGit {
-    fn list_worktrees(
-        &mut self,
-        repo: &std::path::Path,
-    ) -> Result<Vec<gitterm_core::work::summary::WorktreeInfo>, String> {
-        let mut rows = vec![];
-        self.0.block_on(gitterm_core::git_facts::run_git_records(
-            repo,
-            &[
-                "--no-optional-locks",
-                "worktree",
-                "list",
-                "--porcelain",
-                "-z",
-            ],
-            gitterm_core::git_facts::GIT_TIMEOUT,
-            b'\0',
-            |record| {
-                let field = std::str::from_utf8(record)
-                    .map_err(|error| format!("read worktrees in {}: {error}", repo.display()))?;
-                if let Some(path) = field.strip_prefix("worktree ") {
-                    rows.push(gitterm_core::work::summary::WorktreeInfo {
-                        path: std::path::Path::new(path)
-                            .canonicalize()
-                            .unwrap_or_else(|_| path.into()),
-                        branch: None,
-                    });
-                } else if let Some(branch) = field.strip_prefix("branch refs/heads/")
-                    && let Some(row) = rows.last_mut()
-                {
-                    row.branch = Some(branch.into());
-                }
-                Ok(true)
-            },
-        ))?;
-        Ok(rows)
-    }
-    fn git_common_dir(&mut self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        let dot_git = root.join(".git");
-        if dot_git.is_dir() {
-            return dot_git
-                .canonicalize()
-                .map_err(|error| format!("Resolve {}: {error}", dot_git.display()));
-        }
-        let path = self.text(
-            root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        Ok(path.trim().into())
-    }
-}
-#[cfg(test)]
-impl WorkGit {
-    fn main_checkout(&self, dir: &std::path::Path) -> std::path::PathBuf {
-        gitterm_core::workers::main_checkout(dir)
-    }
-    fn text(&self, root: &std::path::Path, args: &[&str]) -> Result<String, String> {
-        let mut read_args = vec!["--no-optional-locks"];
-        read_args.extend_from_slice(args);
-        let result = self.0.block_on(gitterm_core::git_facts::git_text(
-            root,
-            &read_args,
-            gitterm_core::git_facts::GIT_TIMEOUT,
-        ));
-        if let Err(error) = &result {
-            eprintln!(
-                "[work-sidebar] git {} in {}: {error}",
-                args.join(" "),
-                root.display()
-            );
-        }
-        result
-    }
 }
 
 // All local readers use core's per-home process owner, on blocking workers.
@@ -1925,12 +1820,6 @@ pub(crate) struct SessionContext {
     pub task_context: bool,
     pub panel_repo: Option<std::path::PathBuf>,
     pub follow: gitterm_core::session::SessionWorktree,
-    #[cfg(test)]
-    pub observed_events: usize,
-    #[cfg(test)]
-    pub follow_listing: bool,
-    #[cfg(test)]
-    pub follow_pending: Vec<Vec<std::path::PathBuf>>,
 }
 impl SessionContext {
     pub(crate) fn panel_root(&self) -> std::path::PathBuf {
@@ -1939,16 +1828,6 @@ impl SessionContext {
             .or_else(|| self.panel_repo.clone())
             .or_else(|| self.follow.panel_root().map(std::path::Path::to_path_buf))
             .unwrap_or_else(|| self.repo.clone())
-    }
-}
-
-#[cfg(test)]
-fn is_tool_input_delta(event: &gitterm_core::chat::types::HarnessEvent) -> bool {
-    use gitterm_core::chat::types::HarnessEvent;
-    match event {
-        HarnessEvent::ItemInputDelta { .. } => true,
-        HarnessEvent::SubagentEvent { event, .. } => is_tool_input_delta(event),
-        _ => false,
     }
 }
 
@@ -1988,111 +1867,6 @@ impl crate::WorkspaceOwner {
         }
     }
 
-    /// Tool inputs use the same streamed-input tracker and worktree decision
-    /// policy as Iced. Git discovery runs off the UI thread.
-    #[cfg(test)]
-    pub fn observe_session_worktree_events(
-        &mut self,
-        workspace: WorkspaceId,
-        session: SessionId,
-        events: &[gitterm_core::chat::state::AgentEvent],
-        cx: &mut gpui::Context<Self>,
-    ) {
-        let Some(tab) = self.model.session_contexts.get_mut(&session) else {
-            return;
-        };
-        if tab.task_context
-            || self
-                .model
-                .workspaces
-                .iter()
-                .any(|w| w.id == workspace && w.remote)
-        {
-            return;
-        }
-        #[cfg(test)]
-        let home: Option<std::path::PathBuf> = None;
-        #[cfg(not(test))]
-        let home = dirs::home_dir();
-        // State::record merges consecutive input deltas into the final row.
-        // Consume that row only once a later row makes it immutable; advancing
-        // by length while it is still growing loses every subsequent fragment.
-        let mutable_tail = matches!(events.last(),
-            Some(gitterm_core::chat::state::AgentEvent::Harness(event)) if is_tool_input_delta(event));
-        let ready = events.len() - usize::from(mutable_tail);
-        for event in events.iter().take(ready).skip(tab.observed_events) {
-            if let gitterm_core::chat::state::AgentEvent::Harness(event) = event {
-                let candidates = tab.follow.tracker.observe(event, home.as_deref());
-                if !candidates.is_empty() {
-                    tab.follow_pending.push(candidates);
-                }
-            }
-        }
-        tab.observed_events = ready;
-        if tab.follow_pending.is_empty() || tab.follow_listing {
-            return;
-        }
-        tab.follow_listing = true;
-        let repo = tab.repo.clone();
-        let read = cx.background_executor().spawn(async move {
-            let worktrees = gitterm_core::worktree_follow::list_worktrees(&repo);
-            (repo, worktrees)
-        });
-        cx.spawn(async move |owner, cx| {
-            let (repo, worktrees) = read.await;
-            _ = owner.update(cx, |owner, cx| {
-                let Some(tab) = owner.model.session_contexts.get_mut(&session) else {
-                    return;
-                };
-                tab.follow_listing = false;
-                let calls = std::mem::take(&mut tab.follow_pending);
-                if tab.task_context {
-                    return;
-                }
-                match worktrees {
-                    Ok(worktrees) => {
-                        let repo = gitterm_core::worktree_follow::resolve_for_match(&repo);
-                        for candidates in calls {
-                            let candidates: Vec<_> = candidates
-                                .iter()
-                                .map(|path| gitterm_core::worktree_follow::resolve_for_match(path))
-                                .collect();
-                            let decision = gitterm_core::worktree_follow::decide_all(
-                                &candidates,
-                                &repo,
-                                &worktrees,
-                            );
-                            let label = match &decision {
-                                gitterm_core::worktree_follow::FollowDecision::Follow(active) => {
-                                    Some(gitterm_core::worktree_follow::short_worktree_label(
-                                        &active.path,
-                                        &worktrees,
-                                        home.as_deref(),
-                                    ))
-                                }
-                                _ => None,
-                            };
-                            tab.follow.apply(decision, label);
-                        }
-                        if owner.model.active_sessions.get(&workspace) == Some(&session) {
-                            let root = tab.panel_root();
-                            owner.dispatch(
-                                crate::workspace_status::Intent::ContextChanged { workspace, root },
-                                std::time::Instant::now(),
-                                cx,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        owner.error = Some(format!("Follow session worktree: {error}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub fn toggle_session_worktree_follow(
         &mut self,
         workspace: WorkspaceId,
@@ -2119,20 +1893,17 @@ impl crate::WorkspaceOwner {
 #[cfg(test)]
 mod tab_context_tests {
     use super::*;
-    use gitterm_core::chat::{
-        state::AgentEvent,
-        types::{HarnessEvent, ItemKind},
-    };
+    use gitterm_core::chat::types::{CheckoutContext, HarnessEvent};
     use gpui::{AppContext, TestAppContext};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[gpui::test]
-    fn streamed_tool_inputs_survive_conversation_merging(cx: &mut TestAppContext) {
+    fn streamed_tool_inputs_preserve_prs_and_checkout_candidates(cx: &mut TestAppContext) {
         use gitterm_core::{
-            chat::state::{Intent, State},
             chat_facts::runtime::LiveFacts,
             harness::claude_parser::{ClaudeFrameParser, ParsedFrame},
             work::pr_created::CreatedPrs,
+            worktree_follow::ToolInputTracker,
         };
 
         let _app = crate::test_app::Cleanup::new(cx);
@@ -2142,96 +1913,41 @@ mod tab_context_tests {
             ),
             include_str!("../../../../tests/fixtures/claude/turn_pr_create_assistant_early.jsonl"),
         ];
-        // An observer can run between every fragment or after a whole batch.
+        // The host tracker consumes normalized events in stream order.
         for fixture in fixtures {
-            for batch in [1, 3, usize::MAX] {
-                for nested in [false, true] {
-                    let mut model = crate::workspace_status::WorkspaceStatus::default();
-                    let workspace = model.add("/repos/api".into(), Instant::now());
-                    let session = SessionId::fixture(41);
-                    model.session_contexts.insert(
-                        session,
-                        SessionContext {
-                            cwd: "/repos/api".into(),
-                            terminal_dir: None,
-                            repo: "/repos/api".into(),
-                            task_root: None,
-                            task_context: false,
-                            panel_repo: None,
-                            follow: Default::default(),
-                            observed_events: 0,
-                            // Keep candidates in the queue; this test needs no git discovery.
-                            follow_listing: true,
-                            follow_pending: Vec::new(),
-                        },
-                    );
-                    let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, None, cx));
-                    let mut parser = ClaudeFrameParser::new();
-                    let mut state = State::default();
-                    let mut live = LiveFacts::default();
-                    let mut prs = CreatedPrs::default();
-                    let mut created = Vec::new();
-                    let mut count = 0;
-                    for line in fixture.lines() {
-                        for frame in parser.parse_line(line) {
-                            let ParsedFrame::Event(mut event) = frame else {
-                                continue;
+            for nested in [false, true] {
+                let mut parser = ClaudeFrameParser::new();
+                let mut tracker = ToolInputTracker::default();
+                let mut paths = Vec::new();
+                let mut live = LiveFacts::default();
+                let mut prs = CreatedPrs::default();
+                let mut created = Vec::new();
+                for line in fixture.lines() {
+                    for frame in parser.parse_line(line) {
+                        let ParsedFrame::Event(mut event) = frame else {
+                            continue;
+                        };
+                        if nested {
+                            event = HarnessEvent::SubagentEvent {
+                                parent_tool_use_id: "placeholder-agent".into(),
+                                event: Box::new(event),
                             };
-                            if nested {
-                                event = HarnessEvent::SubagentEvent {
-                                    parent_tool_use_id: "placeholder-agent".into(),
-                                    event: Box::new(event),
-                                };
-                            }
-                            live.observe(&event, None);
-                            created.extend(prs.observe(&event));
-                            state.reduce(Intent::Record {
-                                event: AgentEvent::Harness(event),
-                                now_ms: None,
-                            });
-                            count += 1;
-                            if count % batch == 0 {
-                                owner.update(cx, |owner, cx| {
-                                    owner.observe_session_worktree_events(
-                                        workspace,
-                                        session,
-                                        &state.conversation,
-                                        cx,
-                                    )
-                                });
-                            }
                         }
+                        live.observe(&event, None);
+                        created.extend(prs.observe(&event));
+                        paths.extend(tracker.observe(&event, None));
                     }
-                    owner.update(cx, |owner, cx| {
-                        owner.observe_session_worktree_events(
-                            workspace,
-                            session,
-                            &state.conversation,
-                            cx,
-                        );
-                        // Re-observation must not duplicate a completed call.
-                        owner.observe_session_worktree_events(
-                            workspace,
-                            session,
-                            &state.conversation,
-                            cx,
-                        );
-                    });
-                    assert_eq!(
-                        created.iter().map(|pr| pr.key().id()).collect::<Vec<_>>(),
-                        ["fake/repo#1"]
-                    );
-                    assert_eq!(live.take_due(Instant::now(), true).unwrap().prs.len(), 1);
-                    owner.read_with(cx, |owner, _| {
-                        assert_eq!(
-                            owner.model.session_contexts[&session].follow_pending,
-                            vec![vec![std::path::PathBuf::from(
-                                "/repos/api-worktrees/feature"
-                            )]],
-                            "batch={batch}, nested={nested}"
-                        );
-                    });
                 }
+                assert_eq!(
+                    created.iter().map(|pr| pr.key().id()).collect::<Vec<_>>(),
+                    ["fake/repo#1"]
+                );
+                assert_eq!(live.take_due(Instant::now(), true).unwrap().prs.len(), 1);
+                assert_eq!(
+                    paths,
+                    [std::path::PathBuf::from("/repos/api-worktrees/feature")],
+                    "nested={nested}",
+                );
             }
         }
     }
@@ -2282,6 +1998,10 @@ mod tab_context_tests {
         let linked = linked.canonicalize().unwrap();
         let mut model = crate::workspace_status::WorkspaceStatus::default();
         let workspace = model.add(repo.clone(), Instant::now());
+        model.dispatch(
+            crate::workspace_status::Intent::Activate(workspace),
+            Instant::now(),
+        );
         let session = SessionId::fixture(41);
         model.active_sessions.insert(workspace, session);
         model.session_contexts.insert(
@@ -2294,43 +2014,17 @@ mod tab_context_tests {
                 task_context: false,
                 panel_repo: None,
                 follow: Default::default(),
-                observed_events: 0,
-                follow_listing: false,
-                follow_pending: Vec::new(),
             },
         );
         let owner = cx.new(|cx| crate::WorkspaceOwner::new(model, None, cx));
-        let events = vec![
-            AgentEvent::Harness(HarnessEvent::ItemStarted {
-                id: "read".into(),
-                kind: ItemKind::ToolCall {
-                    name: "Read".into(),
-                    input: serde_json::json!({"file_path": linked.join("new.txt")}),
-                },
-            }),
-            AgentEvent::Harness(HarnessEvent::ItemCompleted {
-                id: "read".into(),
-                output: String::new(),
-                is_error: false,
-            }),
-        ];
+        let context = CheckoutContext {
+            checkout: Some(linked.clone()),
+            branch: Some("feature".into()),
+            label: Some("linked".into()),
+        };
         owner.update(cx, |owner, cx| {
-            owner.observe_session_worktree_events(workspace, session, &events, cx)
+            owner.apply_session_checkout(workspace, session, context.clone(), cx);
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            if !owner.read_with(cx, |owner, _| {
-                owner.model.session_contexts[&session].follow_listing
-            }) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "worktree discovery did not finish"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
         owner.read_with(cx, |owner, _| {
             assert_eq!(owner.model.workspaces[0].root, linked);
             assert_eq!(owner.model.session_contexts[&session].cwd, repo);
@@ -2348,82 +2042,104 @@ mod tab_context_tests {
             assert_eq!(owner.model.workspaces[0].root, linked)
         });
         owner.update(cx, |owner, cx| {
-            owner.observe_session_worktree_events(workspace, session, &events, cx)
+            owner.apply_session_checkout(workspace, session, context, cx);
         });
         owner.read_with(cx, |owner, _| {
-            assert!(
-                !owner.model.session_contexts[&session].follow_listing,
-                "replaying unchanged events must not run discovery again"
-            )
+            assert_eq!(owner.model.workspaces[0].root, linked);
         });
     }
 }
 
-#[cfg(not(test))]
-#[derive(Default)]
-struct CatalogDocuments {
-    worktrees: std::collections::HashMap<
-        std::path::PathBuf,
-        Vec<gitterm_core::work::summary::WorktreeInfo>,
-    >,
-}
+struct CatalogDocuments;
 
-#[cfg(not(test))]
 impl gitterm_core::work::documents::GitDiscovery for CatalogDocuments {
     fn list_worktrees(
         &mut self,
         repo: &std::path::Path,
     ) -> Result<Vec<gitterm_core::work::summary::WorktreeInfo>, String> {
-        Ok(self.worktrees.get(repo).cloned().unwrap_or_default())
+        use gitterm_core::work::summary::WorktreeInfo;
+        use std::fs;
+
+        let common = self.git_common_dir(repo)?;
+        let main = if common.file_name().is_some_and(|name| name == ".git") {
+            common.parent().unwrap_or(repo)
+        } else {
+            repo
+        };
+        let mut rows = vec![WorktreeInfo {
+            path: main.to_path_buf(),
+            branch: None,
+        }];
+        let registrations = match fs::read_dir(common.join("worktrees")) {
+            Ok(registrations) => registrations,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(rows),
+            Err(error) => {
+                return Err(format!(
+                    "Read worktree registrations in {}: {error}",
+                    common.display()
+                ));
+            }
+        };
+        for entry in registrations {
+            let entry = entry.map_err(|error| format!("Read worktree registration: {error}"))?;
+            let admin = entry.path();
+            let Ok(marker) = fs::read_to_string(admin.join("gitdir")) else {
+                continue;
+            };
+            let marker = admin.join(marker.trim_end());
+            let Ok(marker) = marker.canonicalize() else {
+                continue;
+            };
+            let Some(checkout) = marker
+                .parent()
+                .filter(|_| marker.file_name().is_some_and(|name| name == ".git"))
+            else {
+                continue;
+            };
+            let registered = gitterm_core::workspace_overview::gitdir_of(checkout)
+                .and_then(|dir| dir.canonicalize().ok());
+            if registered.is_none() || registered != admin.canonicalize().ok() {
+                continue;
+            }
+            let branch = fs::read_to_string(admin.join("HEAD"))
+                .ok()
+                .and_then(|head| {
+                    head.trim_end()
+                        .strip_prefix("ref: refs/heads/")
+                        .map(str::to_owned)
+                });
+            rows.push(WorktreeInfo {
+                path: checkout.to_path_buf(),
+                branch,
+            });
+        }
+        rows[1..].sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(rows)
     }
+
     fn git_common_dir(&mut self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        let root = self
-            .worktrees
-            .iter()
-            .find(|(_, rows)| rows.iter().any(|row| row.path == root))
-            .map_or(root, |(repo, _)| repo.as_path());
-        Ok(root.join(".git"))
+        let gitdir = gitterm_core::workspace_overview::gitdir_of(root)
+            .ok_or_else(|| format!("Resolve repository metadata in {}", root.display()))?;
+        let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+            Ok(common) => gitdir.join(common.trim_end()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => gitdir,
+            Err(error) => {
+                return Err(format!(
+                    "Read common directory in {}: {error}",
+                    gitdir.display()
+                ));
+            }
+        };
+        common
+            .canonicalize()
+            .map_err(|error| format!("Resolve {}: {error}", common.display()))
     }
 }
 
 pub(crate) fn scan_work_documents(
     request: &gitterm_core::work::documents::ScanRequest,
-    branches: &[gitterm_core::work::summary::BranchStatus],
-) -> Result<gitterm_core::work::documents::ScanResult, String> {
-    #[cfg(test)]
-    let mut source = {
-        let _ = branches;
-        WorkGit(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())?,
-        )
-    };
-    #[cfg(not(test))]
-    let mut source = {
-        let mut source = CatalogDocuments::default();
-        for branch in branches {
-            let owned = &branch.owned;
-            let rows = source.worktrees.entry(owned.repo.clone()).or_default();
-            if rows.is_empty() && !owned.is_main {
-                rows.push(gitterm_core::work::summary::WorktreeInfo {
-                    path: owned.repo.clone(),
-                    branch: None,
-                });
-            }
-            if owned.is_main && rows.first().is_some_and(|row| row.path == owned.checkout) {
-                rows[0].branch.clone_from(&owned.branch);
-            } else if !owned.gone {
-                rows.push(gitterm_core::work::summary::WorktreeInfo {
-                    path: owned.checkout.clone(),
-                    branch: owned.branch.clone(),
-                });
-            }
-        }
-        source
-    };
-    Ok(gitterm_core::work::documents::scan(request, &mut source))
+) -> gitterm_core::work::documents::ScanResult {
+    gitterm_core::work::documents::scan(request, &mut CatalogDocuments)
 }
 
 #[cfg(test)]

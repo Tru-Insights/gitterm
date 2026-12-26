@@ -25,29 +25,38 @@ pub async fn review(
     owner: usize,
     root: PathBuf,
     revision: u64,
-) -> Result<(GitStatusSnapshot, Patches), String> {
+) -> Result<Option<(GitStatusSnapshot, Patches)>, String> {
+    match review_at(scope, owner, root, revision).await {
+        Ok(review) => Ok(Some(review)),
+        Err(error)
+            if error.code() == repo::Code::Aborted
+                && error.metadata().contains_key(repo::REVISION) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(repo::message(*error)),
+    }
+}
+
+async fn review_at(
+    scope: Scope,
+    owner: usize,
+    root: PathBuf,
+    revision: u64,
+) -> Result<(GitStatusSnapshot, Patches), Box<repo::Status>> {
     use pb::{repo_file_change::Group as WireGroup, repo_review_event::Update};
-    let request = scope
-        .request(pb::RepoReviewRequest {
-            workspace_uid: scope.workspace_uid.clone(),
-            checkout: root.to_string_lossy().into_owned(),
-            revision,
-        })
-        .map_err(repo::message)?;
-    let mut stream = scope
-        .client()
-        .await
-        .map_err(repo::message)?
-        .review(request)
-        .await
-        .map_err(repo::message)?
-        .into_inner();
+    let request = scope.request(pb::RepoReviewRequest {
+        workspace_uid: scope.workspace_uid.clone(),
+        checkout: root.to_string_lossy().into_owned(),
+        revision,
+    })?;
+    let mut stream = scope.client().await?.review(request).await?.into_inner();
     let mut status = None;
     let mut patches = Patches::new();
     let mut renames = BTreeMap::new();
-    while let Some(event) = stream.message().await.map_err(repo::message)? {
+    while let Some(event) = stream.message().await? {
         if event.revision != revision {
-            return Err("Repo review revision changed".into());
+            return Err(repo::Status::internal("Repo review revision changed").into());
         }
         match event.update {
             Some(Update::Status(value)) => status = Some(repo::status_snapshot(value, owner)),
@@ -56,7 +65,7 @@ pub async fn review(
                     Ok(WireGroup::Staged) => Group::Staged,
                     Ok(WireGroup::Unstaged) => Group::Unstaged,
                     Ok(WireGroup::Untracked) => Group::Untracked,
-                    _ => return Err("Invalid Repo review group".into()),
+                    _ => return Err(repo::Status::internal("Invalid Repo review group").into()),
                 };
                 let key = (group, patch.path);
                 if let Some(old_path) = patch.old_path {
@@ -64,10 +73,11 @@ pub async fn review(
                 }
                 patches.insert(key, patch.patch.into());
             }
-            None => return Err("Empty Repo review event".into()),
+            None => return Err(repo::Status::internal("Empty Repo review event").into()),
         }
     }
-    let mut status = status.ok_or("Repo review contained no status")?;
+    let mut status =
+        status.ok_or_else(|| repo::Status::internal("Repo review contained no status"))?;
     for (group, files) in [
         (Group::Staged, &mut status.staged),
         (Group::Unstaged, &mut status.unstaged),
@@ -164,15 +174,19 @@ pub async fn target(
         .list_branches(
             scope
                 .request(pb::RepoListBranchesRequest {
+                    include_remote_refs: true,
                     workspace_uid: scope.workspace_uid.clone(),
                     checkout: checkout.clone(),
+                    ..Default::default()
                 })
                 .map_err(repo::message)?,
         )
         .await
         .map_err(repo::message)?
-        .into_inner()
-        .branches;
+        .into_inner();
+    if branches.is_git_repo == Some(false) {
+        return Err("Checkout is not a Git repository".into());
+    }
     let mut stream = client
         .watch_branches(
             scope
@@ -196,11 +210,14 @@ pub async fn target(
         .and_then(|event| event.branches.into_iter().next())
         .ok_or("Repo returned no branch status")?;
     let mut references = std::collections::BTreeMap::new();
-    for branch in branches {
+    for branch in branches.branches {
         references.insert(branch.name, BaseSource::Local);
         if let Some(upstream) = branch.upstream {
             references.entry(upstream).or_insert(BaseSource::Remote);
         }
+    }
+    for reference in branches.remote_refs {
+        references.entry(reference).or_insert(BaseSource::Remote);
     }
     let choices = references
         .into_iter()

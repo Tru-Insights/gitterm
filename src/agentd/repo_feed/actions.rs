@@ -6,7 +6,10 @@ use std::{
 
 use gitterm_core::{
     task_worktree::{self, AdoptWorktreeRequest},
-    tasks::{TaskLifecycle, TaskRecord, TaskStore, TaskWorktree, TaskWorktreeState},
+    tasks::{
+        ObjectiveDeliveryState, TaskLifecycle, TaskRecord, TaskSessionRecord, TaskStore,
+        TaskWorktree, TaskWorktreeState,
+    },
     workspace_config::RepoKey,
 };
 use tokio::{
@@ -31,7 +34,11 @@ pub(in crate::agentd) struct WorktreeJob {
 }
 
 type Reply = oneshot::Sender<Result<RepoWorktreeReceipt, Status>>;
-type WorktreeResult = Result<Option<TaskRecord>, Status>;
+type WorktreeResult = Result<Option<Adoption>, Status>;
+pub(in crate::agentd) struct Adoption {
+    task: TaskRecord,
+    tabs: Vec<pb::RepoAdoptedTab>,
+}
 pub(in crate::agentd) type WorktreeEvent = Result<(Id, WorktreeResult), tokio::task::JoinError>;
 
 struct PendingWorktree {
@@ -124,7 +131,7 @@ impl WorktreeActions {
         #[cfg(test)]
         let before_git = feeds.before_worktree_git.lock().unwrap().take();
         let job = self.jobs.spawn_blocking(move || {
-            let fresh = admit(writer, uid, &root.to_string_lossy(), allow_linked)?;
+            let fresh = admit(writer, uid, &root.to_string_lossy(), allow_linked, false)?;
             if fresh.catalog_id != catalog_id || fresh.repo()? != root {
                 return Err(Status::permission_denied(
                     "worktree action checkout grant changed",
@@ -135,7 +142,14 @@ impl WorktreeActions {
                 before_git();
             }
             match action {
-                Action::Adopt(_) => adopted_task(&root, &fresh.name, &worktree).map(Some),
+                Action::Adopt(adopt) => adopted_task(
+                    &root,
+                    &fresh.name,
+                    &worktree,
+                    &fresh.writer,
+                    &adopt.mounted_parked_tab_ids,
+                )
+                .map(Some),
                 Action::Remove(_) => {
                     task_worktree::remove_unmanaged_worktree_blocking(&root, &worktree, force)
                         .map(|()| None)
@@ -242,7 +256,7 @@ impl WorktreeActions {
             .remove(&id)
             .expect("pending Repo worktree action");
         let result = match result {
-            Ok(Some(task)) => {
+            Ok(Some(Adoption { task, tabs })) => {
                 let task_id = task.task_id.clone();
                 if pending.scope.is_current() {
                     exec.host
@@ -250,7 +264,7 @@ impl WorktreeActions {
                         .as_mut()
                         .ok_or_else(task_store_unavailable)
                         .and_then(|store| insert_task(store, task))
-                        .map(|()| Some(task_id))
+                        .map(|()| (Some(task_id), tabs))
                 } else {
                     Err(Status::permission_denied(
                         "worktree action checkout grant changed",
@@ -260,7 +274,7 @@ impl WorktreeActions {
             Ok(None) => {
                 self.failed_removals.remove(&pending.retry_key);
                 pending.feeds.refresh_worktrees(&pending.scope.checkout);
-                Ok(None)
+                Ok((None, Vec::new()))
             }
             Err(error) => {
                 if !pending.force && task_worktree::offer_force(error.message()) {
@@ -270,10 +284,11 @@ impl WorktreeActions {
                 Err(error)
             }
         };
-        let result = result.map(|task_id| {
+        let result = result.map(|(task_id, adopted_tabs)| {
             let receipt = RepoWorktreeReceipt {
                 request_id: pending.request_key.1.clone(),
                 task_id,
+                adopted_tabs,
             };
             self.receipts.insert(pending.request_key, receipt.clone());
             receipt
@@ -311,7 +326,13 @@ fn check_removal(root: &Path, worktree: &Path, owner: Option<&str>) -> Result<()
         .map_err(Status::failed_precondition)
 }
 
-fn adopted_task(root: &Path, workspace: &str, worktree: &Path) -> Result<TaskRecord, Status> {
+fn adopted_task(
+    root: &Path,
+    workspace: &str,
+    worktree: &Path,
+    writer: &super::CatalogWriter,
+    mounted_parked_tab_ids: &[String],
+) -> Result<Adoption, Status> {
     let resolution = task_worktree::resolve_worktree_adoption_blocking(&AdoptWorktreeRequest {
         repository_path: root.into(),
         worktree_path: worktree.into(),
@@ -333,9 +354,79 @@ fn adopted_task(root: &Path, workspace: &str, worktree: &Path) -> Result<TaskRec
     task.lifecycle = TaskLifecycle::Ready;
     task.worktree = TaskWorktree {
         state: TaskWorktreeState::Ready,
-        path: Some(worktree),
+        path: Some(worktree.clone()),
     };
-    Ok(task)
+    let snapshot = writer
+        .snapshot()
+        .map_err(super::workspace_catalog::rpc::status)?;
+    let mounted_parked: std::collections::HashSet<_> =
+        mounted_parked_tab_ids.iter().map(String::as_str).collect();
+    let mut tabs = Vec::new();
+    for workspace in snapshot.document["workspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if !workspace["remote_session"].is_null()
+            || !workspace["location"].is_null() && workspace["location"]["kind"] != "local"
+        {
+            continue;
+        }
+        let Some(workspace_uid) = workspace["workspace_uid"].as_str() else {
+            continue;
+        };
+        let open = workspace["active"].as_bool().unwrap_or(true);
+        if !open && mounted_parked.is_empty() {
+            continue;
+        }
+        for tab in workspace["tabs"].as_array().into_iter().flatten() {
+            let Some(catalog_tab_id) = tab[gitterm_core::remote::catalog::CATALOG_TAB_ID].as_str()
+            else {
+                continue;
+            };
+            if !open && !mounted_parked.contains(catalog_tab_id) {
+                continue;
+            }
+            if !tab["task_id"].is_null()
+                || ![&tab["dir"], &tab["repo_dir"]].into_iter().any(|dir| {
+                    dir.as_str().is_some_and(|dir| {
+                        resolve_existing_prefix(Path::new(dir)).starts_with(&worktree)
+                    })
+                })
+            {
+                continue;
+            }
+            let task_session_id = TaskRecord::fresh_id();
+            let session_uid = tab["session_uid"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(TaskRecord::fresh_id);
+            let label = if tab["tab_kind"] == "agent" {
+                "Agent"
+            } else {
+                "Terminal"
+            };
+            task.sessions.push(TaskSessionRecord {
+                task_session_id: task_session_id.clone(),
+                label: label.into(),
+                harness: None,
+                conversation: None,
+                objective_delivery: ObjectiveDeliveryState::NotDelivered,
+                worker: None,
+                extra: Default::default(),
+                launch_identity: None,
+                created_at: timestamp.clone(),
+                updated_at: timestamp.clone(),
+            });
+            tabs.push(pb::RepoAdoptedTab {
+                workspace_uid: workspace_uid.into(),
+                catalog_tab_id: catalog_tab_id.into(),
+                session_uid,
+                task_session_id,
+            });
+        }
+    }
+    Ok(Adoption { task, tabs })
 }
 
 fn insert_task(store: &mut TaskStore, task: TaskRecord) -> Result<(), Status> {

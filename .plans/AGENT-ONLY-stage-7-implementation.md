@@ -208,6 +208,16 @@ Stage 7 adds title tracking in those existing parser paths (slice 6, D9).
 
 ### 1.6 Assigned to other stages (checked by the Stage 7 guard)
 
+Four call sites remain in the desktop's Repo guard as explicit exceptions.
+The Repo cutover has not eliminated every desktop Git operation.
+
+| Call site | Work and frequency | Required agent data |
+|---|---|---|
+| `S/chat.rs:922`, `review_request::review_context` | Resolves the workflow or inferred base, short HEAD, dirty state and ahead count each time the review popover opens. | The branch feed uses the Work base policy and lacks the review popover's workflow-base decision. |
+| `S/remote_shell.rs:2696`, `launch::restored_terminal_paths` | Discovers a checkout through libgit2 when restoring each local terminal that lacks `repo_dir`. This launches no Git subprocess. | Restore needs the answer before a terminal exists, including when there is no ready checkout feed. |
+| `S/chat/background.rs:62`, `turn_snapshots::maintain_projected_cancellable` | Maintains turn-snapshot refs on startup and on chat or workspace cleanup. | The existing snapshot checkout request lists paths. It cannot prune projected refs on the agent. |
+| `S/work_sidebar.rs:2754`, `gh_identity::repository_slug_for` | Reads origin once per candidate while resolving a clicked PR review link. | The PR watcher identifies the PR, and Repo branch rows lack the candidate's origin slug. |
+
 - **1(b) closed.** GPUI mirrors the owning agent in Live and the isolated
   Preview agent in Preview. The old desktop create/prepare executor,
   worktree cleanup and publishing, delegation and headless run guards,
@@ -685,6 +695,7 @@ principal a power it does not have in v6.
 | Operation | Local owner (verified device) | Desktop shared bearer (another Mac, through its relay) | Paired phone |
 |---|---|---|---|
 | `Repo.WatchCheckout`, `GetDiff`, `Review`, `AggregateReview`, `ListBranches`, `WatchBranches` | yes, admitted checkouts | yes, admitted checkouts of this host's catalog (canonical containment, symlink escape refused), as `GitStatus` today | no |
+| `Repo.WatchCheckout`, `GetDiff`, `Review`, `AggregateReview`, `ListBranches` with a saved tab as the only checkout grant | yes, the tab's saved folder or its Git root | no, including via a desktop relay | no |
 | `Repo.WorktreeAction` | yes | **no** (v6 has no remote worktree actions: `C/remote/source.rs:62-64`) (decision D6) | no |
 | `Find.Query`, `Watch` | yes, the host index | yes, **the whole host index**: every chat the host has indexed, including chats outside its catalog workspaces, the same chats `ListChats` returns today (no narrowing, no widening). CATALOG-PRINCIPALS trusts the shared bearer as the agent's OS account | no RPC. The phone listing keeps its 30 recent Claude rows (OVERNIGHT 1) |
 | `Find.WatchOverview` (running state and gists) | yes | yes, any session of this host, as `ListClaudeChats` gives it the host's running chats today (`A/server.rs:2014-2035`) | no |
@@ -1233,8 +1244,8 @@ including when the sidebar is hidden. The Worktrees mode and Tasks rail request
 worktree fields only when shown. Work opens one branch stream for the selected
 overview after resolving its checkouts through Repo. Closing the view drops its
 RPC task. Reconnection preserves the last projection and restores the current
-snapshot. The source guard has no exceptions: the Stage 1(b) task-host paths
-were deleted in the same change (section 1.6).
+snapshot. Section 1.6 lists the remaining desktop Git calls covered by the
+guard.
 
 At 70 panes across eight checkouts, status collection has at most eight agent
 feeds. A changed status can update the active Git sidebar, the session strip
@@ -1262,6 +1273,113 @@ desktop session anchors. Work documents use catalog paths and the visible
 overview's streamed branch ownership for checkout grouping. A saved chat
 without an explicit checkout resumes in the most specific catalog repo that
 contains its saved folder, or in the saved folder if the catalog has no match.
+
+#### Slice 2 GPUI round 3 (12-25)
+
+The selected checkout supplies status for the active tab, with last status
+retained by the workspace reducer on tab switches. The earlier subscription
+to every saved checkout produced 32 launches/minute in the Git and hidden
+scenarios. Work branch subscriptions change with their checkout or catalog
+scope. Edit counts, activity times and owner labels update the corresponding
+rows locally. A 20-edit regression observes zero extra agent branch status
+launches. A catalog grant change closes and replaces affected view streams.
+The Worktrees test probes its actual agent subscription before and after hide.
+
+The review picker includes remote-only refs. The review pane defers stale
+revisions until the next status snapshot. The catalog connection triggers
+a fresh capability handshake after reconnecting. Adoption records eligible
+catalog tabs as task sessions and persists their bindings through the
+desktop catalog writer. An open center terminal from an older layout enters
+the catalog before adoption, retaining its caller and tab selection. Work
+documents scan the listed repos and their
+registered worktrees on a blocking worker, including unowned checkouts.
+The local owner can read a repo named by a saved tab outside its workspace
+repo list. The shared bearer and phone policies still use their existing
+admission rules, and that tab grant excludes worktree mutations.
+
+Work uses the branch-list request's lightweight topology response to find
+registered checkouts. The 20-repo fixture starts in 61 Git launches against
+the existing 101-launch limit. A desktop hidden for three simulated minutes
+launches zero Git processes. The previous Repo discovery fetched per-checkout
+status during topology discovery and used 121 launches on startup.
+
+The launch benchmark uses a headless shell and an isolated agent. Both
+processes run Git through the same counting wrapper. The fixture uses eight
+repos, 100 owned branches, and 20 saved tab folders. Each scenario settles for
+160 seconds, then counts launches for 60 seconds. The edit case changes the
+same checkout's chat-summary edit count once per second. The baseline uses
+the shell and agent at `a433c327` in a disposable archive, with the same
+fixture and the former Work refresh queue wired to the benchmark summary input.
+
+| Scenario | `a433c327` | Repo cutover |
+|---|---:|---:|
+| Work shown, idle | 425 | 400 |
+| Work shown, one chat edit per second | 3,962 | 391 |
+| Git sidebar shown | 2 | 2 |
+| Sidebar hidden | 2 | 2 |
+| Work shown, one saved tab opened (round 4) | 8 | 0 |
+| Work shown, one terminal `cd` in the same checkout (round 4) | 10 | 0 |
+
+The first four rows are launches per minute from round 3. The final two
+count launches for one interaction, from the settled Work snapshot through
+the catalog acknowledgement and three seconds of delivery. The before
+measurements used the archived `a433c327` shell and agent, the same eight
+repos, 100 branch checkouts and 20 saved tabs, and the benchmark adapter for
+the old Work refresh queue. Both revisions applied the tab edit through the
+desktop writer's normal acknowledgement. All benchmark invocations exited 0.
+To run the fixture:
+
+```sh
+fixture_tmp=$(mktemp -d /tmp/tru150-repo-launches.XXXXXX)
+export TMPDIR="$fixture_tmp" RUST_TEST_THREADS=4
+nice -n 10 scripts/cargo.sh build -j 3 --bin gitterm-v6-agent
+GITTERM_V6_FIXTURE_AGENT="$PWD/target/debug/gitterm-v6-agent" \
+  nice -n 10 scripts/cargo.sh test -j 3 --manifest-path gpui/Cargo.toml \
+  -p gitterm-gpui-shell --lib repo_launches_per_minute -- --ignored --nocapture
+```
+
+The interaction benchmark uses the same command with
+`repo_launches_on_tab_changes` as the filter.
+
+The round 3 `repo_bench` rerun also exited 0. In milliseconds, clean
+status measured 48.151/65.443 p50/p95 direct and 49.171/63.595 through
+the feed. Diff measured 3.419/3.630 direct and 6.647/7.046 through the
+agent. The post-collection status delta measured 0.307/0.337.
+
+Standalone `--review-repo` still requires a Live catalog checkout. Review
+of an unlisted checkout in the standalone viewer needs a scoped agent
+admission path. Adoption promotes older center terminal tabs. Legacy bottom
+console entries remain a separate inventory and do not gain a task binding.
+
+#### Slice 2 GPUI round 4 (12-25)
+
+The Repo scope generation follows workspace grants. Catalog tab edits leave
+that generation and the Work branch snapshot in place. Changes to Work's saved
+chat links still rebuild its summary. The selected status watch retries after
+an out-of-workspace folder is saved. An active terminal directory change
+checks the repository identity through the agent's head-only Repo request
+and keeps the status watch when the checkout matches. The agent's blocking
+checkout resolution is bounded by path depth. It has no chat-history
+dependency at 70 panes and 10,000 events.
+Changing the saved sidebar mode to Git closes the visible Work stream.
+
+The 20-repo agent branch feed used 250 Git launches over three minutes
+against the existing 540-launch visible refresh limit.
+The saved-tab principal tests exercise the desktop bearer, relay, and phone
+boundary. Review opts in to remote refs. Chat reads HEAD directly. A tab
+with an explicit checkout can show that checkout's name inside the
+workspace home, including a checkout absent from the repo list.
+
+The `a433c327` adoption loop visited every mounted workspace and pane,
+including mounted parked workspaces. The owner includes mounted parked tab
+IDs in its adoption request. The agent checks those tabs against the
+adopted worktree, and the desktop attaches the receipt to surviving tab
+identities. A parked row with no mounted pane stays outside the request.
+
+`f4_fresh_conversation_invalidates_previous_title` passed ten isolated
+runs. The earlier full-suite timeout followed a completed fixture turn and
+was treated as load-sensitive. A separate earlier run failed catalog
+activation because the sandbox denied `/bin/ps`.
 
 ## 6. Behaviour changes versus v6
 

@@ -1232,15 +1232,6 @@ impl TaskPanel {
             cx.notify();
             return;
         };
-        #[cfg(test)]
-        if !crate::pane::git_view::is_git_repo(session_repo) {
-            self.notice = Some(format!(
-                "{} is not a Git repository",
-                session_repo.display()
-            ));
-            cx.notify();
-            return;
-        }
         // Creating a task from inside another task's worktree resolves the
         // owning repository, so the new task is a sibling and the base
         // never lands on the current task's branch.
@@ -1305,6 +1296,12 @@ impl TaskPanel {
             let executor = owner.repo_executor()?;
             Some((executor, owner.repo_scope(workspace, cx)))
         });
+        #[cfg(test)]
+        let rpc = rpc.or_else(|| {
+            let fixture = cx.try_global::<crate::repo_client::FixtureScope>()?;
+            Some((fixture.1.clone(), Ok(fixture.0.clone())))
+        });
+        let session_repo = session_repo.to_path_buf();
         let branches = cx.spawn_in(window, async move |panel, cx| {
             let branches = match rpc {
                 Some((executor, Ok(scope))) => executor
@@ -1314,6 +1311,7 @@ impl TaskPanel {
                             .request(RepoListBranchesRequest {
                                 workspace_uid: scope.workspace_uid.clone(),
                                 checkout: read.to_string_lossy().into_owned(),
+                                ..Default::default()
                             })
                             .map_err(repo::message)?;
                         let branches = scope
@@ -1323,29 +1321,31 @@ impl TaskPanel {
                             .list_branches(request)
                             .await
                             .map_err(repo::message)?
-                            .into_inner()
-                            .branches;
-                        Ok(branches
-                            .into_iter()
-                            .map(|row| (row.name, row.current))
-                            .collect())
+                            .into_inner();
+                        Ok((branches.is_git_repo != Some(false)).then(|| {
+                            branches
+                                .branches
+                                .into_iter()
+                                .map(|row| (row.name, row.current))
+                                .collect()
+                        }))
                     })
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|result| result),
-                #[cfg(test)]
-                _ => {
-                    cx.background_executor()
-                        .spawn(async move { crate::pane::git_view::local_branches(&read) })
-                        .await
-                }
-                #[cfg(not(test))]
                 Some((_, Err(error))) => Err(error),
-                #[cfg(not(test))]
                 None => Err("Repository branches are unavailable".into()),
             };
             _ = panel.update_in(cx, |panel, window, cx| {
-                panel.branches_loaded(branches, window, cx)
+                if matches!(branches, Ok(None)) && matches!(panel.modal, Some(Modal::Create(_))) {
+                    panel.modal = None;
+                    panel.show_notice(
+                        format!("{} is not a Git repository", session_repo.display()),
+                        cx,
+                    );
+                } else {
+                    panel.branches_loaded(branches.map(Option::unwrap_or_default), window, cx);
+                }
             });
         });
         self.modal = Some(Modal::Create(Box::new(CreateForm {
@@ -1459,71 +1459,6 @@ impl TaskPanel {
         };
         let path = path.clone();
         let remote = owner.read(cx).mirror_link();
-        #[cfg(test)]
-        let (inspection, job) = if remote.is_err() {
-            use gitterm_core::task_worktree::{CleanupContext, inspect_cleanup};
-            let TaskMutationAction::InspectCleanup {
-                repository,
-                path,
-                branch,
-                base_commit,
-                process_running,
-                pull_request_url,
-                ..
-            } = &inspect
-            else {
-                return;
-            };
-            let (repository, path, branch, base_commit) = (
-                repository.clone(),
-                path.clone(),
-                branch.clone(),
-                base_commit.clone(),
-            );
-            let context = CleanupContext {
-                process_running: *process_running,
-                pull_request_url: pull_request_url.clone(),
-            };
-            let (inspection, job) =
-                match owner.read(cx).host().services().task_action(&inspect, None) {
-                    Err(denied) => (Some(Err(denied.notice().to_owned())), gpui::Task::ready(())),
-                    Ok(()) => {
-                        let (id, worktree) = (task_id.to_owned(), path.clone());
-                        let job = cx.spawn(async move |panel, cx| {
-                            let result = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    inspect_cleanup(
-                                        &repository,
-                                        &worktree,
-                                        &branch,
-                                        &base_commit,
-                                        &context,
-                                    )
-                                    .map_err(|error| error.to_string())
-                                })
-                                .await;
-                            _ = panel.update(cx, |panel, cx| {
-                                if let Some(Modal::Delete {
-                                    task_id,
-                                    inspection,
-                                    ..
-                                }) = &mut panel.modal
-                                    && *task_id == id
-                                {
-                                    *inspection = Some(result);
-                                    cx.notify();
-                                }
-                            });
-                        });
-                        (None, job)
-                    }
-                };
-            (inspection, job)
-        } else {
-            self.inspect_remote_task_worktree(task_id, &path, remote, cx)
-        };
-        #[cfg(not(test))]
         let (inspection, job) = self.inspect_remote_task_worktree(task_id, &path, remote, cx);
         self.modal = Some(Modal::Delete {
             task_id: task_id.to_owned(),
@@ -4018,14 +3953,22 @@ impl crate::Shell {
             {
                 return None;
             }
-            Some((workspace, self.data.terminal_cwd(workspace, cx)?))
+            Some((
+                workspace,
+                self.data.terminal_cwd(workspace, cx)?,
+                self.owner.read(cx).repo_scope_generation,
+            ))
         });
         if self.rail_worktrees_watch.as_ref().map(|(key, _, _)| key) == shown.as_ref() {
             return;
         }
         self.rail_worktrees_watch = None;
         self.rail_worktree_revision = None;
-        let Some((workspace, root)) = shown else {
+        #[cfg(test)]
+        {
+            self.rail_worktrees_agent_stream_id = None;
+        }
+        let Some((workspace, root, scope_generation)) = shown else {
             return;
         };
         let owner = self.owner.read(cx);
@@ -4075,6 +4018,8 @@ impl crate::Shell {
                         continue;
                     }
                 };
+                #[cfg(test)]
+                let agent_stream_id = event.stream_id.clone();
                 let revision = event.revision;
                 let mut changed = false;
                 match event.update {
@@ -4112,6 +4057,10 @@ impl crate::Shell {
                 });
                 if shell
                     .update(cx, |shell, cx| {
+                        #[cfg(test)]
+                        {
+                            shell.rail_worktrees_agent_stream_id = Some(agent_stream_id);
+                        }
                         let was_stale = shell.rail_worktree_revision.is_none();
                         if changed || !was_stale {
                             shell.rail_worktree_revision = Some(revision);
@@ -4131,7 +4080,7 @@ impl crate::Shell {
                 }
             }
         });
-        self.rail_worktrees_watch = Some(((workspace, root), watch, delivery));
+        self.rail_worktrees_watch = Some(((workspace, root, scope_generation), watch, delivery));
     }
 }
 

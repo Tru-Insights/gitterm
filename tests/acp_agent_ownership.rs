@@ -234,6 +234,16 @@ impl Fixture {
     }
 
     fn launch(&self) -> tokio::process::Child {
+        // The first start of a newly built binary can be slow on macOS. Pay
+        // for it here, outside the readiness limit.
+        static FIRST_START: std::sync::Once = std::sync::Once::new();
+        FIRST_START.call_once(|| {
+            let help = std::process::Command::new(env!("CARGO_BIN_EXE_gitterm-v6-agent"))
+                .arg("--help")
+                .output()
+                .unwrap();
+            assert!(help.status.success(), "{help:?}");
+        });
         Command::new(env!("CARGO_BIN_EXE_gitterm-v6-agent"))
             .args(["serve", "--addr", &self.address.to_string()])
             .env_clear()

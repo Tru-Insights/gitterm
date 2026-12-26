@@ -1705,10 +1705,20 @@ message RepoAggregateReviewResponse {
 message RepoListBranchesRequest {
   string workspace_uid = 1;
   string checkout = 2;
+  // Request registered checkout paths and their branches without status counts.
+  bool worktree_topology = 3;
+  bool head_only = 4;
+  // Include advertised remote refs alongside local branches.
+  bool include_remote_refs = 5;
 }
 message RepoListBranchesResponse {
   repeated RepoBranchRow branches = 1;
   optional string head = 2;
+  repeated string remote_refs = 3;
+  optional bool is_git_repo = 4;
+  RepoWorktrees worktree_topology = 5;
+  // Canonical Git checkout resolved for a head-only request.
+  optional string checkout = 6;
 }
 message RepoWatchBranch {
   string checkout = 1;
@@ -1748,7 +1758,10 @@ message RepoBranchesEvent {
   bool reset = 3;
   repeated RepoWorkBranch branches = 4;
 }
-message RepoAdoptWorktree {}
+message RepoAdoptWorktree {
+  // Parked catalog tabs whose panes are still mounted by the owning desktop.
+  repeated string mounted_parked_tab_ids = 1;
+}
 message RepoRemoveWorktree {
   bool force = 1;
   uint64 revision = 2;
@@ -1766,6 +1779,13 @@ message RepoWorktreeActionRequest {
 message RepoWorktreeReceipt {
   string request_id = 1;
   optional string task_id = 2;
+  repeated RepoAdoptedTab adopted_tabs = 3;
+}
+message RepoAdoptedTab {
+  string workspace_uid = 1;
+  string catalog_tab_id = 2;
+  string session_uid = 3;
+  string task_session_id = 4;
 }
 
 // Stage 7, slice 3. Requires gitterm-stage7: v1.
