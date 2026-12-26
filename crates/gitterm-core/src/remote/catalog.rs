@@ -227,6 +227,9 @@ pub struct OwnerWorkspaceEdit {
     /// The parking desktop's in-memory claim for a new Work workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_park_claim: Option<String>,
+    /// The workspace receiving a transient Work claim on this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims_new_chats: Option<String>,
     pub closed: Vec<String>,
     pub order: Option<Vec<String>>,
     pub active_workspace: Option<usize>,
@@ -381,6 +384,8 @@ pub enum Mutation {
         repos: Vec<String>,
         decisions_repo: Option<String>,
         initial_tab: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        claims_new_chats: bool,
     },
 }
 

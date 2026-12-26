@@ -338,22 +338,63 @@ fn refresh_churn_child() {
         start.len()
     );
 
-    // The same repo-join service used by chat_index_loaded, with 800 workers
-    // sharing three task checkouts. These cannot trigger 800 rev-parses.
+    // The agent's join uses the same committed task view and repo rules.
+    // These 800 workers share three checkouts, so they must not fan out git.
     clear(&root, "git.log");
-    let desktop = gitterm_core::desktop_store::DesktopStore::open(&config).unwrap();
-    assert!(
-        crate::workspace_config::sync_index_repos(
-            &desktop,
-            &TaskSource::iced(desktop.root()),
-            &indexed,
-            &[crate::workspace_config::SavedWorkspaceTarget::of(saved)]
+    let tasks = TaskSource::iced(&config).load().unwrap();
+    let sync = |workspaces: &[gitterm_core::workspace_config::WorkspaceConfig], index: &[_]| {
+        gitterm_core::workspace_repos::sync_index_repos(
+            workspaces
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (i, row, false)),
+            &tasks,
+            index,
         )
-        .unwrap()
-        .is_none()
-    );
+    };
+    assert!(sync(std::slice::from_ref(saved), &indexed).is_empty());
     let joins = commands(&root, "git.log");
     eprintln!("churn repo joins git={} for 800 workers", joins.len());
+
+    clear(&root, "git.log");
+    let mut workspaces = Vec::new();
+    let mut chats = Vec::new();
+    for (i, repo) in repos.iter().enumerate() {
+        let mut row = saved.clone();
+        row.dir = repo.to_string_lossy().into_owned();
+        let mut entry = indexed[0].clone();
+        if i != 0 {
+            entry.id = format!("fixture-chat-{i}");
+        }
+        row.chats = vec![entry.id.clone()];
+        // Include all existing repos to measure the no-write publication.
+        workspaces.push(row);
+        for j in 0..499 {
+            let mut child = entry.clone();
+            child.id = format!("fixture-child-{i}-{j}");
+            child.root_id = Some(entry.id.clone());
+            child.facts = None;
+            chats.push(child);
+        }
+        chats.push(entry);
+    }
+    let started = Instant::now();
+    assert!(sync(&workspaces, &chats).is_empty());
+    let elapsed = started.elapsed();
+    let large_joins = commands(&root, "git.log");
+    assert!(
+        large_joins.len() <= 3,
+        "per-worker git fan-out: {}",
+        large_joins.len()
+    );
+    eprintln!(
+        "churn repo publication: {} chats, {} workspaces, {} tasks, {:?}, {} git launches",
+        chats.len(),
+        workspaces.len(),
+        tasks.tasks().len(),
+        elapsed,
+        large_joins.len()
+    );
 
     // Keep the Iced reducer cadence as a comparison. The visible launch
     // budget is exercised against the real Repo branch feed.

@@ -36,7 +36,17 @@ pub(super) async fn run(
         .upgrade()
         .and_then(|local| local.workspace_catalog().cloned());
     #[cfg(target_os = "macos")]
-    let _catalog_watch = tokio::spawn(catalog_changes(live.clone(), catalog, stopped.clone()));
+    let changes = catalog
+        .as_ref()
+        .map(|catalog| catalog.work_inputs().catalog.subscribe());
+    #[cfg(target_os = "macos")]
+    let catalog_watch = catalog_changes(live.clone(), changes, stopped.clone());
+    #[cfg(target_os = "macos")]
+    let join = join_index_repos(live.clone(), catalog, stopped.clone());
+    #[cfg(not(target_os = "macos"))]
+    let join = std::future::ready(());
+    #[cfg(not(target_os = "macos"))]
+    let catalog_watch = std::future::ready(());
     tokio::join!(
         watch(
             live.clone(),
@@ -46,7 +56,9 @@ pub(super) async fn run(
             &settings_root,
             stream,
         ),
-        workers(live.clone(), stopped)
+        workers(live.clone(), stopped),
+        catalog_watch,
+        join,
     );
     finish(live).await
 }
@@ -59,65 +71,71 @@ async fn finish(live: Arc<LivePrs>) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 async fn catalog_changes(
     live: Arc<LivePrs>,
-    catalog: Option<super::workspace_catalog::CatalogWriter>,
+    changes: Option<tokio::sync::watch::Receiver<()>>,
     stopped: tokio_util::sync::CancellationToken,
 ) {
-    use tokio::sync::broadcast::error::RecvError;
-
-    let Some(catalog) = catalog else {
+    let Some(mut changes) = changes else {
         return;
     };
-    let mut changes = catalog.subscribe();
-    let mut prior = catalog.snapshot().ok();
     loop {
-        let event = tokio::select! {
-            _ = stopped.cancelled() => break,
-            event = changes.recv() => event,
-        };
-        let next = catalog.snapshot().ok();
-        let affects_work = match event {
-            Err(RecvError::Closed) => break,
-            Err(RecvError::Lagged(_)) => true,
-            Ok(delta) => catalog_change_affects_work(prior.as_deref(), next.as_deref(), &delta),
-        };
-        prior = next;
-        if affects_work {
-            live.catalog_changed();
+        tokio::select! {
+            _ = stopped.cancelled() => return,
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                live.catalog_changed();
+            }
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn catalog_change_affects_work(
-    prior: Option<&super::workspace_catalog::Snapshot>,
-    next: Option<&super::workspace_catalog::Snapshot>,
-    delta: &super::workspace_catalog::Delta,
-) -> bool {
-    let Some((prior, next)) = prior.zip(next) else {
-        return true;
-    };
-    if prior.catalog_id == next.catalog_id && prior.revision == next.revision {
-        return false;
+pub(super) async fn join_index_repos(
+    live: Arc<LivePrs>,
+    catalog: Option<super::workspace_catalog::CatalogWriter>,
+    stopped: tokio_util::sync::CancellationToken,
+) {
+    let Some(catalog) = catalog else { return };
+    let mut index = live.find_publication().subscribe_repo_inputs();
+    let mut claims = catalog.work_inputs().claims.subscribe();
+    let mut index_version = 0;
+    let mut claim_version = 0;
+    loop {
+        if stopped.is_cancelled() {
+            return;
+        }
+        let input = index.borrow_and_update().clone();
+        let claim = *claims.borrow_and_update();
+        if let Some(input) =
+            input.filter(|input| input.version != index_version || claim != claim_version)
+        {
+            let all = input.version != index_version;
+            index_version = input.version;
+            claim_version = claim;
+            let source = live.clone();
+            match tokio::task::spawn_blocking(move || source.tasks_for_repo_join()).await {
+                Ok(Ok(tasks)) if !stopped.is_cancelled() => {
+                    match catalog.join_index_repos(input.entries, tasks, all).await {
+                        Ok(processed) => claim_version = processed,
+                        Err(error) => {
+                            eprintln!("[workspace catalog] join repos from chats: {error:?}")
+                        }
+                    }
+                }
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => {
+                    eprintln!("[workspace catalog] read tasks for repo discovery: {error}")
+                }
+                Err(error) => eprintln!("[workspace catalog] load repo discovery inputs: {error}"),
+            }
+        }
+        tokio::select! {
+            _ = stopped.cancelled() => return,
+            changed = index.changed() => if changed.is_err() { return; },
+            changed = claims.changed() => if changed.is_err() { return; },
+        }
     }
-    if prior.catalog_id != delta.catalog_id
-        || prior.revision != delta.from_revision
-        || next.catalog_id != delta.catalog_id
-        || next.revision != delta.revision
-    {
-        return true;
-    }
-    delta.order.is_some()
-        || !delta.removed.is_empty()
-        || delta.rows.iter().any(|change| {
-            let before = prior.workspace_row(&change.workspace_uid);
-            before.is_none_or(|before| {
-                [
-                    "name", "dir", "repos", "home", "active", "parked", "done_at", "chats", "tabs",
-                ]
-                .into_iter()
-                .any(|field| before.get(field) != change.row.get(field))
-            })
-        })
 }
 
 async fn workers(live: Arc<LivePrs>, stopped: tokio_util::sync::CancellationToken) {
@@ -284,64 +302,3 @@ fn pr_recipients(local: &LocalHost) -> HashMap<String, String> {
 #[cfg(test)]
 #[path = "pr_watch_tests.rs"]
 pub(crate) mod tests;
-
-#[cfg(all(test, target_os = "macos"))]
-mod catalog_tests {
-    use super::*;
-    use crate::agentd::workspace_catalog::{Activation, CatalogError, Delta, Snapshot};
-    use gitterm_core::remote::catalog::ChangedRow;
-    use serde_json::json;
-
-    fn snapshot(revision: u64) -> Snapshot {
-        let document =
-            json!({"workspaces": [{"workspace_uid": "w", "name": "Work", "active": true}]});
-        let mut snapshot = Snapshot {
-            catalog_id: "host".into(),
-            revision,
-            activation: Activation {
-                source: "/source".into(),
-                source_identity: None,
-                backup: None,
-                source_file: None,
-                replaces: None,
-            },
-            document: document.as_object().unwrap().clone(),
-            row_positions: Arc::default(),
-            phone_rows: Err(CatalogError::Inactive),
-            task_workspaces: Err(CatalogError::Inactive),
-        };
-        snapshot.index_workspace_rows();
-        snapshot
-    }
-
-    #[test]
-    fn catalog_work_refresh_uses_attribution_changes_and_skips_selection_changes() {
-        let prior = snapshot(1);
-        let next = snapshot(2);
-        let delta = |row| Delta {
-            catalog_id: "host".into(),
-            from_revision: 1,
-            revision: 2,
-            rows: vec![ChangedRow {
-                workspace_uid: "w".into(),
-                row,
-            }],
-            order: None,
-            removed: vec![],
-            active_workspace: Some(0),
-            phone_allow_auto_mode: None,
-            repo: None,
-            owner: None,
-        };
-        assert!(!catalog_change_affects_work(
-            Some(&prior),
-            Some(&next),
-            &delta(json!({"workspace_uid": "w", "name": "Work", "active": true, "active_tab": 1})),
-        ));
-        assert!(catalog_change_affects_work(
-            Some(&prior),
-            Some(&next),
-            &delta(json!({"workspace_uid": "w", "name": "Work", "active": false})),
-        ));
-    }
-}

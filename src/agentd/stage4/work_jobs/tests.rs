@@ -232,6 +232,7 @@ async fn park_commits() {
     parked["parked"] = json!({"note":"fixture","parked_at":"2026-12-17T00:00:00Z"});
     let operation = Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
         work_park_claim: Some("project".into()),
+        claims_new_chats: None,
         workspaces: vec![ChangedRow {
             workspace_uid: "project".into(),
             row: parked,

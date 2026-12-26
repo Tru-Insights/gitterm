@@ -2695,7 +2695,7 @@ fn repo_fixture_counts_branch_only_repos_and_iced_subtitles() {
 }
 
 #[test]
-fn partial_index_reads_saved_codex_children_and_repo_work_without_writing() {
+fn partial_index_reads_saved_codex_children_and_acknowledged_repo_joins_without_writing() {
     use gitterm_core::chat_facts::{ChatChild, ChildKind};
     let fixture = IcedFixture::new();
     let home = fixture.root.path().join("harness-home");
@@ -2749,10 +2749,34 @@ fn partial_index_reads_saved_codex_children_and_repo_work_without_writing() {
         Focus::Latest,
     )
     .unwrap();
-    assert_eq!(data.facts.repos.len(), 3);
-    assert!(data.facts.repos.iter().any(|repo| repo.dir == extra));
+    assert_eq!(data.facts.repos.len(), 2);
+    assert!(!data.facts.repos.iter().any(|repo| repo.dir == extra));
     assert_eq!(data.pull_requests.len(), 1);
     assert_eq!(data.pull_requests[0].prs[0].key.label(), "example/extra#42");
+    let mut acknowledged = crate::workspace_config::read_iced_document(&fixture.config).unwrap();
+    let target = gitterm_core::workspace_config::WorkspaceTarget::of(&fixture.workspace);
+    let row = target.index(&acknowledged).unwrap();
+    acknowledged.workspaces[row]
+        .repos
+        .push(extra.to_string_lossy().into_owned());
+    let facts = crate::workspace_config::ChatFactsSource::fixture(&fixture.config);
+    let entries = fixture_find_rows(&home, &facts);
+    let data = crate::data::IcedWorkData::read_document(
+        &fixture.config,
+        &acknowledged,
+        &crate::data::TaskSource::iced(&fixture.config),
+        1,
+        &acknowledged.workspaces[row],
+        Focus::Latest,
+        Some(&data),
+        &facts,
+        Some(&entries),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(data.facts.repos.len(), 3);
+    assert!(data.facts.repos.iter().any(|repo| repo.dir == extra));
+    assert_eq!(data.facts.auto_added, [extra]);
     assert_eq!(tree_snapshot(fixture.root.path()), before);
 }
 

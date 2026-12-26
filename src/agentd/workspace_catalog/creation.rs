@@ -64,6 +64,7 @@ pub(super) fn apply(
             repos,
             decisions_repo,
             initial_tab,
+            ..
         } => {
             check_name(name)?;
             let repos = repos

@@ -855,6 +855,10 @@ impl<C> WorkspacesFile<C> {
     /// Apply to a private candidate on DesktopStore's serialized owner thread.
     pub fn edit_repo(&mut self, target: &WorkspaceTarget, edit: RepoEdit) -> Result<(), String> {
         let index = target.index(self)?;
+        self.edit_repo_at(index, edit)
+    }
+
+    fn edit_repo_at(&mut self, index: usize, edit: RepoEdit) -> Result<(), String> {
         if let RepoEdit::Rename(draft) = edit {
             rename_workspace(&mut self.workspaces[index].name, &draft);
             return Ok(());
@@ -976,6 +980,16 @@ impl<C> WorkspacesFile<C> {
         dirs: Vec<PathBuf>,
     ) -> Result<(), String> {
         let index = target.index(self)?;
+        self.join_discovered_repos_at(index, dirs)
+    }
+
+    /// Apply candidates to the same row of the writer's serialized document
+    /// used to discover them, including catalog rows sharing a folder.
+    pub fn join_discovered_repos_at(
+        &mut self,
+        index: usize,
+        dirs: Vec<PathBuf>,
+    ) -> Result<(), String> {
         let manual = self.workspaces[index].repos_added.clone();
         for dir in dirs {
             let dir = fold_worktree_checkout_path(&dir);
@@ -990,8 +1004,8 @@ impl<C> WorkspacesFile<C> {
                 continue;
             }
             let detected_command = detect_run_command(&dir);
-            self.edit_repo(
-                target,
+            self.edit_repo_at(
+                index,
                 RepoEdit::Add {
                     dir,
                     detected_command,

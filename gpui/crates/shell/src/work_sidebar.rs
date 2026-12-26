@@ -1239,7 +1239,6 @@ impl WorkSidebar {
         );
         let previous = self.previous_data.clone();
         let find_rows = self.find_rows.clone();
-        let join_target = gitterm_core::workspace_config::WorkspaceTarget::of(&saved);
         let desktop = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .cloned();
@@ -1253,7 +1252,6 @@ impl WorkSidebar {
                     .and_then(|owner| owner.read(cx).iced_catalog().cloned())
             })
             .flatten();
-        let owner = source.owner.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let cache = self.read_cache.clone();
         #[cfg(test)]
@@ -1329,59 +1327,7 @@ impl WorkSidebar {
             })
         });
         cx.spawn(async move |view, cx| {
-            while let Some((mut result, plans, accounts, loaded_focus)) = receiver.recv().await {
-                if let (Some(desktop), Ok(data)) = (&desktop, &result)
-                    && !data.facts.auto_added.is_empty()
-                {
-                    let desktop = desktop.clone();
-                    let root = desktop.0.root().to_path_buf();
-                    let target = join_target.clone();
-                    let dirs = data.facts.auto_added.clone();
-                    let saved = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::workspace_config::persist_auto_repo_joins(
-                                &desktop.0, target, dirs,
-                            )
-                        })
-                        .await;
-                    match saved {
-                        Ok((order, file)) => {
-                            if let Ok(data) = &mut result
-                                && let Ok(index) = join_target.index(&file)
-                            {
-                                let saved = &file.workspaces[index];
-                                data.facts.repos.retain(|repo| {
-                                    saved.repos.iter().any(|dir| {
-                                        gitterm_core::workspace_config::RepoKey::local(
-                                            std::path::Path::new(dir),
-                                        ) == gitterm_core::workspace_config::RepoKey::local(
-                                            &repo.dir,
-                                        )
-                                    })
-                                });
-                                for repo in &mut data.facts.repos {
-                                    repo.run_command = file
-                                        .repos
-                                        .iter()
-                                        .find(|saved| {
-                                            saved.key()
-                                                == gitterm_core::workspace_config::RepoKey::local(
-                                                    &repo.dir,
-                                                )
-                                        })
-                                        .and_then(|saved| saved.run_command.clone());
-                                }
-                            }
-                            let _ = owner.update(cx, |owner, cx| {
-                                owner.apply_desktop_ack(&root, (order, file), cx)
-                            });
-                        }
-                        Err(error) => {
-                            result = Err(anyhow::anyhow!("Save discovered repos: {error}"));
-                        }
-                    }
-                }
+            while let Some((result, plans, accounts, loaded_focus)) = receiver.recv().await {
                 let updated = view.update(cx, |this, cx| {
                     if this.focus != requested_focus
                         || this.catalog_generation != catalog_generation
@@ -4254,7 +4200,8 @@ impl crate::Shell {
         let save = cx.background_executor().spawn(async move {
             store
                 .0
-                .transact_workspaces_with(
+                .transact_chat_workspace(
+                    made,
                     move |file| file.chat_workspace(edit)?.index(file),
                     |file, index| (file.clone(), file.workspaces[index].clone()),
                 )

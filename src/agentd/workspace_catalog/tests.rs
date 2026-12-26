@@ -462,13 +462,15 @@ async fn managed_creation_replays_the_row_and_initial_tab_receipt() {
         repos: Vec::new(),
         decisions_repo: None,
         initial_tab: Some(json!({"dir": "", "startup_command": "claude"})),
+        claims_new_chats: true,
     };
     let intent = uuid::Uuid::new_v4().to_string();
     let mut notices = writer.subscribe();
+    let claims = writer.work_inputs().claims.subscribe();
     let create = || {
         writer.mutate(
             Some(first.catalog_id.clone()),
-            "owner".into(),
+            "local-owner".into(),
             intent.clone(),
             1,
             operation.clone(),
@@ -476,6 +478,7 @@ async fn managed_creation_replays_the_row_and_initial_tab_receipt() {
     };
     let receipt = create().await.unwrap();
     assert_eq!(create().await.unwrap(), receipt);
+    assert_eq!(*claims.borrow(), 1);
     let delta = notices.try_recv().unwrap();
     assert_eq!(delta.rows.len(), 1);
     let row = &delta.rows[0].row;

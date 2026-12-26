@@ -5403,6 +5403,7 @@ mod tests {
                 snapshot.revision,
                 Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
                     work_park_claim: None,
+                    claims_new_chats: None,
                     workspaces,
                     closed: vec![],
                     order: None,

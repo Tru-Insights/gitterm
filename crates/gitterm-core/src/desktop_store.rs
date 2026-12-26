@@ -52,6 +52,12 @@ use crate::remote::{
 use catalog_owner::{owner_edit, CatalogOwner};
 use device_views::{host_only, DeviceViews};
 
+enum WorkClaims<T> {
+    None,
+    Park(String),
+    NewChats(fn(&T) -> usize),
+}
+
 struct StoreState {
     snapshot: Snapshot,
     /// Stage 4 (handoff D active): the agent holds the settings and the
@@ -167,7 +173,7 @@ impl StoreState {
         notices: Option<&UnboundedSender<String>>,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<Option<T>, String>,
         host_tabs: bool,
-        work_park_claim: Option<String>,
+        claims: WorkClaims<T>,
     ) -> Result<Option<T>, String> {
         if self.catalog.is_none() {
             return commit_workspace_edit(
@@ -212,7 +218,18 @@ impl StoreState {
             }
             if let Some(mut operation) = owner_edit(previous, &mut host)? {
                 if let Mutation::CommitOwnerEdit(edit) = &mut operation {
-                    edit.work_park_claim = work_park_claim;
+                    match claims {
+                        WorkClaims::None => {}
+                        WorkClaims::Park(uid) => edit.work_park_claim = Some(uid),
+                        WorkClaims::NewChats(row) => {
+                            edit.claims_new_chats = candidate.workspaces[row(&result)]
+                                .workspace_uid
+                                .clone()
+                                .filter(|uid| {
+                                    edit.workspaces.iter().any(|row| &row.workspace_uid == uid)
+                                });
+                        }
+                    }
                 }
                 self.catalog_mutation(operation)?;
             }
@@ -673,7 +690,7 @@ impl DesktopStore {
                             Ok(Some(()))
                         },
                         true,
-                        None,
+                        WorkClaims::None,
                     )
                     .map(|_| ());
             }
@@ -706,7 +723,7 @@ impl DesktopStore {
     /// Project the acknowledged document on the owner thread, before another
     /// queued edit can run. Merge only appends unseen rows, so indices from
     /// the edit still refer to the same rows in the committed document.
-    pub fn transact_workspaces_with<T, U: Send + 'static>(
+    pub fn transact_workspaces_with<T: 'static, U: Send + 'static>(
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
@@ -716,7 +733,7 @@ impl DesktopStore {
 
     /// Reconcile a connection's acknowledged host rows and tabs into the
     /// local presentation. Changes discovered by a watch never write back.
-    pub fn project_device_views_with<T, U: Send + 'static>(
+    pub fn project_device_views_with<T: 'static, U: Send + 'static>(
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
@@ -725,22 +742,42 @@ impl DesktopStore {
             edit,
             move |file, result, _| publish(file, result),
             false,
-            None,
+            WorkClaims::None,
         )
     }
 
     /// Make the committed row and its queue order available before any later
     /// transaction can publish an acknowledgement.
-    pub fn transact_workspaces_with_order<T, U: Send + 'static>(
+    pub fn transact_workspaces_with_order<T: 'static, U: Send + 'static>(
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T, u64) -> U + Send + 'static,
     ) -> Receipt<U> {
-        self.transact_workspaces_inner(edit, publish, true, None)
+        self.transact_workspaces_inner(edit, publish, true, WorkClaims::None)
+    }
+
+    /// Carry the claim for the workspace created from a conversation on its
+    /// owner edit. The row index is relative to the edited document.
+    pub fn transact_chat_workspace<U: Send + 'static>(
+        &self,
+        claims_new_chats: bool,
+        edit: impl FnOnce(&mut WorkspacesFile) -> Result<usize, String> + Send + 'static,
+        publish: impl FnOnce(&WorkspacesFile, usize) -> U + Send + 'static,
+    ) -> Receipt<U> {
+        self.transact_workspaces_inner(
+            edit,
+            move |file, index, _| publish(file, index),
+            true,
+            if claims_new_chats {
+                WorkClaims::NewChats(|index| *index)
+            } else {
+                WorkClaims::None
+            },
+        )
     }
 
     /// Carry the desktop's transient Work claim with the durable park edit.
-    pub fn transact_workspaces_parking<T, U: Send + 'static>(
+    pub fn transact_workspaces_parking<T: 'static, U: Send + 'static>(
         &self,
         work_park_claim: Option<String>,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
@@ -750,16 +787,16 @@ impl DesktopStore {
             edit,
             move |file, result, _| publish(file, result),
             true,
-            work_park_claim,
+            work_park_claim.map_or(WorkClaims::None, WorkClaims::Park),
         )
     }
 
-    fn transact_workspaces_inner<T, U: Send + 'static>(
+    fn transact_workspaces_inner<T: 'static, U: Send + 'static>(
         &self,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T, u64) -> U + Send + 'static,
         host_tabs: bool,
-        work_park_claim: Option<String>,
+        claims: WorkClaims<T>,
     ) -> Receipt<U> {
         self.submit(move |state, root, notices, order| {
             let result = state
@@ -768,7 +805,7 @@ impl DesktopStore {
                     notices,
                     |file| edit(file).map(Some),
                     host_tabs,
-                    work_park_claim,
+                    claims,
                 )?
                 .expect("unconditional workspace edit");
             let LoadState::Valid(file) = &state.workspaces.loaded else {
@@ -786,7 +823,7 @@ impl DesktopStore {
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
     ) -> Receipt<Option<U>> {
         self.submit(move |state, root, notices, _| {
-            let result = state.commit_workspaces(root, notices, edit, true, None)?;
+            let result = state.commit_workspaces(root, notices, edit, true, WorkClaims::None)?;
             Ok(result.map(|result| {
                 let LoadState::Valid(file) = &state.workspaces.loaded else {
                     unreachable!()
@@ -804,7 +841,13 @@ impl DesktopStore {
     ) -> Receipt<WorkspacesFile> {
         self.submit(move |state, root, notices, _| {
             if state.catalog.is_some() {
-                state.commit_workspaces(root, notices, |file| edit(file).map(Some), true, None)?;
+                state.commit_workspaces(
+                    root,
+                    notices,
+                    |file| edit(file).map(Some),
+                    true,
+                    WorkClaims::None,
+                )?;
                 let LoadState::Valid(committed) = &state.workspaces.loaded else {
                     return Err("Workspace catalog is unavailable".into());
                 };

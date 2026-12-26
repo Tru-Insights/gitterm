@@ -152,6 +152,126 @@ impl Drop for IndexFixture {
 }
 
 #[tokio::test]
+async fn find_repo_join_runs_for_a_claim_after_publication() {
+    use crate::agentd::{
+        pr_watch,
+        workspace_catalog::{initialize, Activation, CatalogWriter},
+    };
+    use gitterm_core::{
+        chat_facts::{self, ChatChild, ChatFacts, ChildKind},
+        remote::catalog::{ChangedRow, Mutation, OwnerWorkspaceEdit},
+    };
+
+    let fixture = IndexFixture::new(1);
+    let facts_dir = chat_facts::facts_dir(&fixture.path);
+    let facts = chat_facts::facts_path(&facts_dir, ChatBackend::Claude, "0").unwrap();
+    chat_facts::runtime::write_facts(
+        &facts,
+        &ChatFacts {
+            children: vec![ChatChild {
+                extra: Default::default(),
+                session_id: "saved-worker".into(),
+                kind: ChildKind::Worker,
+                delegation_id: None,
+                task_id: None,
+                title: Some("Saved worker".into()),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    chat_facts::runtime::write_facts(
+        &chat_facts::facts_path(&facts_dir, ChatBackend::Codex, "saved-worker").unwrap(),
+        &ChatFacts {
+            repo_work: vec![fixture.other.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fixture.live.request_refresh();
+    fixture.refresh();
+    let row = |uid, chats| {
+        json!({
+            "workspace_uid": uid, "name": "Work", "abbrev": "W", "color": "blue",
+            "dir": fixture.cwd, "tabs": [], "chats": chats,
+        })
+    };
+    let late = row("late", vec![]);
+    initialize(
+        &fixture.path,
+        Activation {
+            source: fixture.path.join("legacy"),
+            source_identity: None,
+            source_file: None,
+            backup: None,
+            replaces: None,
+        },
+        json!({"active_workspace": 0, "workspaces": [row("owned", vec!["0"]), late]})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    let catalog = CatalogWriter::start(fixture.path.clone()).await.unwrap();
+    let mut changes = catalog.subscribe();
+    let index_refresh = catalog.work_inputs().catalog.subscribe();
+    let stopped = CancellationToken::new();
+    let job = tokio::spawn(pr_watch::join_index_repos(
+        Arc::new(fixture.live.clone()),
+        Some(catalog.clone()),
+        stopped.clone(),
+    ));
+
+    let first = tokio::time::timeout(Duration::from_secs(3), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.rows.len(), 1);
+    assert_eq!(first.rows[0].workspace_uid, "owned");
+    let snapshot = catalog.snapshot().unwrap();
+    let walks = fixture.owner.passes_started();
+    let seq = fixture.source().snapshot().seq;
+    let late = snapshot.workspace_row("late").unwrap().clone();
+    catalog
+        .mutate(
+            None,
+            "local-owner".into(),
+            "late-claim".into(),
+            snapshot.revision,
+            Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+                workspaces: vec![ChangedRow {
+                    workspace_uid: "late".into(),
+                    row: late,
+                }],
+                claims_new_chats: Some("late".into()),
+                work_park_claim: None,
+                closed: vec![],
+                order: None,
+                active_workspace: None,
+                repos: None,
+                collapsed_repo_groups: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(3), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.rows.len(), 1);
+    assert_eq!(second.rows[0].workspace_uid, "late");
+    assert_eq!(
+        second.rows[0].row["repos"],
+        json!([fixture.cwd, fixture.other])
+    );
+    assert!(!index_refresh.has_changed().unwrap());
+    assert_eq!(fixture.owner.passes_started(), walks);
+    assert_eq!(fixture.source().snapshot().seq, seq);
+    stopped.cancel();
+    job.await.unwrap();
+}
+
+#[tokio::test]
 async fn find_query_never_walks() {
     let fixture = IndexFixture::new(3);
     let generation = fixture.owner.snapshot().generation;

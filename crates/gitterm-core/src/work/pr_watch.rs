@@ -507,6 +507,13 @@ impl LivePrs {
             .map(|inputs| (inputs.revision, inputs.store.clone()))
     }
 
+    /// Repo discovery uses the same task view as PR discovery and runs on a
+    /// blocking worker so the legacy task-file fallback can read there.
+    #[cfg(feature = "agent-host")]
+    pub fn tasks_for_repo_join(&self) -> Result<Arc<crate::tasks::TaskStore>, String> {
+        self.read_task_inputs()
+    }
+
     fn read_task_inputs(&self) -> Result<Arc<crate::tasks::TaskStore>, String> {
         self.committed_tasks()
             .map(|(_, store)| Ok(store))

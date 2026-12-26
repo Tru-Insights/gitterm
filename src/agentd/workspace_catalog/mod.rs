@@ -12,6 +12,8 @@ mod managed_folder;
 pub(super) mod projection;
 mod repo_command;
 #[cfg(target_os = "macos")]
+pub(super) mod repo_join;
+#[cfg(target_os = "macos")]
 pub mod rpc;
 mod selection;
 mod tabs;
@@ -815,6 +817,8 @@ enum Command {
         reply: oneshot::Sender<Result<Snapshot>>,
     },
     TabMetadata(MetadataRequest),
+    #[cfg(target_os = "macos")]
+    JoinIndexRepos(repo_join::Request),
     Selection(selection::Request),
     #[cfg(target_os = "macos")]
     RetirePresentation(oneshot::Sender<Result<()>>),
@@ -835,6 +839,8 @@ pub struct CatalogWriter {
     work_host: WorkHost,
     #[cfg(target_os = "macos")]
     task_progress: TaskProgress,
+    #[cfg(target_os = "macos")]
+    work_inputs: repo_join::Inputs,
 }
 
 impl CatalogWriter {
@@ -852,6 +858,10 @@ impl CatalogWriter {
         let task_progress = TaskProgress::default();
         #[cfg(target_os = "macos")]
         let progress_writer = task_progress.clone();
+        #[cfg(target_os = "macos")]
+        let work_inputs = repo_join::Inputs::default();
+        #[cfg(target_os = "macos")]
+        let writer_inputs = work_inputs.clone();
         std::thread::Builder::new()
             .name("workspace-catalog".into())
             .spawn(move || {
@@ -864,6 +874,7 @@ impl CatalogWriter {
                         let state = WriterState {
                             work_host: work_writer,
                             task_progress: progress_writer,
+                            work_inputs: writer_inputs,
                             ..state
                         };
                         if started.send(Ok(())).is_ok() {
@@ -885,6 +896,8 @@ impl CatalogWriter {
             work_host,
             #[cfg(target_os = "macos")]
             task_progress,
+            #[cfg(target_os = "macos")]
+            work_inputs,
         })
     }
 
@@ -1098,10 +1111,17 @@ impl CatalogWriter {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CatalogChange {
+    Ordinary,
+    #[cfg(target_os = "macos")]
+    RepoJoin,
+}
+
 struct WriterState {
     catalog: Result<Catalog>,
     published: watch::Sender<Result<Arc<Snapshot>>>,
-    pending_publication: Option<Option<Arc<Delta>>>,
+    pending_publication: Option<(Option<Arc<Delta>>, CatalogChange)>,
     #[cfg(target_os = "macos")]
     recover_activation: bool,
     #[cfg(target_os = "macos")]
@@ -1110,6 +1130,10 @@ struct WriterState {
     task_progress: TaskProgress,
     #[cfg(target_os = "macos")]
     pending_work_parks: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    work_inputs: repo_join::Inputs,
+    #[cfg(target_os = "macos")]
+    work_claims: repo_join::Claims,
 }
 
 impl WriterState {
@@ -1131,6 +1155,10 @@ impl WriterState {
             task_progress: TaskProgress::default(),
             #[cfg(target_os = "macos")]
             pending_work_parks: Vec::new(),
+            #[cfg(target_os = "macos")]
+            work_inputs: repo_join::Inputs::default(),
+            #[cfg(target_os = "macos")]
+            work_claims: repo_join::Claims::default(),
         };
         #[cfg(target_os = "macos")]
         if let Err(error) = state.restore_presentation_floor(lock, deltas) {
@@ -1138,7 +1166,7 @@ impl WriterState {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = deltas;
-        state.publish_snapshot(None);
+        state.publish_snapshot(None, CatalogChange::Ordinary);
         state
     }
 
@@ -1204,10 +1232,10 @@ impl WriterState {
         self.commit(lock, deltas, next, delta)
     }
 
-    fn publish_snapshot(&self, delta: Option<&Delta>) {
+    fn publish_snapshot(&mut self, delta: Option<&Delta>, change: CatalogChange) {
         #[cfg(not(target_os = "macos"))]
-        let _ = delta;
-        let _ = self.published.send_replace(
+        let _ = (delta, change);
+        let prior = self.published.send_replace(
             self.catalog
                 .as_ref()
                 .map(|catalog| {
@@ -1239,6 +1267,20 @@ impl WriterState {
                 })
                 .map_err(Clone::clone),
         );
+        #[cfg(not(target_os = "macos"))]
+        let _ = prior;
+        #[cfg(target_os = "macos")]
+        {
+            let next = self.published.borrow();
+            let prior = prior.as_ref().ok().map(Arc::as_ref);
+            let next = next.as_ref().ok().map(Arc::as_ref);
+            self.work_claims.prune(prior, next, delta);
+            if matches!(change, CatalogChange::Ordinary)
+                && repo_join::catalog_change_affects_work(prior, next, delta)
+            {
+                self.work_inputs.catalog.send_replace(());
+            }
+        }
         #[cfg(target_os = "macos")]
         if let Some(progress) = self.task_progress.get().and_then(std::sync::Weak::upgrade) {
             progress.catalog_changed(|| self.published.borrow().as_ref().ok().cloned(), delta);
@@ -1252,11 +1294,11 @@ impl WriterState {
     ) -> Result<()> {
         if self.pending_publication.is_some() {
             disk::sync_root(lock)?;
-            let delta = self
+            let (delta, change) = self
                 .pending_publication
                 .take()
                 .expect("pending publication");
-            self.publish_snapshot(delta.as_deref());
+            self.publish_snapshot(delta.as_deref(), change);
             publish(deltas, delta);
             #[cfg(target_os = "macos")]
             {
@@ -1334,7 +1376,7 @@ impl WriterState {
                 })
         });
         self.catalog = catalog;
-        self.publish_snapshot(None);
+        self.publish_snapshot(None, CatalogChange::Ordinary);
         publish(deltas, reset.map(Arc::new));
     }
 
@@ -1364,6 +1406,8 @@ impl WriterState {
             Mutation::CommitOwnerEdit(edit) if park => edit.work_park_claim.clone(),
             _ => None,
         };
+        #[cfg(target_os = "macos")]
+        let claim = repo_join::Claim::from_edit(&principal, &operation);
         let (receipt, delta, write) =
             catalog.mutate(lock, catalog_id, principal, intent, expected, operation)?;
         let delta = delta.map(Arc::new);
@@ -1393,6 +1437,9 @@ impl WriterState {
                 Err(_) => {}
             }
             committed?;
+            #[cfg(target_os = "macos")]
+            self.work_claims
+                .accept(claim, &receipt, &self.published, &self.work_inputs);
         }
         Ok((receipt, delta))
     }
@@ -1417,18 +1464,29 @@ impl WriterState {
         catalog: Catalog,
         delta: Option<Arc<Delta>>,
     ) -> Result<()> {
+        self.commit_change(lock, deltas, catalog, delta, CatalogChange::Ordinary)
+    }
+
+    fn commit_change(
+        &mut self,
+        lock: &StateLock,
+        deltas: &broadcast::Sender<Arc<Delta>>,
+        catalog: Catalog,
+        delta: Option<Arc<Delta>>,
+        change: CatalogChange,
+    ) -> Result<()> {
         let saved = disk::save(lock, &catalog);
         match &saved {
             Ok(()) => {
                 self.catalog = Ok(catalog);
                 if delta.is_some() {
-                    self.publish_snapshot(delta.as_deref());
+                    self.publish_snapshot(delta.as_deref(), change);
                     publish(deltas, delta);
                 }
             }
             Err(CatalogError::Uncertain(_)) => {
                 self.catalog = Ok(catalog);
-                self.pending_publication = Some(delta);
+                self.pending_publication = Some((delta, change));
             }
             Err(_) => {}
         }
@@ -1482,6 +1540,13 @@ fn run(
                     }
                 }
                 selection::commit(lock, &deltas, &mut state, batch);
+            }
+            #[cfg(target_os = "macos")]
+            Command::JoinIndexRepos(request) => {
+                let result = disk::with_document_lock(lock, || {
+                    state.join_index_repos(lock, &deltas, &request)
+                });
+                let _ = request.reply.send(result);
             }
             #[cfg(target_os = "macos")]
             Command::RetirePresentation(reply) => {
@@ -1566,7 +1631,7 @@ fn write_metadata(
             match saved {
                 Ok(()) => Ok(delta),
                 Err(error @ CatalogError::Uncertain(_)) => {
-                    state.pending_publication = Some(delta);
+                    state.pending_publication = Some((delta, CatalogChange::Ordinary));
                     Err(error)
                 }
                 Err(error) => Err(error),
@@ -1576,7 +1641,7 @@ fn write_metadata(
             Ok(delta) => {
                 let receipt = catalog.receipt();
                 if delta.is_some() {
-                    state.publish_snapshot(delta.as_deref());
+                    state.publish_snapshot(delta.as_deref(), CatalogChange::Ordinary);
                     publish(deltas, delta);
                 }
                 Ok(receipt)

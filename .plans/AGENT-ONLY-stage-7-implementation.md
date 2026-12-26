@@ -1562,12 +1562,35 @@ The direct comparison measured 173.709 ms and 3.764 ms respectively.
 The concurrent 10,000-entry publication fixture measured 2.321 ms p95
 for the no-match scan versus 2.256 ms without publication.
 
-Repo discovery remains blocked on the v6 runtime-only claim contract.
-`chat_index_loaded` at `ed759e22` passed `IcedCatalog.claims` to repo
-discovery. The agent receives `work_park_claim` on an individual park
-edit and has no corresponding set at publication time. A workspace
-with an empty chat list can therefore be eligible for discovery in v6
-even though its saved catalog row cannot prove that eligibility.
+The agent reconciles repos after Find publishes changed chat facts or paths.
+The desktop sends `claims_new_chats` on the owner write that creates the
+claim. When Find has already published, that write also schedules a
+join for the claimed workspace. Owned chats determine their workspace's
+scope. A claimed workspace with no owned chats uses its folder and the
+descendants of chats rooted there. The writer checks eligibility and
+manual removals on the same catalog revision it commits. Each successful
+join publishes an ordinary catalog delta to desktops and triggers zero
+follow-up index passes.
+
+The event loop picks up the latest publication and claim versions with
+shared references. It schedules one blocking join at a time. A
+publication with the same chat facts and paths schedules no join.
+The writer checks at most the eligible workspaces against the shared
+index, with one task ID lookup table per run. At 70 open panes, a join
+still makes a single catalog write for the changed workspaces. The
+desktop displays the new repos through its catalog subscription.
+
+On the laptop, the shared `refresh_churn_start_and_three_minutes` fixture
+measured 60.1 ms with the default temporary directory and 59.0 ms with
+`TMPDIR=/tmp` to derive the joins for 10,000 chats, 20 eligible workspaces
+and 800 tasks. All candidates were already listed. Each pass launched zero
+Git processes and required zero catalog writes. The fixture also measured
+61 startup Git launches against the existing limit of 101.
+
+Both isolated Find benchmarks exited 0 after the repo join moved to the
+agent. Local owner TLS p95 was 2.067 ms to open and 2.249 ms for a
+no-match keystroke with wider counts. The 10,000-entry fixture measured
+1.626 ms p95 during publication and 1.636 ms without publication.
 
 For the coordinator, repeat the `find_bench` command on the gate machine.
 The launchd-backed `stage7_bench` runner described in §3.2 still needs a
@@ -1633,6 +1656,11 @@ changes.
 11. **Remote Find keystrokes are debounced** at 50 ms after the first one,
     and only the latest query runs on the host. v6 filtered a full remote
     list in memory after a slower open.
+12. **The agent holds transient Work claims for repo discovery.** An app
+    restart keeps an empty workspace's claim while the agent is running.
+    An agent restart forgets it. The claim expires when the workspace owns its first
+    chat, parks, closes or is deleted. v6 kept the claim in the app's
+    memory. Claims do not enter the workspace document.
 
 Kept as v6: status reducer constants; no git file watchers; Find coverage
 (Claude, Codex, Pi), order and matching; the watcher floor and 60 s safety

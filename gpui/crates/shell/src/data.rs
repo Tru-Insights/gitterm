@@ -1229,6 +1229,8 @@ impl IcedWorkData {
             .collect();
         let branches = vec![];
         if local {
+            let previous =
+                previous.filter(|before| before.facts.id == id && before.facts.dir == facts.dir);
             for dir in &saved.repos {
                 let path = PathBuf::from(dir);
                 let run_command = document
@@ -1236,8 +1238,15 @@ impl IcedWorkData {
                     .iter()
                     .find(|r| r.dir == *dir && r.key().is_local())
                     .and_then(|r| r.run_command.clone());
+                if previous.is_some_and(|before| {
+                    path != facts.home
+                        && !saved.repos_added.contains(dir)
+                        && !before.facts.repos.iter().any(|repo| repo.dir == path)
+                }) {
+                    facts.auto_added.push(path.clone());
+                }
                 facts.repos.push(crate::work_sidebar::RepoFacts {
-                    dir: path.clone(),
+                    dir: path,
                     local,
                     run_command,
                 });
@@ -1249,68 +1258,6 @@ impl IcedWorkData {
             Source::Owned(roots) => chats_under(&entries, roots),
             Source::Folder(dir) => work_chats(&entries, dir),
         };
-        // Iced also lists repos with recognized write work and delegated worker
-        // targets, even if no file-edit count has been recorded for them yet.
-        if local && measure_branches {
-            let workers = work_entries
-                .iter()
-                .filter_map(|entry| entry.facts.as_ref())
-                .flat_map(|facts| &facts.children)
-                .filter(|child| child.kind == gitterm_core::chat_facts::ChildKind::Worker)
-                .filter_map(|child| child.task_id.as_deref())
-                .filter_map(|id| store.get(id))
-                .filter(|task| {
-                    task.repository
-                        .common_dir
-                        .file_name()
-                        .is_some_and(|name| name == ".git")
-                })
-                .filter_map(|task| task.repository.common_dir.parent().map(Path::to_path_buf))
-                .collect::<Vec<_>>();
-            let mut delegated = gitterm_core::workspace_repos::delegation_targets(
-                &work_entries,
-                store.delegations(),
-                store.tasks(),
-            );
-            delegated.retain(|dir| !task_worktrees.iter().any(|tree| dir.starts_with(tree)));
-            let candidates = saved.repos_added.iter().map(PathBuf::from).chain(
-                gitterm_core::workspace_repos::auto_repo_candidates_from_facts(
-                    &work_entries,
-                    &workers,
-                    &task_worktrees,
-                    &delegated,
-                ),
-            );
-            let mut seen = std::collections::HashSet::new();
-            for dir in candidates {
-                if !seen.insert(dir.clone())
-                    || !dir.is_dir()
-                    || task_worktrees
-                        .iter()
-                        .any(|tree: &PathBuf| dir.starts_with(tree))
-                {
-                    continue;
-                }
-                let dir = gitterm_core::guidelines::repo_key(&dir);
-                if facts.home.starts_with(&dir)
-                    || facts.removed.contains(&dir)
-                    || facts.repos.iter().any(|repo| repo.dir == dir)
-                {
-                    continue;
-                }
-                let run_command = document
-                    .repos
-                    .iter()
-                    .find(|repo| Path::new(&repo.dir) == dir && repo.key().is_local())
-                    .and_then(|repo| repo.run_command.clone());
-                facts.auto_added.push(dir.clone());
-                facts.repos.push(crate::work_sidebar::RepoFacts {
-                    dir,
-                    local: true,
-                    run_command,
-                });
-            }
-        }
         for repo in &facts.repos {
             let common =
                 documents::GitDiscovery::git_common_dir(&mut CatalogDocuments, &repo.dir).ok();

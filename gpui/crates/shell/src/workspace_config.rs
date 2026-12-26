@@ -2243,6 +2243,7 @@ pub(crate) fn save_live_workspace_for(
                     .collect::<Result<Vec<_>, _>>()?,
                 decisions_repo: start.decisions_repo.as_deref().map(path).transpose()?,
                 initial_tab: Some(initial_tab),
+                claims_new_chats: true,
             })
             .wait_ordered()?;
         let index = saved
@@ -3401,17 +3402,6 @@ mod live_workspace_tests {
     }
 }
 
-/// Called off the UI thread before newly discovered repo controls are published.
-pub(crate) fn persist_auto_repo_joins(
-    desktop: &gitterm_core::desktop_store::DesktopStore,
-    target: gitterm_core::workspace_config::WorkspaceTarget,
-    dirs: Vec<PathBuf>,
-) -> Result<WorkspaceAcknowledgement, String> {
-    desktop
-        .try_edit_workspaces(move |file| file.join_discovered_repos(&target, dirs))
-        .wait_ordered()
-}
-
 #[cfg(test)]
 mod review_regressions {
     use super::*;
@@ -3653,12 +3643,16 @@ mod review_regressions {
         .unwrap();
         let desktop = DesktopStore::open(root.path()).unwrap();
         let target = WorkspaceTarget::of(&file.workspaces[0]);
-        let (_, joined) = persist_auto_repo_joins(
-            &desktop,
-            target.clone(),
-            vec!["/fixture/joined".into(), "/fixture/removed".into()],
-        )
-        .unwrap();
+        let join_target = target.clone();
+        let (_, joined) = desktop
+            .try_edit_workspaces(move |file| {
+                file.join_discovered_repos(
+                    &join_target,
+                    vec!["/fixture/joined".into(), "/fixture/removed".into()],
+                )
+            })
+            .wait_ordered()
+            .unwrap();
         assert!(
             joined.workspaces[0].repos_added.is_empty(),
             "automatic joins are not manual pins"
@@ -3864,102 +3858,7 @@ mod folder_parity_tests {
 }
 
 #[cfg(test)]
-pub(crate) fn sync_index_repos(
-    desktop: &gitterm_core::desktop_store::DesktopStore,
-    tasks: &crate::data::TaskSource,
-    index: &[gitterm_core::chats::ChatIndexEntry],
-    claims: &[SavedWorkspaceTarget],
-) -> Result<Option<(PathBuf, WorkspaceAcknowledgement)>, String> {
-    use gitterm_core::{desktop_store::LoadState, work::summary, workspace_repos as repos};
-    let root = desktop.root().to_path_buf();
-    let snapshot = desktop.snapshot().wait()?;
-    let LoadState::Valid(file) = snapshot.workspaces.loaded else {
-        return Err("Workspaces unavailable for repo discovery".into());
-    };
-    let tasks = tasks.load().map_err(|error| error.to_string())?;
-    let task_worktrees = tasks
-        .tasks()
-        .iter()
-        .filter_map(|task| task.worktree.path.clone())
-        .collect::<Vec<_>>();
-    let mut joins = Vec::new();
-    for workspace in file.workspaces.iter().filter(|workspace| {
-        workspace.active
-            && !workspace.is_legacy_remote()
-            && workspace_remote_id(workspace).is_none()
-            && gitterm_core::work::catalog::is_work(
-                &workspace.chats,
-                claims.iter().any(|target| target.matches(workspace)),
-            )
-    }) {
-        let work = if workspace.chats.is_empty() {
-            summary::work_chats(index, Path::new(&workspace.dir))
-        } else {
-            summary::chats_under(index, &workspace.chats)
-        };
-        let workers = work
-            .iter()
-            .filter_map(|entry| entry.facts.as_ref())
-            .flat_map(|facts| &facts.children)
-            .filter(|child| child.kind == gitterm_core::chat_facts::ChildKind::Worker)
-            .filter_map(|child| child.task_id.as_deref())
-            .filter_map(|id| tasks.tasks().iter().find(|task| task.task_id == id))
-            .filter(|task| {
-                task.repository
-                    .common_dir
-                    .file_name()
-                    .is_some_and(|name| name == ".git")
-            })
-            .filter_map(|task| task.repository.common_dir.parent().map(Path::to_path_buf))
-            .collect::<Vec<_>>();
-        let delegated = repos::delegation_targets(&work, tasks.delegations(), tasks.tasks());
-        let dirs =
-            repos::auto_repo_candidates_from_facts(&work, &workers, &task_worktrees, &delegated)
-                .into_iter()
-                .filter(|dir| dir.is_dir())
-                .collect::<Vec<_>>();
-        let canonical = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        let listed = workspace
-            .repos
-            .iter()
-            .map(|dir| canonical(Path::new(dir)))
-            .collect::<Vec<_>>();
-        let removed = workspace
-            .repos_removed
-            .iter()
-            .map(|dir| canonical(Path::new(dir)))
-            .collect::<Vec<_>>();
-        let (_, joined) = repos::derive_repo_list(
-            &canonical(Path::new(&workspace.dir)),
-            &listed,
-            &dirs,
-            &[],
-            &removed,
-        );
-        if !joined.is_empty() {
-            joins.push((
-                gitterm_core::workspace_config::WorkspaceTarget::of(workspace),
-                joined,
-            ));
-        }
-    }
-    if joins.is_empty() {
-        return Ok(None);
-    }
-    let file = desktop
-        .try_edit_workspaces(move |file| {
-            for (target, dirs) in joins {
-                file.join_discovered_repos(&target, dirs)?;
-            }
-            Ok(())
-        })
-        .wait_ordered()?;
-    Ok(Some((root, file)))
-}
-
-#[cfg(test)]
 mod w6b_tests {
-    use super::*;
     #[test]
     fn w6b_bg121_index_load_joins_repos_without_opening_work() {
         use gitterm_core::{
@@ -4022,9 +3921,21 @@ mod w6b_tests {
                 ..Default::default()
             }),
         }];
-        let tasks = crate::data::TaskSource::iced(desktop.root());
-        let (_, (_, saved)) = sync_index_repos(&desktop, &tasks, &index, &[])
-            .unwrap()
+        let tasks = gitterm_core::tasks::TaskStore::empty_read_only();
+        let (_, saved) = desktop
+            .try_edit_workspaces(move |file| {
+                let rows = file
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| (i, row, false));
+                let joins = gitterm_core::workspace_repos::sync_index_repos(rows, &tasks, &index);
+                for (i, dirs) in joins {
+                    file.join_discovered_repos_at(i, dirs)?;
+                }
+                Ok(())
+            })
+            .wait_ordered()
             .unwrap();
         assert!(
             saved.workspaces[0]
