@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
 
@@ -68,6 +68,8 @@ struct Subscriber {
     changed: Arc<Notify>,
     events: VecDeque<Event>,
     reset: bool,
+    documents_requested: bool,
+    documents: Option<Weak<super::work_documents::Lease>>,
 }
 
 impl Subscriber {
@@ -184,6 +186,7 @@ impl State {
         pb::WorkSnapshot {
             stream_id: id.into(),
             notes: Some(self.notes_message()),
+            documents_follow: self.watchers[id].documents_requested,
             issues: self.watchers[id]
                 .keys
                 .iter()
@@ -295,6 +298,7 @@ fn issue_message(key: &str, row: &CachedIssue) -> pb::WorkIssue {
 }
 
 pub struct WorkJobs {
+    pub(super) documents: super::work_documents::Hub,
     state: Mutex<State>,
     wake: Notify,
     interest_wake: Notify,
@@ -326,6 +330,7 @@ impl WorkJobs {
             .as_ref()
             .map_or_else(String::new, |root| root.to_string_lossy().into_owned());
         let work = Arc::new(Self {
+            documents: Default::default(),
             state: Mutex::new(state),
             wake: Notify::new(),
             interest_wake: Notify::new(),
@@ -409,6 +414,8 @@ impl WorkJobs {
                 changed: changed.clone(),
                 events: VecDeque::new(),
                 reset: false,
+                documents_requested: false,
+                documents: None,
             },
         );
         let first = Some(Event::Snapshot(state.snapshot(&id)));
@@ -419,7 +426,23 @@ impl WorkJobs {
             id,
             changed,
             first,
+            documents: None,
+            document_update: None,
+            last_documents: None,
             cursor: 0,
+        }
+    }
+
+    pub(super) fn refresh_documents(&self, id: &str, device: &str) {
+        let lease = self
+            .state()
+            .watchers
+            .get(id)
+            .filter(|watcher| watcher.device == device)
+            .and_then(|watcher| watcher.documents.as_ref())
+            .and_then(Weak::upgrade);
+        if let Some(lease) = lease {
+            lease.refresh();
         }
     }
 
@@ -584,27 +607,95 @@ pub(super) struct WorkWatch {
     id: String,
     changed: Arc<Notify>,
     first: Option<Event>,
+    documents: Option<(
+        Arc<super::work_documents::Lease>,
+        super::work_documents::Updates,
+    )>,
+    document_update: Option<Arc<super::work_documents::View>>,
+    last_documents: Option<Arc<super::work_documents::View>>,
     cursor: u64,
 }
 
 impl WorkWatch {
+    pub(super) fn with_documents(
+        mut self,
+        result: Result<Arc<super::work_documents::Lease>, String>,
+    ) -> Self {
+        let mut state = self.work.state();
+        let sub = state
+            .watchers
+            .get_mut(&self.id)
+            .expect("active Work stream");
+        sub.documents_requested = true;
+        match result {
+            Ok(lease) => {
+                sub.documents = Some(Arc::downgrade(&lease));
+                let mut updates = lease.updates();
+                self.document_update = updates.borrow_and_update().clone();
+                self.documents = Some((lease, updates));
+            }
+            Err(error) => {
+                self.document_update = Some(Arc::new(super::work_documents::View {
+                    notice: Some(error),
+                    ..Default::default()
+                }));
+            }
+        }
+        self.first = Some(Event::Snapshot(state.snapshot(&self.id)));
+        drop(state);
+        self
+    }
+
     pub(super) async fn next(&mut self) -> Option<pb::WorkEvent> {
         loop {
             if self.work.stopping.is_cancelled() {
                 return None;
             }
-            let event = self.first.take().or_else(|| {
-                let mut state = self.work.state();
-                let sub = state
-                    .watchers
-                    .get_mut(&self.id)
-                    .expect("active Work stream");
-                if std::mem::take(&mut sub.reset) {
-                    Some(Event::Reset(state.snapshot(&self.id)))
-                } else {
-                    sub.events.pop_front()
-                }
-            });
+            let event = self
+                .first
+                .take()
+                .or_else(|| {
+                    self.document_update.take().map(|row| {
+                        let previous = self.last_documents.replace(row.clone());
+                        let json = if previous
+                            .as_ref()
+                            .is_none_or(|old| !Arc::ptr_eq(&old.json, &row.json))
+                        {
+                            row.json.to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let running = previous
+                            .as_ref()
+                            .is_none_or(|old| !Arc::ptr_eq(&old.running, &row.running))
+                            .then(|| pb::WorkRunningCounts {
+                                by_repo: row
+                                    .running
+                                    .iter()
+                                    .map(|(path, count)| {
+                                        (path.to_string_lossy().into_owned(), *count as u64)
+                                    })
+                                    .collect(),
+                            });
+                        Event::Documents(pb::WorkDocuments {
+                            json,
+                            running,
+                            notice: row.notice.clone(),
+                        })
+                    })
+                })
+                .or_else(|| {
+                    let mut state = self.work.state();
+                    let sub = state
+                        .watchers
+                        .get_mut(&self.id)
+                        .expect("active Work stream");
+                    if std::mem::take(&mut sub.reset) {
+                        Some(Event::Reset(state.snapshot(&self.id)))
+                    } else {
+                        sub.events.pop_front()
+                    }
+                });
             if let Some(event) = event {
                 self.cursor += 1;
                 return Some(pb::WorkEvent {
@@ -615,6 +706,18 @@ impl WorkWatch {
             tokio::select! {
                 _ = self.work.stopping.cancelled() => return None,
                 _ = self.changed.notified() => {},
+                changed = async { self.documents.as_mut().expect("Work document feed").1.changed().await },
+                    if self.documents.is_some() => {
+                        if changed.is_ok() {
+                            self.document_update = self.documents.as_mut()
+                                .expect("Work document feed").1.borrow_and_update().clone();
+                        } else {
+                            self.documents = None;
+                            let mut stale = self.last_documents.as_deref().cloned().unwrap_or_default();
+                            stale.notice = Some("Work document stream closed.".into());
+                            self.document_update = Some(Arc::new(stale));
+                        }
+                    }
             }
         }
     }

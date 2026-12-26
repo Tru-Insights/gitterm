@@ -70,9 +70,14 @@ impl AgentTaskHost {
         // The shared maintenance implementation holds file locks and sweeps
         // private snapshot artifacts synchronously. Its own executor keeps
         // that work off the agent's RPC and stream workers.
-        tokio::task::spawn_blocking(move || maintain(&root, &files, facts, scope, control))
-            .await
-            .map_err(|error| format!("Run snapshot maintenance: {error}"))?
+        tokio::task::spawn_blocking(move || {
+            if matches!(&scope, Scope::ChatId(id) if local_host.has_live_snapshot_chat(id)) {
+                return Err("Chat must be closed before snapshot cleanup".into());
+            }
+            maintain(&root, &files, facts, scope, control)
+        })
+        .await
+        .map_err(|error| format!("Run snapshot maintenance: {error}"))?
     }
 }
 

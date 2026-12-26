@@ -259,6 +259,8 @@ pub async fn serve(
     #[cfg(target_os = "macos")]
     let repo = service.repo_service();
     #[cfg(target_os = "macos")]
+    let worktree_changes = service.repo_feeds().worktree_changes.clone();
+    #[cfg(target_os = "macos")]
     let find = service.find_service(false);
     #[cfg(target_os = "macos")]
     let attention = service.attention_service(false);
@@ -343,11 +345,9 @@ pub async fn serve(
                     owner_only,
                 )
             }))
-            .add_optional_service(
-                stage4
-                    .clone()
-                    .map(|services| WorkServer::with_interceptor(WorkRpc(services), owner_only)),
-            )
+            .add_optional_service(stage4.clone().map(|services| {
+                WorkServer::with_interceptor(WorkRpc(services, worktree_changes), owner_only)
+            }))
             .add_optional_service(stage4.map(|services| {
                 Stage4ActivationServer::with_interceptor(Stage4ActivationRpc(services), owner_only)
             }))

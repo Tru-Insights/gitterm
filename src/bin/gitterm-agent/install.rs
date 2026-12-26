@@ -195,7 +195,7 @@ fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> R
 }
 
 const BOOTSTRAP_ATTEMPTS: u32 = 5;
-const AGENT_SOFT_FILE_LIMIT: u64 = 4096;
+pub(super) const AGENT_SOFT_FILE_LIMIT: libc::rlim_t = 8192;
 
 fn require_success(success: bool, operation: &str) -> Result<()> {
     if success {
@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(
             dict["SoftResourceLimits"].as_dictionary().unwrap()["NumberOfFiles"]
                 .as_unsigned_integer(),
-            Some(4096)
+            Some(8192)
         );
         let args = dict["ProgramArguments"].as_array().unwrap();
         assert_eq!(args.len(), 2);

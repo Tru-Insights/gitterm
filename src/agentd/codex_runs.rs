@@ -856,10 +856,12 @@ impl State {
                 let delay = RUN_UPDATE_INTERVAL.saturating_sub(now - update.last_sent);
                 if !delay.is_zero() {
                     match inbox.arm_update(key, delay) {
-                        Ok(()) => update.pending = Some(view),
+                        Ok(()) => {
+                            update.pending = Some(view);
+                            return;
+                        }
                         Err(error) => eprintln!("[codex-exec] defer run {} update: {error}", key.0),
                     }
-                    return;
                 }
                 update.last_sent = now;
             }

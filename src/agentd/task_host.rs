@@ -1170,6 +1170,30 @@ impl AgentTaskHost {
         self.stopped.clone()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_task_view(&self) -> Option<Arc<TaskStore>> {
+        self.presence.store_view()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_task_changes(
+        &self,
+        previous: u64,
+        next: u64,
+    ) -> Option<super::protocol::v6::TaskDurableChanges> {
+        self.durable_changes.since(previous, next)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_task_updates(&self) -> watch::Receiver<WatchTasksEvent> {
+        self.snapshots.subscribe()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_facts_stream(&self) -> Arc<super::pr_stream::PrStream> {
+        self.prs_stream.clone()
+    }
+
     pub(super) fn task_store_path(&self) -> PathBuf {
         PathBuf::from(&self.snapshots.borrow().store_path)
     }

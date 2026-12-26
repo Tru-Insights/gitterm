@@ -310,14 +310,14 @@ mod tests {
 #[derive(Clone, Default)]
 pub(crate) struct IcedCatalog {
     pub source: PathBuf,
-    pub repos: Vec<gitterm_core::workspace_config::RepoConfig>,
+    pub repos: std::sync::Arc<[gitterm_core::workspace_config::RepoConfig]>,
     pub remote_agents: std::sync::Arc<[gitterm_core::remote::config::RemoteAgentConfig]>,
     pub remote_sessions: std::sync::Arc<[gitterm_core::workspace_config::RemoteSessionConfig]>,
     workspaces: std::sync::Arc<[WorkspaceConfig]>,
     closed: std::sync::Arc<[WorkspaceConfig]>,
-    open_ids: Vec<WorkspaceId>,
+    open_ids: std::sync::Arc<[WorkspaceId]>,
     remote_open: HashMap<String, OpenMirrors>,
-    closed_ids: Vec<WorkspaceId>,
+    closed_ids: std::sync::Arc<[WorkspaceId]>,
     rows: HashMap<WorkspaceId, CatalogRow>,
     unresolved: HashSet<WorkspaceId>,
     ids: WorkspaceIds,
@@ -325,6 +325,16 @@ pub(crate) struct IcedCatalog {
     order: Vec<WorkspaceId>,
     pub active: Option<WorkspaceId>,
     pub repos_on_bar: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedCatalogKey {
+    pub(super) source: PathBuf,
+    pub(super) repos: std::sync::Arc<[gitterm_core::workspace_config::RepoConfig]>,
+    pub(super) workspaces: std::sync::Arc<[WorkspaceConfig]>,
+    pub(super) open_ids: std::sync::Arc<[WorkspaceId]>,
+    closed: std::sync::Arc<[WorkspaceConfig]>,
+    closed_ids: std::sync::Arc<[WorkspaceId]>,
 }
 
 #[derive(Clone, Default)]
@@ -677,7 +687,7 @@ pub(crate) fn preview_document_from_projection(
             .map(|(_, row)| row.clone())
             .chain(catalog.closed().iter().cloned())
             .collect(),
-        repos: catalog.repos.clone(),
+        repos: catalog.repos.to_vec(),
         ..Default::default()
     }
 }
@@ -862,7 +872,7 @@ impl IcedCatalog {
         };
         Self {
             source,
-            repos,
+            repos: repos.into(),
             remote_agents: previous
                 .map(|old| old.remote_agents.clone())
                 .unwrap_or_default(),
@@ -871,9 +881,9 @@ impl IcedCatalog {
                 .unwrap_or_default(),
             workspaces: workspaces.into(),
             closed: closed.into(),
-            open_ids: ordered,
+            open_ids: ordered.into(),
             remote_open,
-            closed_ids,
+            closed_ids: closed_ids.into(),
             rows,
             unresolved,
             ids,
@@ -973,7 +983,7 @@ impl IcedCatalog {
         let id = next
             .open_ids
             .iter()
-            .chain(&next.closed_ids)
+            .chain(next.closed_ids.iter())
             .nth(index)
             .copied()
             .expect("published row has a handle");
@@ -1007,6 +1017,17 @@ impl IcedCatalog {
     pub(crate) fn is_ambiguous(&self, id: WorkspaceId) -> bool {
         self.unresolved.contains(&id) || self.rows.get(&id).is_some_and(|row| row.ambiguous)
     }
+    pub(crate) fn saved_key(&self) -> SavedCatalogKey {
+        SavedCatalogKey {
+            source: self.source.clone(),
+            repos: self.repos.clone(),
+            workspaces: self.workspaces.clone(),
+            open_ids: self.open_ids.clone(),
+            closed: self.closed.clone(),
+            closed_ids: self.closed_ids.clone(),
+        }
+    }
+
     pub(crate) fn open(&self) -> impl Iterator<Item = (WorkspaceId, &WorkspaceConfig)> {
         self.open_ids.iter().copied().zip(self.workspaces.iter())
     }
@@ -1134,7 +1155,7 @@ impl IcedCatalog {
         }
         *self = Self::bind(
             self.source.clone(),
-            self.repos.clone(),
+            self.repos.to_vec(),
             rows,
             self.closed.to_vec(),
             Some(active),
@@ -3990,21 +4011,6 @@ mod w6b_tests {
             !saved.workspaces[0]
                 .repos
                 .contains(&linked.to_string_lossy().to_string())
-        );
-
-        let plans = linked.join(".plans");
-        std::fs::create_dir(&plans).unwrap();
-        std::fs::write(plans.join("unowned.md"), "# Unowned worktree plan").unwrap();
-        let documents =
-            crate::data::scan_work_documents(&gitterm_core::work::documents::ScanRequest {
-                repos: vec![repo],
-                ..Default::default()
-            });
-        assert!(
-            documents
-                .documents
-                .iter()
-                .any(|doc| doc.title == "Unowned worktree plan")
         );
     }
 }

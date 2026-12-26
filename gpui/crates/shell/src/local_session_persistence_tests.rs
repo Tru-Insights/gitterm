@@ -764,7 +764,7 @@ fn tru274_review_f3_open_folder_targets_second_identical_workspace(cx: &mut Test
         assert_eq!(catalog.active, catalog.open().nth(saved.active_workspace).map(|(id, _)| id));
         assert_eq!(serde_json::to_value(catalog.workspaces()).unwrap(), serde_json::to_value(&saved.workspaces).unwrap());
         assert_eq!(serde_json::to_value(catalog.closed()).unwrap(), serde_json::json!([]));
-        assert_eq!(serde_json::to_value(&catalog.repos).unwrap(), serde_json::to_value(&saved.repos).unwrap());
+        assert_eq!(serde_json::to_value(catalog.repos.as_ref()).unwrap(), serde_json::to_value(&saved.repos).unwrap());
     });
     expected.workspaces[1].tabs.push(saved.workspaces[1].tabs[2].clone());
     expected.workspaces[1].active_tab = Some(2);

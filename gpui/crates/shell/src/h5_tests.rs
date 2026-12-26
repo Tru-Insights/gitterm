@@ -66,10 +66,25 @@ fn run_url_uses_pty_event_without_scanning_panes(cx: &mut TestAppContext) {
         bottom_panel::Outcome::AddTerminal { repo: None },
         cx,
     );
-    let (workspace, session) = shell.update(cx, |shell, cx| {
+    let (workspace, session, terminal) = shell.update_in(cx, |shell, window, cx| {
         let state = shell.active(cx);
         let workspace = state.workspace.id;
         let session = state.sessions.last().unwrap().id;
+        let pane = state.panes[&session_pane_id(session)].clone();
+        shell.launch_run_terminal(
+            &pane,
+            gitterm_terminal::TerminalLaunch {
+                cwd: Some(root.path().join("work")),
+                ..Default::default()
+            },
+            Some(session),
+            window,
+            cx,
+        );
+        let pane::PaneContent::Terminal(terminal) = &pane.read(cx).content else {
+            panic!("run terminal was not mounted");
+        };
+        let terminal = terminal.clone();
         shell.run_tabs.insert(
             session_pane_id(session),
             bottom_panel::RunTab {
@@ -79,13 +94,22 @@ fn run_url_uses_pty_event_without_scanning_panes(cx: &mut TestAppContext) {
             },
         );
         cx.notify();
-        (workspace, session)
+        (workspace, session, terminal)
     });
     draw(cx);
     emit(&shell, bottom_panel::Outcome::Toggle, cx);
+    terminal.update_in(cx, |view, window, cx| {
+        view.backend().test_receive_run_url("http://localhost:4567");
+        view.process_events(window, cx);
+    });
     shell.update(cx, |shell, cx| {
         assert!(!shell.bottom.read(cx).input.visible());
-        shell.run_url_changed(workspace, session, "http://localhost:4567", cx);
+        assert_eq!(
+            shell.run_tabs[&session_pane_id(session)]
+                .detected_url
+                .as_deref(),
+            Some("http://localhost:4567")
+        );
         assert!(
             shell
                 .bottom
@@ -110,6 +134,9 @@ fn run_url_uses_pty_event_without_scanning_panes(cx: &mut TestAppContext) {
         shell.run_tabs.remove(&session_pane_id(session));
         shell.run_url_changed(workspace, session, "http://localhost:5000", cx);
         assert!(shell.run_tabs.is_empty());
+        shell.active(cx).panes[&session_pane_id(session)].update(cx, |pane, cx| {
+            pane.close_terminal(cx);
+        });
     });
 }
 

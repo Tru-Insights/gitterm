@@ -112,9 +112,24 @@ impl Watch {
     }
 
     pub(super) fn next(&self) -> io::Result<Events> {
+        self.next_with_timeout(None)
+    }
+
+    pub(super) fn next_with_timeout(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<Events> {
+        let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
         let mut raw: [std::mem::MaybeUninit<libc::kevent>; 256] =
             [std::mem::MaybeUninit::uninit(); 256];
         let count = loop {
+            let time = deadline.map(|deadline| {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                libc::timespec {
+                    tv_sec: remaining.as_secs() as libc::time_t,
+                    tv_nsec: remaining.subsec_nanos().into(),
+                }
+            });
             // SAFETY: the only buffer is writable for exactly raw.len() events.
             let count = unsafe {
                 libc::kevent(
@@ -123,7 +138,7 @@ impl Watch {
                     0,
                     raw.as_mut_ptr().cast(),
                     raw.len() as i32,
-                    std::ptr::null(),
+                    time.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
                 )
             };
             if count >= 0 {

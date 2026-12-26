@@ -164,6 +164,20 @@ impl Drop for Feed {
 }
 
 impl Hub {
+    #[cfg(test)]
+    pub(super) fn test_probes(&self, scope: &Scope) -> Option<usize> {
+        let source = self.source.lock().unwrap();
+        source
+            .feeds
+            .get(scope)?
+            .upgrade()
+            .map(|feed| feed.shared.probes.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn store_view(&self) -> Option<Arc<TaskStore>> {
+        self.source.lock().unwrap().store.clone()
+    }
+
     pub(super) fn seed(&self, store: &TaskStore) {
         self.source.lock().unwrap().store = Some(store.shared_committed_view());
     }
@@ -327,6 +341,10 @@ impl Shared {
 struct PathState {
     users: HashSet<String>,
     missing: bool,
+    binding: Option<Binding>,
+}
+
+struct Binding {
     parent: PathBuf,
     child: OsString,
     inode: Option<u64>,
@@ -343,41 +361,39 @@ struct Paths {
 }
 
 impl Paths {
-    fn update(
-        &mut self,
-        task: &TaskRecord,
-        admitted: bool,
-        watch: &mut vnode_watch::Watch,
-    ) -> io::Result<()> {
+    fn update(&mut self, task: &TaskRecord, admitted: bool, watch: &mut vnode_watch::Watch) {
         let path = admitted.then(|| local_worktree(task)).flatten();
         let id = &task.task_id;
         if self.by_task.get(id).map(PathBuf::as_path) == path {
             if let Some(path) = path {
+                if self.by_path[path].binding.is_none() {
+                    let binding = self.bind_path(path, watch);
+                    self.by_path.get_mut(path).expect("known path").binding = binding;
+                }
                 self.probe(path);
             }
-            return Ok(());
+            return;
         }
         if let Some(old) = self.by_task.remove(id) {
             self.rows.insert(id.clone(), false);
             let previous = self.by_path.get_mut(&old).expect("bound task");
             previous.users.remove(id);
             if previous.users.is_empty() {
-                let old_parent = self.by_path.remove(&old).expect("bound path").parent;
-                self.unbind(&old, &old_parent, watch);
+                if let Some(binding) = self.by_path.remove(&old).expect("bound path").binding {
+                    self.unbind(&old, &binding.parent, watch);
+                }
             }
         }
         if let Some(path) = path {
             if !self.by_path.contains_key(path) {
-                let (parent, child, inode) = self.bind(path, watch)?;
+                let binding = self.bind_path(path, watch);
                 let missing = self.missing(path);
                 self.by_path.insert(
                     path.to_owned(),
                     PathState {
                         users: HashSet::new(),
                         missing,
-                        parent,
-                        child,
-                        inode,
+                        binding,
                     },
                 );
             }
@@ -386,14 +402,22 @@ impl Paths {
             self.by_task.insert(id.clone(), path.to_owned());
             self.rows.insert(id.clone(), row.missing);
         }
-        Ok(())
     }
 
-    fn bind(
-        &mut self,
-        path: &Path,
-        watch: &mut vnode_watch::Watch,
-    ) -> io::Result<(PathBuf, OsString, Option<u64>)> {
+    fn bind_path(&mut self, path: &Path, watch: &mut vnode_watch::Watch) -> Option<Binding> {
+        match self.bind(path, watch) {
+            Ok(binding) => Some(binding),
+            Err(error) => {
+                eprintln!(
+                    "[task-presence] watch parent for {}: {error}",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    fn bind(&mut self, path: &Path, watch: &mut vnode_watch::Watch) -> io::Result<Binding> {
         let mut component = path;
         loop {
             let parent = component
@@ -407,11 +431,11 @@ impl Paths {
                             .or_default()
                             .insert(path.to_owned());
                         let inode = fs::symlink_metadata(component).ok().map(|info| info.ino());
-                        return Ok((
-                            parent.to_owned(),
-                            component.file_name().unwrap_or_default().to_owned(),
+                        return Ok(Binding {
+                            parent: parent.to_owned(),
+                            child: component.file_name().unwrap_or_default().to_owned(),
                             inode,
-                        ));
+                        });
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
@@ -475,18 +499,22 @@ impl Paths {
                 paths
                     .iter()
                     .filter(|path| {
-                        let row = &self.by_path[*path];
-                        names.get(&row.child).copied() != row.inode
+                        let binding = self.by_path[*path].binding.as_ref().expect("bound parent");
+                        names.get(&binding.child).copied() != binding.inode
                     })
                     .cloned(),
             );
         }
         for path in affected {
-            let parent = self.by_path[&path].parent.clone();
+            let parent = self.by_path[&path]
+                .binding
+                .as_ref()
+                .expect("bound parent")
+                .parent
+                .clone();
             self.unbind(&path, &parent, watch);
-            let (parent, child, inode) = self.bind(&path, watch)?;
-            let state = self.by_path.get_mut(&path).expect("bound path");
-            (state.parent, state.child, state.inode) = (parent, child, inode);
+            let binding = self.bind_path(&path, watch);
+            self.by_path.get_mut(&path).expect("bound path").binding = binding;
             self.probe(&path);
         }
         Ok(())
@@ -506,7 +534,7 @@ fn run(
             return Ok(());
         }
         let admitted = scope.contains(task, &mut resolved);
-        paths.update(task, admitted, &mut watch)?;
+        paths.update(task, admitted, &mut watch);
     }
     #[cfg(test)]
     shared.probes.store(paths.probes, Ordering::Relaxed);
@@ -522,7 +550,7 @@ fn run(
                 let mut resolved = HashMap::new();
                 for slot in work.changes {
                     if let Some(task) = store.tasks().get(slot) {
-                        paths.update(task, scope.contains(task, &mut resolved), &mut watch)?;
+                        paths.update(task, scope.contains(task, &mut resolved), &mut watch);
                     }
                 }
             }
@@ -542,6 +570,26 @@ pub(in crate::agentd) mod tests {
         TaskStoreDocument, TaskWorktree, TaskWorktreeState, WorkspaceIdentity,
     };
     use tokio_stream::StreamExt;
+
+    #[test]
+    fn unwatchable_task_parent_keeps_other_bindings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let checkout = path.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let (mut watch, _) = vnode_watch::Watch::new().unwrap();
+        let mut paths = Paths::default();
+        paths.update(&fixture_task(0, &path, checkout.clone()), true, &mut watch);
+        paths.update(&fixture_task(1, &path, PathBuf::new()), true, &mut watch);
+        assert!(paths.by_path[&checkout].binding.is_some());
+        assert!(paths.by_path[Path::new("")].binding.is_none());
+        assert!(paths.rows["fixture-1"]);
+        fs::rename(&checkout, path.join("moved")).unwrap();
+        paths
+            .events(vec![(path, libc::NOTE_WRITE)], &mut watch)
+            .unwrap();
+        assert!(paths.rows["fixture-0"]);
+    }
 
     pub(in crate::agentd) fn fixture_task(
         id: usize,

@@ -89,13 +89,16 @@ pub(super) fn archive_finished(
             ));
             continue;
         }
-        authorize(
+        if let Err(error) = authorize(
             exec,
             &TaskMutationAction::ArchiveTask {
                 task_id: task.task_id.clone(),
             },
             None,
-        )?;
+        ) {
+            errors.push(format!("Archive {}: {error}", task.task_id));
+            continue;
+        }
         archived.push(task.task_id.clone());
         task.lifecycle = TaskLifecycle::Archived;
         task.archived_at = Some(stamp.clone());

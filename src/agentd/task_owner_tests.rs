@@ -1180,7 +1180,7 @@ async fn snapshot_ref_maintenance_runs_in_owner() {
     let svc = service(&root, agent.path());
     let roots = SnapshotRoots::new(root.join("turn-snapshots"), std::env::temp_dir()).unwrap();
     let oid = snapshot(&roots, &checkout).await.unwrap().unwrap();
-    for id in ["closed", "done", "keep"] {
+    for id in ["closed", "done", "keep", "reopened"] {
         for phase in ["start", "end"] {
             save(&roots, &checkout, id, 1, phase, &oid).await.unwrap();
         }
@@ -1205,6 +1205,43 @@ async fn snapshot_ref_maintenance_runs_in_owner() {
         .await
         .unwrap();
     assert!(turns(&roots, &checkout, "closed").await.unwrap().is_empty());
+
+    let registry = svc.claude_chats();
+    registry
+        .restore_registered(
+            "fixture-reopened-chat".into(),
+            crate::harness::claude::ClaudeSessionConfig {
+                cwd: checkout.clone(),
+                resume: Some("reopened".into()),
+                snapshot_facts_dir: None,
+                model: None,
+                permission_mode: "default".into(),
+                effort: None,
+                wire_log_dir: None,
+                mcp_servers: Vec::new(),
+                chrome: false,
+                guidelines_file: None,
+                guidelines_content: None,
+            },
+            gitterm_core::remote::phone::claude_chats::ChatMetadata {
+                session_uid: "fixture-reopened-tab".into(),
+                workspace: "Fixture".into(),
+                persist: true,
+            },
+            false,
+            None,
+        )
+        .unwrap();
+    let _reopened = registry
+        .open_reserved("fixture-reopened-chat", None, false, false)
+        .unwrap();
+    let error = svc
+        .host_action(request(action(Scope::ChatId("reopened".into()))))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("Chat must be closed"));
+    assert_eq!(turns(&roots, &checkout, "reopened").await.unwrap().len(), 1);
     assert_eq!(turns(&roots, &checkout, "done").await.unwrap().len(), 1);
     svc.host_action(request(action(Scope::WorkspaceUid(
         "snapshot-fixture".into(),

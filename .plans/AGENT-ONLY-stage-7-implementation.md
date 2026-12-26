@@ -2021,29 +2021,62 @@ GITTERM_ATTENTION_RENDER_DIR=/tmp/tru150-r2-renders nice -n 10 scripts/cargo.sh 
 
 ### 5.10 Slice 7 ownership audit
 
-#### Open findings and gate work
+#### Ownership findings and gate work
 
-- **Visible Work still collects documents locally.** `ScanDocuments`
-  schedules document metadata collection and `CatalogDocuments` reads
-  worktree administrative files. §5.11(b), its watcher coverage decision
-  and the combined build-noise regression remain open.
-- **Saved-facts mutation cost.** The former 15 s interval causes zero idle reads.
-  Individual input events refresh affected fact trees and task rows. The
-  desktop still checks serialized catalog keys and assembles aggregate bar
-  and parked rows across the saved workspace set. The focused regressions
-  cover idle reads and bounded fact queries. Closing the mutation budget
-  requires a decision on where to retain the keyed Ready/Parked rows and
-  deliver their changes. The combined 40-workspace, 1,000-task per-mutation
-  projection and redraw proof remains open.
+- **Visible Work documents.** Work.Watch owns document rows and per-repo
+  running counts. See §5.11(b) for the FSEvents and direct-child scopes,
+  limits, and coverage checks.
+- **Saved-facts mutation cost.** The former 15 s interval causes zero idle
+  reads. The 40-workspace, 1,000-task fixture measured UI ingress and
+  publication at 1.61 ms for catalog, 1.47 ms for task, and 1.45 ms for
+  facts before replacing the serialized keys. The respective background
+  samples were 2.78 ms, 0.62 ms, and 0.45 ms. The projection retains Ready
+  and Parked rows by workspace, with the catalog rows shared by reference.
+  After this change, the fixture reported UI-side samples of 1.63 µs,
+  2.08 µs, and 0.63 µs, with background samples of 2.25 ms, 0.58 ms, and
+  0.25 ms. Catalog and fact changes rebuilt one list row each. The task
+  change rebuilt zero Ready or Parked rows. The UI-side samples cover key
+  preparation and projection publication. The `/tmp` run measured 5.63 µs,
+  4.75 µs, and 1.00 µs for the same operations. Shell redraw routing compares
+  bar inputs and the open list's own rows before notifying each view.
 - **Native Find idle gate.** The fixture waits for 15 s of unchanged
   Index input and no new walk before counting. This excludes delayed
   FSEvents for transcripts written during setup. `agent_idle_cpu_budget`
   passed in isolation with the original 90 s measurement and limits.
+  The concurrent Excalidraw suite observed two safety walks in that window,
+  so the full native gate remains open.
 - **Stage 8 ownership stays open.** The desktop still schedules the
   snapshot sweep in `S/chat/background.rs`, polls browser status and
   labels in `S/browser.rs`, enumerates directories in Files and the
   folder picker, and manages the agent lifecycle. The isolated
   presentation outbox writes on quit remain covered by the Stage 4 trace.
+- **Stage 8 roster membership.** `RosterDelta::prepare` and
+  `RosterFacts::from_store` still canonicalize membership paths in the
+  desktop background job. The catalog's canonical repo keys cover the
+  repo settings paths. Moving membership requires the owner to resolve the
+  task and workspace paths together, including local aliases, and publish
+  membership changes back to the client.
+- **Stage 8 app sources.** File and folder picking (`S/files.rs`,
+  `S/folder_picker.rs`), local Plans and content reads (`S/plans_viewer.rs`,
+  `S/content/`), editor and terminal folder admission (`S/sessions.rs`,
+  `S/remote_shell.rs`), task workspace matching (`S/task_panel.rs`), Git
+  worktree adoption and action guards (`S/git_view.rs`), and the browser
+  and agent lifecycle paths above still run on the desktop. Layout and
+  presentation persistence, agent discovery, and isolated Preview/Safe
+  Mode file access remain part of the Stage 8 startup and persistence audit.
+  Stage 9 owns local speech capture and transcription (`S/dictation.rs`).
+  The source inventory searches `gpui/crates` with `rg` for filesystem
+  reads, canonicalization, subprocess construction, timed callbacks and
+  the retired Work, Task and Run collection names. Inline fixtures are
+  distinguished from production functions using the repository source
+  guard. Stage 7's remaining release, scale and native verification gates
+  are listed here and in §5.11.
+
+  ```sh
+  rg -n 'fs::(read_dir|canonicalize|read_to_string|read)|Command::new|\.canonicalize\(' gpui/crates --glob '*.rs' --glob '!**/*tests.rs' --glob '!**/tests/**' --glob '!**/*_tests/**'
+  rg -n 'tokio::time::interval|\.timer\(|sleep_until' gpui/crates --glob '*.rs' --glob '!**/*tests.rs' --glob '!**/tests/**' --glob '!**/*_tests/**'
+  rg -n 'ScanDocuments|CatalogDocuments|scan_work_documents|running_by_repo|sync_task_worktree_presence|run_url_poll|scan_run_urls|next_url_scan|poll_work_overview' gpui/crates --glob '*.rs' --glob '!**/*tests.rs' --glob '!**/tests/**' --glob '!**/*_tests/**'
+  ```
 - **The trace has a defined boundary.** It covers a bootstrapped Live shell
   after its fixture agent stops. It traps subprocess, listener, FSEvents,
   direct fixture-remote connect and selected repository, provider and
@@ -2090,7 +2123,7 @@ abbreviations. Test names locate the specific assertion in the cited file.
 
 | Row | Status | Evidence |
 |---|---|---|
-| G1 | [x] | `stage7_agent_down_trace` rejects the restored five-second Git poll. `S/lib.rs:1025` is the separate chrome/Work clock, with no status intent. |
+| G1 | [x] | `stage7_agent_down_trace` rejects the restored five-second Git poll. The remaining chrome clock sends no Work or Git collection intent. |
 | G2 | [x] | `S/owner.rs:1954–2048` retains one selected checkout. `inactive_workspace_no_repo_stream` and the 71-pane budget assert the scope. |
 | G3 | [x] | `A/repo_feed/checkout.rs`, `status_schedule` uses `C/status.rs:163–179`. `agent_idle_cpu_budget` verifies the settled 30 s clean status cadence. |
 | G4 | [x] | `S/repo_client.rs:156–200` mounts `WatchCheckout`, using the local owner or relay scope in `S/owner.rs:1891–1928`. `repo_agent_down_keeps_stale_data_and_recovers`, `repo_feed_relay_reads_upstream_and_refuses_worktree_actions` and the Repo guard cover both routes. |
@@ -2103,7 +2136,7 @@ abbreviations. Test names locate the specific assertion in the cited file.
 | G11 | [x] | `S/task_panel.rs:1321` and `A/repo_feed.rs:504` use `ListBranches`. `repo_feed_lists_untracked_remote_branches_for_review` exercises the shared branch RPC. |
 | G12 | [x] | The old `folder_label` collector is gone from `S/task_host.rs`. The Repo guard scans GPUI production paths for Git collectors. |
 | G13 | [x] | `S/owner.rs`, `apply_session_checkout`, consumes host session metadata. The Repo guard checks GPUI no longer calls the Git worktree collector from chat events. |
-| G14 | [ ] | `S/work_sidebar.rs:846` uses `WatchBranches` and `work_overview_hidden_no_branch_stream` covers it. Local document/worktree reads at `S/data.rs:1980` and the `ScanDocuments` timer path remain. |
+| G14 | [x] | `S/work_sidebar.rs` uses `WatchBranches` and `Work.Watch`. The agent owns document collection and per-repo running counts. `work_overview_hidden_no_branch_stream` and `work_documents_visible_owner_only` cover the leases. |
 | G15 | [x] | Checkout and review use typed Repo calls (`S/repo_client.rs:156`, `S/owner.rs:2315`). The old `WorkspaceSource` status/diff dispatch is absent from production GPUI and guarded by `tests/gpui_repo_guard.rs`. |
 | F1 | [x] | `C/find_index.rs:65–78` shares an `Arc` snapshot. `find_query_releases_mutex` exercises the Find read path. The equal-mtime regression and per-row copy counters exercise the no-change safety path. |
 | F2 | [x] | `find_query_never_walks` asserts no walk counter change. `C/work/pr_watch.rs:711–736` drives safety reads in the background. |
@@ -2114,7 +2147,7 @@ abbreviations. Test names locate the specific assertion in the cited file.
 | F7 | [x] | `S/find_sidebar/agent.rs` issues the preview/history requests, as does deferred load at `S/sessions.rs:1518`. `find_remote_workspace_previews_use_the_agent` and `terminal_restore_finds_unindexed_transcript` cover the two entrances. |
 | F8 | [x] | `S/find_sidebar.rs:4231` opens overview demand. `S/find_sidebar/agent.rs:292` sends `WatchOverview`. `overview_exact_looks_up_changed_open_ids_and_retries_failed_lookups` exercises bounded exact lookups. |
 | F9 | [x] | `S/find_sidebar.rs:926` calls Rank. `find_rank_owner_only`, `find_ranks_only_when_visible_ids_or_filter_change` and `find_ranking_off_shown` cover the key boundary and changed requests. |
-| F10 | [x] | `S/work_sidebar.rs:660–695` watches workspace Find publications with visibility gating. The Work job and PR streams supply the other data. G14 records the local document scan. |
+| F10 | [x] | `S/work_sidebar.rs` watches workspace Find publications with visibility gating. The Work job and PR streams supply the other data. G14 records the owner document and running-count streams. |
 | F11 | [x] | `S/chat/background.rs:243,356` has the title watch and batched exact lookup. `strip_fixture_resolves_all_saved_tabs_and_facts_without_loading_history` checks startup result parity. Gate timing remains open. |
 | F12 | [x] | `S/sessions.rs:3498`, `index_older_chats`, calls the agent. `A/find_service.rs` carries resets from the publication. The completion also refreshes visible Find facts in GPUI at `S/sessions.rs:3563`. `find_cursor_gap_reset` checks cursor recovery. |
 | F13 | [x] | `A/server.rs:1100` registers phone push in the agent. `phone_and_worker_launch_only_under_serve` covers agent ownership. |
@@ -2215,14 +2248,14 @@ release item remains open even when component tests are green.
 | Writes | `mcp-tokens.json` | [ ] The Stage 6 cold trace guards desktop writes; service-side token creation and revocation were not repeated. |
 | Writes | Phone host and pairing | [ ] Agent owner and history/pairing scope fixtures exist. A real imported device and revocation were not exercised. |
 | Writes | Other desktop state | [ ] Stage 4 verifies settings, marks, connections and presentation. Stage 8 artifacts and the complete persistence sweep remain. |
-| Background | Git status/diffs/worktree polling | [ ] G1–G13 prove the Repo cutover. G14 keeps the broad item open for Work documents and their administrative reads. |
+| Background | Git status/diffs/worktree polling | [x] G1–G14 cover the Repo and Work projections, including the Work document scan and running counts. |
 | Background | PR watch/auto-tell | [x] `stage6_idle_pr_owner_no_listing`, `stage6_client_boundary` and `tru150_delivery_results_do_not_save_or_accumulate`. |
 | Background | Find watchers and refresh | [x] F1–F6 and F18 prove agent ownership. The unchanged walk and equal-mtime fixtures verify stable publication, ordering and bounded row copies. |
 | Background | Remote workspace/worker mirrors | [x] `remote_views_hidden_no_streams`, `older_host_poll_only_while_subscribed`, M1–M8 and the 71-pane projection check. Paired-device acceptance remains a release gate. |
 | Background | Phone listener and sleep prevention | [ ] Fixture phone ownership is proven; unattended power, pairing and listener behavior remain unverified on the gate machine. |
 | Background | Notifications and delivery | [ ] N1–N13 prove decision/presentation boundaries in fixtures. Signed-bundle, paired-Mac and authorization checks remain. |
 | Background | Worker queue/watchdogs/restart | [ ] Agent ownership and selected forced-restart paths are fixture-covered; real supervisor restart and every uncertain disposition remain. |
-| Background | Work notes, titles, focus and logs | [ ] Stage 4 Work and presentation streams cover notes/focus. Visible document scanning and Stage 8 log/artifact work remain. |
+| Background | Work notes, titles, focus and logs | [ ] Stage 4 Work and presentation streams cover notes/focus. Work.Watch supplies visible document rows. Stage 8 log/artifact work remains. |
 | Background | Agent install/repair/upgrade | [ ] Stage 8 and installed-bundle verification remain. |
 | Creation | GPUI `+` → Create | [ ] Catalog create/seed paths live on the agent. Recoverable first-session intent with preselected repos was not exercised here. |
 | Creation | Workspace open/picker/empty startup | [ ] Cold Live waits for its agent and the catalog validates opens. Local directory enumeration remains. |
@@ -2373,11 +2406,18 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   unregistered/missing paths and the plain-folder fallback. Read only
   admitted document roots and owned written-document entries. Watch only
   existing checkout `.plans` and `docs` roots and the workspace's own
-  `<home>/docs`. Never watch the checkout or worktree root for documents.
-  An absent document root is discovered on a Repo or task event or
-  explicit Refresh. Native changes inside a watched root and catalog or
-  facts changes wake only the affected collection. Keep explicit Refresh as
-  an owner wake and results scoped to one visible Work sidebar. Replace
+  `<home>/docs` recursively in one FSEvents stream per visible Work. A
+  direct-child kqueue watch at each checkout and the workspace home catches
+  creation of missing roots. A catalog or Repo event resolves the canonical
+  roots again. One canonical watch can cover several logical roots. Root
+  changes build and commit the replacement stream before stopping the old
+  one. A replacement also dirties the retained roots once to cover events
+  the old stream had yet to deliver. File events use the scan's names and
+  depth. Directory creation, removal, rename and Rescan events mark the
+  corresponding root dirty.
+  Writes outside the roots use file kqueue watches, with direct-child
+  watches on their parents while a file is missing. Explicit Refresh is an
+  owner wake. Replace
   `CatalogDocuments`, local scan effects and local running-count Git
   resolution. Remove the Work clock callback after its visible PR projection
   and first-load/fallback behavior are wired to the existing view/stream
@@ -2391,24 +2431,29 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   to that budget (`C/work/documents.rs:38–45,366–405`). Running counts can
   compare 1,000 task records per listed repo on summary load. After, no app
   filesystem work or settled document timer. One owner seed per visible
-  workspace, shared by subscribers. At 100 worktree checkouts, use at
-  most 200 document-root watches there, plus two per distinct main
-  checkout and one for the visible workspace home. If the 100 include
-  the main checkouts, the combined cap is 201. Subsequent events recheck affected
-  roots or changed task membership, then apply the existing order and
-  truncation to the resulting projection. The 39 hidden workspaces add
-  zero collection. Apply only changed rows to Work. Document
+  workspace, shared by subscribers. At 100 worktree checkouts, one stream
+  covers up to 200 document roots there, two per distinct main checkout,
+  and one for the visible workspace home. Each dirty root has at most
+  one walk in flight, at least one second between walks and a trailing
+  walk when another event arrives. Unchanged size and mtime keep the
+  cached title and content comparison. The projection applies the original
+  order, duplicate removal, 20,000-entry and 2,000-file shared limits.
+  A root cache can inspect up to 20,000 entries independently of the shared
+  result limit. Seeding or replacing a stream across 201 roots can inspect
+  up to 4.02 million entries on the documents worker, with directory
+  enumeration and sorting ahead of each walk's entry budget.
+  The 39 hidden workspaces add zero collection. Running count changes
+  update their part of the payload without encoding the retained list. Document
   changes arrive by event rather than by the next due scan. Cached rows may
   be stale during agent loss. Keep grouping, truncation, exclusions, plain
   folders, manual refresh and the existing remote Work policy.
-  The existing macOS agent soft limit is 4,096 descriptors. Watching only
-  the 201 top-level roots plus up to 2,000 files and 1,000 Tasks parents
-  would use 3,201 vnode descriptors. Direct-child kqueue events also
-  require one watch per visited document subdirectory. The walk can visit
-  up to 20,000 entries, so that workload can exceed the installed limit.
-  A proposed shared cap of 2,048 Work vnode descriptors leaves roughly
-  1,000 for ordinary agent activity at 1,000 Tasks parents. Over-cap
-  behavior needs a decision before Work can switch to the new feed.
+  The stream uses no vnode descriptor per descendant. The owner uses up
+  to about 3,100 Work and Tasks vnode descriptors at this scale, including
+  up to 2,000 outside documents and 1,000 task parents. Agent startup raises
+  the soft limit to 8,192, up to the process hard limit. The next install
+  updates the launchd limit. Work reports registration or stream errors
+  in the Documents section and retains rows during recovery. The documents
+  worker creates, replaces and stops the stream on its own thread.
 - **Regression.** `work_documents_visible_owner_only` exercises open,
   refresh, create, delete and linked worktrees at scale, closes the only
   visible Work rail, then stops the agent and advances past 60 s. Assert
@@ -2416,7 +2461,10 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   shell source guard rejects `ScanDocuments`, `CatalogDocuments` and
   the local document and running-count collectors. Count zero app walks
   or Git administrative-file reads at those ingress points, including
-  summary loads.
+  summary loads. `worktree_build_writes_do_not_wake_work_projections`
+  keeps the Work and Tasks owner leases open during 3,000 build writes
+  and checks for zero document walks or publications and at most one
+  task-directory probe.
 
 **(c) Repo settings and saved facts.**
 
@@ -2469,7 +2517,7 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   |---|---|
   | Catalog source, open IDs and rows, closed/parked rows, saved chat IDs, chat tabs, workspace name and park order | Catalog snapshot/reset or the affected workspace/tab delta. No catalog or revocation clears the derived projections and errors once. |
   | Catalog repo order, settings, env and run command, workspace home, repo list, location, legacy remote state and home run fallback | Catalog repo/workspace delta and initial snapshot. Derive display names and preserve first matching repo settings. Apply only the affected keys and workspace rows. |
-  | Local canonicalization, including missing paths and retargeted aliases, and task membership's canonical worktree/repo paths | Coalesced native entry event for the alias dependencies, owner task path changes and Repo registration changes. Recompute only the affected keys or memberships. On rebind reseed that scope. |
+  | Local canonicalization, including missing paths and retargeted aliases | The owner coalesces native entry events for configured repo keys and reseeds the aliases that rebind. Task membership still uses desktop background canonicalization on task/catalog input. Stage 8 owns the membership move. |
   | Task-source identity, task lifecycle and tab Attention counts, workspace membership, task rows and reverse delegation order | Task Watch snapshot/reset or changed task/delegation IDs. Join to the affected workspace and chat IDs. Tab/catalog changes also update counts and links. |
   | Recent Work coordinator roots per workspace, from root and child activity | Work summary/root deltas and a one-shot deadline at the next `active + RECENT_WINDOW` crossing for the workspace. Expire only those roots and rearm for the next expiry. Rebaseline on clock or visibility/stream reset. |
   | Chat fact source and availability, linked children and PR keys | Enrollment or stream reset seeds the admitted tree. `FactsChanged` adds, updates or retires the affected edge and triggers only the bounded lookup it needs. |
@@ -2481,6 +2529,25 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   | `sync_machine_menus` | Refresh affected menus when the effective machine rows, connection state or theme change, including clearing them on source removal. |
   | `sync_rosters` and Find's `find_key` reset | Changed roster/task links, delegations and tab bindings invalidate the affected rosters and Find request key. Clear both on source removal. |
   | Shell notify and render dirtiness | Notify each affected consumer when its rendered projection or error changes. Mark the cleared projections dirty on source removal. |
+
+  `refresh_saved_facts` resets Find's `find_key` and calls `sync_rosters`
+  after a changed roster or catalog removal. `sync_rosters` compares the
+  current inputs and final roster before updating a pane. `RosterDelta` and
+  `Attention::project` also check durable identities before applying slot
+  deltas. Task-store mutators append new delegations and edit existing
+  slots. Dismissal changes status metadata, and leaves the slot in place.
+  A replaced store or an inconsistent delta reseeds the projection.
+  `sync_machine_menus` consumes the catalog event, enrolled connection
+  updates and theme changes in the Shell. `bar_input_with_attention`
+  applies the same current connection projection. `SavedFacts::assemble`
+  reads the enrolled SSH session list and removes sessions already open
+  in the catalog. `RepoSnapshot::project` and `patch_paths` in
+  `chrome_cache.rs` consume owner-supplied keys and preserve catalog order
+  for aliases. `data::RosterFacts` retains tab and task ordering on a seed,
+  and `RosterDelta::apply` preserves reverse delegation order on append.
+  The first catalog Watch snapshot announces whether the agent will send
+  repo keys. A supported feed can be unseeded or temporarily unavailable.
+  It retries failures with a one-shot backoff while the Watch is open.
 
 - **Cost and behavior.** Before, a tick clones catalog inputs and resolves
   each distinct local repo/home path, visits 40 workspace rows and up to
@@ -2505,7 +2572,10 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   Count redraws at the affected entities and guard the removed timer
   and synchronous RepoSnapshot resolve sites in Live. Change an alias, a PR, a task and a facts-only
   child independently. Assert each updates its consumers without a
-  40-workspace/1,000-task recompute.
+  40-workspace/1,000-task recompute. The pre-frame test keeps the supported
+  feed unseeded without a warning. The compatibility fixture runs the
+  desktop against a real agent built from `2b487c53`, whose catalog sends
+  no key frames, and checks the update notice.
 
 **(d) Claude external runs.**
 
@@ -2591,7 +2661,7 @@ Keep the existing Safe Mode suppression and remote ownership boundaries.
   single output-triggered settle deadline. Add the detected value to
   AttachTerminal metadata for that same authorized PTY, including replay
   after reconnect, with updates bound to the start identity. Preserve its
-  existing first-match order within the 200-line window. Delete
+  first accepted match printed by the PTY, including a line later overwritten. Delete
   `run_url_poll`, `scan_run_urls`, and `next_url_scan`. Keep URL opening a
   user action and retain the platform's scheme check.
 - **Cost and behavior.** Before, every 2 s after the first run the app
@@ -2812,9 +2882,10 @@ changes.
     folder that never answers holds up later repo joins until the agent
     restarts. It never holds up a save.
 14. **Task worktree badges follow watched parent directories.** Folder
-    changes that leave an external symlink entry unchanged can leave its
-    badge stale until the next show or an affected task write. Archive
-    Finished checks the current target directory when clicked.
+    changes that leave an external symlink entry unchanged, or a rename
+    above the watched parent, can leave a badge stale until the next show
+    or an affected task write. Archive Finished checks the current target
+    directory when clicked and reports authorization failures by task.
 15. **External Codex cards follow the hosted chat lifetime.** The app marks
     still-running cards finished when Claude exits. The old watcher followed
     those runs until their own exit. Up to 50 finished cards survive an app
@@ -2826,19 +2897,45 @@ changes.
     during a disconnect. An older agent can leave repo settings unavailable
     until it is updated. Roster membership after an external path alias change
     can remain stale until the next affected task or catalog change.
-17. **Review lookups and snapshot cleanup use the owning agent.** A lost
-    agent leaves popover context unavailable. PR review falls back to its
-    URL when the owner has no current matching branch and origin. Explicit
-    snapshot cleanup derives its checkout scope from the selected workspace
-    or chat. The periodic sweep still removes legacy refs across recorded
-    checkouts. The desktop retains pending cleanup intents while it is open
-    and reconnects to its agent.
+17. **Review lookups and snapshot cleanup use the owning agent.** The review
+    popover requires an admitted workspace and checkout and has a 10 s
+    limit. PR review chooses among matching checkouts in path order, with
+    the main checkout ahead of linked worktrees in the same repository.
+    It falls back to the URL when there is no match or checkout resolution
+    fails after the comments were marked seen. Explicit snapshot cleanup
+    derives its checkout scope from the selected workspace or chat. A late
+    chat cleanup request is refused while that chat is live. The periodic
+    sweep still removes legacy refs across recorded checkouts. Pending
+    desktop cleanup intents live in memory while the app is open, as before.
+    The catalog activation records the source root used by the desktop Work
+    sweep and workspace cleanup, and the agent uses its `turn-snapshots`
+    subdirectory. Workspace cleanup cancels only the desktop token for a
+    hosted chat. Explicit hosted `CloseTab` reaches the owning recorder
+    through the hosted process's close handler.
 18. **Find directory recovery requires the local owner.** An unavailable
     agent or stale Find record rejects a new recovery request. Recovery
     rejects symlink components outside the standard macOS system aliases.
     Ordinary resume uses the last Find directory flag and the existing owner
     admission. The explicit recovery action can resume a folder that returned
     after Find marked it missing.
+19. **Run URLs come from the PTY owner.** The first accepted match printed
+    by a run wins even when the terminal later overwrites that line. Agents
+    without RunUrl events leave the Open URL button unavailable.
+20. **Work documents follow native events while the sidebar is open.** A
+    catalog or Repo event or Refresh resolves a retargeted document-root
+    symlink. Until then, a path change above that root can leave its rows
+    stale. The agent presents observable native stream failures and retries
+    them with backoff. If the documents worker itself exits, the visible
+    list retains its rows with a notice. Closing the last Work subscriber
+    and reopening Work starts a fresh worker.
+    The pinned FSEvents backend can silently lose its callback thread on a
+    non-UTF-8 event path or an unknown event flag, as with Find. The Work
+    stream and any blocked stop are confined to its documents worker.
+    Refresh remains available when a stream registration fails. The agent's
+    higher soft descriptor limit applies at startup and to the launchd
+    configuration on the next install. Agents without the document stream
+    capability show an update notice in Documents. Their running counts are
+    unavailable through Work.
 
 Kept as v6: status reducer constants; no git file watchers; Find coverage
 (Claude, Codex, Pi), order and matching; the watcher floor and 60 s safety

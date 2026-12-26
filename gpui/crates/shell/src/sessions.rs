@@ -824,7 +824,6 @@ impl crate::Shell {
                     source: Source::Folder(dir.clone()),
                     tasks: vec![],
                     focus: Default::default(),
-                    documents: None,
                 }));
             created.push((id, dir.clone()));
             let facts = crate::work_sidebar::WorkspaceFacts {
@@ -839,7 +838,6 @@ impl crate::Shell {
                 open_chats: Default::default(),
                 owned_chats: vec![],
                 chat_owners: Default::default(),
-                running_by_repo: Default::default(),
                 selected_checkout: None,
             };
             let sidebar =
@@ -900,7 +898,6 @@ impl crate::Shell {
                                 source: gitterm_core::work::state::Source::Folder(dir),
                                 tasks: vec![],
                                 focus: focus.clone(),
-                                documents: None,
                             },
                         ),
                     );

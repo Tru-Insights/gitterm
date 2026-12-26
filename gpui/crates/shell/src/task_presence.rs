@@ -187,19 +187,4 @@ mod tests {
             HashSet::from(["fixture-0".into()])
         );
     }
-
-    #[test]
-    fn task_presence_desktop_source_has_no_filesystem_scan() {
-        let sources = [include_str!("lib.rs"), include_str!("task_panel.rs")];
-        for retired in [
-            "task_worktree_missing",
-            "missing_task_worktrees",
-            "sync_task_worktree_presence",
-        ] {
-            assert!(
-                sources.iter().all(|source| !source.contains(retired)),
-                "{retired}"
-            );
-        }
-    }
 }

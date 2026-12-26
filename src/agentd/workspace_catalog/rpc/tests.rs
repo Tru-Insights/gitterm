@@ -288,10 +288,10 @@ async fn catalog_repo_keys_are_opt_in_and_owner_only() {
         .await
         .unwrap()
         .into_inner();
-    assert!(matches!(
-        stream.message().await.unwrap().unwrap().event,
-        Some(Event::Snapshot(_))
-    ));
+    let Some(Event::Snapshot(snapshot)) = stream.message().await.unwrap().unwrap().event else {
+        panic!("expected catalog snapshot")
+    };
+    assert!(snapshot.repo_keys_follow);
     let message = tokio::time::timeout(Duration::from_secs(5), stream.message())
         .await
         .unwrap()

@@ -54,6 +54,7 @@ fn stage4_proto_additive() {
                 (9, "durable_changes"),
             ],
             "CatalogSnapshotRequest" => &[(1, "repo_keys")],
+            "CatalogDocument" => &[(5, "repo_keys_follow")],
             "CatalogWatchEvent" => &[(3, "repo_keys")],
             "PrWatchAction" => &[(2, "review_scope")],
             "StartSessionRequest" => &[(10, "local_browser")],

@@ -124,12 +124,12 @@ fn ime_preedit_utf16_commit_selection_and_unicode_snapshots(cx: &mut TestAppCont
     cx.background_executor.allow_parking();
     let backend = python(query_script(b"\x1b]2;READY\x07", "界😀e\u{301}".as_bytes()));
     let handle = cx.add_window(|_, cx| TerminalView::new(backend, TerminalConfig::default(), cx));
-    let mut ready = false;
-    wait(|| {
+    let mut titles = Vec::new();
+    test_support::wait_for_title("READY", &mut titles, || {
         handle
             .update(cx, |view, _, _| {
-                ready |= view.backend.take_events().title.as_deref() == Some("READY");
-                ready
+                let state = view.backend.state();
+                (view.backend.take_events(), state)
             })
             .unwrap()
     });
@@ -160,16 +160,14 @@ fn ime_preedit_utf16_commit_selection_and_unicode_snapshots(cx: &mut TestAppCont
             assert!(view.marked_text_range(window, cx).is_none());
         })
         .unwrap();
-    let mut result = None;
-    wait(|| {
+    test_support::wait_for_title("OK", &mut titles, || {
         handle
             .update(cx, |view, _, _| {
-                result = view.backend.take_events().title.or(result.take());
-                result.is_some()
+                let state = view.backend.state();
+                (view.backend.take_events(), state)
             })
             .unwrap()
     });
-    assert_eq!(result.as_deref(), Some("OK"));
 }
 
 #[::gpui::test]

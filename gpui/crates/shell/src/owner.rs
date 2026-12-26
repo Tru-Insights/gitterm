@@ -282,7 +282,7 @@ impl WorkspaceOwner {
             cx.set_global(crate::work_sidebar::IcedWorkSource {
                 config: catalog.source.clone(),
                 workspaces: catalog.shared_open(),
-                repos: catalog.repos.clone().into(),
+                repos: catalog.repos.clone(),
                 owner: cx.entity().downgrade(),
             });
         }
@@ -933,7 +933,7 @@ impl WorkspaceOwner {
         cx.set_global(crate::work_sidebar::IcedWorkSource {
             config: catalog.source.clone(),
             workspaces: catalog.shared_open(),
-            repos: catalog.repos.clone().into(),
+            repos: catalog.repos.clone(),
             owner: cx.entity().downgrade(),
         });
         if let Some(store) = &mut self.store {
@@ -1284,7 +1284,7 @@ impl WorkspaceOwner {
             let saved = LiveWorkspaceSaved {
                 transition: None,
                 order: None,
-                repos: catalog.repos.clone(),
+                repos: catalog.repos.to_vec(),
                 workspace: row,
                 closed: catalog.closed().to_vec(),
             };

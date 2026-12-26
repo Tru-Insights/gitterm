@@ -13,7 +13,7 @@ use crate::{
     data::WorkspaceId,
     pr_live::{LivePrs, SavedFactsChange, Snapshot},
     stage4_live::Stage4Live,
-    workspace_bar::{self, Colors, FactRows, SavedFacts, SavedHome},
+    workspace_bar::{self, Colors, FactRows, SavedFacts, SavedHome, SavedParked},
     workspace_config::{ChatFactsSource, IcedCatalog},
 };
 
@@ -128,6 +128,136 @@ pub(super) struct Projection {
     refs: HashMap<String, usize>,
     pending: HashSet<WorkspaceId>,
     attention: Attention,
+    lists: ListRows,
+    catalog_key: Option<crate::workspace_config::SavedCatalogKey>,
+}
+
+#[derive(Default)]
+pub(super) struct ListRows {
+    ready_by_workspace: HashMap<WorkspaceId, Arc<crate::park_sheet::ReadyGroup>>,
+    parked_by_workspace: HashMap<WorkspaceId, Arc<SavedParked>>,
+    pub(super) ready: Arc<[Arc<crate::park_sheet::ReadyGroup>]>,
+    pub(super) parked: Arc<[Arc<SavedParked>]>,
+    #[cfg(test)]
+    rebuilt: usize,
+}
+
+impl ListRows {
+    pub(super) fn initial(
+        catalog: &IcedCatalog,
+        colors: Colors,
+        homes: &HashMap<WorkspaceId, SavedHome>,
+    ) -> Self {
+        let mut rows = Self::default();
+        rows.update(
+            catalog,
+            colors,
+            homes,
+            catalog.all().map(|(id, _)| id),
+            true,
+        );
+        rows
+    }
+
+    fn update(
+        &mut self,
+        catalog: &IcedCatalog,
+        colors: Colors,
+        homes: &HashMap<WorkspaceId, SavedHome>,
+        changed: impl Iterator<Item = WorkspaceId>,
+        structure_changed: bool,
+    ) {
+        let mut ready_changed = structure_changed;
+        let mut parked_changed = structure_changed;
+        if structure_changed {
+            self.ready_by_workspace
+                .retain(|id, _| catalog.get(*id).is_some());
+            self.parked_by_workspace
+                .retain(|id, _| catalog.get(*id).is_some());
+        }
+        for id in changed {
+            let home = homes.get(&id);
+            let group = home.and_then(|home| home.group.as_ref());
+            if self.ready_by_workspace.get(&id) != group {
+                ready_changed = true;
+                if let Some(group) = group {
+                    self.ready_by_workspace.insert(id, group.clone());
+                    #[cfg(test)]
+                    {
+                        self.rebuilt += 1;
+                    }
+                } else {
+                    self.ready_by_workspace.remove(&id);
+                }
+            }
+            let Some(row) = catalog.get(id).filter(|row| row.is_parked()) else {
+                parked_changed |= self.parked_by_workspace.remove(&id).is_some();
+                continue;
+            };
+            let color = colors.workspace(row.color);
+            let news = home.and_then(|home| home.parked_news.as_ref());
+            if self.parked_by_workspace.get(&id).is_some_and(|old| {
+                old.key.name == row.name
+                    && old.key.dir == row.dir
+                    && old.color == color
+                    && old.chats == row.chats.len()
+                    && old.news.as_ref() == news
+                    && match (&old.info, &row.parked) {
+                        (Some(old), Some(parked)) => {
+                            old.note == parked.note.trim() && old.parked_at == parked.parked_at
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }) {
+                continue;
+            }
+            let row = SavedParked {
+                workspace: id,
+                key: gitterm_core::park::Key {
+                    name: row.name.clone(),
+                    dir: row.dir.clone(),
+                },
+                color,
+                chats: row.chats.len(),
+                info: row.parked.as_ref().map(|parked| {
+                    gitterm_core::park::Info::new(&parked.note, parked.parked_at.clone())
+                }),
+                news: news.cloned(),
+            };
+            self.parked_by_workspace.insert(id, Arc::new(row));
+            parked_changed = true;
+            #[cfg(test)]
+            {
+                self.rebuilt += 1;
+            }
+        }
+        if ready_changed {
+            let ordered: Vec<_> = catalog
+                .all()
+                .filter_map(|(id, _)| self.ready_by_workspace.get(&id).cloned())
+                .collect();
+            if self.ready.as_ref() != ordered {
+                self.ready = ordered.into();
+            }
+        }
+        if parked_changed {
+            let mut ordered: Vec<_> = catalog
+                .closed_rows()
+                .filter_map(|(id, _)| self.parked_by_workspace.get(&id).cloned())
+                .collect();
+            ordered.sort_by_key(|row| {
+                std::cmp::Reverse(
+                    row.info
+                        .as_ref()
+                        .and_then(|p| gitterm_core::work::summary::parse_stamp(&p.parked_at)),
+                )
+            });
+            if self.parked.as_ref() != ordered {
+                self.parked = ordered.into();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -174,7 +304,35 @@ impl Attention {
             .as_ref()
             .is_none_or(|old| old.revision() != store.revision())
         {
-            if let Some((old, changes)) = self.store.as_ref().zip(changes) {
+            let delta = self.store.as_ref().zip(changes).filter(|(old, changes)| {
+                old.tasks().len() <= store.tasks().len()
+                    && old.delegations().len() <= store.delegations().len()
+                    && changes.tasks.iter().all(|row| {
+                        usize::try_from(row.slot).ok().is_some_and(|slot| {
+                            store
+                                .tasks()
+                                .get(slot)
+                                .is_some_and(|task| task.task_id == row.id)
+                                && old
+                                    .tasks()
+                                    .get(slot)
+                                    .is_none_or(|task| task.task_id == row.id)
+                        })
+                    })
+                    && changes.delegations.iter().all(|row| {
+                        usize::try_from(row.slot).ok().is_some_and(|slot| {
+                            store
+                                .delegations()
+                                .get(slot)
+                                .is_some_and(|worker| worker.delegation_id == row.id)
+                                && old
+                                    .delegations()
+                                    .get(slot)
+                                    .is_none_or(|worker| worker.delegation_id == row.id)
+                        })
+                    })
+            });
+            if let Some((old, changes)) = delta {
                 for row in &changes.tasks {
                     if let Some(task) = store.tasks().get(row.slot as usize) {
                         let changed = if task_needs(task) {
@@ -330,6 +488,8 @@ impl Projection {
             self.source = Some(catalog.source.clone());
         }
         let theme_changed = self.dark.replace(dark) != Some(dark);
+        let key = catalog.saved_key();
+        let structure_changed = self.catalog_key.as_ref() != Some(&key) || theme_changed;
         let homes: HashMap<_, _> = catalog
             .all()
             .filter_map(|(id, row)| {
@@ -389,7 +549,8 @@ impl Projection {
         self.load_trees(roots, facts).map_err(anyhow::Error::msg)?;
         let replacements = |snapshot: &Snapshot| {
             pending
-                .into_iter()
+                .iter()
+                .copied()
                 .map(|id| {
                     let row = catalog.get(id).expect("current home exists");
                     let home = workspace_bar::project_home(
@@ -420,6 +581,19 @@ impl Projection {
             self.release(&old.chats);
         }
         self.pending.clear();
+        if structure_changed {
+            self.lists.update(
+                catalog,
+                colors,
+                &self.homes,
+                catalog.all().map(|(id, _)| id),
+                true,
+            );
+        } else {
+            self.lists
+                .update(catalog, colors, &self.homes, pending.into_iter(), false);
+        }
+        self.catalog_key = Some(key);
         let counts = self.attention.project(catalog, tasks, task_changes);
         Ok(SavedFacts::assemble(
             catalog,
@@ -427,6 +601,7 @@ impl Projection {
             counts,
             &self.homes,
             connections,
+            Some(&self.lists),
         ))
     }
 
@@ -604,6 +779,268 @@ mod tests {
                 })
                 .collect())
         }
+    }
+
+    #[test]
+    fn saved_facts_mutations_at_workspace_and_task_scale() {
+        use gitterm_core::{
+            chat_facts::PrRef,
+            prs::{NewsItem, NewsKind, WatchedPr},
+            remote::protocol::v6::{TaskDurableChanges, TaskStoreRow},
+            tasks::{TaskStoreDocument, WorkspaceLocationIdentity},
+            workspace_config::ParkedInfo,
+        };
+        use std::time::Instant;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut file = WorkspacesFile::default();
+        for index in 0..40 {
+            let dir = root.path().join(format!("workspace-{index}"));
+            std::fs::create_dir(&dir).unwrap();
+            let mut workspace = initial_workspace(&dir);
+            workspace.workspace_uid = Some(format!("workspace-{index}"));
+            workspace.active = index < 20;
+            workspace.chats.push(format!("chat-{index}"));
+            if workspace.active {
+                for pane in 0..if index == 0 { 14 } else { 3 } {
+                    workspace.tabs.push(
+                        serde_json::from_value(serde_json::json!({
+                            "dir": dir,
+                            "session_uid": format!("pane-{index}-{pane}"),
+                            "task_id": format!("fixture-task-{index}")
+                        }))
+                        .unwrap(),
+                    );
+                }
+            } else {
+                workspace.parked = Some(ParkedInfo {
+                    note: "Fixture park".into(),
+                    parked_at: "2026-01-01T00:00:00Z".into(),
+                });
+            }
+            file.workspaces.push(workspace);
+        }
+        let path = root.path().join("tasks.json");
+        let tasks: Vec<_> = (0..1000)
+            .map(|index| {
+                let mut task = crate::tasks::fixture_task(
+                    &format!("fixture-task-{index}"),
+                    "Fixture task",
+                    &format!("task/{index}"),
+                );
+                task.workspace.location = WorkspaceLocationIdentity::Local {
+                    directory: root.path().join(format!("workspace-{}", index % 20)),
+                };
+                task
+            })
+            .collect();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&TaskStoreDocument {
+                tasks,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let mut store = TaskStore::load(path).unwrap();
+        let catalog = IcedCatalog::from_document(root.path(), file.clone());
+        let fixture = Arc::new(Facts::default());
+        let facts = ChatFactsSource::Agent(Ok(fixture.clone()));
+        let reference = PrRef {
+            extra: Default::default(),
+            repo: "example/fixture".into(),
+            number: 1,
+            url: "https://github.com/example/fixture/pull/1".into(),
+        };
+        let mut pr = WatchedPr::new(reference.key());
+        pr.news.push(NewsItem {
+            key: "fixture-news".into(),
+            kind: NewsKind::NewActivity,
+            text: "Fixture activity".into(),
+            at: "2026-01-01T00:00:00Z".into(),
+            dismissed: false,
+            told: false,
+            approvals_only: false,
+        });
+        let mut snapshot = Snapshot::default();
+        snapshot.watch.prs.insert(pr.key.id(), pr);
+        let prs = LivePrs::from_snapshot(snapshot);
+        let roots = HashMap::new();
+        let mut projection = Projection::default();
+        let mut cache = workspace_bar::SavedFactsCache::default();
+        let mut sample = |label,
+                          catalog: &IcedCatalog,
+                          store: &TaskStore,
+                          delta: Option<&TaskDurableChanges>,
+                          change| {
+            let ui_start = Instant::now();
+            let key = Shell::saved_facts_catalog_key(catalog);
+            let prepare = ui_start.elapsed();
+            let start = Instant::now();
+            let view = store.shared_committed_view();
+            let rows_before = projection.lists.rebuilt;
+            let result = projection
+                .project(Inputs {
+                    catalog,
+                    roots: &roots,
+                    colors: Colors::new(true),
+                    dark: true,
+                    tasks: &view,
+                    task_changes: delta,
+                    prs: Some(&prs),
+                    facts: &facts,
+                    connections: None,
+                    change,
+                })
+                .unwrap();
+            if label == "catalog" {
+                std::hint::black_box(crate::data::RosterFacts::from_store(catalog, store));
+            } else if let Some(delta) = delta {
+                std::hint::black_box(RosterDelta::prepare(catalog, store, delta.clone()).unwrap());
+            }
+            let background = start.elapsed();
+            let rebuilt = projection.lists.rebuilt - rows_before;
+            if label != "seed" {
+                assert_eq!(rebuilt, usize::from(label != "task"));
+            }
+            let previous = cache.shared_snapshot();
+            let publish = Instant::now();
+            assert_eq!(key, Shell::saved_facts_catalog_key(catalog));
+            let changed = result != *previous;
+            cache.replace(result);
+            eprintln!(
+                "saved facts {label}: UI ingress + apply {:?}, background {background:?}, projection changed {changed}",
+                prepare + publish.elapsed()
+            );
+            (previous, cache.shared_snapshot())
+        };
+        sample("seed", &catalog, &store, None, SavedFactsChange::default());
+        file.workspaces[20].name = "Renamed fixture park".into();
+        let catalog = IcedCatalog::from_document_after(root.path(), file, Some(&catalog), None);
+        let (before, after) = sample(
+            "catalog",
+            &catalog,
+            &store,
+            None,
+            SavedFactsChange::default(),
+        );
+        assert_eq!(
+            before
+                .parked_rows
+                .iter()
+                .zip(after.parked_rows.iter())
+                .filter(|(a, b)| a != b)
+                .count(),
+            1
+        );
+        assert!(
+            before.same_bar(&after),
+            "a parked rename does not change the bar"
+        );
+
+        let mut task = store.tasks()[0].clone();
+        task.attention.unread = true;
+        store.replace(task).unwrap();
+        let delta = TaskDurableChanges {
+            tasks: vec![TaskStoreRow {
+                slot: 0,
+                id: "fixture-task-0".into(),
+            }],
+            delegations: vec![],
+        };
+        let (before, after) = sample(
+            "task",
+            &catalog,
+            &store,
+            Some(&delta),
+            SavedFactsChange::default(),
+        );
+        assert!(Arc::ptr_eq(&before.parked_rows, &after.parked_rows));
+        assert_eq!(after.attention_counts.len(), 1);
+        assert!(
+            !before.same_bar(&after),
+            "task attention changes its bar chip"
+        );
+
+        fixture.by_id.lock().unwrap().insert(
+            "chat-0".into(),
+            ChatFacts {
+                prs: vec![reference],
+                ..Default::default()
+            },
+        );
+        let (before, after) = sample(
+            "fact",
+            &catalog,
+            &store,
+            None,
+            SavedFactsChange {
+                facts: HashSet::from([(ChatBackend::Claude, "chat-0".into())]),
+                ..Default::default()
+            },
+        );
+        assert!(Arc::ptr_eq(&before.parked_rows, &after.parked_rows));
+        assert_eq!(after.ready_groups.len(), 1);
+        assert_eq!(after.news.len(), 1);
+        assert!(!before.same_bar(&after), "new PR news changes the bar");
+    }
+
+    #[test]
+    fn attention_rebuilds_when_a_durable_slot_names_another_task() {
+        use gitterm_core::{
+            remote::protocol::v6::{TaskDurableChanges, TaskStoreRow},
+            tasks::TaskStoreDocument,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tasks.json");
+        let mut task = crate::tasks::fixture_task("fixture-task", "Fixture", "task/fixture");
+        task.attention.unread = true;
+        let mut row = initial_workspace(root.path());
+        row.active = true;
+        row.tabs.push(
+            serde_json::from_value(serde_json::json!({
+                "dir": root.path(), "task_id": "fixture-task"
+            }))
+            .unwrap(),
+        );
+        let catalog = IcedCatalog::from_document(
+            root.path(),
+            WorkspacesFile {
+                workspaces: vec![row],
+                ..Default::default()
+            },
+        );
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&TaskStoreDocument {
+                tasks: vec![task.clone()],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let mut store = TaskStore::load(path).unwrap();
+        let mut projection = Attention::default();
+        let workspace = catalog.open().next().unwrap().0;
+        assert_eq!(
+            projection.project(&catalog, &store.shared_committed_view(), None)[&workspace],
+            1
+        );
+        task.attention.unread = false;
+        store.replace(task).unwrap();
+        let stale = TaskDurableChanges {
+            tasks: vec![TaskStoreRow {
+                slot: 1,
+                id: "fixture-task".into(),
+            }],
+            delegations: vec![],
+        };
+        assert!(
+            projection
+                .project(&catalog, &store.shared_committed_view(), Some(&stale))
+                .is_empty()
+        );
     }
 
     #[test]

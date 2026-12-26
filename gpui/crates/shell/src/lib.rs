@@ -314,13 +314,13 @@ pub struct Shell {
     saved_projection: Arc<std::sync::Mutex<saved_facts::Projection>>,
     saved_pr_change: pr_live::SavedFactsChange,
     saved_task_changes: Option<Option<gitterm_core::remote::protocol::v6::TaskDurableChanges>>,
-    saved_roster_catalog_key: Option<String>,
+    saved_roster_catalog_key: Option<workspace_config::SavedCatalogKey>,
     saved_roots_deadline: Option<(std::time::SystemTime, gpui::Task<()>)>,
     saved_facts_error: Option<workspace_bar::News>,
     saved_pr_error: Option<String>,
-    saved_facts_catalog_key: Option<String>,
+    saved_facts_catalog_key: Option<workspace_config::SavedCatalogKey>,
     repo_snapshot: chrome_cache::RepoSnapshot,
-    repo_snapshot_key: Option<String>,
+    repo_snapshot_key: Option<chrome_cache::RepoCatalogKey>,
     repo_paths: HashMap<String, PathBuf>,
     repo_paths_error: Option<String>,
     saved_facts_generation: u64,
@@ -1086,7 +1086,6 @@ impl Shell {
                             return;
                         }
                         shell.chrome.tick(cx);
-                        shell.poll_work_overview(cx);
                     })
                     .is_err()
                 {
@@ -3800,7 +3799,7 @@ impl Shell {
     #[cfg(test)]
     fn apply_repo_snapshot(
         &mut self,
-        key: &str,
+        key: &chrome_cache::RepoCatalogKey,
         snapshot: chrome_cache::RepoSnapshot,
         cx: &mut Context<Self>,
     ) {
@@ -3811,7 +3810,7 @@ impl Shell {
             .read(cx)
             .iced_catalog()
             .map(chrome_cache::RepoSnapshot::catalog_key);
-        if current_key.as_deref() == Some(key) && self.repo_snapshot != snapshot {
+        if current_key.as_ref() == Some(key) && self.repo_snapshot != snapshot {
             self.repo_snapshot = snapshot;
             self.repo_snapshot_key = current_key;
             cx.notify();
@@ -3873,10 +3872,7 @@ impl Shell {
     ) {
         use gitterm_core::{remote::config::WorkspaceLocationConfig, workspace_config::RepoKey};
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};
-        let error = update.error.clone().or_else(|| {
-            (self.repo_paths.is_empty() && !update.replace && update.rows.is_empty())
-                .then(|| "Repo settings need an updated agent".into())
-        });
+        let error = update.error.clone();
         let error_changed = self.repo_paths_error != error;
         self.repo_paths_error = error;
         let catalog = self.owner.read(cx).iced_catalog();
@@ -3953,20 +3949,10 @@ impl Shell {
             self.chrome.redraw_bar(cx);
         }
     }
-    fn saved_facts_catalog_key(catalog: &workspace_config::IcedCatalog) -> String {
-        format!(
-            "{}:{}",
-            catalog.source.display(),
-            serde_json::to_string(&(
-                catalog
-                    .open()
-                    .map(|(id, row)| (id.token(), row))
-                    .collect::<Vec<_>>(),
-                catalog.closed(),
-                &catalog.repos
-            ))
-            .unwrap_or_default()
-        )
+    fn saved_facts_catalog_key(
+        catalog: &workspace_config::IcedCatalog,
+    ) -> workspace_config::SavedCatalogKey {
+        catalog.saved_key()
     }
     fn refresh_saved_facts(&mut self, cx: &mut Context<Self>) {
         self.sync_repo_snapshot(cx);
@@ -4158,6 +4144,10 @@ impl Shell {
                             .as_ref()
                             .is_ok_and(|facts| facts != previous_facts.as_ref())
                             || facts_error != previous_error;
+                        let bar_changed = facts_error != previous_error
+                            || facts
+                                .as_ref()
+                                .is_ok_and(|facts| !facts.same_bar(&previous_facts));
                         let roster_changed = match &roster {
                             Ok(Some(saved_facts::RosterUpdate::Complete(facts))) => {
                                 Some(facts) != previous_roster.as_deref()
@@ -4172,6 +4162,7 @@ impl Shell {
                             roster_error,
                             facts_changed,
                             roster_changed,
+                            bar_changed,
                         )
                     })
                 })
@@ -4195,7 +4186,9 @@ impl Shell {
                     if !result.4 && !result.5 {
                         return;
                     }
+                    let mut roster_redraw = false;
                     if result.5 {
+                        roster_redraw = shell.roster_facts_error != result.3;
                         shell.roster_facts_error = result.3;
                         let changed = match result.1 {
                             Ok(Some(saved_facts::RosterUpdate::Complete(facts))) => {
@@ -4213,6 +4206,7 @@ impl Shell {
                             }
                         };
                         if changed {
+                            roster_redraw = true;
                             shell.find_key.replace(None);
                             #[cfg(test)]
                             if shell.saved_facts_dirty {
@@ -4226,11 +4220,31 @@ impl Shell {
                         shell.saved_facts_error = result.2;
                         match result.0 {
                             Ok(facts) => {
-                                let machines_changed = facts.repo_machines
-                                    != shell.saved_facts.shared_snapshot().repo_machines;
+                                let previous = shell.saved_facts.shared_snapshot();
+                                let machines_changed =
+                                    facts.repo_machines != previous.repo_machines;
+                                let ready_changed = facts.ready_groups != previous.ready_groups;
+                                let parked_changed = facts.parked_rows != previous.parked_rows;
                                 shell.saved_facts.replace(facts);
                                 if machines_changed {
                                     shell.sync_machine_menus(cx);
+                                }
+                                if owner_facts && let Some(sheet) = &shell.park_sheet {
+                                    if parked_changed && sheet.read(cx).parked_rows().is_some() {
+                                        let rows = shell.parked_list_rows(cx);
+                                        sheet.update(cx, |sheet, cx| sheet.set_rows(rows, cx));
+                                    } else if ready_changed
+                                        && sheet.read(cx).ready_groups().is_some()
+                                    {
+                                        let groups = shell
+                                            .saved_facts
+                                            .shared_snapshot()
+                                            .ready_groups
+                                            .iter()
+                                            .map(|group| (**group).clone())
+                                            .collect();
+                                        sheet.update(cx, |sheet, cx| sheet.set_ready(groups, cx));
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -4242,8 +4256,10 @@ impl Shell {
                         }
                     }
                     if owner_facts {
-                        shell.chrome.redraw_bar(cx);
-                        if shell.park_sheet.is_some() || result.5 {
+                        if result.6 {
+                            shell.chrome.redraw_bar(cx);
+                        }
+                        if roster_redraw {
                             shell.render_dirty = true;
                             cx.notify();
                         }

@@ -261,46 +261,6 @@ fn live_catalog_exposes_iced_plans_menu_and_shortcut_without_a_session_tab(
     cx.update(|window, cx| window.dispatch_action(Box::new(crate::app_menus::OpenPlansViewer), cx));
     cx.run_until_parked();
     assert!(!shell.read_with(cx, |shell, _| shell.plans_open));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        cx.run_until_parked();
-        if shell.read_with(cx, |shell, _| {
-            shell
-                .work_state
-                .borrow()
-                .documents(1)
-                .and_then(|state| state.result.as_ref())
-                .is_some_and(|result| {
-                    result
-                        .documents
-                        .iter()
-                        .any(|doc| doc.title == "Placeholder plan")
-                })
-        }) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Work must discover the same .plans document"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let sidebar = shell.read_with(cx, |shell, _| {
-        shell.work_sidebars[&WorkspaceId::fixture(1)].clone()
-    });
-    sidebar.update(cx, |_, cx| {
-        cx.emit(crate::work_sidebar::WorkSidebarOutcome::OpenDocument {
-            workspace: 1,
-            path: home.join(".plans/guide.md"),
-        })
-    });
-    wait_for_document(&shell, cx);
-    shell.read_with(cx, |shell, cx| {
-        let payload = data(shell.plans_content.read(cx).document(SURFACE).unwrap());
-        assert_eq!(payload["name"], "guide.md");
-        assert_eq!(payload["markdown"], "# Placeholder plan");
-    });
-    drop(_app);
 }
 
 #[gpui::test]

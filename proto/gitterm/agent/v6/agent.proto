@@ -1154,6 +1154,8 @@ message CatalogDocument {
   uint64 revision = 2;
   bytes document_json = 3;
   bytes activation_json = 4;
+  // This Watch connection will publish repo keys or a feed error.
+  bool repo_keys_follow = 5;
 }
 
 message CatalogWatchEvent {
@@ -1461,12 +1463,25 @@ message WorkNotesStatus {
 
 message WorkWatchRequest {
   repeated string interest_keys = 1;
+  optional string documents_workspace_uid = 2;
+}
+
+message WorkDocuments {
+  // Empty when the document list is unchanged.
+  bytes json = 1;
+  optional string notice = 2;
+  WorkRunningCounts running = 3;
+}
+
+message WorkRunningCounts {
+  map<string, uint64> by_repo = 1;
 }
 
 message WorkSnapshot {
   string stream_id = 1;
   WorkNotesStatus notes = 2;
   repeated WorkIssue issues = 3;
+  bool documents_follow = 4;
 }
 
 message WorkEvent {
@@ -1476,12 +1491,14 @@ message WorkEvent {
     WorkNotesStatus notes = 2;
     WorkIssue issue = 3;
     WorkSnapshot reset = 4;
+    WorkDocuments documents = 6;
   }
 }
 
 message WorkSetInterestRequest {
   string stream_id = 1;
   repeated string keys = 2;
+  bool refresh_documents = 3;
 }
 
 message WorkSetInterestResponse {

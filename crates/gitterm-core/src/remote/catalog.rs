@@ -630,6 +630,7 @@ mod tests {
             }))
             .unwrap(),
             activation_json: Vec::new(),
+            repo_keys_follow: false,
         })
         .unwrap();
         let delta = |host: &str, rows| CatalogDelta {

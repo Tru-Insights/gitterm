@@ -914,9 +914,16 @@ fn stage4_trace_child() {
         .unwrap();
     let marks = runtime.block_on(session.review_marks(checkout)).unwrap();
     assert_eq!(marks.marks.len(), 1);
-    let (work, mut updates) = live.watch_work(vec![]).unwrap();
+    let docs = roots.checkout.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    fs::write(docs.join("fixture.md"), "# Work owner fixture").unwrap();
+    let (work, mut updates) = live.watch_work(vec![], Some(uid.clone())).unwrap();
     await_work(&mut updates, "initial Work subscription", |update| {
-        matches!(update, work_client::Update::Snapshot(..))
+        matches!(update, work_client::Update::Snapshot(_, _, true))
+    });
+    await_work(&mut updates, "initial Work document list", |update| {
+        matches!(update, work_client::Update::Documents(Some(list), _, None)
+            if list.documents.iter().any(|row| row.title == "Work owner fixture"))
     });
     work.set_interest(vec!["TRU-150".into()]);
     await_work(

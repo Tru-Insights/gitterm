@@ -2741,6 +2741,7 @@ dependencies = [
  "hyper 0.14.32",
  "hyper-util",
  "libc",
+ "notify",
  "objc2 0.5.3",
  "plist",
  "portable-pty",

@@ -34,9 +34,9 @@ pub(crate) struct SavedFacts {
     pub repo_machines: Vec<Machine>,
     pub remote_workspaces: Vec<RemoteWorkspace>,
     /// Iced's Ready list: each home with a next-to-merge PR or open news.
-    pub ready_groups: Vec<crate::park_sheet::ReadyGroup>,
+    pub ready_groups: std::sync::Arc<[std::sync::Arc<crate::park_sheet::ReadyGroup>]>,
     /// Iced's Parked list entries read from `workspaces.json`, newest first.
-    pub parked_rows: Vec<SavedParked>,
+    pub parked_rows: std::sync::Arc<[std::sync::Arc<SavedParked>]>,
 }
 /// A closed, parked workspace of Iced's file, as the Parked list shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +68,16 @@ pub(crate) fn repo_machines(
 }
 
 impl SavedFacts {
+    pub(super) fn same_bar(&self, other: &Self) -> bool {
+        self.ready == other.ready
+            && self.news_count == other.news_count
+            && self.parked == other.parked
+            && self.attention_counts == other.attention_counts
+            && self.news == other.news
+            && self.repo_machines == other.repo_machines
+            && self.remote_workspaces == other.remote_workspaces
+    }
+
     #[cfg(test)]
     pub(crate) fn read_from(
         source: &std::path::Path,
@@ -139,6 +149,7 @@ impl SavedFacts {
             iced_tab_attention_counts(catalog.open(), &tasks),
             &homes,
             connections,
+            None,
         ))
     }
 
@@ -168,6 +179,7 @@ impl SavedFacts {
         attention_counts: std::collections::HashMap<WorkspaceId, usize>,
         homes: &std::collections::HashMap<WorkspaceId, SavedHome>,
         connections: Option<&crate::stage4_live::Stage4Live>,
+        rows: Option<&crate::saved_facts::ListRows>,
     ) -> Self {
         let mut result = Self {
             attention_counts,
@@ -207,45 +219,22 @@ impl SavedFacts {
             if let Some(home) = homes.get(&id) {
                 result.ready += home.ready;
                 result.news_count += home.news_count;
-                if let Some(group) = &home.group {
-                    result.ready_groups.push(group.clone());
-                }
                 if let Some((_, news)) = &home.latest {
                     result.news.insert(id, news.clone());
                 }
             }
         }
-        // Iced's parked order is most recently parked first, then file order.
-        let mut parked: Vec<_> = catalog
-            .closed_rows()
-            .filter(|(_, row)| row.is_parked())
-            .map(|(id, row)| {
-                let at = row
-                    .parked
-                    .as_ref()
-                    .and_then(|p| gitterm_core::work::summary::parse_stamp(&p.parked_at));
-                (at, id, row)
-            })
-            .collect();
-        parked.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
-        result.parked = parked.len();
-        result.parked_rows = parked
-            .into_iter()
-            .map(|(_, id, row)| SavedParked {
-                workspace: id,
-                key: gitterm_core::park::Key {
-                    name: row.name.clone(),
-                    dir: row.dir.clone(),
-                },
-                color: colors.workspace(row.color),
-                chats: row.chats.len(),
-                info: row
-                    .parked
-                    .as_ref()
-                    .map(|p| gitterm_core::park::Info::new(&p.note, p.parked_at.clone())),
-                news: homes.get(&id).and_then(|home| home.parked_news.clone()),
-            })
-            .collect();
+        let initial;
+        let rows = match rows {
+            Some(rows) => rows,
+            None => {
+                initial = crate::saved_facts::ListRows::initial(catalog, colors, homes);
+                &initial
+            }
+        };
+        result.parked = rows.parked.len();
+        result.parked_rows = rows.parked.clone();
+        result.ready_groups = rows.ready.clone();
         result
     }
 }
@@ -255,8 +244,8 @@ pub(super) struct SavedHome {
     ready: usize,
     news_count: usize,
     latest: Option<(String, News)>,
-    parked_news: Option<News>,
-    group: Option<crate::park_sheet::ReadyGroup>,
+    pub(super) parked_news: Option<News>,
+    pub(super) group: Option<std::sync::Arc<crate::park_sheet::ReadyGroup>>,
     pub(super) roots: std::collections::HashSet<String>,
     pub(super) chats: std::collections::HashSet<String>,
     pub(super) prs: std::collections::HashSet<String>,
@@ -384,7 +373,7 @@ pub(super) fn project_home(
         });
     }
     if !next_rows.is_empty() || !home_news.is_empty() {
-        output.group = Some(crate::park_sheet::ReadyGroup {
+        output.group = Some(std::sync::Arc::new(crate::park_sheet::ReadyGroup {
             name: saved.name.clone(),
             home: id.map_or(
                 crate::park_sheet::ReadyHome::Parked(workspace),
@@ -392,7 +381,7 @@ pub(super) fn project_home(
             ),
             next: next_rows,
             news: home_news,
-        });
+        }));
     }
     if let (Some(_), Some((number, news))) = (id, newest) {
         output.latest = Some((

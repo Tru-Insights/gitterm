@@ -680,7 +680,6 @@ pub(crate) struct IcedWorkData {
     inputs: gitterm_core::work::state::Inputs,
     summary: gitterm_core::work::summary::WorkSummary,
     pub(crate) branches: Vec<gitterm_core::work::summary::BranchStatus>,
-    documents: gitterm_core::work::documents::ScanResult,
     errors: Vec<String>,
 }
 
@@ -930,7 +929,6 @@ impl IcedWorkData {
                     .collect(),
                 owned_chats: vec![],
                 chat_owners: HashMap::new(),
-                running_by_repo: HashMap::new(),
                 selected_checkout: None,
             },
             tasks: vec![],
@@ -944,11 +942,9 @@ impl IcedWorkData {
                 source,
                 tasks: vec![],
                 focus,
-                documents: None,
             },
             summary,
             branches,
-            documents: Default::default(),
             errors: vec!["Host worker summaries are not available yet".into()],
         })
     }
@@ -1101,10 +1097,9 @@ impl IcedWorkData {
         use gitterm_core::{
             chats,
             tasks::*,
-            work::{documents, state::*, summary::*},
+            work::{state::*, summary::*},
         };
         use std::{
-            collections::HashMap,
             path::{Path, PathBuf},
             time::SystemTime,
         };
@@ -1141,7 +1136,6 @@ impl IcedWorkData {
                 .iter()
                 .flat_map(|w| w.chats.iter().map(|chat| (chat.clone(), w.name.clone())))
                 .collect(),
-            running_by_repo: HashMap::new(),
             selected_checkout: None,
         };
         let store = task_source.load()?;
@@ -1270,11 +1264,6 @@ impl IcedWorkData {
             }
         }
         gitterm_core::chat_facts::resolve_tree(&mut entries, &links);
-        let task_worktrees: Vec<PathBuf> = store
-            .tasks()
-            .iter()
-            .filter_map(|t| t.worktree.path.clone())
-            .collect();
         let branches = vec![];
         if local {
             let previous =
@@ -1309,53 +1298,11 @@ impl IcedWorkData {
         } else {
             errors.push("The overview reads this Mac's chats and checkouts; this workspace is on another machine.".into());
         }
-        let work_entries = match &source {
-            Source::Owned(roots) => chats_under(&entries, roots),
-            Source::Folder(dir) => work_chats(&entries, dir),
-        };
-        for repo in &facts.repos {
-            let common =
-                documents::GitDiscovery::git_common_dir(&mut CatalogDocuments, &repo.dir).ok();
-            let running = store
-                .tasks()
-                .iter()
-                .filter(|task| {
-                    task.lifecycle == TaskLifecycle::Running
-                        && common.as_ref().is_some_and(|common| {
-                            paths.canonicalized(&task.repository.common_dir)
-                                == paths.canonicalized(common)
-                        })
-                })
-                .count();
-            if running > 0 {
-                facts.running_by_repo.insert(repo.dir.clone(), running);
-            }
-        }
-        let written = work_entries
-            .iter()
-            .filter_map(|e| e.facts.as_ref())
-            .flat_map(|f| f.documents.iter().cloned())
-            .collect();
-        let request = documents::ScanRequest {
-            docs_dir: gitterm_core::workspace_config::document_roots(Path::new(&saved.dir)).1,
-            written,
-            repos: facts.repos.iter().map(|r| r.dir.clone()).collect(),
-            task_worktrees,
-        };
-        let documents = if local && measure_branches {
-            scan_work_documents(&request)
-        } else {
-            previous
-                .filter(|data| local && data.facts.id == id && data.facts.dir == facts.dir)
-                .map(|data| data.documents.clone())
-                .unwrap_or_default()
-        };
         let inputs = Inputs {
             workspace: id,
             source,
             tasks: infos,
             focus,
-            documents: local.then_some(request),
         };
         let roots: Vec<_> = if saved.chats.is_empty() {
             summary
@@ -1417,17 +1364,15 @@ impl IcedWorkData {
             inputs,
             summary,
             branches,
-            documents,
             errors,
         };
         // Real work can own hundreds of checkouts. Publish its overview before
         // probing status/base candidates for every branch, as Iced does.
         eprintln!(
-            "[work-sidebar] overview {} (workspace {id}): {} repos, {} chats, {} documents in {:?}",
+            "[work-sidebar] overview {} (workspace {id}): {} repos, {} chats in {:?}",
             config.display(),
             data.facts.repos.len(),
             data.summary.coordinators.len(),
-            data.documents.documents.len(),
             started.elapsed()
         );
         data.publish_partial(previous, &mut publish);
@@ -1453,7 +1398,6 @@ impl IcedWorkData {
             // A partial harness/status read cannot remove a repo or its facts.
             // The completed read is authoritative, including removals.
             self.facts.repos = previous.facts.repos.clone();
-            self.facts.running_by_repo = previous.facts.running_by_repo.clone();
             self.summary.repos = previous.summary.repos.clone();
             self.branches = previous.branches.clone();
             self.pull_requests = previous.pull_requests.clone();
@@ -1476,40 +1420,31 @@ impl IcedWorkData {
             wall_time: SystemTime::now(),
         });
         for effect in effects {
-            match effect {
-                Effect::BuildSummary { stamp, .. } => {
-                    for refresh in state.reduce(Intent::SummaryFinished {
+            let Effect::BuildSummary { stamp, .. } = effect else {
+                // Index backfill would write Iced data and is never executed.
+                continue;
+            };
+            for refresh in state.reduce(Intent::SummaryFinished {
+                stamp,
+                result: Box::new(Ok(self.summary.clone())),
+                now: Instant::now(),
+                visible: true,
+            }) {
+                if let Effect::Refresh { stamp, .. } = refresh {
+                    state.reduce(Intent::RefreshFinished {
                         stamp,
-                        result: Box::new(Ok(self.summary.clone())),
+                        result: RefreshOutcome {
+                            mode: RefreshMode::Full,
+                            branches: self.branches.clone(),
+                            errors: self.errors.clone(),
+                            git_runs: 0,
+                            skipped_unchanged: 0,
+                            took: Default::default(),
+                        },
                         now: Instant::now(),
                         visible: true,
-                    }) {
-                        if let Effect::Refresh { stamp, .. } = refresh {
-                            state.reduce(Intent::RefreshFinished {
-                                stamp,
-                                result: RefreshOutcome {
-                                    mode: RefreshMode::Full,
-                                    branches: self.branches.clone(),
-                                    errors: self.errors.clone(),
-                                    git_runs: 0,
-                                    skipped_unchanged: 0,
-                                    took: Default::default(),
-                                },
-                                now: Instant::now(),
-                                visible: true,
-                            });
-                        }
-                    }
-                }
-                Effect::ScanDocuments { stamp, .. } => {
-                    state.reduce(Intent::DocumentsFinished {
-                        stamp,
-                        result: Ok(self.documents.clone()),
-                        now: Instant::now(),
                     });
                 }
-                // Index backfill would write Iced data and is never executed.
-                _ => {}
             }
         }
     }
@@ -1597,7 +1532,6 @@ mod work_index_tests {
             dir: repos[3].clone(),
             edits: 7,
         }];
-        first.facts.running_by_repo.insert(repos[3].clone(), 2);
         first.branches.push(crate::work_sidebar::tests::branch(
             repos[3].to_str().unwrap(),
             "feature",
@@ -1609,7 +1543,6 @@ mod work_index_tests {
             publications += 1;
             assert_eq!(data.facts.repos.len(), 4);
             assert_eq!(data.summary.repos, first.summary.repos);
-            assert_eq!(data.facts.running_by_repo, first.facts.running_by_repo);
             let listed = data
                 .facts
                 .repos
@@ -1662,7 +1595,6 @@ mod work_index_tests {
         );
         assert_eq!(full.facts.repos.len(), 3);
         assert!(full.summary.repos.is_empty());
-        assert!(full.facts.running_by_repo.is_empty());
         assert!(full.branches.is_empty());
     }
 
@@ -2021,101 +1953,6 @@ mod tab_context_tests {
             assert_eq!(owner.model.workspaces[0].root, linked);
         });
     }
-}
-
-struct CatalogDocuments;
-
-impl gitterm_core::work::documents::GitDiscovery for CatalogDocuments {
-    fn list_worktrees(
-        &mut self,
-        repo: &std::path::Path,
-    ) -> Result<Vec<gitterm_core::work::summary::WorktreeInfo>, String> {
-        use gitterm_core::work::summary::WorktreeInfo;
-        use std::fs;
-
-        let common = self.git_common_dir(repo)?;
-        let main = if common.file_name().is_some_and(|name| name == ".git") {
-            common.parent().unwrap_or(repo)
-        } else {
-            repo
-        };
-        let mut rows = vec![WorktreeInfo {
-            path: main.to_path_buf(),
-            branch: None,
-        }];
-        let registrations = match fs::read_dir(common.join("worktrees")) {
-            Ok(registrations) => registrations,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(rows),
-            Err(error) => {
-                return Err(format!(
-                    "Read worktree registrations in {}: {error}",
-                    common.display()
-                ));
-            }
-        };
-        for entry in registrations {
-            let entry = entry.map_err(|error| format!("Read worktree registration: {error}"))?;
-            let admin = entry.path();
-            let Ok(marker) = fs::read_to_string(admin.join("gitdir")) else {
-                continue;
-            };
-            let marker = admin.join(marker.trim_end());
-            let Ok(marker) = marker.canonicalize() else {
-                continue;
-            };
-            let Some(checkout) = marker
-                .parent()
-                .filter(|_| marker.file_name().is_some_and(|name| name == ".git"))
-            else {
-                continue;
-            };
-            let registered = gitterm_core::workspace_overview::gitdir_of(checkout)
-                .and_then(|dir| dir.canonicalize().ok());
-            if registered.is_none() || registered != admin.canonicalize().ok() {
-                continue;
-            }
-            let branch = fs::read_to_string(admin.join("HEAD"))
-                .ok()
-                .and_then(|head| {
-                    head.trim_end()
-                        .strip_prefix("ref: refs/heads/")
-                        .map(str::to_owned)
-                });
-            rows.push(WorktreeInfo {
-                path: checkout.to_path_buf(),
-                branch,
-            });
-        }
-        rows[1..].sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        Ok(rows)
-    }
-
-    fn git_common_dir(&mut self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        // A workspace folder may sit inside a larger repo.
-        let gitdir = root
-            .ancestors()
-            .find_map(gitterm_core::workspace_overview::gitdir_of)
-            .ok_or_else(|| format!("Resolve repository metadata in {}", root.display()))?;
-        let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-            Ok(common) => gitdir.join(common.trim_end()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => gitdir,
-            Err(error) => {
-                return Err(format!(
-                    "Read common directory in {}: {error}",
-                    gitdir.display()
-                ));
-            }
-        };
-        common
-            .canonicalize()
-            .map_err(|error| format!("Resolve {}: {error}", common.display()))
-    }
-}
-
-pub(crate) fn scan_work_documents(
-    request: &gitterm_core::work::documents::ScanRequest,
-) -> gitterm_core::work::documents::ScanResult {
-    gitterm_core::work::documents::scan(request, &mut CatalogDocuments)
 }
 
 #[cfg(test)]

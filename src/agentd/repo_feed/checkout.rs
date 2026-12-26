@@ -38,6 +38,7 @@ pub(in crate::agentd) struct Feeds {
     registry: Mutex<Registry>,
     progress: std::sync::RwLock<std::sync::Weak<super::super::task_host::progress::Inbox>>,
     pub(super) branches: super::branches::BranchFeeds,
+    pub(in crate::agentd) worktree_changes: tokio::sync::broadcast::Sender<PathBuf>,
     #[cfg(test)]
     pub collects: AtomicU64,
     #[cfg(all(test, target_os = "macos"))]
@@ -218,6 +219,7 @@ impl Feeds {
             registry: Mutex::default(),
             progress: std::sync::RwLock::default(),
             branches: super::branches::BranchFeeds::default(),
+            worktree_changes: tokio::sync::broadcast::channel(32).0,
             #[cfg(test)]
             collects: AtomicU64::new(0),
             #[cfg(all(test, target_os = "macos"))]
@@ -373,6 +375,9 @@ impl Feeds {
     }
 
     pub fn refresh_worktrees(&self, root: &Path) {
+        if self.worktree_changes.receiver_count() > 0 {
+            let _ = self.worktree_changes.send(root.to_owned());
+        }
         let registry = self.registry.lock().unwrap();
         if let Some(feed) = registry.feeds.get(root) {
             feed.state.lock().unwrap().force_worktrees = true;
@@ -833,6 +838,20 @@ impl CheckoutFeed {
     ) {
         let mut state = self.state.lock().unwrap();
         let previous = state.snapshot.as_deref();
+        if registry.worktree_changes.receiver_count() > 0 {
+            if let Some((new, _)) = worktrees.as_ref() {
+                let old = previous.and_then(|prior| prior.worktrees.as_deref());
+                let changed = old.is_none_or(|old| {
+                    old.worktrees.len() != new.worktrees.len()
+                        || old.worktrees.iter().zip(&new.worktrees).any(|(a, b)| {
+                            a.path != b.path || a.branch != b.branch || a.prunable != b.prunable
+                        })
+                });
+                if changed {
+                    let _ = registry.worktree_changes.send(self.root.clone());
+                }
+            }
+        }
         let changed = previous.is_none() || delta.status.is_some() || delta.worktrees.is_some();
         let access = worktrees.as_ref().map(|(_, access)| access);
         if !changed {

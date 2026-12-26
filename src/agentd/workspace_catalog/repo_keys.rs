@@ -15,7 +15,7 @@ use crate::agentd::{
     vnode_watch::{self, Watch},
 };
 
-type Frames = mpsc::Receiver<io::Result<CatalogRepoKeys>>;
+pub(super) type Frames = mpsc::Receiver<io::Result<CatalogRepoKeys>>;
 
 pub(super) struct Feed {
     input: Arc<Mutex<Input>>,

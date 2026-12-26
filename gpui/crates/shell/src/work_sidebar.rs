@@ -139,8 +139,6 @@ pub struct WorkspaceFacts {
     pub open_chats: HashSet<String>,
     pub owned_chats: Vec<String>,
     pub chat_owners: HashMap<String, String>,
-    /// Host counts running tasks and chats, excluding chats counted as tasks.
-    pub running_by_repo: HashMap<PathBuf, usize>,
     pub selected_checkout: Option<PathBuf>,
 }
 
@@ -390,6 +388,11 @@ pub struct WorkSidebar {
     work_unavailable: bool,
     work_claims: bool,
     work_watch: Option<crate::work_client::Watch>,
+    documents_scope: Option<String>,
+    documents: Option<crate::work_client::DocumentList>,
+    documents_running: crate::work_client::RunningCounts,
+    documents_notice: Option<String>,
+    work_pr_updates: Option<gpui::Task<()>>,
     work_updates: Option<gpui::Task<()>>,
     find_watch: Option<gpui::Task<()>>,
     find_scope: Option<(crate::folder_picker::Machine, String)>,
@@ -519,6 +522,11 @@ impl WorkSidebar {
             work_unavailable: false,
             work_claims: false,
             work_watch: None,
+            documents_scope: None,
+            documents: None,
+            documents_running: Default::default(),
+            documents_notice: None,
+            work_pr_updates: None,
             work_updates: None,
             find_watch: None,
             find_scope: None,
@@ -616,14 +624,53 @@ impl WorkSidebar {
         self.sync_repo_watch(cx);
         self.sync_work_find(cx);
         if !visible {
+            self.work_pr_updates = None;
             self.work_watch = None;
             self.work_updates = None;
             self.work_status = Default::default();
             self.work_unavailable = false;
             self.issues.issues.clear();
-        } else if let Some((watch, mut updates)) = cx
+            return;
+        }
+        if self.sync_live_prs(cx) {
+            cx.notify();
+        }
+        if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() {
+            let mut changes = live.saved_facts_changes();
+            self.work_pr_updates = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    if matches!(
+                        changes.recv().await,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed)
+                    ) {
+                        break;
+                    }
+                    if view
+                        .update(cx, |view, cx| {
+                            if view.sync_live_prs(cx) {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+        if !self.has_loaded() {
+            self.load(false, cx);
+        }
+        let workspace_uid = self.documents_workspace_uid(cx);
+        if self.documents_scope != workspace_uid {
+            self.documents = None;
+            self.documents_running.clear();
+            self.documents_notice = None;
+            self.documents_scope.clone_from(&workspace_uid);
+        }
+        if let Some((watch, mut updates)) = cx
             .try_global::<crate::stage4_live::Stage4Live>()
-            .and_then(|live| live.watch_work(self.work_keys()))
+            .and_then(|live| live.watch_work(self.work_keys(), workspace_uid))
         {
             self.work_watch = Some(watch);
             self.work_updates = Some(cx.spawn(async move |view, cx| {
@@ -641,6 +688,17 @@ impl WorkSidebar {
                 }
             }));
         }
+    }
+
+    fn documents_workspace_uid(&self, cx: &gpui::App) -> Option<String> {
+        if !self.workspace.local {
+            return None;
+        }
+        self.source
+            .as_ref()?
+            .saved(self.workspace.id, cx)?
+            .workspace_uid
+            .clone()
     }
 
     pub(crate) fn sync_work_find(&mut self, cx: &mut Context<Self>) {
@@ -789,7 +847,6 @@ impl WorkSidebar {
                 source: Source::Folder(self.workspace.dir.clone()),
                 tasks: vec![],
                 focus: Default::default(),
-                documents: None,
             }));
         }
         let effects = state.reduce(Intent::IndexChanged {
@@ -970,8 +1027,12 @@ impl WorkSidebar {
         WORK_UPDATES.set(WORK_UPDATES.get() + 1);
         use crate::work_client::Update;
         let prior = self.notes_line().map(str::to_owned);
+        let prior_notice = self.documents_notice.clone();
         let issues_changed = match update {
-            Update::Snapshot(notes, issues) => {
+            Update::Snapshot(notes, issues, documents_follow) => {
+                if !documents_follow && self.documents_scope.is_some() {
+                    self.documents_notice = Some("Work documents need an updated agent.".into());
+                }
                 self.work_status = notes;
                 self.work_unavailable = false;
                 let changed = self.issues.issues != issues;
@@ -993,12 +1054,35 @@ impl WorkSidebar {
                     .retain(|key, _| keys.binary_search(key).is_ok());
                 false
             }
+            Update::Documents(documents, running, notice) => {
+                let changed = documents
+                    .as_ref()
+                    .is_some_and(|rows| self.documents.as_ref() != Some(rows));
+                if let Some(documents) = documents {
+                    self.documents = Some(documents);
+                }
+                let running_changed = running
+                    .as_ref()
+                    .is_some_and(|rows| &self.documents_running != rows);
+                if let Some(running) = running {
+                    self.documents_running = running;
+                }
+                self.documents_notice = notice;
+                changed || running_changed
+            }
             Update::Unavailable => {
                 self.work_unavailable = true;
+                if self.documents_scope.is_some() {
+                    self.documents_notice = Some(
+                        "Work documents are stale while this Mac’s agent is unavailable.".into(),
+                    );
+                }
                 false
             }
         };
-        issues_changed || prior.as_deref() != self.notes_line()
+        issues_changed
+            || prior.as_deref() != self.notes_line()
+            || prior_notice != self.documents_notice
     }
 
     fn notes_line(&self) -> Option<&str> {
@@ -1023,6 +1107,7 @@ impl WorkSidebar {
         (!notes.issue_error.is_empty()).then_some(notes.issue_error.as_str())
     }
 
+    #[cfg(test)]
     pub(crate) fn poll(&mut self, visible: bool, now: std::time::Instant, cx: &mut Context<Self>) {
         use gitterm_core::work::state::{Effect, Intent};
         if crate::safe_mode::active(cx) || self.loading {
@@ -1073,24 +1158,6 @@ impl WorkSidebar {
                 Effect::Refresh { .. } => {}
                 Effect::BuildSummary { .. } => self.load(true, cx),
                 Effect::RefreshIndex { .. } => {}
-                Effect::ScanDocuments { .. } if self.loading => {}
-                Effect::ScanDocuments { stamp, request } => {
-                    let read = cx
-                        .background_executor()
-                        .spawn(async move { crate::data::scan_work_documents(&request) });
-                    cx.spawn(async move |view, cx| {
-                        let result = read.await;
-                        _ = view.update(cx, |view, cx| {
-                            view.state.borrow_mut().reduce(Intent::DocumentsFinished {
-                                stamp,
-                                result: Ok(result),
-                                now: std::time::Instant::now(),
-                            });
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }
             }
         }
     }
@@ -1449,6 +1516,9 @@ impl WorkSidebar {
                 if let Some(live) = cx.try_global::<crate::pr_live::LivePrs>() {
                     live.request_refresh();
                 }
+                if let Some(watch) = &self.work_watch {
+                    watch.refresh_documents();
+                }
                 self.load(true, cx);
             }
             WorkSidebarOutcome::Focus { focus, .. } => {
@@ -1561,6 +1631,7 @@ impl WorkSidebar {
             rows.push(row);
         }
         let Some(pane) = pane else {
+            self.document_rows(&mut rows);
             rows.push(Row::text("Loading…"));
             return rows;
         };
@@ -1666,7 +1737,7 @@ impl WorkSidebar {
                 }
             }
         }
-        self.document_rows(&state, &mut rows);
+        self.document_rows(&mut rows);
         if !summary.also_worked.is_empty() {
             let mut also = Row::text("Also worked here");
             also.heading = true;
@@ -2049,23 +2120,29 @@ impl WorkSidebar {
         }
     }
 
-    fn document_rows(&self, state: &State, rows: &mut Vec<Row>) {
-        let Some(documents) = state
-            .documents(self.workspace.id)
-            .and_then(|d| d.result.as_ref())
-        else {
-            return;
-        };
-        if documents.documents.is_empty() {
+    fn document_rows(&self, rows: &mut Vec<Row>) {
+        let documents = self
+            .documents
+            .as_ref()
+            .filter(|result| !result.documents.is_empty());
+        if documents.is_none() && self.documents_notice.is_none() {
             return;
         }
         let mut header = Row::text("Documents");
         header.heading = true;
-        header.badges.push(documents.documents.len().to_string());
-        header.fold = Some(Fold::Documents);
-        header.expanded = self.open.contains(&Fold::Documents);
-        header.action = Some(Action::Toggle(Fold::Documents));
+        if let Some(documents) = documents {
+            header.badges.push(documents.documents.len().to_string());
+            header.fold = Some(Fold::Documents);
+            header.expanded = self.open.contains(&Fold::Documents);
+            header.action = Some(Action::Toggle(Fold::Documents));
+        }
         rows.push(header);
+        if let Some(notice) = &self.documents_notice {
+            rows.push(Row::text(notice.clone()));
+        }
+        let Some(documents) = documents else {
+            return;
+        };
         if !self.open.contains(&Fold::Documents) {
             return;
         }
@@ -2286,7 +2363,7 @@ impl WorkSidebar {
             if prs > 0 {
                 facts.push(format!("{prs} PR{}", if prs == 1 { "" } else { "s" }));
             }
-            let running = ws.running_by_repo.get(&group.dir).copied().unwrap_or(0)
+            let running = self.documents_running.get(&group.dir).copied().unwrap_or(0)
                 + self
                     .running_chats
                     .iter()
@@ -4501,6 +4578,9 @@ impl crate::Shell {
                         view.sync_repo_watch(cx);
                         view.sync_work_find(cx);
                     }
+                    if view.documents_scope != view.documents_workspace_uid(cx) {
+                        view.set_work_visible(true, cx);
+                    }
                 });
             }
             return;
@@ -4515,20 +4595,6 @@ impl crate::Shell {
             && let Some(sidebar) = self.work_sidebars.get(&id)
         {
             sidebar.update(cx, |view, cx| view.set_work_visible(true, cx));
-        }
-    }
-
-    pub(crate) fn poll_work_overview(&self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.active_workspace(cx) else {
-            return;
-        };
-        let regions = &self.workspace(workspace).store.regions;
-        let visible =
-            regions.sidebar_mode == crate::SidebarMode::Work && !regions.sidebar_collapsed;
-        if let Some(sidebar) = self.work_sidebars.get(&workspace) {
-            sidebar.update(cx, |sidebar, cx| {
-                sidebar.poll(visible, std::time::Instant::now(), cx)
-            });
         }
     }
 }

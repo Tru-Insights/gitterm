@@ -779,6 +779,15 @@ impl LocalHost {
             .collect()
     }
 
+    pub(super) fn has_live_snapshot_chat(&self, id: &str) -> bool {
+        self.chats.upgrade().is_some_and(|chats| {
+            chats
+                .list_with_acp()
+                .iter()
+                .any(|chat| chat.claude_session_id.as_deref() == Some(id) || chat.session_uid == id)
+        })
+    }
+
     pub(super) fn hosted_claude_sessions(&self) -> HashSet<String> {
         self.chats
             .upgrade()

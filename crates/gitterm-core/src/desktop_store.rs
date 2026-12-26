@@ -86,6 +86,7 @@ pub struct RepoKeys {
 #[derive(Default)]
 struct RepoKeysState {
     seeded: bool,
+    received_frame: bool,
     values: std::collections::HashMap<String, Vec<u8>>,
     revision: u64,
     error: Option<String>,
@@ -99,8 +100,37 @@ impl RepoKeys {
         }
     }
 
+    fn catalog_snapshot(&self, revision: u64, repo_keys_follow: bool) {
+        let mut state = self.state.lock().unwrap();
+        if repo_keys_follow || state.received_frame {
+            return;
+        }
+        let error = "Repo settings need an updated agent";
+        if state.error.as_deref() != Some(error) {
+            let update = CatalogRepoKeys {
+                revision,
+                error: Some(error.into()),
+                ..Default::default()
+            };
+            state.error.clone_from(&update.error);
+            let _ = self.changes.send(Arc::new(update));
+        }
+    }
+
+    fn disconnected(&self, error: String) {
+        let update = CatalogRepoKeys {
+            error: Some(error),
+            ..Default::default()
+        };
+        let mut state = self.state.lock().unwrap();
+        state.received_frame = false;
+        state.error.clone_from(&update.error);
+        let _ = self.changes.send(Arc::new(update));
+    }
+
     fn accept(&self, update: CatalogRepoKeys) {
         let mut state = self.state.lock().unwrap();
+        state.received_frame = true;
         if update.replace {
             state.values.clear();
             state.seeded = true;
@@ -142,6 +172,51 @@ impl RepoKeys {
             error: state.error.clone(),
         };
         (snapshot, self.changes.subscribe())
+    }
+}
+
+#[cfg(test)]
+mod repo_keys_tests {
+    use super::*;
+    use prost::Message as _;
+
+    #[test]
+    fn repo_keys_start_unseeded_without_an_update_notice() {
+        let keys = RepoKeys::new();
+        let (unseeded, mut changes) = keys.subscribe();
+        assert!(!unseeded.replace);
+        assert_eq!(unseeded.error, None);
+        keys.catalog_snapshot(1, true);
+        assert!(changes.try_recv().is_err());
+        keys.accept(CatalogRepoKeys {
+            replace: true,
+            revision: 1,
+            ..Default::default()
+        });
+        assert!(changes.try_recv().unwrap().replace);
+        assert!(keys.subscribe().0.replace);
+    }
+
+    #[test]
+    fn older_catalog_wire_snapshot_enables_the_repo_settings_notice() {
+        // A catalog snapshot produced with the previous schema has no
+        // field 5, even when the client opted in to repo keys.
+        let snapshot =
+            crate::remote::protocol::v6::CatalogDocument::decode(&b"\x0a\x07fixture\x10\x01"[..])
+                .unwrap();
+        let keys = RepoKeys::new();
+        let (_, mut changes) = keys.subscribe();
+        keys.catalog_snapshot(snapshot.revision, snapshot.repo_keys_follow);
+        assert_eq!(
+            changes.try_recv().unwrap().error.as_deref(),
+            Some("Repo settings need an updated agent")
+        );
+        keys.accept(CatalogRepoKeys {
+            replace: true,
+            revision: 1,
+            ..Default::default()
+        });
+        assert_eq!(changes.try_recv().unwrap().error, None);
     }
 }
 
@@ -551,20 +626,23 @@ impl DesktopStore {
             repo_keys = Some(keys.clone());
             catalog_owner::watch(backend, stopped, move |event| {
                 let event = match event {
-                    Ok(CatalogWatchEvent {
-                        event: Some(CatalogEvent::RepoKeys(update)),
-                    }) => {
-                        keys.accept(update);
-                        return true;
+                    Ok(event) => {
+                        match event.event {
+                            Some(CatalogEvent::RepoKeys(update)) => {
+                                keys.accept(update);
+                                return true;
+                            }
+                            Some(CatalogEvent::Snapshot(ref snapshot)) => {
+                                keys.catalog_snapshot(snapshot.revision, snapshot.repo_keys_follow);
+                            }
+                            _ => {}
+                        }
+                        Ok(event)
                     }
                     Err(error) => {
-                        keys.accept(CatalogRepoKeys {
-                            error: Some(error.clone()),
-                            ..Default::default()
-                        });
+                        keys.disconnected(error.clone());
                         Err(error)
                     }
-                    event => event,
                 };
                 catalog_sender.send(event).is_ok() && events.send(Command::CatalogEvent).is_ok()
             })?;

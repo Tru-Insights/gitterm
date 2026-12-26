@@ -436,17 +436,11 @@ impl WorkspaceCatalog for CatalogService {
         let mut changes = self.writer.subscribe();
         let writer = self.writer.clone();
         let mut current = writer.snapshot().map_err(status)?;
-        let (mut keys, mut keys_error) = if request.get_ref().repo_keys && access.full {
-            match super::repo_keys::Feed::open(current.clone()) {
-                Ok(feed) => (Some(feed), None),
-                Err(error) => (None, Some(error.to_string())),
-            }
-        } else {
-            (None, None)
-        };
-        let initial = encode_snapshot(current.clone(), access.full, access.connection_snapshot)
+        let wants_keys = request.get_ref().repo_keys && access.full;
+        let mut initial = encode_snapshot(current.clone(), access.full, access.connection_snapshot)
             .await
             .map_err(status)?;
+        initial.repo_keys_follow = wants_keys;
         let mut projection = (!access.full)
             .then(|| WatchProjection::new(&initial.document_json))
             .transpose()
@@ -455,6 +449,10 @@ impl WorkspaceCatalog for CatalogService {
         tokio::spawn(async move {
             let mut revision = initial.revision;
             let mut sent_revision = revision;
+            let mut keys: Option<(super::repo_keys::Feed, super::repo_keys::Frames)> = None;
+            let mut keys_error = None;
+            let mut keys_retry = wants_keys.then(tokio::time::Instant::now);
+            let mut keys_delay = std::time::Duration::from_secs(1);
             let mut pending_keys: Option<gitterm_core::remote::protocol::v6::CatalogRepoKeys> =
                 None;
             let catalog_id = initial.catalog_id.clone();
@@ -483,6 +481,8 @@ impl WorkspaceCatalog for CatalogService {
                     }
                 }
                 if let Some(error) = keys_error.take() {
+                    keys_retry = Some(tokio::time::Instant::now() + keys_delay);
+                    keys_delay = (keys_delay * 2).min(std::time::Duration::from_secs(30));
                     let event =
                         Event::RepoKeys(gitterm_core::remote::protocol::v6::CatalogRepoKeys {
                             revision,
@@ -501,16 +501,28 @@ impl WorkspaceCatalog for CatalogService {
                     result = changes.recv() => result,
                     () = send.closed() => break,
                     () = access.revoked.cancelled() => break,
+                    () = async { tokio::time::sleep_until(keys_retry.expect("repo keys retry")).await }, if keys_retry.is_some() => {
+                        keys_retry = None;
+                        match super::repo_keys::Feed::open(current.clone()) {
+                            Ok(feed) => keys = Some(feed),
+                            Err(error) => keys_error = Some(error.to_string()),
+                        }
+                        continue;
+                    }
                     result = async { keys.as_mut().expect("repo keys watch").1.recv().await }, if keys.is_some() && pending_keys.is_none() => {
                         match result {
                             Some(Ok(update)) => {
+                                keys_delay = std::time::Duration::from_secs(1);
                                 pending_keys = Some(update);
                             }
                             Some(Err(error)) => {
                                 keys_error = Some(error.to_string());
                                 keys = None;
                             }
-                            None => keys = None,
+                            None => {
+                                keys_error = Some("Repo keys worker closed".into());
+                                keys = None;
+                            }
                         }
                         continue;
                     }
@@ -535,7 +547,7 @@ impl WorkspaceCatalog for CatalogService {
                         } else {
                             delta
                         };
-                        if let Some((feed, _)) = &keys {
+                        if wants_keys {
                             if let Ok(new) = writer.snapshot() {
                                 let changed = new.revision != delta.revision
                                     || current.revision != delta.from_revision
@@ -561,7 +573,7 @@ impl WorkspaceCatalog for CatalogService {
                                             },
                                         )
                                     });
-                                if changed {
+                                if let Some((feed, _)) = keys.as_ref().filter(|_| changed) {
                                     if let Err(error) = feed.catalog(new.clone()) {
                                         keys_error = Some(error.to_string());
                                         keys = None;
@@ -801,6 +813,7 @@ async fn encode_snapshot(
             revision: snapshot.revision,
             document_json,
             activation_json,
+            repo_keys_follow: false,
         })
     })
     .await

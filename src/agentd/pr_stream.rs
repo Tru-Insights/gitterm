@@ -45,6 +45,26 @@ impl Default for PrStream {
 }
 
 impl PrStream {
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_facts_revision(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn work_facts_changed(
+        &self,
+        after: u64,
+        scope: &std::collections::HashSet<String>,
+    ) -> bool {
+        let state = self.state.lock().unwrap();
+        let revision = |event: &WatchPrsEvent| event.revision.as_ref().map_or(0, |rev| rev.seq);
+        state.history.front().is_some_and(|event| revision(event) > after.saturating_add(1))
+            || state.history.iter().filter(|event| revision(event) > after).any(|event| {
+                event.changes.iter().any(|row| {
+                    matches!(&row.change, Some(Change::FactsChanged(id)) if scope.contains(&id.conversation_id))
+                })
+            })
+    }
     pub fn publish(&self, snapshot: &Snapshot) -> Result<(), serde_json::Error> {
         let mut state = self.state.lock().unwrap();
         let mut rows = BTreeMap::new();

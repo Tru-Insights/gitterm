@@ -220,24 +220,33 @@ pub(super) struct ChangedRepoPaths {
     pub aliases: HashSet<String>,
     pub settings: HashSet<gitterm_core::workspace_config::RepoKey>,
 }
+#[derive(Clone, Debug)]
+pub(super) struct RepoCatalogKey(workspace_config::SavedCatalogKey);
+
+impl PartialEq for RepoCatalogKey {
+    fn eq(&self, other: &Self) -> bool {
+        let a = &self.0;
+        let b = &other.0;
+        a.source == b.source
+            && a.repos == b.repos
+            && a.open_ids == b.open_ids
+            && (std::sync::Arc::ptr_eq(&a.workspaces, &b.workspaces)
+                || a.workspaces.iter().zip(b.workspaces.iter()).all(|(a, b)| {
+                    a.dir == b.dir
+                        && a.home == b.home
+                        && a.repos == b.repos
+                        && a.location == b.location
+                        && a.remote_session == b.remote_session
+                        && a.run_command == b.run_command
+                }))
+    }
+}
+
+impl Eq for RepoCatalogKey {}
+
 impl RepoSnapshot {
-    pub(super) fn catalog_key(catalog: &workspace_config::IcedCatalog) -> String {
-        let workspaces: Vec<_> = catalog
-            .open()
-            .map(|(id, w)| {
-                (
-                    id.token(),
-                    &w.dir,
-                    &w.home,
-                    &w.repos,
-                    &w.location,
-                    &w.remote_session,
-                    &w.run_command,
-                )
-            })
-            .collect();
-        serde_json::to_string(&(&catalog.source, workspaces, &catalog.repos))
-            .expect("repo catalog inputs serialize")
+    pub(super) fn catalog_key(catalog: &workspace_config::IcedCatalog) -> RepoCatalogKey {
+        RepoCatalogKey(catalog.saved_key())
     }
     pub(super) fn resolve(catalog: &workspace_config::IcedCatalog) -> Self {
         Self::project(catalog, |dir| {
@@ -309,7 +318,7 @@ impl RepoSnapshot {
         let mut result = Self::default();
         let mut repos = HashMap::new();
         // Preserve catalog's first match when aliases have the same key.
-        for repo in &catalog.repos {
+        for repo in catalog.repos.iter() {
             let key = resolve(&repo.dir, repo.location.as_ref())?;
             repos.entry(key.clone()).or_insert(repo);
             if changed.is_none_or(|changes| changes.settings.contains(&key)) {

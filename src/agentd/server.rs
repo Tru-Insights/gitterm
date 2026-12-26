@@ -1193,7 +1193,13 @@ impl GitTermAgent for GitTermAgentService {
             host.action(request)
                 .await
                 .map_err(Status::failed_precondition)?;
-            let checkout = self.pr_review_checkout(scope, head, key).await?;
+            let checkout = match self.pr_review_checkout(scope, head, key).await {
+                Ok(checkout) => checkout,
+                Err(error) => {
+                    eprintln!("[pr-watch] resolve review checkout: {}", error.message());
+                    None
+                }
+            };
             let result_json = serde_json::to_string(&checkout)
                 .map_err(|error| Status::internal(format!("Encode PR review checkout: {error}")))?;
             return Ok(Response::new(super::protocol::v6::HostActionResponse {

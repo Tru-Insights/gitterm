@@ -24,6 +24,15 @@ const REPO_OPERATIONS: &[&str] = &[
     "launch::restored_terminal_paths",
     "turn_snapshots::maintain_projected_cancellable",
     "gh_identity::repository_slug_for",
+    "task_worktree_missing",
+    "missing_task_worktrees",
+    "sync_task_worktree_presence",
+    "ScanDocuments",
+    "CatalogDocuments",
+    "scan_work_documents",
+    "DOCUMENTS_POLL",
+    "poll_work_overview",
+    "running_by_repo",
 ];
 
 const FIND_OPERATIONS: &[&str] = &[

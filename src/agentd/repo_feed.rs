@@ -127,6 +127,31 @@ fn authority_fields(row: &Value) -> impl Iterator<Item = &Value> {
     AUTHORITY_FIELDS.into_iter().map(|key| &row[key])
 }
 
+pub(super) fn document_worktrees(
+    path: &Path,
+) -> Result<Vec<gitterm_core::work::summary::WorktreeInfo>, String> {
+    use gitterm_core::work::summary::WorktreeInfo;
+
+    let checkout = path
+        .canonicalize()
+        .map_err(|error| format!("Resolve {}: {error}", path.display()))?;
+    let mut rows: Vec<_> = wire::worktree_topology(&checkout)?
+        .worktrees
+        .into_iter()
+        .filter_map(|row| {
+            let path = PathBuf::from(row.path);
+            (!row.prunable && path.is_dir()).then(|| WorktreeInfo {
+                path,
+                branch: (!row.branch.is_empty()).then_some(row.branch),
+            })
+        })
+        .collect();
+    if rows.len() > 1 {
+        rows[1..].sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    }
+    Ok(rows)
+}
+
 impl RepoService {
     pub(super) fn new(agent: GitTermAgentService) -> Self {
         Self { agent }

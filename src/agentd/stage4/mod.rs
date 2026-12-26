@@ -24,6 +24,7 @@ pub(super) mod review_marks_rpc;
 pub mod rpc;
 pub mod settings_split;
 pub mod store;
+mod work_documents;
 mod work_jobs;
 mod work_notes_jobs;
 pub(super) mod work_rpc;
