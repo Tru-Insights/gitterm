@@ -149,6 +149,7 @@ async fn collect(
     updates: watch::Sender<u64>,
 ) {
     let mut previous = Vec::<RepoWorkBranch>::new();
+    let mut bases: Vec<_> = branches.iter().map(|_| None).collect();
     let mut initial = true;
     let mut unchanged = 0_usize;
     loop {
@@ -165,7 +166,7 @@ async fn collect(
                         ..Default::default()
                     })
             } else {
-                branch_status(branch).await
+                branch_status(branch, &mut bases[index]).await
             };
             rows.push(row);
         }
