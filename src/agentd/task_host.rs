@@ -2670,13 +2670,9 @@ mod tests {
         let local = LocalHost::new(&chats, agent.path(), "fixture".into()).unwrap();
         #[cfg(target_os = "macos")]
         local.install_catalog_fixture(root.path(), agent.path());
-        let owner = AgentTaskHost::start(
-            root.path(),
-            agent.path(),
-            Arc::new(SessionManager::default()),
-            &local,
-        )
-        .unwrap();
+        let sessions = Arc::new(SessionManager::default());
+        let owner =
+            AgentTaskHost::start(root.path(), agent.path(), sessions.clone(), &local).unwrap();
         let id = {
             let exec = owner.executor.lock().await;
             exec.terminals
@@ -2718,6 +2714,22 @@ mod tests {
                 .unwrap_err()
                 .contains("fixture watcher teardown timeout"));
         } else {
+            #[cfg(target_os = "macos")]
+            if updating {
+                use super::super::update::driver::Drain;
+                let activity = &sessions.activity;
+                assert!(!activity.close_for_update(false));
+                assert!(activity.close_for_update(true));
+                let shutdown = owner.clone();
+                let receipt = tempfile::tempdir().unwrap();
+                Drain::fixture(receipt.path(), Duration::from_secs(25))
+                    .shutdown(async move { shutdown.shutdown().await.map_err(Into::into) })
+                    .await
+                    .expect("real worker drain missed the deadline");
+            } else {
+                owner.shutdown().await.unwrap();
+            }
+            #[cfg(not(target_os = "macos"))]
             owner.shutdown().await.unwrap();
         }
         assert!(

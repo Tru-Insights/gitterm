@@ -1,6 +1,12 @@
 //! Durable receipts use a replaceable document and a separate, permanent flock.
 
-use std::{fs::File, io::Write, path::Path, time::Duration};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
 use gitterm_core::state_lock::{LockError, StateLock};
@@ -301,7 +307,34 @@ pub fn previous_failure(root: &Path, sha256: &str) -> Result<Option<UpdateFailur
 }
 
 pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    state_handoff::read_optional(path).map_err(|err| anyhow::anyhow!("{err}"))
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
+    };
+    decode_snapshot(file, path).map(Some)
+}
+
+fn decode_snapshot<T: serde::de::DeserializeOwned>(file: File, path: &Path) -> Result<T> {
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    // A synced rename can unlink this inode just after open. Read the
+    // complete snapshot from the descriptor. State changes re-read under flock.
+    // SAFETY: getuid has no preconditions.
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::getuid() }
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() > 1
+    {
+        bail!("unverified update file {}", path.display());
+    }
+    serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|error| anyhow::anyhow!("{}", state_handoff::decode_error(path, &error)))
 }
 
 pub(super) fn sync_directory(path: &Path) -> Result<()> {
@@ -313,7 +346,39 @@ pub(super) fn sync_directory(path: &Path) -> Result<()> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn receipt_reads_complete_snapshots_during_atomic_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = UpdateLock::try_acquire(root.path()).unwrap().unwrap();
+        let path = lock.root().join(RECEIPT_FILE);
+        let mut receipt = sample();
+        lock.write(&receipt).unwrap();
+        let before_rename = File::open(&path).unwrap();
+        receipt.transition(UpdateState::UpdatePending).unwrap();
+        lock.write(&receipt).unwrap();
+        assert_eq!(before_rename.metadata().unwrap().nlink(), 0);
+        let snapshot: Receipt = decode_snapshot(before_rename, &path).unwrap();
+        assert_eq!(snapshot.state, UpdateState::Staged);
+        assert_eq!(
+            lock.read().unwrap().unwrap().state,
+            UpdateState::UpdatePending
+        );
+    }
+
+    #[test]
+    fn receipt_refuses_symlinks_and_hard_links() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = UpdateLock::try_acquire(root.path()).unwrap().unwrap();
+        let path = lock.root().join(RECEIPT_FILE);
+        lock.write(&sample()).unwrap();
+        let alias = lock.root().join("alias.json");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(lock.read().is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&alias, &path).unwrap();
+        assert!(lock.read().is_err());
+    }
 
     pub(in crate::agentd::update) fn sample() -> Receipt {
         Receipt {

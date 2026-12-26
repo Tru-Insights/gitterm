@@ -93,7 +93,11 @@ fn install_with_package(
         }
     }
     atomic_write(&executable, &binary, 0o755)?;
+    #[cfg(test)]
+    tests::install_checkpoint(tests::InstallPoint::Executable);
     atomic_write(&plist_path, &bytes, 0o600)?;
+    #[cfg(test)]
+    tests::install_checkpoint(tests::InstallPoint::Plist);
     let plist_arg = plist_path.to_str().ok_or("non-UTF8 plist path")?;
     let mut attempt = 1;
     loop {
@@ -101,7 +105,11 @@ fn install_with_package(
             .run(&["bootstrap", &domain, plist_arg])
             .and_then(|ok| require_success(ok, "bootstrap"))
         {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                #[cfg(test)]
+                tests::install_checkpoint(tests::InstallPoint::Bootstrap);
+                return Ok(());
+            }
             Err(error) if attempt >= BOOTSTRAP_ATTEMPTS => return Err(error),
             Err(_) => {
                 attempt += 1;
@@ -450,6 +458,15 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
             .write(true)
             .mode(mode)
             .open(&stage)?;
+        #[cfg(test)]
+        if path
+            .file_name()
+            .is_some_and(|name| name == "gitterm-v6-agent")
+            && tests::mid_install_copy()
+        {
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            tests::install_checkpoint(tests::InstallPoint::Copy);
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&stage, path)?;
@@ -465,6 +482,66 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum InstallPoint {
+        Copy,
+        Executable,
+        Plist,
+        Bootstrap,
+    }
+
+    thread_local! {
+        static INSTALL_POINT: std::cell::Cell<Option<InstallPoint>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn mid_install_copy() -> bool {
+        INSTALL_POINT.get() == Some(InstallPoint::Copy)
+    }
+
+    pub(super) fn install_checkpoint(point: InstallPoint) {
+        assert_ne!(
+            INSTALL_POINT.get(),
+            Some(point),
+            "fixture interruption at {point:?}"
+        );
+    }
+
+    #[test]
+    fn interrupted_first_install_can_resume_without_using_partial_files() {
+        for point in [
+            InstallPoint::Copy,
+            InstallPoint::Executable,
+            InstallPoint::Plist,
+            InstallPoint::Bootstrap,
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let source = home.path().join("source");
+            let new_image = b"complete agent fixture";
+            fs::write(&source, new_image).unwrap();
+            // SAFETY: getuid has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            let launchctl = FakeLaunchctl::default();
+            INSTALL_POINT.set(Some(point));
+            let interrupted =
+                std::panic::catch_unwind(|| install(home.path(), &source, uid, &launchctl));
+            INSTALL_POINT.set(None);
+            assert!(interrupted.is_err());
+            let installed = home.path().join(".local/bin/gitterm-v6-agent");
+            if point == InstallPoint::Copy {
+                assert!(!installed.exists());
+            } else {
+                assert_eq!(fs::read(&installed).unwrap(), new_image);
+            }
+            install(home.path(), &source, uid, &launchctl).unwrap();
+            assert_eq!(fs::read(&installed).unwrap(), new_image);
+            let plist = home
+                .path()
+                .join("Library/LaunchAgents")
+                .join(format!("{AGENT_SERVICE_LABEL}.plist"));
+            assert!(plist::Value::from_file(plist).is_ok());
+        }
+    }
+
     #[derive(Default)]
     struct FakeLaunchctl {
         loaded: bool,

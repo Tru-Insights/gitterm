@@ -45,6 +45,9 @@ installs. If an older agent still has active work, the installer lists that
 work and exits with status 3. Rerun once the work finishes, or rerun with
 `--restart-agent` to end it and apply the update immediately.
 
+Before release, run `scripts/test-agent-update-launchd.sh` on macOS to
+verify that launchd restores the agent after an interrupted update.
+
 Roll out a release on the laptop first. Install the same package on the Mac
 mini only after the laptop reports `done <version>` for that package or
 shows the completed update in Settings. Stop the rollout if the laptop

@@ -713,7 +713,9 @@ async fn stale_destructive_request_refused() {
 
 #[tokio::test]
 async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path() {
-    use gitterm_core::task_mcp::{CreateTaskRequest, ListTasksRequest, TaskControlOperation};
+    use gitterm_core::task_mcp::{
+        CreateTaskRequest, LaunchTaskSessionRequest, ListTasksRequest, TaskControlOperation,
+    };
     use pb::{repo_server::Repo, repo_worktree_action_request::Action};
 
     let mut fixture = Fixture::new().await;
@@ -789,7 +791,15 @@ async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path()
         .unwrap()
         .unwrap_err();
     assert!(conflict.contains("already pending"));
+    let activity = service.health_activity();
+    let mut work = activity.subscribe_task_work();
+    assert!(!super::super::update::driver::can_drain(
+        super::super::update::receipt::UpdatePolicy::WhenIdle,
+        &activity.current(),
+        work.borrow().count,
+    ));
     assert!(!removal.is_finished());
+
     release.send(()).unwrap();
     let receipt = timeout(Duration::from_secs(3), removal)
         .await
@@ -803,6 +813,20 @@ async fn repo_feed_slow_removal_keeps_task_driver_responsive_and_reserves_path()
         repo.worktree_action(remove()).await.unwrap().into_inner(),
         receipt
     );
+    work.wait_for(|state| state.count == 0).await.unwrap();
+    assert!(activity.close_for_update(false));
+    let rejected = host
+        .control(
+            None,
+            TaskControlOperation::LaunchSession(LaunchTaskSessionRequest {
+                task_id: "fixture".into(),
+                preset_name: None,
+                user_model_choice: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected, "Agent updating");
     host.shutdown().await.unwrap();
 }
 

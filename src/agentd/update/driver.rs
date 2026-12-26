@@ -259,6 +259,18 @@ pub(in crate::agentd) struct Drain {
 }
 
 impl Drain {
+    #[cfg(test)]
+    pub(in crate::agentd) fn fixture(home: &std::path::Path, budget: Duration) -> Self {
+        let paths = Paths::under(home.into(), "org.example.drain-timeout");
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+        let mut receipt = super::receipt::tests::sample();
+        receipt.state = UpdateState::Draining;
+        lock.write(&receipt).unwrap();
+        let armed = Armed::fixture(&lock, receipt, std::time::Instant::now() + budget);
+        Self { paths, armed }
+    }
+
     pub(in crate::agentd) async fn shutdown(
         self,
         shutdown: impl std::future::Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>
@@ -424,19 +436,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn hung_update_shutdown_fails_and_disarms_the_receipt() {
         let home = tempfile::tempdir().unwrap();
-        let paths = Paths::under(home.path().into(), "org.example.drain-timeout");
-        std::fs::create_dir_all(&paths.root).unwrap();
-        let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
-        let mut receipt = super::super::receipt::tests::sample();
-        receipt.state = UpdateState::Draining;
-        lock.write(&receipt).unwrap();
-        let armed = Armed::expired_fixture(&lock, receipt);
-        drop(lock);
-
-        let drain = Drain {
-            paths: paths.clone(),
-            armed,
-        };
+        let drain = Drain::fixture(home.path(), Duration::from_millis(100));
+        let paths = drain.paths.clone();
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let result = drain
             .shutdown(async move {

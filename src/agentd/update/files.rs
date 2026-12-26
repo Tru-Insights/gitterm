@@ -101,8 +101,12 @@ pub fn write_synced_from(
             .as_file()
             .set_permissions(fs::Permissions::from_mode(mode))?;
         write(temporary.as_file_mut())?;
+        #[cfg(test)]
+        faults::interrupt(path, faults::Point::BeforeSync);
         fully_sync(temporary.as_file())?;
         temporary.persist(path).map_err(|error| error.error)?;
+        #[cfg(test)]
+        faults::interrupt(path, faults::Point::AfterRename);
         let parent = path.parent().context("update file must have a parent")?;
         sync_directory(parent)?;
         if parent != temporary_directory {
@@ -134,6 +138,11 @@ pub fn copy_checked(
     check_hash(&hash_reader(&mut file)?, expected, source)?;
     file.seek(SeekFrom::Start(0))?;
     write_synced_from(temporary_directory, destination, mode, |out| {
+        #[cfg(test)]
+        if faults::selected(destination, faults::Point::PartialCopy) {
+            io::copy(&mut (&mut file).take(16), &mut *out)?;
+            faults::interrupt(destination, faults::Point::PartialCopy);
+        }
         io::copy(&mut file, &mut *out)?;
         out.flush()?;
         out.seek(SeekFrom::Start(0))?;
@@ -202,6 +211,53 @@ pub fn open_running_image() -> Result<File> {
 
 pub fn running_sha256() -> Result<String> {
     hash_reader(&mut open_running_image()?)
+}
+
+#[cfg(test)]
+pub(super) mod faults {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(in crate::agentd::update) enum Point {
+        PartialCopy,
+        BeforeSync,
+        AfterRename,
+    }
+
+    static POINTS: Mutex<Vec<(PathBuf, Point)>> = Mutex::new(Vec::new());
+
+    pub(in crate::agentd::update) struct Interrupt(PathBuf, Point);
+
+    impl Interrupt {
+        pub(in crate::agentd::update) fn at(path: PathBuf, point: Point) -> Self {
+            POINTS.lock().unwrap().push((path.clone(), point));
+            Self(path, point)
+        }
+    }
+
+    impl Drop for Interrupt {
+        fn drop(&mut self) {
+            POINTS
+                .lock()
+                .unwrap()
+                .retain(|(path, point)| path != &self.0 || *point != self.1);
+        }
+    }
+
+    pub(super) fn selected(path: &Path, point: Point) -> bool {
+        POINTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(target, at)| target == path && *at == point)
+    }
+
+    pub(super) fn interrupt(path: &Path, point: Point) {
+        if selected(path, point) {
+            panic!("fixture interruption {point:?} at {}", path.display());
+        }
+    }
 }
 
 #[cfg(test)]

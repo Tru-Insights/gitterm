@@ -69,7 +69,7 @@ fn actionable(receipt: &Receipt) -> bool {
     !receipt.finalized && (receipt.state.is_end() || !receipt.state.can_cancel())
 }
 
-fn watch_arm(paths: &Paths, watched: &mut Option<(Arm, Watch)>) -> Result<bool> {
+pub(super) fn watch_arm(paths: &Paths, watched: &mut Option<(Arm, Watch)>) -> Result<bool> {
     let current = Arm::read(&paths.root)?;
     if let Some((last, watch)) = watched.as_ref() {
         if current.as_ref() == Some(last) && !watch.exited(TICK)? {
@@ -341,6 +341,17 @@ fn wait_starting(
     watched: &mut Option<(Arm, Watch)>,
     mut awake_now: impl FnMut() -> Instant,
 ) -> Result<()> {
+    if !hash_file(&paths.binary).is_ok_and(|hash| hash == snapshot.sha256)
+        || !hash_file(&paths.plist)
+            .is_ok_and(|hash| snapshot.candidate_plist_sha256.as_deref() == Some(&hash))
+    {
+        return begin_restore(
+            paths,
+            supervisor,
+            snapshot,
+            "the installed candidate pair changed",
+        );
+    }
     if let Err(error) = ensure_candidate(paths, supervisor, snapshot) {
         return begin_restore(paths, supervisor, snapshot, &format!("{error:#}"));
     }

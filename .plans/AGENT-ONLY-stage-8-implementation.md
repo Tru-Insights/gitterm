@@ -561,8 +561,9 @@ through the agent.
   `request_id`. The agent refuses it with `package_failed_before` when that
   package hash already failed, and GPUI then shows "Update to <v> failed
   earlier" with **Show agent log**, never re-sending it. "Idle" is the
-  agent's own counters, **terminals included**: while any agent PTY
-  session is live, the automatic update waits and the panel says so
+  agent's own counters, **terminals included**. Task publication, checkout
+  cleanup, worktree actions and worker recovery also hold the idle gate.
+  While any agent PTY session is live, the automatic update waits and the panel says so
   ("Update to <v> waits for 12 terminals"). That keeps v6's rule that the
   agent restarts only right after an install the user ran, or when the
   user asks. The **Update now** button sends `{ now }`, which is the
@@ -570,7 +571,8 @@ through the agent.
 - **The mini and other remote hosts** keep their own supervisor and deploy
   recipe. GPUI shows "Update the agent on <host>" from `Hosts.Watch` and
   offers no remote action.
-- **Release rule: one Mac first.** A release goes to the first Mac (the
+- **Release rule: one Mac first.** Run `scripts/test-agent-update-launchd.sh`
+  on macOS before rollout. A release goes to the first Mac (the
   laptop), and the second Mac (the mini) installs it only after the first
   Mac's installer printed `done <version>` for the same package hash, or
   its Settings panel shows `last_update` done. A failed or rolled-back
@@ -892,7 +894,9 @@ state, including `starting`, independently of a candidate holding the
 receipt lock. After five attempts in `activating` or starts in
 `starting`, move to `restoring` under the lock and re-read as described
 above. After five failed restore attempts, write `failed` and attempt
-to bootstrap the pair on disk. R17 permits two outcomes that require
+to bootstrap the pair on disk. After five failed attempts to finish a
+`done` receipt, the guard logs the error, marks it finalized and exits
+successfully so a later update can proceed. R17 permits two outcomes that require
 owner action: the owner disables the guard after it acknowledges the arm while
   a bad candidate is starting, or restoration fails five times. §3.2
 shows the reason and repair actions for both.
@@ -903,8 +907,11 @@ shows the reason and repair actions for both.
   It installs no candidate files, makes sure the guard is loaded,
   repeats the kick every few seconds and waits to be booted out.
   If the guard cannot be loaded within 30 s, a process whose hash is
-  `prev_sha256` serves and reports the problem. The old transition
-  agent predates the receipt and serves until the guard boots it out.
+  `prev_sha256` serves and reports the problem. If kicks succeed but
+  neither the receipt nor the attempts counter changes for 60 awake
+  seconds, the previous process also serves and reports the stall. The
+  candidate keeps waiting. The old transition agent predates the receipt
+  and serves until the guard boots it out.
 - Only the process whose own hash equals `sha256` may commit `done`,
   and only after taking the update lock and re-reading `starting`.
   It binds and verifies store support and access before committing

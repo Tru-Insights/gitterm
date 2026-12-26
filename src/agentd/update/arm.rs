@@ -265,6 +265,23 @@ mod tests {
     }
 
     #[test]
+    fn guard_removes_a_reused_pid_arm_without_acknowledging_it() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path().into(), "org.example.reused-pid");
+        fs::create_dir_all(&paths.root).unwrap();
+        let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+        let mut reused = Arm::claim(&lock).unwrap();
+        reused.start.0 -= 1;
+        lock.write_json(ARM_FILE, &reused).unwrap();
+        drop(lock);
+        let mut watched = None;
+        assert!(super::super::guard::watch_arm(&paths, &mut watched).unwrap());
+        assert!(Arm::read(&paths.root).unwrap().is_none());
+        assert!(!paths.root.join(ACK_FILE).exists());
+        assert!(!super::super::guard::watch_arm(&paths, &mut watched).unwrap());
+    }
+
+    #[test]
     fn restart_rearms_and_guard_observes_activator_exit_without_a_kick() {
         let root = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new("/bin/sleep")

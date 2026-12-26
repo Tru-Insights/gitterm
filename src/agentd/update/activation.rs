@@ -354,11 +354,11 @@ pub(super) fn arm(
 
 impl Armed {
     #[cfg(test)]
-    pub(super) fn expired_fixture(lock: &UpdateLock, receipt: Receipt) -> Self {
+    pub(super) fn fixture(lock: &UpdateLock, receipt: Receipt, deadline: Instant) -> Self {
         Self {
             arm: Arm::claim(lock).unwrap(),
             receipt,
-            commit_before: Instant::now(),
+            commit_before: deadline,
         }
     }
 
@@ -753,6 +753,11 @@ pub(in crate::agentd) fn candidate_commit(
     let digest = running_sha256()?;
     let generation = std::env::var(GENERATION_ENV).ok();
     verify_candidate(&snapshot, &digest, generation.as_deref())?;
+    if !hash_file(&paths.plist)
+        .is_ok_and(|hash| snapshot.candidate_plist_sha256.as_deref() == Some(hash.as_str()))
+    {
+        bail!("the starting candidate's LaunchAgent no longer matches its receipt");
+    }
     super::stores::check_read_only(root)?;
     commit_starting(root, &snapshot, &digest, generation.as_deref())?;
     Ok(StartupMode::Normal)
@@ -819,6 +824,176 @@ pub(super) fn wait_for_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STAGE_FIXTURE_ROOT: &str = "GITTERM_SLICE4_STAGE_FIXTURE_ROOT";
+
+    #[tokio::test]
+    #[ignore = "the signed stage fixture runs this self-check in an isolated store"]
+    async fn stage_fixture_selfcheck() {
+        let Some(root) = std::env::var_os(STAGE_FIXTURE_ROOT).map(std::path::PathBuf::from) else {
+            return;
+        };
+        super::super::stores::selfcheck(&root, &root.join("token"))
+            .await
+            .unwrap();
+    }
+
+    async fn signed_stage_fixture(paths: &Paths) -> std::path::PathBuf {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        let bundle = paths.home.join("Fixture.app");
+        let binary = super::super::package::package_binary(&bundle);
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::copy("/usr/bin/true", binary.with_file_name("gitterm-gpui")).unwrap();
+        let metadata = plist::Dictionary::from_iter([
+            ("CFBundleIdentifier", "com.cree8.gitterm.gpui"),
+            ("CFBundleExecutable", "gitterm-gpui"),
+            ("CFBundlePackageType", "APPL"),
+        ]);
+        plist::to_file_xml(bundle.join("Contents/Info.plist"), &metadata).unwrap();
+        let script = paths.home.join("candidate.sh");
+        let test = std::env::current_exe().unwrap();
+        let test = test.to_str().unwrap().replace('\'', "'\\''");
+        fs::write(
+            &script,
+            format!(
+                r#"case "$1" in
+--version) printf '%s\n' '{AGENT_VERSION}' ;;
+--store-support) printf '%s\n' '{support}' ;;
+launchd-plist) printf '%s\n' '<?xml version="1.0"?><plist version="1.0"><dict><key>EnvironmentVariables</key><dict/></dict></plist>' ;;
+selfcheck)
+    export {STAGE_FIXTURE_ROOT}="$3"
+    '{test}' --ignored --nocapture --quiet --exact agentd::update::activation::tests::stage_fixture_selfcheck |
+        /usr/bin/awk '/^127\.0\.0\.1:[0-9]+$/ {{ print; fflush() }}'
+    ;;
+*) exit 1 ;;
+esac
+"#,
+                support = serde_json::to_string(&super::super::stores::store_support()).unwrap(),
+            ),
+        )
+        .unwrap();
+        let source = paths.home.join("candidate.c");
+        // Embed the signature in a Mach-O file so verification also passes
+        // after byte-copying the signed fixture to .next.
+        fs::write(
+            &source,
+            format!(
+                "#include <unistd.h>\nint main(int n, char **v) {{ char *args[n+2]; args[0]=\"/bin/sh\"; args[1]={}; for (int i=1; i<=n; i++) args[i+1]=v[i]; execv(args[0], args); return 1; }}",
+                serde_json::to_string(&script).unwrap(),
+            ),
+        )
+        .unwrap();
+        for (program, args) in [
+            (
+                "/usr/bin/clang",
+                vec![source.as_os_str(), OsStr::new("-o"), binary.as_os_str()],
+            ),
+            (
+                "/usr/bin/codesign",
+                vec![
+                    OsStr::new("--force"),
+                    OsStr::new("--sign"),
+                    OsStr::new("-"),
+                    OsStr::new("--deep"),
+                    bundle.as_os_str(),
+                ],
+            ),
+        ] {
+            capture(Path::new(program), &args).await.unwrap();
+        }
+        fs::create_dir_all(&paths.root).unwrap();
+        fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
+        fs::write(&paths.binary, b"serving agent").unwrap();
+        fs::write(&paths.plist, b"serving plist").unwrap();
+        fs::write(paths.token(), b"fixture-token").unwrap();
+        fs::set_permissions(paths.token(), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            paths.root.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({"package_path": bundle})).unwrap(),
+        )
+        .unwrap();
+        bundle
+    }
+
+    #[tokio::test]
+    async fn interrupted_stage_and_package_preparation_leave_a_retryable_installation() {
+        use super::super::files::faults::{Interrupt, Point};
+        use std::fs;
+
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(
+            home.path().canonicalize().unwrap(),
+            "org.example.stage-interrupt",
+        );
+        let package = signed_stage_fixture(&paths).await;
+        let hash = package_hash(&package).unwrap();
+        for (destination, point) in [
+            (paths.next_binary(), Point::PartialCopy),
+            (paths.next_plist(), Point::BeforeSync),
+            (paths.next_plist(), Point::AfterRename),
+        ] {
+            let mut receipt = super::super::receipt::tests::sample();
+            receipt.from = AGENT_VERSION.into();
+            let fault = Interrupt::at(destination.clone(), point);
+            let err = prepare_package(&paths, package.clone(), hash.clone(), &mut receipt)
+                .await
+                .unwrap_err();
+            drop(fault);
+            assert!(
+                format!("{err:#}").contains("fixture interruption"),
+                "{err:#}"
+            );
+            if point == Point::AfterRename {
+                assert!(plist::Value::from_file(&destination).is_ok());
+            } else {
+                assert!(!destination.exists());
+            }
+            prepare_package(&paths, package.clone(), hash.clone(), &mut receipt)
+                .await
+                .unwrap();
+            assert_eq!(hash_file(&paths.next_binary()).unwrap(), hash);
+            assert_eq!(
+                receipt.candidate_plist_sha256.unwrap(),
+                hash_file(&paths.next_plist()).unwrap()
+            );
+            fs::remove_file(paths.next_binary()).unwrap();
+            fs::remove_file(paths.next_plist()).unwrap();
+        }
+        for point in [Point::BeforeSync, Point::AfterRename] {
+            let request = format!("fixture-{point:?}");
+            let publish = || {
+                stage(
+                    &paths,
+                    &package,
+                    Some(&request),
+                    UpdateKind::Update,
+                    UpdatePolicy::WhenIdle,
+                    false,
+                    false,
+                )
+            };
+            let fault = Interrupt::at(paths.root.join(".agent-update.json"), point);
+            let err = publish().await.unwrap_err();
+            drop(fault);
+            assert!(
+                format!("{err:#}").contains("fixture interruption"),
+                "{err:#}"
+            );
+            let receipt = publish().await.unwrap();
+            assert_eq!(receipt.state, UpdateState::Staged);
+            assert_eq!(receipt.sha256, hash_file(&paths.next_binary()).unwrap());
+            assert_eq!(
+                receipt.candidate_plist_sha256.unwrap(),
+                hash_file(&paths.next_plist()).unwrap()
+            );
+            let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+            lock.reset_for_first_install().unwrap();
+        }
+        assert_eq!(fs::read(&paths.binary).unwrap(), b"serving agent");
+        assert_eq!(fs::read(&paths.plist).unwrap(), b"serving plist");
+    }
 
     #[test]
     fn previous_image_may_serve_only_after_guard_progress_stalls() {
