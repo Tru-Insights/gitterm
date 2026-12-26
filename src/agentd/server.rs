@@ -2042,9 +2042,11 @@ impl GitTermAgent for GitTermAgentService {
         #[cfg(target_os = "macos")]
         {
             let service = self.clone();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _cancel_on_drop = cancel.clone().drop_guard();
             tokio::task::spawn_blocking(move || {
                 service
-                    .list_content_documents(&request.into_inner().workspace_uid)
+                    .list_content_documents(&request.into_inner().workspace_uid, &cancel)
                     .map(Response::new)
             })
             .await
@@ -5224,8 +5226,11 @@ pub(super) mod tests {
             .handshake(Request::new(HandshakeRequest::default()))
             .await
             .unwrap();
+        assert_eq!(service.claude_chats.enumeration_count(), 1);
+        gitterm_core::remote::phone::claude_chats::ClaudeChatRegistry::list(&service.claude_chats);
+        let chat_enumerations = service.claude_chats.enumeration_count();
+        assert_eq!(chat_enumerations, 2);
         let enumerators = [
-            &service.claude_chats.enumerations,
             &task_host.activity_enumerations,
             &service.closed_chat_enumerations,
         ];
@@ -5266,6 +5271,7 @@ pub(super) mod tests {
         })
         .join()
         .unwrap();
+        assert_eq!(service.claude_chats.enumeration_count(), chat_enumerations);
         for counter in enumerators {
             assert_eq!(counter.load(Ordering::Relaxed), 0);
         }

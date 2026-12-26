@@ -156,7 +156,7 @@ the code comes back.
 | X1 | `BIN/main.rs:55-70`, `BIN/install.rs:35-54,108-194` | Copies itself into `~/.local/bin`, keeps `.prev`, creates the token and config, then writes the LaunchAgent plist and runs bounded `bootout`/`bootstrap`. Retires Iced only if already closed |
 | X2 | `scripts/install-gpui.sh:51-68,127-153` | Stages and verifies GPUI, asks installed GPUI and Iced to quit, rotates three bundle backups, and retires Iced. It does not install or update the agent |
 | X3 | `scripts/bundle-gpui.sh:61` | Ad-hoc signature (`codesign -s -`). There is no Developer ID |
-| X4 | `A/server.rs:1482-1670` (Handshake), `:1737-1824,3377-3490` (content) | Handshake sends protocol, capabilities and task activity. `ListDir` is unary and `ReadFile` streams chunks. The absolute-workspace legacy shape uses Stage 3 admission; `ReadFile` refuses private service credentials |
+| X4 | `A/server.rs` (`handshake`, `list_dir`, `read_file`), `A/server/content.rs` (macOS content admission) | Handshake sends protocol, capabilities and task activity. `ListDir` is unary and `ReadFile` streams chunks. The absolute-workspace legacy shape uses Stage 3 admission; `ReadFile` refuses private service credentials |
 
 **Lifecycle metadata to import.** None found in the settings schema
 (`C/settings.rs`) or desktop startup. The loop keeps status in memory
@@ -232,9 +232,10 @@ turn read is likewise test-only (`gpui/crates/review/src/host.rs:13-14`,
 
 ### 2.2 Content: reads with path grants
 
-The existing unary `ListDir` and streaming `ReadFile` enforce canonical
-containment (`A/server.rs:1737-1824,3377-3490`). Remote workspaces use them
-(`S/remote_client.rs:399-433,754-769`; `C/remote/source.rs:88-165`).
+The unary `ListDir` and streaming `ReadFile` enforce containment through
+`A/server/content.rs` and `A/server/content_fd.rs` on macOS. Remote
+workspaces use them (`S/remote_client.rs:399-433,754-769`;
+`C/remote/source.rs:88-165`).
 Stage 8 extends both RPCs:
 
 - `ListDirRequest` and `ReadFileRequest` gain `workspace_uid`, `root_id` and
@@ -300,7 +301,7 @@ Stage 8 extends both RPCs:
   The same check applies to the legacy shapes, including those sent by
   older remote Macs. It only refuses paths that escaped through a race,
   and it never widens what the legacy shapes serve. Preserve the existing
-  private-service-credential denial (`A/server.rs:1776-1777`).
+  private-service-credential denial (`A/server/content_fd.rs`, `refuse_private`).
 - **Reloads, as v6.** The client re-reads a file when it is opened again,
   never on a timer or a feed. `ReadFileRequest` gains `if_signature` (size
   and mtime), and the first `ReadFileChunk` carries `signature`. When the
@@ -309,8 +310,10 @@ Stage 8 extends both RPCs:
   workspace, active or not (§1.7). Stage 8 adds no watcher and does not use
   `Repo.WatchCheckout`. Remote content gains the same skip (v6 always
   reloaded it).
-- `ListDocuments(workspace_uid)` returns `plans::list_documents` for the
-  workspace's document roots. Documents are then read with `ReadFile`.
+- `ListDocuments(workspace_uid)` uses the plans viewer's filtering and
+  title rules for the workspace's document roots. It scans each Markdown
+  file through its first H1 and stops discovery when the caller leaves.
+  Documents are then read with `ReadFile`.
 - The **folder picker** keeps today's shape: `ListDir` with an absolute root,
   directories only. The remote picker already sends
   `workspace_id = workspace-picker`. On a Stage 8 request the agent
@@ -328,6 +331,9 @@ Stage 8 extends both RPCs:
   floor, the same floor that ends D4's rolled-back-GPUI window. From then
   the agent refuses the legacy `ReadFile` shape for every caller. Stage 8's
   guard lists the legacy handlers so Stage 9 can delete them.
+  At that floor, revisit containment of the document roots themselves.
+  A workspace's `docs` or `.plans` directory link can currently resolve
+  outside the workspace while the legacy reads are still supported.
 
 ### 2.3 Artifacts, editor and image preparation
 
@@ -1191,10 +1197,10 @@ the slower measured restart plus store-open time (§3.4).
 
 **1. Health projection (agent, additive).** Counters, `Lifecycle.Watch`,
 `lifecycle_v1`.
-- `health_counters_match_enumeration`: random chat, worker, run,
-  delegation and PTY session transitions with a reproducible seed; counters
-  equal a full enumeration after each, including failed start, crash,
-  cancel and shutdown.
+- `health_counters_match_enumeration`: a reproducible seed shuffles PTY
+  sessions that fail to start, exit with an error, or are stopped. Compare
+  counters with a full enumeration after each PTY transition and at
+  scripted chat, worker, run, delegation and shutdown checkpoints.
 - `health_streams_only_on_change`: no event without a transition; a burst of
   50 transitions yields at most one event per 250 ms.
 - `idle_health_never_enumerates` (§4.4).
@@ -1397,6 +1403,11 @@ logs** opens the URL; `AgentHealth` and §3.2's states replace the loop;
 compatibility spawn (§3.6). Delete L1–L4, W1–W3, E1, E4, M1, G2–G5 and the GPUI side of
 E5. The owning agent recreates the recorded directory on the explicit
 **Recreate directory & resume** action (W10).
+- Task checkout admission currently matches the task's saved workspace
+  name and repository directory (`A/task_host.rs`, `content_task_checkout`).
+  Renaming the workspace breaks that match. Resolve task ownership by
+  stable workspace identity in slice 5, preserving admission for existing
+  task records.
 - One-time data move (D10) and the pre-cutover app and agent rollback rule.
   `turn_snapshots_move_once` verifies the receipt, repeat start and failed
   move. Keep the current folder accessible to a rolled-back app and agent.
@@ -1545,10 +1556,12 @@ source and dependency test:
    grant set are refused. v6's fallback to the current terminal's directory
    (`S/content/session.rs:764`) is the workspace folder, which is in the
    grant set anyway. A hard-linked file inside a root is still served.
-   Provider
-   configuration is granted as the listed files only. A re-opened file that
-   has not changed is not re-read, now for remote content too. Older
-   remote Macs keep the legacy read shapes until the Stage 9 floor.
+   Provider configuration is granted as the listed files only. Home
+   provider files and guidelines may link to an exact file in a dotfiles
+   directory. Provider links that leave a checkout are refused. A
+   re-opened file that has not changed is not re-read, now for remote
+   content too. Older remote Macs keep the legacy read shapes until the
+   Stage 9 floor.
    *Tell the owner.*
 9. **Attaching an image needs a ready agent**, which prepares it with the
    same `sips` settings.

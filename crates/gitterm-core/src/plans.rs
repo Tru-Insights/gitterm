@@ -127,12 +127,14 @@ pub fn resolve_contained(root: &Path, relative: &Path) -> Result<PathBuf, Contai
 }
 
 pub fn extract_title(md: &str, fallback: &str) -> String {
-    for line in md.lines() {
-        if let Some(rest) = line.trim_start().strip_prefix("# ") {
-            return rest.trim().to_string();
-        }
-    }
-    fallback.trim_end_matches(".md").to_string()
+    md.lines()
+        .find_map(heading_title)
+        .unwrap_or_else(|| fallback.trim_end_matches(".md"))
+        .to_owned()
+}
+
+pub fn heading_title(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix("# ").map(str::trim)
 }
 
 #[cfg(feature = "runtime")]

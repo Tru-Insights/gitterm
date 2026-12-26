@@ -3,18 +3,21 @@
 #![allow(clippy::result_large_err)] // Tonic's RPC contract returns Status by value.
 
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     fs::File,
-    io::{self, Read},
+    io::{self, BufRead, BufReader, Read},
+    ops::ControlFlow,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
 use gitterm_core::{
-    agent_config::{AgentConfig, SECTIONS},
-    plans::{extract_title, is_safe_relative_md_path},
+    agent_config::{AgentConfig, ConfigScope, SECTIONS},
+    plans::{extract_title, heading_title, is_safe_relative_md_path},
     workspace_config::document_roots,
 };
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
 use super::{
@@ -61,6 +64,12 @@ fn canonical_file(path: &Path) -> Result<PathBuf> {
 
 fn directory_grant(path: &Path) -> Result<Root> {
     Root::open(canonical_dir(&path.to_string_lossy(), "root")?)
+}
+
+fn named_file_grant(path: &Path, checkout: Option<&Path>) -> Result<Opened> {
+    let target = canonical_file(path)?;
+    let boundary = checkout.map(directory_grant).transpose()?;
+    fd::open_named_file(target, boundary.as_ref())
 }
 
 impl GitTermAgentService {
@@ -125,11 +134,10 @@ impl GitTermAgentService {
         root_id: &str,
         name: &Path,
     ) -> Result<Opened> {
-        let (path, boundary) = if root_id == "guidelines" {
-            let source = self.workspace_config_root()?;
+        let (path, checkout) = if root_id == "guidelines" {
             (
-                gitterm_core::guidelines::guidelines_path(source),
-                source.to_owned(),
+                gitterm_core::guidelines::guidelines_path(self.workspace_config_root()?),
+                None,
             )
         } else {
             let listed_path = root_id.strip_prefix("provider:").ok_or_else(grant_denied)?;
@@ -138,14 +146,14 @@ impl GitTermAgentService {
         if Some(name.as_os_str()) != path.file_name() {
             return Err(grant_denied());
         }
-        fd::open_named_file(canonical_file(&path)?, &directory_grant(&boundary)?)
+        named_file_grant(&path, checkout.as_deref())
     }
 
     fn provider_file_grant(
         &self,
         workspace: &WorkspaceConfig<String>,
         request: &Path,
-    ) -> Result<(PathBuf, PathBuf)> {
+    ) -> Result<(PathBuf, Option<PathBuf>)> {
         let home = self
             .transcript_home()
             .ok_or_else(grant_denied)?
@@ -160,23 +168,18 @@ impl GitTermAgentService {
                     .iter()
                     .flat_map(|tab| std::iter::once(&tab.dir).chain(tab.repo_dir.as_ref())),
             );
+        let mut visited = HashSet::new();
         for checkout in checkouts {
             let checkout = Path::new(checkout);
-            let Some(boundary) = [home.as_path(), checkout]
-                .into_iter()
-                .filter(|root| request.starts_with(root))
-                .max_by_key(|root| root.components().count())
-            else {
+            if !(request.starts_with(&home) || request.starts_with(checkout))
+                || !visited.insert(checkout)
+            {
                 continue;
-            };
+            }
             let config = AgentConfig::load_with_json(&home, checkout, |path| {
-                let boundary = if path.starts_with(&home) {
-                    &home
-                } else {
-                    checkout
-                };
-                let boundary = directory_grant(boundary).ok()?;
-                let file = fd::open_named_file(path.canonicalize().ok()?, &boundary).ok()?;
+                let user_file =
+                    path == home.join("settings.json") || path == home.join(".mcp.json");
+                let file = named_file_grant(path, (!user_file).then_some(checkout)).ok()?;
                 serde_json::from_reader(file.file).ok()
             });
             if let Some(item) = SECTIONS
@@ -184,17 +187,21 @@ impl GitTermAgentService {
                 .flat_map(|(_, key)| config.section(key))
                 .find(|item| item.file_path == request)
             {
-                return Ok((item.file_path.clone(), boundary.to_owned()));
+                let checkout = (item.scope == ConfigScope::Project).then(|| checkout.to_owned());
+                return Ok((item.file_path.clone(), checkout));
             }
         }
         Err(grant_denied())
     }
 
     fn legacy_content_root(&self, workspace: &str, requested: &str) -> Result<(Root, Vec<Root>)> {
+        let grants = Path::new(workspace)
+            .is_absolute()
+            .then(|| self.path_workspace_grants(workspace, &self.local_workspaces()?))
+            .transpose()?;
         let path = canonical_dir(requested, "root")?;
         let mut boundaries = Vec::new();
-        if Path::new(workspace).is_absolute() {
-            let grants = self.path_workspace_grants(workspace, &self.local_workspaces()?)?;
+        if let Some(grants) = grants {
             for grant in grants.into_iter().filter(|grant| path.starts_with(grant)) {
                 boundaries.push(Root::open(grant)?);
             }
@@ -272,12 +279,19 @@ impl GitTermAgentService {
         root.open_path(path, Kind::File)
     }
 
-    pub(super) fn list_content_documents(&self, uid: &str) -> Result<ListDocumentsResponse> {
+    pub(super) fn list_content_documents(
+        &self,
+        uid: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ListDocumentsResponse> {
+        if cancel.is_cancelled() {
+            return Err(Status::cancelled("document listing cancelled"));
+        }
         let workspace = self.content_workspace(uid)?;
         let (plans, docs) = document_roots(Path::new(&workspace.dir));
         Ok(ListDocumentsResponse {
-            plans: list_documents(&plans)?,
-            docs: list_documents(&docs)?,
+            plans: list_documents(&plans, || cancel.is_cancelled())?,
+            docs: list_documents(&docs, || cancel.is_cancelled())?,
         })
     }
 }
@@ -320,7 +334,7 @@ fn list_open_dir(
             || matches!(label.as_ref(), "node_modules" | "target")
             || (!show_hidden && label.starts_with('.'))
         {
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         }
         let path = opened.path.join(raw);
         if !is_private_service_path(&path) {
@@ -331,7 +345,7 @@ fn list_open_dir(
                 is_dir,
             });
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     })
     .map_err(|error| {
         Status::internal(format!(
@@ -350,7 +364,10 @@ fn list_open_dir(
 
 /// Keep the plans viewer's filtering, title extraction and ordering. Read
 /// titles only from descriptors beneath the granted document directory.
-fn list_documents(path: &Path) -> Result<Vec<ContentDocument>> {
+fn list_documents(path: &Path, cancelled: impl Fn() -> bool) -> Result<Vec<ContentDocument>> {
+    if cancelled() {
+        return Err(Status::cancelled("document listing cancelled"));
+    }
     let root = match directory_grant(path) {
         Ok(root) => root,
         Err(status) if status.code() == tonic::Code::NotFound => return Ok(Vec::new()),
@@ -358,9 +375,18 @@ fn list_documents(path: &Path) -> Result<Vec<ContentDocument>> {
     };
     let opened = root.open_path(root.path.clone(), Kind::Directory)?;
     let mut entries = Vec::new();
-    collect_documents(&root, &opened.file, Path::new(""), &mut entries, 0).map_err(|error| {
-        Status::internal(format!("list document root {}: {error}", path.display()))
-    })?;
+    collect_documents(
+        &root,
+        &opened.file,
+        Path::new(""),
+        &mut entries,
+        0,
+        &cancelled,
+    )
+    .map_err(|error| Status::internal(format!("list document root {}: {error}", path.display())))?;
+    if cancelled() {
+        return Err(Status::cancelled("document listing cancelled"));
+    }
     entries.sort_by_key(|entry| entry.title.to_lowercase());
     Ok(entries)
 }
@@ -371,7 +397,12 @@ fn collect_documents(
     relative: &Path,
     entries: &mut Vec<ContentDocument>,
     depth: usize,
+    cancelled: &impl Fn() -> bool,
 ) -> io::Result<()> {
+    // The root descriptor was already checked by open_path.
+    if cancelled() || (depth != 0 && !grant.contains_directory(directory)?) {
+        return Ok(());
+    }
     if depth >= 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -379,40 +410,63 @@ fn collect_documents(
         ));
     }
     fd::entries(directory, |name, mode| {
+        if cancelled() {
+            return Ok(ControlFlow::Break(()));
+        }
         let Ok(display) = name.to_str() else {
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         };
         if display.starts_with('.') || display == "_archive" {
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         }
         let relative = relative.join(display);
         if mode == libc::S_IFDIR {
             if let Ok(child) = fd::child_directory(directory, name) {
-                collect_documents(grant, &child, &relative, entries, depth + 1)?;
+                collect_documents(grant, &child, &relative, entries, depth + 1, cancelled)?;
             }
         } else if mode == libc::S_IFREG {
             let name_string = relative.to_string_lossy().replace('\\', "/");
             if !is_safe_relative_md_path(&name_string) {
-                return Ok(());
+                return Ok(ControlFlow::Continue(()));
             }
             let Ok(file) = fd::child_file(directory, name) else {
-                return Ok(());
+                return Ok(ControlFlow::Continue(()));
             };
-            if !grant.contains_directory(directory)? {
-                return Ok(());
-            }
-            let mut file = file;
-            let mut content = String::new();
-            if file.read_to_string(&mut content).is_err() {
-                content.clear();
-            }
+            let title = document_title(file, &name_string, cancelled);
             entries.push(ContentDocument {
-                name: name_string.clone(),
-                title: extract_title(&content, &name_string),
+                name: name_string,
+                title,
             });
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     })
+}
+
+fn document_title(file: impl Read, fallback: &str, cancelled: &impl Fn() -> bool) -> String {
+    struct CancellableRead<R, C>(R, C);
+    impl<R: Read, C: Fn() -> bool> Read for CancellableRead<R, C> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if (self.1)() {
+                return Ok(0);
+            }
+            self.0.read(buffer)
+        }
+    }
+
+    let mut reader = BufReader::new(CancellableRead(file, cancelled));
+    let mut line = String::new();
+    while !cancelled() {
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Some(title) = heading_title(&line) {
+                    return title.to_owned();
+                }
+            }
+        }
+        line.clear();
+    }
+    extract_title("", fallback)
 }
 
 pub(super) fn signature(opened: &Opened) -> FileSignature {

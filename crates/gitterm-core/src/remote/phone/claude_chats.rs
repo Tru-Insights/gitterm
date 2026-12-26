@@ -1795,6 +1795,8 @@ type Watcher = Arc<Mutex<Option<Arc<dyn ChatEventWatcher>>>>;
 
 /// Every chat the agent is running.
 pub struct ClaudeChatRegistry {
+    #[cfg(any(test, feature = "test-chat-enumeration"))]
+    enumerations: std::sync::atomic::AtomicUsize,
     activity_observer: OnceLock<ActivityObserver>,
     chats: Mutex<HashMap<String, Arc<Chat>>>,
     transcript_paths: Mutex<HashMap<String, std::path::PathBuf>>,
@@ -1807,6 +1809,8 @@ pub struct ClaudeChatRegistry {
 impl ClaudeChatRegistry {
     pub fn with_parts(limits: ChatLimits, spawner: ChatSpawner, clock: ChatClock) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(any(test, feature = "test-chat-enumeration"))]
+            enumerations: Default::default(),
             activity_observer: OnceLock::new(),
             chats: Mutex::new(HashMap::new()),
             transcript_paths: Default::default(),
@@ -2309,6 +2313,9 @@ impl ClaudeChatRegistry {
     }
 
     fn list_chats(&self, include_acp: bool) -> Vec<ChatInfo> {
+        #[cfg(any(test, feature = "test-chat-enumeration"))]
+        self.enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let chats: Vec<Arc<Chat>> = self.lock().values().cloned().collect();
         let mut infos: Vec<ChatInfo> = chats
             .iter()
@@ -2321,6 +2328,11 @@ impl ClaudeChatRegistry {
                 .then_with(|| a.chat_id.cmp(&b.chat_id))
         });
         infos
+    }
+
+    #[cfg(any(test, feature = "test-chat-enumeration"))]
+    pub fn enumeration_count(&self) -> usize {
+        self.enumerations.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Ask every chat that has been idle with nobody attached for the idle

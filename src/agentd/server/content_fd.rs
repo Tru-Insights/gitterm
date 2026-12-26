@@ -5,6 +5,7 @@ use std::{
     fs::{File, Metadata},
     io,
     mem::MaybeUninit,
+    ops::ControlFlow,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
@@ -107,11 +108,11 @@ impl Root {
             _ => (path.as_path(), None),
         };
         before_open();
-        let parent = open_directory(parent).map_err(|error| open_status(&path, error))?;
+        let parent = open_directory(parent).map_err(|error| open_status(&path, kind, error))?;
         let file = if let Some(name) = name {
-            open_leaf(&parent, &name, kind).map_err(|error| open_status(&path, error))?
+            open_leaf(&parent, &name, kind).map_err(|error| open_status(&path, kind, error))?
         } else {
-            open_leaf(&parent, c".", kind).map_err(|error| open_status(&path, error))?
+            open_leaf(&parent, c".", kind).map_err(|error| open_status(&path, kind, error))?
         };
         before_walk();
         // The root itself can have a parent above the boundary. In that
@@ -137,13 +138,15 @@ impl Root {
 }
 
 #[allow(clippy::result_large_err)]
-pub(super) fn open_named_file(path: PathBuf, boundary: &Root) -> Result<Opened> {
+pub(super) fn open_named_file(path: PathBuf, boundary: Option<&Root>) -> Result<Opened> {
     refuse_private(&path)?;
-    let expected = std::fs::metadata(&path).map_err(|error| open_status(&path, error))?;
+    let kind = Kind::File;
+    let expected = std::fs::metadata(&path).map_err(|error| open_status(&path, kind, error))?;
     let parent = path
         .parent()
         .ok_or_else(|| Status::invalid_argument("file grant needs a parent directory"))?;
-    let expected_parent = std::fs::metadata(parent).map_err(|error| open_status(&path, error))?;
+    let expected_parent =
+        std::fs::metadata(parent).map_err(|error| open_status(&path, kind, error))?;
     let parent = Root::open(parent.to_owned())?;
     if parent.id != identity(&expected_parent) {
         return Err(Status::permission_denied(
@@ -151,10 +154,12 @@ pub(super) fn open_named_file(path: PathBuf, boundary: &Root) -> Result<Opened> 
         ));
     }
     let leaf = c_name(path.file_name().unwrap().as_bytes()).map_err(io_status)?;
-    let file = open_leaf(&parent.descriptor, &leaf, Kind::File)
-        .map_err(|error| open_status(&path, error))?;
-    parent.require_inside(boundary)?;
-    let opened = checked_leaf(file, path, Kind::File)?;
+    let file = open_leaf(&parent.descriptor, &leaf, kind)
+        .map_err(|error| open_status(&path, kind, error))?;
+    if let Some(boundary) = boundary {
+        parent.require_inside(boundary)?;
+    }
+    let opened = checked_leaf(file, path, kind)?;
     if identity(&opened.metadata) != identity(&expected) {
         return Err(Status::permission_denied("file grant changed during open"));
     }
@@ -259,11 +264,15 @@ fn io_status(error: io::Error) -> Status {
     Status::internal(format!("inspect open content descriptor: {error}"))
 }
 
-fn open_status(path: &Path, error: io::Error) -> Status {
+fn open_status(path: &Path, kind: Kind, error: io::Error) -> Status {
     let message = format!("could not open {}: {error}", path.display());
     match error.raw_os_error() {
+        Some(libc::EACCES | libc::EPERM) if matches!(kind, Kind::Directory) => {
+            Status::not_found(message)
+        }
         Some(libc::ELOOP | libc::EACCES | libc::EPERM) => Status::permission_denied(message),
-        Some(libc::ENOTDIR) => Status::invalid_argument(message),
+        // Darwin reports EOPNOTSUPP when opening a Unix socket as a file.
+        Some(libc::ENOTDIR | libc::EOPNOTSUPP) => Status::invalid_argument(message),
         _ => Status::not_found(message),
     }
 }
@@ -309,13 +318,22 @@ impl Drop for DirStream {
 
 pub(super) fn entries(
     directory: &File,
-    mut visit: impl FnMut(&CStr, libc::mode_t) -> io::Result<()>,
+    visit: impl FnMut(&CStr, libc::mode_t) -> io::Result<ControlFlow<()>>,
+) -> io::Result<()> {
+    entries_checked(directory, |_| {}, visit)
+}
+
+fn entries_checked(
+    directory: &File,
+    mut before_stat: impl FnMut(&CStr),
+    mut visit: impl FnMut(&CStr, libc::mode_t) -> io::Result<ControlFlow<()>>,
 ) -> io::Result<()> {
     let mut stream = DirStream::new(directory)?;
     while let Some(name) = stream.read()? {
         if name == c"." || name == c".." {
             continue;
         }
+        before_stat(name);
         let mut stat = MaybeUninit::<libc::stat>::uninit();
         let result = unsafe {
             libc::fstatat(
@@ -326,9 +344,15 @@ pub(super) fn entries(
             )
         };
         if result != 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                continue;
+            }
+            return Err(error);
         }
-        visit(name, unsafe { stat.assume_init() }.st_mode & libc::S_IFMT)?;
+        if visit(name, unsafe { stat.assume_init() }.st_mode & libc::S_IFMT)?.is_break() {
+            break;
+        }
     }
     Ok(())
 }
@@ -355,4 +379,34 @@ pub(super) fn has_git_entry(dir: &File, child: &CStr) -> bool {
     };
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     (unsafe { libc::fstatat(dir.as_raw_fd(), c".git".as_ptr(), stat.as_mut_ptr(), 0) }) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entries_skip_file_removed_after_readdir() {
+        let temp = tempfile::tempdir().unwrap();
+        let removed = temp.path().join("removed");
+        File::create(&removed).unwrap();
+        File::create(temp.path().join("retained")).unwrap();
+        let directory = File::open(temp.path()).unwrap();
+        let mut names = Vec::new();
+        entries_checked(
+            &directory,
+            |name| {
+                if name == c"removed" {
+                    std::fs::remove_file(&removed).unwrap();
+                }
+            },
+            |name, _| {
+                names.push(name.to_owned());
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .unwrap();
+        assert!(!removed.exists());
+        assert_eq!(names, [c"retained".to_owned()]);
+    }
 }

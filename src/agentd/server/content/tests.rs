@@ -4,7 +4,10 @@ use crate::agentd::{
         git_term_agent_client::GitTermAgentClient, git_term_agent_server::GitTermAgent,
         HandshakeRequest, ListDocumentsRequest,
     },
-    server::{serve_bound, tests::workspace_test_service},
+    server::{
+        serve_bound,
+        tests::{catalog_capable, workspace_test_service},
+    },
 };
 use futures_util::StreamExt;
 use serde_json::json;
@@ -315,24 +318,39 @@ async fn grant_set_reads() {
         fixture.read_bytes("workspace", "internal.md").await,
         b"# Fixture"
     );
-    for (grant, path) in [
+    for (grant, path, code) in [
         (
             format!("provider:{}", home.join("unlisted.md").display()),
             "unlisted.md",
+            Code::PermissionDenied,
         ),
-        (format!("repo:{}", fixture.outside.display()), "outside.md"),
-        ("workspace".into(), "../outside/outside.md"),
-        ("workspace".into(), "escaped.md"),
-        ("task:other-task".into(), "note.md"),
-        ("task:ambiguous-task".into(), "note.md"),
-        ("workspace".into(), "/note.md"),
-        ("workspace".into(), "dir//note.md"),
+        (
+            format!("repo:{}", fixture.outside.display()),
+            "outside.md",
+            Code::PermissionDenied,
+        ),
+        (
+            "workspace".into(),
+            "../outside/outside.md",
+            Code::InvalidArgument,
+        ),
+        ("workspace".into(), "escaped.md", Code::PermissionDenied),
+        ("task:other-task".into(), "note.md", Code::PermissionDenied),
+        (
+            "task:ambiguous-task".into(),
+            "note.md",
+            Code::PermissionDenied,
+        ),
+        ("workspace".into(), "/note.md", Code::InvalidArgument),
+        ("workspace".into(), "dir//note.md", Code::InvalidArgument),
     ] {
-        assert!(
+        assert_eq!(
             fixture
                 .chunks(stage8(Fixture::read(grant, path)))
                 .await
-                .is_err(),
+                .unwrap_err()
+                .code(),
+            code,
             "{path}"
         );
     }
@@ -367,6 +385,165 @@ async fn grant_set_reads() {
         .shutdown()
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn home_provider_and_guidelines_symlinks_grant_only_the_listed_file() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.join(".claude");
+    let guidelines = gitterm_core::guidelines::guidelines_path(&fixture.source);
+    let target = fixture.outside.join("dotfiles");
+    fs::create_dir(&target).unwrap();
+    fs::create_dir_all(home.join("commands")).unwrap();
+    fs::create_dir_all(fixture.workspace.join(".claude/commands")).unwrap();
+    for (path, destination, body) in [
+        (
+            home.join("settings.json"),
+            "settings",
+            r#"{"model":"fixture"}"#,
+        ),
+        (
+            home.join(".mcp.json"),
+            "mcp",
+            r#"{"mcpServers":{"fixture":{}}}"#,
+        ),
+        (
+            home.join("commands/fixture.md"),
+            "command",
+            "# Fixture command",
+        ),
+        (guidelines.clone(), "guidelines", "# Fixture guidelines"),
+    ] {
+        let destination = target.join(destination);
+        fs::write(&destination, body).unwrap();
+        symlink(destination, path).unwrap();
+    }
+    fs::write(target.join("unlisted.md"), "fixture unlisted").unwrap();
+    symlink(target.join("unlisted.md"), home.join("unlisted.md")).unwrap();
+
+    for relative in ["settings.json", ".mcp.json", "commands/fixture.md"] {
+        let path = home.join(relative);
+        let grant = format!("provider:{}", path.display());
+        assert_eq!(
+            fixture
+                .read_bytes(&grant, path.file_name().unwrap().to_str().unwrap())
+                .await,
+            fs::read(&path).unwrap()
+        );
+        assert_eq!(
+            fixture
+                .chunks(stage8(Fixture::read(grant, "unlisted.md")))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+    assert_eq!(
+        fixture
+            .read_bytes(
+                "guidelines",
+                guidelines.file_name().unwrap().to_str().unwrap()
+            )
+            .await,
+        b"# Fixture guidelines"
+    );
+    for (relative, destination) in [
+        (".claude/commands/project.md", "command"),
+        (".claude/settings.local.json", "settings"),
+    ] {
+        let path = fixture.workspace.with_file_name("wORKSPACE").join(relative);
+        symlink(target.join(destination), &path).unwrap();
+        assert_eq!(
+            fixture
+                .chunks(stage8(Fixture::read(
+                    format!("provider:{}", path.display()),
+                    path.file_name().unwrap().to_str().unwrap(),
+                )))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+    assert_eq!(
+        fixture
+            .chunks(stage8(Fixture::read(
+                format!("provider:{}", home.join("unlisted.md").display()),
+                "unlisted.md",
+            )))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let private = target.join(crate::agentd::stage4::connection_credentials::DIR);
+    fs::create_dir(&private).unwrap();
+    let credential = private.join(crate::agentd::stage4::connection_credentials::RANKING_ENTRY);
+    fs::write(&credential, "fixture-only").unwrap();
+    let command = home.join("commands/private.md");
+    symlink(credential, &command).unwrap();
+    assert_eq!(
+        fixture
+            .chunks(stage8(Fixture::read(
+                format!("provider:{}", command.display()),
+                "private.md",
+            )))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+}
+
+#[test]
+fn document_titles_stop_reading_at_the_first_heading_or_cancellation() {
+    use std::{cell::Cell, io::Cursor};
+
+    for markdown in [
+        "   ## Ignore\r\n  # Fixture \r\n# Later",
+        "# ",
+        "No headings",
+    ] {
+        assert_eq!(
+            document_title(markdown.as_bytes(), "nested/note.md", &|| false),
+            extract_title(markdown, "nested/note.md")
+        );
+    }
+    let content = format!("# Fixture\n{}", "body\n".repeat(50_000));
+    let mut reader = Cursor::new(content.as_bytes());
+    assert_eq!(document_title(&mut reader, "note.md", &|| false), "Fixture");
+    assert!(reader.position() < content.len() as u64);
+    let late_heading = format!("{}  # Late heading\n", "body\n".repeat(10_000));
+    assert_eq!(
+        document_title(late_heading.as_bytes(), "note.md", &|| false),
+        "Late heading"
+    );
+
+    struct CancelOnRead<'a>(&'a Cell<bool>);
+    impl Read for CancelOnRead<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            assert!(
+                !self.0.replace(true),
+                "file still being read after cancellation"
+            );
+            buffer.fill(b'x');
+            Ok(buffer.len())
+        }
+    }
+    let cancelled = Cell::new(false);
+    document_title(CancelOnRead(&cancelled), "note.md", &|| cancelled.get());
+    assert!(cancelled.get());
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note.md"), "# Fixture").unwrap();
+    let checks = Cell::new(0);
+    let error = list_documents(dir.path(), || {
+        checks.set(checks.get() + 1);
+        checks.get() >= 3
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), Code::Cancelled);
 }
 
 #[test]
@@ -791,6 +968,58 @@ async fn legacy_shapes_unchanged() {
             .code(),
         Code::PermissionDenied,
     );
+}
+
+#[tokio::test]
+async fn legacy_missing_workspace_reports_workspace_required_for_both_rpcs() {
+    let fixture = Fixture::new().await;
+    let missing = fixture.workspace.join("removed-folder");
+    let mut list = legacy_list(&missing, &missing);
+    let mut read = legacy_read(&missing, &missing.join("note.md"));
+    let workspace = missing.to_str().unwrap();
+    list.workspace_id = workspace.into();
+    read.workspace_id = workspace.into();
+    for status in [
+        fixture
+            .service
+            .list_dir(catalog_capable(list))
+            .await
+            .unwrap_err(),
+        fixture.chunks(catalog_capable(read)).await.unwrap_err(),
+    ] {
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(status.message(), "This folder needs a workspace on fixture");
+        assert_eq!(
+            status.details(),
+            gitterm_core::remote::protocol::WORKSPACE_REQUIRED
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_read_socket_and_list_unreadable_directory_keep_their_statuses() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+    let fixture = Fixture::new().await;
+    let socket = fixture.workspace.join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    assert_eq!(
+        fixture
+            .chunks(Request::new(legacy_read(&fixture.workspace, &socket)))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    let unreadable = fixture.workspace.join("unreadable");
+    fs::create_dir(&unreadable).unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o100)).unwrap();
+    let result = fixture
+        .service
+        .list_dir(Request::new(legacy_list(&fixture.workspace, &unreadable)))
+        .await;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.unwrap_err().code(), Code::NotFound);
 }
 
 #[tokio::test]

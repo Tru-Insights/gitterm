@@ -78,6 +78,8 @@ stt = ["gitterm-core/stt"]
 excalidraw = ["gitterm-core/excalidraw"]
 
 [dev-dependencies]
+# Instrument the shared registry even when tests call it through core directly.
+gitterm-core = { path = "crates/gitterm-core", features = ["test-chat-enumeration"] }
 # Decode the same PNG fixture as the desktop to check the sips handoff.
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Keep the root workspace on its reviewed Codex trust parser. As a dev
