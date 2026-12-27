@@ -147,6 +147,11 @@ fn roster_clock_ticks_reuse_transcript_but_content_changes_invalidate_it(cx: &mu
             cx,
         );
     });
+    assert!(chat.read_with(cx, |view, _| view.roster_clocks.is_empty()));
+    let summary = cx
+        .debug_bounds("chat-roster-toggle")
+        .expect("agent summary");
+    cx.simulate_click(summary.center(), gpui::Modifiers::none());
     tests::draw(cx);
     assert!(chat.read_with(cx, |view, _| {
         view.roster

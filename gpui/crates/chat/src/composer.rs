@@ -38,6 +38,7 @@ mod ui {
             .min_w(px(min_width))
             .max_h(px(max_height))
             .overflow_y_scroll()
+            .occlude()
             .flex()
             .flex_col()
             .p(px(4.))
@@ -158,11 +159,22 @@ mod ui {
                 .gap(px(10.))
                 .px(px(6.))
                 .pt(px(4.))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .font_family("Menlo")
                 .text_size(px(appearance.size(12.)))
                 .text_color(rgb(palette.muted))
-                .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
-                .child(self.status_at(now_ms()))
+                .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(color)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(self.status_at(now_ms())),
+                )
         }
 
         // Keep host appearance explicit alongside the retained input and delivery state.
@@ -194,12 +206,31 @@ mod ui {
                     view.focus_composer(window, cx);
                 }))
                 .children(self.notice.iter().map(|notice| div().debug_selector(|| "composer-notice".into()).text_color(rgb(palette.err)).child(notice.clone())))
-                .child(div().id("composer-input").debug_selector(|| "composer-input".into()).rounded(px(6.)).child(Textarea::new(input).disabled(disabled)
-                    .on_paste(move |item, _, cx| owner.update(cx, |view, cx| view.paste_images(item, cx)).unwrap_or(false))
-                    .appearance(false).border_1().min_h(px(56.)).max_h(px(200.)).bg(rgb(palette.alt)).text_color(rgb(palette.fg))
-                    .px(px(10.)).py(px(8.))
-                    .text_size(px(appearance.size(13.5))).border_color(rgb(if focused { palette.accent } else { palette.strong })).rounded(px(6.)))
-                    .when(focused, |frame| frame.shadow(vec![gpui::BoxShadow { color: rgb(palette.accent).into(), offset: gpui::point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }])))
+                .child(div().id("composer-input").debug_selector(|| "composer-input".into())
+                    .flex().items_end().gap(px(5.)).pr(px(4.)).rounded(px(6.)).bg(rgb(palette.alt))
+                    .border_1().border_color(rgb(if focused { palette.accent } else { palette.strong }))
+                    .when(focused, |frame| frame.shadow(vec![gpui::BoxShadow { color: rgb(palette.accent).into(), offset: gpui::point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }]))
+                    .child(div().flex_1().min_w_0().overflow_hidden()
+                        .child(Textarea::new(input).disabled(disabled)
+                            .on_paste(move |item, _, cx| owner.update(cx, |view, cx| view.paste_images(item, cx)).unwrap_or(false))
+                            .appearance(false).bordered(false).min_h(px(36.)).max_h(px(198.)).bg(rgb(palette.alt)).text_color(rgb(palette.fg))
+                            .pl(px(10.)).pr(px(5.)).py(px(7.))
+                            .text_size(px(appearance.size(13.5)))))
+                    // One text line tall, so the buttons centre on the last line at any font size.
+                    .child(div().flex().flex_none().h(px(50.)).items_center().gap(px(5.))
+                        .child({ let send = Button::new("send").debug_selector(|| "composer-send".into())
+                            .child(div().text_size(px(appearance.size(13.))).child("Send")).px(px(14.)).py(px(5.)).h_auto().bg(rgb(palette.accent)).text_color(rgb(palette.base))
+                            .accessibility_label("Send message")
+                            .disabled(send_blocked)
+                            // The instance `bg` outlives the disabled style.
+                            .when(send_blocked, |send| send.opacity(0.4))
+                            .on_click(cx.listener(|view, _, window, cx| view.send(window, cx)));
+                            match self.send_tooltip(disabled || self.pending_request) { Some(tip) => send.tooltip(tip), None => send } })
+                        .child(Button::new("stop").custom(ButtonCustomVariant::new(cx).color(rgb(palette.err).into()).foreground(rgb(palette.base).into()).hover(rgb(palette.err).into()).active(rgb(palette.err).into())).debug_selector(|| "composer-stop".into()).child(div().text_size(px(appearance.size(13.))).child("Stop")).px(px(14.)).py(px(5.)).h_auto().bg(rgb(palette.err)).text_color(rgb(palette.base)).border_1().border_color(rgb(palette.err)).rounded(px(6.))
+                            .accessibility_label("Stop the current response")
+                            .disabled(disabled || !self.streaming)
+                            .when(disabled || !self.streaming, |stop| stop.opacity(0.4))
+                            .on_click(cx.listener(|view, _, _, cx| view.stop(cx))))))
                 .children(show_slash.then(|| {
                     let matches = self.slash_matches(&draft);
                     let waiting = !self.commands_ready && !self.slash_dismissed && draft.starts_with('/') && !draft[1..].chars().any(char::is_whitespace);
@@ -227,19 +258,6 @@ mod ui {
                             }))
                     })
                 }).flatten())
-                .child(div().flex().items_center().gap(px(6.))
-                    .child(div().flex_1())
-                    .child({ let send = Button::new("send").debug_selector(|| "composer-send".into())
-                        .child(div().text_size(px(appearance.size(13.))).child("Send")).px(px(14.)).py(px(5.)).h_auto().bg(rgb(palette.accent)).text_color(rgb(palette.base))
-                        .disabled(send_blocked)
-                        // The instance `bg` outlives the disabled style.
-                        .when(send_blocked, |send| send.opacity(0.4))
-                        .on_click(cx.listener(|view, _, window, cx| view.send(window, cx)));
-                        match self.send_tooltip(disabled || self.pending_request) { Some(tip) => send.tooltip(tip), None => send } })
-                    .child(Button::new("stop").custom(ButtonCustomVariant::new(cx).color(rgb(palette.err).into()).foreground(rgb(palette.base).into()).hover(rgb(palette.err).into()).active(rgb(palette.err).into())).debug_selector(|| "composer-stop".into()).child(div().text_size(px(appearance.size(13.))).child("Stop")).px(px(14.)).py(px(5.)).h_auto().bg(rgb(palette.err)).text_color(rgb(palette.base)).border_1().border_color(rgb(palette.err)).rounded(px(6.))
-                        .disabled(disabled || !self.streaming)
-                        .when(disabled || !self.streaming, |stop| stop.opacity(0.4))
-                        .on_click(cx.listener(|view, _, _, cx| view.stop(cx)))))
                 .child(div().id("composer-chips").relative().flex().flex_wrap().gap(px(4.))
                     .font_family("Menlo").text_size(px(appearance.size(12.))).text_color(rgb(palette.muted))
                     .children(self.chips().into_iter().map(|(id, label)| {
