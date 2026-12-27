@@ -3,11 +3,143 @@
 use super::*;
 
 pub(super) const SCENARIO: &str = "stage8-client";
+const NO_AGENT: &str = "stage8-no-agent";
+const OPEN_TASKS: &str = "stage8-no-agent-open-tasks";
 const FIXTURE_TEXT: &str = "Stage 8 audit";
 
 #[test]
 fn client_process_and_file_audit() {
     run_audit(SCENARIO);
+}
+
+#[test]
+fn client_starts_and_quits_without_an_agent() {
+    run_audit(NO_AGENT);
+    run_audit(OPEN_TASKS);
+}
+
+pub(super) fn without_agent(scenario: &str) -> bool {
+    matches!(scenario, NO_AGENT | OPEN_TASKS)
+}
+
+pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
+    assert!(!roots.agent.exists());
+    let cx = TestAppContext::single();
+    cx.background_executor.allow_parking();
+    trace_toggle(true);
+    let marker = roots.gpui.join("startup-launch");
+    let shutdown = cx.update(|cx| {
+        gpui_kit::init(cx);
+        open_shell(
+            None,
+            Vec::new(),
+            false,
+            Instant::now(),
+            (
+                safe_mode::SafeMode::default(),
+                safe_mode::LaunchMarker::begin(marker.clone()).unwrap(),
+            ),
+            |_| {},
+            cx,
+        )
+        .unwrap()
+    });
+    cx.run_until_parked();
+    assert!(marker.exists());
+    let shell = cx.update(|cx| {
+        let [window] = cx.windows().try_into().expect("one Preview window");
+        let window = window.downcast::<Root>().expect("Preview shell mounted");
+        window
+            .update(cx, |root, _, _| {
+                root.view().clone().downcast::<Shell>().unwrap()
+            })
+            .unwrap()
+    });
+    assert!(!cx.read(|cx| {
+        cx.global::<crate::task_host::GpuiTaskHost>()
+            .0
+            .read(cx)
+            .preview_attempt_pending()
+    }));
+    if scenario == OPEN_TASKS {
+        phase("explicit Preview Tasks");
+        cx.update(|cx| shell.update(cx, |shell, cx| shell.show_task_rail(cx)));
+        wait_for("tracer refusal of compatibility child", || {
+            cx.run_until_parked();
+            cx.read(|cx| {
+                cx.global::<crate::task_host::GpuiTaskHost>()
+                    .0
+                    .read(cx)
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.starts_with("Preview tasks:"))
+            })
+        });
+    }
+    drop(shell);
+    quit(cx);
+    shutdown.finish().unwrap();
+    assert!(!marker.exists());
+    assert!(!roots.agent.exists());
+    trace_toggle(false);
+}
+
+pub(super) fn assert_cold_start(roots: &Roots, stderr: &str, scenario: &str) {
+    let (startup, explicit) = stderr
+        .split_once("stage4-phase\texplicit Preview Tasks\n")
+        .map_or((stderr, None), |(startup, explicit)| {
+            (startup, Some(explicit))
+        });
+    assert_eq!(explicit.is_some(), scenario == OPEN_TASKS);
+    if let Some(effect) = startup
+        .lines()
+        .find(|line| line.starts_with("stage4-effect\t"))
+    {
+        panic!("unexpected Preview startup process or listener: {effect}\n{stderr}");
+    }
+    if let Some(explicit) = explicit {
+        assert_eq!(
+            explicit
+                .lines()
+                .filter(|line| line.starts_with("stage4-effect\tspawn\t"))
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+    let mut marker_opened = false;
+    let mut marker_cleared = false;
+    for line in if explicit.is_some() { startup } else { stderr }.lines() {
+        let Some(event) = line.strip_prefix("stage8-file\t") else {
+            continue;
+        };
+        let (operation, path) = event.split_once('\t').expect("file event");
+        let path = Path::new(path);
+        if path == roots.gpui.join("startup-launch") {
+            marker_opened |= operation == "open";
+            marker_cleared |= operation == "unlink";
+            continue;
+        }
+        let permitted_lease = path
+            .strip_prefix(&roots.gpui)
+            .ok()
+            .and_then(Path::to_str)
+            .is_some_and(|name| {
+                matches!(
+                    (operation, name),
+                    (
+                        "open",
+                        ".task-host.lock" | ".stage4-v-client.lock" | ".writer" | "gpui.stderr.log"
+                    ) | ("mkdir", "")
+                )
+            });
+        assert!(
+            permitted_lease,
+            "unexpected Preview startup file: {line}\n{stderr}"
+        );
+    }
+    assert!(marker_opened);
+    assert!(explicit.is_some() || marker_cleared);
 }
 
 #[cfg(test)]

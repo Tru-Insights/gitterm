@@ -152,6 +152,20 @@ as the dependency check does.
 
 ### Versioned package, install and rollback
 
+Run the Stage 8 release check before installing. Pass a disposable build of
+the pre-Stage 8 agent from `56625bff73dc319fbf6cf41a1bdd4b79a6c8fa2a`.
+The check uses isolated state and scratch launchd labels. It prints a result
+and log path for each gate and exits nonzero for a failure or skip.
+
+```sh
+scripts/check-stage8-release.sh /absolute/path/to/pre-stage8/gitterm-v6-agent
+```
+
+Stage 8 still has an offline Viewer release blocker. The Viewer retains the
+file and marks it stale. Its Browser button can still dispatch while the
+agent is unavailable, and the open file stays stale after the agent returns.
+The release check exercises both behaviors.
+
 Build, verify, and install from the repository root (macOS):
 
 ```sh
@@ -173,11 +187,11 @@ files. The shell's native standard About panel uses these same Info.plist keys,
 so the displayed version identifies the installed bundle without a separate
 compiled version string. The packaging test covers clean and dirty stamps.
 
-The installer refuses if any `gitterm-gpui` executable or GitTerm GPUI bundle
-executable is running. Quit GPUI before installation or rollback. Before
-replacing the bundle, the installer verifies the staged app and asks a running
-Iced GitTerm V6 to quit normally. If Iced stays open, the installer names the
-blocking PID and exits. Finish quitting Iced and retry the same command.
+Quit GPUI before installation or rollback. The installer requests normal
+Quit from the installed GPUI and refuses replacement if another GPUI copy
+is running. It verifies the staged app and asks a running Iced GitTerm V6
+to quit normally. If Iced stays open, the installer names the blocking PID
+and exits. Finish quitting Iced and retry the same command.
 
 After the GPUI bundle is verified in place, the installer rechecks that Iced
 has exited. It retires verified legacy bundles directly in `~/Applications`,
@@ -196,6 +210,44 @@ Only those GPUI backups are pruned. Final signature failure restores the old
 app. Concurrent script installs are locked; after an interrupted/crashed script,
 inspect `.gitterm-gpui-install.lock` and any staging/backup before removing the
 stale lock. Do not launch GPUI while installation is in progress.
+
+The installer also installs or updates the local agent. Install on one Mac
+first. Proceed to the second after the first reports `done` for the same
+package. Before opening the Stage 8 desktop, check that both agents advertise
+`content_v1`, `artifacts_v1`, `logs_v1` and `image_stream_v1`.
+
+- **Waiting for open work.** The new GPUI bundle is installed and the old
+  agent keeps serving. The installer exits 3 while the agent still needs a
+  restart. Finish the open work and run the same installer command again.
+  Add `--restart-agent` before the bundle path to restart immediately and
+  end live terminals.
+- **Agent unavailable.** Settings shows **Start agent** for a stopped
+  installation. A crash loop shows the last exit code and offers the agent
+  log and rollback command. A token mismatch offers the repair command.
+  An older agent offers the install command and the command that ends open
+  terminals.
+- **Agent update failed or rolled back.** The script exits nonzero and
+  reports the agent result. The GPUI bundle is already installed. The
+  guard restores the previous executable and plist when the candidate fails
+  during startup. Use `--retry-failed-package` only for an explicit retry of
+  that package.
+
+To restore the agent, run its rollback while the Stage 8 bundle is still
+installed. During the first transition, use this while the receipt is
+activating or starting:
+
+```sh
+scripts/install-gpui.sh --rollback-agent --before-done
+```
+
+After a later update, the regular rollback requires a verified retained
+pair that supports the active stores:
+
+```sh
+scripts/install-gpui.sh --rollback-agent
+```
+
+To restore the desktop bundle, run:
 
 ```sh
 scripts/install-gpui.sh --rollback

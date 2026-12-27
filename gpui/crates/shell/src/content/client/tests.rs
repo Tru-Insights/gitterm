@@ -9,6 +9,7 @@ use std::{
 
 const FIXTURE: &str = "GITTERM_STAGE8_CONTENT_FIXTURE";
 const UID: &str = "disposable-preview-workspace";
+const REQUIRE_OFFLINE_CONTROLS: &str = "GITTERM_STAGE8_ASSERT_OFFLINE_VIEWER";
 
 #[gpui::test]
 fn viewer_reads_through_agent(cx: &mut TestAppContext) {
@@ -67,15 +68,36 @@ fn viewer_reads_through_agent(cx: &mut TestAppContext) {
             serde_json::to_string(&work).unwrap()
         );
         let stop = root.join("close-fixture-agent");
+        let start = root.join("restart-fixture-agent");
+        let finish = root.join("finish-fixture-agent");
         let output = std::thread::scope(|scope| {
-            scope.spawn(move || {
+            scope.spawn(|| {
                 let deadline = Instant::now() + Duration::from_secs(15);
                 while !stop.is_file() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 drop(agent);
+                if std::env::var_os(REQUIRE_OFFLINE_CONTROLS).is_some() {
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    while !start.is_file() && !finish.is_file() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if start.is_file() && !finish.is_file() {
+                        let _replacement = AgentFixture::restart_for_stage4_audit(
+                            &home,
+                            &source,
+                            root,
+                            &presentation,
+                        );
+                        fs::write(root.join("replacement-ready"), []).unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(12);
+                        while !finish.is_file() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
             });
-            std::process::Command::new("/usr/bin/sandbox-exec")
+            let output = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args(["-p", &policy])
                 .arg(std::env::current_exe().unwrap())
                 .args([
@@ -85,7 +107,9 @@ fn viewer_reads_through_agent(cx: &mut TestAppContext) {
                 ])
                 .env(FIXTURE, root)
                 .output()
-                .unwrap()
+                .unwrap();
+            fs::write(&finish, []).unwrap();
+            output
         });
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -273,6 +297,52 @@ fn viewer_reads_through_agent(cx: &mut TestAppContext) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+
+    if std::env::var_os(REQUIRE_OFFLINE_CONTROLS).is_some() {
+        shell.update(cx, |shell, cx| {
+            shell.owner.update(cx, |owner, _| owner.error = None)
+        });
+        let control = cx
+            .debug_bounds("viewer-open-browser")
+            .expect("retained viewer action");
+        cx.simulate_click(control.center(), gpui::Modifiers::none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut action_fired = false;
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            if shell.read_with(cx, |shell, cx| {
+                shell.owner.read(cx).error.as_deref() == Some(PREVIEW_NEEDS_AGENT)
+            }) {
+                action_fired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(root.join("restart-fixture-agent"), []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !root.join("replacement-ready").is_file() {
+            assert!(Instant::now() < deadline, "replacement owner did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut recovered = false;
+        while Instant::now() < deadline {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            if shell.read_with(cx, |shell, cx| {
+                shell.content.read(cx).failure(&id).is_none()
+            }) {
+                recovered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !action_fired && recovered,
+            "offline browser action dispatched: {action_fired}; retained viewer recovered automatically: {recovered}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -399,6 +469,130 @@ async fn remote_without_content_v1_reads_legacy_shape() {
     assert_eq!(file.bytes, b"legacy");
     assert!(file.signature.is_none() && !file.unchanged);
     drop(job);
+}
+
+#[test]
+#[ignore = "requires the pinned pre-Stage 8 executable as GITTERM_V6_FIXTURE_AGENT"]
+fn legacy_agent_serves_remote_content_and_plain_shells() {
+    use crate::chat::agent_fixture::{AgentFixture, STAGE4_FIXTURE_KEYCHAIN_LIBRARY};
+    use gitterm_core::remote::{
+        launch::{AgentSessionLaunch, TERMINAL_PREPARATION_CAPABILITY},
+        protocol::v6::{TerminalPreparation, TerminalShell},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let desktop = root.join("desktop");
+    let checkout = root.join("checkout");
+    let presentation = root.join("presentation");
+    for dir in [&home, &desktop, &checkout, &presentation] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(checkout.join("legacy.txt"), "legacy remote fixture").unwrap();
+    fs::write(
+        desktop.join("workspaces.json"),
+        serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{
+                "workspace_uid": UID, "name": "Fixture", "abbrev": "F",
+                "color": "blue", "dir": checkout, "tabs": []
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    crate::stage4_trace_tests::build_library(
+        &root,
+        &root.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+    let fixture = AgentFixture::start_for_stage4_audit(&home, &desktop, &root, &presentation);
+    let source = RemoteSource {
+        spec: crate::remote_client::source::Spec {
+            remote: fixture.config.clone(),
+            workspace_id: UID.into(),
+            root: checkout.to_str().unwrap().into(),
+        },
+        client: Arc::new(crate::remote_client::AgentClient::default()),
+        content: None,
+        task_checkout: None,
+    };
+    let owner = RemoteAgentBackend::local_owner(
+        fixture.config.clone().into(),
+        fixture.state_dir.clone(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let agent = remote_agent(&source).await.unwrap();
+            assert!(!agent.has(content::CAPABILITY));
+            assert!(!agent.has(TERMINAL_PREPARATION_CAPABILITY));
+            let listing = list_remote(&source, &checkout, false).await.unwrap();
+            assert!(
+                listing
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == "legacy.txt")
+            );
+            let file = read_remote(
+                &source,
+                &checkout.join("legacy.txt"),
+                Some(pb::FileSignature::default()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(file.bytes, b"legacy remote fixture");
+            assert!(file.signature.is_none());
+
+            let mut launch = AgentSessionLaunch {
+                kind: "shell".into(),
+                cwd: checkout.join("unavailable").to_str().unwrap().into(),
+                command: Vec::new(),
+                env: Vec::new(),
+                cols: 80,
+                rows: 24,
+                adopt_codex_session_id: None,
+                local_browser: false,
+                ensure_workspace_docs: false,
+                preparation: Some(TerminalPreparation {
+                    fallback_cwd: Some(checkout.to_str().unwrap().into()),
+                    shell: Some(TerminalShell {
+                        shell: Some("/bin/sh".into()),
+                        ..Default::default()
+                    }),
+                }),
+            };
+            let session = owner
+                .start_managed_terminal_for(UID.into(), launch.clone(), "legacy-plain".into(), true)
+                .await
+                .unwrap();
+            assert_eq!(Path::new(&session.cwd), checkout);
+            let _ = owner.stop_session(session.session_id).await.unwrap();
+            launch
+                .preparation
+                .as_mut()
+                .unwrap()
+                .shell
+                .as_mut()
+                .unwrap()
+                .startup_command = Some("printf 'cannot silently drop this command'".into());
+            let refused = owner
+                .start_managed_terminal_for(UID.into(), launch, "legacy-scripted".into(), true)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.to_string(), content::UPDATE_AGENT);
+        });
 }
 
 #[gpui::test]

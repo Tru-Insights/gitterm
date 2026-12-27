@@ -533,6 +533,10 @@ fn apply_staged_at(paths: Paths, receipt: Receipt) -> Result<()> {
 
 pub async fn rollback(before_done: bool) -> Result<()> {
     let paths = blocking(Paths::live).await?;
+    rollback_at(paths, before_done).await
+}
+
+pub(super) async fn rollback_at(paths: Paths, before_done: bool) -> Result<()> {
     let supervisor = Launchd::current();
     let initial = blocking({
         let root = paths.root.clone();

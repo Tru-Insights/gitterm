@@ -342,7 +342,9 @@ impl TaskHostOwner {
         cx: &mut App,
     ) -> Result<Entity<Self>> {
         let startup = mirror::Startup {
-            decision: mirror::Decision::ReadOnly("Starting the Preview task agent".into()),
+            decision: mirror::Decision::ReadOnly(
+                crate::preview_launch::Status::default().message().into(),
+            ),
             ..Default::default()
         };
         let owner = Self::start_with(config, Some(lock), None, startup, cx)?;
@@ -356,7 +358,6 @@ impl TaskHostOwner {
             owner.preview_agent = Some(preview_child::Agent::new(
                 cx.global::<crate::lifetime::Barrier>(),
             ));
-            owner.use_preview_tasks(cx);
         });
         Ok(owner)
     }
@@ -374,6 +375,7 @@ impl TaskHostOwner {
             self.iced_config.clone(),
             cx,
         );
+        self.raise("Starting the Preview task agent".into(), cx);
         let attempt = cx.spawn(async move |owner, cx| {
             let started = start.await;
             let ended = owner.update(cx, |owner, cx| {
@@ -412,6 +414,13 @@ impl TaskHostOwner {
             }
         });
         self.preview_agent.as_mut().unwrap().attempt = Some(attempt);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_attempt_pending(&self) -> bool {
+        self.preview_agent
+            .as_ref()
+            .is_some_and(|agent| agent.attempt.is_some())
     }
 
     pub(crate) fn start_live(

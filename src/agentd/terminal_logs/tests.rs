@@ -581,7 +581,7 @@ async fn terminal_log_placement_flows_through_launch_and_attach() {
         .await
         .unwrap();
     });
-    let mut client = GitTermAgentClient::connect(endpoint).await.unwrap();
+    let mut client = GitTermAgentClient::connect(endpoint.clone()).await.unwrap();
     fn authorize<T>(mut request: tonic::Request<T>) -> tonic::Request<T> {
         request
             .metadata_mut()
@@ -592,7 +592,11 @@ async fn terminal_log_placement_flows_through_launch_and_attach() {
         workspace_id: "fixture-workspace".into(),
         cwd: workspace.to_str().unwrap().into(),
         kind: "shell".into(),
-        command: vec!["/bin/sh".into(), "-c".into(), "read line".into()],
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf 'retained after detach\n'; read line".into(),
+        ],
         cols: 80,
         rows: 24,
         placement: Some(main_tab("Main terminal")),
@@ -656,6 +660,64 @@ async fn terminal_log_placement_flows_through_launch_and_attach() {
         state.sessions.log_index(),
         [(id.clone(), "Restored".into())]
     );
+    drop(client);
+    let url = state.url.read().unwrap().clone().unwrap();
+    assert!(request(get(&url)).await.2.contains("Restored"));
+    let page = format!("{url}s/{id}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, _, body) = request(get(&page)).await;
+            assert_eq!(status, StatusCode::OK);
+            if body.contains("retained after detach") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("terminal logs remained readable with no desktop attachment");
+    // A fresh attachment can still write to the same running PTY.
+    let mut client = GitTermAgentClient::connect(endpoint).await.unwrap();
+    let (input, requests) = tokio::sync::mpsc::channel(2);
+    input
+        .try_send(TerminalInput {
+            input: Some(terminal_input::Input::Attach(AttachRequest {
+                session_id: id.clone(),
+                safe_replay: true,
+                ..Default::default()
+            })),
+        })
+        .unwrap();
+    input
+        .try_send(TerminalInput {
+            input: Some(terminal_input::Input::Data(b"continue\r".to_vec())),
+        })
+        .unwrap();
+    let mut stream = client
+        .attach_terminal(authorize(tonic::Request::new(
+            tokio_stream::wrappers::ReceiverStream::new(requests),
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        use crate::agentd::protocol::v6::terminal_output;
+        loop {
+            let event = stream
+                .message()
+                .await
+                .unwrap()
+                .expect("PTY exit after reattach");
+            if let Some(terminal_output::Output::Exited(exit)) = event.output {
+                assert_eq!(exit.exit_code, 0);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(input);
+    drop(stream);
     client
         .stop_session(authorize(tonic::Request::new(StopSessionRequest {
             session_id: id,

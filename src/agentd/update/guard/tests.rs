@@ -530,6 +530,9 @@ const SCRATCH_ROOT: &str = "GITTERM_SLICE4_SCRATCH_HOME";
 const SCRATCH_LABEL: &str = "GITTERM_SLICE4_SCRATCH_LABEL";
 const SCRATCH_ARM_POINT: &str = "GITTERM_SLICE4_SCRATCH_ARM_POINT";
 
+#[path = "release_tests.rs"]
+mod release;
+
 #[test]
 #[ignore = "runs only as a randomized launchd scratch child"]
 fn launchd_scratch_child() {

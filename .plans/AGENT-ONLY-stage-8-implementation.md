@@ -574,7 +574,8 @@ through the agent.
     `{ now }` with `--restart-agent`. The script then waits up to two
     minutes for the receipt and prints its final state: `done <version>`,
     `rolled_back` with the error, `failed` with the error, or still
-    pending with `blocked_by`. It exits 0 only on `done` or pending.
+    pending with `blocked_by`. The installer exits 0 on `done` and 3
+    when the agent still needs a restart.
   - **Exit status.** Whenever the agent step ends in `failed`,
     `rolled_back` or a refused package, the script exits non-zero, even
     though the GPUI bundle installed. Its last line says the GPUI install
@@ -608,9 +609,9 @@ through the agent.
 - **The mini and other remote hosts** keep their own supervisor and deploy
   recipe. GPUI shows "Update the agent on <host>" from `Hosts.Watch` and
   offers no remote action.
-- **Release rule: one Mac first.** Run `scripts/test-agent-update-launchd.sh`
-  on macOS before rollout. A release goes to the first Mac (the
-  laptop), and the second Mac (the mini) installs it only after the first
+- **Release rule: one Mac first.** Run `scripts/check-stage8-release.sh`
+  on macOS with a disposable pre-Stage 8 agent binary. The laptop installs
+  first, and the second Mac installs it only after the first
   Mac's installer printed `done <version>` for the same package hash, or
   its Settings panel shows `last_update` done. A failed or rolled-back
   first update stops the release there. The rule is written into the
@@ -1177,6 +1178,7 @@ versions.
   `~/.local/bin` fallback of `attach_binary`, `S/local_agent.rs:272-287`,
   is removed from this path), and the Preview panel says "Preview agent
   started by GitTerm Preview (this Mac has no up-to-date GitTerm agent)".
+  P2 starts when Tasks is opened. Launch and quit leave the helper stopped.
   The app-run task agent keeps the existing app-side seed and scratch
   setup until Stage 9.
   This is an app-run path chosen by agent capability, not a fallback for a
@@ -1711,9 +1713,9 @@ source and dependency test:
   spawns, binds, listens and unlisted file effects. The stderr redirect has
   its own subprocess test because the audit uses stderr for its trace.
 **7. Agent-down behaviour and release proof.**
-- An isolated GPUI launch and quit with no agent creates no file except
-  `gpui.stderr.log` and the Safe Mode launch marker (removed at quit), no
-  listener and no child process.
+- The isolated Preview launch and quit audit observes the Safe Mode marker's
+  creation and removal plus the guarded client leases. The stderr redirect
+  has its own subprocess test. The startup path starts no listener or child.
 - With the agent stopped, booted out, crash-looping, with a bad token and
   with an old fixture binary: each §3.2 state appears, stale views stay
   readable, and every disabled action names its reason.
@@ -1732,6 +1734,21 @@ source and dependency test:
 - Mixed versions (§3.5), including an old remote Mac reading through the
   legacy shapes.
 - The §4.4 budgets and build, test, lint and format with real exit codes.
+
+The scratch launchd health check exercises the stopped, unloaded and
+crash-looping jobs, a bad credential and an older-capability endpoint.
+Its observer reconnects after each replacement. The strict retained Viewer
+check still fails. Browser dispatch is active during the outage and the
+visible file stays stale after the owner returns. Release verification
+requires this check to pass.
+
+The update rehearsal verifies self-check refusal, startup rollback and
+restoration of an older binary with its original plist. Test automatic
+restoration and explicit rollback before done in separate runs. The
+closed-desktop rehearsal exercises the when-idle driver through activation
+with a startup-failure candidate and checks restoration. Successful
+candidate commitment on the default installation is a separate owner
+rollout check. Run the full release gate before that rollout.
 
 ## 6. Behaviour changes versus v6
 
@@ -1923,6 +1940,9 @@ source and dependency test:
 21. **A missing network address no longer blocks local startup.** The agent
     serves this Mac while it waits to bind the configured remote address.
     The app's startup windows retry when the agent is unavailable.
+22. **An imported tab can fall back to the first tab.** This can happen when
+    there is no saved active index and the folder is spelled only through
+    a link the catalog does not list.
 
 ## 7. Decisions
 

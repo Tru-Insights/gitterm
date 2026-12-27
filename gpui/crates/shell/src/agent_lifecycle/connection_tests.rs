@@ -20,6 +20,9 @@ use tonic::{
 
 use super::*;
 
+#[path = "outage_tests.rs"]
+mod outage;
+
 const TOKEN: &str = "lifecycle-fixture-token";
 
 #[derive(Clone)]
@@ -141,13 +144,22 @@ struct Fixture {
 
 impl Fixture {
     async fn start(root: &Path, handshake: Handshake, lifecycle: Option<Lifecycle>) -> Self {
+        Self::start_with_credential(root, handshake, lifecycle, TOKEN).await
+    }
+
+    async fn start_with_credential(
+        root: &Path,
+        handshake: Handshake,
+        lifecycle: Option<Lifecycle>,
+        credential: &str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         fs::write(
             root.join(local_owner::ADDRESS_FILE),
             listener.local_addr().unwrap().to_string(),
         )
         .unwrap();
-        fs::write(root.join("token"), TOKEN).unwrap();
+        fs::write(root.join("token"), credential).unwrap();
         let (send, socket) = oneshot::channel();
         let task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
@@ -155,12 +167,12 @@ impl Fixture {
             let tcp = tokio::net::TcpStream::from_std(duplicate.try_clone().unwrap()).unwrap();
             send.send(duplicate).unwrap();
             let identity = local_owner::ServerIdentity::generate().unwrap();
-            let tls = local_owner::accept(tcp, &identity, TOKEN)
-                .await
-                .unwrap()
-                .admit("fixture")
-                .await
-                .unwrap();
+            let Ok(session) = local_owner::accept(tcp, &identity, TOKEN).await else {
+                return;
+            };
+            let Ok(tls) = session.admit("fixture").await else {
+                return;
+            };
             let incoming =
                 tokio_stream::once(Ok::<_, std::io::Error>(tls)).chain(tokio_stream::pending());
             Server::builder()
@@ -183,10 +195,12 @@ impl Fixture {
 }
 
 async fn row(rx: &mut watch::Receiver<Row>, check: impl Fn(&Row) -> bool) {
-    let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(check))
+    if !tokio::time::timeout(Duration::from_secs(5), rx.wait_for(check))
         .await
-        .unwrap()
-        .unwrap();
+        .is_ok_and(|result| result.is_ok())
+    {
+        panic!("health did not reach the expected row: {:?}", *rx.borrow());
+    }
 }
 
 #[tokio::test]

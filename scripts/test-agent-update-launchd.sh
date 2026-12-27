@@ -4,6 +4,10 @@ set -eu
 
 cd -- "$(dirname -- "$0")/.."
 [ "$(uname -s)" = Darwin ] || { echo "The agent update fixture requires macOS launchd." >&2; exit 1; }
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --stage8 ] && [ "$1" != --closed-desktop ]; }; then
+    echo "Usage: $0 [--stage8 | --closed-desktop]" >&2
+    exit 2
+fi
 
 GITTERM_SLICE4_SCRATCH_PREFIX="org.example.gitterm-slice4.$(/usr/bin/uuidgen)."
 export GITTERM_SLICE4_SCRATCH_PREFIX
@@ -36,7 +40,41 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test --lib -j 3 \
-    agentd::update::guard::tests::scratch_launchd_recovers_without_manual_kick -- \
-    --ignored --exact --nocapture
+if [ "$#" -eq 1 ]; then
+    for binary in "${GITTERM_STAGE8_LEGACY_AGENT:-}" "${GITTERM_STAGE8_RELEASE_AGENT:-}"; do
+        case "$binary" in
+            /*) [ -x "$binary" ] && continue ;;
+        esac
+        echo "Set GITTERM_STAGE8_LEGACY_AGENT and GITTERM_STAGE8_RELEASE_AGENT to the absolute fixture binaries." >&2
+        exit 2
+    done
+fi
+
+rehearse() {
+    local output status=0
+    output=$(mktemp) || return 1
+    RUST_TEST_THREADS=4 nice -n 10 scripts/cargo.sh test --locked --lib -j "${CARGO_BUILD_JOBS:-3}" \
+        "$1" -- --ignored --exact --nocapture > "$output" 2>&1 || status=$?
+    cat "$output"
+    if [ "$status" -eq 0 ] &&
+        ! awk '/^test result: ok\. 1 passed/ {ran=1} END {exit !ran}' "$output"; then
+        echo "The requested launchd rehearsal did not run: $1" >&2
+        status=77
+    fi
+    rm -f "$output"
+    return "$status"
+}
+
+if [ "${1:-}" != --closed-desktop ]; then
+    rehearse agentd::update::guard::tests::scratch_launchd_recovers_without_manual_kick
+fi
+
+if [ "${1:-}" = --stage8 ]; then
+    rehearse agentd::update::guard::tests::release::release_rehearsal_with_real_binaries
+fi
+if [ "${1:-}" = --closed-desktop ]; then
+    rehearse agentd::update::guard::tests::release::waiting_update_activates_after_work_ends_without_a_desktop
+fi
