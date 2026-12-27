@@ -6,13 +6,14 @@ rust-version = "1.99"
 publish = false
 
 [features]
-stt = ["gitterm-core/stt-capture", "gitterm-core/stt-inference"]
+stt = ["gitterm-core/stt-capture", "dep:futures-util"]
 excalidraw = ["gitterm-core/excalidraw"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gitterm-core = { path = "../../../crates/gitterm-core", features = ["runtime", "codex-trust"] }
 gitterm-browser = { path = "../../../crates/gitterm-browser" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "io-util", "process"] }
+futures-util = { version = "0.3", optional = true }
 tokio-stream = { version = "0.1", default-features = false }
 gitterm-terminal = { path = "../terminal" }
 gitterm-gpui-review = { path = "../review" }

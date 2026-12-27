@@ -911,7 +911,7 @@ fn stage4_trace_child() {
     phase("ordinary use");
     window
         .update(&mut cx, |root, window, cx| {
-            let shell = root.view().clone().downcast::<Shell>().ok().unwrap();
+            let shell = crate::dictation::shell_from_root(root.view(), cx);
             shell.update(cx, |shell, cx| {
                 shell.toggle_view_theme(window, cx);
                 let workspace = shell.workspaces.first_mut().expect("mounted workspace");
@@ -1113,8 +1113,8 @@ fn audit_hosts_rebind(roots: &Roots, vault: &MemoryVault) {
     );
 
     let shell = window
-        .update(&mut cx, |root, _, _| {
-            root.view().clone().downcast::<Shell>().ok().unwrap()
+        .update(&mut cx, |root, _, cx| {
+            crate::dictation::shell_from_root(root.view(), cx)
         })
         .unwrap();
     cx.update(|cx| {
@@ -1168,7 +1168,7 @@ fn repo_audit(
     phase("ordinary use");
     let (shell, owner, first) = window
         .update(&mut cx, |root, _, cx| {
-            let shell = root.view().clone().downcast::<Shell>().ok().unwrap();
+            let shell = crate::dictation::shell_from_root(root.view(), cx);
             let owner = shell.read(cx).owner.clone();
             let first = owner.read(cx).model.active().unwrap();
             (shell, owner, first)
@@ -2061,8 +2061,8 @@ fn stage7_down(
         .unwrap();
     let (mut cx, window) = mount(roots, startup);
     let shell = window
-        .update(&mut cx, |root, _, _| {
-            root.view().clone().downcast::<Shell>().unwrap()
+        .update(&mut cx, |root, _, cx| {
+            crate::dictation::shell_from_root(root.view(), cx)
         })
         .unwrap();
     cx.update(|cx| {

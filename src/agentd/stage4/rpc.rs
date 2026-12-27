@@ -646,7 +646,7 @@ impl pb::host_settings_server::HostSettings for HostSettingsRpc {
         let first = store.snapshot();
         let (send, receive) = tokio::sync::mpsc::channel(WATCH_BUFFER);
         tokio::spawn(async move {
-            let mut seen = first.revision;
+            let mut snapshot_revision = first.revision;
             let event = pb::HostSettingsEvent {
                 revision: first.revision,
                 event: Some(pb::host_settings_event::Event::Snapshot(snapshot_message(
@@ -659,14 +659,13 @@ impl pb::host_settings_server::HostSettings for HostSettingsRpc {
             loop {
                 let event = match events.recv().await {
                     Ok(group) => {
-                        let revision = store.snapshot().revision;
-                        if revision <= seen || !filter(&group.name) {
-                            seen = seen.max(revision);
+                        // Groups from one patch share a revision. Only a
+                        // snapshot supersedes all groups at that revision.
+                        if group.revision <= snapshot_revision || !filter(&group.name) {
                             continue;
                         }
-                        seen = revision;
                         pb::HostSettingsEvent {
-                            revision,
+                            revision: group.revision,
                             event: Some(pb::host_settings_event::Event::Delta(group_message(
                                 &group,
                             ))),
@@ -674,7 +673,7 @@ impl pb::host_settings_server::HostSettings for HostSettingsRpc {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snapshot = store.snapshot();
-                        seen = snapshot.revision;
+                        snapshot_revision = snapshot.revision;
                         pb::HostSettingsEvent {
                             revision: snapshot.revision,
                             event: Some(pb::host_settings_event::Event::Reset(snapshot_message(

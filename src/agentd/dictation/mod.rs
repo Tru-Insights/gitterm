@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)] // Tonic's RPC signatures use Status by value.
 
 mod capture;
+mod install;
 mod model;
 
 use std::{
@@ -25,8 +26,9 @@ use super::{
     lifecycle::Activity,
     local_owner_server::LocalOwnerConnection,
     protocol::v6::{
-        dictation_server::Dictation, DictationClientMessage, DictationFailureCode, DictationModel,
-        DictationServerMessage, DictationState, DictationStatus, DictationStatusRequest,
+        dictation_server::Dictation, CancelInstallRequest, CancelInstallResponse,
+        DictationClientMessage, DictationFailureCode, DictationModel, DictationServerMessage,
+        DictationState, DictationStatus, DictationStatusRequest, InstallModelRequest,
     },
     stage4::host_settings::HostSettingsStore,
     workspace_catalog::{Activation, CatalogWriter},
@@ -103,18 +105,21 @@ impl Dictation for Rpc {
     ) -> Result<Response<Self::WatchStatusStream>, Status> {
         let service = self.service(&request)?;
         let (snapshot, updates) = service.watch();
-        let updates = stream::unfold(updates, |mut updates| async {
-            match updates.recv().await {
-                Ok(status) => Some((Ok(status), updates)),
-                Err(broadcast::error::RecvError::Closed) => None,
-                Err(broadcast::error::RecvError::Lagged(_)) => Some((
-                    Err(Status::resource_exhausted(
-                        "Dictation status watch fell behind; reconnect",
-                    )),
-                    updates,
-                )),
-            }
-        });
+        let updates = stream::unfold(
+            (updates, Arc::downgrade(service)),
+            |(mut updates, service)| async {
+                let status = match updates.recv().await {
+                    Ok(status) => status,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let (snapshot, subscribe) = service.upgrade()?.watch();
+                        updates = subscribe;
+                        snapshot
+                    }
+                };
+                Some((Ok(status), (updates, service)))
+            },
+        );
         Ok(Response::new(Box::pin(
             stream::once(async { Ok(snapshot) }).chain(updates),
         )))
@@ -129,6 +134,25 @@ impl Dictation for Rpc {
             service,
             request.into_inner(),
         ))))
+    }
+
+    async fn install_model(
+        &self,
+        request: Request<InstallModelRequest>,
+    ) -> Result<Response<DictationModel>, Status> {
+        let service = self.service(&request)?;
+        Ok(Response::new(
+            service.install(request.into_inner().request_id).await?,
+        ))
+    }
+
+    async fn cancel_install(
+        &self,
+        request: Request<CancelInstallRequest>,
+    ) -> Result<Response<CancelInstallResponse>, Status> {
+        let service = self.service(&request)?;
+        service.cancel_install(&request.into_inner().request_id)?;
+        Ok(Response::new(CancelInstallResponse {}))
     }
 }
 
@@ -148,7 +172,9 @@ struct Inner {
     model: ModelState,
     active: bool,
     checking_model: bool,
-    refresh_after_capture: bool,
+    install: Option<install::Install>,
+    install_error: String,
+    refresh_after_work: bool,
 }
 
 enum ModelState {
@@ -174,19 +200,42 @@ impl Inner {
         };
         let (state, detail) = if self.active {
             (DictationState::Active, "Dictation is active")
+        } else if self.install.is_some() {
+            (DictationState::Preparing, "Installing the speech model")
         } else if !self.enabled {
             (DictationState::Disabled, "Dictation is off")
         } else {
             (state, detail)
         };
+        let install = self.install.as_ref().map(|install| &install.progress);
+        let install_bytes = if matches!(
+            state,
+            DictationState::ModelMissing | DictationState::ModelIncompatible
+        ) && !self.checking_model
+        {
+            stt::SPEECH_MODEL.bytes
+        } else {
+            0
+        };
+        let install_error = if install_bytes != 0 {
+            &self.install_error
+        } else {
+            ""
+        };
         if self.status.state() != state
             || self.status.detail != detail
             || self.status.model != model
+            || self.status.install.as_ref() != install
+            || self.status.install_bytes != install_bytes
+            || self.status.install_error != install_error
         {
             self.status.revision += 1;
             self.status.state = state.into();
             self.status.detail = detail.into();
             self.status.model = model;
+            self.status.install = install.cloned();
+            self.status.install_bytes = install_bytes;
+            self.status.install_error = install_error.into();
             let _ = updates.send(self.status.clone());
         }
     }
@@ -213,7 +262,9 @@ impl Service {
             model: ModelState::Preparing,
             active: false,
             checking_model: false,
-            refresh_after_capture: false,
+            install: None,
+            install_error: String::new(),
+            refresh_after_work: false,
         };
         inner.update(&changes);
         Arc::new(Self {
@@ -242,12 +293,13 @@ impl Service {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.enabled = enabled;
-            inner.update(&self.changes);
-            if inner.active {
-                inner.refresh_after_capture = true;
+            if inner.active || inner.install.is_some() {
+                inner.refresh_after_work = true;
+                inner.update(&self.changes);
                 return;
             }
             inner.checking_model = true;
+            inner.update(&self.changes);
         }
         let service = self.clone();
         let catalog = catalog.clone();

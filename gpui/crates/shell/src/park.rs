@@ -445,9 +445,11 @@ impl Shell {
                             self.owner.update(cx, |owner, _| {
                                 owner.chats.remove(&target.session_uid);
                             });
-                            pane.update(cx, |pane, _| {
-                                pane.content =
-                                    crate::pane::PaneContent::IcedSession("Stopped chat".into());
+                            pane.update(cx, |pane, cx| {
+                                pane.replace_dictation_destination(
+                                    crate::pane::PaneContent::IcedSession("Stopped chat".into()),
+                                    cx,
+                                );
                             });
                         }
                         if let Some(target) = pane.read(cx).session.clone() {

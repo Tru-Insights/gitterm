@@ -150,6 +150,28 @@ fn receipt_prevents_second_import() {
 }
 
 #[test]
+fn undeletable_leftover_download_keeps_verified_model_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let (desktop, source) = historical();
+    fixture(&source, 0x67676d6c);
+    let engine = Fake::default();
+    let activation = activation(desktop.path());
+    let model = prepare(root.path(), Some(&activation), &engine, || {})
+        .unwrap()
+        .unwrap();
+    let leftover = root.path().join("models").join(DOWNLOAD_STAGE);
+    fs::create_dir(&leftover).unwrap();
+
+    let prepared = prepare(root.path(), Some(&activation), &engine, || {
+        panic!("the verified model should already be ready")
+    })
+    .unwrap();
+    assert_eq!(prepared, Some(model));
+    assert!(leftover.is_dir());
+    assert_eq!(engine.verified.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn deleted_agent_model_is_missing_not_reimported() {
     let root = tempfile::tempdir().unwrap();
     let (desktop, source) = historical();
@@ -195,6 +217,78 @@ fn placed_model_adopted_once() {
     assert_eq!(engine.verified.load(Ordering::SeqCst), 1);
     let receipt: Receipt = read_record(&dir.join(RECEIPT)).unwrap().unwrap();
     assert_eq!(receipt.origin, Origin::Placed);
+}
+
+#[test]
+fn ready_model_removes_only_unjournaled_download_stage() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("models");
+    private_directory(&dir).unwrap();
+    let destination = dir.join(FILE_NAME);
+    fixture(&destination, 0x67676d6c);
+    let engine = Fake::default();
+    let staged = dir.join(DOWNLOAD_STAGE);
+    fs::write(&staged, b"abandoned download").unwrap();
+    let ready = prepare(root.path(), None, &engine, || {}).unwrap().unwrap();
+    assert!(!staged.exists());
+
+    for origin in [Origin::Transfer, Origin::Install] {
+        fs::write(&staged, b"partial download").unwrap();
+        new_pending(&dir.join(PENDING), destination.clone(), origin).unwrap();
+        let model = prepare(root.path(), None, &engine, || panic!("already ready")).unwrap();
+        assert_eq!(model.as_ref(), Some(&ready));
+        assert_eq!(staged.exists(), origin == Origin::Install);
+    }
+}
+
+#[test]
+fn downloaded_model_recovers_before_and_after_rename() {
+    let pin = gitterm_core::dictation::SpeechModel {
+        bytes: MIN_SIZE,
+        sha256: "a6c21cbd30c1bd4c4d9d759a442652881ca08d883e0c0f73761dfe472b49b323",
+        ..gitterm_core::dictation::SPEECH_MODEL
+    };
+    for renamed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("models");
+        private_directory(&dir).unwrap();
+        let staged = dir.join(DOWNLOAD_STAGE);
+        let file = open_staging(&staged).unwrap();
+        fixture(&staged, 0x67676d6c);
+        let metadata = file.metadata().unwrap();
+        let model = publish_download(&dir, &metadata, None, &pin).unwrap();
+
+        // Recreate the durable journal and rewind publication to the chosen crash boundary.
+        let receipt = dir.join(RECEIPT);
+        let pending = dir.join(PENDING);
+        write_record(
+            &pending,
+            &Pending {
+                id: Uuid::new_v4(),
+                origin: Origin::Install,
+                source: PathBuf::from(pin.url),
+                verified: read_record(&receipt).unwrap(),
+            },
+        )
+        .unwrap();
+        fs::remove_file(&receipt).unwrap();
+        if !renamed {
+            fs::rename(dir.join(FILE_NAME), &staged).unwrap();
+        }
+
+        let engine = Fake::default();
+        assert_eq!(
+            prepare(root.path(), None, &engine, || {}).unwrap(),
+            Some(model)
+        );
+        let installed = open_verified(root.path()).unwrap();
+        assert_eq!(installed.metadata().unwrap().ino(), metadata.ino());
+        assert_eq!(engine.verified.load(Ordering::SeqCst), 0);
+        assert!(!pending.exists());
+        assert!(!staged.exists());
+        let receipt: Receipt = read_record(&receipt).unwrap().unwrap();
+        assert_eq!(receipt.origin, Origin::Install);
+    }
 }
 
 #[test]

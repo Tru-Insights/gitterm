@@ -50,8 +50,8 @@ pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
         let [window] = cx.windows().try_into().expect("one Preview window");
         let window = window.downcast::<Root>().expect("Preview shell mounted");
         window
-            .update(cx, |root, _, _| {
-                root.view().clone().downcast::<Shell>().unwrap()
+            .update(cx, |root, _, cx| {
+                crate::dictation::shell_from_root(root.view(), cx)
             })
             .unwrap()
     });
@@ -216,7 +216,7 @@ pub(super) fn exercise(roots: &Roots, vault: &MemoryVault, root: &Path) {
     let relative = Path::new("guide.txt");
     let shell = window
         .update(&mut cx, |root, window, cx| {
-            let shell = root.view().clone().downcast::<Shell>().ok().unwrap();
+            let shell = crate::dictation::shell_from_root(root.view(), cx);
             shell.update(cx, |shell, cx| {
                 let workspace = shell.active_workspace(cx).expect("fixture workspace");
                 shell.open_file_viewer(

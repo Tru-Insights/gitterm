@@ -1222,9 +1222,10 @@ async fn local_owner_listener_refuses_a_wrong_token_and_plain_grpc() {
 
 #[cfg(all(target_os = "macos", feature = "stt"))]
 #[tokio::test]
-async fn dictation_admits_only_local_owner() {
+async fn dictation_admits_only_local_owner_and_install_requires_local_owner() {
     use crate::agentd::protocol::v6::{
-        dictation_client::DictationClient, DictationState, DictationStatusRequest,
+        dictation_client::DictationClient, CancelInstallRequest, DictationState,
+        DictationStatusRequest, InstallModelRequest,
     };
     use gitterm_core::remote::phone::phones::{PhoneRegistry, PhoneScope};
 
@@ -1264,6 +1265,19 @@ async fn dictation_admits_only_local_owner() {
         tonic::Code::FailedPrecondition,
     );
 
+    // The owner reaches validation before any fetch. The negative cases
+    // below are denied before validation and never reach the download code.
+    let mut install = Request::new(InstallModelRequest {
+        request_id: "invalid".into(),
+    });
+    install
+        .metadata_mut()
+        .insert("gitterm-dictation", "v1".parse().unwrap());
+    assert_eq!(
+        client.install_model(install).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+
     let handshake = GitTermAgentClient::new(owner.clone())
         .handshake(handshake_request())
         .await
@@ -1301,11 +1315,47 @@ async fn dictation_admits_only_local_owner() {
             );
         }
         assert_eq!(
-            DictationClient::new(channel)
+            DictationClient::new(channel.clone())
                 .status(request)
                 .await
                 .unwrap_err()
                 .code(),
+            tonic::Code::PermissionDenied
+        );
+        let mut install = with_bearer(
+            InstallModelRequest {
+                request_id: "invalid".into(),
+            },
+            token,
+        );
+        let mut cancel = with_bearer(
+            CancelInstallRequest {
+                request_id: "invalid".into(),
+            },
+            token,
+        );
+        install
+            .metadata_mut()
+            .insert("gitterm-dictation", "v1".parse().unwrap());
+        cancel
+            .metadata_mut()
+            .insert("gitterm-dictation", "v1".parse().unwrap());
+        if relay {
+            let relay = gitterm_core::remote::metadata::CONNECTION;
+            install
+                .metadata_mut()
+                .insert(relay, "remote-fixture".parse().unwrap());
+            cancel
+                .metadata_mut()
+                .insert(relay, "remote-fixture".parse().unwrap());
+        }
+        let mut client = DictationClient::new(channel);
+        assert_eq!(
+            client.install_model(install).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client.cancel_install(cancel).await.unwrap_err().code(),
             tonic::Code::PermissionDenied
         );
     }

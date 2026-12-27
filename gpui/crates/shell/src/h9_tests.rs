@@ -475,6 +475,33 @@ fn open_sheet(shell: &Entity<Shell>, sheet: Sheet, cx: &mut VisualTestContext) {
     draw(cx);
 }
 
+#[cfg(feature = "stt")]
+#[gpui::test]
+fn every_shell_sheet_covers_the_dictation_target(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (_root, shell, cx) = h7_tests::fixture(cx);
+
+    for sheet in Sheet::ALL {
+        open_sheet(&shell, sheet, cx);
+        cx.update(|window, cx| {
+            assert_eq!(shell.read(cx).open_sheet(), Some(sheet));
+            let content = shell.read(cx).content.clone();
+            // A sheet must cover dictation even before the content cover is synced.
+            let picker = content.update(cx, |content, _| std::mem::take(&mut content.picker));
+            assert!(
+                Shell::dictation_target_covered(&shell, false, window, cx),
+                "{sheet:?}"
+            );
+            content.update(cx, |content, _| content.picker = picker);
+        });
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        cx.update(|window, cx| {
+            assert!(!Shell::dictation_target_covered(&shell, false, window, cx));
+        });
+    }
+}
+
 fn open(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<Modal> {
     cx.update(|window, cx| shell.update(cx, |s, cx| s.shell_modal(window, cx)))
 }

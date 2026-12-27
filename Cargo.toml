@@ -44,7 +44,7 @@ portable-pty = "0.8"
 # Same emulator as both terminal frontends; workers have no window.
 alacritty_terminal = "=0.25.1"
 prost = "0.13"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "process", "io-util", "macros", "net", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "process", "fs", "io-util", "macros", "net", "time", "signal"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = "0.7"
 chrono = "0.4"
@@ -65,6 +65,11 @@ rmcp = { version = "2.2", features = ["server", "transport-streamable-http-serve
 notify = { version = "=8.2.2", default-features = false, features = ["macos_fsevent"] }
 # Use the same HTTP connector and Tokio adapter as tonic for relay health events.
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+# TLS for the agent's pinned speech-model download.
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"], optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper1 = { package = "hyper", version = "1", optional = true }
 objc2 = "0.5"
 # The agent installation's Keychain binding (src/agentd/device_identity.rs).
 # Already in the tree through gitterm-mobile, so it adds no crates.
@@ -75,7 +80,7 @@ tempfile = "3"
 [features]
 find-test-fixture = []
 default = ["stt"]
-stt = ["gitterm-core/stt-inference"]
+stt = ["gitterm-core/stt-inference", "dep:hyper-rustls", "dep:http", "dep:http-body-util", "dep:hyper1"]
 excalidraw = ["gitterm-core/excalidraw"]
 
 [dev-dependencies]

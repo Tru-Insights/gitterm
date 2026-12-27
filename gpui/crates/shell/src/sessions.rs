@@ -1631,14 +1631,20 @@ impl crate::Shell {
                         // Imported history has no live target and is never registered
                         // as a preview-owned runtime or persisted as a preview chat.
                         pane.update(cx, |p, cx| {
-                            p.content = crate::pane::PaneContent::PreviewChat(view);
+                            p.replace_dictation_destination(
+                                crate::pane::PaneContent::PreviewChat(view),
+                                cx,
+                            );
                             cx.notify();
                         });
                     }
                     Err(error) => pane.update(cx, |p, cx| {
-                        p.content = crate::pane::PaneContent::IcedSession(format!(
-                            "{history_id}\nhistory unavailable in preview\n{error}"
-                        ));
+                        p.replace_dictation_destination(
+                            crate::pane::PaneContent::IcedSession(format!(
+                                "{history_id}\nhistory unavailable in preview\n{error}"
+                            )),
+                            cx,
+                        );
                         cx.notify();
                     }),
                 }
@@ -2075,7 +2081,7 @@ impl crate::Shell {
         let pane_id = crate::session_pane_id(id);
         if let Some(pane) = self.workspace(workspace).panes.get(&pane_id) {
             pane.update(cx, |pane, cx| {
-                pane.content = crate::pane::PaneContent::PreviewChat(view);
+                pane.replace_dictation_destination(crate::pane::PaneContent::PreviewChat(view), cx);
                 pane.session = Some(target.clone());
                 cx.notify();
             });
@@ -2911,9 +2917,12 @@ impl crate::Shell {
                             pane.chat_session_id = tab.chat_session_id.clone();
                             pane.terminal_cwd = Some(tab.dir.clone().into());
                             pane.exited = true;
-                            pane.content = crate::pane::PaneContent::Error(format!(
-                                "Restore terminal: {error}"
-                            ));
+                            pane.replace_dictation_destination(
+                                crate::pane::PaneContent::Error(format!(
+                                    "Restore terminal: {error}"
+                                )),
+                                cx,
+                            );
                             cx.notify();
                         }),
                     }
@@ -4205,7 +4214,10 @@ mod tests {
             let state = shell.read(cx).active(cx);
             let pane = state.panes[&crate::session_pane_id(state.active_session.unwrap())].clone();
             pane.update(cx, |pane, cx| {
-                pane.content = crate::pane::PaneContent::PreviewChat(preview);
+                pane.replace_dictation_destination(
+                    crate::pane::PaneContent::PreviewChat(preview),
+                    cx,
+                );
                 cx.notify();
             });
         });
@@ -4295,7 +4307,10 @@ mod tests {
             let state = shell.read(cx).active(cx);
             let pane = state.panes[&crate::session_pane_id(state.active_session.unwrap())].clone();
             pane.update(cx, |pane, cx| {
-                pane.content = crate::pane::PaneContent::PreviewChat(preview);
+                pane.replace_dictation_destination(
+                    crate::pane::PaneContent::PreviewChat(preview),
+                    cx,
+                );
                 cx.notify();
             });
         });

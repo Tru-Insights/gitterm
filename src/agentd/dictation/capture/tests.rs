@@ -131,7 +131,7 @@ async fn second_start_gets_already_active() {
 }
 
 #[test]
-fn limits_refuse_oversize_frame_unaligned_bytes_seq_gap_too_long_and_faster_than_realtime() {
+fn limits_refuse_oversize_frame_unaligned_bytes_seq_gap_too_long() {
     let mut audio = Vec::new();
     for (seq, bytes) in [
         (0, vec![0; MAX_FRAME_BYTES + 4]),
@@ -141,14 +141,9 @@ fn limits_refuse_oversize_frame_unaligned_bytes_seq_gap_too_long_and_faster_than
         (0, f32::NAN.to_le_bytes().to_vec()),
     ] {
         assert_eq!(
-            append(
-                &mut audio,
-                DictationAudio { seq, data: bytes },
-                0,
-                RATE_ALLOWANCE
-            )
-            .unwrap_err()
-            .0,
+            append(&mut audio, DictationAudio { seq, data: bytes }, 0)
+                .unwrap_err()
+                .0,
             Code::InvalidAudio
         );
         assert!(audio.is_empty());
@@ -157,21 +152,34 @@ fn limits_refuse_oversize_frame_unaligned_bytes_seq_gap_too_long_and_faster_than
         seq: 4,
         data: vec![0; 4],
     };
-    audio.resize(SAMPLE_RATE as usize * 2, 0.0);
-    assert_eq!(
-        append(&mut audio, frame.clone(), 4, Duration::ZERO)
-            .unwrap_err()
-            .0,
-        Code::InvalidAudio
-    );
     audio.resize(MAX_SAMPLES, 0.0);
     assert_eq!(received_ms(audio.len()), MAX_DURATION_MS);
-    assert_eq!(
-        append(&mut audio, frame, 4, Duration::from_secs(300))
-            .unwrap_err()
-            .0,
-        Code::TooLong
-    );
+    assert_eq!(append(&mut audio, frame, 4,).unwrap_err().0, Code::TooLong);
+}
+
+#[test]
+fn ten_minutes_grows_on_demand_and_keeps_frame_sizes_bounded() {
+    use prost::Message as _;
+
+    let mut audio = Vec::new();
+    let frame = |seq| DictationAudio {
+        seq,
+        data: vec![0; MAX_FRAME_BYTES],
+    };
+    let last_frame = DictationClientMessage {
+        event: Some(Client::Audio(frame(1199))),
+    };
+    assert_eq!(last_frame.encoded_len(), 32_011);
+    assert!(last_frame.encoded_len() < MESSAGE_LIMIT);
+
+    for seq in 0..1200 {
+        append(&mut audio, frame(seq), seq).unwrap();
+        if seq == 0 {
+            assert_eq!(audio.capacity(), SAMPLE_RATE as usize);
+        }
+    }
+    assert_eq!(received_ms(audio.len()), 600_000);
+    assert_eq!(audio.capacity() * size_of::<f32>(), 38_400_000);
 }
 
 #[tokio::test(start_paused = true)]
@@ -280,16 +288,45 @@ async fn dropped_stream_frees_buffer() {
 #[tokio::test]
 async fn idle_update_waits_and_update_now_ends_capture() {
     let root = tempfile::tempdir().unwrap();
-    let service = service(root.path(), Arc::new(Fake::default()));
-    let (_input, mut reply) = accepted(&service).await;
-    let activity = service.activity.current();
-    assert_eq!(activity.dictations, 1);
-    assert_eq!(driver::blocked(&activity), ["dictation"]);
-    assert!(!driver::can_drain(UpdatePolicy::WhenIdle, &activity, 0));
-    assert!(!service.activity.close_for_update(false));
+    let engine = Arc::new(Fake {
+        hold: true,
+        ..Fake::default()
+    });
+    let service = service(root.path(), engine.clone());
+    let (input, mut reply) = accepted(&service).await;
+    send(&input, Client::Started(DictationStarted {})).await;
+    send(&input, frame(0, SAMPLE_RATE as usize / 2)).await;
+    send(&input, frame(1, SAMPLE_RATE as usize / 2)).await;
+    let assert_waiting = || {
+        let activity = service.activity.current();
+        assert_eq!(activity.dictations, 1);
+        assert_eq!(driver::blocked(&activity), ["dictation"]);
+        assert!(!driver::can_drain(UpdatePolicy::WhenIdle, &activity, 0));
+        assert!(!service.activity.close_for_update(false));
+    };
+    assert!(matches!(next(&mut reply).await, Server::Progress(progress)
+        if progress.phase() == DictationPhase::Receiving));
+    assert_waiting();
+
+    send(
+        &input,
+        Client::Finish(DictationFinish {
+            samples: u64::from(SAMPLE_RATE),
+        }),
+    )
+    .await;
+    assert!(matches!(next(&mut reply).await, Server::Progress(progress)
+        if progress.phase() == DictationPhase::Transcribing));
+    wait_until(|| engine.jobs.load(Ordering::SeqCst) == 1).await;
+    assert_waiting();
     assert!(service.activity.close_for_update(true));
     assert_eq!(failure_code(&mut reply).await, Code::Update);
-    assert_eq!(service.activity.current().dictations, 0);
+    wait_until(|| service.activity.current().dictations == 0).await;
+    assert!(driver::can_drain(
+        UpdatePolicy::WhenIdle,
+        &service.activity.current(),
+        0
+    ));
 }
 
 #[tokio::test]
@@ -487,7 +524,7 @@ async fn transcript_matches_in_process() {
         .path()
         .join("models")
         .join(super::super::model::FILE_NAME);
-    for seconds in [3, 10, 30, 60, 300] {
+    for seconds in [3, 10, 30, 60, MAX_DURATION_MS as usize / 1000] {
         let audio = audio_for_seconds(&pcm, seconds);
         let baseline =
             gitterm_core::dictation::transcribe(audio.clone(), SAMPLE_RATE, &path).unwrap();
@@ -503,22 +540,68 @@ async fn transcript_matches_in_process() {
     }
 }
 
+fn rss_kib() -> u64 {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "measures the ten-minute limit using a scratch model and synthetic speech"]
+async fn ten_minute_agent_memory_and_result_latency() {
+    let (_root, service, pcm) = real_model();
+    let baseline = rss_kib();
+    let (input, mut reply) = accepted(&service).await;
+    send(&input, Client::Started(DictationStarted {})).await;
+    let mut samples = pcm.iter().copied().cycle();
+    for seq in 0..(MAX_SAMPLES / 1600) as u64 {
+        let data = (&mut samples)
+            .take(1600)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        send(&input, Client::Audio(DictationAudio { seq, data })).await;
+    }
+    tokio::task::yield_now().await;
+    let buffered = rss_kib();
+    let start = std::time::Instant::now();
+    send(
+        &input,
+        Client::Finish(DictationFinish {
+            samples: MAX_SAMPLES as u64,
+        }),
+    )
+    .await;
+    drop(input);
+    let result = loop {
+        match reply.next().await.unwrap().unwrap().event.unwrap() {
+            Server::Progress(_) => (),
+            Server::Result(result) => break result,
+            _ => panic!("The ten-minute recording did not return a result"),
+        }
+    };
+    let elapsed = start.elapsed();
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the struct on success.
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+        0
+    );
+    let peak_bytes = unsafe { usage.assume_init() }.ru_maxrss;
+    eprintln!("Ten-minute dictation: baseline {baseline} KiB RSS, buffered {buffered} KiB RSS, peak {peak_bytes} bytes RSS, Finish to Result {elapsed:?}");
+    assert!(!result.text.is_empty());
+    assert!(elapsed < Duration::from_secs(320));
+}
+
 #[tokio::test(start_paused = true)]
 #[ignore = "requires a scratch GITTERM_V6_STT_TEST_MODEL and the mini's Apple voice"]
 async fn rss_returns_after_jobs() {
-    fn rss_kib() -> u64 {
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
-    }
-
     let (_root, service, pcm) = real_model();
     let audio = audio_for_seconds(&pcm, 30);
     // The first job loads the process-wide inference and graphics libraries.

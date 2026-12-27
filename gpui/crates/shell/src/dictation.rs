@@ -1,132 +1,697 @@
-//! Dictation destination ownership and GPUI scheduling only; capture and Whisper live in core.
+//! Local-agent dictation and binding the result to its original destination.
 use super::*;
 
+#[path = "dictation/overlay.rs"]
+mod overlay;
+pub(crate) use overlay::Anchor;
+
+pub(crate) fn mount(shell: Entity<Shell>, cx: &mut App) -> gpui::AnyView {
+    #[cfg(feature = "stt")]
+    return overlay::mount(shell, cx);
+    #[cfg(not(feature = "stt"))]
+    {
+        let _ = cx;
+        shell.into()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn shell_from_root(view: &gpui::AnyView, cx: &App) -> Entity<Shell> {
+    #[cfg(feature = "stt")]
+    if let Some(shell) = overlay::shell(view, cx) {
+        return shell;
+    }
+    let _ = cx;
+    view.clone().downcast::<Shell>().unwrap()
+}
+
 #[cfg(feature = "stt")]
-pub(crate) use enabled::Dictation;
+#[path = "dictation/capture.rs"]
+mod capture;
+#[cfg(feature = "stt")]
+#[path = "dictation/permission.rs"]
+mod permission;
+#[cfg(feature = "stt")]
+#[path = "dictation/rpc.rs"]
+mod rpc;
+
+#[cfg(feature = "stt")]
+use enabled::Update;
+#[cfg(all(test, feature = "stt"))]
+pub(crate) use enabled::tests::idle_probe;
+#[cfg(feature = "stt")]
+pub(crate) use enabled::{Dictation, Link, Notice};
 
 #[cfg(feature = "stt")]
 mod enabled {
     use super::*;
-    use gitterm_core::dictation::{
-        Recorder, Transcriber, recording_diagnostics, should_transcribe,
-    };
     use gitterm_gpui_chat::ChatView;
-    use std::sync::{Arc, Mutex};
+    use gpui::StatefulInteractiveElement as _;
+    use gpui_component::tooltip::Tooltip;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::sync::{mpsc, oneshot, watch};
+    use tonic::transport::Channel;
 
-    type Job = Box<dyn FnOnce() -> Result<String, Failure> + Send>;
+    use permission::{Access, Permission};
 
-    #[derive(Debug, PartialEq, Eq)]
-    pub(super) enum Failure {
-        Capture(String),
-        Model(String),
-        Transcription(String),
+    #[derive(Clone)]
+    pub(crate) enum Link {
+        Unavailable(Notice),
+        Connected(Channel),
     }
-    impl std::fmt::Display for Failure {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                Self::Capture(error) => write!(f, "[STT] Failed to start recording: {error}"),
-                Self::Model(error) => write!(f, "[STT] {error}"),
-                Self::Transcription(error) => write!(f, "[STT] Error: {error}"),
-            }
+
+    impl Default for Link {
+        fn default() -> Self {
+            Self::Unavailable(Notice::AgentStopped)
         }
     }
 
-    /// The seam for synthetic capture/transcription in headless tests.
-    trait Engine {
-        fn start(&mut self) -> Result<(), String>;
-        fn stop(&mut self) -> Option<Job>;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum Notice {
+        Idle,
+        WaitingAccess,
+        AwaitingAccept,
+        OpeningMic(Option<String>),
+        Recording(bool),
+        Transcribing(u32),
+        WaitingAgent,
+        Retry(Box<Notice>),
+        Off,
+        AgentStopped,
+        UpdateAgent,
+        UpdateApp,
+        Authentication,
+        ModelMissing,
+        ModelIncompatible,
+        InstallModel {
+            bytes: u64,
+            failed: bool,
+        },
+        Installing {
+            request_id: String,
+            percent: u8,
+            bytes: u64,
+            finishing: bool,
+        },
+        Busy,
+        Preparing,
+        Updating,
+        Denied,
+        NoSignal(String, bool),
+        AgentTimeout,
+        MicTimeout,
+        MicUnavailable,
+        Stalled,
+        Interrupted,
+        ResultTimeout,
+        TooShort,
+        NothingHeard,
+        Recognition,
+        InvalidAudio,
+        TooLong,
+        TerminalWrite,
     }
-    #[derive(Default)]
-    struct CoreEngine {
-        recorder: Option<Recorder>,
-    }
-    impl Engine for CoreEngine {
-        fn start(&mut self) -> Result<(), String> {
-            self.recorder = Some(Recorder::start(None, Arc::new(Mutex::new(Vec::new())))?);
-            Ok(())
+
+    impl Notice {
+        pub(super) fn is_install(&self) -> bool {
+            matches!(self, Self::InstallModel { .. } | Self::Installing { .. })
         }
-        fn stop(&mut self) -> Option<Job> {
-            // CPAL requires stopping/dropping the stream on its starting thread.
-            let recorder = self.recorder.take()?;
-            let rate = recorder.sample_rate();
-            let samples = recorder.stop();
-            eprintln!("{}", recording_diagnostics(&samples, rate));
-            if !should_transcribe(&samples, rate) {
-                return None;
+
+        fn text(&self) -> (String, String) {
+            let (label, detail) = match self {
+                Self::Idle => ("○", "Dictate (Ctrl-Space)"),
+                Self::WaitingAccess => ("Access…", "Waiting for microphone access"),
+                Self::AwaitingAccept => ("Starting…", "Connecting to the agent"),
+                Self::OpeningMic(Some(device)) => {
+                    return ("Starting…".into(), format!("Opening {device}"));
+                }
+                Self::OpeningMic(None) => ("Starting…", "Opening microphone"),
+                Self::Recording(_) => ("● REC", "Recording · Ctrl-Space to stop"),
+                Self::Transcribing(value) => {
+                    return (format!("{value}%"), "Transcribing dictation".into());
+                }
+                Self::WaitingAgent => ("Agent wait", "Recording kept. Waiting for the agent."),
+                Self::Retry(reason) => {
+                    let (label, _) = reason.text();
+                    let label = label.strip_suffix(" · retry").unwrap_or(&label);
+                    return (
+                        "Retry".into(),
+                        format!("{label}. Recording kept. Click to retry."),
+                    );
+                }
+                Self::Off => ("Dictation off", "Dictation off in host settings"),
+                Self::AgentStopped => ("Agent stopped", "Agent stopped · Start"),
+                Self::UpdateAgent => ("Update agent", "Update the local GitTerm agent to dictate"),
+                Self::UpdateApp => (
+                    "Update GitTerm",
+                    "Update this version of GitTerm to dictate",
+                ),
+                Self::Authentication => (
+                    "Agent access",
+                    "This Mac’s agent could not be authenticated",
+                ),
+                Self::ModelMissing => ("No model", "Speech model missing"),
+                Self::ModelIncompatible => ("Model error", "Speech model incompatible"),
+                Self::InstallModel { bytes, failed } => {
+                    let size = megabytes(*bytes);
+                    return if *failed {
+                        (
+                            "Retry install".into(),
+                            format!(
+                                "Couldn’t install the speech model. Check your internet connection and free disk space, then retry ({size} MB)."
+                            ),
+                        )
+                    } else {
+                        (
+                            format!("Install · {size} MB"),
+                            format!("Install speech model (English, {size} MB)."),
+                        )
+                    };
+                }
+                Self::Installing {
+                    percent,
+                    bytes,
+                    finishing,
+                    ..
+                } => {
+                    if *finishing {
+                        return (
+                            "Finishing…".into(),
+                            "Activating the verified speech model".into(),
+                        );
+                    }
+                    let size = megabytes(*bytes);
+                    return if *percent == 100 {
+                        (
+                            "Checking · Stop".into(),
+                            format!(
+                                "Checking the downloaded speech model ({size} MB). Click to stop."
+                            ),
+                        )
+                    } else {
+                        (
+                            format!("{percent}% · Stop"),
+                            format!("Downloading the speech model ({size} MB). Click to stop."),
+                        )
+                    };
+                }
+                Self::Busy => ("Mic busy", "Dictating elsewhere"),
+                Self::Preparing => ("Model setup", "Preparing the speech model"),
+                Self::Updating => ("Updating", "The agent is updating"),
+                Self::Denied => (
+                    "Mic access off",
+                    "Microphone access is off for GitTerm · Open settings",
+                ),
+                Self::NoSignal(device, unknown) => {
+                    let access = if *unknown {
+                        ", or microphone access is off"
+                    } else {
+                        ""
+                    };
+                    return (
+                        "No sound".into(),
+                        format!(
+                            "No sound from {device} · it may be muted, or a virtual device with nothing playing into it{access} · Open Sound settings"
+                        ),
+                    );
+                }
+                Self::AgentTimeout => ("Agent timeout", "Agent didn’t answer · retry"),
+                Self::MicTimeout => ("Mic timeout", "Microphone didn’t start · retry"),
+                Self::MicUnavailable => ("Mic unavailable", "Microphone unavailable"),
+                Self::Stalled => ("Stalled · retry", "Dictation stalled · retry"),
+                Self::Interrupted => ("Lost · retry", "Dictation interrupted · retry"),
+                Self::ResultTimeout => ("Timed out", "Dictation timed out · retry"),
+                Self::TooShort => ("Too short", "Recording shorter than 0.25 seconds"),
+                Self::NothingHeard => (
+                    "Nothing heard",
+                    "Nothing heard · check the microphone input",
+                ),
+                Self::Recognition => ("Try again", "Speech recognition failed · retry"),
+                Self::InvalidAudio => (
+                    "Audio error",
+                    "The agent could not process the audio · retry",
+                ),
+                Self::TooLong => (
+                    "Time limit",
+                    gitterm_core::dictation::DURATION_LIMIT_MESSAGE,
+                ),
+                Self::TerminalWrite => (
+                    "Write failed",
+                    "Could not write dictation to the originating terminal",
+                ),
+            };
+            (label.into(), detail.into())
+        }
+    }
+
+    fn megabytes(bytes: u64) -> u64 {
+        bytes.div_ceil(1_000_000)
+    }
+
+    struct Indicator {
+        notice: Notice,
+        install_channel: Option<Channel>,
+        runtime: Option<tokio::runtime::Handle>,
+        install_pending: bool,
+        control: Option<rpc::Control>,
+        visible: bool,
+        #[cfg(test)]
+        renders: usize,
+    }
+
+    impl Indicator {
+        fn install_action(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+            let (Some(runtime), Some(channel)) =
+                (self.runtime.as_ref(), self.install_channel.clone())
+            else {
+                return;
+            };
+            if self.install_pending {
+                return;
             }
-            Some(Box::new(move || {
-                let root = gitterm_core::config_paths::desktop_config_dir()
-                    .map_err(|error| Failure::Model(error.to_string()))?;
-                let model = root.join("models").join("ggml-base.en.bin");
-                // Loading and inference both stay off the UI thread.
-                Transcriber::load(&model)
-                    .map_err(Failure::Model)?
-                    .transcribe(samples, rate)
-                    .map_err(Failure::Transcription)
-            }))
+            let cancel = match &self.notice {
+                Notice::InstallModel { .. } => None,
+                Notice::Installing {
+                    request_id,
+                    finishing: false,
+                    ..
+                } => Some(request_id.clone()),
+                _ => return,
+            };
+            let snapshot = self.notice.clone();
+            self.install_pending = true;
+            let call = runtime.spawn(rpc::install_action(channel, cancel));
+            cx.spawn(async move |indicator, cx| {
+                let outcome = call.await;
+                let _ = indicator.update(cx, |indicator, cx| {
+                    if indicator.notice != snapshot {
+                        return;
+                    }
+                    indicator.install_pending = false;
+                    if !matches!(outcome, Ok(Ok(()) | Err(tonic::Code::Cancelled)))
+                        && let Notice::InstallModel {
+                            bytes,
+                            failed: false,
+                        } = indicator.notice
+                    {
+                        indicator.notice = Notice::InstallModel {
+                            bytes,
+                            failed: true,
+                        };
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    impl Render for Indicator {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            #[cfg(test)]
+            {
+                self.renders += 1;
+            }
+            if !self.visible {
+                return div().id("pstrip-mic");
+            }
+            let colors =
+                workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
+            let color = match &self.notice {
+                Notice::Recording(true) => colors.red,
+                Notice::Recording(false) => colors.peach,
+                Notice::Transcribing(_) => colors.yellow,
+                Notice::InstallModel { .. } | Notice::Installing { .. } => colors.text,
+                _ => colors.overlay0,
+            };
+            let (label, detail) = self.notice.text();
+            let action = match &self.notice {
+                Notice::Denied => Some(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+                ),
+                Notice::NoSignal(..) => {
+                    Some("x-apple.systempreferences:com.apple.Sound-Settings.extension")
+                }
+                _ => None,
+            };
+            let can_install = self.notice.is_install()
+                && !matches!(
+                    self.notice,
+                    Notice::Installing {
+                        finishing: true,
+                        ..
+                    }
+                );
+            let retry = matches!(self.notice, Notice::Retry(_));
+            let can_discard = matches!(
+                self.notice,
+                Notice::Retry(_) | Notice::WaitingAgent | Notice::Transcribing(_)
+            ) && self.control.is_some();
+            let update = self.notice == Notice::UpdateAgent;
+            let repair = matches!(self.notice, Notice::AgentStopped | Notice::UpdateAgent);
+            div()
+                .id("pstrip-mic")
+                .debug_selector(|| "pstrip-mic".into())
+                .flex_none()
+                .max_w(px(91.))
+                .truncate()
+                .text_size(px(11.))
+                .text_color(rgb(color))
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .id("pstrip-mic-status")
+                        .debug_selector(|| "pstrip-mic-status".into())
+                        .min_w_0()
+                        .truncate()
+                        .child(label)
+                        .tooltip({
+                            let detail = detail.clone();
+                            move |window, cx| Tooltip::new(detail.clone()).build(window, cx)
+                        })
+                        .when(retry, |element| {
+                            element
+                                .cursor_pointer()
+                                .role(gpui::Role::Button)
+                                .aria_label(detail.clone())
+                                .tab_index(0)
+                                .focus_visible(|style| style.underline())
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    if let Some(control) = &this.control {
+                                        control.retry();
+                                    }
+                                }))
+                        }),
+                )
+                .when(can_discard, |element| {
+                    element.child(
+                        div()
+                            .id("pstrip-mic-discard")
+                            .flex_none()
+                            .cursor_pointer()
+                            .role(gpui::Role::Button)
+                            .aria_label("Discard recording")
+                            .tab_index(0)
+                            .focus_visible(|style| style.underline())
+                            .child("×")
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Discard recording").build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, _| {
+                                if let Some(control) = &this.control {
+                                    control.cancel();
+                                }
+                            })),
+                    )
+                })
+                .when(can_install, |element| {
+                    element
+                        .cursor_pointer()
+                        .role(gpui::Role::Button)
+                        .aria_label(detail.clone())
+                        .tab_index(0)
+                        .focus_visible(|style| style.underline())
+                        .on_click(cx.listener(Self::install_action))
+                })
+                .when(action.is_some() || repair, |element| {
+                    element.cursor_pointer().on_click(move |_, _, cx| {
+                        if let Some(url) = action {
+                            cx.open_url(url);
+                        } else {
+                            local_agent::lifecycle::repair_dictation(update, cx);
+                        }
+                    })
+                })
         }
     }
 
     #[derive(Clone)]
     struct Origin {
+        workspace: WorkspaceId,
+        pane_id: String,
         pane: gpui::WeakEntity<Pane>,
         view: Destination,
     }
+
     #[derive(Clone)]
     enum Destination {
         Chat(gpui::WeakEntity<ChatView>),
         Terminal(gpui::WeakEntity<gitterm_terminal::TerminalView>),
     }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Phase {
-        Idle,
-        Recording(Origin),
-        Transcribing(Origin),
+        AwaitingAccess,
+        AwaitingAccept,
+        Opening,
+        Recording,
+        Transcribing,
+        WaitingAgent,
+        Retry,
     }
-    pub(crate) struct Dictation {
-        enabled: bool,
+
+    pub(super) enum Update {
+        Accepted(oneshot::Sender<()>),
+        Device(String),
+        Started,
+        Quiet(Option<Notice>),
+        Transcribing,
+        Progress(u32),
+        WaitingAgent,
+        Retry(Notice),
+        Result(String, oneshot::Sender<Option<String>>),
+        Ended(Notice),
+    }
+
+    struct Active {
+        id: uuid::Uuid,
+        origin: Origin,
         phase: Phase,
-        engine: Box<dyn Engine>,
-        bright: bool,
-        pulse: Option<gpui::Task<()>>,
+        _subscriptions: Vec<gpui::Subscription>,
     }
+
+    pub(crate) struct Dictation {
+        indicator: Entity<Indicator>,
+        position: Anchor,
+        enabled: bool,
+        availability: rpc::Availability,
+        statuses: Option<watch::Receiver<rpc::Availability>>,
+        active: Option<Active>,
+        permission: Rc<dyn Permission>,
+        engine: Arc<dyn capture::Engine>,
+        runtime: Option<tokio::runtime::Handle>,
+        control: Arc<Mutex<Option<rpc::Control>>>,
+        pulse: Option<gpui::Task<()>>,
+        prompt: Option<gpui::Task<()>>,
+        _status: Option<gpui::Task<()>>,
+        _settings: Option<gpui::Task<()>>,
+        _settings_worker: Option<AbortOnDrop>,
+    }
+
     impl Dictation {
-        pub(crate) fn new(enabled: bool) -> Self {
-            Self {
+        pub(crate) fn new(enabled: bool, cx: &mut Context<Shell>) -> Self {
+            let live = chat::policy::is_live(cx);
+            let host = live
+                .then(|| cx.try_global::<local_agent::lifecycle::HealthHub>())
+                .flatten();
+            let (runtime, link) = host
+                .map(|host| host.owner_transport())
+                .map_or((None, None), |(runtime, owner)| {
+                    (Some(runtime), Some(owner.dictation_link()))
+                });
+            let initial = (None, Notice::AgentStopped);
+            let indicator = cx.new(|_| Indicator {
+                notice: if enabled {
+                    initial.1.clone()
+                } else {
+                    Notice::Off
+                },
+                visible: enabled && live,
+                install_channel: None,
+                runtime: runtime.clone(),
+                install_pending: false,
+                control: None,
+                #[cfg(test)]
+                renders: 0,
+            });
+            let control = Arc::<Mutex<Option<rpc::Control>>>::default();
+            if let Some(barrier) = cx.try_global::<lifetime::Barrier>() {
+                let control = control.clone();
+                barrier.register("dictation", move || {
+                    if let Some(control) = control.lock().unwrap().take() {
+                        control.drain();
+                    }
+                    Ok(())
+                });
+            }
+            let mut dictation = Self {
+                indicator,
+                position: Anchor::default(),
                 enabled,
-                phase: Phase::Idle,
-                engine: Box::<CoreEngine>::default(),
-                bright: false,
+                availability: initial,
+                statuses: None,
+                active: None,
+                #[cfg(not(test))]
+                permission: Rc::new(permission::SystemPermission),
+                #[cfg(test)]
+                permission: Rc::new(permission::FixturePermission),
+                engine: Arc::new(capture::SystemEngine),
+                runtime,
+                control,
+                prompt: None,
                 pulse: None,
-            }
-        }
-        fn finish(
-            &mut self,
-            result: Result<String, Failure>,
-        ) -> Result<Option<(Origin, String)>, Failure> {
-            let Phase::Transcribing(origin) = std::mem::replace(&mut self.phase, Phase::Idle)
-            else {
-                return Ok(None);
+                _status: None,
+                _settings: None,
+                _settings_worker: None,
             };
-            result.map(|text| (!text.is_empty()).then_some((origin, text)))
-        }
-        fn recording(&self) -> bool {
-            matches!(self.phase, Phase::Recording(_))
-        }
-        fn toggle(&mut self, origin: Option<Origin>) -> Result<Option<Job>, Failure> {
-            if !self.enabled || matches!(self.phase, Phase::Transcribing(_)) {
-                return Ok(None);
+            if let Some(link) = link {
+                dictation.watch(link, cx);
             }
-            if let Phase::Recording(origin) = std::mem::replace(&mut self.phase, Phase::Idle) {
-                self.pulse = None;
-                if let Some(job) = self.engine.stop() {
-                    self.phase = Phase::Transcribing(origin);
-                    return Ok(Some(job));
+            if let Some((runtime, (session, online))) = dictation.runtime.as_ref().zip(
+                cx.try_global::<stage4_live::Stage4Live>()
+                    .and_then(|stage| Some((stage.agent_session()?, stage.session_online()))),
+            ) {
+                let (send, changes) = watch::channel(enabled);
+                dictation._settings_worker = Some(AbortOnDrop(
+                    runtime.spawn(rpc::host_enabled(session, online, send)),
+                ));
+                dictation.watch_enabled(changes, cx);
+            }
+            dictation
+        }
+
+        pub(super) fn indicator_view(&self) -> gpui::AnyView {
+            self.indicator.clone().into()
+        }
+
+        pub(super) fn position(&self) -> Anchor {
+            self.position.clone()
+        }
+
+        fn watch(&mut self, link: watch::Receiver<Link>, cx: &mut Context<Shell>) {
+            let (send, mut statuses) = watch::channel(self.availability.clone());
+            self.statuses = Some(statuses.clone());
+            let worker = self
+                .runtime
+                .as_ref()
+                .expect("agent runtime")
+                .spawn(rpc::statuses(link, send));
+            self._status = Some(cx.spawn(async move |shell, cx| {
+                let _worker = AbortOnDrop(worker);
+                while statuses.changed().await.is_ok() {
+                    let status = statuses.borrow_and_update().clone();
+                    if shell
+                        .update(cx, |shell, cx| {
+                            shell.dictation.availability = status;
+                            shell.dictation.refresh(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            } else if let Some(origin) = origin {
-                self.engine.start().map_err(Failure::Capture)?;
-                self.phase = Phase::Recording(origin);
+            }));
+        }
+
+        fn watch_enabled(&mut self, mut enabled: watch::Receiver<bool>, cx: &mut Context<Shell>) {
+            self._settings = Some(cx.spawn(async move |shell, cx| {
+                while enabled.changed().await.is_ok() {
+                    let enabled = *enabled.borrow_and_update();
+                    if shell
+                        .update(cx, |shell, cx| {
+                            shell.dictation.enabled = enabled;
+                            shell.dictation.refresh(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        fn show(&self, notice: Notice, cx: &mut App) {
+            let install_channel = (notice.is_install() && notice == self.availability.1)
+                .then(|| self.availability.0.clone())
+                .flatten();
+            self.indicator.update(cx, |indicator, cx| {
+                indicator.install_channel = install_channel;
+                indicator.control = self.control.lock().unwrap().clone();
+                if !indicator.visible || indicator.notice != notice {
+                    indicator.install_pending = false;
+                    indicator.notice = notice;
+                    indicator.visible = true;
+                    cx.notify();
+                }
+            });
+        }
+
+        fn available_notice(&self) -> Notice {
+            if self.enabled || matches!(self.availability.1, Notice::Installing { .. }) {
+                self.availability.1.clone()
+            } else {
+                Notice::Off
             }
-            Ok(None)
+        }
+
+        fn refresh(&self, cx: &mut App) {
+            if self.active.is_none() && chat::policy::is_live(cx) {
+                let notice = self.available_notice();
+                // Keep the failure explaining the last attempted recording.
+                let current = &self.indicator.read(cx).notice;
+                if matches!(
+                    current,
+                    Notice::Idle
+                        | Notice::Off
+                        | Notice::Busy
+                        | Notice::Preparing
+                        | Notice::AgentStopped
+                        | Notice::UpdateAgent
+                        | Notice::UpdateApp
+                        | Notice::Authentication
+                        | Notice::ModelMissing
+                        | Notice::ModelIncompatible
+                        | Notice::InstallModel { .. }
+                        | Notice::Installing { .. }
+                ) {
+                    self.show(notice, cx);
+                }
+            }
+        }
+
+        fn end(&mut self, notice: Notice, cx: &mut App) {
+            if let Some(control) = self.control.lock().unwrap().take() {
+                control.cancel();
+            }
+            self.active.take();
+            self.prompt.take();
+            self.pulse.take();
+            if notice == Notice::Idle {
+                self.refresh(cx);
+                self.show(self.available_notice(), cx);
+            } else {
+                self.show(notice, cx);
+            }
+        }
+    }
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    impl Drop for Dictation {
+        fn drop(&mut self) {
+            if let Some(control) = self.control.lock().unwrap().take() {
+                control.cancel();
+            }
         }
     }
 
@@ -136,7 +701,8 @@ mod enabled {
                 .workspaces
                 .iter()
                 .find(|state| Some(state.workspace.id) == self.active_workspace(cx))?;
-            let pane = state.panes.get(&session_pane_id(state.active_session?))?;
+            let pane_id = session_pane_id(state.active_session?);
+            let pane = state.panes.get(&pane_id)?;
             let view = match &pane.read(cx).content {
                 pane::PaneContent::Chat(view) => Destination::Chat(view.downgrade()),
                 pane::PaneContent::PreviewChat(chat) => {
@@ -146,101 +712,296 @@ mod enabled {
                 _ => return None,
             };
             Some(Origin {
+                workspace: state.workspace.id,
+                pane_id,
                 pane: pane.downgrade(),
                 view,
             })
         }
+
         pub(crate) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
             if !chat::policy::is_live(cx) {
                 self.preview_unavailable("Dictation", cx);
                 return;
             }
-            let origin = self.dictation_origin(cx);
-            let was_recording = self.dictation.recording();
-            match self.dictation.toggle(origin) {
-                Ok(Some(job)) => {
-                    cx.spawn_in(window, async move |shell, cx| {
-                        let result = cx.background_executor().spawn(async move { job() }).await;
-                        _ = shell.update_in(cx, |shell, window, cx| {
-                            shell.finish_dictation(result, window, cx);
-                        });
-                    })
-                    .detach();
-                }
-                Ok(None) => {}
-                Err(error) => eprintln!("{error}"),
-            }
-            if !was_recording && self.dictation.recording() {
-                self.dictation.pulse = Some(cx.spawn(async move |shell, cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(500))
-                            .await;
-                        if shell
-                            .update(cx, |shell, cx| {
-                                shell.dictation.bright = !shell.dictation.bright;
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            break;
+            if let Some(active) = &self.dictation.active {
+                match active.phase {
+                    Phase::AwaitingAccess | Phase::AwaitingAccept | Phase::Opening => {
+                        self.dictation.end(Notice::Idle, cx)
+                    }
+                    Phase::Recording => {
+                        if let Some(control) = self.dictation.control.lock().unwrap().as_ref() {
+                            control.command.send_replace(rpc::Command::Finish);
                         }
                     }
-                }));
+                    Phase::Retry => {
+                        if let Some(control) = self.dictation.control.lock().unwrap().as_ref() {
+                            control.retry();
+                        }
+                    }
+                    Phase::Transcribing | Phase::WaitingAgent => (),
+                }
+                return;
             }
-            cx.notify();
+            if !self.dictation.enabled || self.dictation.availability.1 != Notice::Idle {
+                self.dictation.show(self.dictation.available_notice(), cx);
+                return;
+            }
+            let Some(origin) = self.dictation_origin(cx) else {
+                return;
+            };
+            let id = uuid::Uuid::new_v4();
+            let pane = origin.pane.upgrade().unwrap();
+            let pane_release = cx.observe_release(&pane, move |shell, _, cx| {
+                shell.dictation_origin_gone(id, cx)
+            });
+            let replaced = cx.subscribe(
+                &pane,
+                move |shell, _, _: &pane::DictationDestinationChanged, cx| {
+                    shell.dictation_origin_gone(id, cx);
+                },
+            );
+            let view_release = match &origin.view {
+                Destination::Chat(view) => cx
+                    .observe_release(&view.upgrade().unwrap(), move |shell, _, cx| {
+                        shell.dictation_origin_gone(id, cx)
+                    }),
+                Destination::Terminal(view) => cx
+                    .observe_release(&view.upgrade().unwrap(), move |shell, _, cx| {
+                        shell.dictation_origin_gone(id, cx)
+                    }),
+            };
+            let access = self.dictation.permission.status();
+            if matches!(access, Access::Denied | Access::Restricted) {
+                self.dictation.show(Notice::Denied, cx);
+                return;
+            }
+            self.dictation.active = Some(Active {
+                id,
+                origin,
+                phase: Phase::AwaitingAccess,
+                _subscriptions: vec![pane_release, replaced, view_release],
+            });
+            match access {
+                Access::Undetermined => {
+                    self.dictation.show(Notice::WaitingAccess, cx);
+                    let reply = self.dictation.permission.request();
+                    self.dictation.prompt = Some(cx.spawn_in(window, async move |shell, cx| {
+                        let granted = reply.await.unwrap_or(false);
+                        _ = shell.update_in(cx, |shell, window, cx| {
+                            if shell
+                                .dictation
+                                .active
+                                .as_ref()
+                                .is_some_and(|active| active.id == id)
+                            {
+                                if granted {
+                                    shell.open_dictation(id, false, window, cx);
+                                } else {
+                                    shell.dictation.end(Notice::Denied, cx);
+                                }
+                            }
+                        });
+                    }));
+                }
+                Access::Authorized | Access::Unknown => {
+                    self.open_dictation(id, access == Access::Unknown, window, cx)
+                }
+                Access::Denied | Access::Restricted => unreachable!(),
+            }
         }
-        fn finish_dictation(
+
+        fn dictation_origin_gone(&mut self, id: uuid::Uuid, cx: &mut App) {
+            if self
+                .dictation
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == id)
+            {
+                self.dictation.end(Notice::Idle, cx);
+            }
+        }
+
+        fn open_dictation(
             &mut self,
-            result: Result<String, Failure>,
+            id: uuid::Uuid,
+            access_unknown: bool,
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
-            match self.dictation.finish(result) {
-                Ok(Some((origin, text))) => {
-                    if let Some(view) = self.dictation_target(&origin, cx) {
-                        match view {
-                            Destination::Chat(view) => {
-                                if let Some(view) = view.upgrade() {
-                                    let focus = self.active_chat_pane(cx).is_some_and(|pane| {
-                                        pane.entity_id() == origin.pane.entity_id()
-                                    });
-                                    view.update(cx, |view, cx| {
-                                        view.insert_dictation(&text, focus, window, cx);
-                                    });
-                                }
-                            }
-                            Destination::Terminal(view) => {
-                                // Iced routes completion through Event::Terminal,
-                                // which drops writes behind a capture layer.
-                                if !self.pty_blocked(cx)
-                                    && let Some(view) = view.upgrade()
-                                {
-                                    let bytes =
-                                        gitterm_core::dictation::terminal_transcript_bytes(text);
-                                    if !view.read(cx).write_input_bytes(&bytes) {
-                                        eprintln!(
-                                            "[STT] Failed to write transcript to originating terminal"
-                                        );
-                                    }
-                                }
-                            }
-                        }
+            let active = self.dictation.active.as_ref().unwrap();
+            if self.dictation_target(&active.origin, cx).is_none() {
+                self.dictation.end(Notice::Idle, cx);
+                return;
+            }
+            let dictation = &mut self.dictation;
+            let Some(channel) = dictation
+                .availability
+                .0
+                .clone()
+                .filter(|_| dictation.enabled && dictation.availability.1 == Notice::Idle)
+            else {
+                dictation.end(Notice::Idle, cx);
+                return;
+            };
+            let Some(runtime) = dictation.runtime.clone() else {
+                dictation.end(Notice::AgentStopped, cx);
+                return;
+            };
+            dictation.active.as_mut().unwrap().phase = Phase::AwaitingAccept;
+            let control = rpc::Control::new();
+            *dictation.control.lock().unwrap() = Some(control.clone());
+            dictation.show(Notice::AwaitingAccept, cx);
+            let (updates, mut receive) = mpsc::unbounded_channel();
+            let session = rpc::Session {
+                control,
+                updates,
+                statuses: dictation
+                    .statuses
+                    .as_ref()
+                    .expect("agent status watch")
+                    .clone(),
+            };
+            runtime.spawn(session.run(
+                channel,
+                id.to_string(),
+                dictation.engine.clone(),
+                access_unknown,
+            ));
+            cx.spawn_in(window, async move |shell, cx| {
+                while let Some(update) = receive.recv().await {
+                    let keep = shell
+                        .update_in(cx, |shell, window, cx| {
+                            shell.dictation_update(id, update, window, cx)
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
                     }
                 }
-                Ok(None) => {}
-                Err(error) => eprintln!("{error}"),
-            }
-            cx.notify();
+            })
+            .detach();
         }
+
+        fn dictation_update(
+            &mut self,
+            id: uuid::Uuid,
+            update: Update,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            let Some(active) = self
+                .dictation
+                .active
+                .as_ref()
+                .filter(|active| active.id == id)
+            else {
+                return false;
+            };
+            if self.dictation_target(&active.origin, cx).is_none() {
+                self.dictation.end(Notice::Idle, cx);
+                return false;
+            }
+            let dictation = &mut self.dictation;
+            match update {
+                Update::Accepted(validated) => {
+                    dictation.active.as_mut().unwrap().phase = Phase::Opening;
+                    dictation.show(Notice::OpeningMic(None), cx);
+                    let _ = validated.send(());
+                }
+                Update::Device(name) => dictation.show(Notice::OpeningMic(Some(name)), cx),
+                Update::Started => {
+                    dictation.active.as_mut().unwrap().phase = Phase::Recording;
+                    dictation.show(Notice::Recording(false), cx);
+                    dictation.pulse = Some(pulse(
+                        dictation.indicator.downgrade(),
+                        dictation.position(),
+                        cx,
+                    ));
+                }
+                Update::Quiet(notice) => {
+                    dictation.show(notice.unwrap_or(Notice::Recording(false)), cx);
+                }
+                Update::Transcribing => {
+                    dictation.active.as_mut().unwrap().phase = Phase::Transcribing;
+                    dictation.pulse.take();
+                    dictation.show(Notice::Transcribing(0), cx);
+                }
+                Update::Progress(percent) => {
+                    if matches!(dictation.indicator.read(cx).notice, Notice::Transcribing(previous) if percent > previous)
+                    {
+                        dictation.show(Notice::Transcribing(percent), cx);
+                    }
+                }
+                Update::WaitingAgent => {
+                    dictation.active.as_mut().unwrap().phase = Phase::WaitingAgent;
+                    dictation.show(Notice::WaitingAgent, cx);
+                }
+                Update::Retry(notice) => {
+                    dictation.active.as_mut().unwrap().phase = Phase::Retry;
+                    dictation.show(Notice::Retry(Box::new(notice)), cx);
+                }
+                Update::Result(text, delivered) => {
+                    let origin = dictation.active.as_ref().unwrap().origin.clone();
+                    if self.insert_dictation(origin, &text, window, cx) {
+                        let _ = delivered.send(None);
+                        self.dictation.end(Notice::Idle, cx);
+                        return false;
+                    }
+                    let _ = delivered.send(Some(text));
+                }
+                Update::Ended(notice) => {
+                    dictation.end(notice, cx);
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn insert_dictation(
+            &mut self,
+            origin: Origin,
+            text: &str,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            if text.is_empty() {
+                return true;
+            }
+            match self.dictation_target(&origin, cx) {
+                Some(Destination::Chat(view)) => {
+                    if let Some(view) = view.upgrade() {
+                        let focus = self
+                            .active_chat_pane(cx)
+                            .is_some_and(|pane| pane.entity_id() == origin.pane.entity_id());
+                        view.update(cx, |view, cx| {
+                            view.insert_dictation(text, focus, window, cx)
+                        });
+                    }
+                    true
+                }
+                Some(Destination::Terminal(view)) => {
+                    !self.pty_blocked(cx)
+                        && view.upgrade().is_some_and(|view| {
+                            view.read(cx).write_input_bytes(
+                                gitterm_core::dictation::terminal_transcript_bytes(text),
+                            )
+                        })
+                }
+                None => true,
+            }
+        }
+
         fn dictation_target(&self, origin: &Origin, cx: &App) -> Option<Destination> {
-            // A closed pane can still be retained by docking or a queued event.
-            // Also reject a restarted/replaced terminal within the same pane.
             let pane = self
                 .workspaces
                 .iter()
-                .flat_map(|state| state.panes.values())
-                .find(|pane| pane.entity_id() == origin.pane.entity_id())?;
+                .find(|state| state.workspace.id == origin.workspace)?
+                .panes
+                .get(&origin.pane_id)?;
+            if pane.entity_id() != origin.pane.entity_id() {
+                return None;
+            }
             let matches = match (&origin.view, &pane.read(cx).content) {
                 (Destination::Chat(view), pane::PaneContent::Chat(current)) => {
                     view.entity_id() == current.entity_id()
@@ -255,508 +1016,57 @@ mod enabled {
             };
             matches.then(|| origin.view.clone())
         }
-        pub(crate) fn dictation_enabled(&self) -> bool {
-            self.dictation.enabled
+
+        pub(crate) fn dictation_enabled(&self, cx: &App) -> bool {
+            self.dictation.enabled || chat::policy::is_live(cx)
         }
-        pub(crate) fn dictation_indicator(&self, cx: &App) -> Option<workspace_bar::News> {
-            if !self.dictation.enabled {
-                return None;
-            }
-            let colors =
-                workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
-            let (label, color) = match self.dictation.phase {
-                Phase::Recording(_) => (
-                    "● REC",
-                    if self.dictation.bright {
-                        colors.red
-                    } else {
-                        colors.peach
-                    },
-                ),
-                Phase::Transcribing(_) => ("…", colors.yellow),
-                Phase::Idle => ("○", colors.overlay0),
-            };
-            Some(workspace_bar::News {
-                label: label.into(),
-                color,
-            })
+
+        pub(crate) fn dictation_indicator(&self, cx: &App) -> Option<Anchor> {
+            chat::policy::is_live(cx).then(|| self.dictation.position())
         }
     }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use gpui::{TestAppContext, VisualTestContext};
-        use std::{cell::Cell, path::PathBuf};
 
-        impl Origin {
-            fn chat(&self) -> &gpui::WeakEntity<ChatView> {
-                let Destination::Chat(view) = &self.view else {
-                    panic!("expected chat origin")
-                };
-                view
-            }
-        }
-
-        struct FakeEngine {
-            starts: Rc<Cell<usize>>,
-            denied: bool,
-            result: Option<Result<String, Failure>>,
-        }
-        impl Engine for FakeEngine {
-            fn start(&mut self) -> Result<(), String> {
-                self.starts.set(self.starts.get() + 1);
-                if self.denied {
-                    Err("microphone access denied".into())
-                } else {
-                    Ok(())
+    fn pulse(
+        indicator: gpui::WeakEntity<Indicator>,
+        position: Anchor,
+        cx: &mut Context<Shell>,
+    ) -> gpui::Task<()> {
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                if !position.visible() {
+                    continue;
+                }
+                if indicator
+                    .update(cx, |indicator, cx| {
+                        if let Notice::Recording(bright) = &mut indicator.notice {
+                            *bright = !*bright;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
-            fn stop(&mut self) -> Option<Job> {
-                self.result
-                    .take()
-                    .map(|result| Box::new(move || result) as Job)
-            }
-        }
-        fn install(
-            shell: &Entity<Shell>,
-            result: Option<Result<String, Failure>>,
-            cx: &mut VisualTestContext,
-        ) -> Rc<Cell<usize>> {
-            let starts = Rc::new(Cell::new(0));
-            shell.update(cx, |shell, _| {
-                shell.dictation.engine = Box::new(FakeEngine {
-                    starts: starts.clone(),
-                    denied: false,
-                    result,
-                });
-            });
-            starts
-        }
-        fn start_stop(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> (Origin, Job) {
-            shell.update(cx, |shell, cx| {
-                let origin = shell.dictation_origin(cx).unwrap();
-                assert!(
-                    shell
-                        .dictation
-                        .toggle(Some(origin.clone()))
-                        .unwrap()
-                        .is_none()
-                );
-                let job = shell
-                    .dictation
-                    .toggle(Some(origin.clone()))
-                    .unwrap()
-                    .unwrap();
-                (origin, job)
-            })
-        }
-        struct CapturedTerminal {
-            view: Entity<gitterm_terminal::TerminalView>,
-            received: PathBuf,
-            writes: Arc<std::sync::atomic::AtomicUsize>,
-        }
-        fn wait_for(mut ready: impl FnMut() -> bool) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !ready() {
-                assert!(std::time::Instant::now() < deadline, "fixture PTY deadline");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-        fn terminal_fixture(
-            shell: &Entity<Shell>,
-            root: &Path,
-            bracketed: bool,
-            cx: &mut VisualTestContext,
-        ) -> CapturedTerminal {
-            let received = root.join("received");
-            // An owned raw PTY captures bytes in a temp file; no shell commands,
-            // host startup scripts, microphone, or transcript files are involved.
-            let script = r#"import os, sys, tty
-tty.setraw(0)
-out = open(sys.argv[1], 'wb', buffering=0)
-os.write(1, (b'\x1b[?2004h' if sys.argv[2] == 'yes' else b'') + b'FIXTURE_READY')
-while True:
-    data = os.read(0, 4096)
-    if not data:
-        break
-    out.write(data)
-"#;
-            let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let view = cx.new(|cx| {
-                let backend = gitterm_terminal::Backend::new(gitterm_terminal::BackendSettings {
-                    program: "/usr/bin/python3".into(),
-                    args: vec![
-                        "-u".into(),
-                        "-c".into(),
-                        script.into(),
-                        received.display().to_string(),
-                        if bracketed { "yes" } else { "no" }.into(),
-                    ],
-                    working_directory: Some(root.to_path_buf()),
-                    ..Default::default()
-                })
-                .unwrap();
-                let writes = writes.clone();
-                gitterm_terminal::TerminalView::new(backend, Default::default(), cx)
-                    .with_input_callback(move || {
-                        writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    })
-            });
-            wait_for(|| {
-                view.update(cx, |view, _| {
-                    view.backend_mut().sync();
-                    view.backend()
-                        .get_all_text()
-                        .is_some_and(|text| text.contains("FIXTURE_READY"))
-                })
-            });
-            shell.update_in(cx, |shell, window, cx| {
-                let id = shell.active(cx).sessions[1].id;
-                shell.select_session_id(id, window, cx);
-                let pane = shell.active(cx).panes[&session_pane_id(id)].clone();
-                pane.update(cx, |pane, _| {
-                    pane.content = pane::PaneContent::Terminal(view.clone())
-                });
-                view.read(cx).focus_handle().clone().focus(window, cx);
-            });
-            CapturedTerminal {
-                view,
-                received,
-                writes,
-            }
-        }
-        #[gpui::test]
-        fn focused_terminal_receives_iced_bytes_with_or_without_bracketed_paste(
-            cx: &mut TestAppContext,
-        ) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (root, shell, cx) = h6_tests::sample(cx);
-            for bracketed in [false, true] {
-                let capture = tempfile::tempdir_in(root.path()).unwrap();
-                let terminal = terminal_fixture(&shell, capture.path(), bracketed, cx);
-                let text = "  spoken café\r\nnext\n\x1b[201~  ";
-                let starts = install(&shell, Some(Ok(text.into())), cx);
-                cx.update(|_, cx| {
-                    if !chat::policy::is_live(cx) {
-                        let services = gitterm_core::preview::service::ServiceContext::production(
-                            &root.path().join("live"),
-                            "terminal-dictation-test",
-                        )
-                        .unwrap();
-                        chat::policy::install_live(services, cx).unwrap();
-                    }
-                });
-                shell.update_in(cx, |shell, window, cx| shell.toggle_dictation(window, cx));
-                assert_eq!(starts.get(), 1);
-                shell.update_in(cx, |shell, window, cx| shell.toggle_dictation(window, cx));
-                cx.run_until_parked();
-                wait_for(|| std::fs::read(&terminal.received).unwrap().len() >= text.len());
-                assert_eq!(std::fs::read(&terminal.received).unwrap(), text.as_bytes());
-                assert_eq!(terminal.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
-            }
-        }
-        #[gpui::test]
-        fn terminal_focus_move_during_recording_keeps_origin(cx: &mut TestAppContext) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (root, shell, cx) = h6_tests::sample(cx);
-            let terminal = terminal_fixture(&shell, root.path(), true, cx);
-            install(&shell, Some(Ok("spoken".into())), cx);
-            shell.update(cx, |shell, cx| {
-                let origin = shell.dictation_origin(cx);
-                assert!(shell.dictation.toggle(origin).unwrap().is_none());
-            });
-            shell.update_in(cx, |shell, window, cx| {
-                shell.select_workspace(1, window, cx)
-            });
-            let other_root = tempfile::tempdir_in(root.path()).unwrap();
-            let other = terminal_fixture(&shell, other_root.path(), true, cx);
-            let job = shell.update(cx, |shell, cx| {
-                let other = shell.dictation_origin(cx);
-                shell.dictation.toggle(other).unwrap().unwrap()
-            });
-            shell.update_in(cx, |shell, window, cx| {
-                shell.finish_dictation(job(), window, cx)
-            });
-            wait_for(|| std::fs::read(&terminal.received).unwrap() == b"spoken");
-            assert_eq!(other.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert!(std::fs::read(other.received).unwrap().is_empty());
-        }
-        #[gpui::test]
-        fn terminal_closed_mid_recording_does_not_write_elsewhere(cx: &mut TestAppContext) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (root, shell, cx) = h6_tests::sample(cx);
-            let terminal = terminal_fixture(&shell, root.path(), true, cx);
-            install(&shell, Some(Ok("late".into())), cx);
-            let origin = shell.update(cx, |shell, cx| {
-                let origin = shell.dictation_origin(cx).unwrap();
-                assert!(
-                    shell
-                        .dictation
-                        .toggle(Some(origin.clone()))
-                        .unwrap()
-                        .is_none()
-                );
-                origin
-            });
-            // Retain both entities: membership must reject even a still-live pane.
-            let pane = origin.pane.upgrade().unwrap();
-            shell.update_in(cx, |shell, window, cx| {
-                let target = pane.read(cx).session.clone().unwrap();
-                shell.close_target(&target, window, cx);
-                assert!(shell.dictation_target(&origin, cx).is_none());
-                shell.select_workspace(1, window, cx);
-            });
-            let other_root = tempfile::tempdir_in(root.path()).unwrap();
-            let other = terminal_fixture(&shell, other_root.path(), false, cx);
-            let job = shell.update(cx, |shell, cx| {
-                let origin = shell.dictation_origin(cx);
-                shell.dictation.toggle(origin).unwrap().unwrap()
-            });
-            shell.update_in(cx, |shell, window, cx| {
-                shell.finish_dictation(job(), window, cx)
-            });
-            assert_eq!(terminal.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert_eq!(other.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert!(std::fs::read(terminal.received).unwrap().is_empty());
-            assert!(std::fs::read(other.received).unwrap().is_empty());
-            drop((pane, terminal.view));
-        }
-        #[gpui::test]
-        fn terminal_dictation_respects_iced_capture_layers(cx: &mut TestAppContext) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (root, shell, cx) = h6_tests::sample(cx);
-            let terminal = terminal_fixture(&shell, root.path(), false, cx);
-            install(&shell, Some(Ok("spoken".into())), cx);
-            let (_, job) = start_stop(&shell, cx);
-            shell.update_in(cx, |shell, window, cx| {
-                shell.open_task_switcher(window, cx);
-                assert!(shell.pty_blocked(cx));
-                shell.finish_dictation(job(), window, cx);
-            });
-            assert_eq!(terminal.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert!(std::fs::read(terminal.received).unwrap().is_empty());
-        }
-        #[gpui::test]
-        fn preview_dictation_refuses_before_capture(cx: &mut TestAppContext) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (root, shell, cx) = h6_tests::sample(cx);
-            let terminal = terminal_fixture(&shell, root.path(), true, cx);
-            let starts = install(&shell, Some(Ok("never delivered".into())), cx);
-            shell.update_in(cx, |shell, window, cx| {
-                shell.toggle_dictation(window, cx);
-                assert!(matches!(shell.dictation.phase, Phase::Idle));
-                assert_eq!(
-                    shell.owner.read(cx).error.as_deref(),
-                    Some("Dictation is not available in preview")
-                );
-            });
-            assert_eq!(starts.get(), 0);
-            assert_eq!(terminal.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
-        }
-        #[gpui::test]
-        fn switched_or_closed_chat_cannot_redirect_a_transcript(cx: &mut TestAppContext) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (_root, shell, cx) = h6_tests::sample(cx);
-            install(&shell, Some(Ok("spoken".into())), cx);
-            let (origin, job) = start_stop(&shell, cx);
-            shell.update_in(cx, |shell, window, cx| {
-                shell.select_workspace(1, window, cx)
-            });
-            cx.run_until_parked();
-            let other = shell.update(cx, |shell, cx| shell.dictation_origin(cx).unwrap());
-            assert_ne!(origin.chat().entity_id(), other.chat().entity_id());
-            let changed = Rc::new(RefCell::new(Vec::new()));
-            let _observers = shell.update(cx, |_, cx| {
-                [
-                    origin.chat().upgrade().unwrap(),
-                    other.chat().upgrade().unwrap(),
-                ]
-                .map(|view| {
-                    let changed = changed.clone();
-                    cx.observe(&view, move |_, view, _| {
-                        changed.borrow_mut().push(view.entity_id())
-                    })
-                })
-            });
-            shell.update_in(cx, |shell, window, cx| {
-                shell.finish_dictation(job(), window, cx)
-            });
-            cx.run_until_parked();
-            assert!(changed.borrow().contains(&origin.chat().entity_id()));
-            assert!(!changed.borrow().contains(&other.chat().entity_id()));
+        })
+    }
 
-            // Hold the original pane alive after removing it, as a queued event
-            // or dock can. Completion must not update it or the replacement chat.
-            shell.update_in(cx, |shell, window, cx| {
-                shell.select_workspace(0, window, cx)
-            });
-            install(&shell, Some(Ok("late".into())), cx);
-            let (origin, job) = start_stop(&shell, cx);
-            let pane = origin.pane.upgrade().unwrap();
-            let closed_view = origin.chat().upgrade().unwrap();
-            shell.update_in(cx, |shell, window, cx| {
-                // Sample chats have no runtime target until a host supplies one.
-                let target = sessions::fresh_target();
-                pane.update(cx, |pane, _| pane.session = Some(target.clone()));
-                shell.close_target(&target, window, cx);
-            });
-            cx.run_until_parked();
-            changed.borrow_mut().clear();
-            shell.update_in(cx, |shell, window, cx| {
-                shell.finish_dictation(job(), window, cx)
-            });
-            cx.run_until_parked();
-            assert!(origin.pane.upgrade().is_some());
-            assert!(changed.borrow().is_empty());
-            drop((pane, closed_view));
-        }
-        #[gpui::test]
-        fn switch_while_recording_keeps_the_starting_composer(cx: &mut TestAppContext) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (_root, shell, cx) = h6_tests::sample(cx);
-            install(&shell, Some(Ok("spoken".into())), cx);
-            let origin = shell.update(cx, |shell, cx| {
-                let origin = shell.dictation_origin(cx).unwrap();
-                assert!(
-                    shell
-                        .dictation
-                        .toggle(Some(origin.clone()))
-                        .unwrap()
-                        .is_none()
-                );
-                origin
-            });
-            shell.update_in(cx, |shell, window, cx| {
-                shell.select_workspace(1, window, cx)
-            });
-            shell.update(cx, |shell, cx| {
-                let other = shell.dictation_origin(cx);
-                let job = shell.dictation.toggle(other).unwrap().unwrap();
-                let (target, _) = shell.dictation.finish(job()).unwrap().unwrap();
-                assert_eq!(target.chat().entity_id(), origin.chat().entity_id());
-            });
-        }
-        #[gpui::test]
-        fn second_toggle_during_transcription_keeps_the_original_job(cx: &mut TestAppContext) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (_root, shell, cx) = h6_tests::sample(cx);
-            let starts = install(&shell, Some(Ok("spoken".into())), cx);
-            let (origin, job) = start_stop(&shell, cx);
-            shell.update_in(cx, |shell, window, cx| {
-                shell.select_workspace(1, window, cx)
-            });
-            shell.update(cx, |shell, cx| {
-                let other = shell.dictation_origin(cx);
-                assert!(shell.dictation.toggle(other).unwrap().is_none());
-                assert_eq!(starts.get(), 1);
-                let (target, _) = shell.dictation.finish(job()).unwrap().unwrap();
-                assert_eq!(target.chat().entity_id(), origin.chat().entity_id());
-                assert!(matches!(shell.dictation.phase, Phase::Idle));
-            });
-        }
-        #[gpui::test]
-        fn silent_empty_and_failed_results_return_to_idle(cx: &mut TestAppContext) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (_root, shell, cx) = h6_tests::sample(cx);
-            install(&shell, None, cx); // core filtered silent/short audio
-            shell.update(cx, |shell, cx| {
-                let origin = shell.dictation_origin(cx);
-                assert!(shell.dictation.toggle(origin.clone()).unwrap().is_none());
-                assert!(shell.dictation.toggle(origin).unwrap().is_none());
-                assert!(matches!(shell.dictation.phase, Phase::Idle));
-            });
-            install(&shell, Some(Ok(String::new())), cx);
-            let (_, job) = start_stop(&shell, cx);
-            shell.update(cx, |shell, _| {
-                assert!(shell.dictation.finish(job()).unwrap().is_none());
-                assert!(matches!(shell.dictation.phase, Phase::Idle));
-            });
-            let missing = tempfile::tempdir().unwrap();
-            let path = missing.path().join("ggml-base.en.bin");
-            let error = Transcriber::load(&path).map(drop).unwrap_err();
-            assert!(error.starts_with("Model not found. Download it with:"));
-            install(&shell, Some(Err(Failure::Model(error.clone()))), cx);
-            let (_, job) = start_stop(&shell, cx);
-            shell.update(cx, |shell, _| {
-                let failure = shell.dictation.finish(job()).map(drop).unwrap_err();
-                assert_eq!(failure.to_string(), format!("[STT] {error}"));
-                assert!(matches!(shell.dictation.phase, Phase::Idle));
-                shell.dictation.engine = Box::new(FakeEngine {
-                    starts: Rc::new(Cell::new(0)),
-                    denied: true,
-                    result: None,
-                });
-            });
-            shell.update(cx, |shell, cx| {
-                let origin = shell.dictation_origin(cx);
-                let failure = shell.dictation.toggle(origin).map(drop).unwrap_err();
-                assert_eq!(
-                    failure.to_string(),
-                    "[STT] Failed to start recording: microphone access denied"
-                );
-                assert!(matches!(shell.dictation.phase, Phase::Idle));
-            });
-        }
-        #[gpui::test]
-        fn shortcut_indicator_and_half_second_pulse_match_iced(cx: &mut TestAppContext) {
-            let _test_app = crate::test_app::Cleanup::new(cx);
-            let (_root, shell, cx) = h6_tests::sample(cx);
-            install(&shell, None, cx);
-            cx.update(|_, cx| {
-                let services = gitterm_core::preview::service::ServiceContext::production(
-                    &_root.path().join("live"),
-                    "dictation-test",
-                )
-                .unwrap();
-                chat::policy::install_live(services, cx).unwrap();
-            });
-            let mic = |shell: &Entity<Shell>, cx: &VisualTestContext| {
-                cx.read(|cx| shell.read(cx).dictation_indicator(cx).unwrap())
-            };
-            assert_eq!(mic(&shell, cx).label, "○");
-            cx.simulate_keystrokes("ctrl-space");
-            cx.run_until_parked();
-            assert_eq!(mic(&shell, cx).label, "● REC");
-            assert_eq!(
-                mic(&shell, cx).color,
-                workspace_bar::Colors::new(true).peach
-            );
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(499));
-            cx.run_until_parked();
-            assert_eq!(
-                mic(&shell, cx).color,
-                workspace_bar::Colors::new(true).peach
-            );
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(1));
-            cx.run_until_parked();
-            assert_eq!(mic(&shell, cx).color, workspace_bar::Colors::new(true).red);
-            cx.simulate_keystrokes("ctrl-space");
-            cx.run_until_parked();
-            assert_eq!(mic(&shell, cx).label, "○");
-            install(&shell, Some(Ok("spoken".into())), cx);
-            let (_, job) = start_stop(&shell, cx);
-            assert_eq!(mic(&shell, cx).label, "…");
-            assert_eq!(
-                mic(&shell, cx).color,
-                workspace_bar::Colors::new(true).yellow
-            );
-            shell.update_in(cx, |shell, window, cx| {
-                shell.finish_dictation(job(), window, cx)
-            });
-            assert_eq!(mic(&shell, cx).label, "○");
-        }
+    #[cfg(test)]
+    pub(crate) mod tests {
+        include!("dictation/tests.rs");
     }
 }
 
 #[cfg(not(feature = "stt"))]
 impl Shell {
     pub(crate) fn toggle_dictation(&mut self, _: &mut Window, _: &mut Context<Self>) {}
-    pub(crate) fn dictation_enabled(&self) -> bool {
+    pub(crate) fn dictation_enabled(&self, _: &App) -> bool {
         false
     }
-    pub(crate) fn dictation_indicator(&self, _: &App) -> Option<workspace_bar::News> {
+    pub(crate) fn dictation_indicator(&self, _: &App) -> Option<Anchor> {
         None
     }
 }

@@ -100,9 +100,21 @@ service Dictation {
   rpc Status(DictationStatusRequest) returns (DictationStatus);
   rpc WatchStatus(DictationStatusRequest) returns (stream DictationStatus);
   rpc Dictate(stream DictationClientMessage) returns (stream DictationServerMessage);
+  rpc InstallModel(InstallModelRequest) returns (DictationModel);
+  rpc CancelInstall(CancelInstallRequest) returns (CancelInstallResponse);
 }
 
 message DictationStatusRequest {}
+
+message InstallModelRequest {
+  string request_id = 1;
+}
+
+message CancelInstallRequest {
+  string request_id = 1;
+}
+
+message CancelInstallResponse {}
 
 enum DictationState {
   DICTATION_STATE_UNSPECIFIED = 0;
@@ -136,6 +148,8 @@ message DictationModel {
 message DictationInstallProgress {
   uint64 received = 1;
   uint64 total = 2;
+  string request_id = 3;
+  bool finishing = 4;
 }
 
 message DictationStatus {
@@ -145,6 +159,9 @@ message DictationStatus {
   DictationModel model = 4;
   DictationLimits limits = 5;
   DictationInstallProgress install = 6;
+  // Nonzero when an explicit click can start an installation.
+  uint64 install_bytes = 7;
+  string install_error = 8;
 }
 
 message DictationStart {

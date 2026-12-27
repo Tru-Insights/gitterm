@@ -50,6 +50,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleExecutable</key><string>gitterm-gpui</string>
     <key>GitTermAgentTaskStoreVersion</key><integer>1</integer>
+    <key>GitTermAgentOwnsDictation</key><true/>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
@@ -59,7 +60,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 codesign --force --deep -s - "$APP_DIR"
-"$SCRIPT_DIR/verify-gpui-bundle.sh" "$APP_DIR"
+"$SCRIPT_DIR/verify-gpui-bundle.sh" --agent-owned-stt "$APP_DIR"
 rm -rf -- "$DEST"
 mv -- "$APP_DIR" "$DEST"
 echo "App bundle created at: $DEST"

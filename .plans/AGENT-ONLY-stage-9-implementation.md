@@ -49,7 +49,7 @@
   the inference worker. Dictation adds no chat or terminal event work and
   has no idle polling or resident inference thread. The service allocates
   one bounded audio vector and passes a slice to Whisper.
-- Slice 2i waits for the owner's answer to O2 below. GPUI switch-over, microphone permission, the real launchd
+- Slice 2i is approved (O2 below). GPUI switch-over, microphone permission, the real launchd
   latency and contention measurements, and the final guards remain in
   their named slices. The mini can run the ignored transcript parity and
   RSS tests using `GITTERM_V6_STT_TEST_MODEL` set to a scratch model, with
@@ -147,7 +147,7 @@ head contains 1(b) and 1(d). `S/` is `gpui/crates/shell/src/`, `CH/` is
 | D2 | `C/dictation.rs:35-56` (`downmix_f32`, `downmix_i16`), `:58-79` (`resample`, linear, whole buffer), `:17-33` (`audio_stats`, over the **device-rate** mono samples, f64 sum of squares), `:82-86` (`should_transcribe`: 0.25 s minimum, near-silence by RMS and peak), `:90-114` (`recording_diagnostics`) | Framing and the silence filter. Resampling runs inside `Transcriber::transcribe` on the inference thread | **Client.** Downmix stays in the cpal callback, as in v6. The resampler becomes incremental and runs on the capture thread, with output bitwise equal to `resample` (§2.3). Samples stay f32 on the wire (decided). Statistics become running sums over the same pre-resample samples, in the same order, so the filter needs no whole buffer |
 | D3 | `S/dictation.rs:48-67` (`CoreEngine::stop`): model path `desktop_config_dir()/models/ggml-base.en.bin` (`:58-60`), then `Transcriber::load` and `transcribe` in one background job (`:62-65`) | GPUI loads the 148 MB model **on every utterance** and runs Whisper in-process on the GPUI background executor. `stt_model_path` is ignored | **Agent.** Removed from GPUI |
 | D4 | `C/dictation.rs:240-308` (`Transcriber`): `load` (`:245-268`, missing-model text with a `curl` command `:246-254`); `transcribe` (`:270-307`, greedy, `language=en`, `no_speech_thold 0.6`, thread count left at whisper.cpp's default `min(4, hardware_concurrency)`) | Model load and inference | **Agent**, behind the new core feature `stt-inference`. Parameters are unchanged; the thread count is set explicitly to the same value (§3) |
-| D5 | none | No install. A missing model surfaces only as the stderr `curl` hint (D4). There is no UI | Agent model status (§2.6), with an Install action if decided (§7, O2) |
+| D5 | none | No install. A missing model surfaces only as the stderr `curl` hint (D4). There is no UI | Agent model status (§2.6), with an Install action (§7, O2) |
 | D6 | `src/config_import.rs:55` (`("models", Plan::Copy)`) | The V5 first-launch import copied `models/` into the desktop root. That copy is the only model source on an upgraded Mac | One-time verified transfer into the agent root (§2.7). The source stays historical |
 | D7 | `C/settings.rs:220,683-686,710-712` (`stt_enabled` defaults to true; `stt_model_path`); `S/lib.rs:887-888` (`Dictation::new(settings.stt_enabled)`, read once at startup) | Enable flag read once. Path never read | Agent reads both from the Stage 4 `HostSettings` snapshot. GPUI follows `stt_enabled` live through `HostSettings.Watch` (§6.18) |
 | D8 | `S/dictation.rs:70-131` (`Origin`, `Phase`, `toggle`); `:134-152` (`dictation_origin`); `:236-257` (`dictation_target` rejects a closed, switched or replaced pane) | Destination binding by pane and view entity | **Client**, unchanged. A capture ID and a `Connecting` phase are added (§2.4) |
@@ -381,7 +381,7 @@ No existing field, number or RPC changes.
 | `Status(DictationStatusRequest) → DictationStatus` | `{revision, state, detail, model{file_name, sha256, bytes}, limits{sample_rate=16000, channels=1, encoding=F32_LE, max_frame_bytes, max_duration_ms}, install{received, total}?}`. `state` ∈ `READY`, `ACTIVE` (a capture is in progress), `DISABLED` (`stt_enabled` false), `MODEL_MISSING`, `MODEL_INCOMPATIBLE`, `PREPARING` (transfer, install or verification in progress) |
 | `WatchStatus(DictationStatusRequest) → stream DictationStatus` | A snapshot, then one event per state, model or limit change. `install` progress is coalesced to 1 % steps |
 | `Dictate(stream DictationClientMessage) → stream DictationServerMessage` | Client messages: `Start{capture_id, encoding, sample_rate, channels, language}`, `Started{}` (the microphone delivered its first callback), `Audio{seq, data}`, `Finish{samples}`, `Cancel{}`. Server messages: `Accepted{capture_id, limits}`, `Progress{phase: RECEIVING / TRANSCRIBING, received_ms, percent}`, `Result{capture_id, text}`, `Failed{code, message}` |
-| `InstallModel{request_id}` → receipt; `CancelInstall` | Only if the owner approves O2. Local owner only |
+| `InstallModel{request_id}` → receipt; `CancelInstall{request_id}` | Local owner only. The status watch carries the download size, progress and retry message |
 
 Rules:
 
@@ -396,16 +396,15 @@ Rules:
   until its `Result`, `Failed` or cancel. A `Start` while one is active gets
   `ALREADY_ACTIVE` before the microphone opens. There is no queue.
 - `capture_id` is a client UUID. Results are not durable. A capture whose
-  stream is gone has its buffer and result dropped. Nothing is retried,
-  because audio is not kept anywhere for a retry.
+  stream is gone releases its agent buffer and result. The client can replay
+  its in-memory take on a new stream with a fresh capture ID (§2.11).
 - **Opening the microphone.** After `Accepted` the client opens the device
   (§2.4). It sends `Started{}` when the first cpal callback has delivered
   samples, or `Cancel` if the open failed or the user aborted. The agent
   waits up to 10 s (`OPEN_TIMEOUT`, long enough for a Bluetooth headset that
   switches profile) and otherwise fails the capture with `MIC_TIMEOUT`.
-  `Audio` before `Started` is `INVALID_AUDIO`. The 3 s `STALLED` clock and the
-  real-time rate quota start at `Started`, never at `Accepted`, so a slow
-  device cannot be mistaken for a stall.
+  `Audio` before `Started` is `INVALID_AUDIO`. The 3 s `STALLED` clock starts
+  at `Started`, which lets a slow device open before the stall clock runs.
 - `seq` must increase by exactly 1. `data` must have a length that is a
   multiple of 4 and no larger than `max_frame_bytes`. A violation fails the
   capture with `INVALID_AUDIO`.
@@ -418,27 +417,23 @@ Rules:
      device rate (`downmix_f32` / `downmix_i16`, as v6 does in its callback)
      and `try_send` the chunk into a bounded device channel holding 2 s at
      the device rate. It never blocks and takes no lock (v6 locks a `Mutex`
-     here). A full device channel means the capture thread has stopped; the
-     chunk is counted as dropped and the capture fails as stalled.
+     here). A device error or local callback overrun finishes the take with
+     the audio already captured.
   2. **Capture thread (`gpui-dictation-capture`, §2.4):** receives chunks;
      updates the running statistics on these **pre-resample** device-rate
      samples, in order, with v6's f64 sum of squares (so `should_transcribe`
-     gives v6's answer); resamples incrementally to 16 kHz; cuts 100 ms
-     frames (1,600 f32 samples, 6,400 bytes, little-endian); pushes each
-     frame into the send queue.
-  3. **Sender task (GPUI background executor):** takes frames from the send
-     queue and writes them to the `Dictate` stream.
-- **Client stall rule (the one "2 s").** The send queue holds 20 frames,
-  2 s of audio. When the capture thread finds the queue full for a new
-  frame, 2 s of audio is waiting unsent, so the link or the agent has
-  stalled: capture stops, the client sends `Cancel`, and the indicator shows
-  "Dictation stalled · retry" (§6.7).
+     gives v6's answer); resamples incrementally to 16 kHz and appends the
+     samples to a take that grows as audio arrives.
+  3. **RPC sender (agent transport runtime):** reads the take by offset,
+     writing 100 ms frames (1,600 f32 samples, 6,400 bytes, little-endian)
+     and a final partial frame when needed. A slow agent can delay the
+     sender while device capture continues.
 - **Wire format (decided).** Mono, 16 kHz, **f32**: 64 kB per captured
   second over loopback. The samples Whisper receives are bit-for-bit the ones
   v6 passed to `state.full` (the incremental resampler is bitwise equal to
   `resample`), so transcripts can match v6 exactly. `max_frame_bytes` =
   32,000 (0.5 s).
-- **Duration.** `max_duration_ms` = 300,000 (19.2 MB of f32; O3). The client
+- **Duration.** `max_duration_ms` = 600,000 (38.4 MB of f32; O3). The client
   stops capture at the limit and sends `Finish`. The agent refuses bytes past
   the limit with `TOO_LONG`. v6 has no limit (§6).
 - **Silence filter.** At stop the client applies `should_transcribe` to its
@@ -449,7 +444,7 @@ Rules:
   `gpui.stderr.log`; the indicator shows the short reason (§2.5).
 - **Transient audio.** The agent holds frames in one `Vec<f32>` per capture,
   in memory, and passes it to Whisper without a copy. Audio is never written
-  to disk, logs, transcripts, receipts or retry payloads. Agent logs record
+  to disk, logs, transcripts or receipts. Agent logs record
   `capture_id`, duration, byte count, phase timings and outcome only, never
   audio bytes and never the transcript text.
 
@@ -477,8 +472,8 @@ AwaitingAccess shows "Waiting for microphone access".
 | Focus moves to another pane or view | Nothing; the origin stays bound | Nothing | Nothing (v6) | Nothing (v6) |
 | Origin pane closed, switched or replaced | Abort as the toggle. When `Accepted` arrives the client re-checks `dictation_target` and sends `Cancel` instead of opening the microphone | Abort as the toggle | Stop capture, `Cancel`, discard (§6.19; v6 kept recording) | `Cancel`; the agent aborts Whisper (§2.5) |
 | Client timeout | No `Accepted` within 2 s of `Start`: close the stream; "Agent didn't answer · retry" | No `Started` within 10 s of `Accepted` (the agent's `OPEN_TIMEOUT` applies too): `Stop`, `Cancel`; "Microphone didn't start · retry" | — | Result timeout (§2.5) |
-| `Failed{…}` | Show the reason (§2.11), `Idle` | `Stop`, show the reason | Stop capture, discard, show the reason | Show the reason |
-| Link lost | As the timeout | `Stop`; "Dictation interrupted · retry" | §2.11 | §2.11 |
+| `Failed{…}` | Show the reason (§2.11), `Idle` | `Stop`, show the reason | Retain audio and keep capturing; recover the stream as in §2.11 | Retain audio and show the reason or retry as in §2.11 |
+| Link lost | As the timeout | Once the device opens, keep its audio and recover the stream | §2.11 | §2.11 |
 | Quit (`lifetime::quit`) | Close the stream | `Stop`, `Cancel` | `Stop`, `Cancel`; the recording is discarded, never transcribed or inserted | `Cancel`; the agent aborts Whisper. Quit does not wait for a result |
 
 The origin-closed rule is event-driven: the dictation state observes the
@@ -568,9 +563,9 @@ whether they are exactly 0.0.
   prompt) and treats exact zeros during OpeningMic as "Waiting for
   microphone access".
 
-**Progress.** `Progress{RECEIVING}` is sent at most once per second during
-capture. `TRANSCRIBING{percent}` comes from whisper-rs 0.15.1
-`FullParams::set_progress_callback_safe` (present in the locked crate,
+**Progress.** `Progress{RECEIVING}` is sent at most once per second of
+received audio during capture. `TRANSCRIBING{percent}` comes from
+whisper-rs 0.15.1's `FullParams::set_progress_callback_safe` (present in the locked crate,
 `whisper_params.rs:571`), sent in 10 % steps only.
 
 **Cancel.** A client `Cancel`, a dropped stream or a closed destination has
@@ -585,9 +580,10 @@ two cases:
 **Stalls.** The agent's 3 s clock starts at `Started` (§2.2). From then,
 no `Audio` for 3 s fails the capture with `STALLED`: the callback stopped
 (device removed) or the link stalled. A device that is slow to open is
-covered by `OPEN_TIMEOUT` instead, and a muted device still sends frames. After `Finish`, the client waits for `Result` for up to the
-measured inference p99 at that length plus 10 s (slice 0 fixes the
-constants), then cancels with "Dictation timed out · retry".
+covered by `OPEN_TIMEOUT` instead, and a muted device still sends frames.
+The client allows 20 s plus half the recording's duration (320 s at ten
+minutes) without send progress during the final flush and for a result
+after sending `Finish`. A timeout triggers the retry policy in §2.11.
 
 ### 2.6 Model status
 
@@ -602,8 +598,7 @@ trusted.
   mtime equal the receipt's. Nothing is hashed or loaded.
 - `PREPARING` while a transfer, install or adoption runs.
 - `MODEL_MISSING` if the model is absent and no transfer source exists.
-  `detail` names the agent-root path. If O2 is approved, the client offers
-  **Install speech model**.
+  `detail` names the agent-root path. The client offers **Install speech model**.
 - `MODEL_INCOMPATIBLE` if a transfer, install or adoption failed the format
   check or the trial load. `detail` gives the reason, such as a bad magic
   number, unexpected hyper-parameters or a whisper load error.
@@ -651,12 +646,15 @@ atomically activated, with the source kept historical.
    check and use), and the copy is renamed over the placed file with a new
    receipt, `origin: placed`. Until then the status is `PREPARING`.
 
-**Model install (owner decision O2).** If approved, `InstallModel` downloads
-the pinned upstream URL, the same one v6's error text prints
-(`C/dictation.rs:252`), into the staging name. It checks the pinned digest and
-the format, trial-loads, then activates as above with `origin: install`. It
-is resumable, cancellable and local owner only. It runs only when the owner
-clicks, never automatically.
+**Model install (owner decision O2).** On an explicit local-owner click,
+`InstallModel` downloads the pinned publisher revision to a private staging
+file. The agent uses HTTPS, including redirects, a generic client name, and
+byte ranges to resume an interrupted download. The download and the printed
+hint use the same URL, size and SHA-256 pin. The agent checks size, digest
+and format, trial-loads, then activates with `origin: install` using the
+receipt journal. `CancelInstall` keeps the staged bytes for another click
+and leaves the current model alone. The indicator shows size, progress and
+a retry message. The app never downloads or opens the model.
 
 ### 2.8 Quotas
 
@@ -665,9 +663,9 @@ clicks, never automatically.
 | Principal | local owner on loopback only | `PermissionDenied` |
 | Captures per host | 1 active, from `Start` to its outcome; no queue (decided) | `ALREADY_ACTIVE`, before the microphone opens |
 | Inference | on one dedicated blocking thread, never the tonic runtime; Whisper's own worker count fixed (§3) | — |
-| Capture duration and bytes | 300 s, 19,200,000 bytes | `TOO_LONG` |
+| Capture duration and bytes | 600 s, 38,400,000 bytes | `TOO_LONG` |
 | Frame size | 32,000 bytes, a multiple of 4 | `INVALID_AUDIO` |
-| Rate | `received_ms ≤ elapsed_since_Started + 2,000 ms` | `INVALID_AUDIO`. This stops a client pushing faster than real time |
+| Rate | Replay may send at transport speed within the capture and frame limits | — |
 | Start, open and stall | `Start` within 2 s of the stream opening; `Started` within 10 s of `Accepted`; after `Started`, no 3 s gap | `InvalidArgument`, `MIC_TIMEOUT`, `STALLED` |
 
 There is no time-window quota, because the only admitted principal is the
@@ -678,8 +676,9 @@ host's own owner and only one capture runs at a time (O8).
 The client keeps microphone permission (its bundle string, D13), device
 selection and capture (D1, on its capture thread), framing and the silence
 filter (D2, §2.3), destination binding (D8), insertion (D9), the indicator,
-and the `SttToggle` shortcut and menu (D10, D11). It holds no model, path or
-inference code, and no audio after a frame is sent.
+and the `SttToggle` shortcut and menu (D10, D11). The app retains each take
+in memory until delivery, discard, destination close or quit. The agent
+owns the model and inference code.
 
 ### 2.10 iOS (IPHONE-DICTATION, decided)
 
@@ -704,11 +703,15 @@ change it.
   example "Agent stopped · Start", "Update agent", "Speech model missing",
   "Dictating elsewhere" (`ACTIVE`) or "Dictation off", and offers the Stage 8
   repair action where one exists.
-- If the link is lost mid-capture, the client stops cpal, discards its frames
-  and shows "Dictation interrupted · retry". After reconnect a new deliberate
-  recording is needed. The original origin is not reused.
-- If the link is lost while transcribing, the agent drops the job because the
-  stream is gone. The client returns to idle with the same retry message.
+- After a lost link, agent restart, stream stall or result timeout, the
+  client waits for Ready and replays the retained take once with a new
+  capture ID. If the microphone is still recording, the replay catches up
+  and continues from the same buffer without reopening the device.
+- If replay fails, the indicator keeps a Retry action and the reason. Click
+  Retry or press Ctrl-Space to send the same audio again. Ctrl-Space during
+  automatic recovery or transcription leaves the take in place. Discard
+  releases it. Only a result from the current request can reach the
+  original destination.
 - **`stt_enabled` is live.** GPUI follows it through `HostSettings.Watch`
   and the agent through its settings snapshot (v6 read it once at startup).
   Turning it off makes the next toggle show "Dictation off". A capture the
@@ -806,7 +809,7 @@ bar below checks that inference does not starve PTY and chat I/O.
 
 **Latency bar, measured on the gate machine in slice 0, then in slices 2
 and 3.** Fixtures are generated at test time with macOS `say` into 16 kHz f32
-at 3, 10, 30, 60 and 300 s, with known text. No audio is committed, because
+at 3, 10, 30, 60 and 600 s, with known text. No audio is committed, because
 the repository is public.
 
 - **Baseline:** today's in-process path. That is `Transcriber::load` plus
@@ -845,14 +848,12 @@ the repository is public.
 
 **Memory.**
 
-- **Client:** at most 2 s of 16 kHz frames in the send queue (128 kB) and
-  2 s of device-rate mono samples in the device channel (384 kB at 48 kHz),
-  plus cpal's own buffer.
-  The v6 whole-recording f32 buffer goes: 57.6 MB at 300 s and 48 kHz today
-  becomes about 0 MB. The silence statistics are three running numbers.
-- **Agent:** one capture at a time: at most 19.2 MB of f32, passed to Whisper
-  without a copy, plus the model and Whisper state (slice 0 measures peak
-  RSS). No queued buffers.
+- **Client:** one retained 16 kHz f32 take growing to at most 38.4 MB at ten
+  minutes, a bounded device channel (384 kB at 48 kHz), and transient wire
+  frames. The silence statistics are running counters.
+- **Agent:** one capture at a time. The f32 buffer grows as frames arrive,
+  up to 38.4 MB, and is passed to Whisper without a copy. Total RSS also
+  includes the loaded model and Whisper state. There are no queued recordings.
 - After each job, agent RSS returns to within 20 MB of its pre-job value. A
   test asserts this over 20 consecutive 30 s jobs.
 
@@ -1133,7 +1134,8 @@ That command covers lib and bin targets only, which is the shipped code,
   proof. The coordinator runs it and acts on failures. eslogger needs root
   and Full Disk Access. The owner grants Full Disk Access to the gate
   terminal once, and adds a passwordless sudoers entry on the mini that is
-  limited to `/usr/bin/eslogger` (O9). The script runs `sudo -n eslogger` and
+  limited to `/usr/bin/eslogger` (O9). Both grants can be removed after the
+  mini no longer needs the gate. The script runs `sudo -n eslogger` and
   fails as an error, not a pass, if sudo asks for a password.
 - **Run time.** The per-PR run is 13 scenarios × 4 agent states, at about
   20 s each (launch to ready about 5 s, scenario about 10 s, quit about 3 s,
@@ -1254,9 +1256,9 @@ its slice is reverted.
 |---|---|---|---|
 | 0 | Precondition, measurement and inventory test | Merge `origin/v6`; the precondition checks above (P2's recorded vector included); measure the in-process latency and memory baseline (§3, `examples/stt_bench.rs`, development only), v6's toggle-to-first-sample time, and the launchd-started candidate's environment; name the mini's loopback input device for §3 and G5; build the microphone probe bundle and record the TCC results (§2.5); pin the `ggml-base.en.bin` digest; record the iOS recognizer configuration; resolve G2's symbol paths; record G4's current import set; check whether `src/main.rs` still compiles (G3); check P11 and W12 reachability, and whether `hold_source` and the recovery marker survive (W3, W4). Add `tests/client_ownership_inventory.rs`: it runs the §1.2 scan and compares the sites with `gpui/ownership-guard/inventory.toml` (one row per site, keyed by file, enclosing function and pattern, with its owner). Add `tests/client_ownership_core_scan.rs` and `core-allowlist.toml` (§4), from which the §1.2 wrapper list is derived | `client_ownership_inventory_has_an_owner_for_every_site`: fails on a site with no row, on a row with no site, and on a row whose owner is an earlier stage (reported as that stage's gap). Its negative control plants an unlisted `Command::new` in a fixture source string. `core_scan_pins_every_ungated_site` (negative control: an ungated `tokio::process::Command::new` with no row) |
 | 1 | Core feature split and streaming framing | `gitterm-core`: `stt-capture = [cpal]` (`Recorder`, downmix, incremental resampler, f32 framer, running stats) and `stt-inference = [whisper-rs]` (`Transcriber`, with progress and abort hooks and the explicit thread count). GPUI selects both until slice 3; the root default `stt` selects inference. No GPUI behaviour change | `chunked_resampler_matches_whole_buffer` (random input at 44.1/48/16 kHz, arbitrary chunk splits, bitwise-equal f32); `running_stats_match_should_transcribe` (the threshold edge cases from `C/dictation.rs:347-358`); `f32_framer_emits_100ms_frames_and_flushes_tail`; `capture_feature_builds_without_whisper` (CI `cargo check -p gitterm-core --no-default-features --features stt-capture`) |
-| 2 | Agent `Dictation` service (additive) | Proto, service, status and watch, admission, quotas, the inference thread at `USER_INITIATED`, the one-time transfer and adoption, capability `dictation_v1`. No client uses it yet | `dictation_admits_only_local_owner` (shared bearer on loopback and remote, phone, wrong token); `start_refused_before_accept_when_disabled_missing_incompatible_preparing`; `second_start_gets_already_active` (while receiving and while transcribing); `limits_refuse_oversize_frame_unaligned_bytes_seq_gap_too_long_and_faster_than_realtime`; `stall_fails_capture_after_3s`; `cancel_aborts_inference` (abort-callback count > 0, no `Result`); `dropped_stream_frees_buffer`; transfer: `transfer_refuses_symlink_hardlink_wrong_owner_bad_magic`, `transfer_resumes_after_interrupt`, `receipt_prevents_second_import`, `deleted_agent_model_is_missing_not_reimported`, `placed_model_adopted_once`; `status_start_loads_no_model` (instrumented load count 0 across 10 service starts with a receipt); `audio_never_persisted` (scan the agent root and log for a fixture byte signature after 20 captures); `transcript_text_not_logged`; `rss_returns_after_jobs`; `status_watch_emits_only_on_change`; `transcript_matches_in_process` (the §3 fixtures, byte-identical) |
-| 2i | Model install (only if O2 is approved) | `InstallModel` and `CancelInstall`: pinned URL and digest, staging, trial load, resume, progress | `install_refuses_digest_mismatch`; `install_resumes_partial`; `install_cancel_leaves_inactive`; `install_requires_local_owner`. All use a local HTTP fixture with no external network |
-| 3 | GPUI cutover | `Engine` becomes capture on its own thread plus a `Dictate` stream to the local agent; the `Connecting` phase with its three steps (§2.4) and `Started`; the microphone opens after `Accepted`; capture ID binding; the in-process authorization status and request, and the zero-frame fallback (§2.5); the origin-release observation; the quit drain; `DictationIndicator` entity; status-driven availability through `WatchStatus`; `stt_enabled` live from `HostSettings`; `[STT]` text moves to the indicator; delete the GPUI model path and `Transcriber` use; GPUI `stt` → `gitterm-core/stt-capture` | The existing `S/dictation.rs` tests, ported to a fake agent (origin kept across a focus switch, closed or replaced pane writes nowhere, capture layers respected, Preview refusal, second toggle during transcription, silent, empty and failed results); new: `unavailable_agent_never_opens_microphone` (engine `start` count 0 for stopped, outdated, missing model, `ACTIVE`); `connecting_phase_toggle_focus_close_and_timeout` (in each step: a second toggle aborts, focus change keeps the origin, a closed origin cancels, no `Accepted` in 2 s and no `Started` in 10 s time out; engine `start` count 0 before `Accepted`, stream dropped on its thread after); `agent_stall_clock_starts_at_started` (a fake device that takes 5 s to deliver its first callback is not `STALLED`; one that stops after `Started` is, after 3 s); `indicator_text_per_connecting_step`; `capture_runs_off_ui_thread` (the fake engine records its thread; start and drop on the same non-UI thread); `running_stats_use_pre_resample_samples`; `denied_status_never_opens_device` (Denied and Restricted: engine `start` count 0, settings action shown); `not_determined_requests_before_start` (no `Start` until the fake request answers; a grant then records; a refusal shows the denied text; a toggle during the prompt returns to `Idle`); `muted_or_virtual_device_zero_frames_show_device_text` (Authorized, exact zeros: the fallback text, `Cancel` at stop, no `STALLED`); `unreadable_status_falls_back_to_zero_detection`; `client_stall_cancels_when_send_queue_full`; `link_loss_stops_capture_discards_and_offers_retry`; `closing_origin_during_recording_stops_capture`; `quit_during_capture_cancels_within_1s`; `stt_enabled_follows_host_settings_live` (off: next toggle shows "Dictation off"; an accepted capture finishes; on again: available without restart); `remote_pane_dictates_to_local_loopback` (the fake remote agent gets zero `Dictation` calls; the text reaches the remote composer through the existing path); `late_or_duplicate_result_inserted_once`; `silent_recording_sends_cancel_not_finish`; `auto_stop_at_300s` (simulated clock); `stt_errors_shown_in_indicator`; `pulse_and_progress_render_only_indicator` (render counters); the idle budget assertion from §3 |
+| 2 | Agent `Dictation` service (additive) | Proto, service, status and watch, admission, quotas, the inference thread at `USER_INITIATED`, the one-time transfer and adoption, capability `dictation_v1`. No client uses it yet | `dictation_admits_only_local_owner` (shared bearer on loopback and remote, phone, wrong token); `start_refused_before_accept_when_disabled_missing_incompatible_preparing`; `second_start_gets_already_active` (while receiving and while transcribing); `limits_refuse_oversize_frame_unaligned_bytes_seq_gap_too_long`; `ten_minute_agent_memory_and_result_latency` (transport-speed replay); `stall_fails_capture_after_3s`; `cancel_aborts_inference` (abort-callback count > 0, no `Result`); `dropped_stream_frees_buffer`; transfer: `transfer_refuses_symlink_hardlink_wrong_owner_bad_magic`, `transfer_resumes_after_interrupt`, `receipt_prevents_second_import`, `deleted_agent_model_is_missing_not_reimported`, `placed_model_adopted_once`; `status_start_loads_no_model` (instrumented load count 0 across 10 service starts with a receipt); `audio_never_persisted` (scan the agent root and log for a fixture byte signature after 20 captures); `transcript_text_not_logged`; `rss_returns_after_jobs`; `status_watch_emits_only_on_change`; `transcript_matches_in_process` (the §3 fixtures, byte-identical) |
+| 2i | Model install (O2) | `InstallModel` and `CancelInstall`: pinned URL and digest, staging, trial load, resume, progress | `install_refuses_digest_mismatch`; `install_resumes_partial`; `install_cancel_leaves_inactive`; `install_requires_local_owner`. All use a local HTTP fixture with no external network |
+| 3 | GPUI cutover | `Engine` becomes capture on its own thread plus a `Dictate` stream to the local agent; the `Connecting` phase with its three steps (§2.4) and `Started`; the microphone opens after `Accepted`; capture ID binding; the in-process authorization status and request, and the zero-frame fallback (§2.5); the origin-release observation; the quit drain; `DictationIndicator` entity; status-driven availability through `WatchStatus`; `stt_enabled` live from `HostSettings`; `[STT]` text moves to the indicator; delete the GPUI model path and `Transcriber` use; GPUI `stt` → `gitterm-core/stt-capture` | The existing `S/dictation.rs` tests, ported to a fake agent (origin kept across a focus switch, closed or replaced pane writes nowhere, capture layers respected, Preview refusal, second toggle during transcription, silent, empty and failed results); new: `unavailable_agent_never_opens_microphone` (engine `start` count 0 for stopped, outdated, missing model, `ACTIVE`); `connecting_phase_toggle_focus_close_and_timeout` (in each step: a second toggle aborts, focus change keeps the origin, a closed origin cancels, no `Accepted` in 2 s and no `Started` in 10 s time out; engine `start` count 0 before `Accepted`, stream dropped on its thread after); `indicator_text_per_connecting_step`; `capture_runs_off_ui_thread` (the fake engine records its thread; start and drop on the same non-UI thread); `running_stats_use_pre_resample_samples`; `denied_status_never_opens_device` (Denied and Restricted: engine `start` count 0, settings action shown); `not_determined_requests_before_start` (no `Start` until the fake request answers; a grant then records; a refusal shows the denied text; a toggle during the prompt returns to `Idle`); `muted_or_virtual_device_zero_frames_show_device_text` (Authorized, exact zeros: the fallback text, `Cancel` at stop, no `STALLED`); `unreadable_status_falls_back_to_zero_detection`; `paused_agent_does_not_interrupt_ten_seconds_of_recording`; `agent_restart_mid_recording_replays_the_whole_take`; `device_error_finishes_two_minutes_of_audio`; `closing_origin_during_recording_stops_capture`; `quit_during_capture_cancels_within_1s`; `stt_enabled_follows_host_settings_live` (off: next toggle shows "Dictation off"; an accepted capture finishes; on again: available without restart); `remote_pane_dictates_to_local_loopback` (the fake remote agent gets zero `Dictation` calls; the text reaches the remote composer through the existing path); `restart_transcribing_resend_failure_then_click_inserts_once_in_composer`; `missing_result_automatically_resends_after_deadline`; `closed_destination_releases_kept_take`; `app_quit_releases_kept_take`; `silent_recording_sends_cancel_not_finish`; `auto_stop_at_600s` (simulated clock); `stt_errors_shown_in_indicator`; `pulse_and_progress_render_only_indicator` (render counters); the idle budget assertion from §3 |
 | 4a | Recreate directory and resume (W11, implemented) | GPUI sends a separate `Find.RecreateDirectory` request before resuming. The agent matches the request to the current recorded cwd and creates it using a cancellation-aware, symlink-safe directory walk. No workspace-catalog containment applies | `find_recreate_directory_requires_owner_action`; `find_sidebar_review_f4_recreate_managed_worktree_uses_repo_workspace`; `stage7_agent_down_trace` with a planted client mkdir |
 | 4b | Unowned client work (P6, P11, B3, implemented) | P6: GPUI asks the agent's PR review action for the checkout and uses its reply. P11: the agent's Claude registry owns external Codex process observation. B3: the PTY emits the URL to the run tab and only the changed visible bottom panel is notified | `pr_review_checkout_is_resolved_by_owner`; `hosted_codex_cards_follow_the_launch_across_bash_and_reattach`; `run_url_uses_pty_event_without_scanning_panes`, `run_url_desktop_source_has_no_pane_scan` and `run_url_change_notifies_only_the_bottom_panel` |
 | 5 | Stage 9 floor, Preview, lock and core gating | Raise the local client floor through the Stage 4 mechanism. Delete every `STAGE9-FLOOR` item Stage 8 leaves: **both** Preview compatibility spawns in `S/chat/preview_agent.rs` (P1 `serve --preview-claude <root> <cwd> <uid>` and P2 `serve --addr 127.0.0.1:0`, or Stage 8's recorded literal) and **both** branches that choose them (no agent installed; `Handshake` without `preview_agent_v1`), so Preview shows Stage 8's read-only panel in both cases with no **Start agent**, **Update agent** or **Update now** (P3); and the agent's legacy `ReadFile`/`ListDir` handlers, which the agent now refuses for every caller (only the directory-only picker `ListDir` stays). The client's legacy-shape sender for older remote hosts stays (R1). Remove the STAGE9-FLOOR shared-guidelines seed in `S/chat/remote.rs` when the legacy Claude launch is cut over, and drop its three `ensure_guidelines_file` core-allowlist rows. Delete `Lifetime::acquire`'s directory creation and lock; add the agent's single-instance claim and its `ActivateDesktopState` fence (§2.12). Move core's and `gitterm-browser`'s spawn, listen, watch and write entry points and the `notify`, `warp` and `axum` dependencies behind `agent-host` (§4, Structure). **Stage 8 tests changed or replaced:** `legacy_handlers_listed` is replaced by `no_stage9_floor_markers_remain`; `gpui_spawns_only_os_activation` loses its `S/chat/preview_agent.rs` exception (only `S/os_activation.rs` is allowed, and a planted P1 or P2 vector now fails it); `preview_runs_bundle_agent` keeps its `PreviewAgent` assertions and drops the compatibility-spawn ones, which the two Preview tests below replace | `stage9_floor_refuses_older_clients` (a fixture client below the floor gets "Update GitTerm"); `preview_without_agent_spawns_nothing` (no agent installed: no child process by descendant sampling, the read-only panel, no Start, Update agent or Update now); `preview_with_pre_stage8_agent_spawns_nothing` (an agent whose `Handshake` lacks `preview_agent_v1`: the same assertions); `legacy_read_shapes_refused_for_every_caller` (with and without `gitterm-stage8: v1`, local owner and shared bearer); `picker_listdir_still_served`; `legacy_shape_sent_only_to_remote_without_content_v1` (R1); `no_stage9_floor_markers_remain` (counts 0); `second_gpui_instance_refused_by_agent`, `gpui_creates_no_lock_file`, `activate_desktop_state_fenced_by_agent` (§2.12); `core_host_entry_points_need_agent_host` (compile probes: each gated function, in both crates, fails to build in a fixture crate without `agent-host`) |
@@ -1280,18 +1282,17 @@ so no Stage 9 slice touches them.
    historical file, so disk use doubles until the owner deletes the old copy.
 3. **Model problems are visible.** v6 printed a `curl` command to stderr only.
    Missing or incompatible models now show in the mic indicator, with
-   **Install speech model** if O2 is approved.
+   **Install speech model** when a download is available.
 4. **`[STT]` errors move from stderr to the indicator.** Start failures,
    model and transcription errors, the terminal write failure and the
    silence notes show in the indicator and its tooltip. The detail stays in
    `gpui.stderr.log`.
-5. **A 300 s maximum per recording** (O3). v6 was unbounded, and its memory
+5. **A 600 s maximum per recording** (O3). v6 was unbounded, and its memory
    grew with the recording.
-6. **Link loss discards the recording.** An interrupted capture or
-   transcription shows "retry", and the audio is gone. v6 had no link to lose.
-7. **A stalled agent cancels the recording.** When the send queue is full,
-   2 s of audio is waiting unsent, and capture stops with "Dictation stalled
-   · retry". v6 buffered locally and never stalled.
+6. **Link loss triggers replay.** The client retains the audio in memory
+   and retries with a new capture ID when the agent is ready.
+7. **A stalled agent leaves the microphone running.** The client continues
+   keeping the audio through the ten-minute limit.
 8. **Microphone permission is explained.** GPUI reads the authorization
    status itself. The first time, it asks for access before recording, and
    the indicator says it is waiting for access. When access is off, nothing
@@ -1360,14 +1361,14 @@ so no Stage 9 slice touches them.
 | # | Decision | Recommendation or outcome | Who |
 |---|---|---|---|
 | O1 | Keep the Whisper model loaded between utterances | **No, load per request** (v6 GPUI parity, and inside the latency bar). Residency would be a cache: about the model's working set held for the life of the agent, plus an invalidation rule tied to the receipt digest. The repo rules need an explicit request and review for that. Revisit only if slice 0 shows the load dominates short utterances | Coordinator |
-| O2 | An agent-side **Install speech model** action | **Open: the owner has not decided. Recommended yes.** It runs only on the owner's click, local owner only, downloads the URL v6 already prints with a pinned digest, and is resumable. Without it, a Mac with no V5 model has no way to get one except placing a file by hand | Owner |
-| O3 | Maximum recording length | **300 s** (19.2 MB of f32). Long enough not to cut normal dictation, and it bounds agent memory. v6 had no limit | Owner |
+| O2 | An agent-side **Install speech model** action | **decided 2026-12-14**. Only on a click, local owner only, with the pinned URL and SHA-256 digest, resumable and cancellable | Owner |
+| O3 | Maximum recording length | **decided 2026-12-14**. 600 s (38.4 MB of f32). At the limit, stop and deliver the text of the recording | Owner |
 | O4 | `stt_model_path` | **Keep it ignored, as v6 is**, and keep round-tripping it (Stage 4). Honouring it now would change which model loads | Coordinator |
 | O5 | Transfer acceptance | **Format check plus trial load. Record the digest; do not require the known one.** A custom Whisper model at the v6 path keeps working. Install alone pins the digest | Coordinator |
 | O6 | Preview's agent | *Decided:* follow Stage 8's local-owner `PreviewAgent` stream (D11). Stage 9 deletes both `STAGE9-FLOOR` compatibility spawns (P1, P2), both branches that choose them, and the legacy read handlers (slice 5) | Coordinator, decided |
 | O7 | Client runtime files and calls | *Decided:* The client keeps the scoped launchctl call, `gpui.stderr.log` (W1), the Safe Mode marker (W2), the presentation outbox (W15), and the startup retry marker (W16). The recovery marker follows Stage 8 W6 (Stage 6). The agent owns the instance lock (C9) | Coordinator, decided |
 | O8 | A time-window STT quota | **None.** Only the host's own owner is admitted, and one capture runs at a time | Coordinator |
-| O9 | Run eslogger on the mini for G5 | **Yes.** It is the only check that catches short-lived spawns and writes made by dependencies. It needs two one-time owner actions on the mini: Full Disk Access for the gate terminal, **and** a passwordless sudoers entry limited to `/usr/bin/eslogger` (for example `/etc/sudoers.d/gitterm-eslogger`, edited with `visudo`). CI runs only the launch, idle and quit cross-check | Owner (one-time action) |
+| O9 | Run eslogger on the mini for G5 | **decided 2026-12-14**. The mini only. Grant Full Disk Access to the gate terminal and add a passwordless sudoers entry limited to `/usr/bin/eslogger` using `visudo`. Both grants can be removed afterwards. CI runs the launch, idle and quit cross-check | Owner (one-time action) |
 | O11 | If the latency bar fails only under launchd | **Measure first; do not pre-empt.** If it fails, the options are a lower Whisper thread count, or `ProcessType` in the plist the installer writes (`Interactive` lifts launchd's limits for the whole agent, so it needs the owner). Slice 0's numbers decide | Coordinator; owner if `ProcessType` |
 | C1 | Attachments | *Decided:* Stage 8 D8. The agent's `PrepareImage` keeps `sips`, so output bytes match v6. Former slice 5a and O10 are deleted | Coordinator, decided |
 | C2 | Turn snapshots | *Decided:* Stage 8 M1. Former slice 5b's snapshot part is deleted | Coordinator, decided |

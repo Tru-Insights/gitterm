@@ -1,6 +1,6 @@
 use std::{ffi::c_void, path::Path};
 
-use super::resample;
+use super::{resample, SPEECH_MODEL};
 
 fn v6_thread_count() -> i32 {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(4) as i32)
@@ -45,8 +45,11 @@ impl Transcriber {
                 "Model not found. Download it with:\n  \
                  mkdir -p \"{model_dir}\" && \\\n  \
                  curl -L -o \"{}\" \\\n  \
-                 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
-                model_path.display()
+                 {}\n  Expected {} bytes, SHA-256 {}",
+                model_path.display(),
+                SPEECH_MODEL.url,
+                SPEECH_MODEL.bytes,
+                SPEECH_MODEL.sha256
             ));
         }
         let path = model_path.to_str().ok_or_else(|| {

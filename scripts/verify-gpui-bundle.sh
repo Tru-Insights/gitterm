@@ -82,6 +82,10 @@ case "$ICON" in */*|.|..) die "Invalid icon name: $ICON" ;; esac
 case "$ICON" in *.icns) ;; *) ICON="$ICON.icns" ;; esac
 [ -s "$APP/Contents/Resources/$ICON" ] || die "Missing icon: $ICON"
 codesign --verify --deep --strict "$APP" || die "Invalid code signature: $APP"
+# Installers use the signed bundle's ownership marker for format selection.
+if [ "$(/usr/libexec/PlistBuddy -c 'Print :GitTermAgentOwnsDictation' "$PLIST" 2>/dev/null)" = true ]; then
+    AGENT_OWNS_STT=true
+fi
 SYMBOLS=$(mktemp "${TMPDIR:-/tmp}/gitterm-gpui-symbols.XXXXXX")
 trap 'rm -f "$SYMBOLS"' EXIT
 if [ "$AGENT_OWNS_STT" = true ]; then
@@ -92,8 +96,9 @@ if [ "$AGENT_OWNS_STT" = true ]; then
         die "Desktop contains Whisper inference symbols: $BINARY"
     fi
     nm -arch arm64 -a "$AGENT" > "$SYMBOLS" || die "Cannot inspect agent symbols"
-    for symbol in whisper_init whisper_full ggml_init; do
-        grep -Eq "[[:space:]]_$symbol" "$SYMBOLS" || die "Agent lacks $symbol symbols"
+    # The pinned whisper-rs binding uses a separate state for each job.
+    for symbol in whisper_init_from_file_with_params_no_state whisper_full_with_state ggml_init; do
+        grep -Eq "[[:space:]]_${symbol}$" "$SYMBOLS" || die "Agent lacks $symbol symbols"
     done
     for executable in "$BINARY" "$AGENT"; do
         entitlements=$(codesign -d --entitlements - "$executable" 2>/dev/null) ||

@@ -14,12 +14,28 @@ mod inference;
 #[cfg(feature = "stt-inference")]
 pub use inference::*;
 
+#[cfg(feature = "stt-inference")]
+pub const SPEECH_MODEL: SpeechModel = SpeechModel {
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin",
+    bytes: 147_964_211,
+    sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+};
+
+#[cfg(feature = "stt-inference")]
+pub struct SpeechModel {
+    pub url: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+}
+
 pub const SAMPLE_RATE: u32 = 16_000;
+pub const MAX_DURATION_MS: u32 = 600_000;
+pub const DURATION_LIMIT_MESSAGE: &str = "Dictation is limited to ten minutes";
 
 /// Iced's `SttTranscriptReady` terminal delivery: raw UTF-8, with no paste
 /// envelope, newline conversion, or submit appended.
-pub fn terminal_transcript_bytes(text: String) -> Vec<u8> {
-    text.into_bytes()
+pub fn terminal_transcript_bytes(text: &str) -> &[u8] {
+    text.as_bytes()
 }
 
 #[cfg(any(feature = "stt-inference", test))]
@@ -52,8 +68,8 @@ mod tests {
     #[test]
     fn terminal_transcript_bytes_match_iced_write() {
         let text = "  spoken café\r\nnext\n\x1b[201~  ";
-        assert_eq!(terminal_transcript_bytes(text.into()), text.as_bytes());
-        assert!(terminal_transcript_bytes(String::new()).is_empty());
+        assert_eq!(terminal_transcript_bytes(text), text.as_bytes());
+        assert!(terminal_transcript_bytes("").is_empty());
     }
     #[test]
     fn resampling() {
@@ -113,8 +129,8 @@ mod tests {
         let model = dir.path().join("missing.bin");
         let error = transcribe(vec![0.0; 16000], 16000, &model).unwrap_err();
         assert_eq!(error, format!(
-            "Model not found. Download it with:\n  mkdir -p \"{}\" && \\\n  curl -L -o \"{}\" \\\n  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
-            dir.path().display(), model.display()
+            "Model not found. Download it with:\n  mkdir -p \"{}\" && \\\n  curl -L -o \"{}\" \\\n  {}\n  Expected {} bytes, SHA-256 {}",
+            dir.path().display(), model.display(), SPEECH_MODEL.url, SPEECH_MODEL.bytes, SPEECH_MODEL.sha256
         ));
     }
 

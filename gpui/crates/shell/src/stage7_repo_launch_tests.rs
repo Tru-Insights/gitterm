@@ -153,7 +153,7 @@ pub(super) fn measure(roots: &Roots, root: &Path, vault: &MemoryVault, scenario:
     let tab_change = matches!(mode, "work-tab-open" | "work-cd");
     let (shell, view) = window
         .update(&mut cx, |root, window, cx| {
-            let shell = root.view().clone().downcast::<Shell>().unwrap();
+            let shell = crate::dictation::shell_from_root(root.view(), cx);
             let view = shell.update(cx, |shell, cx| {
                 shell.update_regions(
                     |regions| {

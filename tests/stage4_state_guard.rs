@@ -552,23 +552,56 @@ fn client_names_stage4_and_stage6_handoffs() {
     );
 }
 
-// Keep the relay's policy tied to the metadata keys the handlers consume.
-// Whitespace and comments are ignored. A key has to be a registry constant,
-// even if an inline literal happens to have the same value.
-fn unregistered_metadata_reads(source: &str, registered: &[&str]) -> Vec<String> {
-    let text: String = production(source)
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
+// These reads inspect the model publisher's HTTP replies. Relay policy
+// applies to the incoming request metadata handled by the agent.
+const MODEL_DOWNLOAD_HEADERS: &[(&str, &str, &str)] = &[
+    ("response", "contains_key(", "header::CONTENT_ENCODING"),
+    ("response", "contains_key(", "header::CONTENT_RANGE"),
+    ("response", "get(", "header::CONTENT_RANGE"),
+    ("response", "get(", "header::CONTENT_LENGTH"),
+    ("reply", "get(", "header::LOCATION"),
+];
+
+fn model_response_header(code: &str, offset: usize, method: &str, arg: &str) -> bool {
+    let receiver = code
+        .char_indices()
+        .filter(|(_, ch)| !ch.is_whitespace())
+        .nth(offset)
+        .and_then(|(at, _)| code[..at].trim_end().strip_suffix('.'))
+        .map(str::trim_end)
+        .unwrap_or_default();
+    MODEL_DOWNLOAD_HEADERS
+        .iter()
+        .any(|&(reply, accessor, key)| {
+            method == accessor
+                && arg == key
+                && receiver.strip_suffix(reply).is_some_and(|before| {
+                    !before.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+                        && !before.trim_end().ends_with('.')
+                })
+        })
+}
+
+// Whitespace and comments are ignored. A relay key has to be a registry
+// constant, even if an inline literal happens to have the same value.
+fn unregistered_metadata_reads(path: &Path, source: &str, registered: &[&str]) -> Vec<String> {
+    let code = production(source);
+    let text: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
     let mut unknown = Vec::new();
     for receiver in ["metadata().", "metadata.", "headers()."] {
         for method in ["get(", "get_all(", "contains_key("] {
-            for (_, after) in text
+            for (at, after) in text
                 .match_indices(&format!("{receiver}{method}"))
                 .map(|(at, prefix)| (at, &text[at + prefix.len()..]))
             {
                 let arg = after.split(')').next().unwrap();
                 if arg.is_empty() {
+                    continue;
+                }
+                if receiver == "headers()."
+                    && path == Path::new("src/agentd/dictation/install.rs")
+                    && model_response_header(&code, text[..at].chars().count(), method, arg)
+                {
                     continue;
                 }
                 let key = arg.rsplit("::").next().unwrap();
@@ -622,7 +655,9 @@ fn relay_allowlist_derived() {
                 .ends_with("tests.rs")
         {
             let source = std::fs::read_to_string(&path).unwrap();
-            for key in unregistered_metadata_reads(&source, &registered) {
+            for key in
+                unregistered_metadata_reads(path.strip_prefix(root).unwrap(), &source, &registered)
+            {
                 unknown.push(format!("{}: {key}", path.display()));
             }
         }
@@ -633,9 +668,28 @@ fn relay_allowlist_derived() {
     );
     assert_eq!(
         unregistered_metadata_reads(
+            Path::new("src/agentd/server.rs"),
             "fn f(request: R) { request.metadata()\n.get(UNREGISTERED); request.metadata().contains_key(\"new-key\"); }",
             &registered,
         ),
         ["UNREGISTERED", "\"new-key\""]
+    );
+    let publisher = "fn f() { let size = response.headers().get(header::CONTENT_LENGTH); }";
+    let planted = "fn relay(request: R) { request.headers().get(header::CONTENT_LENGTH); request.metadata().get(UNREGISTERED); }";
+    assert_eq!(
+        unregistered_metadata_reads(
+            Path::new("src/agentd/dictation/install.rs"),
+            &format!("{publisher}\n{planted}"),
+            &registered,
+        ),
+        ["UNREGISTERED", "header::CONTENT_LENGTH"]
+    );
+    assert_eq!(
+        unregistered_metadata_reads(
+            Path::new("src/agentd/stage4/relay.rs"),
+            publisher,
+            &registered
+        ),
+        ["header::CONTENT_LENGTH"]
     );
 }

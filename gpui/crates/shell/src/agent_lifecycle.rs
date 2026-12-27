@@ -96,6 +96,24 @@ pub(crate) fn action_availability(cx: &App) -> Option<ActionAvailability> {
     Some(health.read(cx).availability.borrow().clone())
 }
 
+#[cfg(feature = "stt")]
+pub(crate) fn repair_dictation(update: bool, cx: &App) {
+    let Some(health) = cx
+        .try_global::<HealthHub>()
+        .and_then(|hub| hub.live.as_ref())
+    else {
+        return;
+    };
+    let health = health.read(cx);
+    if let Some(command) = health.row.actions.iter().find_map(|action| match action {
+        Action::Run(_, command @ connection::Command::Start) if !update => Some(command),
+        Action::Run(_, command @ connection::Command::UpdateWhenIdle(_)) if update => Some(command),
+        _ => None,
+    }) {
+        let _ = health.commands.try_send(command.clone());
+    }
+}
+
 pub(crate) struct HealthHub {
     runtime: tokio::runtime::Handle,
     mode: Mode,

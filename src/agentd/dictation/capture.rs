@@ -7,7 +7,9 @@ use std::{
 };
 
 use futures_util::{Stream, StreamExt};
-use gitterm_core::dictation::{InferenceHooks, SAMPLE_RATE};
+use gitterm_core::dictation::{
+    InferenceHooks, DURATION_LIMIT_MESSAGE, MAX_DURATION_MS, SAMPLE_RATE,
+};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{self, Instant},
@@ -30,9 +32,7 @@ use crate::agentd::{
 const START_TIMEOUT: Duration = Duration::from_secs(2);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
-const RATE_ALLOWANCE: Duration = Duration::from_secs(2);
 const MAX_FRAME_BYTES: usize = 32_000;
-const MAX_DURATION_MS: u32 = 300_000;
 const MAX_SAMPLES: usize = SAMPLE_RATE as usize * (MAX_DURATION_MS as usize / 1000);
 
 // Allow one slightly oversized frame to reach the protocol validator, while
@@ -82,7 +82,7 @@ impl Drop for Capture {
         drop(self.activity.take());
         inner.active = false;
         inner.update(&self.service.changes);
-        if std::mem::take(&mut inner.refresh_after_capture) {
+        if std::mem::take(&mut inner.refresh_after_work) {
             self.service.refresh.notify_one();
         }
     }
@@ -212,9 +212,8 @@ async fn receive(
         },
     }
 
-    let started = Instant::now();
     let mut seq = 0;
-    let mut received = Vec::with_capacity(MAX_SAMPLES);
+    let mut received = Vec::new();
     let mut reported_seconds = 0;
     loop {
         let message = time::timeout(STALL_TIMEOUT, incoming(input))
@@ -222,7 +221,7 @@ async fn receive(
             .map_err(|_| (Code::Stalled, "Dictation stalled; retry".into()))??;
         match message {
             Some(Client::Audio(frame)) => {
-                append(&mut received, frame, seq, started.elapsed())?;
+                append(&mut received, frame, seq)?;
                 seq += 1;
                 let millis = received_ms(received.len());
                 if millis / 1000 > reported_seconds {
@@ -249,12 +248,7 @@ async fn receive(
     }
 }
 
-fn append(
-    audio: &mut Vec<f32>,
-    frame: DictationAudio,
-    seq: u64,
-    elapsed: Duration,
-) -> Result<(), Failure> {
+fn append(audio: &mut Vec<f32>, frame: DictationAudio, seq: u64) -> Result<(), Failure> {
     if frame.seq != seq
         || frame.data.is_empty()
         || frame.data.len() > MAX_FRAME_BYTES
@@ -266,11 +260,16 @@ fn append(
     }
     let total = audio.len() + frame.data.len() / size_of::<f32>();
     if total > MAX_SAMPLES {
-        return Err((Code::TooLong, "Dictation is limited to five minutes".into()));
+        return Err((Code::TooLong, DURATION_LIMIT_MESSAGE.into()));
     }
-    let duration = Duration::from_nanos(total as u64 * 1_000_000_000 / u64::from(SAMPLE_RATE));
-    if duration > elapsed.saturating_add(RATE_ALLOWANCE) {
-        return Err(invalid("Audio arrived faster than the real-time allowance"));
+    // A reconnected client can replay a whole take at transport speed.
+    // Admission, framing and the per-take sample cap bound the work.
+    if total > audio.capacity() {
+        let capacity = (audio.capacity() * 2)
+            .max(SAMPLE_RATE as usize)
+            .max(total)
+            .min(MAX_SAMPLES);
+        audio.reserve_exact(capacity - audio.len());
     }
     for &bytes in frame.data.as_chunks::<{ size_of::<f32>() }>().0 {
         let sample = f32::from_le_bytes(bytes);
@@ -334,7 +333,7 @@ async fn infer(
                     .service
                     .set_model(ModelState::Incompatible(detail.clone())),
                 Err(InferenceError::ModelChanged(_)) => {
-                    capture.service.inner.lock().unwrap().refresh_after_capture = true;
+                    capture.service.inner.lock().unwrap().refresh_after_work = true;
                 }
                 _ => (),
             }

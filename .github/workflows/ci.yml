@@ -69,4 +69,4 @@ jobs:
       run: |
         scripts/cargo.sh build --locked --bin gitterm-v6-agent
         GITTERM_V6_FIXTURE_AGENT="$PWD/target/debug/gitterm-v6-agent" \
-          scripts/cargo.sh test --manifest-path gpui/Cargo.toml --workspace --locked
+          scripts/cargo.sh test --manifest-path gpui/Cargo.toml --workspace --locked --features stt

@@ -36,6 +36,7 @@ case "$(basename "$0")" in
     codesign)
         for app; do :; done
         if [ "$1" = --force ]; then touch "$app/signed"; exit; fi
+        if [ "$1" = -d ]; then [ -x "$app" ]; exit; fi
         [ -f "$app/signed" ] || exit 1
         if [ -f "$GPUI_TEST_ROOT/final-sign-fail" ] && [ "$app" = "$GITTERM_GPUI_INSTALL_DIR/GitTerm GPUI.app" ]; then
             echo 'Fixture signature verification failed' >&2
@@ -48,7 +49,9 @@ case "$(basename "$0")" in
     nm)
         for binary; do :; done
         if [ -f "$(dirname "$binary")/stripped" ]; then exit 1; fi
-        if [ -f "$(dirname "$binary")/stt" ] || grep -Fxq release-gpui-fixture "$binary"; then
+        if grep -Fxq release-agent-fixture "$binary"; then
+            printf '0000000100000000 T _%s\n' whisper_init_from_file_with_params_no_state whisper_full_with_state ggml_init
+        elif [ -f "$(dirname "$binary")/stt" ]; then
             echo '0000000100000000 T _whisper_init_from_file_with_params'
         else
             echo '0000000100000000 T _main'
@@ -322,7 +325,7 @@ set -eu
 mkdir -p "$CARGO_TARGET_DIR/release"
 if [[ " $* " = *' --bin gitterm-v6-agent '* ]]; then
     [ "$CARGO_TARGET_DIR" = "$PWD/target" ]
-    echo 'fixture, never executed' > "$CARGO_TARGET_DIR/release/gitterm-v6-agent"
+    echo release-agent-fixture > "$CARGO_TARGET_DIR/release/gitterm-v6-agent"
     chmod +x "$CARGO_TARGET_DIR/release/gitterm-v6-agent"
 else
     [[ " $* " = *" --manifest-path $PWD/gpui/Cargo.toml "* && " $* " = *' --features stt '* ]]
@@ -355,7 +358,12 @@ RELEASE="$TEST_ROOT/unpacked/GitTerm GPUI.app"
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$RELEASE/Contents/Info.plist")" = gitterm-gpui ]
 [ "$(ls -1 "$RELEASE/Contents/MacOS")" = "$(printf 'gitterm-gpui\ngitterm-v6-agent')" ]
 [ ! -e "$CARGO_TARGET_DIR/GitTerm V6.app" ]
+[ "$(/usr/libexec/PlistBuddy -c 'Print :GitTermAgentOwnsDictation' "$RELEASE/Contents/Info.plist")" = true ]
 "$VERIFY" "$RELEASE" > /dev/null
+touch "$RELEASE/Contents/MacOS/stt"
+expect_failure 'Desktop contains Whisper inference symbols' "$VERIFY" "$RELEASE"
+rm "$RELEASE/Contents/MacOS/stt"
+
 
 # Smoke-test the actual macOS lipo/nm/codesign commands with a tiny arm64 Mach-O
 # fixture, ad-hoc signed without a signing identity/keychain. Never execute it.

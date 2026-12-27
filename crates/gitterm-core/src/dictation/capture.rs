@@ -1,5 +1,5 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::{Arc, Mutex};
+use std::num::NonZeroU32;
 
 pub const MIN_RECORDING_SECONDS: f32 = 0.25;
 pub const MIN_RMS: f32 = 0.001;
@@ -20,6 +20,10 @@ impl RunningAudioStats {
             let sample = f64::from(sample);
             self.sum_squares += sample * sample;
         }
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.samples
     }
 
     pub fn rms_and_peak(&self) -> (f32, f32) {
@@ -78,17 +82,22 @@ pub fn should_transcribe(samples: &[f32], sample_rate: u32) -> bool {
 /// Iced's stop diagnostics, including the microphone-permission hint for silence.
 /// Formatting stays shared and can be checked without opening an input device.
 pub fn recording_diagnostics(samples: &[f32], sample_rate: u32) -> String {
-    if samples.is_empty() {
+    let mut stats = RunningAudioStats::default();
+    stats.push(samples);
+    running_recording_diagnostics(&stats, sample_rate)
+}
+
+pub fn running_recording_diagnostics(stats: &RunningAudioStats, sample_rate: u32) -> String {
+    if stats.samples == 0 {
         return "[STT] Recording stopped with no audio samples".into();
     }
-    let duration_secs = samples.len() as f32 / sample_rate as f32;
-    let (rms, peak) = audio_stats(samples);
-    let mut message =
-        format!(
+    let duration_secs = stats.samples as f32 / sample_rate as f32;
+    let (rms, peak) = stats.rms_and_peak();
+    let mut message = format!(
         "[STT] Recording stopped: samples={} sample_rate={} duration={:.2}s rms={:.6} peak={:.6}",
-        samples.len(), sample_rate, duration_secs, rms, peak,
+        stats.samples, sample_rate, duration_secs, rms, peak,
     );
-    if !should_transcribe(samples, sample_rate) {
+    if !stats.should_transcribe(sample_rate) {
         if duration_secs < MIN_RECORDING_SECONDS {
             message.push_str(&format!(
                 "\n[STT] Ignoring recording shorter than {:.2}s",
@@ -103,79 +112,69 @@ pub fn recording_diagnostics(samples: &[f32], sample_rate: u32) -> String {
     message
 }
 
-/// A running microphone stream and its mono sample buffer.
-/// Drop or stop it on the thread where it was started (CPAL's platform contract).
+/// A running microphone stream. Drop it on the thread that started it.
 pub struct Recorder {
-    stream: cpal::Stream,
-    audio_buffer: Arc<Mutex<Vec<f32>>>,
-    sample_rate: u32,
+    _stream: cpal::Stream,
 }
 
-impl Recorder {
-    /// Use a supplied device/config, or Iced's default-input/fallback selection.
-    pub fn start(
-        input: Option<(cpal::Device, cpal::SupportedStreamConfig)>,
-        audio_buffer: Arc<Mutex<Vec<f32>>>,
-    ) -> Result<Self, String> {
-        let (device, config) = match input {
-            Some(input) => input,
-            None => Self::default_input()?,
-        };
-        let sample_rate = config.sample_rate().0;
-        let device_name = device
-            .name()
-            .unwrap_or_else(|_| "<unknown input device>".to_string());
-        eprintln!(
-            "[STT] Starting recording: device={} sample_rate={} channels={} format={:?}",
-            device_name,
-            sample_rate,
-            config.channels(),
-            config.sample_format()
-        );
+pub struct InputDevice {
+    device: cpal::Device,
+    config: cpal::SupportedStreamConfig,
+    pub name: String,
+    pub sample_rate: NonZeroU32,
+}
 
-        {
-            let mut buf = audio_buffer.lock().unwrap();
-            buf.clear();
-        }
-
-        let channels = config.channels() as usize;
-        let buf = audio_buffer.clone();
-
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => device
-                .build_input_stream(
-                    &config.into(),
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        let mut buf = buf.lock().unwrap();
-                        downmix_f32(data, channels, &mut buf);
-                    },
-                    |err| eprintln!("[STT] Audio stream error: {}", err),
-                    None,
-                )
-                .map_err(|e| format!("Failed to build input stream: {}", e))?,
-            cpal::SampleFormat::I16 => device
-                .build_input_stream(
-                    &config.into(),
-                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        let mut buf = buf.lock().unwrap();
-                        downmix_i16(data, channels, &mut buf);
-                    },
-                    |err| eprintln!("[STT] Audio stream error: {}", err),
-                    None,
-                )
-                .map_err(|e| format!("Failed to build input stream: {}", e))?,
-            format => return Err(format!("Unsupported sample format: {:?}", format)),
-        };
-
-        stream
-            .play()
-            .map_err(|e| format!("Failed to start stream: {}", e))?;
-
+impl InputDevice {
+    pub fn select() -> Result<Self, String> {
+        let (device, config) = Self::default_input()?;
+        let name = device.name().unwrap_or_else(|_| "microphone".into());
+        let sample_rate = NonZeroU32::new(config.sample_rate().0)
+            .ok_or("The microphone reported a zero sample rate")?;
         Ok(Self {
-            stream,
-            audio_buffer,
+            device,
+            config,
+            name,
             sample_rate,
         })
+    }
+
+    pub fn start(
+        self,
+        mut samples: impl FnMut(Vec<f32>) + Send + 'static,
+        error: impl Fn() + Send + 'static,
+    ) -> Result<Recorder, String> {
+        let channels = self.config.channels() as usize;
+        if channels == 0 {
+            return Err("The microphone reported zero input channels".into());
+        }
+        let stream = match self.config.sample_format() {
+            cpal::SampleFormat::F32 => self.device.build_input_stream(
+                &self.config.into(),
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    let mut mono = Vec::with_capacity(data.len().div_ceil(channels));
+                    downmix_f32(data, channels, &mut mono);
+                    samples(mono);
+                },
+                move |_| error(),
+                None,
+            ),
+            cpal::SampleFormat::I16 => self.device.build_input_stream(
+                &self.config.into(),
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    let mut mono = Vec::with_capacity(data.len().div_ceil(channels));
+                    downmix_i16(data, channels, &mut mono);
+                    samples(mono);
+                },
+                move |_| error(),
+                None,
+            ),
+            format => return Err(format!("Unsupported sample format: {format:?}")),
+        }
+        .map_err(|error| format!("Failed to build input stream: {error}"))?;
+        stream
+            .play()
+            .map_err(|error| format!("Failed to start input stream: {error}"))?;
+        Ok(Recorder { _stream: stream })
     }
 
     fn default_input() -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
@@ -212,17 +211,6 @@ impl Recorder {
         };
 
         Ok((device, config))
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    /// Stop the stream before taking the captured mono samples.
-    pub fn stop(self) -> Vec<f32> {
-        drop(self.stream);
-        let mut buf = self.audio_buffer.lock().unwrap();
-        std::mem::take(&mut *buf)
     }
 }
 

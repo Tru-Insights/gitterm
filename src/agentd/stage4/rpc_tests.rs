@@ -257,6 +257,72 @@ async fn settings_principals() {
 }
 
 #[tokio::test]
+async fn settings_watch_keeps_every_group_in_a_multi_group_patch() {
+    use futures_util::StreamExt as _;
+    use pb::host_settings_event::Event;
+
+    let fixture = fixture().await;
+    let rpc = HostSettingsRpc(fixture.services.clone());
+    let proof = Some(fixture.proofs[0].as_str());
+    let watch = |groups| {
+        rpc.watch(request(
+            pb::HostSettingsWatchRequest {
+                from_revision: 0,
+                groups,
+            },
+            true,
+            proof,
+        ))
+    };
+    let mut all = watch(Vec::new()).await.unwrap().into_inner();
+    let mut speech = watch(vec!["stt_enabled".into()])
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(Event::Snapshot(snapshot)) = all.next().await.unwrap().unwrap().event else {
+        panic!("initial settings snapshot");
+    };
+    assert!(matches!(
+        speech.next().await.unwrap().unwrap().event,
+        Some(Event::Snapshot(_))
+    ));
+    assert!(snapshot.groups.iter().any(|group| group.name == "editor"));
+    let mut patch = editor_patch("multiple-settings", "vim");
+    patch.groups.push(pb::HostSettingsGroupPatch {
+        group: "stt_enabled".into(),
+        json: "false".into(),
+        expected_revision: 0,
+    });
+    let revision = rpc
+        .patch(request(patch, true, proof))
+        .await
+        .unwrap()
+        .into_inner()
+        .revision;
+    for (events, names) in [
+        (&mut all, &["editor", "stt_enabled"][..]),
+        (&mut speech, &["stt_enabled"][..]),
+    ] {
+        for &name in names {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.revision, revision);
+            let Some(Event::Delta(group)) = event.event else {
+                panic!("settings delta")
+            };
+            assert_eq!(group.name, name);
+            if name == "stt_enabled" {
+                assert_eq!(group.json, "false");
+            }
+            assert_eq!(group.revision, revision);
+        }
+    }
+}
+
+#[tokio::test]
 async fn presentation_needs_p_and_a_device() {
     let fixture = fixture().await;
     let rpc = DevicePresentationRpc(fixture.services.clone());

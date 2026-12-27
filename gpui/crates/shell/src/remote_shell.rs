@@ -3020,7 +3020,10 @@ impl Shell {
                 if !matches!(&pane.read(cx).content, crate::pane::PaneContent::Error(message) if message == notice)
                 {
                     pane.update(cx, |pane, cx| {
-                        pane.content = crate::pane::PaneContent::Error(notice.into());
+                        pane.replace_dictation_destination(
+                            crate::pane::PaneContent::Error(notice.into()),
+                            cx,
+                        );
                         cx.notify();
                     });
                 }
@@ -3133,9 +3136,12 @@ impl Shell {
                     pane.chat_session_id = tab.chat_session_id;
                     pane.terminal_saved_dir = Some(saved_dir);
                     pane.exited = true;
-                    pane.content = crate::pane::PaneContent::Error(format!(
-                        "Restore remote terminal: {error}"
-                    ));
+                    pane.replace_dictation_destination(
+                        crate::pane::PaneContent::Error(format!(
+                            "Restore remote terminal: {error}"
+                        )),
+                        cx,
+                    );
                     cx.notify();
                 }),
             }

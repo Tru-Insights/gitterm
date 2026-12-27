@@ -1012,7 +1012,7 @@ impl Shell {
             task_switcher: None,
             task_panel: None,
             #[cfg(feature = "stt")]
-            dictation: dictation::Dictation::new(settings.stt_enabled),
+            dictation: dictation::Dictation::new(settings.stt_enabled, cx),
             agent_presets: settings.agent_presets.clone(),
             chat_defaults: settings.chat.clone(),
             #[cfg(test)]
@@ -3335,7 +3335,7 @@ fn build_workspace(
         if let Some(saved) = &saved
             && restore_error.is_some()
         {
-            pane.update(cx, |pane, _| {
+            pane.update(cx, |pane, cx| {
                 pane.session = Some(gitterm_core::session::Target {
                     session_uid: saved
                         .session_uid
@@ -3350,7 +3350,10 @@ fn build_workspace(
                 pane.chat_session_id = saved.chat_session_id.clone();
                 pane.exited = true;
                 if let Some(error) = &restore_error {
-                    pane.content = pane::PaneContent::Error(format!("Restore terminal: {error}"));
+                    pane.replace_dictation_destination(
+                        pane::PaneContent::Error(format!("Restore terminal: {error}")),
+                        cx,
+                    );
                 }
             });
         }
@@ -3488,7 +3491,7 @@ fn adopt_view(
     pane.update(cx, |pane, cx| {
         Pane::watch_terminal_input(&view, cx);
         pane.watch_launch_location(&view, cx);
-        pane.content = pane::PaneContent::Terminal(view);
+        pane.replace_dictation_destination(pane::PaneContent::Terminal(view), cx);
         cx.notify();
     });
     subscription
@@ -5556,7 +5559,10 @@ impl Shell {
             Ok(source) => terminal_setup::local_pty(source, cx),
             Err(error) => {
                 pane.update(cx, |pane, cx| {
-                    pane.content = pane::PaneContent::Error(format!("Start run terminal: {error}"));
+                    pane.replace_dictation_destination(
+                        pane::PaneContent::Error(format!("Start run terminal: {error}")),
+                        cx,
+                    );
                     pane.mark_exited(cx);
                     cx.notify();
                 });
@@ -5624,7 +5630,7 @@ impl Shell {
         pane.update(cx, |pane, cx| {
             Pane::watch_terminal_input(&view, cx);
             pane.watch_launch_location(&view, cx);
-            pane.content = pane::PaneContent::Terminal(view);
+            pane.replace_dictation_destination(pane::PaneContent::Terminal(view), cx);
             cx.notify();
         });
     }
@@ -5876,7 +5882,7 @@ impl Shell {
     fn menu_context(&self, window: &mut Window, cx: &mut App) -> String {
         use gpui_component::WindowExt;
         let mut context = String::from("GitTermShell");
-        if self.dictation_enabled() {
+        if self.dictation_enabled(cx) {
             context.push_str(" IcedStt");
         }
         if self.browser.evidence_open {
@@ -5958,12 +5964,15 @@ impl Shell {
     /// The open true modal, topmost first. While one is open, Iced consumes
     /// every background command except `app_menus::Modal::allows`.
     fn shell_modal(&self, window: &mut Window, cx: &mut App) -> Option<app_menus::Modal> {
+        self.open_modal(Self::has_dialog(window, cx), cx)
+    }
+    fn open_modal(&self, dialog_open: bool, cx: &App) -> Option<app_menus::Modal> {
         use app_menus::Modal;
         [
             (self.browser.evidence_open, Modal::BrowserEvidence),
             (self.task_switcher.is_some(), Modal::TaskSwitcher),
             (self.usage_open, Modal::Usage),
-            (Self::has_dialog(window, cx), Modal::Dialog),
+            (dialog_open, Modal::Dialog),
             (self.task_panel_modal_open(cx), Modal::Task),
             (self.session_picker.is_some(), Modal::SessionPicker),
         ]
@@ -5983,6 +5992,34 @@ impl Shell {
         ]
         .into_iter()
         .find_map(|(open, sheet)| open.then_some(sheet))
+    }
+    #[cfg(feature = "stt")]
+    fn dictation_target_covered(
+        shell: &Entity<Self>,
+        has_dispatch_tree: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        use gpui_component::WindowExt;
+
+        if window.has_active_prompt()
+            || (window.root::<Root>().flatten().is_some()
+                && (window.has_active_dialog(cx) || window.has_active_sheet(cx)))
+        {
+            return true;
+        }
+        let shell = shell.read(cx);
+        shell.open_sheet().is_some()
+            || shell.open_modal(false, cx).is_some()
+            || shell.content.read(cx).picker
+            || shell.bar_menu.is_some()
+            || shell.bottom.read(cx).quick_picker_open()
+            || gpui::base::GlobalState::is_in_deferred_context(cx)
+            // The first frame has no dispatch tree to inspect.
+            || (has_dispatch_tree
+                && window.context_stack().iter().any(|context| {
+                    context.contains("PopupMenu") || context.contains("AppMenuBar")
+                }))
     }
     /// Iced drops every PTY write while one of these is open (main.rs
     /// `Event::TerminalEvent` and `Event::BottomTerminalEvent`): the task
@@ -7864,6 +7901,7 @@ fn open_shell(
                     shell.focus_handle(cx).focus(window, cx);
                 }
             });
+            let shell = dictation::mount(shell, cx);
             cx.new(|cx| Root::new(shell, window, cx))
         },
     );

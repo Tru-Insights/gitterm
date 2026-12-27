@@ -165,6 +165,8 @@ pub(crate) struct OwnerSocket {
 #[derive(Default)]
 pub(crate) struct OwnerTransport {
     open: Mutex<Option<OwnerSocket>>,
+    #[cfg(feature = "stt")]
+    dictation: watch::Sender<crate::dictation::Link>,
     #[cfg(test)]
     fixture_root: Option<PathBuf>,
 }
@@ -195,6 +197,21 @@ impl OwnerTransport {
         let opened = OwnerSocket::open(root).await?;
         *connection = Some(opened.clone());
         Ok(opened)
+    }
+
+    async fn monitor_connection(&self, root: PathBuf) -> Result<Connection, Down> {
+        let socket = self.connect(root).await?;
+        #[cfg(feature = "stt")]
+        self.dictation.send_replace(
+            if capability(&socket.hello, "dictation_v1")
+                && socket.hello.protocol_version >= PROTOCOL_VERSION
+            {
+                crate::dictation::Link::Connected(socket.channel.clone())
+            } else {
+                crate::dictation::Link::Unavailable(crate::dictation::Notice::UpdateAgent)
+            },
+        );
+        Connection::open(socket).await
     }
 
     pub(crate) async fn for_preview(&self) -> Result<OwnerSocket, String> {
@@ -233,6 +250,11 @@ impl OwnerTransport {
         let _ = socket
             .wait_for(|state| *state != connection.generation)
             .await;
+    }
+
+    #[cfg(feature = "stt")]
+    pub(crate) fn dictation_link(&self) -> watch::Receiver<crate::dictation::Link> {
+        self.dictation.subscribe()
     }
 
     #[cfg(test)]
@@ -545,9 +567,10 @@ async fn monitor(
     let mut start_error = None;
     let mut rejected = None;
     loop {
-        let result = match tokio::time::timeout(CONNECT_TIMEOUT, async {
-            Connection::open(transport.connect(env.root.clone()).await?).await
-        })
+        let result = match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            transport.monitor_connection(env.root.clone()),
+        )
         .await
         {
             Ok(Ok(mut connection)) => {
@@ -568,6 +591,14 @@ async fn monitor(
             Ok(Err(error)) => error,
             Err(_) => Down::Unavailable("This Mac's agent did not answer in time.".into()),
         };
+        #[cfg(feature = "stt")]
+        transport
+            .dictation
+            .send_replace(crate::dictation::Link::Unavailable(match &result {
+                Down::Authentication => crate::dictation::Notice::Authentication,
+                Down::ClientFloor => crate::dictation::Notice::UpdateApp,
+                _ => crate::dictation::Notice::AgentStopped,
+            }));
         if matches!(result, Down::ClientFloor) {
             publish(&rows, Row::new(APP_OLDER));
             return;
