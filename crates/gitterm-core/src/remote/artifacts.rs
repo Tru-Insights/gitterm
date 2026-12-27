@@ -1,15 +1,38 @@
 use super::{
     client::RemoteAgentBackend,
-    protocol::v6::{artifacts_client::ArtifactsClient, PrepareImageRequest, PrepareImageResponse},
+    protocol::v6::{
+        artifacts_client::ArtifactsClient, CreateArtifactRequest, CreateArtifactResponse,
+        PrepareImageRequest, PrepareImageResponse,
+    },
 };
 use crate::chat::types::MAX_IMAGE_BYTES;
 use tonic::{Request, Status};
+
+pub const ARTIFACT_HTML_LIMIT: usize = 16 * 1024 * 1024;
 
 // The reply carries base64 plus protobuf fields. Tonic's default 4 MiB
 // decoder is smaller than the supported 5 MiB decoded image.
 const IMAGE_RESPONSE_LIMIT: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4 + 4096;
 
+#[allow(clippy::result_large_err)] // Preserve gRPC status codes and details for callers.
 impl RemoteAgentBackend {
+    pub async fn create_artifact(
+        &self,
+        input: CreateArtifactRequest,
+    ) -> Result<CreateArtifactResponse, Status> {
+        let mut request = Request::new(input);
+        self.authorize_route(&mut request)
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let channel = self
+            .channel()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        ArtifactsClient::new(channel)
+            .create_artifact(request)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
     #[allow(clippy::result_large_err)] // Preserve the server's gRPC status and details.
     pub async fn prepare_image(
         &self,

@@ -32,7 +32,7 @@ use gitterm_core::{
 };
 
 pub(super) const CAPABILITY: &str = "artifacts_v1";
-const HTML_LIMIT: usize = 16 * 1024 * 1024;
+use gitterm_core::remote::ARTIFACT_HTML_LIMIT;
 const IMAGE_LIMIT: usize = 30 * 1024 * 1024;
 pub(in crate::agentd) const MESSAGE_LIMIT: usize = IMAGE_LIMIT + 4096;
 const ARTIFACT_COUNT: usize = 200;
@@ -372,7 +372,7 @@ fn write_artifact(
     input: &CreateArtifactRequest,
     cancel: &CancellationToken,
 ) -> RpcResult<String> {
-    if input.html.len() > HTML_LIMIT {
+    if input.html.len() > ARTIFACT_HTML_LIMIT {
         return Err(Status::invalid_argument("HTML exceeds 16 MiB"));
     }
     if cancel.is_cancelled() {

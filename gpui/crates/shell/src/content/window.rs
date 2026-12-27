@@ -128,6 +128,14 @@ pub(crate) struct PageRoutes {
     pub github_accounts: BTreeMap<String, String>,
     pub linear_workspaces: BTreeSet<String>,
 }
+pub(crate) enum BrowserContent {
+    Rendered {
+        document: std::sync::Arc<Document>,
+        local: bool,
+    },
+    Original(Target),
+}
+
 pub(crate) type LocalFetch = Result<(OwnerAgent, Target), String>;
 
 struct Entry {
@@ -692,30 +700,47 @@ impl ContentWindow {
             Source::Page { .. } | Source::Prepared => None,
         }
     }
-    pub(crate) fn remote_html(
+    pub(crate) fn browser_content(
         &self,
         root: &Path,
         relative: &Path,
-    ) -> Result<Option<String>, String> {
-        let Some(entry) = self.selected.as_ref().and_then(|id| self.entries.get(id)) else {
-            return Ok(None);
-        };
-        if let Source::Remote {
-            root: entry_root,
-            relative: entry_relative,
-            ..
-        } = &entry.source
-            && root == entry_root
-            && relative == entry_relative
-        {
-            return entry
+    ) -> Result<BrowserContent, String> {
+        let entry = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.entries.get(id))
+            .ok_or("Preview is not loaded")?;
+        match &entry.source {
+            Source::Local {
+                root: shown_root,
+                relative: shown_file,
+                fetch,
+            } if shown_root == root && shown_file == relative => {
+                if let Some(document) = entry.viewer.retained_document() {
+                    return Ok(BrowserContent::Rendered {
+                        document,
+                        local: true,
+                    });
+                }
+                let (_, target) = fetch.clone().ok_or("This file has no workspace grant.")??;
+                Ok(BrowserContent::Original(target))
+            }
+            Source::Remote {
+                root: shown_root,
+                relative: shown_file,
+                ..
+            } if shown_root == root && shown_file == relative => entry
                 .viewer
-                .document()
-                .map(|document| Some(document.html.clone()))
-                .ok_or_else(|| "Remote preview is not loaded".into());
+                .retained_document()
+                .map(|document| BrowserContent::Rendered {
+                    document,
+                    local: false,
+                })
+                .ok_or_else(|| "Remote preview is not loaded".into()),
+            _ => Err("Preview is not loaded".into()),
         }
-        Ok(None)
     }
+
     /// The URL and login store a Page entry was asked to show.
     pub(crate) fn page(&self, id: &str) -> Option<(&str, &PageStore)> {
         match &self.entries.get(id)?.source {

@@ -111,7 +111,7 @@ pub struct RetainedViewer<H: SurfaceHost> {
     geometry: Option<Geometry>,
     selected: bool,
     phase: LoadPhase,
-    document: Option<Document>,
+    document: Option<std::sync::Arc<Document>>,
     state: State,
     pending: Option<(SnapshotTicket, Instant)>,
     snapshot: Option<Snapshot>,
@@ -152,7 +152,10 @@ impl<H: SurfaceHost> RetainedViewer<H> {
         self.error.as_deref()
     }
     pub fn document(&self) -> Option<&Document> {
-        self.document.as_ref()
+        self.document.as_deref()
+    }
+    pub(super) fn retained_document(&self) -> Option<std::sync::Arc<Document>> {
+        self.document.clone()
     }
     pub fn host(&self) -> &H {
         &self.host
@@ -191,7 +194,7 @@ impl<H: SurfaceHost> RetainedViewer<H> {
         }
         match document.and_then(|document| {
             self.host.load(ticket.clone(), &document)?;
-            self.document = Some(document);
+            self.document = Some(document.into());
             Ok(())
         }) {
             Ok(()) => self.phase = LoadPhase::Navigating,

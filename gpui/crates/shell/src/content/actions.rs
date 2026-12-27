@@ -70,58 +70,6 @@ fn open_platform(path: &Path, cx: &App) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Tests redirect the browser page into their own temp dir.
-    pub(crate) static TEST_OUT_DIR: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Where the browser page is written: the temp dir (tests: their own dir).
-fn browser_out_dir() -> PathBuf {
-    #[cfg(test)]
-    if let Some(dir) = TEST_OUT_DIR.with(|dir| dir.borrow().clone()) {
-        return dir;
-    }
-    std::env::temp_dir()
-}
-
-/// The page Iced opens in the browser, written to a temp file: the rendered
-/// HTML for markdown/HTML/Excalidraw, the content server's `/file/{id}` page
-/// for anything else. The `gitterm-gpui-` prefix never collides with Iced's.
-/// As in Iced: rendered content missing opens the file itself; an empty raw
-/// file opens nothing (`Ok(None)`).
-pub(super) fn browser_page(
-    root: &Path,
-    relative: &Path,
-    dark: bool,
-    out_dir: &Path,
-) -> Result<Option<PathBuf>, String> {
-    let path = root.join(relative);
-    let load = gitterm_core::content::collect_contained_file_load(0, root, relative, dark)
-        .map_err(|e| format!("Open {} in browser: {e}", path.display()))?;
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "preview".to_string());
-    let (html, suffix) = if is_rendered(relative) {
-        let Some(html) = load.webview_content else {
-            return Ok(Some(path));
-        };
-        (html, "preview")
-    } else {
-        if load.file_content.is_empty() {
-            return Ok(None);
-        }
-        let html =
-            gitterm_core::file_page::file_page_html(&path.to_string_lossy(), &load.file_content);
-        (html, "file")
-    };
-    let temp = out_dir.join(format!("gitterm-gpui-{stem}_{suffix}.html"));
-    std::fs::write(&temp, html).map_err(|e| format!("Write {}: {e}", temp.display()))?;
-    Ok(Some(temp))
-}
-
 impl Shell {
     pub(crate) fn open_editor(
         &mut self,
@@ -226,39 +174,30 @@ impl Shell {
         &self,
         root: PathBuf,
         relative: PathBuf,
-        dark: bool,
         cx: &mut Context<Self>,
     ) {
-        let out_dir = browser_out_dir();
-        let remote_html = self.content.read(cx).remote_html(&root, &relative);
+        use super::client::{self, OwnerAgent};
+        let agent = OwnerAgent::for_app(cx);
+        let page = self.content.read(cx).browser_content(&root, &relative);
+        let runtime = cx
+            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .map(|health| health.owner_transport().0);
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(html) = remote_html? {
-                        let mut file = tempfile::Builder::new()
-                            .prefix("gitterm-gpui-")
-                            .suffix("-preview.html")
-                            .tempfile_in(&out_dir)
-                            .map_err(|error| {
-                                format!("Create remote preview in {}: {error}", out_dir.display())
-                            })?;
-                        use std::io::Write as _;
-                        file.write_all(html.as_bytes())
-                            .map_err(|error| format!("Write remote preview: {error}"))?;
-                        let (_, path) = file
-                            .keep()
-                            .map_err(|error| format!("Keep remote preview: {error}"))?;
-                        Ok(Some(path))
-                    } else {
-                        browser_page(&root, &relative, dark, &out_dir)
-                    }
+            let result = async {
+                let owner = agent?;
+                let runtime = runtime.ok_or("The GitTerm agent runtime is unavailable.")?;
+                client::run(&runtime, async move {
+                    owner
+                        .connect()
+                        .await?
+                        .create_browser_page(&root.join(relative), page?)
+                        .await
                 })
-                .await;
+                .await
+            }
+            .await;
             _ = this.update(cx, |this, cx| {
-                if let Err(error) =
-                    result.and_then(|page| page.map_or(Ok(()), |page| open_file(&page, cx)))
-                {
+                if let Err(error) = result.and_then(|path| open_file(&path, cx)) {
                     this.viewer_error(error, cx);
                 }
             });

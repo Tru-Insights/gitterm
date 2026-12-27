@@ -1066,11 +1066,9 @@ impl Shell {
                                         "Open in Browser"
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let dark = gpui_component::Theme::global(cx).mode.is_dark();
                                         this.open_viewer_in_browser(
                                             browser_root.clone(),
                                             browser_relative.clone(),
-                                            dark,
                                             cx,
                                         );
                                     })),

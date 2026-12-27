@@ -387,3 +387,114 @@ async fn remote_without_content_v1_reads_legacy_shape() {
     assert!(file.signature.is_none() && !file.unchanged);
     drop(job);
 }
+
+#[gpui::test]
+fn open_in_browser_writes_nothing_locally(cx: &mut TestAppContext) {
+    use crate::{
+        chat::agent_fixture::{AgentFixture, STAGE4_FIXTURE_KEYCHAIN_LIBRARY},
+        content::{actions, window::BrowserContent},
+    };
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = root.path();
+    let source = root.join("source");
+    let home = root.join("home");
+    let work = root.join("work");
+    let presentation = root.join("presentation");
+    for directory in [&source, &home, &work, &presentation] {
+        fs::create_dir(directory).unwrap();
+    }
+    let original = work.join("original.html");
+    fs::write(&original, "<p>Original content</p>").unwrap();
+    fs::write(
+        source.join("workspaces.json"),
+        serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{"workspace_uid":UID, "name":"Browser", "abbrev":"B", "color":"blue",
+                            "dir":work, "tabs":[]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    crate::stage4_trace_tests::build_library(
+        root,
+        &root.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+    let fixture = AgentFixture::start_for_stage4_audit(&home, &source, root, &presentation);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let hub = HealthHub::fixture(runtime.handle().clone(), fixture.state_dir.clone());
+    let (_, socket) = hub.owner_transport();
+    let owner = OwnerAgent::Preview(socket);
+    let before = local_artifacts();
+    let rendered = Arc::new(super::super::Document::plans_viewer(
+        "<!doctype html><p>Rendered fixture</p>".into(),
+    ));
+
+    let artifact = runtime.block_on(async {
+        let agent = owner.connect().await.unwrap();
+        let artifact = agent
+            .create_browser_page(
+                &original,
+                BrowserContent::Rendered {
+                    document: rendered.clone(),
+                    local: true,
+                },
+            )
+            .await
+            .unwrap();
+        let admitted = Target::new(UID.into(), "workspace".into(), &work, &original).unwrap();
+        assert_eq!(
+            agent
+                .create_browser_page(&original, BrowserContent::Original(admitted))
+                .await
+                .unwrap(),
+            original
+        );
+        let outside = Target {
+            workspace_uid: UID.into(),
+            root_id: "workspace".into(),
+            relative: "../source/workspaces.json".into(),
+            provider_checkout_id: String::new(),
+        };
+        assert!(
+            agent
+                .create_browser_page(
+                    &source.join("workspaces.json"),
+                    BrowserContent::Original(outside)
+                )
+                .await
+                .is_err()
+        );
+        artifact
+    });
+    assert!(artifact.starts_with(fixture.state_dir.join("artifacts")));
+    assert_eq!(fs::read_to_string(&artifact).unwrap(), rendered.html());
+    cx.update(|cx| actions::open_file(&artifact, cx).unwrap());
+    assert!(actions::OPENED.lock().unwrap().contains(&artifact));
+    assert_eq!(local_artifacts(), before);
+}
+
+fn local_artifacts() -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with("gitterm-gpui-"))
+        .collect();
+    names.sort();
+    names
+}

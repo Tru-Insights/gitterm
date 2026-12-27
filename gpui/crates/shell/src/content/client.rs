@@ -196,6 +196,59 @@ impl Agent {
             .map_err(message)
     }
 
+    pub(crate) async fn create_browser_page(
+        &self,
+        path: &Path,
+        page: super::window::BrowserContent,
+    ) -> Result<PathBuf, String> {
+        if !self.has("artifacts_v1") {
+            return Err(content::UPDATE_AGENT.into());
+        }
+        match page {
+            super::window::BrowserContent::Rendered { document, local } => {
+                let raw_page;
+                let html = if local && !super::actions::is_rendered(path) && !is_image_file(path) {
+                    raw_page = gitterm_core::file_page::file_page_html(
+                        &path.to_string_lossy(),
+                        &document.text,
+                    );
+                    &raw_page
+                } else {
+                    document.html()
+                };
+                if html.len() > gitterm_core::remote::ARTIFACT_HTML_LIMIT {
+                    return Err("This browser page exceeds the 16 MiB artifact limit.".into());
+                }
+                let response = self
+                    .backend
+                    .create_artifact(pb::CreateArtifactRequest {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        name_hint: path
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        html: html.as_bytes().to_vec(),
+                    })
+                    .await
+                    .map_err(message)?;
+                let artifact = PathBuf::from(response.path);
+                if !artifact.is_absolute() {
+                    return Err("The agent returned an invalid browser page path.".into());
+                }
+                Ok(artifact)
+            }
+            super::window::BrowserContent::Original(target) => {
+                self.content(false)
+                    .await?
+                    .read(target.read_request(1, None)?)
+                    .await
+                    .map_err(message)?;
+                Ok(path.to_owned())
+            }
+        }
+    }
+
     pub(crate) async fn picker(
         &self,
         path: String,
