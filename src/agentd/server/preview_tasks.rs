@@ -45,8 +45,15 @@ where
 
 pub async fn serve(root: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     let home = dirs::home_dir().ok_or("resolve home to protect Preview task state")?;
+    #[cfg(target_os = "macos")]
+    let managed = super::preview_agent::managed_home(root);
+    #[cfg(not(target_os = "macos"))]
+    let managed: Option<(PathBuf, PathBuf)> = None;
+    let isolated = managed.is_some();
+    let home = managed.map_or(home, |(account_home, _)| account_home);
     let overrides = ["GITTERM_V6_CONFIG_DIR", "GITTERM_V6_AGENT_CONFIG_DIR"]
         .into_iter()
+        .skip(if isolated { 2 } else { 0 })
         .filter_map(std::env::var_os)
         .map(PathBuf::from)
         .chain([home.join(".config/gitterm-v6-agent")]);

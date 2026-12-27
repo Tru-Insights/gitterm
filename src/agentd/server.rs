@@ -47,6 +47,8 @@ mod content;
 mod content_fd;
 mod listeners;
 pub(super) mod maintenance;
+#[cfg(target_os = "macos")]
+pub(super) mod preview_agent;
 #[cfg(unix)]
 mod preview_tasks;
 #[path = "worker_summaries.rs"]
@@ -139,6 +141,8 @@ pub struct GitTermAgentService {
     transcript_fixture_home: Option<PathBuf>,
     task_status: Arc<RwLock<TaskHostStatus>>,
     preview_session: Option<PreviewSession>,
+    #[cfg(target_os = "macos")]
+    pub(super) preview_supervisor: Option<preview_agent::Supervisor>,
     /// Local desktop identity (TRU-150), served on the local-owner listener.
     desktop: Option<Arc<super::device_identity::DesktopIdentity>>,
     /// The local-owner listener is serving, for the legacy Handshake's
@@ -332,6 +336,8 @@ impl GitTermAgentService {
             transcript_fixture_home: None,
             task_status: Arc::default(),
             preview_session: None,
+            #[cfg(target_os = "macos")]
+            preview_supervisor: None,
             desktop: None,
             desktop_listener: Arc::default(),
             #[cfg(test)]
@@ -1742,6 +1748,10 @@ impl GitTermAgent for GitTermAgentService {
                 floor.admit(request.metadata(), session)?;
             }
         }
+        #[cfg(target_os = "macos")]
+        let request_is_relayed = request
+            .metadata()
+            .contains_key(gitterm_core::remote::metadata::CONNECTION);
         let request = request.into_inner();
         if request.protocol_version > PROTOCOL_VERSION {
             return Err(Status::failed_precondition(format!(
@@ -1761,6 +1771,10 @@ impl GitTermAgent for GitTermAgentService {
         };
 
         let mut capabilities = self.health_capabilities();
+        #[cfg(target_os = "macos")]
+        if proven && self.preview_supervisor.is_some() && !request_is_relayed {
+            capabilities.push(gitterm_core::remote::preview_chat::PREVIEW_AGENT_CAPABILITY.into());
+        }
         #[cfg(target_os = "macos")]
         if let Some(catalog) = &self.catalog {
             capabilities.push(gitterm_core::remote::catalog::CAPABILITY.into());
@@ -4166,7 +4180,14 @@ pub async fn serve_claude_preview(
             .claude_mcp_server(Some(uid)),
         );
     }
-    let home = dirs::home_dir().ok_or("resolve home to protect provider state")?;
+    let mut home = dirs::home_dir().ok_or("resolve home to protect provider state")?;
+    #[cfg(target_os = "macos")]
+    let managed = preview_agent::managed_home(root);
+    #[cfg(not(target_os = "macos"))]
+    let managed: Option<(PathBuf, PathBuf)> = None;
+    if let Some((account_home, _)) = &managed {
+        home = account_home.clone();
+    }
     let overrides = [
         "GITTERM_V6_CONFIG_DIR",
         "GITTERM_V6_AGENT_CONFIG_DIR",
@@ -4175,8 +4196,10 @@ pub async fn serve_claude_preview(
         "CODEX_HOME",
     ]
     .into_iter()
+    .skip(if managed.is_some() { 2 } else { 0 })
     .filter_map(std::env::var_os)
-    .map(PathBuf::from);
+    .map(PathBuf::from)
+    .chain([home.join(".config/gitterm-v6-agent")]);
     let preview = Arc::new(Preview::validate(
         root,
         ProtectedRoots::new(&home, overrides)?,
@@ -4185,9 +4208,10 @@ pub async fn serve_claude_preview(
         return Err("Preview root is aliased".into());
     }
     let program = crate::harness::claude::resolve_claude_program()?;
-    let provider = Arc::new(super::claude_preview::Provider::new(
+    let provider = Arc::new(super::claude_preview::Provider::new_with_home(
         preview.clone(),
         &program,
+        home,
     )?);
     provider.validate_workspace(cwd)?;
     let base = preview.root().join("agents").join(&workspace_uid);
@@ -4479,12 +4503,27 @@ pub async fn serve_at(
         host.install_snapshot_maintenance(closed_snapshots);
     }
     let maintenance_desktop = service.workspace_config_root()?.to_path_buf();
+    #[cfg(target_os = "macos")]
+    let preview_desktop = desktop_root.clone();
     if let Some(phone_config) = &config.phone {
         service = service.with_phone_listener(
             phone_config,
             desktop_root,
             dirs::home_dir().ok_or("resolve transcript home directory")?,
         )?;
+    }
+
+    #[cfg(target_os = "macos")]
+    let preview = preview_agent::Supervisor::new(
+        config.store_dir.clone(),
+        preview_desktop,
+        maintenance_desktop.clone(),
+        dirs::home_dir(),
+        service.health_activity().clone(),
+    );
+    #[cfg(target_os = "macos")]
+    {
+        service.preview_supervisor = Some(preview.clone());
     }
 
     let claude_chats = service.claude_chats.clone();
@@ -4638,6 +4677,8 @@ pub async fn serve_at(
     let shutdown = async move {
         reaper.abort();
         stopping.cancel();
+        #[cfg(target_os = "macos")]
+        preview.shutdown().await;
         #[cfg(target_os = "macos")]
         let logs_stopped = match terminal_logs {
             Some(logs) => logs.await,
@@ -6190,6 +6231,8 @@ pub(super) mod tests {
             transcript_fixture_home: None,
             task_status: Arc::default(),
             preview_session: None,
+            #[cfg(target_os = "macos")]
+            preview_supervisor: None,
             desktop: None,
             desktop_listener: Arc::default(),
             summary_reads: Arc::default(),

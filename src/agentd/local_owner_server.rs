@@ -286,6 +286,10 @@ pub async fn serve(
             logs, owner_only,
         )
     });
+    #[cfg(target_os = "macos")]
+    let preview = service.preview_supervisor.clone().map(|preview| {
+        super::protocol::v6::preview_server::PreviewServer::with_interceptor(preview, owner_only)
+    });
     let agent = GitTermAgentServer::with_interceptor(service, owner_only);
     #[cfg(target_os = "macos")]
     let agent = super::stage4::relay::Relayed::new(agent, stage4.clone());
@@ -301,7 +305,8 @@ pub async fn serve(
     #[cfg(target_os = "macos")]
     let router = router
         .add_optional_service(artifacts)
-        .add_optional_service(logs);
+        .add_optional_service(logs)
+        .add_optional_service(preview);
     // Stage 4 services: owner-only, like everything on this listener.
     #[cfg(target_os = "macos")]
     let router = {

@@ -79,27 +79,64 @@ pub fn separate_agent_root(agent: &Path, desktop: &Path) -> io::Result<PathBuf> 
         std::env::current_dir()?.join(agent)
     };
     let agent = resolve_root(&agent)?;
-    let desktop = resolve_root(desktop)?;
-    if agent.starts_with(&desktop)
-        || desktop.starts_with(&agent)
-        || directory_contains(&desktop, &agent)?
-        || directory_contains(&agent, &desktop)?
-        || component_prefix_ignore_case(&agent, &desktop)
-        || component_prefix_ignore_case(&desktop, &agent)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "agent storage {} overlaps desktop state root {}",
-                agent.display(),
-                desktop.display()
-            ),
-        ));
-    }
-    Ok(agent)
+    separate_state_root(&agent, [(desktop, "desktop")], "agent storage")
 }
 
-// Missing tails have no directory identity yet. Conservatively refuse case
+/// Validate an absolute state destination against every active protected root.
+pub fn separate_state_root<'a>(
+    root: &Path,
+    protected: impl IntoIterator<Item = (&'a Path, &'a str)>,
+    purpose: &str,
+) -> io::Result<PathBuf> {
+    let requested = root;
+    let root = resolve_root(requested)?;
+    for (path, name) in protected {
+        let resolved = resolve_root(path)?;
+        // Keep the visible namespace of a protected symlink as well as its target.
+        let visible = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(leaf)) => resolve_root(parent)?.join(leaf),
+            _ => resolved.clone(),
+        };
+        let mut enters_protected =
+            roots_overlap(&root, &resolved)? || roots_overlap(&root, &visible)?;
+        if !enters_protected {
+            // A later symlink may exit an installation after the requested
+            // name already traversed a protected directory.
+            for ancestor in requested.ancestors().skip(1) {
+                let ancestor = resolve_root(ancestor)?;
+                if component_prefix_ignore_case(&ancestor, &resolved)
+                    || component_prefix_ignore_case(&ancestor, &visible)
+                    || directory_contains(&resolved, &ancestor)?
+                {
+                    enters_protected = true;
+                    break;
+                }
+            }
+        }
+        if enters_protected {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{purpose} {} overlaps {name} state root {}",
+                    root.display(),
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(root)
+}
+
+fn roots_overlap(a: &Path, b: &Path) -> io::Result<bool> {
+    Ok(a.starts_with(b)
+        || b.starts_with(a)
+        || directory_contains(a, b)?
+        || directory_contains(b, a)?
+        || component_prefix_ignore_case(a, b)
+        || component_prefix_ignore_case(b, a))
+}
+
+// Missing tails tails have no directory identity yet. Conservatively refuse case
 // aliases even on case-sensitive volumes; never fold a lock path or identity.
 fn component_prefix_ignore_case(path: &Path, prefix: &Path) -> bool {
     let mut parts = path.components();

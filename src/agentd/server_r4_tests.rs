@@ -177,6 +177,8 @@ for line in sys.stdin:
         transcript_fixture_home: None,
         task_status: Arc::default(),
         preview_session: None,
+        #[cfg(target_os = "macos")]
+        preview_supervisor: None,
         desktop: None,
         desktop_listener: Arc::default(),
         summary_reads: Arc::default(),

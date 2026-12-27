@@ -138,6 +138,7 @@ fn stage4_proto_additive() {
             "HostSettings",
             "Hosts",
             "Lifecycle",
+            "Preview",
             "Repo",
             "ReviewMarks",
             "Stage4Activation",

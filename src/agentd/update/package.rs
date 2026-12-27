@@ -90,16 +90,14 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await?
 }
 
-pub async fn verify_package(
-    package: PathBuf,
-    hash: String,
-    staged: PathBuf,
-    root: &Path,
-    token: &Path,
-    current_version: &str,
-) -> Result<StagedPackage> {
+pub(in crate::agentd) async fn verify_bundle(package: PathBuf) -> Result<()> {
     let check = package.clone();
     blocking(move || {
+        let metadata = fs::symlink_metadata(&check)?;
+        check_owned(&metadata, &check)?;
+        if !metadata.is_dir() {
+            bail!("package must be a directory");
+        }
         let path = check.join("Contents/Info.plist");
         let info = plist::Value::from_reader(open_regular(&path)?)
             .with_context(|| format!("read bundle metadata {}", path.display()))?;
@@ -124,6 +122,32 @@ pub async fn verify_package(
     )
     .await
     .context("verify package code signature")?;
+    Ok(())
+}
+
+pub(in crate::agentd) async fn verify_binary_signature(binary: &Path) -> Result<()> {
+    capture(
+        Path::new("/usr/bin/codesign"),
+        &[
+            OsStr::new("--verify"),
+            OsStr::new("--strict"),
+            binary.as_os_str(),
+        ],
+    )
+    .await
+    .context("verify staged agent code signature")?;
+    Ok(())
+}
+
+pub async fn verify_package(
+    package: PathBuf,
+    hash: String,
+    staged: PathBuf,
+    root: &Path,
+    token: &Path,
+    current_version: &str,
+) -> Result<StagedPackage> {
+    verify_bundle(package.clone()).await?;
     let identity = {
         let staged = staged.clone();
         let hash = hash.clone();
@@ -134,16 +158,7 @@ pub async fn verify_package(
         })
         .await?
     };
-    capture(
-        Path::new("/usr/bin/codesign"),
-        &[
-            OsStr::new("--verify"),
-            OsStr::new("--strict"),
-            staged.as_os_str(),
-        ],
-    )
-    .await
-    .context("verify staged agent code signature")?;
+    verify_binary_signature(&staged).await?;
     let version = agent_version(&staged).await?;
     if version_key(&version)? < version_key(current_version)? {
         bail!("candidate version {version} is older than {current_version}");
@@ -217,12 +232,15 @@ async fn command(program: &Path, args: &[&OsStr]) -> Result<Command> {
 
 /// Bound each command's wall time and cap the amount of output read into memory.
 pub async fn capture(program: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
-    let mut child = command(program, args)
-        .await?
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("run {}", program.display()))?;
+    let mut tool = command(program, args).await?;
+    let executable = program.to_owned();
+    let mut child = blocking(move || {
+        tool.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("run {}", executable.display()))
+    })
+    .await?;
     let stdout = child.stdout.take().context("missing subprocess stdout")?;
     let stderr = child.stderr.take().context("missing subprocess stderr")?;
     let command_result = tokio::time::timeout(TOOL_TIMEOUT, async {

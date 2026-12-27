@@ -70,6 +70,19 @@ impl Activity {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn admit_preview(&self) -> Option<PreviewActivity> {
+        self.sessions
+            .send_if_modified(|activity| {
+                if self.task_work.borrow().draining {
+                    return false;
+                }
+                activity.preview_agents += 1;
+                true
+            })
+            .then(|| PreviewActivity(self.clone()))
+    }
+
     pub(super) fn runs_changed(&self, count: usize) {
         self.set_count(count, |activity| &mut activity.runs);
     }
@@ -168,6 +181,18 @@ fn chat_count(activity: &mut AgentActivity, state: ChatActivity) -> Option<&mut 
         ChatActivity::Idle => None,
         ChatActivity::TurnRunning => Some(&mut activity.chats_busy),
         ChatActivity::AwaitingInput => Some(&mut activity.chats_awaiting_input),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) struct PreviewActivity(Activity);
+
+#[cfg(target_os = "macos")]
+impl Drop for PreviewActivity {
+    fn drop(&mut self) {
+        self.0
+            .sessions
+            .send_modify(|activity| activity.preview_agents -= 1);
     }
 }
 

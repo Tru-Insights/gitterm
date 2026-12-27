@@ -89,6 +89,36 @@ message AgentActivity {
   uint64 runs = 4;
   uint64 delegations_open = 5;
   uint64 terminals = 6;
+  uint64 preview_agents = 7;
+}
+
+// Only served on the mutually authenticated local-owner listener.
+service Preview {
+  rpc PreviewAgent(PreviewAgentRequest) returns (stream PreviewAgentEndpoint);
+}
+
+message PreviewAgentRequest {
+  string root = 1;
+  string package = 2;
+  oneof kind {
+    PreviewTasks tasks = 3;
+    PreviewClaude claude = 4;
+  }
+}
+
+message PreviewTasks {}
+
+message PreviewClaude {
+  string cwd = 1;
+  string uid = 2;
+  // PreviewTools JSON. Passed through stdin, never logged or passed in argv.
+  bytes tools = 3;
+}
+
+message PreviewAgentEndpoint {
+  string address = 1;
+  string token_file = 2;
+  string workspace_uid = 3;
 }
 
 service GitTermAgent {

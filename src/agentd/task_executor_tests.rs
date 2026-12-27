@@ -560,6 +560,7 @@ async fn verify_health(
                 .filter(|entry| entry.status.is_active())
                 .count() as u64,
             terminals: terminals.iter().filter(|session| session.running).count() as u64,
+            preview_agents: 0,
         }
     );
 }
