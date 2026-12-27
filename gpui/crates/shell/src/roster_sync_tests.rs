@@ -605,6 +605,11 @@ fn subagent_start_and_finish_stay_local_to_the_chat(cx: &mut TestAppContext) {
         },
         cx,
     );
+    let summary = cx
+        .debug_bounds("chat-roster-toggle")
+        .expect("agent summary");
+    cx.simulate_click(summary.center(), gpui::Modifiers::none());
+    h2_tests::draw(cx);
     assert!(cx.debug_bounds("roster-sub:placeholder-subagent").is_some());
     assert!(
         cx.debug_bounds("roster-dismiss-sub:placeholder-subagent")

@@ -34,6 +34,11 @@ fn bounds(selector: String, cx: &mut VisualTestContext) -> Option<gpui::Bounds<g
     cx.debug_bounds(Box::leak(selector.into_boxed_str()))
 }
 fn click(selector: String, cx: &mut VisualTestContext) {
+    if selector.starts_with("roster-") && bounds(selector.clone(), cx).is_none() {
+        let summary = bounds("chat-roster-toggle".into(), cx).expect("roster summary");
+        cx.simulate_click(summary.center(), gpui::Modifiers::none());
+        draw(cx);
+    }
     let target = bounds(selector.clone(), cx).unwrap_or_else(|| panic!("missing {selector}"));
     cx.simulate_click(target.center(), gpui::Modifiers::none());
     draw(cx);
@@ -354,8 +359,31 @@ fn subagent_roster_updates_background_state_reveals_and_dismisses_locally(cx: &m
         assert_eq!(view.roster[0].state, roster::WorkerState::Running);
         assert!(view.activity_tick.is_some());
     });
+    click("chat-roster-toggle".into(), cx);
     assert!(bounds("roster-sub:agent".into(), cx).is_some());
     assert!(bounds("roster-dismiss-sub:agent".into(), cx).is_none());
+    chat.update(cx, |view, cx| {
+        view.set_roster(
+            vec![roster::RosterEntry {
+                id: "worker".into(),
+                name: "Worker".into(),
+                model: String::new(),
+                checkout: String::new(),
+                activity: String::new(),
+                state: roster::WorkerState::Done,
+                started_at_ms: None,
+                ended_at_ms: None,
+                duration_ms: None,
+                tokens: None,
+                sequence: 0,
+            }],
+            cx,
+        );
+        view.set_roster(vec![], cx);
+    });
+    draw(cx);
+    assert!(chat.read_with(cx, |view, _| view.roster_open));
+    assert!(bounds("roster-sub:agent".into(), cx).is_some());
     click("roster-sub:agent".into(), cx);
     chat.read_with(cx, |view, cx| {
         assert!(view.row_views[0].as_ref().unwrap().read(cx).sub_open);
