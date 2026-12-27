@@ -54,17 +54,28 @@ pub async fn stage(
 ) -> Result<Receipt> {
     let prepare_paths = paths.clone();
     let package = package.to_owned();
-    let (package, hash, lock, active, prior_failure, occupied_arm) = blocking(move || {
+    let may_resume_transition = requested_id.is_none() && kind == UpdateKind::Transition;
+    let (package, hash, lock, active, prior_failure, occupied_arm, resumed) = blocking(move || {
         let recorded = recorded_package(&prepare_paths)?;
         let package = resolve_package(&recorded, &package)?;
         let hash = package_hash(&package)?;
         let lock = UpdateLock::acquire(&prepare_paths.root, LOCK_TIMEOUT)?;
         let active = lock.read()?;
+        if may_resume_transition
+            && active
+                .as_ref()
+                .is_some_and(|active| resumes_staged_transition(active, &package, &hash))
+        {
+            return Ok((package, hash, lock, active, None, false, true));
+        }
         let failure = previous_failure(lock.root(), &hash)?;
         let armed = Arm::has_live_activator(&lock)?;
-        Ok((package, hash, lock, active, failure, armed))
+        Ok((package, hash, lock, active, failure, armed, false))
     })
     .await?;
+    if resumed {
+        return active.context("the staged transition receipt disappeared");
+    }
     if let Some(active) = active.as_ref() {
         let unfinished = !active.finalized || !active.state.is_end();
         let same_request = requested_id == Some(active.request_id.as_str())
@@ -280,6 +291,16 @@ impl std::fmt::Display for PackageFailedBefore {
 
 impl std::error::Error for PackageFailedBefore {}
 
+/// A previously verified transition was staged before the installer found
+/// live work. Its receipt already records the owner's permission to stage it.
+pub fn resumes_staged_transition(receipt: &Receipt, package: &Path, hash: &str) -> bool {
+    receipt.kind == UpdateKind::Transition
+        && receipt.state == UpdateState::Staged
+        && receipt.package == package
+        && receipt.sha256 == hash
+        && receipt.request_id == automatic_id(&receipt.from, &receipt.to, hash)
+}
+
 pub(super) struct Armed {
     arm: Arm,
     receipt: Receipt,
@@ -293,7 +314,11 @@ pub(super) fn arm(
 ) -> Result<Armed> {
     let lock = UpdateLock::acquire(&paths.root, LOCK_TIMEOUT)?;
     let mut receipt = lock.read()?.context("no staged agent update")?;
-    if receipt.request_id != snapshot.request_id || !receipt.state.can_cancel() {
+    if receipt.request_id != snapshot.request_id
+        || receipt.sha256 != snapshot.sha256
+        || receipt.candidate_generation != snapshot.candidate_generation
+        || !receipt.state.can_cancel()
+    {
         bail!("the requested update is no longer pending");
     }
     Arm::require_unarmed(&lock)?;
@@ -468,8 +493,16 @@ pub fn reset_for_first_install(paths: &Paths, lock: &UpdateLock) -> Result<()> {
 
 pub fn apply_update() -> Result<()> {
     let paths = Paths::live()?;
-    let supervisor = Launchd::current();
     let receipt = Receipt::read(&paths.root)?.context("no staged agent update")?;
+    apply_staged_at(paths, receipt)
+}
+
+pub fn apply_staged_update(receipt: Receipt) -> Result<()> {
+    apply_staged_at(Paths::live()?, receipt)
+}
+
+fn apply_staged_at(paths: Paths, receipt: Receipt) -> Result<()> {
+    let supervisor = Launchd::current();
     if receipt.kind != UpdateKind::Transition || receipt.state != UpdateState::Staged {
         bail!("apply-update requires a staged installer transition");
     }
@@ -927,6 +960,54 @@ esac
         )
         .unwrap();
         bundle
+    }
+
+    #[tokio::test]
+    async fn plain_update_resumes_a_staged_retry_of_a_failed_package() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(
+            home.path().canonicalize().unwrap(),
+            "org.example.retry-update",
+        );
+        let package = signed_stage_fixture(&paths).await;
+        let hash = package_hash(&package).unwrap();
+        fs::write(&paths.binary, b"#!/bin/sh\nprintf '5.0.0\\n'\n").unwrap();
+        fs::set_permissions(&paths.binary, fs::Permissions::from_mode(0o700)).unwrap();
+        plist::to_file_xml(&paths.plist, &plist::Dictionary::new()).unwrap();
+
+        let mut failure = super::super::receipt::tests::sample();
+        failure.sha256 = hash.clone();
+        let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+        lock.record_failure(
+            &failure,
+            &UpdateFailure {
+                code: "candidate_startup".into(),
+                detail: "fixture failed previously".into(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let update = |retry| {
+            stage(
+                &paths,
+                &package,
+                None,
+                UpdateKind::Transition,
+                UpdatePolicy::WhenIdle,
+                retry,
+                false,
+            )
+        };
+        assert!(update(false).await.is_err());
+        let staged = update(true).await.unwrap();
+        assert_eq!(staged.state, UpdateState::Staged);
+        assert!(resumes_staged_transition(&staged, &package, &hash));
+        let resumed = update(false).await.unwrap();
+        assert_eq!(resumed, staged);
+        assert_eq!(hash_file(&paths.next_binary()).unwrap(), hash);
     }
 
     #[tokio::test]

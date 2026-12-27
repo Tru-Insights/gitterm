@@ -117,7 +117,7 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
         Ok(app)
     })
     .await??;
-    let (hash, repeated) = {
+    let (hash, repeated, resumes_transition) = {
         let paths = paths.clone();
         let app = app.clone();
         let legacy = options.legacy_install;
@@ -127,11 +127,17 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
             let lock = UpdateLock::acquire(&paths.root, Duration::from_secs(10))?;
             let existing = lock.read()?;
             let hash = package::package_hash(&app)?;
+            if existing
+                .as_ref()
+                .is_some_and(|receipt| update::resumes_staged_transition(receipt, &app, &hash))
+            {
+                return Ok((hash, None, true));
+            }
             if legacy {
                 if let Some(receipt) = existing {
                     let same = repeated_install(&receipt, &hash, retry);
                     if same && !resumes_install(&receipt, restart) {
-                        return Ok((hash, Some(receipt)));
+                        return Ok((hash, Some(receipt), false));
                     }
                     if !same && (!receipt.state.is_end() || !receipt.finalized) {
                         return Err("another agent update is unfinished".into());
@@ -143,7 +149,7 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
                     return Err(format!("package_failed_before {hash}: {}", failure.detail).into());
                 }
             }
-            Ok((hash, None))
+            Ok((hash, None, false))
         })
         .await??
     };
@@ -162,7 +168,7 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
     // its own backup. Use the installer's guarded repair from the retained pair.
     if let Some(running) = running
         .as_ref()
-        .filter(|running| can_request_update(running, installed))
+        .filter(|running| !resumes_transition && can_request_update(running, installed))
     {
         let connection = connection
             .as_ref()
@@ -214,30 +220,40 @@ pub(super) async fn run(args: impl Iterator<Item = String>, legacy_install: bool
         options.legacy_install,
     )
     .await?;
-    if !options.restart {
+    let check = async {
         if let Some((running, connection)) = running.as_ref().zip(connection) {
-            match tokio::time::timeout(
-                Duration::from_secs(6),
-                read_legacy_activity(running, connection),
-            )
-            .await
-            {
-                Ok(Ok(activity)) if !activity.busy() => (),
-                Ok(Ok(activity)) => {
-                    return Err(UpdateNeedsRestart(activity.open_work_message()).into())
-                }
-                _ => return Err(unreported_agent_work().into()),
-            }
+            require_idle(read_legacy_activity(running, connection)).await?;
         } else if tokio::task::spawn_blocking(update::installed_agent_running).await?? {
             return Err(unreported_agent_work().into());
         }
-    }
-    if receipt.state == UpdateState::Staged {
-        tokio::task::spawn_blocking(update::apply_update).await??;
-    }
+        Ok(())
+    };
+    finish_transition(&receipt, options.restart, check, |receipt| async move {
+        tokio::task::spawn_blocking(move || update::apply_staged_update(receipt)).await??;
+        Ok(())
+    })
+    .await?;
     wait_and_report(&paths, &receipt.request_id, &[]).await?;
     if legacy_install {
         retire_iced(home).await?;
+    }
+    Ok(())
+}
+
+async fn finish_transition<F>(
+    receipt: &Receipt,
+    restart: bool,
+    check: impl std::future::Future<Output = Result<()>>,
+    apply: impl FnOnce(Receipt) -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    if !restart {
+        check.await?;
+    }
+    if receipt.state == UpdateState::Staged {
+        apply(receipt.clone()).await?;
     }
     Ok(())
 }
@@ -315,6 +331,12 @@ async fn check_reinstall(
     if restart || job.flatten().is_none() {
         return Ok(());
     }
+    require_idle(activity).await
+}
+
+async fn require_idle(
+    activity: impl std::future::Future<Output = Result<LegacyActivity>>,
+) -> Result<()> {
     match tokio::time::timeout(Duration::from_secs(6), activity).await {
         Ok(Ok(status)) if !status.busy() => Ok(()),
         Ok(Ok(status)) => Err(UpdateNeedsRestart(status.open_work_message()).into()),
@@ -616,6 +638,54 @@ async fn read_receipt(paths: &Paths) -> Result<Option<Receipt>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn installer_update_busy_repeat_applies_the_same_staged_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("Fixture.app");
+        let hash = "fixture-digest";
+        let id = update::automatic_id("5.0.0", AGENT_VERSION, hash);
+        let mut receipt: Receipt = serde_json::from_value(serde_json::json!({
+            "request_id": id, "kind": "transition", "from": "5.0.0", "to": AGENT_VERSION,
+            "package": package, "sha256": hash, "staged_identity": {"device": 1, "inode": 2},
+            "policy": "when_idle", "state": "staged", "deadline_secs": 90, "finalized": false,
+        }))
+        .unwrap();
+        let first = options(["--retry-failed-package".into()].into_iter(), false).unwrap();
+        assert!(first.retry_failed);
+        let error = finish_transition(
+            &receipt,
+            first.restart,
+            require_idle(async {
+                Ok(LegacyActivity {
+                    terminals: 1,
+                    ..Default::default()
+                })
+            }),
+            |_| async { panic!("a busy old agent must keep the staged receipt") },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<UpdateNeedsRestart>());
+        assert_eq!(UPDATE_NEEDS_RESTART, 3);
+        let plain = options(std::iter::empty(), false).unwrap();
+        assert!(!plain.retry_failed);
+        assert!(update::resumes_staged_transition(&receipt, &package, hash));
+        finish_transition(
+            &receipt,
+            plain.restart,
+            require_idle(async { Ok(LegacyActivity::default()) }),
+            |applied| async move {
+                assert_eq!(applied.request_id, id);
+                assert_eq!(applied.staged_identity.inode, 2);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        receipt.request_id = "a different transition".into();
+        assert!(!update::resumes_staged_transition(&receipt, &package, hash));
+    }
 
     #[test]
     fn missing_files_use_guarded_installer_repair_instead_of_the_running_agent() {
