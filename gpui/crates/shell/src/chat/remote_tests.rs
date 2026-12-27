@@ -1219,6 +1219,14 @@ fn park_remote_stop(cx: &mut gpui::TestAppContext, action: &str, restoring: bool
         serde_json::to_value(HarnessCommand::Shutdown).unwrap(),
         "{action} must stop remote chat"
     );
+    // End the stream only after the app let go of its half. Ending it earlier
+    // looks like a lost connection, and the app reconnects to deliver the stop.
+    wait(cx, |_| {
+        matches!(
+            stream.as_mut().unwrap().commands.try_recv(),
+            Err(channel::error::TryRecvError::Disconnected)
+        )
+    });
     drop(stream);
     shutdown.drain().unwrap();
     shell.read_with(cx, |shell, cx| {

@@ -406,10 +406,13 @@ fn run_actor(root: PathBuf) {
                     }
                 }
             };
+            let started = std::time::Instant::now();
             let ((), updates) = tokio::join!(write_burst, read_burst);
+            // One at once, then one per 500 ms. A loaded Mac stretches the burst.
+            let allowed = started.elapsed().as_millis() / 500 + 2;
             assert!(
-                (1..=4).contains(&updates),
-                "50 rapid writes sent {updates} updates"
+                (1..=allowed).contains(&updates),
+                "50 rapid writes sent {updates} updates, at most {allowed} allowed"
             );
             append(&mut rollout, "exit tail");
             // This tool already finished. Its later process exit must not
