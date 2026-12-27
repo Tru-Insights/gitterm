@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(test, feature = "agent-host")))]
 use std::time::Duration;
 
 use crate::content::source::SourcePath;
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(test, feature = "agent-host")))]
 const EDITOR_EXIT_REPORT_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,17 +78,17 @@ pub fn build_open_command(
 }
 
 /// Launch the editor without tying application shutdown to its lifetime.
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(test, feature = "agent-host")))]
 pub async fn launch_command(command: OpenCommand) -> Result<(), String> {
     launch(command, false).await
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(test, feature = "agent-host")))]
 pub async fn launch_quiet_command(command: OpenCommand) -> Result<(), String> {
     launch(command, true).await
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(test, feature = "agent-host")))]
 async fn launch(command: OpenCommand, quiet: bool) -> Result<(), String> {
     let mut process = tokio::process::Command::new(&command.program);
     process.args(&command.args);

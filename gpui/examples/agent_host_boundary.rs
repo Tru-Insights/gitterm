@@ -51,3 +51,25 @@ pub fn acp_host_imports() {
         run_worker_session_harness,
     );
 }
+
+#[cfg(gitterm_compile_desktop_log_server)]
+use gitterm_core::log_server::{start_server, start_server_on};
+
+#[cfg(gitterm_compile_desktop_log_server)]
+pub fn desktop_log_server() {
+    let _ = (start_server, start_server_on);
+}
+
+#[cfg(gitterm_compile_stage8_host_imports)]
+pub fn stage8_host_imports() {
+    use gitterm_core::{
+        editor::{launch_command, launch_quiet_command},
+        turn_snapshots::{maintain, maintain_cancellable, maintain_projected_cancellable},
+    };
+    let _ = (launch_command, launch_quiet_command);
+    let _ = (
+        maintain,
+        maintain_cancellable,
+        maintain_projected_cancellable,
+    );
+}

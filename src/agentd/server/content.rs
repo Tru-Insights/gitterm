@@ -229,6 +229,7 @@ impl GitTermAgentService {
         let workspace_read = !request.workspace_uid.is_empty();
         let (workspace_id, root, path, directories_only, boundaries) =
             if request.workspace_uid.is_empty() {
+                // STAGE9-FLOOR: legacy ListDir with workspace_id and absolute paths.
                 let picker = request.workspace_id == PICKER_WORKSPACE;
                 require_legacy_fields(
                     &request.workspace_id,
@@ -267,6 +268,7 @@ impl GitTermAgentService {
 
     pub(super) fn admit_content_read(&self, request: &ReadFileRequest) -> Result<Opened> {
         if request.workspace_uid.is_empty() {
+            // STAGE9-FLOOR: legacy ReadFile with workspace_id and absolute paths.
             require_legacy_fields(&request.workspace_id, &request.root, &request.path, "path")?;
             let (root, boundaries) =
                 self.legacy_content_root(&request.workspace_id, &request.root)?;

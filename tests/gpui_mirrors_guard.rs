@@ -3,13 +3,16 @@
 //! aliases, ambiguous helper names, callback timers, and loops emitted by macros
 //! are outside its coverage. Indirect snapshot checks require a timer in the
 //! same loop so ordinary event dispatch and bounded batches can call helpers.
+#[path = "support/gpui_source.rs"]
+mod gpui_source;
+
+use gpui_source::{shipped, walk};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::{
     collections::{HashMap, VecDeque},
-    fs,
     path::{Path, PathBuf},
 };
-use syn::{spanned::Spanned, visit::Visit, Attribute, Expr};
+use syn::{spanned::Spanned, visit::Visit, Expr};
 
 #[derive(Default)]
 struct Function {
@@ -37,19 +40,6 @@ struct Guard {
     functions: Vec<Function>,
     current: usize,
     repeating: usize,
-}
-
-fn tests_only(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path()
-            .segments
-            .last()
-            .is_some_and(|part| part.ident == "test")
-            || attr.path().is_ident("cfg")
-                && attr
-                    .parse_args::<syn::Ident>()
-                    .is_ok_and(|ident| ident == "test")
-    })
 }
 
 fn name(expr: &Expr) -> Option<&syn::Ident> {
@@ -130,7 +120,16 @@ const ALLOWED: &[(&str, &str, &str)] = &[
 ];
 
 impl Guard {
+    #[cfg(test)]
     fn add_source(&mut self, path: &Path, source: &str) {
+        self.add_file(
+            path,
+            source,
+            &syn::parse_file(source).expect("parse GPUI source"),
+        );
+    }
+
+    fn add_file(&mut self, path: &Path, source: &str, ast: &syn::File) {
         let mirror_module = path.components().any(|component| {
             let name = component.as_os_str().to_string_lossy();
             name.starts_with("remote_")
@@ -146,7 +145,7 @@ impl Guard {
             lines: source.lines().map(str::to_owned).collect(),
             mirror_module,
         });
-        self.visit_file(&syn::parse_file(source).expect("parse GPUI source"));
+        self.visit_file(ast);
     }
 
     fn function(&mut self, ident: &syn::Ident, body: &syn::Block) {
@@ -281,19 +280,19 @@ impl Guard {
 
 impl<'ast> Visit<'ast> for Guard {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if !tests_only(&item.attrs) {
+        if shipped(&item.attrs) {
             syn::visit::visit_item_mod(self, item);
         }
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if !tests_only(&item.attrs) {
+        if shipped(&item.attrs) {
             self.function(&item.sig.ident, &item.block);
         }
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if !tests_only(&item.attrs) {
+        if shipped(&item.attrs) {
             self.function(&item.sig.ident, &item.block);
         }
     }
@@ -320,7 +319,7 @@ impl<'ast> Visit<'ast> for Guard {
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
-        if !tests_only(&local.attrs) {
+        if shipped(&local.attrs) {
             syn::visit::visit_local(self, local);
         }
     }
@@ -350,34 +349,11 @@ impl<'ast> Visit<'ast> for Guard {
     }
 }
 
-fn scan(path: &Path, guard: &mut Guard) {
-    let name = path.file_name().unwrap().to_str().unwrap();
-    if name == "tests"
-        || matches!(
-            name,
-            "tests.rs" | "test_support.rs" | "agent_fixture.rs" | "agent_pty_benchmark.rs"
-        )
-        || name.ends_with("_tests")
-        || name.ends_with("_tests.rs")
-    {
-        return;
-    }
-    if path.is_dir() {
-        for entry in fs::read_dir(path).unwrap() {
-            scan(&entry.unwrap().path(), guard);
-        }
-    } else if name.ends_with(".rs") {
-        guard.add_source(path, &fs::read_to_string(path).unwrap());
-    }
-}
-
 #[test]
 fn gpui_mirrors_guard() {
     let gpui = Path::new(env!("CARGO_MANIFEST_DIR")).join("gpui");
     let mut guard = Guard::default();
-    for directory in ["src", "crates"] {
-        scan(&gpui.join(directory), &mut guard);
-    }
+    walk(&gpui, |path, source, ast| guard.add_file(path, source, ast));
     let mut problems = guard.findings();
     problems.sort_unstable();
     problems.dedup();
