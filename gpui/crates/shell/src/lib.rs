@@ -818,6 +818,18 @@ impl Shell {
             }
             subscriptions.push(cx.subscribe(
                 &host,
+                |shell, _, _: &task_host::BrowserLinkChanged, cx| {
+                    shell.browser_link_changed(cx);
+                },
+            ));
+            subscriptions.push(cx.subscribe(
+                &host,
+                |shell, _, revision: &task_host::BrowserRevision, cx| {
+                    shell.browser_revision(revision.0, cx);
+                },
+            ));
+            subscriptions.push(cx.subscribe(
+                &host,
                 |shell, _, event: &task_host::TaskNotice, cx| {
                     shell.owner.update(cx, |owner, cx| {
                         owner.error = Some(event.0.clone());
@@ -1091,7 +1103,7 @@ impl Shell {
             }
         })
         .detach();
-        shell.start_browser_poll(cx);
+        shell.observe_browser_visibility(window, cx);
         if let Some(live) = cx
             .try_global::<stage4_live::Stage4Live>()
             .filter(|live| live.has_connection_service())
@@ -1700,10 +1712,15 @@ impl Shell {
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
         else {
+            #[cfg(test)]
+            if cx.try_global::<browser::FixtureHost>().is_some() {
+                self.sync_browser_callers(cx);
+            }
             return;
         };
         let callers = self.terminal_callers(cx);
         host.update(cx, |host, _| host.terminal_callers = callers);
+        self.sync_browser_callers(cx);
         let panes = self.task_panes(cx);
         if host.read(cx).panes() != panes.as_slice() {
             host.update(cx, |host, cx| host.set_panes(panes, cx));
@@ -3752,6 +3769,7 @@ impl Shell {
                     color: colors.muted,
                     driving: false,
                     hint: "Browser idle".into(),
+                    error: None,
                     action: Some(workspace_bar::BrowserAction::Open),
                     has_evidence: false,
                 }
@@ -4576,10 +4594,17 @@ impl Shell {
         let weak = cx.weak_entity();
         let menu_owner = weak.clone();
         let input = self.chrome.bar_input(self, cx);
-        self.browser.drew(&input.browser);
+        let colors = workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark());
+        let browser = if chat::policy::is_live(cx) {
+            self.browser.bar(colors)
+        } else {
+            input.browser.clone()
+        };
+        self.browser.drew(&browser);
         workspace_bar::render(
             &input,
-            workspace_bar::Colors::new(gpui_component::Theme::global(cx).mode.is_dark()),
+            &browser,
+            colors,
             Rc::new(move |outcome, window, cx| {
                 _ = weak.update(cx, |shell, cx| {
                     use workspace_bar::Outcome as O;
@@ -7088,7 +7113,7 @@ impl Render for Shell {
                 )
                 .children(self.new_work_sheet.clone())
                 .children(self.remote_overlays())
-                .children(self.browser_evidence_view(window, cx))
+                .children(self.browser_evidence_element())
                 .into_any_element();
         }
         let state = self.active(cx);
@@ -7215,7 +7240,7 @@ impl Render for Shell {
                     .and_then(|panel| task_panel::modal_view(panel, self.task_inputs(cx), cx)),
             )
             .children(self.remote_overlays())
-            .children(self.browser_evidence_view(window, cx))
+            .children(self.browser_evidence_element())
             .child(content::visual::reconciler(self.content.clone()))
             .into_any_element()
     }

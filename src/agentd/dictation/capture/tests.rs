@@ -521,8 +521,10 @@ async fn rss_returns_after_jobs() {
 
     let (_root, service, pcm) = real_model();
     let audio = audio_for_seconds(&pcm, 30);
+    // The first job loads the process-wide inference and graphics libraries.
+    assert!(!real_result(&service, &audio).await.is_empty());
     let baseline = rss_kib();
-    for job in 1..=20 {
+    for job in 2..=20 {
         assert!(!real_result(&service, &audio).await.is_empty());
         let current = rss_kib();
         assert!(

@@ -9,7 +9,8 @@
 //! - Woke badges, pulse: owner notifications; pulse uses its dedicated three-view event.
 //! - Usage open/limits/badge: toggle_usage and sync_usage (including host limits).
 //! - Theme/typography: Theme global observer. Bounds/text style: GPUI cache key.
-//! - Waiting age and time-dependent usage tooltip: the existing 5s Shell poll.
+//! - Waiting age and time-dependent usage tooltip: the existing 5s spine clock.
+//! - Browser state: the task host stream invalidates only its bar and evidence view.
 //!
 //! Rail inputs survive geometry-only redraws; the panel's projection survives
 //! Shell notifications unless its store revision, location, filter, directory
@@ -30,6 +31,7 @@ enum Region {
     Spine,
     Strip,
     Bar,
+    BrowserEvidence,
     TaskRail,
 }
 struct ChromeView {
@@ -37,12 +39,15 @@ struct ChromeView {
     region: Region,
 }
 impl Render for ChromeView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shell
             .update(cx, |shell, cx| match self.region {
                 Region::Spine => shell.spine(cx).into_any_element(),
                 Region::Strip => shell.session_strip(cx).into_any_element(),
                 Region::Bar => shell.workspace_bar(cx).into_any_element(),
+                Region::BrowserEvidence => shell
+                    .browser_evidence_view(window, cx)
+                    .unwrap_or_else(|| div().into_any_element()),
                 Region::TaskRail => shell
                     .task_panel
                     .as_ref()
@@ -58,6 +63,7 @@ pub(super) struct Chrome {
     spine: Entity<ChromeView>,
     strip: Entity<ChromeView>,
     bar: Entity<ChromeView>,
+    browser_evidence: Entity<ChromeView>,
     task_rail: Entity<ChromeView>,
     attention: RefCell<Option<Rc<notifications::AttentionSnapshot>>>,
     bar_input: RefCell<Option<Rc<workspace_bar::Input>>>,
@@ -77,6 +83,7 @@ impl Chrome {
             spine: view(Region::Spine),
             strip: view(Region::Strip),
             bar: view(Region::Bar),
+            browser_evidence: view(Region::BrowserEvidence),
             task_rail: view(Region::TaskRail),
             attention: RefCell::new(None),
             bar_input: RefCell::new(None),
@@ -100,6 +107,18 @@ impl Chrome {
     pub(super) fn redraw_bar(&self, cx: &mut App) {
         self.bar_input.borrow_mut().take();
         self.bar.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(super) fn redraw_browser_bar(&self, cx: &mut App) {
+        self.bar.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(super) fn redraw_browser_evidence(&self, cx: &mut App) {
+        self.browser_evidence.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(super) fn browser_evidence(&self) -> impl IntoElement + use<> {
+        self.browser_evidence.clone()
     }
 
     pub(super) fn invalidate_attention(

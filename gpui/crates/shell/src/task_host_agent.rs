@@ -15,6 +15,7 @@ pub(super) struct AgentHost {
     commands: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
     binding: Option<crate::chat::remote::Binding>,
     ready: bool,
+    pub(super) browser_push: bool,
     pub(super) generation: u64,
     pub(super) registrations: HashMap<String, Registered>,
     // Recognize agent callers across replays, including temporarily absent chats.
@@ -191,7 +192,10 @@ impl TaskHostOwner {
             self.host.revoke_caller(uid);
         }
         self.agent.generation += 1;
-        self.agent.ready = false;
+        if std::mem::take(&mut self.agent.ready) {
+            cx.emit(super::BrowserLinkChanged);
+        }
+        self.agent.browser_push = false;
         self.agent.commands = None;
         self.agent.binding = None;
         self.agent.registrations.clear();
@@ -317,6 +321,14 @@ impl TaskHostOwner {
                 }
                 return;
             }
+            Event::BrowserPushSupported => {
+                self.agent.browser_push = true;
+                return;
+            }
+            Event::BrowserRevision(revision) => {
+                cx.emit(super::BrowserRevision(revision));
+                return;
+            }
             Event::LegacyLinkGeneration(link_generation) => {
                 if let Some(mirror) = &mut self.mirror {
                     mirror.link_generation = link_generation;
@@ -346,6 +358,7 @@ impl TaskHostOwner {
                     return;
                 }
                 self.agent.ready = true;
+                cx.emit(super::BrowserLinkChanged);
                 for uid in self.agent.registrations.keys() {
                     self.host.issue_caller(uid);
                 }

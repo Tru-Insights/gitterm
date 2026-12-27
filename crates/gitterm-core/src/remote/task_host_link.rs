@@ -108,6 +108,9 @@ impl From<PaneDeliveryResult> for wire::PaneDeliveryResult {
     }
 }
 
+pub const BROWSER_PUSH_CAPABILITY: &str = "task_host_browser_push_v1";
+pub const BROWSER_PUSH_VERSION: &str = "1";
+
 /// Round-2 app-to-agent messages. Hello is supplied to `connect`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -130,6 +133,8 @@ pub enum Event {
     },
     TaskRecoveryNotice(String),
     TaskHostErrorChanged(String),
+    BrowserPushSupported,
+    BrowserRevision(u64),
     /// Older agents carry the browser caller generation in the retired event.
     LegacyLinkGeneration(String),
     DeliverToPane(DeliverToPane),
@@ -171,6 +176,14 @@ pub struct Connection {
 pub async fn connect(
     backend: &RemoteAgentBackend,
     hello: Hello,
+) -> Result<Connection, RemoteAgentClientError> {
+    connect_with_browser_updates(backend, hello, false).await
+}
+
+pub async fn connect_with_browser_updates(
+    backend: &RemoteAgentBackend,
+    hello: Hello,
+    browser_updates: bool,
 ) -> Result<Connection, RemoteAgentClientError> {
     // Validate before credential resolution or forwarding the app's MCP tokens.
     let endpoint = url::Url::parse(&backend.config().endpoint)
@@ -221,9 +234,19 @@ pub async fn connect(
             )),
         })
         .expect("new stream");
-    let mut stream = backend.task_host_link(input).await?;
+    let mut stream = backend
+        .task_host_link_with_browser_updates(input, browser_updates)
+        .await?;
     let (commands, mut command_rx) = mpsc::unbounded_channel();
     let (events, event_rx) = mpsc::unbounded_channel();
+    if browser_updates
+        && handshake
+            .capabilities
+            .iter()
+            .any(|cap| cap == BROWSER_PUSH_CAPABILITY)
+    {
+        let _ = events.send(Event::BrowserPushSupported);
+    }
     let completed = tokio::spawn(async move {
         let reason = loop {
             tokio::select! {
@@ -288,6 +311,7 @@ fn decode(event: wire::TaskHostEvent) -> Option<Event> {
         },
         Message::TaskRecoveryNotice(notice) => Event::TaskRecoveryNotice(notice),
         Message::TaskHostErrorChanged(error) => Event::TaskHostErrorChanged(error),
+        Message::BrowserRevision(revision) => Event::BrowserRevision(revision),
         Message::TaskMcp(m) => Event::LegacyLinkGeneration(m.link_generation),
         Message::ChatRegistered(r) => Event::Registered {
             session_uid: r.session_uid,

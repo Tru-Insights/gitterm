@@ -1239,6 +1239,12 @@ fn legacy_handlers_listed() {
         floor_markers(&preview, &["Preview compatibility spawn (P1 and P2)."]),
         "{PREVIEW}: expected one STAGE9-FLOOR marker on the compatibility spawn"
     );
+    let remote =
+        std::fs::read_to_string(repo.join("gpui/crates/shell/src/chat/remote.rs")).unwrap();
+    assert!(floor_markers(
+        &remote,
+        &["Legacy Claude launches still seed the shared guidelines."]
+    ));
     assert!(!floor_markers(
         &format!("{agent}\n// STAGE9-FLOOR: planted fallback"),
         &[

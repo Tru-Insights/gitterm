@@ -18,11 +18,24 @@ pub struct OwnedTasks {
     pub token: String,
     pub callers: Arc<dyn gitterm_core::task_host::exec::CallerFacts>,
 }
+
+pub(super) struct BrowserLaunchGrant {
+    pub generation: u64,
+    pub expires_at: tokio::time::Instant,
+}
+
+impl BrowserLaunchGrant {
+    pub fn is_current(&self) -> bool {
+        tokio::time::Instant::now() < self.expires_at
+    }
+}
+
 #[derive(Default)]
 pub struct AppConnection {
     pub ready: bool,
     pub accepted: HashSet<String>,
     pub browser_callers: HashMap<String, u64>,
+    pub(super) browser_launches: HashMap<String, BrowserLaunchGrant>,
     pub browser_generation: u64,
     pub link_generation: String,
 }

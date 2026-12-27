@@ -75,7 +75,6 @@ fn installed_executable(exe: &Path) -> bool {
 pub fn launch_mode(
     args: &mut Vec<std::ffi::OsString>,
 ) -> Result<(crate::launch::LaunchMode, bool)> {
-    gitterm_core::worker_process::handle_recorder(args);
     args.retain(|arg| {
         arg != "--restart-normally"
             && arg != crate::startup_retry::SPENT

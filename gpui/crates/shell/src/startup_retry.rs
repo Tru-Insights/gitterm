@@ -42,6 +42,7 @@ pub(crate) fn configure() -> (RestartChain, Vec<OsString>) {
     configure_from(std::env::args_os().skip(1))
 }
 
+#[allow(clippy::disallowed_methods, reason = "client-owned: W16")]
 pub(crate) fn configure_from(
     args: impl Iterator<Item = OsString>,
 ) -> (RestartChain, Vec<OsString>) {
@@ -83,6 +84,7 @@ pub(crate) fn already_restarted(cx: &App) -> bool {
         .is_some_and(|chain| chain.0.is_none())
 }
 
+#[allow(clippy::disallowed_methods, reason = "client-owned: W16")]
 pub(crate) fn mark_restart(path: Option<PathBuf>) -> std::io::Result<()> {
     if let Some(path) = path {
         std::fs::File::create_new(path)?;

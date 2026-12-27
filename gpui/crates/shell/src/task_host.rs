@@ -48,6 +48,12 @@ mod panel;
 pub(crate) struct AgentReady;
 impl gpui::EventEmitter<AgentReady> for TaskHostOwner {}
 
+pub(crate) struct BrowserLinkChanged;
+impl gpui::EventEmitter<BrowserLinkChanged> for TaskHostOwner {}
+
+pub(crate) struct BrowserRevision(pub(crate) u64);
+impl gpui::EventEmitter<BrowserRevision> for TaskHostOwner {}
+
 pub(crate) struct TaskNotice(pub(crate) String);
 impl gpui::EventEmitter<TaskNotice> for TaskHostOwner {}
 #[cfg(test)]
@@ -745,12 +751,7 @@ impl TaskHostOwner {
                 generation: self.agent.generation,
                 link_generation: mirror.link_generation.clone(),
                 runtime: runtime.handle().clone(),
-                callers: self
-                    .terminal_callers
-                    .iter()
-                    .filter(|c| !c.tab.remote)
-                    .map(|c| c.target.session_uid.clone())
-                    .collect(),
+                push: self.agent.browser_push,
             });
         }
         None

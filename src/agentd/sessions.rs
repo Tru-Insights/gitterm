@@ -961,6 +961,29 @@ impl SessionManager {
         let _ = self.workspace_catalog.set(catalog);
     }
 
+    pub(super) fn local_browser_terminal_live_or_starting(&self, uid: &str) -> bool {
+        let Ok(id) = managed_terminal_id(uid) else {
+            return false;
+        };
+        let pending = self
+            .pending_terminals
+            .lock()
+            .expect("terminal reservations poisoned");
+        pending.contains(&id)
+            || self
+                .sessions
+                .lock()
+                .expect("session registry poisoned")
+                .get(&id)
+                .is_some_and(|handle| {
+                    handle
+                        .managed_launch
+                        .as_ref()
+                        .is_some_and(|launch| launch.local_browser)
+                        && handle.output.exit_code().is_none()
+                })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_managed_terminal(
         &self,

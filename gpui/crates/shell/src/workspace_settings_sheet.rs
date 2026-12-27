@@ -219,6 +219,7 @@ pub struct WorkspaceSettingsSheet {
     model: SheetModel,
     guidelines_facts: Option<gitterm_core::remote::protocol::v6::FolderGuidelines>,
     guidelines_task: Option<gpui::Task<()>>,
+    guidelines_issue: Option<String>,
     focus: FocusHandle,
     key: Entity<InputState>,
     value: Entity<InputState>,
@@ -295,6 +296,28 @@ impl WorkspaceSettingsSheet {
             this.edit("Decisions repo", Edit::Decisions(dir.clone().flatten()), cx);
         }));
         let agent_health = crate::local_agent::lifecycle::health_panel(cx, true);
+        if model.guidelines_path.is_some()
+            && let Some((health, mut states)) = crate::local_agent::lifecycle::action_watch(cx)
+        {
+            states.borrow_and_update();
+            // Publish the settings row in the same GPUI update as the health panel.
+            subscriptions.push(cx.observe(&health, move |sheet, _, cx| {
+                if !states.has_changed().unwrap_or(false) || sheet.model.guidelines_path.is_none() {
+                    return;
+                }
+                let state = states.borrow_and_update().clone();
+                match state.reason.as_deref() {
+                    None | Some(gitterm_core::remote::content::UPDATE_AGENT) => {
+                        sheet.read_repo_guidelines(cx);
+                    }
+                    Some(reason) => {
+                        sheet.guidelines_task = None;
+                        sheet.finish_repo_guidelines(Err(reason.into()));
+                    }
+                }
+                cx.notify();
+            }));
+        }
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -302,6 +325,7 @@ impl WorkspaceSettingsSheet {
             model,
             guidelines_facts: None,
             guidelines_task: None,
+            guidelines_issue: None,
             focus,
             key,
             value,
@@ -323,58 +347,46 @@ impl WorkspaceSettingsSheet {
     fn read_repo_guidelines(&mut self, cx: &mut Context<Self>) {
         self.guidelines_facts = None;
         self.guidelines_task = None;
+        self.guidelines_issue = None;
         self.model.guidelines_repo = None;
         let Some(path) = self.model.guidelines_path.clone() else {
             return;
         };
-        #[cfg(test)]
-        if cx
-            .try_global::<crate::local_agent::lifecycle::HealthHub>()
-            .is_none()
-        {
-            if let Some(source) = cx
-                .try_global::<crate::workspace_config::LiveWorkspaces>()
-                .map(|live| live.0.root())
-            {
-                let settings = gitterm_core::guidelines::load_settings(source);
-                let key = gitterm_core::guidelines::repo_key(&path);
-                let exclusions = settings
-                    .off_repos
-                    .into_iter()
-                    .filter(|dir| {
-                        key.starts_with(gitterm_core::guidelines::repo_key(Path::new(dir)))
-                    })
-                    .collect::<Vec<_>>();
-                self.accept_repo_guidelines(gitterm_core::remote::protocol::v6::FolderGuidelines {
-                    repo_path: key.display().to_string(),
-                    off: !exclusions.is_empty(),
-                    exclusions,
-                    settings_revision: None,
-                });
-            } else {
-                self.model.guidelines_repo = Some((path.display().to_string(), true));
+        let query = match crate::content::client::FolderQuery::for_app(cx) {
+            Ok(query) => query,
+            Err(error) => {
+                self.finish_repo_guidelines(Err(error));
+                return;
             }
-            return;
-        }
-        let Ok(query) = crate::content::client::FolderQuery::for_app(cx) else {
-            return;
         };
         self.guidelines_task = Some(cx.spawn(async move |sheet, cx| {
-            if let Ok(Some(facts)) = query.repo_guidelines(path).await {
-                _ = sheet.update(cx, |sheet, cx| {
-                    sheet.accept_repo_guidelines(facts);
-                    cx.notify();
-                });
-            }
+            let result = query.repo_guidelines(path).await;
+            _ = sheet.update(cx, |sheet, cx| {
+                sheet.guidelines_task = None;
+                sheet.finish_repo_guidelines(result);
+                cx.notify();
+            });
         }));
     }
 
-    fn accept_repo_guidelines(
+    fn finish_repo_guidelines(
         &mut self,
-        facts: gitterm_core::remote::protocol::v6::FolderGuidelines,
+        result: Result<gitterm_core::remote::protocol::v6::FolderGuidelines, String>,
     ) {
-        self.model.guidelines_repo = Some((facts.repo_path.clone(), !facts.off));
-        self.guidelines_facts = Some(facts);
+        self.model.guidelines_repo = result
+            .as_ref()
+            .ok()
+            .map(|facts| (facts.repo_path.clone(), !facts.off));
+        match result {
+            Ok(facts) => {
+                self.guidelines_facts = Some(facts);
+                self.guidelines_issue = None;
+            }
+            Err(error) => {
+                self.guidelines_facts = None;
+                self.guidelines_issue = Some(error);
+            }
+        }
     }
 
     fn ranking_placeholder(status: Option<bool>) -> &'static str {
@@ -814,7 +826,12 @@ impl Render for WorkspaceSettingsSheet {
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(p.muted))
-                    .child("Loading guidelines for this repo…"),
+                    .id("settings-guidelines-repo-status")
+                    .debug_selector(|| "settings-guidelines-repo-status".into())
+                    .child(self.guidelines_issue.as_ref().map_or_else(
+                        || "Loading guidelines for this repo…".into(),
+                        |issue| format!("Use them in this repo: {issue}"),
+                    )),
             );
         }
 
@@ -1472,4 +1489,94 @@ fn render_ranking_settings_offscreen() {
         .unwrap()
         .save(path)
         .unwrap();
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "exports light and dark settings sheets from the headless renderer"]
+fn render_guidelines_settings_offscreen() {
+    use gpui::{HeadlessAppContext, size};
+    use gpui_apple::{AppleTextSystem, metal_renderer::MetalHeadlessRenderer};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let output =
+        std::path::PathBuf::from(std::env::var_os("GITTERM_STAGE8_VIEWER_RENDER_DIR").unwrap());
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    for (theme, dark) in [("light", false), ("dark", true)] {
+        let state = root.path().join(theme);
+        std::fs::create_dir(&state).unwrap();
+        let stop = runtime.block_on(crate::local_agent::lifecycle::agent_without_folder_facts(
+            &state,
+        ));
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(AppleTextSystem::new()),
+            Arc::new(()),
+            || Ok(Some(Box::new(MetalHeadlessRenderer::new()?))),
+        );
+        cx.update(gpui_component::init);
+        cx.update(|cx| {
+            crate::theme::apply(dark, None, cx);
+            cx.set_global(crate::local_agent::lifecycle::HealthHub::fixture(
+                runtime.handle().clone(),
+                state,
+            ));
+        });
+        let mut sheet = None;
+        let window = cx
+            .open_window(size(px(760.), px(880.)), |window, cx| {
+                let entity = cx.new(|cx| {
+                    let mut sheet = WorkspaceSettingsSheet::new(
+                        SheetModel {
+                            name: "Project".into(),
+                            color: WorkspaceColor::Blue,
+                            profiles: None,
+                            env: vec![],
+                            guidelines_enabled: true,
+                            guidelines_workspace: true,
+                            guidelines_repo: None,
+                            guidelines_path: Some(root.path().join("repo")),
+                            chrome: false,
+                            decisions: "None".into(),
+                            decisions_choices: vec![(None, "None".into())],
+                        },
+                        window,
+                        cx,
+                    );
+                    sheet.read_repo_guidelines(cx);
+                    sheet
+                });
+                sheet = Some(entity.clone());
+                cx.new(|cx| gpui_component::Root::new(entity, window, cx))
+            })
+            .unwrap();
+        let sheet = sheet.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            cx.run_until_parked();
+            let ready = cx.update(|cx| {
+                sheet.read(cx).guidelines_issue.as_deref()
+                    == Some(gitterm_core::remote::content::UPDATE_AGENT)
+            });
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "older-agent row did not arrive");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.capture_screenshot(window.into())
+            .unwrap()
+            .save(output.join(format!("{theme}-settings-older-agent.png")))
+            .unwrap();
+        runtime.block_on(stop);
+    }
 }

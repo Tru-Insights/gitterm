@@ -742,7 +742,9 @@ fn connect_agent(
             runtime.block_on(async move {
                 let connected = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
-                    gitterm_core::remote::task_host_link::connect(&backend, hello),
+                    gitterm_core::remote::task_host_link::connect_with_browser_updates(
+                        &backend, hello, true,
+                    ),
                 )
                 .await;
                 match connected {

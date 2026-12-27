@@ -2399,25 +2399,14 @@ impl crate::Shell {
         #[cfg(not(test))]
         let fixture = false;
         let save = cx.background_executor().spawn(async move {
-            use gitterm_core::remote::protocol::v6::{
-                WorkspaceFolderCreate, WorkspaceFolderFinish, workspace_folder_request::Operation,
-            };
             let legacy = if !fixture
                 && !store.uses_agent_catalog()
                 && let crate::workspace_config::LiveWorkspaceAction::Create { name, home, .. } =
                     &action
             {
-                let parent = home
-                    .join("Work")
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| "Workspace parent must be UTF-8")?;
                 let client = folder_client?;
                 let folder = client
-                    .workspace_folder(Operation::Create(WorkspaceFolderCreate {
-                        parent,
-                        name: name.clone(),
-                    }))
+                    .create_workspace_folder(home.join("Work"), name)
                     .await?;
                 Some((client, folder))
             } else {
@@ -2434,15 +2423,10 @@ impl crate::Shell {
                     .as_ref()
                     .map(|(_, folder)| std::path::PathBuf::from(&folder.directory)),
             );
-            if let Some((client, folder)) = legacy
-                && let Err(error) = client
-                    .workspace_folder(Operation::Finish(WorkspaceFolderFinish {
-                        creation_id: folder.creation_id,
-                        rollback: saved.is_err(),
-                    }))
-                    .await
-            {
-                eprintln!("Finish workspace folder: {error}");
+            if let Some((client, folder)) = legacy {
+                client
+                    .finish_workspace_folder(folder.creation_id, saved.is_err())
+                    .await;
             }
             saved
         });

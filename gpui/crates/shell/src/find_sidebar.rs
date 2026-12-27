@@ -3948,13 +3948,11 @@ impl crate::Shell {
                     .cloned()
             {
                 self.save_chat_workspace(
-                    gitterm_core::workspace_config::ChatWorkspaceEdit::Add {
+                    crate::work_sidebar::ChatWorkspaceSave::Add {
                         root: entry.root_id.unwrap_or(entry.id.clone()),
-                        chat: entry.id.clone(),
                         target: gitterm_core::workspace_config::WorkspaceTarget::of(&target),
                     },
                     entry.id,
-                    false,
                     window,
                     cx,
                 );

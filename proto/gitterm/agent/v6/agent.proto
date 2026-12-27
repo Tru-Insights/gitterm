@@ -1158,6 +1158,7 @@ message TaskHostEvent {
     ChatClosed chat_closed = 8;
     string task_recovery_notice = 9;
     string task_host_error_changed = 10;
+    uint64 browser_revision = 11;
   }
 }
 // Retired agent-to-client credential event. Keep its wire tag for older agents.

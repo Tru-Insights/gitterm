@@ -1846,7 +1846,10 @@ gate before installing on either Mac.
    connection on first use. If it cannot connect, it shows “Preview needs
    the GitTerm agent. Start it from GitTerm.” An older local agent shows
    “Update the agent to use this.” The shown document or listing stays
-   visible and is marked stale when the connection closes. A failed
+   visible when the connection closes. The Viewer shows “Showing the last
+   loaded version.” followed by the reason. For a remote file the reason is
+   “Can’t reach the Mac this file is on.” The connected remote editor
+   tooltip says “Open this file in an editor on its own Mac.” A failed
    reopen retains the document and surfaces the failure. On same-file
    reopen, the document stays visible while the signature is checked. Older
    remote Macs use the legacy shape, omit the Stage 8 header, and always
@@ -1862,7 +1865,9 @@ gate before installing on either Mac.
    uses the task’s grant. An older task record without a workspace UID
    still loses checkout access after a workspace rename.
    The Plans Viewer reads the complete Markdown document, including files
-   above the ordinary viewer’s 1.5 MB inline limit. Large local plain text
+   above the ordinary viewer’s 1.5 MB inline limit. An outage leaves its
+   read running. The connection notice clears when the agent returns.
+   Large local plain text
    retains its lossy preview of the first 2,000 lines within 256 KiB and
    the existing large-file notice.
    Guidelines creation uses a fixed kind and writes the default text
@@ -1970,16 +1975,21 @@ gate before installing on either Mac.
 22. **An imported tab can fall back to the first tab.** This can happen when
     there is no saved active index and the folder is spelled only through
     a link the catalog does not list.
-    Opening a registered worktree uses the agent's folder identities to
-    find an existing tab even when that tab uses a different spelling.
+    Opening a registered local worktree asks this Mac's agent for folder
+    identities to find an existing tab with a different spelling. If the
+    request fails or the agent is older, GitTerm uses published repo keys
+    and literal paths.
 23. **Repo settings use the owning agent's published folder identities.**
-    Until a local repo's key arrives, its saved row and settings stay
-    available as received. An older agent may ignore the open-folder
-    claim. Repo edits it does not support show “Update the agent to use
-    this.”
+    The saved row and settings stay visible while the app waits for a local
+    repo's key. Repo setting edits are refused until the key arrives.
+    An older agent may ignore the open-folder claim. Repo setting edits on
+    that agent show “Repo settings need an updated agent”.
 24. **The per-repo guidelines switch waits for folder facts.** The agent
     resolves the main checkout for a linked worktree and reports whether
-    that checkout is excluded. The sheet asks when opened and after a save.
+    that checkout is excluded. A missing folder uses the path as saved.
+    The sheet asks when opened, after a save, and when the agent returns.
+    An older agent shows “Update the agent to use this.” in place of the
+    switch. A stopped agent or a failed request shows the reason there.
 
 ## 7. Decisions
 

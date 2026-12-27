@@ -10,6 +10,8 @@ pub const STAGE7_CAPABILITY: &str = "gitterm-stage7";
 pub const STAGE8_CAPABILITY: &str = "gitterm-stage8";
 pub const STAGE4_CAPABILITY: &str = "gitterm-stage4";
 pub const STORES_HEADER: &str = "gitterm-stage4-stores";
+/// Capability opt-in on the authenticated local desktop link.
+pub const BROWSER_PUSH_HEADER: &str = "gitterm-browser-push";
 pub const CONNECTION: &str = "gitterm-connection";
 /// The terminal-log HTTP listener validates its own authority on loopback.
 pub const HOST: &str = "host";
@@ -36,6 +38,7 @@ pub const STRIP: &[&str] = &[
     PHONE_CAPABILITIES,
     STAGE4_CAPABILITY,
     STORES_HEADER,
+    BROWSER_PUSH_HEADER,
     CONNECTION,
     HOST,
 ];

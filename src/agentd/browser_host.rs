@@ -15,6 +15,7 @@ pub(super) struct BrowserHost {
     pub connection: Arc<BrowserMcpConnection>,
     server: tokio::task::JoinHandle<()>,
     cleanup: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    updates: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stop: tokio_util::sync::CancellationToken,
 }
 impl BrowserHost {
@@ -28,6 +29,7 @@ impl BrowserHost {
         let active = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
         let grants = active.clone();
         let (connection, server) = prepared;
+        let status_local = local.clone();
         let admission: BrowserCallerAdmission = Arc::new(move |uid, expected| {
             let grants = grants.clone();
             let (executor, callers, local) = (executor.clone(), callers.clone(), local.clone());
@@ -45,10 +47,12 @@ impl BrowserHost {
                     0
                 } else {
                     let local = local.upgrade().ok_or("browser owner stopped")?;
-                    if !local.browser_terminal_caller(&uid) {
+                    if let Some(generation) = local.browser_terminal_generation(&uid) {
+                        generation
+                    } else {
                         callers.caller(&uid)?;
+                        local.browser_caller_generation(&uid)
                     }
-                    local.browser_caller_generation(&uid)
                 };
                 if expected.is_some_and(|old| old != generation) {
                     return Err("browser caller authorization changed while queued".into());
@@ -77,6 +81,32 @@ impl BrowserHost {
                 .await;
             }
         });
+        let stopped = stop.clone();
+        let service = connection.browser();
+        let mut telemetry = service.telemetry_changes();
+        let updates = tokio::spawn(async move {
+            let publish = || {
+                if let Some(local) = status_local.upgrade() {
+                    local.browser_ui_changed();
+                }
+            };
+            let watch = service.watch_status(stopped.clone(), publish);
+            tokio::pin!(watch);
+            loop {
+                tokio::select! {
+                    result = &mut watch => {
+                        if let Err(error) = result {
+                            eprintln!("[agent] watch browser status: {error}");
+                        }
+                        break;
+                    }
+                    result = telemetry.changed() => {
+                        if result.is_err() { break; }
+                        publish();
+                    }
+                }
+            }
+        });
         let server = server.with_caller_admission(admission);
         let server = tokio::spawn(async move {
             if let Err(error) = server.run_when_ready(|| status(Ok(()))).await {
@@ -88,11 +118,16 @@ impl BrowserHost {
             connection: Arc::new(connection),
             server,
             cleanup: Mutex::new(Some(cleanup)),
+            updates: Mutex::new(Some(updates)),
             stop,
         })
     }
     pub async fn shutdown(&self) -> Result<(), String> {
         self.stop.cancel();
+        let updates = self.updates.lock().unwrap().take();
+        if let Some(updates) = updates {
+            updates.abort();
+        }
         let cleanup = self.cleanup.lock().unwrap().take();
         if let Some(cleanup) = cleanup {
             cleanup
@@ -107,6 +142,9 @@ impl Drop for BrowserHost {
         self.stop.cancel();
         if let Some(cleanup) = self.cleanup.get_mut().unwrap().take() {
             cleanup.abort();
+        }
+        if let Some(updates) = self.updates.get_mut().unwrap().take() {
+            updates.abort();
         }
         self.server.abort();
     }

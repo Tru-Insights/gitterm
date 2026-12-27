@@ -27,6 +27,9 @@ const AGENT_NAME_ENV: &str = "GITTERM_V6_AGENT_NAME";
 const AGENT_CONFIG_DIR_ENV: &str = "GITTERM_V6_AGENT_CONFIG_DIR";
 
 fn main() {
+    #[cfg(unix)]
+    gitterm_core::worker_process::handle_recorder(&std::env::args_os().skip(1).collect::<Vec<_>>());
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use gitterm::agentd::worker_guard;

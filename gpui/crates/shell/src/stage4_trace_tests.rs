@@ -727,7 +727,13 @@ const COLD_LIVE_PLANTED: &[&str] = &[
 ];
 
 fn phase(label: &str) {
-    eprintln!("stage4-phase\t{label}");
+    use std::io::Write as _;
+
+    let record = format!("stage4-phase\t{label}\n");
+    assert_eq!(
+        std::io::stderr().lock().write(record.as_bytes()).unwrap(),
+        record.len(),
+    );
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {

@@ -123,6 +123,15 @@ impl BrowserMcpEndpoint {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserSnapshotMode {
+    #[default]
+    Full,
+    Display,
+    Publish,
+}
+
 /// Operator-only controls carried over the authenticated local agent RPC,
 /// never the MCP bearer shared with chats. Labels do not revoke target owners:
 /// closing a window must leave agent chats and workers alive.
@@ -133,6 +142,8 @@ pub enum BrowserUiRequest {
         callers: Vec<String>,
         /// Originating owning-agent link, as supplied in TaskMcp.
         link_generation: String,
+        #[serde(default)]
+        mode: BrowserSnapshotMode,
     },
     Open,
     Focus,

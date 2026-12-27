@@ -164,3 +164,34 @@ pub fn stage9_preview_fixtures() {
     let _ = |preview| ServiceContext::fixture_launch(preview, Vec::new());
     let _ = ServiceContext::recheck_git_work_trees;
 }
+
+#[cfg(gitterm_compile_stage9_store_imports)]
+pub fn stage9_store_imports() {
+    use gitterm_core::{
+        guidelines::{launch_instructions, save_settings, write_launch_file},
+        settings::save_to,
+        workspace_config::create_work_folder,
+        workspace_document::{commit, commit_for_shutdown},
+    };
+    let _ = (
+        launch_instructions,
+        save_settings,
+        write_launch_file,
+        create_work_folder,
+    );
+    let _ = (commit::<String>, commit_for_shutdown::<String>);
+    let _ = |root, settings: &gitterm_core::settings::DesktopSettings| save_to(root, settings);
+}
+
+#[cfg(gitterm_compile_stage9_store_methods)]
+pub fn stage9_store_methods() {
+    use gitterm_core::desktop_store::DesktopStore;
+    let _ = (
+        DesktopStore::open_desktop,
+        DesktopStore::open,
+        DesktopStore::with_lock,
+        DesktopStore::pr_control,
+        DesktopStore::save_plan_limits,
+        DesktopStore::save_settings,
+    );
+}

@@ -211,6 +211,8 @@ async fn run(
     args: Vec<&OsStr>,
     timeout: Duration,
 ) -> Result<(ExitStatus, String), String> {
+    #[allow(clippy::disallowed_methods, reason = "client-owned: launchctl")]
+    #[allow(clippy::disallowed_types, reason = "client-owned: launchctl")]
     let mut child = tokio::process::Command::new(program)
         .args(args)
         .env_clear()

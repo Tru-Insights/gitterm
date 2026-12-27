@@ -201,11 +201,20 @@ impl BrowserMcpConnection {
                         .map_err(|e| e.notice().to_string())?;
                 }
                 match request {
-                    BrowserUiRequest::Snapshot { labels, .. } => self
-                        .browser
-                        .set_owner_labels(labels)
-                        .await
-                        .map_err(|e| e.to_string())?,
+                    BrowserUiRequest::Snapshot { labels, mode, .. } => {
+                        if mode != BrowserSnapshotMode::Display {
+                            self.browser
+                                .set_owner_labels(labels)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if mode == BrowserSnapshotMode::Publish {
+                            return Ok(BrowserUiResponse {
+                                status: None,
+                                telemetry: Default::default(),
+                            });
+                        }
+                    }
                     BrowserUiRequest::Open => {
                         self.browser
                             .launch(BrowserLaunchOptions::default())

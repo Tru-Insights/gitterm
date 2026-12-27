@@ -1,12 +1,20 @@
 //! Cooperating writers serialize only the local read/merge/replace transaction.
 //! No app/agent lifetime lease or RPC is needed. Callers retain dirty captures
 //! on failure and advance their baseline only after a successful replacement.
+#[cfg(any(feature = "agent-host", test))]
 use crate::state_lock::StateLock;
-use crate::workspace_config::{WorkspaceConfig, WorkspacesFile};
+use crate::workspace_config::WorkspaceConfig;
+#[cfg(any(feature = "agent-host", test))]
+use crate::workspace_config::WorkspacesFile;
+#[cfg(any(feature = "agent-host", test))]
 use serde::{de::DeserializeOwned, Serialize};
+#[cfg(any(feature = "agent-host", test))]
 use std::collections::{HashMap, HashSet};
+#[cfg(any(feature = "runtime", test))]
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(feature = "agent-host", test))]
+use std::time::Instant;
 
 pub const LEGACY_WORKSPACES_FILE: &str = "workspaces.json";
 pub const LOCK_FILE: &str = ".workspaces.lock";
@@ -63,11 +71,13 @@ pub fn repo_identity(repo: &crate::workspace_config::RepoConfig) -> String {
     serde_json::to_string(&(&repo.dir, remote)).expect("repo identity contains only strings")
 }
 
+#[cfg(any(feature = "agent-host", test))]
 #[derive(Debug)]
 pub enum CommitError {
     Busy(String),
     Failed(String),
 }
+#[cfg(any(feature = "agent-host", test))]
 impl std::fmt::Display for CommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -75,13 +85,16 @@ impl std::fmt::Display for CommitError {
         }
     }
 }
+#[cfg(any(feature = "agent-host", test))]
 impl std::error::Error for CommitError {}
+#[cfg(any(feature = "agent-host", test))]
 impl From<String> for CommitError {
     fn from(message: String) -> Self {
         Self::Failed(message)
     }
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn acquire(path: &Path) -> Result<StateLock, CommitError> {
     let root = path
         .parent()
@@ -106,6 +119,7 @@ fn acquire(path: &Path) -> Result<StateLock, CommitError> {
     }
 }
 
+#[cfg(any(feature = "agent-host", test))]
 #[derive(Debug)]
 pub struct CommitOutcome<C> {
     pub document: WorkspacesFile<C>,
@@ -115,6 +129,7 @@ pub struct CommitOutcome<C> {
 /// Final flush retries contention with three bounded acquisitions (six seconds
 /// total), fitting both desktops' existing shutdown budgets. Other errors return
 /// immediately; callers keep the capture and report failure if the lock stays busy.
+#[cfg(any(feature = "agent-host", test))]
 pub fn commit_for_shutdown<C: Clone + Serialize + DeserializeOwned>(
     path: &Path,
     baseline: Option<&WorkspacesFile<C>>,
@@ -132,6 +147,7 @@ pub fn commit_for_shutdown<C: Clone + Serialize + DeserializeOwned>(
 /// Known rows are writer-wins, including deletion. Only disk rows absent from
 /// the baseline and capture are appended, in disk order. Writers that only
 /// own part of the document must keep their baseline scoped to that part.
+#[cfg(any(feature = "agent-host", test))]
 pub fn commit<C: Clone + Serialize + DeserializeOwned>(
     path: &Path,
     baseline: Option<&WorkspacesFile<C>>,
@@ -250,6 +266,7 @@ pub fn commit<C: Clone + Serialize + DeserializeOwned>(
     })
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn assign_workspace_uids<C>(merged: &mut WorkspacesFile<C>, disk: Option<&WorkspacesFile<C>>) {
     if merged
         .workspaces
@@ -297,6 +314,7 @@ fn assign_workspace_uids<C>(merged: &mut WorkspacesFile<C>, disk: Option<&Worksp
 
 /// Report existing duplicate values once during startup. Regular saves only
 /// report recovery of a damaged file.
+#[cfg(any(feature = "agent-host", test))]
 pub fn startup_workspace_uid_warning<C>(path: &Path, file: &WorkspacesFile<C>) -> Option<String> {
     let mut seen = HashSet::new();
     let duplicates = file
@@ -315,6 +333,7 @@ pub fn startup_workspace_uid_warning<C>(path: &Path, file: &WorkspacesFile<C>) -
 
 // Called with the document lock held. Preserve any older backup if a timestamp
 // repeats, including if the system clock moved backwards.
+#[cfg(any(feature = "agent-host", test))]
 fn quarantine(path: &Path) -> Result<std::path::PathBuf, CommitError> {
     let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
     let mut name = path.file_name().unwrap().to_os_string();
@@ -343,6 +362,7 @@ fn quarantine(path: &Path) -> Result<std::path::PathBuf, CommitError> {
 
 // Reinsert fields this version cannot deserialize, including a moved tab's
 // nested provider config. Known fields always come from the candidate.
+#[cfg(any(feature = "agent-host", test))]
 fn preserve_unknown(
     raw: &serde_json::Value,
     known: &serde_json::Value,
@@ -381,6 +401,7 @@ fn preserve_unknown(
         _ => {}
     }
 }
+#[cfg(any(feature = "agent-host", test))]
 fn unique_positions(keys: impl Iterator<Item = String>) -> HashMap<String, Option<usize>> {
     let mut positions = HashMap::new();
     for (index, key) in keys.enumerate() {
@@ -392,6 +413,7 @@ fn unique_positions(keys: impl Iterator<Item = String>) -> HashMap<String, Optio
     positions
 }
 
+#[cfg(any(feature = "agent-host", test))]
 fn preserve_workspace_unknown(
     raw: &serde_json::Value,
     known: &serde_json::Value,

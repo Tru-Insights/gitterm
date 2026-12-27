@@ -478,7 +478,7 @@ fn big_fixture_with_remote(
     big_fixture_sized(cx, remote, 7)
 }
 
-fn big_fixture_sized(
+pub(super) fn big_fixture_sized(
     cx: &mut TestAppContext,
     remote: bool,
     workspaces: usize,

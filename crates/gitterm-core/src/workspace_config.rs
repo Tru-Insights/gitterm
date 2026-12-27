@@ -1238,6 +1238,7 @@ pub fn work_folder_candidates<'a>(
 }
 
 /// Creates Iced's numbered ~/Work/<slug> folder. Nothing is created on cancel.
+#[cfg(any(feature = "agent-host", test))]
 pub fn create_work_folder(base: &Path, name: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(base)?;
     for dir in work_folder_candidates(base, name) {
@@ -1349,8 +1350,9 @@ pub fn new_work_config(
 #[derive(Clone, Debug)]
 pub enum ChatWorkspaceEdit {
     Make {
-        entry: Box<crate::chats::ChatIndexEntry>,
-        home: PathBuf,
+        root: String,
+        name: String,
+        directory: PathBuf,
     },
     Add {
         root: String,
@@ -1362,20 +1364,14 @@ pub enum ChatWorkspaceEdit {
 impl WorkspacesFile {
     pub fn chat_workspace(&mut self, edit: ChatWorkspaceEdit) -> Result<WorkspaceTarget, String> {
         let (target, root, shown, made) = match edit {
-            ChatWorkspaceEdit::Make { entry, home } => {
-                if entry.root_id.is_some() {
-                    return Err("A child chat folds under its coordinator".into());
-                }
-                if let Some(owner) = self.workspaces.iter().find(|w| w.chats.contains(&entry.id)) {
+            ChatWorkspaceEdit::Make {
+                root,
+                name,
+                directory,
+            } => {
+                if let Some(owner) = self.workspaces.iter().find(|w| w.chats.contains(&root)) {
                     return Ok(WorkspaceTarget::of(owner));
                 }
-                let name = crate::work::summary::workspace_name_from_title(&entry.title);
-                let dir = create_work_folder(&home.join("Work"), &name).map_err(|e| {
-                    format!(
-                        "cannot create a folder in {}: {e}",
-                        home.join("Work").display()
-                    )
-                })?;
                 use crate::settings::WorkspaceColor as C;
                 let colors = [
                     C::Lavender,
@@ -1398,8 +1394,8 @@ impl WorkspacesFile {
                     .copied()
                     .find(|c| !used.contains(c))
                     .unwrap_or(colors[used.len() % colors.len()]);
-                let mut workspace = new_work_config(&name, &dir, color, Default::default());
-                workspace.chats.push(entry.id.clone());
+                let mut workspace = new_work_config(&name, &directory, color, Default::default());
+                workspace.chats.push(root.clone());
                 let target = self
                     .workspaces
                     .iter()
@@ -1408,7 +1404,7 @@ impl WorkspacesFile {
                 self.workspaces.insert(target, workspace);
                 self.active_workspace = target;
                 self.normalize_repos();
-                (target, entry.id.clone(), entry.id, true)
+                (target, root.clone(), root, true)
             }
             ChatWorkspaceEdit::Add { root, chat, target } => {
                 let index = target.index(self)?;
@@ -1589,29 +1585,16 @@ mod remaining_chat_workspace_tests {
         }
         let path = dir.path().join("workspaces.json");
         std::fs::write(&path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
-        let entry = crate::chats::ChatIndexEntry {
-            id: "root".into(),
-            title: "  Example   work  ".into(),
-            backend: crate::chats::ChatBackend::Claude,
-            path: dir.path().join("fixture.jsonl"),
-            cwd: dir.path().into(),
-            repo_root: None,
-            is_worktree: false,
-            branch: None,
-            latest: None,
-            mtime: std::time::SystemTime::now(),
-            size: 0,
-            dead_cwd: false,
-            facts: None,
-            root_id: None,
-        };
-        let home = dir.path().join("home");
+        let title = "  Example   work  ";
+        let name = crate::work::summary::workspace_name_from_title(title);
+        let directory = create_work_folder(&dir.path().join("home/Work"), &name).unwrap();
         let store = DesktopStore::open(dir.path()).unwrap();
         let saved = store
             .try_edit_workspaces(move |f| {
                 f.chat_workspace(ChatWorkspaceEdit::Make {
-                    entry: Box::new(entry),
-                    home,
+                    root: "root".into(),
+                    name,
+                    directory,
                 })
                 .map(|_| ())
             })

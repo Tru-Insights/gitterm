@@ -262,7 +262,7 @@ guard's table), or **Stage 9** with its slice.
 | B9 | `S/view_preferences.rs:264-272` (15 s) | terminal log export | Stage 8 L3 |
 | B10 | `S/agent_lifecycle.rs:376-445` (5 s, `:434`) | lifecycle probe loop | Stage 8 G2 |
 | B11 | `S/chat/background.rs:119-130,200-212` | turn-snapshot sweep | Stage 8 M1 (decided) |
-| B12 | `S/browser.rs::start_browser_poll` (1 s) | managed browser status, telemetry and workspace labels, with no visibility gate | Stage 9 slice 5 remaining. Use an owner stream or scope the refresh to its visible consumers. |
+| B12 | `S/browser.rs::start_browser_poll` (1 s) | managed browser status, telemetry and workspace labels, with no visibility gate | Stage 9 slice 5. Push browser revisions on the owning TaskHostLink. See the approved design below. |
 | B13 | `S/remote_catalog.rs:208,252` (thread, 3 s), `S/notifications.rs:474-490` (200 ms), `S/owner.rs`, `S/remote_shell.rs`, `S/remote_workspaces.rs` | remote and attention timers | Stage 7 (N, M and G rows, mirror guard) |
 | B14 | `S/dictation.rs:173-190` | dictation pulse | **Stage 9 slice 3** (indicator entity) |
 
@@ -298,6 +298,56 @@ Checked against Done checklist §1–5: every row of §1 (process hosting), §3
 client-owned row, or a Stage 9 slice above. The §2 switches are removed by
 their stages. This stage adds the STT row of §1 and the dictation part of
 "Feature and behavior settings".
+
+### B12 approved browser cutover
+
+Fable reviewed this plan and the coordinator approved it for slice 5b.
+The agent sends a browser revision on the existing owner TaskHostLink when
+telemetry or browser status changes and once when the stream becomes Ready.
+The connection opts into the additive event so earlier clients can keep
+decoding the stream. The agent waits for its managed Chrome child's process
+exit. For Chrome adopted after an agent restart, it holds a browser-level
+DevTools WebSocket for the life of the browser host and reconnects once per
+close. Both watches wait for events without a response deadline.
+
+GPUI fetches a display snapshot on a revision while its window is visible,
+with one in flight and a trailing fetch if the revision advances. Hidden
+revisions only dirty the view. Showing a dirty window and completing an
+action each trigger a fetch. Results belong to the link that requested them.
+An older agent refreshes on show and after actions (STAGE9-FLOOR).
+
+The task-pane and terminal lifecycle events publish the current labels and
+local callers on change and once per Ready link, including while hidden.
+An admitted local managed terminal registers before its startup command
+can call the browser. The launch grant follows that agent PTY reservation
+for up to 30 seconds, or until the app adopts it with the same generation.
+The grant survives a publication that predates the launch. Replacement
+links reject stale generations. Remote terminals are excluded from browser
+grants. A failed publication is retried on the next browser revision,
+window show or Ready link, using the previously collected labels.
+
+Availability and the Safe Mode guard follow the owner link. A changed
+projection redraws only the browser bar, keeping the other bar inputs.
+Evidence redraws within its own view and counts seconds only while open and
+visible. A visible completion or failure hint gets one expiry deadline.
+The old five-second Shell repaint is removed. Browser revisions do not
+walk panes or chat history. Publishing a changed title or terminal
+membership examines panes at the task synchronization point, and a
+reconnect performs one full publication. At 70 panes and 10,000 chat events,
+a browser revision therefore reads no history or pane inventory.
+
+Acceptance checks measure browser requests, app timer registrations and
+wakes, label walks, Shell, bar, evidence and pane renders and task-pane
+syncs. The 70-pane fixture covers 60 idle seconds stopped and running,
+20 hidden revisions and one refresh on show, visible operations, Chrome
+exit, hidden title and terminal closure, reconnect replay and immediate
+first-terminal admission. The approved target is zero counts while idle
+or hidden, one request and one bar render on show, at most two requests
+for a visible operation with only the bar redrawn, and stopped status
+within two seconds of an external exit. Hidden title changes and terminal
+closure each publish once. A replaced link replays once and admits terminal
+calls. The fixture also counts direct Shell notifications alongside raw
+render entries to expose work from the existing five-second spine clock.
 
 ## 2. The STT contract
 
@@ -1209,7 +1259,7 @@ its slice is reverted.
 | 3 | GPUI cutover | `Engine` becomes capture on its own thread plus a `Dictate` stream to the local agent; the `Connecting` phase with its three steps (§2.4) and `Started`; the microphone opens after `Accepted`; capture ID binding; the in-process authorization status and request, and the zero-frame fallback (§2.5); the origin-release observation; the quit drain; `DictationIndicator` entity; status-driven availability through `WatchStatus`; `stt_enabled` live from `HostSettings`; `[STT]` text moves to the indicator; delete the GPUI model path and `Transcriber` use; GPUI `stt` → `gitterm-core/stt-capture` | The existing `S/dictation.rs` tests, ported to a fake agent (origin kept across a focus switch, closed or replaced pane writes nowhere, capture layers respected, Preview refusal, second toggle during transcription, silent, empty and failed results); new: `unavailable_agent_never_opens_microphone` (engine `start` count 0 for stopped, outdated, missing model, `ACTIVE`); `connecting_phase_toggle_focus_close_and_timeout` (in each step: a second toggle aborts, focus change keeps the origin, a closed origin cancels, no `Accepted` in 2 s and no `Started` in 10 s time out; engine `start` count 0 before `Accepted`, stream dropped on its thread after); `agent_stall_clock_starts_at_started` (a fake device that takes 5 s to deliver its first callback is not `STALLED`; one that stops after `Started` is, after 3 s); `indicator_text_per_connecting_step`; `capture_runs_off_ui_thread` (the fake engine records its thread; start and drop on the same non-UI thread); `running_stats_use_pre_resample_samples`; `denied_status_never_opens_device` (Denied and Restricted: engine `start` count 0, settings action shown); `not_determined_requests_before_start` (no `Start` until the fake request answers; a grant then records; a refusal shows the denied text; a toggle during the prompt returns to `Idle`); `muted_or_virtual_device_zero_frames_show_device_text` (Authorized, exact zeros: the fallback text, `Cancel` at stop, no `STALLED`); `unreadable_status_falls_back_to_zero_detection`; `client_stall_cancels_when_send_queue_full`; `link_loss_stops_capture_discards_and_offers_retry`; `closing_origin_during_recording_stops_capture`; `quit_during_capture_cancels_within_1s`; `stt_enabled_follows_host_settings_live` (off: next toggle shows "Dictation off"; an accepted capture finishes; on again: available without restart); `remote_pane_dictates_to_local_loopback` (the fake remote agent gets zero `Dictation` calls; the text reaches the remote composer through the existing path); `late_or_duplicate_result_inserted_once`; `silent_recording_sends_cancel_not_finish`; `auto_stop_at_300s` (simulated clock); `stt_errors_shown_in_indicator`; `pulse_and_progress_render_only_indicator` (render counters); the idle budget assertion from §3 |
 | 4a | Recreate directory and resume (W11, implemented) | GPUI sends a separate `Find.RecreateDirectory` request before resuming. The agent matches the request to the current recorded cwd and creates it using a cancellation-aware, symlink-safe directory walk. No workspace-catalog containment applies | `find_recreate_directory_requires_owner_action`; `find_sidebar_review_f4_recreate_managed_worktree_uses_repo_workspace`; `stage7_agent_down_trace` with a planted client mkdir |
 | 4b | Unowned client work (P6, P11, B3, implemented) | P6: GPUI asks the agent's PR review action for the checkout and uses its reply. P11: the agent's Claude registry owns external Codex process observation. B3: the PTY emits the URL to the run tab and only the changed visible bottom panel is notified | `pr_review_checkout_is_resolved_by_owner`; `hosted_codex_cards_follow_the_launch_across_bash_and_reattach`; `run_url_uses_pty_event_without_scanning_panes`, `run_url_desktop_source_has_no_pane_scan` and `run_url_change_notifies_only_the_bottom_panel` |
-| 5 | Stage 9 floor, Preview, lock and core gating | Raise the local client floor through the Stage 4 mechanism. Delete every `STAGE9-FLOOR` item Stage 8 leaves: **both** Preview compatibility spawns in `S/chat/preview_agent.rs` (P1 `serve --preview-claude <root> <cwd> <uid>` and P2 `serve --addr 127.0.0.1:0`, or Stage 8's recorded literal) and **both** branches that choose them (no agent installed; `Handshake` without `preview_agent_v1`), so Preview shows Stage 8's read-only panel in both cases with no **Start agent**, **Update agent** or **Update now** (P3); and the agent's legacy `ReadFile`/`ListDir` handlers, which the agent now refuses for every caller (only the directory-only picker `ListDir` stays). The client's legacy-shape sender for older remote hosts stays (R1). Delete `Lifetime::acquire`'s directory creation and lock; add the agent's single-instance claim and its `ActivateDesktopState` fence (§2.12). Move core's and `gitterm-browser`'s spawn, listen, watch and write entry points and the `notify`, `warp` and `axum` dependencies behind `agent-host` (§4, Structure). **Stage 8 tests changed or replaced:** `legacy_handlers_listed` is replaced by `no_stage9_floor_markers_remain`; `gpui_spawns_only_os_activation` loses its `S/chat/preview_agent.rs` exception (only `S/os_activation.rs` is allowed, and a planted P1 or P2 vector now fails it); `preview_runs_bundle_agent` keeps its `PreviewAgent` assertions and drops the compatibility-spawn ones, which the two Preview tests below replace | `stage9_floor_refuses_older_clients` (a fixture client below the floor gets "Update GitTerm"); `preview_without_agent_spawns_nothing` (no agent installed: no child process by descendant sampling, the read-only panel, no Start, Update agent or Update now); `preview_with_pre_stage8_agent_spawns_nothing` (an agent whose `Handshake` lacks `preview_agent_v1`: the same assertions); `legacy_read_shapes_refused_for_every_caller` (with and without `gitterm-stage8: v1`, local owner and shared bearer); `picker_listdir_still_served`; `legacy_shape_sent_only_to_remote_without_content_v1` (R1); `no_stage9_floor_markers_remain` (counts 0); `second_gpui_instance_refused_by_agent`, `gpui_creates_no_lock_file`, `activate_desktop_state_fenced_by_agent` (§2.12); `core_host_entry_points_need_agent_host` (compile probes: each gated function, in both crates, fails to build in a fixture crate without `agent-host`) |
+| 5 | Stage 9 floor, Preview, lock and core gating | Raise the local client floor through the Stage 4 mechanism. Delete every `STAGE9-FLOOR` item Stage 8 leaves: **both** Preview compatibility spawns in `S/chat/preview_agent.rs` (P1 `serve --preview-claude <root> <cwd> <uid>` and P2 `serve --addr 127.0.0.1:0`, or Stage 8's recorded literal) and **both** branches that choose them (no agent installed; `Handshake` without `preview_agent_v1`), so Preview shows Stage 8's read-only panel in both cases with no **Start agent**, **Update agent** or **Update now** (P3); and the agent's legacy `ReadFile`/`ListDir` handlers, which the agent now refuses for every caller (only the directory-only picker `ListDir` stays). The client's legacy-shape sender for older remote hosts stays (R1). Remove the STAGE9-FLOOR shared-guidelines seed in `S/chat/remote.rs` when the legacy Claude launch is cut over, and drop its three `ensure_guidelines_file` core-allowlist rows. Delete `Lifetime::acquire`'s directory creation and lock; add the agent's single-instance claim and its `ActivateDesktopState` fence (§2.12). Move core's and `gitterm-browser`'s spawn, listen, watch and write entry points and the `notify`, `warp` and `axum` dependencies behind `agent-host` (§4, Structure). **Stage 8 tests changed or replaced:** `legacy_handlers_listed` is replaced by `no_stage9_floor_markers_remain`; `gpui_spawns_only_os_activation` loses its `S/chat/preview_agent.rs` exception (only `S/os_activation.rs` is allowed, and a planted P1 or P2 vector now fails it); `preview_runs_bundle_agent` keeps its `PreviewAgent` assertions and drops the compatibility-spawn ones, which the two Preview tests below replace | `stage9_floor_refuses_older_clients` (a fixture client below the floor gets "Update GitTerm"); `preview_without_agent_spawns_nothing` (no agent installed: no child process by descendant sampling, the read-only panel, no Start, Update agent or Update now); `preview_with_pre_stage8_agent_spawns_nothing` (an agent whose `Handshake` lacks `preview_agent_v1`: the same assertions); `legacy_read_shapes_refused_for_every_caller` (with and without `gitterm-stage8: v1`, local owner and shared bearer); `picker_listdir_still_served`; `legacy_shape_sent_only_to_remote_without_content_v1` (R1); `no_stage9_floor_markers_remain` (counts 0); `second_gpui_instance_refused_by_agent`, `gpui_creates_no_lock_file`, `activate_desktop_state_fenced_by_agent` (§2.12); `core_host_entry_points_need_agent_host` (compile probes: each gated function, in both crates, fails to build in a fixture crate without `agent-host`) |
 | 6 | Final guard | G1–G4 and the core-side scan in `scripts/check-client-ownership.sh`, called by the local mini gate on every PR and by CI after merge, with negative controls; the G5 script on the mini (sudoers check, PID filter, drop detection, run-time cap) and its CI launch, idle and quit cross-check; the `CLIENT_OWNED` table; the pinned clippy list; the timer allowlist; the inventory test from slice 0 becomes part of the guard | The guard tests themselves; each negative control must fail |
 | 7 | Release proof | Run and record §4 "Release proof" 1–6 | (evidence, recorded in the PR) |
 

@@ -246,6 +246,7 @@ async fn takes_lock_archives_source_advertises_snapshot_and_shutdown_releases() 
     let browser_request = || BrowserUiRequest {
         request_json: serde_json::to_string(
             &gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
+                mode: Default::default(),
                 labels: Default::default(),
                 callers: vec![],
                 link_generation: String::new(),

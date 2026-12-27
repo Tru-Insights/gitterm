@@ -446,6 +446,7 @@ impl GitTermAgentService {
             "claude_chat".to_string(),
             CLAUDE_CHAT_PERSISTENT_CAPABILITY.to_string(),
             gitterm_core::harness::remote_chat::LOCAL_HOST_CAPABILITY.to_string(),
+            gitterm_core::remote::task_host_link::BROWSER_PUSH_CAPABILITY.into(),
         ];
         if self.health_root.is_some() {
             capabilities.push(super::lifecycle::CAPABILITY.into());
@@ -1056,6 +1057,7 @@ impl GitTermAgentService {
             workspace_root,
             self.preview_session.is_none(),
         )?;
+        host.install_browser_terminal_sessions(&self.sessions);
         self.claude_chats.add_watcher(host.clone());
         self.local = Some((host, Arc::new(token)));
         Ok(self)
@@ -1665,6 +1667,13 @@ impl GitTermAgent for GitTermAgentService {
                 "TaskHostLink requires loopback plus the agent's own token file",
             ));
         }
+        use gitterm_core::remote::{
+            metadata::BROWSER_PUSH_HEADER, task_host_link::BROWSER_PUSH_VERSION,
+        };
+        let browser_push = request
+            .metadata()
+            .get(BROWSER_PUSH_HEADER)
+            .is_some_and(|value| value == BROWSER_PUSH_VERSION);
         let workspace_client = has_workspace_capability(request.metadata());
         #[cfg(target_os = "macos")]
         let floor_end = if let Some(floor) = &self.stage4_floor {
@@ -1696,7 +1705,7 @@ impl GitTermAgent for GitTermAgentService {
             }
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let guard = host.register(hello, tx.clone())?;
+        let guard = host.register_link(hello, tx.clone(), browser_push)?;
         host.snapshot();
         let service = self.clone();
         tokio::spawn(async move {
@@ -3961,15 +3970,30 @@ fn start_terminal_request<Lease>(
             .map(|local| local.browser_terminal_environment(&request.terminal_uid))
             .transpose()?
             .flatten();
-        sessions.start_managed_terminal(
+        let mut registration = None;
+        let register = browser_env.is_some()
+            && request.placement.as_ref().is_none_or(|placement| {
+                placement.area != super::protocol::v6::TerminalArea::Bottom as i32
+            });
+        let result = sessions.start_managed_terminal(
             request.workspace_id,
             launch,
             &request.terminal_uid,
             catalog_workspace,
             browser_env,
             request.placement,
-            prepare,
-        )
+            |workspace, launch| {
+                let instructions = prepare(workspace, launch)?;
+                if let (true, Some(local)) = (register, local_browser) {
+                    registration = local.begin_browser_terminal(&request.terminal_uid);
+                }
+                Ok(instructions)
+            },
+        );
+        if let (Err(_), Some(local), Some(generation)) = (&result, local_browser, registration) {
+            local.abort_browser_terminal(&request.terminal_uid, generation);
+        }
+        result
     } else if catalog_workspace {
         sessions.start_catalog_terminal(request.workspace_id, launch, request.placement)
     } else {

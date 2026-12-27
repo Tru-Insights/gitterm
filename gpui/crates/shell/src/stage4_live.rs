@@ -85,7 +85,6 @@ pub(crate) fn save_guidelines_edit(
                 let facts = facts
                     .filter(|facts| repo == Path::new(&facts.repo_path))
                     .ok_or("Loading guidelines for this repo…")?;
-                #[cfg(not(test))]
                 if facts.settings_revision.is_none() {
                     return Err(gitterm_core::remote::content::UPDATE_AGENT.into());
                 }

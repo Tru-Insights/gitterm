@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -19,6 +19,7 @@ use crate::{
 };
 use serde_json::{json, Map, Value};
 
+#[cfg(any(feature = "agent-host", test))]
 const FILE: &str = "remote-workspace-views.json";
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -61,7 +62,8 @@ struct Local {
 /// Where the device views are kept: `remote-workspace-views.json` in the
 /// presentation root before Stage 4, the device's `global` shard after.
 enum Backing {
-    File(PathBuf),
+    #[cfg(any(feature = "agent-host", test))]
+    File(std::path::PathBuf),
     Shard(Arc<dyn DeviceShard>),
 }
 
@@ -95,6 +97,7 @@ pub(super) struct DeviceEdit {
 }
 
 impl DeviceViews {
+    #[cfg(any(feature = "agent-host", test))]
     pub(super) fn open(root: &Path) -> Result<Self, String> {
         let path = root.join(FILE);
         let state: State = match std::fs::read(&path) {
@@ -279,15 +282,19 @@ impl DeviceViews {
     }
 
     fn stage(&mut self, next: State) {
-        if let Backing::Shard(shard) = &self.backing {
-            let before = shard_fields(&self.state);
-            let fields: Map<String, Value> = shard_fields(&next)
-                .into_iter()
-                .filter(|(key, value)| before.get(key) != Some(value))
-                .collect();
-            if !fields.is_empty() {
-                shard.stage_global(fields);
+        match &self.backing {
+            Backing::Shard(shard) => {
+                let before = shard_fields(&self.state);
+                let fields: Map<String, Value> = shard_fields(&next)
+                    .into_iter()
+                    .filter(|(key, value)| before.get(key) != Some(value))
+                    .collect();
+                if !fields.is_empty() {
+                    shard.stage_global(fields);
+                }
             }
+            #[cfg(any(feature = "agent-host", test))]
+            Backing::File(_) => {}
         }
         self.state = next;
     }
@@ -509,6 +516,7 @@ impl DeviceViews {
     pub(super) fn commit(&mut self, edit: DeviceEdit) -> Result<(), String> {
         if edit.state != self.state {
             match &self.backing {
+                #[cfg(any(feature = "agent-host", test))]
                 Backing::File(path) => {
                     let bytes = serde_json::to_vec(&edit.state)
                         .map_err(|error| format!("Encode remote workspace views: {error}"))?;
@@ -606,8 +614,10 @@ impl DeviceViews {
         if work.is_empty() {
             return Ok(());
         }
-        let Backing::Shard(shard) = &self.backing else {
-            return Err("Workspace host connection relay is unavailable".into());
+        let shard = match &self.backing {
+            Backing::Shard(shard) => shard,
+            #[cfg(any(feature = "agent-host", test))]
+            Backing::File(_) => return Err("Workspace host connection relay is unavailable".into()),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

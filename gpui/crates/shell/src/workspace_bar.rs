@@ -1,7 +1,7 @@
 //! Standalone Iced workspace bar. The caller projects its catalog and handles
 //! outcomes; rendering never selects, persists, launches or closes anything.
 //!
-//! Hookup: replace the plain bottom bar with `render(&input, Colors::new(dark),
+//! Hookup: replace the plain bottom bar with `render(&input, &browser, Colors::new(dark),
 //! emit)`. Project the owner roster in catalog order, using
 //! `work::catalog::is_work` for BarChip::work. Resolve outcome IDs against the
 //! current owner; selection uses the existing selection reducer, NewWork opens
@@ -792,6 +792,7 @@ pub struct Browser {
     pub color: u32,
     pub driving: bool,
     pub hint: String,
+    pub error: Option<String>,
     /// None while busy or unavailable; otherwise Open or Focus, per host status.
     pub action: Option<BrowserAction>,
     pub has_evidence: bool,
@@ -959,17 +960,9 @@ impl Input {
             if self.repos_on_bar { "✓ " } else { "  " }
         )
     }
+    #[cfg(test)]
     pub fn more_entries(&self) -> Vec<&'static str> {
-        let mut entries = vec!["Keyboard shortcuts"];
-        match self.browser.action {
-            Some(BrowserAction::Open) => entries.push("Open browser"),
-            Some(BrowserAction::Focus) => entries.extend(["Focus browser", "Disconnect browser"]),
-            _ => {}
-        }
-        if self.browser.has_evidence {
-            entries.push("Browser evidence");
-        }
-        entries
+        self.browser.more_entries()
     }
     fn workspace_actions(&self, has_workspaces: bool) -> Vec<(String, Outcome)> {
         let mut entries = vec![
@@ -1313,8 +1306,24 @@ fn machine_pill(machine: &Machine, colors: Colors, emit: Handler<Outcome>) -> im
         )
 }
 
+impl Browser {
+    fn more_entries(&self) -> Vec<&'static str> {
+        let mut entries = vec!["Keyboard shortcuts"];
+        match self.action {
+            Some(BrowserAction::Open) => entries.push("Open browser"),
+            Some(BrowserAction::Focus) => entries.extend(["Focus browser", "Disconnect browser"]),
+            _ => {}
+        }
+        if self.has_evidence {
+            entries.push("Browser evidence");
+        }
+        entries
+    }
+}
+
 pub fn render(
     input: &Input,
+    browser: &Browser,
     colors: Colors,
     emit: Handler<Outcome>,
     menus: Handler<MenuChanged>,
@@ -1333,7 +1342,7 @@ pub fn render(
     let machines = ordered_machines(
         layout.sections.iter().map(|section| section.key.as_str()),
         &input.repo_machines,
-        input.browser.color,
+        browser.color,
     );
     let all_workspaces = all_workspaces_menu(
         input,
@@ -1529,17 +1538,21 @@ pub fn render(
             )
             .debug_selector(|| "pstrip-terminal".into()),
         );
-    let browser = div()
+    let glyph = div()
         .w(px(13.))
         .h(px(10.))
         .border_1()
-        .border_color(rgb(input.browser.color))
+        .border_color(rgb(browser.color))
         .rounded(px(2.))
-        .when(input.browser.driving, |s| {
-            s.bg(gpui::rgba((input.browser.color << 8) | 0x59))
+        .when(browser.driving, |s| {
+            s.bg(gpui::rgba((browser.color << 8) | 0x59))
         })
-        .child(div().h(px(2.)).w_full().bg(rgb(input.browser.color)));
-    let browser_hint = input.browser.hint.clone();
+        .child(div().h(px(2.)).w_full().bg(rgb(browser.color)));
+    let browser_hint = browser.hint.clone();
+    let tooltip = browser
+        .error
+        .clone()
+        .unwrap_or_else(|| browser_hint.clone());
     let mut browser_button = div()
         .id("pstrip-browser")
         .role(gpui::Role::Button)
@@ -1549,15 +1562,15 @@ pub fn render(
         .py(px(7.))
         .rounded(px(4.))
         .hover(move |s| s.bg(rgb(colors.surface0)))
-        .tooltip(move |window, cx| Tooltip::new(browser_hint.clone()).build(window, cx))
-        .child(browser);
-    if let Some(action) = input.browser.action {
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .child(glyph);
+    if let Some(action) = browser.action {
         let emit = emit.clone();
         browser_button = browser_button
             .cursor_pointer()
             .on_click(move |_, window, cx| emit(Outcome::Browser(action), window, cx));
     }
-    let more_input = input.clone();
+    let more_browser = browser.clone();
     let more_emit = emit.clone();
     let more = Button::new("pstrip-more")
         .ghost()
@@ -1597,7 +1610,7 @@ pub fn render(
                         .w(px(250.))
                         .font_family(crate::theme::LABEL_FONT)
                         .text_size(px(11.));
-                    for (index, label) in more_input.more_entries().into_iter().enumerate() {
+                    for (index, label) in more_browser.more_entries().into_iter().enumerate() {
                         let emit = more_emit.clone();
                         let weak = cx.entity().downgrade();
                         menu = menu.child(
@@ -1641,8 +1654,8 @@ pub fn render(
                                     .gap(px(6.))
                                     .px(px(8.))
                                     .py(px(6.))
-                                    .child(dot(more_input.browser.color, 6., 6.))
-                                    .child(more_input.browser.hint.clone()),
+                                    .child(dot(more_browser.color, 6., 6.))
+                                    .child(more_browser.hint.clone()),
                             );
                         }
                     }
@@ -1921,6 +1934,7 @@ pub(crate) mod tests {
                 color: 0x9399b2,
                 driving: false,
                 hint: "Open browser".into(),
+                error: None,
                 action: Some(BrowserAction::Open),
                 has_evidence: false,
             },
@@ -2110,6 +2124,7 @@ pub(crate) mod tests {
                 })
                 .child(render(
                     &self.input,
+                    &self.input.browser,
                     Colors::new(true),
                     Rc::new(move |outcome, _, _| events.borrow_mut().push(outcome)),
                     Rc::new(move |change, _, cx| {

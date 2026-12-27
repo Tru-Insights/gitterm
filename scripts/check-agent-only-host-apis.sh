@@ -68,9 +68,16 @@ reject_host_apis gitterm_compile_stage9_preview_fixtures 'error[E0599]' \
     'named `fixture_launch` found for struct `ServiceContext`' \
     'named `recheck_git_work_trees` found for struct `ServiceContext`'
 reject_host_apis gitterm_compile_stage9_layout_writer     'error[E0599]' 'named `replace_layout` found for struct `WriterLease`'
+reject_host_apis gitterm_compile_stage9_store_imports 'error[E0432]' \
+    '::launch_instructions' '::save_settings' '::write_launch_file' \
+    '::save_to' '::create_work_folder' '::commit`' '::commit_for_shutdown'
+reject_host_apis gitterm_compile_stage9_store_methods 'error[E0599]' \
+    'named `open_desktop`' 'named `open`' 'named `with_lock`' 'named `pr_control`' \
+    'named `save_plan_limits`' 'named `save_settings`'
 scripts/cargo.sh rustc "${fixture[@]}" --features gitterm-browser/agent-host,gitterm-core/acp-host,gitterm-core/claude-native-host,gitterm-core/agent-connection-secrets -- \
     --cfg gitterm_compile_host_imports --cfg gitterm_compile_pr_host_import \
     --cfg gitterm_compile_task_constructor --cfg gitterm_compile_worker_constructor \
     --cfg gitterm_compile_writable_store --cfg gitterm_compile_acp_host_imports \
     --cfg gitterm_compile_stage8_host_imports --cfg gitterm_compile_stage9_host_imports \
-    --cfg gitterm_compile_stage9_layout_writer --cfg gitterm_compile_stage9_preview_fixtures
+    --cfg gitterm_compile_stage9_layout_writer --cfg gitterm_compile_stage9_preview_fixtures \
+    --cfg gitterm_compile_stage9_store_imports --cfg gitterm_compile_stage9_store_methods

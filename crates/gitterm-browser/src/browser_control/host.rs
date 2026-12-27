@@ -13,19 +13,21 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
-use tokio_tungstenite::{connect_async, tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use url::Url;
 
 const PROFILE_DIR_NAME: &str = "browser-profile";
 const DEVTOOLS_ACTIVE_PORT_FILE: &str = "DevToolsActivePort";
+const CHROME_ADOPTION_TIMEOUT: Duration = Duration::from_secs(2);
 const BROWSER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_CAPTURE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -67,10 +69,171 @@ const BROWSER_PROFILE_COLOR: i64 = -3_430_665;
 /// platform locations.
 pub const CHROME_PATH_ENV: &str = "GITTERM_V6_CHROME_PATH";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DevToolsEndpoint {
     port: u16,
     browser_websocket_path: String,
+}
+
+type BrowserSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+impl DevToolsEndpoint {
+    async fn connect(&self) -> Result<Option<BrowserSocket>> {
+        use tokio_tungstenite::tungstenite::Error;
+
+        let url = format!(
+            "ws://127.0.0.1:{}{}",
+            self.port, self.browser_websocket_path
+        );
+        match connect_async(url).await {
+            Ok((socket, _)) => Ok(Some(socket)),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                Ok(None)
+            }
+            Err(Error::Http(response)) if response.status().as_u16() == 404 => Ok(None),
+            Err(error) => Err(BrowserControlError::new(format!(
+                "connect to the existing Chrome browser endpoint: {error}"
+            ))),
+        }
+    }
+
+    async fn connect_for_adoption(&self) -> Option<BrowserSocket> {
+        match timeout(CHROME_ADOPTION_TIMEOUT, self.connect()).await {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(error)) => {
+                eprintln!("[browser] adopt Chrome on port {}: {error}", self.port);
+                None
+            }
+            Err(_) => {
+                eprintln!("[browser] timed out adopting Chrome on port {}", self.port);
+                None
+            }
+        }
+    }
+
+    async fn watch_disconnect(&self, mut socket: BrowserSocket) {
+        // The transport can drop while Chrome is still running. Verify its
+        // browser endpoint once per close, without a response deadline.
+        loop {
+            wait_for_socket_close(&mut socket).await;
+            drop(socket);
+            match self.connect().await {
+                Ok(Some(reconnected)) => socket = reconnected,
+                Ok(None) => break,
+                Err(error) => {
+                    eprintln!("[browser] reconnect after DevTools closed: {error}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_socket_close(socket: &mut BrowserSocket) {
+    while let Some(Ok(message)) = socket.next().await {
+        match message {
+            Message::Close(_) => break,
+            Message::Ping(_) if socket.flush().await.is_err() => break,
+            _ => {}
+        }
+    }
+}
+
+/// Keep the Child owned by the task waiting on its OS exit event. The
+/// controller can finish that wait or request termination without a PID lookup.
+struct ChromeChild {
+    pid: Option<u32>,
+    exit: watch::Receiver<Option<std::result::Result<ExitStatus, String>>>,
+    kill: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl ChromeChild {
+    fn new(mut child: Child, exited: Arc<Notify>) -> Self {
+        let pid = child.id();
+        let (finished, exit) = watch::channel(None);
+        let (kill, requested) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let result = tokio::select! {
+                status = child.wait() => status,
+                _ = requested => match child.start_kill() {
+                    Ok(()) => child.wait().await,
+                    Err(error) => Err(error),
+                },
+            };
+            finished.send_replace(Some(result.map_err(|e| format!("wait for Chrome: {e}"))));
+            exited.notify_one();
+        });
+        Self {
+            pid,
+            exit,
+            kill: Some(kill),
+            task,
+        }
+    }
+
+    fn try_wait(&self) -> Result<Option<ExitStatus>> {
+        self.exit
+            .borrow()
+            .clone()
+            .transpose()
+            .map_err(BrowserControlError::new)
+    }
+
+    async fn wait(&mut self) -> Result<ExitStatus> {
+        self.exit
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| BrowserControlError::new("Chrome process watcher stopped"))?
+            .clone()
+            .expect("exit predicate")
+            .map_err(BrowserControlError::new)
+    }
+
+    fn start_kill(&mut self) {
+        if let Some(kill) = self.kill.take() {
+            let _ = kill.send(());
+        }
+    }
+}
+
+impl Drop for ChromeChild {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct AdoptedChrome {
+    disconnected: oneshot::Receiver<()>,
+    task: JoinHandle<()>,
+}
+
+impl AdoptedChrome {
+    fn new(
+        endpoint: DevToolsEndpoint,
+        socket: BrowserSocket,
+        lifetime: CancellationToken,
+        exited: Arc<Notify>,
+    ) -> Self {
+        let (closed, disconnected) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => {}
+                _ = endpoint.watch_disconnect(socket) => {
+                    let _ = closed.send(());
+                    exited.notify_one();
+                }
+            }
+        });
+        Self { disconnected, task }
+    }
+}
+
+impl Drop for AdoptedChrome {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +256,7 @@ pub(crate) struct ManagedBrowserTarget {
     /// Identifier of the session's owner-title script (TRU-176), so a
     /// label change or a release can remove it.
     title_script: Option<String>,
+    title_prefix: Option<String>,
 }
 
 impl ManagedBrowserTarget {
@@ -102,6 +266,7 @@ impl ManagedBrowserTarget {
             viewport: None,
             session: None,
             title_script: None,
+            title_prefix: None,
         }
     }
 }
@@ -363,8 +528,11 @@ pub enum DefaultTarget {
 pub struct BrowserController {
     recordings: Arc<Recordings>,
     profile_dir: PathBuf,
-    child: Option<Child>,
+    child: Option<ChromeChild>,
     endpoint: Option<DevToolsEndpoint>,
+    adopted: Option<AdoptedChrome>,
+    browser_exited: Arc<Notify>,
+    watch_lifetime: CancellationToken,
     registry: BrowserTargetRegistry,
     /// The blank page Chrome opened when this controller launched it; the
     /// first caller's default target adopts it instead of opening another.
@@ -373,6 +541,7 @@ pub struct BrowserController {
     last_exit: Option<String>,
     stderr_log: Arc<Mutex<Vec<u8>>>,
     stderr_task: Option<JoinHandle<()>>,
+    status_changes: watch::Sender<(BrowserState, Option<u16>, Option<u32>)>,
 }
 
 impl BrowserController {
@@ -395,11 +564,15 @@ impl BrowserController {
             default_target,
             child: None,
             endpoint: None,
+            adopted: None,
+            browser_exited: Arc::new(Notify::new()),
+            watch_lifetime: CancellationToken::new(),
             registry: BrowserTargetRegistry::default(),
             launch_blank_target: None,
             last_exit: None,
             stderr_log: Arc::new(Mutex::new(Vec::new())),
             stderr_task: None,
+            status_changes: watch::channel((BrowserState::Stopped, None, None)).0,
         }
     }
 
@@ -421,12 +594,17 @@ impl BrowserController {
         })?;
 
         let active_port_path = self.profile_dir.join(DEVTOOLS_ACTIVE_PORT_FILE);
-        if let Some(endpoint) = read_devtools_active_port(&active_port_path)? {
-            if list_page_targets(endpoint.port).await.is_ok() {
-                self.endpoint = Some(endpoint);
-                self.last_exit = None;
-                return self.status_snapshot();
-            }
+        if self.child.is_some() {
+            return self
+                .wait_for_startup(&active_port_path, options.startup_timeout)
+                .await;
+        }
+        if active_port_path.try_exists().map_err(|error| {
+            BrowserControlError::new(format!(
+                "check Chrome endpoint file {}: {error}",
+                active_port_path.display()
+            ))
+        })? {
             std::fs::remove_file(&active_port_path).map_err(|error| {
                 BrowserControlError::new(format!(
                     "failed to remove stale Chrome endpoint file {}: {error}",
@@ -457,14 +635,23 @@ impl BrowserController {
         let stderr = child.stderr.take().ok_or_else(|| {
             BrowserControlError::new("failed to capture Chrome stderr for launch diagnostics")
         })?;
-        self.child = Some(child);
+        self.child = Some(ChromeChild::new(child, self.browser_exited.clone()));
         self.start_stderr_capture(stderr).await;
         self.clear_targets();
         self.last_exit = None;
 
-        let deadline = Instant::now() + options.startup_timeout;
+        self.wait_for_startup(&active_port_path, options.startup_timeout)
+            .await
+    }
+
+    async fn wait_for_startup(
+        &mut self,
+        active_port_path: &Path,
+        startup_timeout: Duration,
+    ) -> Result<BrowserStatus> {
+        let deadline = Instant::now() + startup_timeout;
         loop {
-            if let Some(endpoint) = read_devtools_active_port(&active_port_path)? {
+            if let Some(endpoint) = read_devtools_active_port(active_port_path)? {
                 match list_page_targets(endpoint.port).await {
                     Ok(live_targets) => {
                         self.endpoint = Some(endpoint);
@@ -513,7 +700,7 @@ impl BrowserController {
                 return Err(BrowserControlError::new(format!(
                     "Chrome did not publish {} within {} seconds for profile {}{}",
                     DEVTOOLS_ACTIVE_PORT_FILE,
-                    options.startup_timeout.as_secs(),
+                    startup_timeout.as_secs(),
                     self.profile_dir.display(),
                     stderr_suffix(&stderr)
                 )));
@@ -537,6 +724,15 @@ impl BrowserController {
             }
         }
 
+        if self
+            .adopted
+            .as_mut()
+            .is_some_and(|chrome| chrome.disconnected.try_recv().is_ok())
+        {
+            self.adopted = None;
+            self.endpoint = None;
+            self.clear_targets();
+        }
         let (state, detail) = if self.endpoint.is_some() {
             (BrowserState::Running, None)
         } else if let Some(exit) = &self.last_exit {
@@ -552,11 +748,19 @@ impl BrowserController {
             .as_ref()
             .and_then(|key| self.registry.get(key))
             .map(|target| target.target_id.clone());
+        let devtools_port = self.endpoint.as_ref().map(|endpoint| endpoint.port);
+        let process_id = self.child.as_ref().and_then(|child| child.pid);
+        let observed = (state, devtools_port, process_id);
+        self.status_changes.send_if_modified(|previous| {
+            let changed = *previous != observed;
+            *previous = observed;
+            changed
+        });
         Ok(BrowserStatus {
             state,
             profile_dir: self.profile_dir.clone(),
-            devtools_port: self.endpoint.as_ref().map(|endpoint| endpoint.port),
-            process_id: self.child.as_ref().and_then(Child::id),
+            devtools_port,
+            process_id,
             target_id,
             active_target: self.registry.window.as_ref().map(|key| key.name.clone()),
             detail,
@@ -577,17 +781,25 @@ impl BrowserController {
     /// another GitTerm V6 instance using the shared persistent profile.
     pub async fn status(&mut self) -> Result<BrowserStatus> {
         let _ = self.status_snapshot()?;
-        if self.child.is_none() {
+        if self.child.is_none() && self.endpoint.is_none() {
             let active_port_path = self.profile_dir.join(DEVTOOLS_ACTIVE_PORT_FILE);
-            match read_devtools_active_port(&active_port_path)? {
-                Some(endpoint) if list_page_targets(endpoint.port).await.is_ok() => {
-                    self.endpoint = Some(endpoint);
-                    self.last_exit = None;
+            let endpoint = match read_devtools_active_port(&active_port_path) {
+                Ok(Some(endpoint)) => endpoint,
+                Ok(None) => return self.status_snapshot(),
+                Err(error) => {
+                    eprintln!("[browser] detect existing Chrome: {error}");
+                    return self.status_snapshot();
                 }
-                _ => {
-                    self.endpoint = None;
-                    self.clear_targets();
-                }
+            };
+            if let Some(socket) = endpoint.connect_for_adoption().await {
+                self.adopted = Some(AdoptedChrome::new(
+                    endpoint.clone(),
+                    socket,
+                    self.watch_lifetime.clone(),
+                    self.browser_exited.clone(),
+                ));
+                self.endpoint = Some(endpoint);
+                self.last_exit = None;
             }
         }
         self.status_snapshot()
@@ -1265,7 +1477,7 @@ impl BrowserController {
         if let Err(error) = self.recordings.finish_owners(Some(owners)).await {
             failures.push(error.to_string());
         }
-        for (key, managed) in self.registry.release(owners) {
+        for (key, mut managed) in self.registry.release(owners) {
             let Some(session) = managed
                 .session
                 .as_ref()
@@ -1273,9 +1485,7 @@ impl BrowserController {
             else {
                 continue;
             };
-            if let Err(error) =
-                set_owner_title(session, managed.title_script.as_deref(), None).await
-            {
+            if let Err(error) = set_owner_title(session, &mut managed.title_script, None).await {
                 failures.push(format!("'{}': {error}", key.name));
             }
         }
@@ -1292,21 +1502,21 @@ impl BrowserController {
     /// Record each chat's display label and re-mark the open tabs of any
     /// chat whose label changed (TRU-176). `labels` names every live chat.
     pub async fn set_owner_labels(&mut self, labels: HashMap<String, String>) -> Result<()> {
-        let labels = labels
+        self.registry.labels = labels
             .into_iter()
             .filter_map(|(owner, label)| owner_label(&label).map(|label| (owner, label)))
             .collect::<HashMap<_, _>>();
-        let changed = self
+        let pending = self
             .registry
             .targets
-            .keys()
-            .filter(|key| labels.get(&key.owner) != self.registry.labels.get(&key.owner))
-            .cloned()
+            .iter()
+            .filter_map(|(key, managed)| {
+                let prefix = self.registry.title_prefix(&key.owner);
+                (managed.title_prefix.as_ref() != Some(&prefix)).then(|| (key.clone(), prefix))
+            })
             .collect::<Vec<_>>();
-        self.registry.labels = labels;
         let mut failures = Vec::new();
-        for key in changed {
-            let prefix = self.registry.title_prefix(&key.owner);
+        for (key, prefix) in pending {
             let Some(managed) = self.registry.targets.get_mut(&key) else {
                 continue;
             };
@@ -1317,9 +1527,9 @@ impl BrowserController {
             else {
                 continue;
             };
-            let previous = managed.title_script.take();
-            match set_owner_title(session, previous.as_deref(), Some(&prefix)).await {
-                Ok(script) => managed.title_script = script,
+            managed.title_prefix = None;
+            match set_owner_title(session, &mut managed.title_script, Some(&prefix)).await {
+                Ok(()) => managed.title_prefix = Some(prefix),
                 Err(error) => failures.push(format!("'{}': {error}", key.name)),
             }
         }
@@ -1429,12 +1639,7 @@ impl BrowserController {
     pub async fn disconnect(&mut self) -> Result<()> {
         self.recordings.finish_owners(None).await?;
         if let Some(mut child) = self.child.take() {
-            child.start_kill().map_err(|error| {
-                BrowserControlError::new(format!(
-                    "failed to terminate Chrome using V6 profile {}: {error}",
-                    self.profile_dir.display()
-                ))
-            })?;
+            child.start_kill();
             timeout(BROWSER_SHUTDOWN_TIMEOUT, child.wait())
                 .await
                 .map_err(|_| {
@@ -1482,6 +1687,7 @@ impl BrowserController {
         }
         let _ = self.finish_stderr_capture().await;
         self.endpoint = None;
+        self.adopted = None;
         self.clear_targets();
         self.last_exit = None;
         Ok(())
@@ -1560,20 +1766,23 @@ impl BrowserController {
             session.command("Network.enable", json!({})).await?;
             // The owner mark is for the user's eyes; a page that refuses
             // it (mid-navigation, say) must not fail the agent's operation.
-            let title_script = match set_owner_title(&session, None, Some(&prefix)).await {
-                Ok(script) => script,
-                Err(error) => {
-                    eprintln!(
-                        "could not mark browser target '{}' with its owning chat: {error}",
-                        key.name
-                    );
-                    None
-                }
-            };
+            let mut title_script = None;
+            let title_prefix =
+                match set_owner_title(&session, &mut title_script, Some(&prefix)).await {
+                    Ok(()) => Some(prefix),
+                    Err(error) => {
+                        eprintln!(
+                            "could not mark browser target '{}' with its owning chat: {error}",
+                            key.name
+                        );
+                        None
+                    }
+                };
             managed.target_id = target_id;
             managed.viewport = None;
             managed.session = Some(session);
             managed.title_script = title_script;
+            managed.title_prefix = title_prefix;
         }
         self.registry.mark_active(key);
         self.registry
@@ -1640,7 +1849,7 @@ impl BrowserController {
 
     async fn terminate_child(&mut self) -> String {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
+            child.start_kill();
             let _ = child.wait().await;
         }
         self.endpoint = None;
@@ -1709,6 +1918,7 @@ pub struct BrowserControlService {
     controller: Arc<Mutex<BrowserController>>,
     telemetry: Arc<Mutex<BrowserTelemetryState>>,
     telemetry_revision: watch::Sender<u64>,
+    status_watch: Arc<StdMutex<Option<DropGuard>>>,
 }
 
 impl BrowserControlService {
@@ -1728,6 +1938,9 @@ impl BrowserControlService {
         let (telemetry_revision, _) = watch::channel(0);
         Self {
             id: NEXT_BROWSER_CONTROL_SERVICE_ID.fetch_add(1, Ordering::Relaxed),
+            status_watch: Arc::new(StdMutex::new(Some(
+                controller.watch_lifetime.clone().drop_guard(),
+            ))),
             controller: Arc::new(Mutex::new(controller)),
             telemetry: Arc::new(Mutex::new(BrowserTelemetryState::default())),
             telemetry_revision,
@@ -1848,6 +2061,56 @@ impl BrowserControlService {
 
     pub async fn status(&self) -> Result<BrowserStatus> {
         self.controller.lock().await.status().await
+    }
+
+    /// Publish lifecycle changes for this service's single browser host.
+    /// Ending its watch permanently stops the adopted browser's observer.
+    pub async fn watch_status(
+        &self,
+        stop: CancellationToken,
+        mut changed: impl FnMut() + Send,
+    ) -> Result<()> {
+        let _close_socket = self
+            .status_watch
+            .lock()
+            .expect("browser status watch poisoned")
+            .take()
+            .ok_or_else(|| BrowserControlError::new("browser status watch already claimed"))?;
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {}
+            _ = self.observe_status(&mut changed) => {}
+        }
+        Ok(())
+    }
+
+    async fn observe_status(&self, changed: &mut (impl FnMut() + Send)) {
+        let (mut status, exited) = {
+            let controller = self.controller.lock().await;
+            (
+                controller.status_changes.subscribe(),
+                controller.browser_exited.clone(),
+            )
+        };
+        // A previously launched Chrome can survive this agent's restart.
+        if let Err(error) = self.status().await {
+            eprintln!("[browser] detect existing Chrome: {error}");
+        }
+        loop {
+            tokio::select! {
+                result = status.changed() => {
+                    if result.is_err() {
+                        break;
+                    }
+                    changed();
+                }
+                _ = exited.notified() => {
+                    if let Err(error) = self.controller.lock().await.status_snapshot() {
+                        eprintln!("[browser] observe Chrome exit: {error}");
+                    }
+                }
+            }
+        }
     }
 
     /// Browser status as one chat sees it: its own active target.
@@ -2152,7 +2415,9 @@ impl BrowserControlService {
 
     /// Stop the whole browser: the user's action in GitTerm's UI only.
     pub async fn disconnect(&self) -> Result<()> {
-        self.controller.lock().await.disconnect().await
+        let mut controller = self.controller.lock().await;
+        controller.disconnect().await?;
+        controller.status_snapshot().map(|_| ())
     }
 
     /// An agent's disconnect: close the caller's own targets, leaving
@@ -2175,7 +2440,8 @@ impl BrowserControlService {
 
     #[cfg(test)]
     pub(crate) async fn own_test_child(&self, child: Child) {
-        self.controller.lock().await.child = Some(child);
+        let mut controller = self.controller.lock().await;
+        controller.child = Some(ChromeChild::new(child, controller.browser_exited.clone()));
     }
 
     /// Test seam: treat a `test_support::FakeDevTools` as the running
@@ -4130,45 +4396,44 @@ pub(crate) fn strip_owner_prefix(title: &str, prefix: &str) -> String {
 /// Mark (or, with `prefix` None, unmark) a chat-owned page's tab title
 /// with its owner (TRU-176), on the current document and on every document
 /// this session loads later. `previous` is the session's earlier
-/// new-document script, removed first. Returns the new script's identifier.
+/// new-document script. Keep the script identifier current even if the
+/// immediate title update fails, so a retry can remove the installed script.
 async fn set_owner_title(
     session: &CdpSession,
-    previous: Option<&str>,
+    installed: &mut Option<String>,
     prefix: Option<&str>,
-) -> Result<Option<String>> {
-    if let Some(identifier) = previous {
+) -> Result<()> {
+    if let Some(identifier) = installed.as_ref() {
         session
             .command(
                 "Page.removeScriptToEvaluateOnNewDocument",
                 json!({ "identifier": identifier }),
             )
             .await?;
+        *installed = None;
     }
     let source = owner_title_script(prefix)?;
-    let identifier = match prefix {
-        Some(_) => {
-            let added = session
-                .command(
-                    "Page.addScriptToEvaluateOnNewDocument",
-                    json!({ "source": source }),
-                )
-                .await?;
-            Some(
-                added
-                    .get("identifier")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        BrowserControlError::new(
-                            "Page.addScriptToEvaluateOnNewDocument omitted its identifier",
-                        )
-                    })?
-                    .to_string(),
+    if prefix.is_some() {
+        let added = session
+            .command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": source }),
             )
-        }
-        None => None,
-    };
+            .await?;
+        *installed = Some(
+            added
+                .get("identifier")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    BrowserControlError::new(
+                        "Page.addScriptToEvaluateOnNewDocument omitted its identifier",
+                    )
+                })?
+                .to_string(),
+        );
+    }
     let _: bool = evaluate_by_value(session, &source, "the owner title prefix").await?;
-    Ok(identifier)
+    Ok(())
 }
 
 /// The page script behind the owner title prefix. It first undoes any
@@ -4863,6 +5128,366 @@ pub(crate) fn snapshot_expression() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct StatusWatch {
+        stop: tokio_util::sync::CancellationToken,
+        task: JoinHandle<()>,
+        revisions: mpsc::UnboundedReceiver<()>,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StatusWatch {
+        fn start(service: &BrowserControlService) -> Self {
+            let stop = tokio_util::sync::CancellationToken::new();
+            let (send, revisions) = mpsc::unbounded_channel();
+            let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let task = tokio::spawn({
+                let (service, stop, polls) = (service.clone(), stop.clone(), polls.clone());
+                async move {
+                    use std::future::{poll_fn, Future};
+                    let watch = service.watch_status(stop, || {
+                        let _ = send.send(());
+                    });
+                    tokio::pin!(watch);
+                    poll_fn(|cx| {
+                        polls.fetch_add(1, Ordering::Relaxed);
+                        watch.as_mut().poll(cx)
+                    })
+                    .await
+                    .unwrap();
+                }
+            });
+            Self {
+                stop,
+                task,
+                revisions,
+                polls,
+            }
+        }
+
+        async fn next(&mut self) {
+            timeout(Duration::from_secs(2), self.revisions.recv())
+                .await
+                .expect("browser status revision within two seconds")
+                .unwrap();
+        }
+    }
+
+    async fn adopted_browser() -> (
+        tempfile::TempDir,
+        BrowserControlService,
+        tokio::net::TcpListener,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::write(
+            root.path().join(DEVTOOLS_ACTIVE_PORT_FILE),
+            format!(
+                "{}\n/devtools/browser/fake\n",
+                listener.local_addr().unwrap().port()
+            ),
+        )
+        .unwrap();
+        let service = BrowserControlService::with_profile_dir(
+            root.path().to_path_buf(),
+            DefaultTarget::OpenOnFirstUse,
+        );
+        (root, service, listener)
+    }
+
+    #[cfg(unix)]
+    async fn stale_devtools_file_allows_launch(reply_with_http: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncWriteExt;
+
+        async fn accept_stale(
+            listener: &tokio::net::TcpListener,
+            reply_with_http: bool,
+        ) -> tokio::net::TcpStream {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            assert!(tcp.read(&mut [0; 256]).await.unwrap() > 0);
+            if reply_with_http {
+                tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            tcp
+        }
+
+        let (root, service, stale) = adopted_browser().await;
+        timeout(CHROME_ADOPTION_TIMEOUT + Duration::from_secs(1), async {
+            let (status, ()) = tokio::join!(biased; service.status_for("first-chat"), async {
+                let mut other_chat = std::pin::pin!(service.targets("other-chat"));
+                assert!(futures_util::poll!(&mut other_chat).is_pending());
+                let _stale_connection = accept_stale(&stale, reply_with_http).await;
+                let error = other_chat.await.unwrap_err();
+                assert!(error.to_string().contains("browser is not running"));
+            });
+            assert_eq!(status.unwrap().state, BrowserState::Stopped);
+        })
+        .await
+        .expect("adoption must release the other chat's call within the deadline");
+
+        let launched = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let launched_port = launched.local_addr().unwrap().port();
+        let chrome = root.path().join("fake-chrome");
+        let active_port = root.path().join(DEVTOOLS_ACTIVE_PORT_FILE);
+        let active_port = gitterm_core::workers::shell_word(active_port.to_str().unwrap());
+        std::fs::write(
+            &chrome,
+            format!(
+                "#!/bin/sh\n[ ! -e {active_port} ] || exit 1\nprintf '%s\\n' {launched_port} /devtools/browser/fake > {active_port}\nexec /bin/sleep 30\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&chrome, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (status, ()) = timeout(CHROME_ADOPTION_TIMEOUT + Duration::from_secs(2), async {
+            tokio::join!(
+                service.launch(BrowserLaunchOptions {
+                    executable: Some(chrome),
+                    ..Default::default()
+                }),
+                async {
+                    let _stale_connection = accept_stale(&stale, reply_with_http).await;
+                    let (mut tcp, _) = launched.accept().await.unwrap();
+                    assert!(tcp.read(&mut [0; 256]).await.unwrap() > 0);
+                    tcp.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                    )
+                    .await
+                    .unwrap();
+                }
+            )
+        })
+        .await
+        .expect("Open must start a new child after the failed adoption");
+        let status = status.unwrap();
+        assert_eq!(status.state, BrowserState::Running);
+        assert_eq!(status.devtools_port, Some(launched_port));
+        assert!(status.process_id.is_some());
+        service.controller.lock().await.terminate_child().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_open_replaces_stale_port_that_serves_http() {
+        stale_devtools_file_allows_launch(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_open_replaces_stale_port_that_never_answers() {
+        stale_devtools_file_allows_launch(false).await;
+    }
+
+    #[tokio::test]
+    async fn browser_status_watch_reconnects_to_slow_adopted_chrome_and_reports_exit() {
+        let (_root, service, listener) = adopted_browser().await;
+        let mut watch = StatusWatch::start(&service);
+        let (tcp, _) = listener.accept().await.unwrap();
+        let socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        watch.next().await;
+        assert_eq!(service.status().await.unwrap().state, BrowserState::Running);
+        service
+            .insert_test_target("owner", "primary", "original-page")
+            .await;
+
+        drop(socket);
+        let (tcp, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        // A reconnect preserves the current target past the adoption deadline.
+        tokio::time::pause();
+        tokio::time::advance(CHROME_ADOPTION_TIMEOUT + Duration::from_secs(1)).await;
+        let status = service.status().await.unwrap();
+        assert_eq!(status.state, BrowserState::Running);
+        assert_eq!(status.target_id.as_deref(), Some("original-page"));
+        assert!(watch.revisions.try_recv().is_err());
+        tokio::time::resume();
+        let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+        use futures_util::FutureExt;
+        assert!(
+            socket.next().now_or_never().is_none(),
+            "the watcher sent a CDP command"
+        );
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        let before = watch.polls.load(Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(watch.polls.load(Ordering::Relaxed), before);
+        assert!(listener.accept().now_or_never().is_none());
+        assert!(watch.revisions.try_recv().is_err());
+        tokio::time::resume();
+
+        drop(listener);
+        drop(socket);
+        watch.next().await;
+        assert_eq!(service.status().await.unwrap().state, BrowserState::Stopped);
+        watch.stop.cancel();
+        watch.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_status_watch_closes_its_adopted_socket_on_host_stop() {
+        let (_root, service, listener) = adopted_browser().await;
+        let mut watch = StatusWatch::start(&service);
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        watch.next().await;
+        watch.stop.cancel();
+        watch.task.await.unwrap();
+        let frame = timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap();
+        assert!(
+            frame.as_ref().is_none_or(|frame| frame.is_err()),
+            "{frame:?}"
+        );
+        // Only the monitor socket closes. The browser endpoint stays up.
+        assert_eq!(service.status().await.unwrap().state, BrowserState::Running);
+
+        let error = timeout(
+            Duration::from_secs(1),
+            service.clone().watch_status(CancellationToken::new(), || {
+                panic!("a second watch cannot emit revisions")
+            }),
+        )
+        .await
+        .expect("a second watch must fail immediately")
+        .unwrap_err();
+        assert!(error.to_string().contains("already claimed"));
+    }
+
+    #[tokio::test]
+    async fn browser_label_retry_replaces_the_script_after_an_incomplete_title_update() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/devtools/page/one", listener.local_addr().unwrap());
+        let cdp = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            for (method, reply) in [
+                (
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"result": {"identifier": "first"}}),
+                ),
+                (
+                    "Runtime.evaluate",
+                    json!({"error": {"message": "page is navigating"}}),
+                ),
+                (
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({"result": {}}),
+                ),
+                (
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"result": {"identifier": "second"}}),
+                ),
+                (
+                    "Runtime.evaluate",
+                    json!({"result": {"result": {"value": true}}}),
+                ),
+            ] {
+                let message = socket.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(request["method"], method);
+                if method == "Page.removeScriptToEvaluateOnNewDocument" {
+                    assert_eq!(request["params"]["identifier"], "first");
+                }
+                let mut reply = reply;
+                reply["id"] = request["id"].clone();
+                socket.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut controller = BrowserController::new(root.path());
+        let key = TargetKey::new("owner", "primary");
+        let mut target = ManagedBrowserTarget::unattached("one".into());
+        target.session = Some(CdpSession::connect(&url).await.unwrap());
+        controller.registry.targets.insert(key.clone(), target);
+        let labels = HashMap::from([("owner".into(), "Retried title".into())]);
+        assert!(controller.set_owner_labels(labels.clone()).await.is_err());
+        controller.set_owner_labels(labels).await.unwrap();
+        let target = controller.registry.get(&key).unwrap();
+        assert_eq!(target.title_script.as_deref(), Some("second"));
+        assert_eq!(target.title_prefix.as_deref(), Some("[Retried title] "));
+        cdp.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_status_watch_observes_owned_child_exit_without_an_idle_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, service, listener) = adopted_browser().await;
+        std::fs::remove_file(root.path().join(DEVTOOLS_ACTIVE_PORT_FILE)).unwrap();
+        let chrome = root.path().join("fake-chrome");
+        let active_port = root.path().join(DEVTOOLS_ACTIVE_PORT_FILE);
+        let kill_cue = root.path().join("kill-fake");
+        std::fs::write(
+            &chrome,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' {} /devtools/browser/fake > {}\nwhile [ ! -f {} ]; do /bin/sleep 0.02; done\nkill -KILL \"$$\"\n",
+                listener.local_addr().unwrap().port(),
+                gitterm_core::workers::shell_word(active_port.to_str().unwrap()),
+                gitterm_core::workers::shell_word(kill_cue.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&chrome, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut watch = StatusWatch::start(&service);
+        let launch = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .launch(BrowserLaunchOptions {
+                        executable: Some(chrome),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+            }
+        });
+        let (mut request, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        use tokio::io::AsyncWriteExt;
+        let mut head = [0; 256];
+        assert!(request.read(&mut head).await.unwrap() > 0);
+        request
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+            .await
+            .unwrap();
+        drop(request);
+        assert_eq!(launch.await.unwrap().state, BrowserState::Running);
+        watch.next().await;
+
+        use futures_util::FutureExt;
+        service
+            .insert_test_target("owner", "primary", "original-page")
+            .await;
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        let before = watch.polls.load(Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(watch.polls.load(Ordering::Relaxed), before);
+        assert!(listener.accept().now_or_never().is_none());
+        assert_eq!(
+            service.status().await.unwrap().target_id.as_deref(),
+            Some("original-page")
+        );
+        tokio::time::resume();
+
+        drop(listener);
+        // The scratch child kills itself without going through the controller.
+        std::fs::write(kill_cue, []).unwrap();
+        watch.next().await;
+        assert_eq!(service.status().await.unwrap().state, BrowserState::Exited);
+        watch.stop.cancel();
+        watch.task.await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "launches isolated headless Chrome"]

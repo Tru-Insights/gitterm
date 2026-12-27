@@ -177,6 +177,61 @@ impl FolderQuery {
         })
     }
 
+    pub(crate) async fn create_workspace_folder(
+        &self,
+        parent: PathBuf,
+        name: &str,
+    ) -> Result<pb::WorkspaceFolderResponse, String> {
+        #[cfg(test)]
+        if let Self::Fixture(fixture) = self {
+            if !parent.starts_with(&fixture.0) {
+                return Err("Fixture workspace folder is outside its root".into());
+            }
+            let path = gitterm_core::workspace_config::create_work_folder(&parent, name).map_err(
+                |error| format!("cannot create a folder in {}: {error}", parent.display()),
+            )?;
+            let directory = path.to_string_lossy().into_owned();
+            return Ok(pb::WorkspaceFolderResponse {
+                creation_id: directory.clone(),
+                directory,
+            });
+        }
+        let parent = parent
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Workspace parent must be UTF-8")?;
+        self.workspace_folder(pb::workspace_folder_request::Operation::Create(
+            pb::WorkspaceFolderCreate {
+                parent,
+                name: name.into(),
+            },
+        ))
+        .await
+    }
+
+    pub(crate) async fn finish_workspace_folder(&self, creation_id: String, rollback: bool) {
+        #[cfg(test)]
+        if let Self::Fixture(fixture) = self {
+            let path = Path::new(&creation_id);
+            assert!(path.starts_with(&fixture.0));
+            if rollback {
+                std::fs::remove_dir(path).unwrap();
+            }
+            return;
+        }
+        if let Err(error) = self
+            .workspace_folder(pb::workspace_folder_request::Operation::Finish(
+                pb::WorkspaceFolderFinish {
+                    creation_id,
+                    rollback,
+                },
+            ))
+            .await
+        {
+            eprintln!("Finish workspace folder: {error}");
+        }
+    }
+
     pub(crate) async fn workspace_folder(
         &self,
         operation: pb::workspace_folder_request::Operation,
@@ -224,24 +279,24 @@ impl FolderQuery {
     pub(crate) async fn repo_guidelines(
         self,
         path: PathBuf,
-    ) -> Result<Option<pb::FolderGuidelines>, String> {
+    ) -> Result<pb::FolderGuidelines, String> {
+        let unavailable = "Could not check guidelines for this repo.";
         match self {
             Self::Owner { owner, runtime } => {
                 run(&runtime, async move {
-                    let rows = owner
+                    let mut rows = owner
                         .connect()
                         .await?
                         .folder_facts(vec![path.clone()], None, Some(path.clone()))
                         .await?;
-                    Ok(rows
-                        .into_iter()
-                        .find(|(dir, _)| *dir == path)
-                        .and_then(|(_, row)| row.guidelines))
+                    rows.remove(&path)
+                        .and_then(|row| row.guidelines)
+                        .ok_or_else(|| unavailable.into())
                 })
                 .await
             }
             #[cfg(test)]
-            Self::Fixture(_) => Ok(None),
+            Self::Fixture(_) => Err(unavailable.into()),
         }
     }
 }
@@ -548,7 +603,7 @@ pub(crate) struct RemoteContent {
     availability: tokio::sync::watch::Sender<ActionAvailability>,
 }
 
-pub(crate) const REMOTE_AGENT_DOWN: &str = "The file’s owning agent is unavailable.";
+pub(crate) const REMOTE_AGENT_DOWN: &str = "Can’t reach the Mac this file is on.";
 
 impl RemoteContent {
     pub(crate) fn new(capabilities: &[String]) -> Self {

@@ -920,7 +920,7 @@ impl Shell {
             visit.and_then(|visit| self.content.read(cx).action_reason(&visit.pane, cx));
         let editor_disabled = browser_disabled.clone().or_else(|| {
             (!local_source)
-                .then(|| std::sync::Arc::from("Open an editor on the file’s owning Mac."))
+                .then(|| std::sync::Arc::from("Open this file in an editor on its own Mac."))
         });
         let page = visit.and_then(|visit| {
             let content = self.content.read(cx);

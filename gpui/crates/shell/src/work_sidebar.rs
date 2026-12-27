@@ -25,6 +25,7 @@ use gitterm_core::{
         state::{Pane, State},
         summary::{self, BranchStatus, Coordinator, Focus},
     },
+    workspace_config::ChatWorkspaceEdit,
 };
 use gpui::{Entity, EventEmitter, Subscription, Window, div, prelude::*, px, rgb};
 use gpui_component::{
@@ -32,6 +33,18 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
+
+pub(crate) enum ChatWorkspaceSave {
+    Make {
+        root: String,
+        name: String,
+        parent: PathBuf,
+    },
+    Add {
+        root: String,
+        target: gitterm_core::workspace_config::WorkspaceTarget,
+    },
+}
 
 // The historical reducer and descriptor-budget fixtures supply their own rows.
 // The live sidebar gets measured rows through its Repo subscription.
@@ -4320,14 +4333,17 @@ impl crate::Shell {
             self.repo_error("no home directory to put ~/Work in".into(), cx);
             return;
         };
-        let shown = entry.id.clone();
+        if entry.root_id.is_some() {
+            self.repo_error("A child chat folds under its coordinator".into(), cx);
+            return;
+        }
         self.save_chat_workspace(
-            gitterm_core::workspace_config::ChatWorkspaceEdit::Make {
-                entry: Box::new(entry),
-                home,
+            ChatWorkspaceSave::Make {
+                root: entry.id.clone(),
+                name: summary::workspace_name_from_title(&entry.title),
+                parent: home.join("Work"),
             },
-            shown,
-            true,
+            entry.id,
             window,
             cx,
         );
@@ -4335,12 +4351,12 @@ impl crate::Shell {
 
     pub(crate) fn save_chat_workspace(
         &mut self,
-        edit: gitterm_core::workspace_config::ChatWorkspaceEdit,
+        edit: ChatWorkspaceSave,
         shown: String,
-        made: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let made = matches!(&edit, ChatWorkspaceSave::Make { .. });
         if !crate::chat::policy::is_live(cx) {
             self.repo_error(
                 format!(
@@ -4366,10 +4382,9 @@ impl crate::Shell {
             return;
         }
         let root_chat = match &edit {
-            gitterm_core::workspace_config::ChatWorkspaceEdit::Make { entry, .. } => {
-                entry.id.clone()
+            ChatWorkspaceSave::Make { root, .. } | ChatWorkspaceSave::Add { root, .. } => {
+                root.clone()
             }
-            gitterm_core::workspace_config::ChatWorkspaceEdit::Add { root, .. } => root.clone(),
         };
         // Legacy tab IDs include their old position. Retain each pane's DTO
         // before removal changes those positions in the published catalog.
@@ -4419,15 +4434,53 @@ impl crate::Shell {
         }
         self.owner.update(cx, |o, _| o.begin_workspace_save());
         let root = store.0.root().to_path_buf();
+        let folder_query = made.then(|| crate::content::client::FolderQuery::for_app(cx));
+        let chat = shown.clone();
         let save = cx.background_executor().spawn(async move {
-            store
+            let (edit, claim) = match edit {
+                ChatWorkspaceSave::Make { root, name, parent } => {
+                    let client = folder_query.expect("Make workspace folder query")?;
+                    let folder = client
+                        .create_workspace_folder(parent.clone(), &name)
+                        .await
+                        .map_err(
+                            |error| match error.strip_prefix("Create workspace folder: ") {
+                                Some(error) => format!(
+                                    "cannot create a folder in {}: {error}",
+                                    parent.display()
+                                ),
+                                None => error,
+                            },
+                        )?;
+                    let directory = PathBuf::from(&folder.directory);
+                    let edit = ChatWorkspaceEdit::Make {
+                        root,
+                        name,
+                        directory,
+                    };
+                    (edit, Some((client, folder)))
+                }
+                ChatWorkspaceSave::Add { root, target } => {
+                    (ChatWorkspaceEdit::Add { root, chat, target }, None)
+                }
+            };
+            let saved = store
                 .0
                 .transact_chat_workspace(
                     made,
                     move |file| file.chat_workspace(edit)?.index(file),
                     |file, index| (file.clone(), file.workspaces[index].clone()),
                 )
-                .wait_ordered()
+                .wait_ordered();
+            if let Some((client, folder)) = claim {
+                let rollback = saved.as_ref().map_or(true, |(_, (_, workspace))| {
+                    workspace.dir != folder.directory
+                });
+                client
+                    .finish_workspace_folder(folder.creation_id, rollback)
+                    .await;
+            }
+            saved
         });
         cx.spawn_in(window, async move |shell, cx| {
             let result = save.await;
