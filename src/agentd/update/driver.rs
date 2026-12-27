@@ -25,15 +25,6 @@ pub(in crate::agentd) struct UpdateDriver {
 }
 
 impl UpdateDriver {
-    #[cfg(test)]
-    pub(super) fn scratch(paths: Paths) -> Arc<Self> {
-        Arc::new(Self {
-            paths,
-            changes: watch::channel(None).0,
-            operations: Mutex::new(()),
-        })
-    }
-
     pub(in crate::agentd) async fn new(
         root: std::path::PathBuf,
         guard_unavailable_at_startup: bool,

@@ -1747,19 +1747,25 @@ source and dependency test:
 - The §4.4 budgets and build, test, lint and format with real exit codes.
 
 The scratch launchd health check exercises the stopped, unloaded and
-crash-looping jobs, a bad credential and an older-capability endpoint.
-Its observer reconnects after each replacement. The strict retained Viewer
-check still fails. Browser dispatch is active during the outage and the
-visible file stays stale after the owner returns. Release verification
-requires this check to pass.
+crash-looping jobs, a bad credential and a real pre-Stage-8 agent. Its
+observer reconnects after each replacement. The retained Viewer check
+requires browser dispatch to wait during the outage and the visible file
+to reload when the owner returns.
 
 The update rehearsal verifies self-check refusal, startup rollback and
-restoration of an older binary with its original plist. Test automatic
-restoration and explicit rollback before done in separate runs. The
-closed-desktop rehearsal exercises the when-idle driver through activation
-with a startup-failure candidate and checks restoration. Successful
-candidate commitment on the default installation is a separate owner
-rollout check. Run the full release gate before that rollout.
+restoration of an older binary with its original plist. It checks for
+unwanted retries after launchd's throttle interval. A separate transition
+runs the real Stage 8 agent to a finalized `done` and verifies the
+handshake and new plist. It confirms that guarded rollback refuses the
+pre-Stage-8 binary without `--store-support`. For offline recovery it
+unloads the two scratch jobs, checks that the saved files are unchanged,
+restores the verified pre-transition executable and plist, and restarts
+the old agent. Both versions read the same saved workspaces, chats and
+tasks.
+The closed-desktop rehearsal starts with that transition, requests a
+second update on the real running agent while a terminal is live, and
+watches the update finish when the terminal closes. Run the full release
+gate before installing on either Mac.
 
 ## 6. Behaviour changes versus v6
 
@@ -1768,8 +1774,10 @@ rollout check. Run the full release gate before that rollout.
    the agent itself on GPUI's or the installer's request. Automatic update
    when idle is kept, now judged by the agent's own counters. On a fresh
    Mac, **Copy install command** means pasting the command into Terminal.
-   GPUI no longer finishes a staged first update. Run the installer again
-   when work is idle, or use `--restart-agent` to end open terminals.
+   After the first transition, a waiting update applies automatically when
+   work ends. For the first transition, call the installed bundle's agent
+   with `update --package <bundle>` once work is idle. Add
+   `--restart-agent` to force it and end all work listed in §3.4.
    *Tell the owner.*
 2. **`install-gpui.sh` also updates the agent.** It no longer leaves the
    agent for GPUI's next launch. When work is busy or a terminal is live it
@@ -1917,8 +1925,10 @@ rollout check. Run the full release gate before that rollout.
     Preview bundle's own verified agent binary. The local agent owns the
     new task scratch directory and seed. A running or starting Preview
     child blocks a when-idle update and appears in its waiting reason.
-    Update now ends the child. The compatibility path keeps the app-side
-    seed and the two fixed argument vectors. Preview never starts or
+    Update now ends the child. The local agent starts the Preview task
+    helper at launch. Only the compatibility task child waits for Tasks
+    to open. Compatibility keeps the app-side seed and the two fixed
+    argument vectors. Preview never starts or
     updates the user's installed agent.
     *Tell the owner (with D11).*
 14. **Safe Mode shows the agent status** and allows **Start agent**,

@@ -16,6 +16,10 @@
         (const void *)replacement, (const void *)original                     \
     }
 
+#ifdef STAGE8_UPDATE_FIXTURE
+#include "stage8_update_isolation.h"
+#endif
+
 // Only the agent needs this library. Where System Integrity Protection is off
 // (GitHub's runners) system tools such as lsof would load it too and abort.
 __attribute__((constructor)) static void keep_from_children(void) {
@@ -31,6 +35,11 @@ static void open_fixture_keychain(void) {
     const char password[] = "disposable-stage4-fixture";
     if (!path || path[0] != '/')
         return;
+#ifdef STAGE8_UPDATE_FIXTURE
+    status = SecKeychainSetUserInteractionAllowed(false);
+    if (status != errSecSuccess)
+        return;
+#endif
     if (access(path, F_OK) == 0) {
         status = SecKeychainOpen(path, &keychain);
         if (status == errSecSuccess)
@@ -63,7 +72,13 @@ static CFMutableDictionaryRef scoped_query(CFDictionaryRef query, bool add) {
 static OSStatus fixture_add(CFDictionaryRef query, CFTypeRef *result) {
     CFMutableDictionaryRef scoped = scoped_query(query, true);
     if (!scoped) return status == errSecSuccess ? errSecParam : status;
+#ifdef STAGE8_UPDATE_FIXTURE
+    OSStatus answer = fixture_update_access(scoped);
+    if (answer == errSecSuccess)
+        answer = SecItemAdd(scoped, result);
+#else
     OSStatus answer = SecItemAdd(scoped, result);
+#endif
     CFRelease(scoped);
     return answer;
 }
@@ -103,6 +118,11 @@ static int fixture_inventory(pid_t *pid, const char *path,
                              const posix_spawn_file_actions_t *actions,
                              const posix_spawnattr_t *attributes,
                              char *const argv[], char *const envp[]) {
+#ifdef STAGE8_UPDATE_FIXTURE
+    int update = fixture_update_spawn(pid, path, actions, attributes, argv, envp);
+    if (update >= 0)
+        return update;
+#endif
     char own_pid[32];
     snprintf(own_pid, sizeof(own_pid), "%d", getpid());
     if (strcmp(path, "/bin/ps") == 0 && argv[1] && argv[2] && argv[3]
@@ -111,7 +131,11 @@ static int fixture_inventory(pid_t *pid, const char *path,
         char *args[] = {argv[0], "-ww", "-p", own_pid, "-o", argv[3], NULL};
         return posix_spawnp(pid, path, actions, attributes, args, envp);
     }
+#ifdef STAGE8_UPDATE_FIXTURE
+    const char *desktop = FIXTURE_HOME "/.config/gitterm-v6";
+#else
     const char *desktop = getenv("GITTERM_V6_CONFIG_DIR");
+#endif
     if (desktop && strcmp(path, "/usr/sbin/lsof") == 0 && argv[1] && argv[2] && argv[3]
         && strcmp(argv[1], "-Fp") == 0 && strcmp(argv[2], "--") == 0) {
         char lock[PATH_MAX];

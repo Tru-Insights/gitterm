@@ -45,6 +45,8 @@ pub(crate) struct Launcher {
     owner: Arc<OwnerTransport>,
     runtime: Option<tokio::runtime::Handle>,
     activity: watch::Sender<Status>,
+    #[cfg(test)]
+    fixture_package: Option<PathBuf>,
 }
 
 impl Launcher {
@@ -53,6 +55,8 @@ impl Launcher {
             owner,
             runtime,
             activity: watch::Sender::new(Status::default()),
+            #[cfg(test)]
+            fixture_package: None,
         }
     }
 
@@ -64,6 +68,12 @@ impl Launcher {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Status> {
         self.activity.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fixture_package(mut self, package: PathBuf) -> Self {
+        self.fixture_package = Some(package);
+        self
     }
 
     pub(crate) fn running(&self, supervised: bool) -> Running {
@@ -105,7 +115,14 @@ impl Launcher {
         }) else {
             return Ok(None);
         };
-        let package = tokio::task::spawn_blocking(bundle).await??;
+        #[cfg(test)]
+        let fixture_package = self.fixture_package.clone();
+        #[cfg(not(test))]
+        let fixture_package = None;
+        let package = match fixture_package {
+            Some(package) => package,
+            None => tokio::task::spawn_blocking(bundle).await??,
+        };
         let mut client = PreviewClient::new(socket.channel);
         let mut request = tonic::Request::new(PreviewAgentRequest {
             root: root

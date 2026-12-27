@@ -461,6 +461,7 @@ fn retention_keeps_three_copies_and_a_copy_pinned_by_another_supervisor() {
     assert!(copies[0].is_dir());
     assert!(!copies[1].exists());
     assert!(copies[2..].iter().all(|path| path.is_dir()));
+    lock(&pin, libc::LOCK_UN).unwrap();
     drop(pin);
     prune(&base).unwrap();
     assert!(!copies[0].exists());

@@ -44,11 +44,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [ "$#" -eq 1 ]; then
-    for binary in "${GITTERM_STAGE8_LEGACY_AGENT:-}" "${GITTERM_STAGE8_RELEASE_AGENT:-}"; do
+    binaries=("${GITTERM_STAGE8_LEGACY_AGENT:-}" "${GITTERM_STAGE8_RELEASE_AGENT:-}")
+    if [ "$1" = --closed-desktop ]; then
+        binaries+=("${GITTERM_STAGE8_NEXT_AGENT:-}")
+    fi
+    for binary in "${binaries[@]}"; do
         case "$binary" in
             /*) [ -x "$binary" ] && continue ;;
         esac
-        echo "Set GITTERM_STAGE8_LEGACY_AGENT and GITTERM_STAGE8_RELEASE_AGENT to the absolute fixture binaries." >&2
+        echo "Set absolute executable paths in GITTERM_STAGE8_LEGACY_AGENT and GITTERM_STAGE8_RELEASE_AGENT, plus GITTERM_STAGE8_NEXT_AGENT for --closed-desktop." >&2
         exit 2
     done
 fi
@@ -60,7 +64,7 @@ rehearse() {
         "$1" -- --ignored --exact --nocapture > "$output" 2>&1 || status=$?
     cat "$output"
     if [ "$status" -eq 0 ] &&
-        ! awk '/^test result: ok\. 1 passed/ {ran=1} END {exit !ran}' "$output"; then
+        ! awk '/^test result: ok\. 1 passed;/ {ran=1} END {exit !ran}' "$output"; then
         echo "The requested launchd rehearsal did not run: $1" >&2
         status=77
     fi
@@ -68,13 +72,15 @@ rehearse() {
     return "$status"
 }
 
+if [ "${1:-}" = --stage8 ]; then
+    rehearse agentd::update::guard::tests::release::successful::transition_reaches_done_and_owner_can_restore_the_old_agent
+fi
 if [ "${1:-}" != --closed-desktop ]; then
     rehearse agentd::update::guard::tests::scratch_launchd_recovers_without_manual_kick
 fi
-
 if [ "${1:-}" = --stage8 ]; then
     rehearse agentd::update::guard::tests::release::release_rehearsal_with_real_binaries
 fi
 if [ "${1:-}" = --closed-desktop ]; then
-    rehearse agentd::update::guard::tests::release::waiting_update_activates_after_work_ends_without_a_desktop
+    rehearse agentd::update::guard::tests::release::successful::waiting_update_activates_after_work_ends_without_a_desktop
 fi

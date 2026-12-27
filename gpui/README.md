@@ -217,10 +217,19 @@ package. Before opening the Stage 8 desktop, check that both agents advertise
 `content_v1`, `artifacts_v1`, `logs_v1` and `image_stream_v1`.
 
 - **Waiting for open work.** The new GPUI bundle is installed and the old
-  agent keeps serving. The installer exits 3 while the agent still needs a
-  restart. Finish the open work and run the same installer command again.
-  Add `--restart-agent` before the bundle path to restart immediately and
-  end live terminals.
+  agent keeps serving. A Stage 8 agent applies a waiting update by itself
+  when open work ends. For the first transition from an older agent, run the
+  installed bundle's update command after open work ends. A forced restart
+  ends chats mid-turn or waiting for an answer, workers, runs, open
+  delegations, terminals and Preview agents. The installer passes
+  `--restart-agent` to this agent command when you request a restart.
+
+  ```sh
+  app="$HOME/Applications/GitTerm GPUI.app"
+  "$app/Contents/MacOS/gitterm-v6-agent" update --package "$app" --restart-agent
+  ```
+
+  To apply the first transition once work has ended, omit `--restart-agent`.
 - **Agent unavailable.** Settings shows **Start agent** for a stopped
   installation. A crash loop shows the last exit code and offers the agent
   log and rollback command. A token mismatch offers the repair command.
@@ -246,6 +255,10 @@ pair that supports the active stores:
 ```sh
 scripts/install-gpui.sh --rollback-agent
 ```
+
+After the first transition reaches `done`, recovery to a pre-Stage 8 agent
+requires an offline restore from a matching pre-transition backup of the
+agent, its LaunchAgent plist, and the saved data.
 
 To restore the desktop bundle, run:
 

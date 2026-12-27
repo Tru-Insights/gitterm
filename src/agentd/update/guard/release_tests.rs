@@ -13,7 +13,11 @@ use gitterm_core::remote::{
 };
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
+const LAUNCHD_THROTTLE: Duration = Duration::from_secs(10);
 const TOKEN: &str = "isolated-stage8-release-token";
+
+#[path = "../../../../tests/support/stage8_successful_rehearsal.rs"]
+mod successful;
 
 struct Rehearsal {
     scratch: Scratch,
@@ -35,29 +39,31 @@ fn run(command: &mut Command) {
 }
 
 async fn wait_for_agent(paths: &Paths) -> HandshakeResponse {
+    connect_agent(paths).await.0
+}
+
+async fn connect_agent(paths: &Paths) -> (HandshakeResponse, tonic::transport::Channel) {
+    let mut failure = String::new();
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Ok(agent) = LocalAgent::read(&paths.root) {
-                if let Ok(Ok((channel, _))) = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    local_owner::channel_with_connection(&agent, None),
-                )
-                .await
-                {
-                    let mut request = tonic::Request::new(HandshakeRequest {
-                        protocol_version: crate::agentd::server::PROTOCOL_VERSION,
-                        ..Default::default()
-                    });
-                    local_desktop_headers(&mut request, std::process::id());
-                    if let Ok(Ok(response)) = tokio::time::timeout(
-                        Duration::from_secs(1),
-                        GitTermAgentClient::new(channel).handshake(request),
-                    )
-                    .await
-                    {
-                        break response.into_inner();
-                    }
-                }
+            let attempt = async {
+                let agent = LocalAgent::read(&paths.root)?;
+                let (channel, _) = local_owner::channel_with_connection(&agent, None).await?;
+                let mut request = tonic::Request::new(HandshakeRequest {
+                    client_name: "Stage 8 release rehearsal".into(),
+                    client_version: crate::agentd::config::AGENT_VERSION.into(),
+                    protocol_version: crate::agentd::server::PROTOCOL_VERSION,
+                });
+                local_desktop_headers(&mut request, std::process::id());
+                let response = GitTermAgentClient::new(channel.clone())
+                    .handshake(request)
+                    .await?;
+                Ok::<_, anyhow::Error>((response.into_inner(), channel))
+            };
+            match tokio::time::timeout(Duration::from_secs(2), attempt).await {
+                Ok(Ok(connected)) => break connected,
+                Ok(Err(error)) => failure = format!("{error:#}"),
+                Err(error) => failure = error.to_string(),
             }
             tokio::time::sleep(Duration::from_millis(70)).await;
         }
@@ -65,10 +71,94 @@ async fn wait_for_agent(paths: &Paths) -> HandshakeResponse {
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "scratch agent did not answer: {}",
-            fs::read_to_string(paths.plist.with_extension("stderr")).unwrap_or_default()
+            "scratch agent did not answer: {failure}\n{}\n{}",
+            fs::read_to_string(paths.plist.with_extension("stderr")).unwrap_or_default(),
+            fs::read_to_string(paths.root.join("agent.stderr.log")).unwrap_or_default()
         )
     })
+}
+
+fn private_agent_root(paths: &Paths) {
+    for dir in [
+        &paths.root,
+        paths.binary.parent().unwrap(),
+        paths.plist.parent().unwrap(),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(paths.token(), TOKEN).unwrap();
+    fs::set_permissions(paths.token(), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn agent_config(paths: &Paths, package: &Path) {
+    let [agent, tasks, browser] =
+        std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    fs::write(
+        paths.root.join("config.json"),
+        serde_json::json!({
+            "bind_addr": agent.local_addr().unwrap().to_string(),
+            "package_path": package,
+            "task_mcp_bind_addr": tasks.local_addr().unwrap().to_string(),
+            "browser_mcp_bind_addr": browser.local_addr().unwrap().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn isolation_library(home: &Path, options: &[String]) -> PathBuf {
+    let output = home.join("isolated-keychain.dylib");
+    run(Command::new("/usr/bin/cc")
+        .args([
+            "-Wno-deprecated-declarations",
+            "-dynamiclib",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ])
+        .args(options)
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("gpui/crates/shell/tests/fixtures/stage4_agent_isolation.c"),
+        )
+        .arg("-o")
+        .arg(&output)
+        .env("TMPDIR", home));
+    output
+}
+
+fn make_bundle(package: &Path) {
+    let binary = package_binary(package);
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::copy("/usr/bin/true", binary.with_file_name("fixture-app")).unwrap();
+    fs::write(
+        package.join("Contents/Info.plist"),
+        r#"<?xml version="1.0"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.cree8.gitterm.gpui</string>
+<key>CFBundleExecutable</key><string>fixture-app</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+}
+
+fn sign_bundle(package: &Path) {
+    run(Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(package));
+}
+
+fn scratch_pid(scratch: &Scratch) -> i32 {
+    scratch
+        .supervisor
+        .job(&scratch.paths.label)
+        .unwrap()
+        .unwrap()
+        .pid
+        .unwrap()
 }
 
 impl Rehearsal {
@@ -77,50 +167,12 @@ impl Rehearsal {
         let root = home.path().canonicalize().unwrap();
         let label = format!("{prefix}{}", uuid::Uuid::new_v4().simple());
         let paths = Paths::under(root.clone(), &label);
-        for dir in [
-            &paths.root,
-            paths.binary.parent().unwrap(),
-            paths.plist.parent().unwrap(),
-        ] {
-            fs::create_dir_all(dir).unwrap();
-        }
-        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(paths.token(), TOKEN).unwrap();
-        fs::set_permissions(paths.token(), fs::Permissions::from_mode(0o600)).unwrap();
+        private_agent_root(&paths);
         let desktop = root.join("desktop");
         fs::create_dir(&desktop).unwrap();
         let package = root.join("Fixture.app");
-        let binding = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = binding.local_addr().unwrap();
-        drop(binding);
-        fs::write(
-            paths.root.join("config.json"),
-            serde_json::json!({
-                "bind_addr": addr.to_string(),
-                "package_path": package,
-                "task_mcp_bind_addr": "127.0.0.1:0",
-                "browser_mcp_bind_addr": "127.0.0.1:0",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let interposer = root.join("isolated-keychain.dylib");
-        run(Command::new("/usr/bin/cc")
-            .args([
-                "-Wno-deprecated-declarations",
-                "-dynamiclib",
-                "-framework",
-                "CoreFoundation",
-                "-framework",
-                "Security",
-            ])
-            .arg(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("gpui/crates/shell/tests/fixtures/stage4_agent_isolation.c"),
-            )
-            .arg("-o")
-            .arg(&interposer)
-            .env("TMPDIR", &root));
+        agent_config(&paths, &package);
+        let interposer = isolation_library(&root, &[]);
         let env = [
             ("HOME", root.display().to_string()),
             ("TMPDIR", root.display().to_string()),
@@ -169,18 +221,7 @@ impl Rehearsal {
             plist::Value::Dictionary([("SuccessfulExit", false)].into_iter().collect()),
         );
         let binary = package_binary(&package);
-        fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        fs::copy("/usr/bin/true", binary.with_file_name("fixture-app")).unwrap();
-        fs::write(
-            package.join("Contents/Info.plist"),
-            r#"<?xml version="1.0"?>
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>com.cree8.gitterm.gpui</string>
-<key>CFBundleExecutable</key><string>fixture-app</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-</dict></plist>"#,
-        )
-        .unwrap();
+        make_bundle(&package);
         let started = root.join("candidate-started");
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/agentd/update/guard/release_candidate.c");
@@ -201,9 +242,7 @@ impl Rehearsal {
             .arg("-o")
             .arg(&binary)
             .env("TMPDIR", &root));
-        run(Command::new("/usr/bin/codesign")
-            .args(["--force", "--deep", "--sign", "-"])
-            .arg(&package));
+        sign_bundle(&package);
 
         let old_hash = hash_file(&paths.binary).unwrap();
         let old_plist = hash_file(&paths.plist).unwrap();
@@ -233,13 +272,7 @@ impl Rehearsal {
     }
 
     fn pid(&self) -> i32 {
-        self.scratch
-            .supervisor
-            .job(&self.paths().label)
-            .unwrap()
-            .unwrap()
-            .pid
-            .unwrap()
+        scratch_pid(&self.scratch)
     }
 
     async fn stage(&self, kind: UpdateKind, id: &str) -> Result<Receipt> {
@@ -389,69 +422,8 @@ async fn release_rehearsal_with_real_binaries() {
             retry.downcast_ref::<PackageFailedBefore>().is_some(),
             "{retry:#}"
         );
+        tokio::time::sleep(LAUNCHD_THROTTLE + Duration::from_secs(1)).await;
         assert_eq!(fs::read(&fixture.started).unwrap(), attempts);
         assert_eq!(fixture.pid(), relaunched_pid);
     }
-}
-
-#[tokio::test]
-#[ignore = "uses a scratch launchd label and a signed candidate"]
-async fn waiting_update_activates_after_work_ends_without_a_desktop() {
-    use crate::agentd::{lifecycle::Activity, update::driver::UpdateDriver};
-    use tokio_util::sync::CancellationToken;
-
-    let (prefix, old, current) = scratch_inputs();
-    let fixture = Rehearsal::new(&prefix, &old, &current, false, true).await;
-    let old_pid = fixture.pid();
-    let activity = Activity::default();
-    let work = activity.admit_task_work().unwrap();
-    let terminal = activity.pty_started(false);
-    let updater = UpdateDriver::scratch(fixture.paths().clone());
-    let mut pending = updater
-        .request("closed-desktop", UpdatePolicy::WhenIdle, false)
-        .await
-        .unwrap();
-    assert_eq!(pending.state, UpdateState::UpdatePending);
-    pending.deadline_secs = 3;
-    UpdateLock::try_acquire(&fixture.paths().root)
-        .unwrap()
-        .unwrap()
-        .write(&pending)
-        .unwrap();
-
-    let (drain, mut ready) = tokio::sync::mpsc::channel(1);
-    let worker = tokio::spawn(updater.drive(activity, drain, CancellationToken::new()));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), ready.recv())
-            .await
-            .is_err()
-    );
-    drop(work);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), ready.recv())
-            .await
-            .is_err()
-    );
-    assert_eq!(fixture.pid(), old_pid);
-    assert!(!fixture.started.exists());
-    drop(terminal);
-
-    let drain = tokio::time::timeout(Duration::from_secs(15), ready.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    worker.await.unwrap().unwrap();
-    drain
-        .shutdown(async { Ok(()) })
-        .await
-        .unwrap()
-        .activate(std::future::pending())
-        .await
-        .unwrap();
-    assert!(fixture.started.is_file());
-    let settled = Receipt::read(&fixture.paths().root).unwrap().unwrap();
-    assert!(settled.finalized);
-    assert_eq!(settled.state, UpdateState::RolledBack);
-    assert_eq!(settled.last_error.unwrap().code, "candidate_startup");
-    fixture.restored(old_pid).await;
 }

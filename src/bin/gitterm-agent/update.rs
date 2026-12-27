@@ -46,7 +46,7 @@ impl std::fmt::Display for UpdateNeedsRestart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} Rerun the installer with --restart-agent to end that work and apply the update.",
+            "{} Use the installed bundle's agent update command with --restart-agent to end that work and apply the update.",
             self.0
         )
     }

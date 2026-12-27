@@ -136,6 +136,12 @@ impl HealthHub {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_preview_package(mut self, package: std::path::PathBuf) -> Self {
+        self.preview = self.preview.with_fixture_package(package);
+        self
+    }
+
     pub(crate) fn mount(mode: Mode, cx: &mut App) {
         if cx.try_global::<Self>().is_none() {
             return;

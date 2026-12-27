@@ -529,6 +529,7 @@ fn damaged_backup_is_rejected() {
 const SCRATCH_ROOT: &str = "GITTERM_SLICE4_SCRATCH_HOME";
 const SCRATCH_LABEL: &str = "GITTERM_SLICE4_SCRATCH_LABEL";
 const SCRATCH_ARM_POINT: &str = "GITTERM_SLICE4_SCRATCH_ARM_POINT";
+const REHEARSAL_DEFAULT_PATHS: &str = "GITTERM_STAGE8_REHEARSAL_DEFAULT_PATHS";
 
 #[path = "release_tests.rs"]
 mod release;
@@ -551,7 +552,10 @@ fn launchd_scratch_child() {
                 .unwrap()
                 .starts_with("/private/var/folders")
     );
-    let paths = Paths::under(root.into(), &label);
+    let mut paths = Paths::under(root.into(), &label);
+    if std::env::var_os(REHEARSAL_DEFAULT_PATHS).is_some() {
+        paths.plist = rehearsal_service_plist(&paths);
+    }
     if let Ok(point) = std::env::var(SCRATCH_ARM_POINT) {
         let supervisor = Launchd::current();
         let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
@@ -606,6 +610,13 @@ fn launchd_scratch_child() {
         paths: paths.clone(),
     };
     supervise(&paths, &supervisor).unwrap();
+}
+
+fn rehearsal_service_plist(paths: &Paths) -> std::path::PathBuf {
+    use crate::agentd::config::AGENT_SERVICE_LABEL;
+    paths
+        .plist
+        .with_file_name(format!("{AGENT_SERVICE_LABEL}.plist"))
 }
 
 struct CrashAfterBootout {

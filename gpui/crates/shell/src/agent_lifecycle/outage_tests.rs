@@ -39,19 +39,26 @@ impl ScratchJob {
     }
 
     fn bootstrap(&mut self, crash: bool) {
-        assert!(!self.loaded);
+        self.load(&self.job_plist(crash));
+    }
+
+    fn job_plist(&self, running: bool) -> plist::Dictionary {
         let binary = self.home.join(".local/bin/gitterm-v6-agent");
-        let value = plist::Dictionary::from_iter([
+        plist::Dictionary::from_iter([
             ("Label", self.label.clone().into()),
             (
                 "ProgramArguments",
                 plist::Value::Array(vec![binary.to_str().unwrap().into(), "serve".into()]),
             ),
-            ("RunAtLoad", crash.into()),
-            ("KeepAlive", crash.into()),
+            ("RunAtLoad", running.into()),
+            ("KeepAlive", running.into()),
             ("ThrottleInterval", 1.into()),
-        ]);
-        plist::to_file_xml(&self.plist, &value).unwrap();
+        ])
+    }
+
+    fn load(&mut self, value: &plist::Dictionary) {
+        assert!(!self.loaded);
+        plist::to_file_xml(&self.plist, value).unwrap();
         let output = Process::new("/bin/launchctl")
             .arg("bootstrap")
             .arg(&self.domain)
@@ -60,6 +67,63 @@ impl ScratchJob {
             .unwrap();
         assert!(output.status.success(), "bootstrap scratch job: {output:?}");
         self.loaded = true;
+    }
+
+    fn start_legacy(&mut self, state: &Path, legacy: &Path) {
+        let binary = self.home.join(".local/bin/gitterm-v6-agent");
+        fs::copy(legacy, &binary).unwrap();
+        let desktop = self.home.join("desktop");
+        fs::create_dir(&desktop).unwrap();
+        fs::write(state.join("token"), TOKEN).unwrap();
+        fs::set_permissions(state.join("token"), fs::Permissions::from_mode(0o600)).unwrap();
+        let binding = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        fs::write(
+            state.join("config.json"),
+            serde_json::json!({
+                "bind_addr": binding.local_addr().unwrap().to_string(),
+                "task_mcp_bind_addr": "127.0.0.1:0",
+                "browser_mcp_bind_addr": "127.0.0.1:0",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        drop(binding);
+        let keychain = self.home.join("isolated-keychain.dylib");
+        crate::stage4_trace_tests::build_library(
+            &self.home,
+            &keychain,
+            "stage4_agent_isolation.c",
+            &[
+                "-Wno-deprecated-declarations",
+                "-framework",
+                "CoreFoundation",
+                "-framework",
+                "Security",
+            ],
+        );
+        let variables = [
+            ("HOME", self.home.as_path()),
+            ("TMPDIR", self.home.as_path()),
+            ("GITTERM_V6_CONFIG_DIR", desktop.as_path()),
+            ("GITTERM_V6_AGENT_CONFIG_DIR", state),
+            ("GITTERM_GPUI_CONFIG_DIR", &self.home.join("presentation")),
+            (
+                "GITTERM_STAGE4_FIXTURE_KEYCHAIN",
+                &self.home.join("agent.keychain-db"),
+            ),
+            ("DYLD_INSERT_LIBRARIES", keychain.as_path()),
+        ];
+        let mut plist = self.job_plist(true);
+        plist.insert(
+            "EnvironmentVariables".into(),
+            plist::Value::Dictionary(
+                variables
+                    .into_iter()
+                    .map(|(key, path)| (key, path.to_str().unwrap()))
+                    .collect(),
+            ),
+        );
+        self.load(&plist);
     }
 
     fn bootout(&mut self) {
@@ -86,6 +150,20 @@ impl Drop for ScratchJob {
 #[tokio::test]
 #[ignore = "uses macOS launchd with an isolated scratch label"]
 async fn unavailable_installation_states_recover_without_a_click() {
+    let legacy_binary = PathBuf::from(
+        std::env::var_os("GITTERM_STAGE8_LEGACY_AGENT")
+            .expect("provide the release legacy fixture"),
+    );
+    assert!(legacy_binary.is_absolute() && legacy_binary.is_file());
+    let version = Process::new(&legacy_binary)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    let old_detail = format!(
+        "Agent version {}",
+        String::from_utf8(version.stdout).unwrap().trim()
+    );
     let root = tempfile::tempdir().unwrap();
     let mut job = ScratchJob::new(root.path().join("home"));
     let installation = os_activation::Installation::scratch(job.home.clone(), &job.label);
@@ -184,9 +262,7 @@ async fn unavailable_installation_states_recover_without_a_click() {
         version: "6.0.0+0.legacy",
         lifecycle: false,
     };
-    let bad =
-        Fixture::start_with_credential(&state, legacy.clone(), None, "incorrect-fixture-token")
-            .await;
+    let bad = Fixture::start_with_credential(&state, legacy, None, "incorrect-fixture-token").await;
     restarted.stop().await;
     row(&mut rows, |row| {
         row.message == "This Mac's agent token doesn't match. Run the installer to repair it."
@@ -201,18 +277,18 @@ async fn unavailable_installation_states_recover_without_a_click() {
     let restarted = ready().await;
     row(&mut rows, check_ready).await;
 
-    let old = Fixture::start(&state, legacy, None).await;
     restarted.stop().await;
+    job.start_legacy(&state, &legacy_binary);
     row(&mut rows, |row| {
-        row.detail.as_deref() == Some("Agent version 6.0.0+0.legacy")
+        row.detail.as_deref() == Some(old_detail.as_str())
             && row.actions.iter().map(Action::label).eq([
                 "Copy install command",
                 "Copy command that ends open terminals",
             ])
     })
     .await;
+    job.bootout();
     let restarted = ready().await;
-    old.stop().await;
     row(&mut rows, check_ready).await;
     observer.abort();
     let _ = observer.await;

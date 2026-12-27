@@ -55,12 +55,15 @@ pub(super) fn exercise_without_agent(roots: &Roots, scenario: &str) {
             })
             .unwrap()
     });
-    assert!(!cx.read(|cx| {
-        cx.global::<crate::task_host::GpuiTaskHost>()
-            .0
-            .read(cx)
-            .preview_attempt_pending()
-    }));
+    wait_for("Preview task route probe to finish without a child", || {
+        cx.run_until_parked();
+        !cx.read(|cx| {
+            cx.global::<crate::task_host::GpuiTaskHost>()
+                .0
+                .read(cx)
+                .preview_attempt_pending()
+        })
+    });
     if scenario == OPEN_TASKS {
         phase("explicit Preview Tasks");
         cx.update(|cx| shell.update(cx, |shell, cx| shell.show_task_rail(cx)));
