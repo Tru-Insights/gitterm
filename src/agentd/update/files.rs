@@ -62,7 +62,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
     hash_reader(&mut file).with_context(|| format!("hash {}", path.display()))
 }
 
-fn hash_reader(reader: &mut impl Read) -> Result<String> {
+pub(in crate::agentd) fn hash_reader(reader: &mut impl Read) -> Result<String> {
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0; 64 * 1024];
     loop {
@@ -119,7 +119,8 @@ pub fn write_synced_from(
     result.with_context(|| format!("publish {}", path.display()))
 }
 
-fn fully_sync(file: &File) -> io::Result<()> {
+/// Flush through the drive's own cache, which `sync_all` does not on macOS.
+pub(in crate::agentd) fn fully_sync(file: &File) -> io::Result<()> {
     // SAFETY: F_FULLFSYNC takes only the open descriptor, borrowed for the call.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
         return Err(io::Error::last_os_error());

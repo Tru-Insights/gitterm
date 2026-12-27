@@ -358,6 +358,7 @@ pub(in crate::agentd) fn blocked(activity: &AgentActivity) -> Vec<&'static str> 
         ("delegations_open", activity.delegations_open),
         ("terminals", activity.terminals),
         ("preview_agents", activity.preview_agents),
+        ("dictation", activity.dictations),
     ]
     .into_iter()
     .filter_map(|(name, count)| (count > 0).then_some(name))

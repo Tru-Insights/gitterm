@@ -561,6 +561,7 @@ async fn verify_health(
                 .count() as u64,
             terminals: terminals.iter().filter(|session| session.running).count() as u64,
             preview_agents: 0,
+            dictations: 0,
         }
     );
 }

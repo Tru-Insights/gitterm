@@ -83,6 +83,19 @@ impl Activity {
             .then(|| PreviewActivity(self.clone()))
     }
 
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    pub(super) fn admit_dictation(&self) -> Option<DictationActivity> {
+        self.sessions
+            .send_if_modified(|activity| {
+                if self.task_work.borrow().draining {
+                    return false;
+                }
+                activity.dictations += 1;
+                true
+            })
+            .then(|| DictationActivity(self.clone()))
+    }
+
     pub(super) fn runs_changed(&self, count: usize) {
         self.set_count(count, |activity| &mut activity.runs);
     }
@@ -193,6 +206,18 @@ impl Drop for PreviewActivity {
         self.0
             .sessions
             .send_modify(|activity| activity.preview_agents -= 1);
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "stt"))]
+pub(super) struct DictationActivity(Activity);
+
+#[cfg(all(target_os = "macos", feature = "stt"))]
+impl Drop for DictationActivity {
+    fn drop(&mut self) {
+        self.0
+            .sessions
+            .send_modify(|activity| activity.dictations -= 1);
     }
 }
 

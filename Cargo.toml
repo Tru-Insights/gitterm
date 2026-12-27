@@ -35,7 +35,7 @@ toml = "0.8"
 shell-words = "=1.1.1"
 # Parse existing LaunchAgent XML/binary plists during install; already in the tree.
 plist = "1.8"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 warp = "0.3"
 # The relay passes tonic HTTP bodies through under HTTP/2 flow control.
 http-body = "1"

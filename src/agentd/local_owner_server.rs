@@ -290,6 +290,13 @@ pub async fn serve(
     let preview = service.preview_supervisor.clone().map(|preview| {
         super::protocol::v6::preview_server::PreviewServer::with_interceptor(preview, owner_only)
     });
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    let dictation = service.dictation.clone().map(|dictation| {
+        use super::protocol::v6::dictation_server::DictationServer;
+        let server = DictationServer::new(super::dictation::Rpc(Some(dictation)))
+            .max_decoding_message_size(super::dictation::MESSAGE_LIMIT);
+        tonic::service::interceptor::InterceptedService::new(server, owner_only)
+    });
     let agent = GitTermAgentServer::with_interceptor(service, owner_only);
     #[cfg(target_os = "macos")]
     let agent = super::stage4::relay::Relayed::new(agent, stage4.clone());
@@ -307,6 +314,8 @@ pub async fn serve(
         .add_optional_service(artifacts)
         .add_optional_service(logs)
         .add_optional_service(preview);
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    let router = router.add_optional_service(dictation);
     // Stage 4 services: owner-only, like everything on this listener.
     #[cfg(target_os = "macos")]
     let router = {

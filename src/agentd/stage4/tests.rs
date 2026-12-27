@@ -67,6 +67,7 @@ fn stage4_proto_additive() {
                 (9, "provider_checkout_id"),
             ],
             "ReadFileChunk" => &[(4, "signature"), (5, "unchanged")],
+            "AgentActivity" => &[(8, "dictations")],
             "PreviewClaude" => &[(4, "search_path")],
             "Session" => &[(10, "git_root")],
             "StartSessionRequest" => &[
@@ -137,6 +138,7 @@ fn stage4_proto_additive() {
             "Attention",
             "Connections",
             "DevicePresentation",
+            "Dictation",
             "Find",
             "HostSettings",
             "Hosts",

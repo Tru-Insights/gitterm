@@ -685,6 +685,18 @@ async fn agent(os: &Arc<MemoryBinding>) -> Agent {
 }
 
 async fn agent_fixture(os: &Arc<MemoryBinding>, health: bool) -> Agent {
+    agent_fixture_with_dictation(os, health, false).await
+}
+
+async fn agent_fixture_with_dictation(
+    os: &Arc<MemoryBinding>,
+    health: bool,
+    #[cfg_attr(
+        not(all(target_os = "macos", feature = "stt")),
+        allow(unused_variables)
+    )]
+    dictation: bool,
+) -> Agent {
     let records = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -709,6 +721,18 @@ async fn agent_fixture(os: &Arc<MemoryBinding>, health: bool) -> Agent {
         .with_local_host(records.path(), TOKEN.into())
         .unwrap()
         .with_desktop_identity(identity.clone());
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    let service = if dictation {
+        let mut service = service;
+        service.dictation = Some(crate::agentd::dictation::Service::new(
+            records.path().into(),
+            service.health_activity().clone(),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        service
+    } else {
+        service
+    };
     let listener = crate::agentd::local_owner_server::bind(records.path())
         .await
         .unwrap();
@@ -1194,6 +1218,103 @@ async fn local_owner_listener_refuses_a_wrong_token_and_plain_grpc() {
         .handshake(handshake_request())
         .await
         .is_ok());
+}
+
+#[cfg(all(target_os = "macos", feature = "stt"))]
+#[tokio::test]
+async fn dictation_admits_only_local_owner() {
+    use crate::agentd::protocol::v6::{
+        dictation_client::DictationClient, DictationState, DictationStatusRequest,
+    };
+    use gitterm_core::remote::phone::phones::{PhoneRegistry, PhoneScope};
+
+    let os = Arc::new(MemoryBinding::default());
+    let agent = agent_fixture_with_dictation(&os, true, true).await;
+    let owner = owner_channel(&agent).await;
+    let shared = tonic::transport::Endpoint::from_shared(format!("http://{}", agent.legacy))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let phones = PhoneRegistry::load(agent.records()).unwrap();
+    let pairing = phones
+        .create_pairing("synthetic phone", PhoneScope::Act)
+        .unwrap();
+    let paired = phones.redeem(&pairing.code).unwrap();
+    assert!(phones.authenticate(&paired.token).is_some());
+
+    let mut client = DictationClient::new(owner.clone());
+    let request = || {
+        let mut request = Request::new(DictationStatusRequest {});
+        request
+            .metadata_mut()
+            .insert("gitterm-dictation", "v1".parse().unwrap());
+        request
+    };
+    let status = client.status(request()).await.unwrap().into_inner();
+    assert_eq!(status.state(), DictationState::Preparing);
+    let mut watch = client.watch_status(request()).await.unwrap().into_inner();
+    assert_eq!(watch.message().await.unwrap(), Some(status));
+    assert_eq!(
+        client
+            .status(DictationStatusRequest {})
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition,
+    );
+
+    let handshake = GitTermAgentClient::new(owner.clone())
+        .handshake(handshake_request())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(handshake
+        .capabilities
+        .iter()
+        .any(|cap| cap == "dictation_v1"));
+    let handshake = GitTermAgentClient::new(shared.clone())
+        .handshake(with_bearer(handshake_request(), "shared-bearer"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!handshake
+        .capabilities
+        .iter()
+        .any(|cap| cap == "dictation_v1"));
+
+    for (channel, token, relay) in [
+        (shared.clone(), "shared-bearer", false),
+        (shared.clone(), "shared-bearer", true),
+        (shared.clone(), paired.token.as_str(), false),
+        (shared, "wrong-token", false),
+        (owner, "shared-bearer", true),
+    ] {
+        let mut request = with_bearer(DictationStatusRequest {}, token);
+        request
+            .metadata_mut()
+            .insert("gitterm-dictation", "v1".parse().unwrap());
+        if relay {
+            request.metadata_mut().insert(
+                gitterm_core::remote::metadata::CONNECTION,
+                "remote-fixture".parse().unwrap(),
+            );
+        }
+        assert_eq!(
+            DictationClient::new(channel)
+                .status(request)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    assert!(
+        local_owner::channel(agent.local_owner, "wrong-owner-token".into(), None)
+            .await
+            .is_err()
+    );
 }
 
 /// The desktop holds no bearer for this Mac's agent, so a call that dials the

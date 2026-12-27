@@ -122,6 +122,8 @@ pub struct GitTermAgentService {
     artifacts: Option<Arc<artifacts::State>>,
     #[cfg(target_os = "macos")]
     terminal_logs: Option<Arc<super::terminal_logs::State>>,
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    pub(super) dictation: Option<Arc<super::dictation::Service>>,
     sessions: Arc<SessionManager>,
     claude_chats: Arc<ClaudeChatRegistry>,
     phone: Option<PhoneAccess>,
@@ -322,6 +324,8 @@ impl GitTermAgentService {
             artifacts: None,
             #[cfg(target_os = "macos")]
             terminal_logs: None,
+            #[cfg(all(target_os = "macos", feature = "stt"))]
+            dictation: None,
             sessions: Arc::new(SessionManager::default()),
             claude_chats: ClaudeChatRegistry::new(limits),
             phone: None,
@@ -1746,6 +1750,8 @@ impl GitTermAgent for GitTermAgentService {
             .and_then(|pid| pid.to_str().ok())
             .and_then(|pid| pid.parse().ok());
         let local_owner = self.is_local(&request);
+        #[cfg(all(target_os = "macos", feature = "stt"))]
+        let dictation_owner = super::dictation::is_owner(&request);
         let folder_owner = self.is_content_owner(&request);
         // Desktop identity is advertised only where the proof ran.
         let proven = super::local_owner_server::owner_proof(&request).is_some();
@@ -1785,6 +1791,10 @@ impl GitTermAgent for GitTermAgentService {
         };
 
         let mut capabilities = self.health_capabilities();
+        #[cfg(all(target_os = "macos", feature = "stt"))]
+        if self.dictation.is_some() && dictation_owner {
+            capabilities.push(super::dictation::CAPABILITY.into());
+        }
         if self.health_root.is_some() {
             capabilities.push(gitterm_core::remote::launch::TERMINAL_PREPARATION_CAPABILITY.into());
         }
@@ -4735,6 +4745,8 @@ pub async fn serve_at(
     // by the legacy Handshake, and v6 keeps serving. Once stage 4 activation
     // needs this listener, these failures become fatal.
     super::local_owner_server::remove_address(&config.store_dir);
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    let mut dictation_task = None;
     let local_owner = match super::device_identity::platform_binding() {
         Some(binding) => match super::local_owner_server::bind(&config.store_dir).await {
             Ok(bound) => {
@@ -4743,6 +4755,20 @@ pub async fn serve_at(
                 service = service.with_desktop_identity(identity.clone());
                 #[cfg(target_os = "macos")]
                 if let (Some(host), Some(catalog)) = (&stage4_host, &service.catalog) {
+                    #[cfg(feature = "stt")]
+                    {
+                        let dictation = super::dictation::Service::new(
+                            config.store_dir.clone(),
+                            service.health_activity().clone(),
+                            stopping.clone(),
+                        );
+                        dictation_task = Some(tokio::spawn(
+                            dictation
+                                .clone()
+                                .run(host.subscribe_to_host_settings(), catalog.writer()),
+                        ));
+                        service.dictation = Some(dictation);
+                    }
                     let status = service.task_status.clone();
                     service.stage4 = start_stage4_services(
                         host.clone(),
@@ -4826,6 +4852,10 @@ pub async fn serve_at(
         stopping.cancel();
         #[cfg(target_os = "macos")]
         preview.shutdown().await;
+        #[cfg(all(target_os = "macos", feature = "stt"))]
+        if let Some(task) = dictation_task {
+            task.abort();
+        }
         #[cfg(target_os = "macos")]
         let logs_stopped = match terminal_logs {
             Some(logs) => logs.await,
@@ -5102,6 +5132,13 @@ fn bearer_router(
     let router = server
         .add_service(authenticated_service)
         .add_optional_service(health);
+    #[cfg(all(target_os = "macos", feature = "stt"))]
+    let router = router.add_service(
+        super::protocol::v6::dictation_server::DictationServer::with_interceptor(
+            super::dictation::Rpc(None),
+            super::dictation::reject_shared,
+        ),
+    );
     #[cfg(target_os = "macos")]
     let router = router
         .add_optional_service(artifacts)
@@ -6359,6 +6396,8 @@ pub(super) mod tests {
             artifacts: None,
             #[cfg(target_os = "macos")]
             terminal_logs: None,
+            #[cfg(all(target_os = "macos", feature = "stt"))]
+            dictation: None,
             sessions: Arc::new(SessionManager::default()),
             claude_chats: registry,
             phone: None,
