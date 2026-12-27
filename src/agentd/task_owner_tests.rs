@@ -243,13 +243,25 @@ async fn takes_lock_archives_source_advertises_snapshot_and_shutdown_releases() 
             .code(),
         tonic::Code::PermissionDenied
     );
+    let local = &service.local.as_ref().unwrap().0;
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let browser_link = local.register_link(hello(), send, true).unwrap();
+    local.snapshot();
+    let link_generation = loop {
+        if let Some(task_host_event::Message::ReplayDone(replayed)) =
+            events.recv().await.unwrap().unwrap().message
+        {
+            break replayed.link_generation;
+        }
+    };
+    local.ready().unwrap();
     let browser_request = || BrowserUiRequest {
         request_json: serde_json::to_string(
             &gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
-                mode: Default::default(),
+                mode: gitterm_browser::browser_mcp::BrowserSnapshotMode::Display,
                 labels: Default::default(),
                 callers: vec![],
-                link_generation: String::new(),
+                link_generation: link_generation.clone(),
             },
         )
         .unwrap(),
@@ -274,6 +286,20 @@ async fn takes_lock_archives_source_advertises_snapshot_and_shutdown_releases() 
         service.browser_ui(mcp_request).await.unwrap_err().code(),
         tonic::Code::PermissionDenied
     );
+    for mode in [None, Some(serde_json::json!("full"))] {
+        let mut browser = browser_request();
+        let mut json: serde_json::Value = serde_json::from_str(&browser.request_json).unwrap();
+        let fields = json["Snapshot"].as_object_mut().unwrap();
+        fields.remove("mode");
+        fields.insert("callers".into(), serde_json::json!(["planted"]));
+        if let Some(mode) = mode {
+            fields.insert("mode".into(), mode);
+        }
+        browser.request_json = json.to_string();
+        let refused = service.browser_ui(request(browser)).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert!(!local.browser_terminal_caller("planted"));
+    }
     let response = service
         .browser_ui(request(browser_request()))
         .await
@@ -285,6 +311,7 @@ async fn takes_lock_archives_source_advertises_snapshot_and_shutdown_releases() 
         response.status.unwrap().profile_dir,
         root.path().join("browser-profile")
     );
+    drop(browser_link);
     assert_eq!(owner.recordings_dir(), root.path().join("recordings"));
     let mut watch = service
         .watch_tasks(request(WatchTasksRequest::default()))

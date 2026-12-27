@@ -58,6 +58,7 @@ fn write_stamp(path: &Path) -> WriteStamp {
         _revision: revision,
     }
 }
+#[cfg(any(feature = "agent-host", test))]
 pub(crate) fn committed(path: &Path) {
     // Release the routing lock before the last strong reference could drop.
     let revision = WRITES

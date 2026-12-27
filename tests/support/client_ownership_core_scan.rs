@@ -30,6 +30,7 @@ struct Inventory {
 const OWNERS: &[&str] = &[
     "Stage 9 slice 3",
     "Stage 9 slice 5",
+    "R1",
     "T1",
     "T2",
     "T3",

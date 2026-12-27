@@ -52,6 +52,7 @@ jobs:
       run: cargo test --features excalidraw
 
     - name: GPUI release and bundle (macOS only)
+      id: gpui-bundle
       run: |
         tests/check-gpui-deps.sh
         scripts/check-gpui-deps.sh
@@ -61,6 +62,17 @@ jobs:
         scripts/cargo.sh clippy --manifest-path gpui/Cargo.toml --workspace --locked --all-targets -- -D warnings
         bash tests/gpui-bundle-scripts.sh
         scripts/bundle-gpui.sh
+
+    - name: Shipped client ownership (macOS only)
+      run: scripts/check-client-ownership.sh all "$PWD/gpui/target/GitTerm GPUI.app"
+
+    - name: Rootless client runtime audit (macOS only)
+      if: ${{ !cancelled() && steps.gpui-bundle.outcome == 'success' }}
+      run: |
+        bundle="$PWD/gpui/target/GitTerm GPUI.app"
+        rustup run stable rustc --edition 2024 examples/process_audit.rs -o "$RUNNER_TEMP/process_audit"
+        python3 -B tests/client_audit.py "$RUNNER_TEMP/process_audit"
+        scripts/audit-client-runtime.sh idle "$bundle" "$RUNNER_TEMP/process_audit"
 
     - name: GPUI terminal host boundary (macOS only)
       run: scripts/check-gpui-terminal-host.sh

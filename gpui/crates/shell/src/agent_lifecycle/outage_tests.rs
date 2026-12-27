@@ -183,6 +183,7 @@ async fn unavailable_installation_states_recover_without_a_click() {
                 calls: Arc::default(),
                 version: "6.0.0+1.fixture",
                 lifecycle: true,
+                preview_agent: true,
             },
             Some(Lifecycle {
                 requests,
@@ -261,6 +262,7 @@ async fn unavailable_installation_states_recover_without_a_click() {
         calls: Arc::default(),
         version: "6.0.0+0.legacy",
         lifecycle: false,
+        preview_agent: true,
     };
     let bad = Fixture::start_with_credential(&state, legacy, None, "incorrect-fixture-token").await;
     restarted.stop().await;

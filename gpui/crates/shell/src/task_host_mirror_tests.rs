@@ -245,6 +245,11 @@ fn tru150_s6_mirror_hello_tools_actions_watch_and_reseed(cx: &mut TestAppContext
     owner.read_with(cx, |owner, _| {
         assert!(!owner.has_browser_listener());
         assert!(owner.claude_mcp_servers("pane").is_empty());
+        assert!(owner.browser_host().is_none(), "an older Ready link cannot serve the browser");
+    });
+    peer.events.send(MirrorEvent::BrowserPushSupported).unwrap();
+    mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| owner.browser_host().is_some()));
+    owner.read_with(cx, |owner, _| {
         assert!(matches!(owner.browser_host(), Some(crate::browser::Host::Agent { link_generation, .. }) if link_generation == "first-link"));
     });
     peer.workers

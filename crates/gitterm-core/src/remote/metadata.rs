@@ -1,6 +1,8 @@
 //! Request metadata read by agent handlers, with its policy at the relay.
 pub const AUTHORIZATION: &str = "authorization";
 pub const DEVICE_METADATA: &str = "x-gitterm-device";
+pub const GPUI_INSTANCE: &str = "gitterm-gpui-instance";
+pub const GPUI_ROOT: &str = "gitterm-gpui-root";
 pub const LOCAL_DESKTOP_PID: &str = "gitterm-local-desktop-pid";
 pub const WORKSPACE_CAPABILITY: &str = "gitterm-workspace-catalog";
 pub const WORKSPACE_UID_SELECTOR: &str = "gitterm-workspace-uid";
@@ -35,6 +37,8 @@ pub const STRIP: &[&str] = &[
     AUTHORIZATION,
     DEVICE_METADATA,
     LOCAL_DESKTOP_PID,
+    GPUI_INSTANCE,
+    GPUI_ROOT,
     PHONE_CAPABILITIES,
     STAGE4_CAPABILITY,
     STORES_HEADER,

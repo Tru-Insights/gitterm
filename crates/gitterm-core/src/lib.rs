@@ -68,6 +68,7 @@ pub mod content;
 pub mod file_page;
 pub mod plans;
 
+#[cfg(any(feature = "agent-host", test))]
 pub mod atomic_file;
 pub mod file_read_cache;
 pub mod json_splice;

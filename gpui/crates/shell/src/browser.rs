@@ -29,7 +29,6 @@ pub(crate) enum Host {
     Agent {
         link: Arc<dyn crate::local_agent::LocalAgentLink>,
         runtime: tokio::runtime::Handle,
-        push: bool,
         generation: u64,
         link_generation: String,
     },
@@ -66,12 +65,6 @@ impl Host {
         };
         self.remote(request).await.map(|r| r.status)
     }
-    fn pushes_updates(&self) -> bool {
-        match self {
-            Self::Agent { push, .. } => *push,
-        }
-    }
-
     async fn snapshot(
         &self,
         mode: BrowserSnapshotMode,
@@ -428,20 +421,14 @@ impl Shell {
             self.browser.evidence_timer = None;
             return;
         }
-        // STAGE9-FLOOR: Older agents cannot report changes between shows.
-        let host = host(cx);
-        if host.as_ref().is_some_and(|host| !host.pushes_updates()) {
-            self.browser.dirty = true;
-        }
-        if !self.browser.dirty {
-            self.redraw_browser(cx);
-        }
         if self.browser.publication_error.is_some()
-            && let Some(host) = host
+            && let Some(host) = host(cx)
         {
             self.publish_browser_callers(host, cx);
         }
-        self.refresh_browser(cx);
+        if !self.refresh_browser(cx) {
+            self.redraw_browser(cx);
+        }
     }
 
     pub(crate) fn browser_link_changed(&mut self, cx: &mut Context<Self>) {
@@ -449,14 +436,6 @@ impl Shell {
         self.browser
             .source(host.as_ref().map_or(0, Host::generation));
         self.browser.available = host.is_some();
-        if crate::safe_mode::active(cx) {
-            self.redraw_browser(cx);
-            return;
-        }
-        if host.as_ref().is_some_and(|host| !host.pushes_updates()) {
-            self.sync_browser_callers(cx);
-            self.refresh_browser(cx);
-        }
         self.redraw_browser(cx);
     }
 
@@ -480,7 +459,7 @@ impl Shell {
         let Some(host) = host(cx).filter(|_| !crate::safe_mode::active(cx)) else {
             return;
         };
-        if host.pushes_updates() && self.browser.revision.is_none() {
+        if self.browser.revision.is_none() {
             return;
         }
         #[cfg(test)]
@@ -524,10 +503,8 @@ impl Shell {
     }
 
     fn publish_browser_callers(&mut self, host: Host, cx: &mut Context<Self>) {
-        let push = host.pushes_updates();
         if crate::safe_mode::active(cx)
             || self.browser.publishing
-            || (!push && self.browser.fetching)
             || self.browser.sent.as_ref() == Some(&self.browser.desired)
         {
             return;
@@ -536,20 +513,10 @@ impl Shell {
         let publication = self.browser.desired.clone();
         let attempted = publication.clone();
         let generation = host.generation();
-        let mode = if push {
-            BrowserSnapshotMode::Publish
-        } else {
-            // STAGE9-FLOOR: The legacy agent applies caller changes with its full snapshot.
-            BrowserSnapshotMode::Full
-        };
-        let display =
-            !push && self.browser.visible && self.browser.dirty && self.browser.action.is_none();
-        if display {
-            self.browser.dirty = false;
-        }
-        let job = host
-            .runtime()
-            .spawn(async move { host.snapshot(mode, publication).await });
+        let job = host.runtime().spawn(async move {
+            host.snapshot(BrowserSnapshotMode::Publish, publication)
+                .await
+        });
         cx.spawn(async move |shell, cx| {
             let result = job.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = shell.update(cx, |shell, cx| {
@@ -564,81 +531,61 @@ impl Shell {
                 if let Some(error) = &shell.browser.publication_error {
                     eprintln!("Sync browser callers: {error}");
                 }
-                if display && !shell.browser.visible {
-                    shell.browser.dirty = true;
-                }
                 if shell.browser.visible {
-                    if display && shell.browser.action.is_none() {
-                        shell.accept_browser_snapshot(result, cx);
-                    } else {
-                        shell.redraw_browser(cx);
-                    }
+                    shell.redraw_browser(cx);
                 }
                 if desired_changed {
                     shell.publish_browser_callers(host, cx);
                 }
-                shell.refresh_browser(cx);
             });
         })
         .detach();
     }
 
-    fn refresh_browser(&mut self, cx: &mut Context<Self>) {
+    fn refresh_browser(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.browser.visible
             || !self.browser.dirty
             || self.browser.fetching
             || self.browser.action.is_some()
+            || self.browser.revision.is_none()
             || crate::safe_mode::active(cx)
         {
-            return;
+            return false;
         }
-        let Some(host) = host(cx) else { return };
-        let (mode, publication) = if host.pushes_updates() {
-            if self.browser.revision.is_none() {
-                return;
-            }
-            (BrowserSnapshotMode::Display, Publication::default())
-        } else {
-            // STAGE9-FLOOR: A legacy display fetch must carry the current callers.
-            if self.browser.publishing {
-                return;
-            }
-            (BrowserSnapshotMode::Full, self.browser.desired.clone())
-        };
+        let Some(source) = host(cx) else { return false };
         self.browser.dirty = false;
         self.browser.fetching = true;
-        let generation = host.generation();
-        let legacy_publication = (mode == BrowserSnapshotMode::Full).then(|| publication.clone());
-        let job = host
-            .runtime()
-            .spawn(async move { host.snapshot(mode, publication).await });
+        let revision = self.browser.revision;
+        let generation = source.generation();
+        let job = source.runtime().spawn(async move {
+            source
+                .snapshot(BrowserSnapshotMode::Display, Publication::default())
+                .await
+        });
         cx.spawn(async move |shell, cx| {
             let result = job.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = shell.update(cx, |shell, cx| {
-                let Some(host) = self::host(cx).filter(|host| host.generation() == generation)
-                else {
+                if !host(cx).is_some_and(|host| host.generation() == generation) {
                     return;
-                };
-                shell.browser.fetching = false;
-                let desired_changed = legacy_publication
-                    .as_ref()
-                    .is_some_and(|publication| *publication != shell.browser.desired);
-                if let Some(publication) = legacy_publication {
-                    shell.browser.sent = result.is_ok().then_some(publication);
-                    shell.browser.publication_error = result.as_ref().err().cloned();
                 }
-                if !shell.browser.visible {
+                shell.browser.fetching = false;
+                let revision_arrived = shell.browser.revision != revision;
+                let failed = result
+                    .as_ref()
+                    .map_or(true, |response| response.status.is_none());
+                if failed || !shell.browser.visible {
                     shell.browser.dirty = true;
-                } else if shell.browser.action.is_none() {
+                }
+                if shell.browser.visible && shell.browser.action.is_none() {
                     shell.accept_browser_snapshot(result, cx);
                 }
-                if desired_changed {
-                    shell.publish_browser_callers(host, cx);
+                if !failed || revision_arrived {
+                    shell.refresh_browser(cx);
                 }
-                shell.refresh_browser(cx);
             });
         })
         .detach();
+        true
     }
 
     fn accept_browser_snapshot(
@@ -1037,13 +984,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((mode, publication.clone()));
+            if self
+                .fail_next_snapshot
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("fixture refused browser snapshot".into());
+            }
             if mode != BrowserSnapshotMode::Display {
-                if self
-                    .fail_next_snapshot
-                    .swap(false, std::sync::atomic::Ordering::SeqCst)
-                {
-                    return Err("fixture refused caller publication".into());
-                }
                 *self.applied.lock().unwrap() = publication;
             }
             Ok(BrowserUiResponse {
@@ -1082,7 +1029,6 @@ mod tests {
             generation,
             link: fixture.clone(),
             runtime: host_runtime.handle().clone(),
-            push: true,
             link_generation: format!("link-{generation}"),
         };
         cx.update(|cx| cx.set_global(FixtureHost(as_host(1))));
@@ -1387,31 +1333,55 @@ mod tests {
         assert_eq!(counts[1..], [0; 10]);
 
         reset();
-        let mut legacy = as_host(3);
-        let Host::Agent { push, .. } = &mut legacy;
-        *push = false;
+        cx.update(|_, cx| {
+            cx.remove_global::<FixtureHost>();
+        });
+        shell.update(cx, |shell, cx| shell.browser_link_changed(cx));
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        idle(cx);
+        let counts = sample("link lost while hidden");
+        assert_eq!([counts[0], counts[1], counts[5]], [0, 0, 1]);
+        shell.read_with(cx, |shell, _| {
+            let bar = shell.browser.bar(Colors::new(false));
+            assert_eq!(bar.hint, "Browser unavailable");
+            assert!(bar.action.is_none());
+        });
+
+        reset();
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        changed(1, cx);
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        idle(cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.browser_action(BrowserAction::Open, window, cx)
+            })
+        });
+        cx.executor().advance_clock(Duration::from_secs(60));
+        idle(cx);
+        let counts = sample("Ready without browser push");
+        assert_eq!([counts[0], counts[1], counts[2]], [0, 0, 0]);
+
+        cx.update(|_, cx| cx.set_global(FixtureHost(as_host(3))));
+        shell.update(cx, |shell, cx| shell.browser_link_changed(cx));
+        changed(1, cx);
+        idle(cx);
+        reset();
         fixture
             .fail_next_snapshot
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        cx.update(|_, cx| cx.set_global(FixtureHost(legacy)));
-        shell.update(cx, |shell, cx| shell.browser_link_changed(cx));
+        changed(2, cx);
         idle(cx);
-        assert_eq!(
-            fixture.requests.lock().unwrap()[0].0,
-            BrowserSnapshotMode::Full
-        );
-        assert!(shell.read_with(cx, |shell, _| shell.browser.publication_error.is_some()));
+        cx.executor().advance_clock(Duration::from_secs(60));
+        idle(cx);
+        assert_eq!(sample("failed display fetch")[..3], [1, 0, 0]);
+        assert!(shell.read_with(cx, |shell, _| shell.browser.error.is_some()));
 
-        reset();
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
         cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
         idle(cx);
-        assert!(shell.read_with(cx, |shell, _| shell.browser.publication_error.is_none()));
-        {
-            let requests = fixture.requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].0, BrowserSnapshotMode::Full);
-        }
-        sample("legacy show after failed Ready publication");
+        assert_eq!(sample("show retries failed display fetch")[0], 2);
+        assert!(shell.read_with(cx, |shell, _| shell.browser.error.is_none()));
     }
 
     #[gpui::test]
@@ -1430,7 +1400,6 @@ mod tests {
                 generation: 1,
                 link: agent,
                 runtime: runtime.handle().clone(),
-                push: true,
                 link_generation: "fixture".into(),
             }))
         });
@@ -1511,7 +1480,6 @@ mod tests {
         let old = Host::Agent {
             link: link.clone(),
             runtime: tokio::runtime::Handle::current(),
-            push: true,
             generation: 1,
             link_generation: "old-link".into(),
         };

@@ -29,6 +29,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn authenticate<T>(body: T, token: &str) -> Request<T> {
     let mut request = Request::new(body);
+    gitterm_core::remote::client::local_owner_headers(&mut request);
     request
         .metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());

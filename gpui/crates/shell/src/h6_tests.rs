@@ -230,7 +230,7 @@ fn fonts_adjust_live_terminals_and_persist_only_preview_regions(cx: &mut TestApp
             shell.owner.read(cx).writer().unwrap(),
         )
     });
-    writer.close().unwrap().blocking_recv().unwrap().unwrap();
+    writer.drain().unwrap();
     writer.persist_for_restart();
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let mut restored = LayoutStore::new(path);

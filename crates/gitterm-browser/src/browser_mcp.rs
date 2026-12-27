@@ -123,11 +123,9 @@ impl BrowserMcpEndpoint {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserSnapshotMode {
-    #[default]
-    Full,
     Display,
     Publish,
 }
@@ -142,7 +140,6 @@ pub enum BrowserUiRequest {
         callers: Vec<String>,
         /// Originating owning-agent link, as supplied in TaskMcp.
         link_generation: String,
-        #[serde(default)]
         mode: BrowserSnapshotMode,
     },
     Open,

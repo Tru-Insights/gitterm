@@ -95,8 +95,9 @@ if [ "$AGENT_OWNS_STT" = true ]; then
     if grep -Eq "$VOICE" "$SYMBOLS"; then
         die "Desktop contains Whisper inference symbols: $BINARY"
     fi
-    nm -arch arm64 -a "$AGENT" > "$SYMBOLS" || die "Cannot inspect agent symbols"
+    nm -arch arm64 -a -U "$AGENT" > "$SYMBOLS" || die "Cannot inspect agent symbols"
     # The pinned whisper-rs binding uses a separate state for each job.
+    # An undefined import is not evidence that the implementation ships.
     for symbol in whisper_init_from_file_with_params_no_state whisper_full_with_state ggml_init; do
         grep -Eq "[[:space:]]_${symbol}$" "$SYMBOLS" || die "Agent lacks $symbol symbols"
     done

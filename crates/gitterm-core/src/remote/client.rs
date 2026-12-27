@@ -1549,6 +1549,7 @@ impl RemoteAgentBackend {
                 .parse()
                 .expect("handoff names are valid ASCII metadata"),
         );
+        super::lifecycle::gpui_headers(request.metadata_mut());
         if browser_updates {
             request.metadata_mut().insert(
                 super::metadata::BROWSER_PUSH_HEADER,
@@ -1847,6 +1848,12 @@ impl RemoteAgentBackend {
                     .map_err(|_| RemoteAgentClientError::new("Invalid agent bearer"))?;
                 bearer.set_sensitive(true);
                 request.metadata_mut().insert(AUTHORIZATION, bearer);
+                // The owning loopback bearer also reaches the release floor.
+                // Only the proven owner transport advertises its claim and all stores.
+                request.metadata_mut().insert(
+                    crate::stage4::STORES_HEADER,
+                    tonic::metadata::MetadataValue::from_static(crate::stage4::STAGE9_CLIENT),
+                );
             }
             BackendTransport::OwnerRoot(_) | BackendTransport::OwnerChannel(_) => {
                 local_owner_headers(request);

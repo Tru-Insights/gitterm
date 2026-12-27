@@ -886,7 +886,7 @@ impl ChatPane {
                         return;
                     }
                     match result {
-                        Ok((mut runtime, events)) => {
+                        Ok(Some((mut runtime, events))) => {
                             let ended = runtime._preview_agent.as_mut().and_then(|agent| agent.ended.take());
                             pane.controller.remote = true;
                             pane.attach_runtime(runtime, events, cx);
@@ -905,6 +905,9 @@ impl ChatPane {
                                 }).detach();
                             }
                         }
+                        Ok(None) => pane.view.update(cx, |view, cx| {
+                            view.set_read_only(Some(crate::preview_launch::NEEDS_AGENT.into()), cx);
+                        }),
                         Err(error) => pane.view.update(cx, |view, cx| {
                             view.set_status_error(
                                 format!("Claude Preview agent unavailable: {error:#}"),

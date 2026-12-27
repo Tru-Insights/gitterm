@@ -14,19 +14,6 @@ use std::{
 use syn::{spanned::Spanned, visit::Visit, Expr, Lit};
 
 const ACTIVATION: &str = "crates/shell/src/os_activation.rs";
-const PREVIEW: &str = "crates/shell/src/chat/preview_agent.rs";
-const PREVIEW_BUNDLE: &str = "crates/shell/src/preview_launch.rs";
-
-const P1: &[&str] = &[r#""serve""#, r#""--preview-claude""#, "root", "cwd", "uid"];
-const P2: &[&str] = &[r#""serve""#, r#""--preview-tasks""#, "scratch"];
-const TASK_ENV: &[&str] = &[
-    "env_clear()",
-    "env(name,value)",
-    r#"env("TMPDIR",scratch)"#,
-    "current_dir(scratch)",
-];
-const INHERITED: &str = r#"["HOME","PATH","GITTERM_V6_CONFIG_DIR","GITTERM_V6_AGENT_CONFIG_DIR"]"#;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Effect {
     Spawn,
@@ -187,7 +174,6 @@ fn classify(path: &str) -> Option<Effect> {
         || matches!(name, "write" | "remove") && parent == "stage4_outbox"
         || matches!(name, "terminal_command" | "terminal_command_for_desktop")
             && path.contains("task_host::command::")
-        || name == "from_roots" && path.ends_with("PreviewContext::from_roots")
         || name.starts_with("acquire") && parent == "StateLock"
         || matches!(
             name,
@@ -264,10 +250,6 @@ struct Inspect<'s> {
     globs: Vec<String>,
     sites: BTreeSet<Site>,
     strings: BTreeSet<String>,
-    arguments: Vec<String>,
-    environment: Vec<String>,
-    scoped_task_environment: bool,
-    command_body: Option<String>,
     options: Vec<BTreeSet<String>>,
     client_spawn: Option<&'static str>,
 }
@@ -362,17 +344,7 @@ impl Inspect<'_> {
 
     fn function(&mut self, name: &syn::Ident, body: &syn::Block) {
         let parent = std::mem::replace(&mut self.function, name.to_string());
-        let before = self.sites.len();
         self.visit_block(body);
-        if self.sites.len() > before
-            && self.sites.iter().any(|site| {
-                site.function == self.function
-                    && site.effect == Effect::Spawn
-                    && site.operation.starts_with("Command::new(")
-            })
-        {
-            self.command_body = Some(self.code(body.span()));
-        }
         self.function = parent;
     }
 
@@ -420,14 +392,6 @@ impl Inspect<'_> {
                         if group.delimiter() == proc_macro2::Delimiter::Parenthesis)
                     {
                         let effect = match path.as_str() {
-                            "arg" | "args" => {
-                                self.arguments.push("<macro argument setter>".into());
-                                None
-                            }
-                            "env" | "envs" | "env_clear" | "env_remove" | "current_dir" => {
-                                self.environment.push("<macro environment setter>".into());
-                                None
-                            }
                             name if folder_operation(name) => Some(Effect::Folder),
                             name if listener_method(name) => Some(Effect::Listen),
                             "set_len" | "create_private_dir" | "flush_outbox" => {
@@ -482,22 +446,9 @@ impl<'ast> Visit<'ast> for Inspect<'_> {
         if !self.production.contains(block.span()) {
             return;
         }
-        let args = self.arguments.len();
-        let env = self.environment.len();
         self.options.push(BTreeSet::new());
         syn::visit::visit_block(self, block);
         self.options.pop();
-        if self.arguments[args..]
-            .iter()
-            .map(String::as_str)
-            .eq(P2.iter().copied())
-            && self.environment[env..]
-                .iter()
-                .map(String::as_str)
-                .eq(TASK_ENV.iter().copied())
-        {
-            self.scoped_task_environment = true;
-        }
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
@@ -562,24 +513,6 @@ impl<'ast> Visit<'ast> for Inspect<'_> {
                     _ => None,
                 };
                 self.spawn_arguments(spawn, &call.args);
-                let spell = |expr: &Expr| self.code(expr.span()).trim_start_matches('&').to_owned();
-                match name.as_str() {
-                    "arg" => self
-                        .arguments
-                        .extend(call.args.iter().map(spell).collect::<Vec<_>>()),
-                    "args" => {
-                        let items = match call.args.first() {
-                            Some(Expr::Array(array)) => array.elems.iter().map(spell).collect(),
-                            _ => vec!["<dynamic argument list>".into()],
-                        };
-                        self.arguments.extend(items);
-                    }
-                    "env" | "env_clear" | "envs" | "env_remove" | "current_dir" => {
-                        let args = call.args.iter().map(spell).collect::<Vec<_>>().join(",");
-                        self.environment.push(format!("{name}({args})"));
-                    }
-                    _ => {}
-                }
                 let effect = match name.as_str() {
                     "timer" => Some(Effect::Timer),
                     name if folder_operation(name)
@@ -708,10 +641,6 @@ fn inspect_with<'s>(source: &'s str, file: &syn::File, production: Production) -
         function: String::new(),
         sites: BTreeSet::new(),
         strings: BTreeSet::new(),
-        arguments: Vec::new(),
-        environment: Vec::new(),
-        scoped_task_environment: false,
-        command_body: None,
         options: Vec::new(),
         client_spawn: None,
     };
@@ -751,22 +680,9 @@ type Exception = (&'static str, &'static str, &'static str, &'static str);
 // Each tuple is a file, containing function, exact operation and reason.
 #[rustfmt::skip]
 const WRITES: &[Exception] = &[
-    ("crates/shell/src/task_host_preview.rs", "compatibility_seed", "std::fs::copy(&seed,&seed_target)", "P2 compatibility task seed"),
-    ("crates/shell/src/task_host_preview.rs", "compatibility_seed", "roots.create_private_dir(&preview_desktop)", "P2 compatibility desktop root"),
-    ("crates/shell/src/task_host_preview.rs", "compatibility_seed", "tempfile::Builder::new()", "P2 compatibility scratch (removed at Stage 9)"),
-    ("crates/shell/src/task_host.rs", "start_with", "HostLock::acquire(roots.root())", "Preview .task-host.lock lifetime lease"),
-    ("crates/shell/src/task_host.rs", "start_with", "roots.create_private_dir(roots.root())", "Preview lease root"),
     ("crates/shell/src/stage4_live.rs", "flush_outbox", "outbox::write(&self.0.gpui_root,pending)", "retain unsent presentation changes on quit"),
     ("crates/shell/src/stage4_live.rs", "send_loop", "outbox::remove(&self.0.gpui_root)", "clear presentation outbox after replay"),
-    ("crates/shell/src/live.rs", "remember_first_live_source", "gitterm_core::atomic_file::write_atomically(&path,&serde_json::to_vec(source)?)", "pre-floor live-source.json"),
-    ("crates/shell/src/live.rs", "remember_first_live_source", "std::fs::create_dir_all(path.parent().context(\"Live preference has no parent\")?)", "first Live launch preference parent"),
     ("crates/shell/src/lib.rs", "open_shell", "flushing.flush_outbox()", "quit-time presentation outbox"),
-    ("crates/shell/src/lib.rs", "open_shell", "preview::PreviewContext::from_roots(roots)", ".writer lease and its parent"),
-    ("crates/shell/src/lifetime.rs", "check_live_startup", "StateLock::acquire_named_in_existing_root(roots.root(),name)", ".stage4-n-client.lock cutover lease"),
-    ("crates/shell/src/lifetime.rs", "check_live_startup", "roots.create_private_dir(roots.root())", "client lease root"),
-    ("crates/shell/src/lifetime.rs", "check_client_startup", "StateLock::acquire(roots.root())", ".task-host.lock lifetime lease"),
-    ("crates/shell/src/lifetime.rs", "check_client_startup", "StateLock::acquire_named_in_existing_root(roots.root(),name)", ".stage4-v-client.lock cutover lease"),
-    ("crates/shell/src/lifetime.rs", "check_client_startup", "roots.create_private_dir(roots.root())", "client lease root"),
     ("src/stderr_log.rs", "prepare_log", "std::fs::create_dir_all(config_dir)", "W4: ensure the diagnostic log's parent"),
     ("src/stderr_log.rs", "prepare_log", "options.create(true)", "W4: create GPUI stderr log"),
     ("src/stderr_log.rs", "prepare_log", "options.create(true).append(true)", "W4: append GPUI stderr"),
@@ -796,10 +712,7 @@ const OTHER_FOLDERS: &[Exception] = &[
     ("crates/review/src/fixture.rs", "load", "root.join(relative).canonicalize()", "Keep review fixture patches inside the supplied fixture directory"),
     ("crates/shell/src/task_host_preview.rs", "task_link", "metadata.is_file()", "scratch task endpoint token is a regular file"),
     ("crates/shell/src/task_host_preview.rs", "task_link", "std::fs::symlink_metadata(token)", "scratch task endpoint token metadata"),
-    ("crates/shell/src/preview_launch.rs", "bundled_binary", "binary.symlink_metadata()?.is_file()", "bundle compatibility executable is a regular file"),
-    ("crates/shell/src/preview_launch.rs", "bundled_binary", "binary.symlink_metadata()", "bundle compatibility executable metadata"),
     ("crates/shell/src/preview_launch.rs", "bundle", "std::env::current_exe()?.canonicalize()", "current app bundle"),
-    ("crates/shell/src/os_activation.rs", "preview_installation_absent", "path.symlink_metadata()", "installed agent service or token"),
     ("crates/shell/src/os_activation.rs", "validate_plist", "metadata.is_file()", "installed launchd property list is a regular file"),
     ("crates/shell/src/chat/resume.rs", "submit_with", "std::fs::canonicalize(live.services.state_root())", "desktop state root identity"),
     ("crates/shell/src/chat/provider.rs", "resolve_provider_path", "std::fs::canonicalize(&resolved)", "configured provider executable"),
@@ -838,12 +751,8 @@ static OBSERVED: std::sync::LazyLock<Vec<Observed>> = std::sync::LazyLock::new(|
         let inspection = inspect_file(source, ast);
         let spawn_errors = match file.as_str() {
             ACTIVATION => activation(&inspection),
-            PREVIEW => preview(&inspection),
-            PREVIEW_BUNDLE => preview_bundle(&inspection),
             _ => Vec::new(),
         };
-        let mut spawn_errors = spawn_errors;
-        spawn_errors.extend(preview_resolver(&inspection, file == PREVIEW));
         observations.push(Observed {
             file,
             sites: inspection.sites,
@@ -868,7 +777,7 @@ fn check(effect: Effect, allowed: &[Exception]) -> Vec<String> {
                 site.function.as_str(),
                 site.operation.as_str(),
             );
-            if effect == Effect::Spawn && matches!(key.0, ACTIVATION | PREVIEW) {
+            if effect == Effect::Spawn && key.0 == ACTIVATION {
                 continue;
             }
             if let Some(index) = unused
@@ -887,14 +796,10 @@ fn check(effect: Effect, allowed: &[Exception]) -> Vec<String> {
             violations.extend(spawn_errors.iter().map(|error| format!("{file}: {error}")));
         }
     }
-    if effect == Effect::Spawn {
-        for file in [ACTIVATION, PREVIEW, PREVIEW_BUNDLE] {
-            if !OBSERVED.iter().any(|seen| seen.file == file) {
-                violations.push(format!(
-                    "unused Spawn exception: {file} is absent from the app"
-                ));
-            }
-        }
+    if effect == Effect::Spawn && !OBSERVED.iter().any(|seen| seen.file == ACTIVATION) {
+        violations.push(format!(
+            "unused Spawn exception: {ACTIVATION} is absent from the app"
+        ));
     }
     for (file, function, op, reason) in unused {
         violations.push(format!(
@@ -930,111 +835,6 @@ fn activation(inspection: &Inspect<'_>) -> Vec<&'static str> {
         errors.push("activation requires cleared environment and null stdin");
     }
     errors
-}
-
-fn preview(inspection: &Inspect<'_>) -> Vec<&'static str> {
-    let mut errors = Vec::new();
-    let code = inspection.production.code(inspection.source);
-    let commands: Vec<_> = inspection
-        .sites
-        .iter()
-        .filter(|site| {
-            site.effect == Effect::Spawn && site.operation != "use tokio::process::Command"
-        })
-        .map(|site| site.operation.as_str())
-        .collect();
-    if commands != ["Command::new(crate::preview_launch::bundled_binary()?)"]
-        && commands != ["Command::new(executable)"]
-    {
-        errors.push("expected one compatibility command constructor");
-    }
-    if commands == ["Command::new(executable)"]
-        && !inspection.command_body.as_ref().is_some_and(|body| {
-            body.matches("executable").count() == 2
-                && (body.contains("letexecutable=crate::preview_launch::bundled_binary()?;")
-                    || body.contains("letexecutable=bundled_agent()?;"))
-        })
-    {
-        errors.push("build the single compatibility command from bundled_binary");
-    }
-    if ["home_dir(", "attach_binary(", ".local/bin"]
-        .iter()
-        .any(|text| code.contains(text))
-    {
-        errors
-            .push("resolve the compatibility executable only beside current_exe in Contents/MacOS");
-    }
-    if inspection
-        .arguments
-        .iter()
-        .map(String::as_str)
-        .ne(P1.iter().chain(P2).copied())
-        && inspection
-            .arguments
-            .iter()
-            .map(String::as_str)
-            .ne(P2.iter().chain(P1).copied())
-        || inspection.strings.iter().any(|value| {
-            value.starts_with("--")
-                && !matches!(value.as_str(), "--preview-claude" | "--preview-tasks")
-        })
-        || inspection.strings.contains("install")
-    {
-        errors.push("expected exactly P1 [serve, --preview-claude, root, cwd, uid] and P2 [serve, --preview-tasks, scratch]");
-    }
-    let trailing_comma = INHERITED.replace(']', ",]");
-    let inherited_loop = [INHERITED, trailing_comma.as_str()].iter().any(|inherited| {
-        code.contains(&format!(
-            r#"fornamein{inherited}{{ifletSome(value)=std::env::var_os(name){{command.env(name,value);}}}}"#
-        ))
-    });
-    if inspection
-        .environment
-        .iter()
-        .map(String::as_str)
-        .ne(TASK_ENV.iter().copied())
-        || !inspection.scoped_task_environment
-        || !inherited_loop
-        || !code.contains("command.env_clear();")
-    {
-        errors.push("P1 inherits the environment. P2 clears it, inherits the four named variables and sets TMPDIR and cwd to scratch");
-    }
-    errors
-}
-
-fn preview_resolver(inspection: &Inspect<'_>, compatibility_module: bool) -> Option<&'static str> {
-    if !inspection.source.contains("bundled_agent") {
-        return None;
-    }
-    let code = compact(&inspection.production.code(inspection.source));
-    if code.contains("bundled_agent")
-        && (!compatibility_module
-            || !code.contains(
-                "fnbundled_agent()->Result<PathBuf>{crate::preview_launch::bundled_binary()}",
-            ))
-    {
-        return Some("the compatibility resolver must delegate to bundled_binary");
-    }
-    None
-}
-
-fn preview_bundle(inspection: &Inspect<'_>) -> Vec<&'static str> {
-    let code = inspection.production.code(inspection.source);
-    let bundled_binary = r#"fnbundled_binary()->Result<PathBuf>{letbinary=bundle()?.join("Contents/MacOS/gitterm-v6-agent");ensure!(binary.symlink_metadata()?.is_file(),"Preview agent must be beside the GitTerm executable");Ok(binary)}"#;
-    let resolves_executable = code.contains("letexe=std::env::current_exe()?.canonicalize()?;")
-        && code.contains("letmacos=exe.parent().context(")
-        && code.contains("letpackage=macos.parent().and_then(Path::parent).context(")
-        && code.contains(r#"macos.ends_with("Contents/MacOS")"#)
-        && code.contains("Ok(package.to_owned())");
-    if !code.contains(bundled_binary)
-        || !resolves_executable
-        || ["home_dir(", "attach_binary(", ".local/bin"]
-            .iter()
-            .any(|text| code.contains(text))
-    {
-        return vec!["compatibility executable must be the regular file in Contents/MacOS beside current_exe"];
-    }
-    Vec::new()
 }
 
 fn assert_clean(violations: Vec<String>) {
@@ -1181,13 +981,6 @@ fn expanded_client_effects_have_planted_controls() {
             "{operation}"
         );
     }
-    for compatibility_module in [true, false] {
-        assert!(preview_resolver(
-            &inspect("fn bad() { bundled_agent()?; }"),
-            compatibility_module,
-        )
-        .is_some());
-    }
 }
 
 #[test]
@@ -1215,43 +1008,50 @@ fn core_workspace_folder_reads_are_detected() {
     }
 }
 
-fn floor_markers(source: &str, expected: &[&str]) -> bool {
-    let markers: Vec<_> = source
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("// STAGE9-FLOOR: ").map(str::trim))
-        .collect();
-    markers == expected
+fn floor_markers(source: &str) -> usize {
+    source.matches("STAGE9-FLOOR").count()
 }
 
 #[test]
-fn legacy_handlers_listed() {
+fn no_stage9_floor_markers_remain() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let agent = std::fs::read_to_string(repo.join("src/agentd/server/content.rs")).unwrap();
-    assert!(floor_markers(
-        &agent,
-        &[
-            "legacy ListDir with workspace_id and absolute paths.",
-            "legacy ReadFile with workspace_id and absolute paths.",
-        ]
-    ));
-    let preview = std::fs::read_to_string(repo.join("gpui").join(PREVIEW)).unwrap();
-    assert!(
-        floor_markers(&preview, &["Preview compatibility spawn (P1 and P2)."]),
-        "{PREVIEW}: expected one STAGE9-FLOOR marker on the compatibility spawn"
+    fn scan(root: &Path) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                if !path.ends_with("target") {
+                    scan(&path);
+                }
+            } else if matches!(
+                path.extension().and_then(|value| value.to_str()),
+                Some("rs" | "toml")
+            ) {
+                let source = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(floor_markers(&source), 0, "{}", path.display());
+            }
+        }
+    }
+    for dir in ["src", "gpui/crates", "gpui/ownership-guard", "crates"] {
+        scan(&repo.join(dir));
+    }
+    assert_eq!(floor_markers("// STAGE9-FLOOR: planted fallback"), 1);
+    assert_eq!(
+        floor_markers("reason = \"STAGE9-FLOOR: planted exception\""),
+        1
     );
-    let remote =
-        std::fs::read_to_string(repo.join("gpui/crates/shell/src/chat/remote.rs")).unwrap();
-    assert!(floor_markers(
-        &remote,
-        &["Legacy Claude launches still seed the shared guidelines."]
-    ));
-    assert!(!floor_markers(
-        &format!("{agent}\n// STAGE9-FLOOR: planted fallback"),
-        &[
-            "legacy ListDir with workspace_id and absolute paths.",
-            "legacy ReadFile with workspace_id and absolute paths.",
-        ]
-    ));
+}
+
+#[test]
+fn preview_runs_bundle_agent() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let launcher =
+        std::fs::read_to_string(repo.join("gpui/crates/shell/src/preview_launch.rs")).unwrap();
+    let code = compact(&inspect(&launcher).production.code(&launcher));
+    assert!(code.contains("client.preview_agent(request)"));
+    assert!(code.contains("std::env::current_exe()?.canonicalize()?"));
+    assert!(code.contains(r#"macos.ends_with("Contents/MacOS")"#));
+    assert!(code.contains("package:package"));
 }
 
 #[test]
@@ -1270,50 +1070,16 @@ fn file_page_renderer_does_not_publish() {
 
 #[test]
 fn compatibility_spawn_negative_controls() {
-    let allowed = r#"
-        use tokio::process::Command;
-        fn compatibility(kind: Kind) -> Result<Command> {
-            let executable = crate::preview_launch::bundled_binary()?;
-            let mut command = Command::new(executable);
-            match kind {
-                Kind::Claude { root, cwd, uid } => {
-                    command.args(["serve", "--preview-claude"]).arg(root).arg(cwd).arg(uid);
-                }
-                Kind::Tasks { scratch } => {
-                    command.env_clear();
-                    for name in ["HOME", "PATH", "GITTERM_V6_CONFIG_DIR", "GITTERM_V6_AGENT_CONFIG_DIR"] {
-                        if let Some(value) = std::env::var_os(name) {
-                            command.env(name, value);
-                        }
-                    }
-                    command.args(["serve", "--preview-tasks"]).arg(scratch).env("TMPDIR", scratch).current_dir(scratch);
-                }
-            }
-            Ok(command)
-        }
-    "#;
-    assert_eq!(preview(&inspect(allowed)), Vec::<&str>::new());
-    for (before, after) in [
-        (r#""--preview-tasks""#, r#""--token""#),
-        (
-            r#""serve", "--preview-tasks""#,
-            r#""install", "--preview-tasks""#,
-        ),
-        (".arg(uid)", ".arg(uid).arg(extra)"),
-        (
-            "            Ok(command)",
-            r#"command.args(["serve", "--preview-tasks"]).arg(scratch); Ok(command)"#,
-        ),
-        (r#""HOME", "PATH""#, r#""HOME", "PATH", "EDITOR""#),
-        (r#"env("TMPDIR", scratch)"#, r#"env("TMPDIR", other)"#),
-        (
-            "crate::preview_launch::bundled_binary()?",
-            r#"home_dir().join(".local/bin/gitterm-v6-agent")"#,
-        ),
+    for args in [
+        r#"["serve", "--preview-claude", root, cwd, uid]"#,
+        r#"["serve", "--preview-tasks", scratch]"#,
     ] {
-        let planted = allowed.replace(before, after);
-        assert_ne!(planted, allowed);
-        assert!(!preview(&inspect(&planted)).is_empty(), "{after}");
+        let planted =
+            format!("fn bad() {{ std::process::Command::new(agent).args({args}).spawn(); }}");
+        assert!(inspect(&planted)
+            .sites
+            .iter()
+            .any(|site| site.effect == Effect::Spawn));
     }
 
     let source = std::fs::read_to_string(

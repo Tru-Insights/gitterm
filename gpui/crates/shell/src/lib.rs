@@ -7375,12 +7375,7 @@ impl LiveStartup {
         use gitterm_core::desktop_store::DesktopStore;
 
         let roots = preview::roots_from_environment(false)?;
-        let lifetime = lifetime::Lifetime::check_live_startup(&roots)?;
-        // Stage 4 (review finding 4): connect, and move the settings on first
-        // use, holding only this app's GPUI root lease with nothing mounted.
-        // From then on the agent holds the desktop `.task-host.lock` as its
-        // fence and this app never takes it: its settings and presentation
-        // writes all go through the agent.
+        let lifetime = lifetime::Lifetime::check_live_startup(&roots);
         let agent_root = live_catalog_startup::live_agent_root()
             .ok_or_else(|| anyhow::anyhow!("resolve the agent root"))?;
         let live = match stage4_live::connect(&agent_root, source, roots.root(), false, vault) {
@@ -7392,7 +7387,7 @@ impl LiveStartup {
             .map(|session| session.owner_backend(prepared.backend.config().clone()))
             .unwrap_or(prepared.backend);
         let desktop = DesktopStore::with_workspace_catalog(
-            lifetime.lock.clone(),
+            roots.root(),
             source,
             prepared_backend,
             prepared.document,
@@ -7529,6 +7524,10 @@ pub fn run(
         .enable_all()
         .build()?;
     let health_handle = health_runtime.handle().clone();
+    let preview_roots = preview::roots_from_environment(sample)?;
+    gitterm_core::remote::lifecycle::set_gpui_root((!connect).then(|| preview_roots.root()));
+    let health_owner = std::sync::Arc::new(local_agent::lifecycle::OwnerTransport::default());
+    let duplicate = health_runtime.block_on(health_owner.admit_startup()).err();
     let platform = gpui_kit::platform::current_platform(false);
     let (restart_chain, args) = startup_retry::configure();
     let app = gpui::Application::with_platform(platform.clone()).with_restart_arguments(args);
@@ -7536,32 +7535,72 @@ pub fn run(
     let active = lifetime.clone();
     app.run(move |cx| {
         gpui_kit::init(cx);
+        if let Some(pid) = duplicate {
+            startup_failure::already_running(cx, pid);
+            return;
+        }
         cx.set_global(restart_chain);
-        cx.set_global(local_agent::lifecycle::HealthHub::new(health_handle));
+        cx.set_global(local_agent::lifecycle::HealthHub::with_owner(
+            health_handle,
+            health_owner,
+        ));
         cx.set_global(gitterm_gpui_chat::ImagePreparation(
             content::client::prepare_image_connection,
         ));
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        let pending_preview = Rc::new(std::cell::Cell::new(false));
+        let opening = pending_preview.clone();
+        cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() && !opening.get() {
                 lifetime::quit(cx);
             }
         })
         .detach();
-        let open = move |live, cx: &mut App| match safe_mode::enter(sample).and_then(|recovery| {
-            open_shell(
-                live,
-                folders,
-                sample,
-                started,
-                recovery,
-                |cx| {
-                    platform.on_quit(lifetime::native_quit_callback(cx));
-                },
-                cx,
-            )
-        }) {
-            Ok(shutdown) => *active.borrow_mut() = Some(shutdown),
-            Err(error) => startup_failure::show(cx, &format!("{error:#}")),
+        let open_shell =
+            move |live, cx: &mut App| match safe_mode::enter(sample).and_then(|recovery| {
+                open_shell(
+                    live,
+                    folders,
+                    sample,
+                    started,
+                    recovery,
+                    |cx| {
+                        platform.on_quit(lifetime::native_quit_callback(cx));
+                    },
+                    cx,
+                )
+            }) {
+                Ok(shutdown) => *active.borrow_mut() = Some(shutdown),
+                Err(error) => startup_failure::show(cx, &format!("{error:#}")),
+            };
+        let open = move |live: Option<LiveStartup>, cx: &mut App| {
+            if !connect || live.is_some() {
+                open_shell(live, cx);
+                return;
+            }
+            use local_agent::lifecycle::{HealthHub, OwnerTransport};
+            let (runtime, _) = cx.global::<HealthHub>().owner_transport();
+            gitterm_core::remote::lifecycle::set_gpui_root(Some(preview_roots.root()));
+            let owner = std::sync::Arc::new(OwnerTransport::default());
+            pending_preview.set(true);
+            let admit = runtime.spawn({
+                let owner = owner.clone();
+                async move { owner.admit_startup().await }
+            });
+            cx.spawn(async move |cx| {
+                let result = admit.await;
+                pending_preview.set(false);
+                cx.update(|cx| match result {
+                    Ok(Err(pid)) => startup_failure::already_running(cx, pid),
+                    Ok(Ok(())) => {
+                        cx.set_global(HealthHub::with_owner(runtime, owner));
+                        open_shell(None, cx);
+                    }
+                    Err(error) => {
+                        startup_failure::show(cx, &format!("Check the GitTerm instance: {error}"))
+                    }
+                });
+            })
+            .detach();
         };
         let Some(source) = source else {
             open(None, cx);
@@ -7683,14 +7722,12 @@ fn open_shell(
             let lifetime = lifetime::Lifetime::acquire(&roots)?;
             (settings, roots, lifetime, None, None, None, None)
         };
-    // STAGE9-FLOOR: Client writer lease.
-    let preview = preview::PreviewContext::from_roots(roots)?;
+    let preview = preview::PreviewContext::from_roots(roots);
     let writer = preview.writer();
     lifetime
         .barrier
         .register("preview-writer", move || writer.drain());
     let barrier = lifetime.barrier.clone();
-    let host_lock = lifetime.lock.clone();
     let shutdown = lifetime::Shutdown::new(lifetime);
     let app_shutdown = shutdown.clone();
     let config = preview.roots.layout();
@@ -7802,9 +7839,9 @@ fn open_shell(
         let chat_services = live_services.as_deref().cloned();
         let pr_services = live_services.clone();
         let started = if let Some(services) = live_services {
-            task_host::TaskHostOwner::start_live(config, host_lock, services, cx)
+            task_host::TaskHostOwner::start_live(config, services, cx)
         } else {
-            task_host::TaskHostOwner::start_locked(config, host_lock, cx)
+            task_host::TaskHostOwner::start_preview(config, cx)
         };
         match started {
             Ok(owner) => {

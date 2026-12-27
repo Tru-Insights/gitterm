@@ -391,7 +391,7 @@ impl ChatPane {
             workspace.as_ref().is_some_and(|w| w.claude_in_chrome),
         );
         config.resume = self.saved.session_id.clone();
-        // STAGE9-FLOOR: Legacy Claude launches still seed the shared guidelines.
+        // Stage 9 row R1: Claude launches on older remote Macs seed shared guidelines.
         if !durable && attach.is_none() && (remote.agent_local || remote.tools_workspace.is_none())
         {
             use gitterm_core::guidelines;

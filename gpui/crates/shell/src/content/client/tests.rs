@@ -345,7 +345,7 @@ fn viewer_reads_through_agent(cx: &mut TestAppContext) {
 }
 
 #[tokio::test]
-async fn remote_without_content_v1_reads_legacy_shape() {
+async fn legacy_shape_sent_only_to_remote_without_content_v1() {
     use gitterm_core::remote::{
         client::PROTOCOL_VERSION,
         config::{RemoteAgentAuthConfig, RemoteAgentConfig},
@@ -363,11 +363,13 @@ async fn remote_without_content_v1_reads_legacy_shape() {
     };
 
     #[derive(Clone, Copy)]
-    struct Legacy;
-    impl NamedService for Legacy {
+    struct Peer {
+        scoped: bool,
+    }
+    impl NamedService for Peer {
         const NAME: &'static str = pb::git_term_agent_server::SERVICE_NAME;
     }
-    impl Service<http::Request<BoxBody>> for Legacy {
+    impl Service<http::Request<BoxBody>> for Peer {
         type Response = http::Response<BoxBody>;
         type Error = Infallible;
         type Future = BoxFuture<Self::Response, Self::Error>;
@@ -377,37 +379,44 @@ async fn remote_without_content_v1_reads_legacy_shape() {
         }
 
         fn call(&mut self, request: http::Request<BoxBody>) -> Self::Future {
+            let peer = *self;
             Box::pin(async move {
-                assert!(
-                    !request
+                assert_eq!(
+                    request
                         .headers()
-                        .contains_key(gitterm_core::remote::metadata::STAGE8_CAPABILITY)
+                        .contains_key(gitterm_core::remote::metadata::STAGE8_CAPABILITY),
+                    peer.scoped && request.uri().path().ends_with("/ReadFile")
                 );
                 if request.uri().path().ends_with("/Handshake") {
                     Ok(Grpc::new(tonic::codec::ProstCodec::default())
-                        .unary(Legacy, request)
+                        .unary(peer, request)
                         .await)
                 } else {
                     assert!(request.uri().path().ends_with("/ReadFile"));
                     Ok(Grpc::new(tonic::codec::ProstCodec::default())
-                        .server_streaming(Legacy, request)
+                        .server_streaming(peer, request)
                         .await)
                 }
             })
         }
     }
-    impl UnaryService<pb::HandshakeRequest> for Legacy {
+    impl UnaryService<pb::HandshakeRequest> for Peer {
         type Response = pb::HandshakeResponse;
         type Future = Ready<Result<Response<Self::Response>, Status>>;
 
         fn call(&mut self, _: Request<pb::HandshakeRequest>) -> Self::Future {
             ready(Ok(Response::new(pb::HandshakeResponse {
                 protocol_version: PROTOCOL_VERSION,
+                capabilities: self
+                    .scoped
+                    .then(|| content::CAPABILITY.into())
+                    .into_iter()
+                    .collect(),
                 ..Default::default()
             })))
         }
     }
-    impl ServerStreamingService<pb::ReadFileRequest> for Legacy {
+    impl ServerStreamingService<pb::ReadFileRequest> for Peer {
         type Response = pb::ReadFileChunk;
         type ResponseStream =
             tokio_stream::Iter<std::array::IntoIter<Result<Self::Response, Status>, 1>>;
@@ -415,10 +424,22 @@ async fn remote_without_content_v1_reads_legacy_shape() {
 
         fn call(&mut self, request: Request<pb::ReadFileRequest>) -> Self::Future {
             let request = request.into_inner();
-            assert!(request.workspace_uid.is_empty() && request.if_signature.is_none());
-            assert_eq!(request.workspace_id, "legacy-workspace");
-            assert_eq!(request.root, "/fixture");
-            assert_eq!(request.path, "/fixture/old.txt");
+            if self.scoped {
+                assert_eq!(request.workspace_uid, "fixture-workspace");
+                assert_eq!(request.root_id, "workspace");
+                assert_eq!(request.relative_path, "old.txt");
+                assert!(
+                    request.workspace_id.is_empty()
+                        && request.root.is_empty()
+                        && request.path.is_empty()
+                );
+                assert!(request.if_signature.is_some());
+            } else {
+                assert!(request.workspace_uid.is_empty() && request.if_signature.is_none());
+                assert_eq!(request.workspace_id, "fixture-workspace");
+                assert_eq!(request.root, "/fixture");
+                assert_eq!(request.path, "/fixture/old.txt");
+            }
             ready(Ok(Response::new(tokio_stream::iter([Ok(
                 pb::ReadFileChunk {
                     data: b"legacy".to_vec(),
@@ -429,45 +450,64 @@ async fn remote_without_content_v1_reads_legacy_shape() {
         }
     }
 
-    let temp = tempfile::tempdir().unwrap();
-    let token = temp.path().canonicalize().unwrap().join("token");
-    fs::write(&token, "disposable-remote-fixture").unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let job = crate::find_sidebar::agent::Job(tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(Legacy)
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
-    ));
-    let source = RemoteSource {
-        spec: crate::remote_client::source::Spec {
-            remote: RemoteAgentConfig {
-                id: "legacy".into(),
-                name: "Legacy fixture".into(),
-                endpoint,
-                auth: RemoteAgentAuthConfig::Token {
-                    token_ref: format!("file:{}", token.display()),
+    for scoped in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let token = temp.path().canonicalize().unwrap().join("token");
+        fs::write(&token, "disposable-remote-fixture").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let job = crate::find_sidebar::agent::Job(tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(Peer { scoped })
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        ));
+        let source = RemoteSource {
+            spec: crate::remote_client::source::Spec {
+                remote: RemoteAgentConfig {
+                    id: "legacy".into(),
+                    name: "Legacy fixture".into(),
+                    endpoint,
+                    auth: RemoteAgentAuthConfig::Token {
+                        token_ref: format!("file:{}", token.display()),
+                    },
+                    shell_command: None,
+                    session_commands: Default::default(),
                 },
-                shell_command: None,
-                session_commands: Default::default(),
+                workspace_id: "fixture-workspace".into(),
+                root: "/fixture".into(),
             },
-            workspace_id: "legacy-workspace".into(),
-            root: "/fixture".into(),
-        },
-        client: std::sync::Arc::new(crate::remote_client::AgentClient::default()),
-        content: None,
-        task_checkout: None,
-    };
-    let file = read_remote(
-        &source,
-        Path::new("/fixture/old.txt"),
-        Some(pb::FileSignature::default()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(file.bytes, b"legacy");
-    assert!(file.signature.is_none() && !file.unchanged);
-    drop(job);
+            client: std::sync::Arc::new(crate::remote_client::AgentClient::default()),
+            content: None,
+            task_checkout: None,
+        };
+        let file = read_remote(
+            &source,
+            Path::new("/fixture/old.txt"),
+            Some(pb::FileSignature::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(file.bytes, b"legacy");
+        assert!(file.signature.is_none() && !file.unchanged);
+        let path = Path::new("/fixture/old.txt");
+        let target = Target::new(
+            "fixture-workspace".into(),
+            "workspace".into(),
+            Path::new("/fixture"),
+            path,
+        )
+        .unwrap();
+        let agent = remote_agent(&source).await.unwrap();
+        let local = target
+            .read(&agent, path, Some(pb::FileSignature::default()))
+            .await;
+        if scoped {
+            assert_eq!(local.unwrap().bytes, b"legacy");
+        } else {
+            assert_eq!(local.err().unwrap(), content::UPDATE_AGENT);
+        }
+        drop(job);
+    }
 }
 
 #[test]

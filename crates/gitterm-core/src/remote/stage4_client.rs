@@ -277,6 +277,7 @@ impl Stage4Headers {
             MetadataValue::from_static(stage4::REQUEST_VERSION),
         );
         metadata.insert(stage4::STORES_HEADER, self.stores.clone());
+        super::lifecycle::gpui_headers(metadata);
         if let Some(device) = &self.device {
             metadata.insert(DEVICE_METADATA, device.clone());
         }
@@ -372,7 +373,7 @@ pub async fn open(
         .owner_channel(Some(installation_id.clone()))
         .await
         .map_err(Stage4Error::owner_transport)?;
-    let credential = enroll(&channel, vault, &installation_id, label).await?;
+    let credential = enroll(&channel, &unproven, vault, &installation_id, label).await?;
     let secret = credential.secret_bytes()?;
     let device = local_owner::device_proof(&credential.device_id, &secret)
         .parse()
@@ -392,6 +393,7 @@ pub async fn open(
 /// enrollment whose reply was lost) when it has no device ID yet.
 async fn enroll(
     channel: &Channel,
+    headers: &Stage4Headers,
     vault: &dyn DeviceVault,
     installation_id: &str,
     label: &str,
@@ -422,11 +424,11 @@ async fn enroll(
         }
     };
     let receipt = pb::desktop_identity_client::DesktopIdentityClient::new(channel.clone())
-        .enroll_device(pb::EnrollDeviceRequest {
+        .enroll_device(headers.apply(Request::new(pb::EnrollDeviceRequest {
             request_id: credential.request_id.clone(),
             secret: credential.secret_bytes()?,
             label: label.to_owned(),
-        })
+        })))
         .await?
         .into_inner();
     if receipt.installation_id != installation_id || receipt.device_id.is_empty() {
@@ -587,24 +589,27 @@ impl Stage4Session {
         let gpui_root = gpui_root.to_str().ok_or_else(|| {
             Stage4Error::Rpc(Box::new(Status::invalid_argument("GPUI root is not UTF-8")))
         })?;
-        // The P sources as read under this GPUI's lifetime lease; the agent
-        // requires the same digests (plan §2.2, GPUI root fence).
-        let files = tokio::task::spawn_blocking(move || stage4::gpui_source_files(&root))
-            .await
-            .map_err(|error| Stage4Error::Rpc(Box::new(Status::internal(error.to_string()))))?
-            .map_err(|error| {
-                Stage4Error::Rpc(Box::new(Status::internal(format!(
-                    "read the GPUI root: {error}"
-                ))))
-            })?
-            .into_iter()
-            .map(|file| pb::Stage4SourceFile {
-                name: file.name,
-                size: file.size,
-                modified_unix_nanos: file.modified_unix_nanos,
-                sha256: file.sha256,
-            })
-            .collect();
+        // Once P is active, neither side needs to read the historical root.
+        let files = if self.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY) {
+            Vec::new()
+        } else {
+            tokio::task::spawn_blocking(move || stage4::gpui_source_files(&root))
+                .await
+                .map_err(|error| Stage4Error::Rpc(Box::new(Status::internal(error.to_string()))))?
+                .map_err(|error| {
+                    Stage4Error::Rpc(Box::new(Status::internal(format!(
+                        "read the GPUI root: {error}"
+                    ))))
+                })?
+                .into_iter()
+                .map(|file| pb::Stage4SourceFile {
+                    name: file.name,
+                    size: file.size,
+                    modified_unix_nanos: file.modified_unix_nanos,
+                    sha256: file.sha256,
+                })
+                .collect()
+        };
         Ok(
             pb::stage4_activation_client::Stage4ActivationClient::new(self.channel.clone())
                 .activate_desktop_state(self.request(pb::ActivateDesktopStateRequest {

@@ -127,8 +127,12 @@ pub(crate) struct HealthHub {
 impl Global for HealthHub {}
 
 impl HealthHub {
+    #[cfg(test)]
     pub(crate) fn new(runtime: tokio::runtime::Handle) -> Self {
-        let owner = Arc::default();
+        Self::with_owner(runtime, Arc::default())
+    }
+
+    pub(crate) fn with_owner(runtime: tokio::runtime::Handle, owner: Arc<OwnerTransport>) -> Self {
         Self {
             runtime: runtime.clone(),
             mode: Mode::Startup,
@@ -174,7 +178,7 @@ impl HealthHub {
             if let Some(health) = hub.shared.as_ref().and_then(WeakEntity::upgrade) {
                 health.read(cx).mode.send_replace(mode);
             }
-            hub.live = matches!(mode, Mode::Live | Mode::Safe).then(|| hub.health(cx));
+            hub.live = Some(hub.health(cx));
         });
     }
 
@@ -222,6 +226,10 @@ impl AgentHealth {
         let updates = cx.spawn(async move |entity, cx| {
             while rows.changed().await.is_ok() {
                 let row = rows.borrow_and_update().clone();
+                if let Some(pid) = row.other_gpui {
+                    cx.update(|cx| crate::startup_failure::already_running(cx, pid));
+                    break;
+                }
                 if entity
                     .update(cx, |entity, cx| {
                         if entity.row != row {

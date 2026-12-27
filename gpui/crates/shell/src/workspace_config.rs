@@ -1746,7 +1746,7 @@ mod iced_tests {
         let before = snapshot(&iced);
         let protected = ProtectedRoots::new(&dir.path().join("home"), [iced.clone()]).unwrap();
         let roots = Arc::new(Preview::validate(&dir.path().join("preview"), protected).unwrap());
-        let writer = Arc::new(crate::preview::Writer::new(roots.claim_writer().unwrap()));
+        let writer = Arc::new(crate::preview::Writer::new(roots.clone()));
         let mut store = WorkspaceStore::guarded(writer.clone());
         let model = load_iced_workspaces_from(&mut store, &iced);
         assert_eq!(model.workspaces.len(), 2);

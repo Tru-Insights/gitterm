@@ -1,6 +1,7 @@
 // Loaded only into the headless GPUI audit child, never into the agent.
 // Record write-intent opens as well as namespace changes. An end-of-phase
 // directory diff would miss an unchanged rewrite, failed open or temp file.
+#include <copyfile.h>
 #include <dlfcn.h>
 #include <dirent.h>
 #include <CoreServices/CoreServices.h>
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/clonefile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -65,6 +67,7 @@ static void ready(void) {
 static void trace(const char *operation, int dir, const char *path) {
     int saved = errno;
     char absolute[PATH_MAX], parent[PATH_MAX];
+    if (!path) return;
     if (path[0] != '/') {
         if (dir == AT_FDCWD ? !getcwd(parent, sizeof(parent)) : fcntl(dir, F_GETPATH, parent) < 0)
             goto done;
@@ -179,6 +182,63 @@ static int audit_renameat(int from, const char *src, int to, const char *dst) {
 }
 INTERPOSE(audit_renameat, renameat);
 
+static int audit_renamex_np(const char *src, const char *dst, unsigned flags) {
+    trace("renamex_np-from", AT_FDCWD, src);
+    trace("renamex_np-to", AT_FDCWD, dst);
+    return renamex_np(src, dst, flags);
+}
+INTERPOSE(audit_renamex_np, renamex_np);
+
+static int audit_renameatx_np(int from, const char *src, int to, const char *dst,
+                             unsigned flags) {
+    trace("renameatx_np-from", from, src);
+    trace("renameatx_np-to", to, dst);
+    return renameatx_np(from, src, to, dst, flags);
+}
+INTERPOSE(audit_renameatx_np, renameatx_np);
+
+static int audit_clonefile(const char *src, const char *dst, uint32_t flags) {
+    trace("clonefile-to", AT_FDCWD, dst);
+    return clonefile(src, dst, flags);
+}
+INTERPOSE(audit_clonefile, clonefile);
+
+static int audit_clonefileat(int from, const char *src, int to, const char *dst,
+                             uint32_t flags) {
+    trace("clonefileat-to", to, dst);
+    return clonefileat(from, src, to, dst, flags);
+}
+INTERPOSE(audit_clonefileat, clonefileat);
+
+static int audit_fclonefileat(int from, int to, const char *dst, uint32_t flags) {
+    trace("fclonefileat-to", to, dst);
+    return fclonefileat(from, to, dst, flags);
+}
+INTERPOSE(audit_fclonefileat, fclonefileat);
+
+static int audit_copyfile(const char *src, const char *dst, copyfile_state_t state,
+                          copyfile_flags_t flags) {
+    if (!(flags & COPYFILE_CHECK)) {
+        trace("copyfile-to", AT_FDCWD, dst);
+        if (flags & COPYFILE_MOVE) trace("copyfile-from", AT_FDCWD, src);
+    }
+    return copyfile(src, dst, state, flags);
+}
+INTERPOSE(audit_copyfile, copyfile);
+
+static void trace_fd(const char *operation, int fd) {
+    int saved = errno;
+    char path[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, path) == 0) trace(operation, AT_FDCWD, path);
+    errno = saved;
+}
+
+static int audit_fcopyfile(int from, int to, copyfile_state_t state, copyfile_flags_t flags) {
+    if (!(flags & COPYFILE_CHECK)) trace_fd("fcopyfile-to", to);
+    return fcopyfile(from, to, state, flags);
+}
+INTERPOSE(audit_fcopyfile, fcopyfile);
+
 static int audit_unlink(const char *path) {
     // A successful outbox removal after a replay is a deletion, not a write.
     // Failed removals of absent paths carry no evidence of a mutation.
@@ -201,6 +261,12 @@ static int audit_truncate(const char *path, off_t length) {
 }
 INTERPOSE(audit_truncate, truncate);
 
+static int audit_ftruncate(int fd, off_t length) {
+    trace_fd("ftruncate", fd);
+    return ftruncate(fd, length);
+}
+INTERPOSE(audit_ftruncate, ftruncate);
+
 static int audit_mkdir(const char *path, mode_t mode) {
     int result = mkdir(path, mode);
     if (result == 0) trace("mkdir", AT_FDCWD, path);
@@ -208,17 +274,41 @@ static int audit_mkdir(const char *path, mode_t mode) {
 }
 INTERPOSE(audit_mkdir, mkdir);
 
+static int audit_mkdirat(int dir, const char *path, mode_t mode) {
+    int result = mkdirat(dir, path, mode);
+    if (result == 0) trace("mkdirat", dir, path);
+    return result;
+}
+INTERPOSE(audit_mkdirat, mkdirat);
+
 static int audit_link(const char *src, const char *dst) {
     trace("link-to", AT_FDCWD, dst);
     return link(src, dst);
 }
 INTERPOSE(audit_link, link);
 
+static int audit_linkat(int from, const char *src, int to, const char *dst, int flags) {
+    trace("linkat-from", from, src);
+    trace("linkat-to", to, dst);
+    return linkat(from, src, to, dst, flags);
+}
+INTERPOSE(audit_linkat, linkat);
+
 static int audit_symlink(const char *target, const char *dst) {
     trace("symlink-to", AT_FDCWD, dst);
     return symlink(target, dst);
 }
 INTERPOSE(audit_symlink, symlink);
+
+static int audit_symlinkat(const char *target, int dir, const char *dst) {
+    trace("symlinkat-to", dir, dst);
+    return symlinkat(target, dir, dst);
+}
+INTERPOSE(audit_symlinkat, symlinkat);
+
+// vfork returns twice on a shared stack. A C interposer returning through its
+// own stack frame can corrupt the suspended parent. The shipped sampler and
+// Endpoint Security observe the resulting child outside the calling process.
 
 // Trap these attempts in the cold Live child before any socket allocation
 // or process launch can escape the fixture.

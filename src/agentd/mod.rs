@@ -50,6 +50,8 @@ mod find_service;
 pub use find_service::fixture::FindFixture;
 #[cfg(all(target_os = "macos", feature = "stt"))]
 mod dictation;
+#[cfg(target_os = "macos")]
+mod gpui_claim;
 mod keep_awake;
 mod lifecycle;
 mod mcp_credentials;

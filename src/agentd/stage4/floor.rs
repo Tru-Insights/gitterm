@@ -1,6 +1,6 @@
 //! The local client floor: the handoffs that are active. A local desktop
 //! client must name every one of them in `gitterm-stage4-stores`, or its
-//! handshake is refused with "Update app" (plan §2.2).
+//! request is refused with "Update GitTerm" (plan §2.2).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
@@ -13,6 +13,8 @@ use tonic::Status;
 use crate::agentd::state_handoff::{self, HandoffError};
 
 pub struct Stage4Floor {
+    stage9: bool,
+    pub(in crate::agentd) gpui_claims: crate::agentd::gpui_claim::Claims,
     /// `Err` when the floor file exists but could not be read at start:
     /// local desktop clients are then refused as "Agent unavailable".
     active: RwLock<Result<BTreeSet<String>, String>>,
@@ -104,9 +106,20 @@ impl Stage4Floor {
         Self::new(active)
     }
 
+    pub(crate) fn with_stage9(mut self) -> Self {
+        self.stage9 = true;
+        self
+    }
+
+    pub(crate) fn repair() -> Self {
+        Self::new(Ok(BTreeSet::new())).with_stage9()
+    }
+
     fn new(active: Result<BTreeSet<String>, String>) -> Self {
         let raised = tokio::sync::watch::Sender::new(active.clone().unwrap_or_default());
         Self {
+            stage9: false,
+            gpui_claims: Default::default(),
             active: RwLock::new(active),
             raised,
             connections: Mutex::default(),
@@ -149,6 +162,27 @@ impl Stage4Floor {
         self.active().is_ok_and(|active| active.contains(handoff))
     }
 
+    /// The running agent requires the release marker even before the first
+    /// migration. Keep it out of the persisted handoff floor for rollback.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn check_stage9(&self, metadata: &MetadataMap) -> Result<(), Status> {
+        if self.stage9
+            && !metadata
+                .get(stage4::STORES_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    value
+                        .split(',')
+                        .any(|name| name.trim() == stage4::STAGE9_CLIENT)
+                })
+        {
+            return Err(Status::failed_precondition(stage4::refusal(&[
+                stage4::STAGE9_CLIENT.into(),
+            ])));
+        }
+        self.gpui_claims.check(metadata)
+    }
+
     /// Admit a local desktop client whose request carries `metadata`.
     #[allow(clippy::result_large_err)] // Tonic's Status by value.
     pub fn check(&self, metadata: &MetadataMap) -> Result<(), Status> {
@@ -163,6 +197,7 @@ impl Stage4Floor {
         metadata: &MetadataMap,
         session: Option<&Arc<SessionStores>>,
     ) -> Result<(), Status> {
+        self.check_stage9(metadata)?;
         let named = metadata
             .get(stage4::STORES_HEADER)
             .and_then(|value| value.to_str().ok())
@@ -223,7 +258,7 @@ impl Stage4Floor {
     /// handoff's receipt turns active. Older desktops on the bearer
     /// listener need no ending here: a Live one holds the desktop
     /// `.task-host.lock`, so D cannot fence while it runs, and P's sources
-    /// are fenced by the requesting GPUI's own lifetime lock.
+    /// are fenced by the agent during activation.
     pub fn raise(&self, lock: &StateLock, handoff: &str) -> Result<(), HandoffError> {
         self.raise_all(lock, &[handoff])
     }
@@ -293,7 +328,10 @@ mod tests {
         let floor = Stage4Floor::with_active(&["x"]);
         let refused = floor.check(&metadata(None)).unwrap_err();
         assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-        assert!(refused.message().starts_with(stage4::UPDATE_APP));
+        // Stage 4 to 8 apps show "Update GitTerm" only for this exact prefix.
+        assert!(refused.message().starts_with(
+            "Update app: this GitTerm is older than the settings its agent now keeps"
+        ));
         assert!(floor.check(&metadata(Some(""))).is_err());
         floor.check(&metadata(Some("x"))).unwrap();
         floor.check(&metadata(Some("x,y"))).unwrap();
@@ -374,7 +412,7 @@ mod tests {
         )
         .unwrap();
         let floor = Stage4Floor::load(dir.path());
-        // Unavailable, never "Update app", whatever the client names.
+        // Unavailable, never "Update GitTerm", whatever the client names.
         for stores in [None, Some("d,p,n,k,v")] {
             let refused = floor.check(&metadata(stores)).unwrap_err();
             assert_eq!(refused.code(), tonic::Code::Unavailable);

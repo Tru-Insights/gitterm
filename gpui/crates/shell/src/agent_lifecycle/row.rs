@@ -28,6 +28,7 @@ pub(super) struct Row {
     kind: Kind,
     pub(super) content_actions: ContentActions,
     pub(super) update_offer: UpdateOffer,
+    pub(super) other_gpui: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -120,6 +121,7 @@ impl Row {
             kind: Kind::Status,
             content_actions: ContentActions::Unavailable,
             update_offer: UpdateOffer::default(),
+            other_gpui: None,
         }
     }
 

@@ -312,6 +312,15 @@ fn n_admission_gate_reopens_after_a_refusal() {
         sample,
         gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE
     ));
+    let stage9 = b"p2\0\nf7\0n/private/tmp/custom/gpui.stderr.log\0";
+    for marker in [
+        gitterm_core::stage4::CONNECTIONS_CLIENT_LEASE,
+        gitterm_core::stage4::REVIEW_MARKS_CLIENT_LEASE,
+    ] {
+        assert!(!crate::iced_retirement::old_gpui_lease_in_inventory(
+            stage9, marker
+        ));
+    }
     let other = b"\np2\0\nf7\0n/private/tmp/another/.task-host.lock\0";
     assert!(crate::iced_retirement::old_gpui_lease_in_inventory(
         &[sample.as_slice(), other].concat(),

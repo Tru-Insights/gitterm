@@ -665,12 +665,9 @@ impl DesktopStore {
             workspaces: load(&root.join(crate::workspace_document::LEGACY_WORKSPACES_FILE)),
             settings: load(&root.join("settings.json")),
         };
-        Self::start(lock, root, snapshot, None, false)
+        Self::start(root.clone(), Some(lock), root, snapshot, None, false)
     }
 
-    /// The app's presentation lease serializes its settings writer. The agent
-    /// owns workspace persistence under its separate catalog lease.
-    ///
     /// With `stage4` (handoffs D and P active) the desktop `settings.json`
     /// and `agent-guidelines.json` are historical: they are not read, and
     /// settings and guidelines edits are refused with
@@ -679,7 +676,7 @@ impl DesktopStore {
     /// remote views live in its `global` shard (decision I4–I6 (a)), not in
     /// the catalog or `remote-workspace-views.json`.
     pub fn with_workspace_catalog(
-        presentation: Arc<StateLock>,
+        presentation: &Path,
         source: &Path,
         backend: RemoteAgentBackend,
         initial: CatalogDocument,
@@ -688,11 +685,20 @@ impl DesktopStore {
         let root = crate::state_lock::resolve_root(source).map_err(|error| error.to_string())?;
         let host =
             crate::remote::catalog::decode_document(&initial).map_err(|error| error.to_string())?;
+        let presentation =
+            crate::state_lock::resolve_root(presentation).map_err(|error| error.to_string())?;
         let settings_held_by_agent = stage4.is_some();
+        #[cfg(any(feature = "agent-host", test))]
+        let lock = (!settings_held_by_agent)
+            .then(|| StateLock::acquire(&presentation).map(Arc::new))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        #[cfg(not(any(feature = "agent-host", test)))]
+        let lock = None;
         let views = match stage4 {
             Some(shard) => DeviceViews::open_shard(shard, &host)?,
             #[cfg(any(feature = "agent-host", test))]
-            None => DeviceViews::open(presentation.root())?,
+            None => DeviceViews::open(&presentation)?,
             #[cfg(not(any(feature = "agent-host", test)))]
             None => return Err("Workspace catalog requires a device presentation shard".into()),
         };
@@ -714,6 +720,7 @@ impl DesktopStore {
         let catalog = CatalogOwner::new(backend.clone(), initial)?;
         Self::start(
             presentation,
+            lock,
             root,
             Snapshot {
                 workspaces,
@@ -725,13 +732,14 @@ impl DesktopStore {
     }
 
     fn start(
-        lock: Arc<StateLock>,
+        owner_root: PathBuf,
+        lock: Option<Arc<StateLock>>,
         root: PathBuf,
         snapshot: Snapshot,
         catalog_state: Option<(CatalogOwner, DeviceViews, RemoteAgentBackend)>,
         settings_held_by_agent: bool,
     ) -> Result<Self, String> {
-        let claim = Claim::new(lock.identity())?;
+        let claim = Claim::new(owner_root)?;
         let catalog = catalog_state.is_some();
         let repo_keys = catalog.then(|| Arc::new(RepoKeys::new()));
         let published_workspaces = match (&snapshot.workspaces.loaded, &repo_keys) {
@@ -1531,19 +1539,19 @@ fn keep_unknown_fields(
     }
 }
 
-// StateLock excludes other processes. This registry excludes duplicate owners
-// sharing the same app lease, using filesystem identity rather than path spelling.
-fn claims() -> &'static Mutex<HashSet<(u64, u64)>> {
-    static CLAIMS: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+// The agent admits one GPUI per root. Within a process, consumers also share
+// a single store for the resolved presentation path.
+fn claims() -> &'static Mutex<HashSet<PathBuf>> {
+    static CLAIMS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     CLAIMS.get_or_init(Mutex::default)
 }
-struct Claim((u64, u64));
+struct Claim(PathBuf);
 impl Claim {
-    fn new(identity: (u64, u64)) -> Result<Self, String> {
-        if !claims().lock().unwrap().insert(identity) {
+    fn new(root: PathBuf) -> Result<Self, String> {
+        if !claims().lock().unwrap().insert(root.clone()) {
             return Err("desktop persistence owner already exists for this state root".into());
         }
-        Ok(Self(identity))
+        Ok(Self(root))
     }
 }
 impl Drop for Claim {
@@ -1931,7 +1939,8 @@ mod tests {
         let target = crate::workspace_config::WorkspaceTarget::of(&workspaces.workspaces[0]);
         let lock = Arc::new(StateLock::acquire(&root).unwrap());
         let store = DesktopStore::start(
-            lock,
+            root.clone(),
+            Some(lock),
             root.clone(),
             Snapshot {
                 workspaces: FileState {

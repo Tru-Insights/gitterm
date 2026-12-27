@@ -266,6 +266,16 @@ impl Lifecycle for HealthService {
         &self,
         request: Request<WatchHealthRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
+        #[cfg(target_os = "macos")]
+        let claim = if let Some(floor) = self
+            .agent
+            .stage4_floor()
+            .filter(|_| super::local_owner_server::owner_proof(&request).is_some())
+        {
+            floor.gpui_claims.claim(request.metadata())?
+        } else {
+            None
+        };
         let endpoint = self.endpoint(&request);
         let owner = endpoint.is_some();
         let health = AgentHealth {
@@ -278,22 +288,27 @@ impl Lifecycle for HealthService {
             ..Default::default()
         };
         #[cfg(target_os = "macos")]
-        if owner {
-            if let Some(updater) = &self.agent.updater {
-                return Ok(Response::new(watch_updates(
-                    health,
-                    self.agent.health_activity().subscribe(),
-                    updater.subscribe(),
-                    self.agent.health_activity().remote_access.subscribe(),
-                )));
-            }
-        }
-        let stream = if owner {
-            watch_activity(health, self.agent.health_activity())
-        } else {
+        let updater = self.agent.updater.as_ref().filter(|_| owner);
+        #[cfg(not(target_os = "macos"))]
+        let updater = None::<()>;
+        let stream: HealthStream = match updater {
+            #[cfg(target_os = "macos")]
+            Some(updater) => watch_updates(
+                health,
+                self.agent.health_activity().subscribe(),
+                updater.subscribe(),
+                self.agent.health_activity().remote_access.subscribe(),
+            ),
+            _ if owner => watch_activity(health, self.agent.health_activity()),
             // The fields visible to this principal cannot change in slice 1.
-            Box::pin(stream::once(async move { Ok(health) }).chain(stream::pending()))
+            _ => Box::pin(stream::once(async move { Ok(health) }).chain(stream::pending())),
         };
+        #[cfg(target_os = "macos")]
+        #[allow(clippy::result_large_err)] // Leave tonic status in the response stream.
+        let stream: HealthStream = Box::pin(stream.map(move |event| {
+            let _claim = &claim;
+            event
+        }));
         Ok(Response::new(stream))
     }
 

@@ -231,7 +231,7 @@ fn tru150_browser_server_drop_cannot_retain_a_foreground_waker(cx: &mut TestAppC
             // check of the desktop host's shutdown.
             cx.set_global(crate::safe_mode::SafeMode(true));
             cx.set_global(lifetime.barrier.clone());
-            TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx)
+            TaskHostOwner::start_preview(config, cx)
         })
         .unwrap();
     // Park admission before the server drops its last hook on a Tokio worker.
@@ -278,7 +278,7 @@ fn gpui_host_shutdown_resolves_pending_replies(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn shell_lifetime_holds_host_lock_beyond_quit_and_reaper(cx: &mut TestAppContext) {
+fn preview_task_host_quit_leaves_no_lock(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();
     let fixture = Fixture::new();
@@ -287,13 +287,18 @@ fn shell_lifetime_holds_host_lock_beyond_quit_and_reaper(cx: &mut TestAppContext
     app.update(|cx| cx.set_global(lifetime.barrier.clone()));
     let (config, _) = fixture.config();
     let _owner = app
-        .update(|cx| TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx))
+        .update(|cx| TaskHostOwner::start_preview(config, cx))
         .unwrap();
     cx.run_until_parked();
     app.quit();
-    assert!(HostLock::acquire(fixture.roots.root()).is_err());
     lifetime.finish().unwrap();
-    HostLock::acquire(fixture.roots.root()).unwrap();
+    assert!(
+        !fixture
+            .roots
+            .root()
+            .join(gitterm_core::state_lock::LOCK_FILE)
+            .exists()
+    );
 }
 
 #[gpui::test]
@@ -362,6 +367,10 @@ fn preview_starts_supervised_tasks_at_launch(cx: &mut TestAppContext) {
     assert!(sign.status.success(), "{sign:?}");
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
+    fixture
+        .roots
+        .create_private_dir(fixture.roots.root())
+        .unwrap();
     let lifetime = crate::lifetime::Lifetime::acquire(&fixture.roots).unwrap();
     let (config, _) = fixture.config();
     let hub = HealthHub::fixture(runtime.handle().clone(), agent.state_dir.clone())
@@ -371,7 +380,7 @@ fn preview_starts_supervised_tasks_at_launch(cx: &mut TestAppContext) {
         .update(|cx| {
             cx.set_global(hub);
             cx.set_global(lifetime.barrier.clone());
-            TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx)
+            TaskHostOwner::start_preview(config, cx)
         })
         .unwrap();
 
@@ -391,33 +400,6 @@ fn preview_starts_supervised_tasks_at_launch(cx: &mut TestAppContext) {
     owner.update(cx, |owner, _| owner.shutdown());
     lifetime.finish().unwrap();
     assert_eq!(activity.borrow().message(), "Preview agent stopped");
-}
-
-#[gpui::test]
-fn second_process_host_on_same_root_refused(cx: &mut TestAppContext) {
-    let _test_app = crate::test_app::Cleanup::new(cx);
-    cx.background_executor.allow_parking();
-    let fixture = Fixture::new();
-    fixture.write_iced(vec![task("first", TaskLifecycle::Ready)], vec![]);
-    let (_owner, _) = fixture.start(cx);
-    let seeded = std::fs::read(fixture.copy()).unwrap();
-    // A second lock handle is a separate open file: flock refuses it, as it
-    // would another process.
-    let error = HostLock::acquire(fixture.roots.root())
-        .map(drop)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("already in use"), "{error}");
-    // A second host fails before seeding or binding anything.
-    fixture.write_iced(vec![task("changed", TaskLifecycle::Ready)], vec![]);
-    let (config, _) = fixture.config();
-    let error = cx
-        .update(|cx| TaskHostOwner::start(config, cx))
-        .map(drop)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("already in use"), "{error}");
-    assert_eq!(std::fs::read(fixture.copy()).unwrap(), seeded);
 }
 
 /// The child half of `host_lock_released_after_crash`; a no-op otherwise.

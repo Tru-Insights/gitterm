@@ -153,8 +153,27 @@ pub fn stage9_host_imports() {
     )>;
 }
 
+#[cfg(gitterm_compile_stage9_state_lock)]
+pub fn stage9_state_lock() {
+    use gitterm_core::state_lock::StateLock;
+    let _ = (
+        StateLock::acquire,
+        StateLock::acquire_named,
+        StateLock::acquire_named_in_existing_root,
+        StateLock::try_acquire,
+        StateLock::try_acquire_shared_in_existing_root,
+    );
+}
+
+#[cfg(gitterm_compile_stage9_atomic_writer)]
+pub fn stage9_atomic_writer() {
+    let _ = gitterm_core::atomic_file::write_atomically;
+    let _ = gitterm_core::atomic_file::replace_file_atomically;
+}
+
 #[cfg(gitterm_compile_stage9_layout_writer)]
 pub fn stage9_layout_writer() {
+    let _ = gitterm_core::preview::Preview::claim_writer;
     let _ = gitterm_core::preview::WriterLease::replace_layout;
 }
 

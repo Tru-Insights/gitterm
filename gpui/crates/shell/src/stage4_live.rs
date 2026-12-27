@@ -384,6 +384,9 @@ pub(crate) fn connect(
             )
         })?
         .map_err(startup_connect_error)?;
+        if !session.has_capability(gitterm_core::remote::lifecycle::GPUI_CLAIM_CAPABILITY) {
+            return Err(ConnectError::Waiting("Update agent".into()));
+        }
         // First use: D, then P. The agent decides whether this root counts
         // as supplied (its default root does, even with no P source file in
         // it; another root needs the owner's confirmation), so the app
@@ -398,6 +401,9 @@ pub(crate) fn connect(
             || !session.has_capability(stage4::DEVICE_PRESENTATION_CAPABILITY)
             || !session.has_capability(stage4::CONNECTIONS_CAPABILITY);
         let receipts = if desktop_move {
+            if !session.has_capability(stage4::DESKTOP_FENCE_CAPABILITY) {
+                return Err(ConnectError::Waiting("Update agent".into()));
+            }
             session
                 .activate_desktop_state(&gpui)
                 .await
@@ -460,12 +466,10 @@ pub(crate) fn connect(
     Ok(live)
 }
 
-/// One connect attempt from the "Moving settings" window, under this app's
-/// GPUI root lease (released again: a success restarts the app).
-fn try_connect(source: &Path, trust_new: bool) -> Result<(), ConnectError> {
+/// One connect attempt from the "Moving settings" window.
+pub(crate) fn try_connect(source: &Path, trust_new: bool) -> Result<(), ConnectError> {
     let waiting = |error: anyhow::Error| ConnectError::Waiting(format!("{error:#}"));
     let roots = crate::preview::roots_from_environment(false).map_err(waiting)?;
-    let _lease = crate::lifetime::Lifetime::check_live_startup(&roots).map_err(waiting)?;
     let agent_root = crate::live_catalog_startup::live_agent_root()
         .ok_or_else(|| ConnectError::Waiting("Cannot resolve this Mac's home directory".into()))?;
     connect(&agent_root, source, roots.root(), trust_new, &KeychainVault).map(drop)

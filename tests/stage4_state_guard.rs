@@ -470,8 +470,8 @@ fn live_preference_and_outbox_writers_are_confined_to_their_boundaries() {
         let calls = |token: &str| code.matches(token).count();
         assert_eq!(
             calls("live_selection_path("),
-            if path == shell.join("live.rs") { 3 } else { 0 },
-            "the pre-D path escaped its reader and migration writer in {}",
+            if path == shell.join("live.rs") { 2 } else { 0 },
+            "the pre-D path escaped its reader in {}",
             path.display()
         );
         assert_eq!(
@@ -487,18 +487,6 @@ fn live_preference_and_outbox_writers_are_confined_to_their_boundaries() {
             path.display()
         );
     }
-    let live = production(&std::fs::read_to_string(shell.join("live.rs")).unwrap());
-    let (_, _, writer) = functions(&live)
-        .into_iter()
-        .find(|(name, _, _)| *name == "remember_first_live_source")
-        .expect("pre-D Live source writer");
-    assert!(
-        writer
-            .trim_start_matches('{')
-            .trim_start()
-            .starts_with("if stage4_floor_names_desktop() {\n        return Ok(());\n    }"),
-        "the Live source writer must exit before I/O once D is active"
-    );
     let startup = production(&std::fs::read_to_string(shell.join("lib.rs")).unwrap());
     assert!(
         startup.contains("barrier.register(\"stage4-presentation\", move || {\n                flushing.flush_outbox();"),
@@ -548,6 +536,7 @@ fn client_names_stage4_and_stage6_handoffs() {
             "l",
             "b",
             "q",
+            stage4::STAGE9_CLIENT,
         ]
     );
 }

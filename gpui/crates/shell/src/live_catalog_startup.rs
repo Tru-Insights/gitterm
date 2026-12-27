@@ -45,9 +45,7 @@ impl Waiting {
 
 fn connect(source: &Path, activate: bool, last_saved: bool) -> Result<Prepared, Waiting> {
     let failure = Waiting::failure;
-    let home = dirs::home_dir()
-        .ok_or_else(|| failure("Cannot resolve this Mac's home directory".into()))?;
-    let agent = crate::local_agent::agent_under(&home).map_err(failure)?;
+    let agent = crate::local_agent::system_agent().map_err(failure)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -102,7 +100,7 @@ fn connect(source: &Path, activate: bool, last_saved: bool) -> Result<Prepared, 
 
 /// The Live agent root the startup connects to.
 pub(crate) fn live_agent_root() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".config/gitterm-v6-agent"))
+    crate::local_agent::system_agent_root().ok()
 }
 
 /// The generic launcher floor check (Stage 4, plan §2.2): read-only, before
@@ -111,7 +109,7 @@ pub(crate) fn floor_refusal(agent_root: &Path) -> Option<String> {
     use gitterm_core::stage4::{self, LauncherFloor};
     match stage4::launcher_check(agent_root, stage4::CLIENT_STORES) {
         LauncherFloor::Mount => None,
-        LauncherFloor::UpdateApp { missing } => Some(stage4::refusal(&missing)),
+        LauncherFloor::UpdateApp { missing } => Some(stage4::update_app_text(&missing)),
         LauncherFloor::AgentUnavailable { reason } => {
             Some(format!("{}: {reason}", stage4::AGENT_UNAVAILABLE))
         }
@@ -142,6 +140,7 @@ type CatalogFixture =
 
 enum Connected {
     Restart,
+    MoveSettings(crate::stage4_live::ConnectError),
     Open(Box<crate::LiveStartup>),
     Preview,
 }
@@ -195,11 +194,11 @@ impl MovingWorkspaces {
                 return detection_result(crate::prepare_catalog(&source));
             }
             connect(&source, true, last_saved)?;
-            // Before handoff D only: the restart must start Live once, so
-            // that Live activates D. After that the floor chooses Live.
-            crate::live::remember_first_live_source(&source).map_err(|error| {
-                Waiting::failure(format!("Save Live launch preference: {error:#}"))
-            })?;
+            // Finish the first settings move so the agent's floor selects Live
+            // after the restart.
+            if let Err(error) = crate::stage4_live::try_connect(&source, false) {
+                return Ok(Connected::MoveSettings(error));
+            }
             mark_restart(marker)?;
             Ok(Connected::Restart)
         });
@@ -209,8 +208,7 @@ impl MovingWorkspaces {
                 .update(cx, |view, _| view.preview_requested)
                 .unwrap_or(true)
             {
-                // A prepared Live mount owns the GPUI root lease. Release it
-                // (and its runtime) before mounting Preview.
+                // Drop the unused Live runtime before mounting Preview.
                 cx.background_executor()
                     .spawn(async move { drop(result) })
                     .await;
@@ -219,6 +217,18 @@ impl MovingWorkspaces {
             let detected = view.update(cx, |view, cx| match result {
                 Ok(Connected::Restart) => {
                     cx.restart();
+                    None
+                }
+                Ok(Connected::MoveSettings(error)) => {
+                    let source = view.source.clone();
+                    cx.defer(
+                        move |cx| match crate::stage4_live::show_window(source, error, cx) {
+                            Ok(()) => {
+                                let _ = window.update(cx, |_, window, _| window.remove_window());
+                            }
+                            Err(error) => crate::startup_failure::show(cx, &error.to_string()),
+                        },
+                    );
                     None
                 }
                 Ok(Connected::Open(ready)) => {
@@ -459,7 +469,7 @@ fn finish_detection(
 #[cfg(test)]
 mod floor_tests {
     use super::floor_refusal;
-    use gitterm_core::stage4::{AGENT_UNAVAILABLE, FLOOR_FILE, UPDATE_APP};
+    use gitterm_core::stage4::{AGENT_UNAVAILABLE, FLOOR_FILE};
 
     #[test]
     fn launcher_floor_refuses_before_mounting() {
@@ -471,7 +481,11 @@ mod floor_tests {
             br#"{"schema":1,"active":["zz"]}"#,
         )
         .unwrap();
-        assert!(floor_refusal(root.path()).unwrap().starts_with(UPDATE_APP));
+        assert!(
+            floor_refusal(root.path())
+                .unwrap()
+                .starts_with("Update GitTerm: this GitTerm is older")
+        );
         std::fs::write(root.path().join(FLOOR_FILE), b"{").unwrap();
         assert!(
             floor_refusal(root.path())
@@ -551,8 +565,8 @@ mod retry_tests {
         };
         let protected = ProtectedRoots::new(&root.join("home"), []).unwrap();
         let roots = Arc::new(Preview::validate(&root.join("gpui"), protected).unwrap());
-        let lifetime = crate::lifetime::Lifetime::check_live_startup(&roots).unwrap();
-        let desktop = DesktopStore::with_lock(lifetime.lock.clone()).unwrap();
+        let lifetime = crate::lifetime::Lifetime::check_live_startup(&roots);
+        let desktop = DesktopStore::open(source).unwrap();
         let stage4 = crate::stage4_live::fake::live(
             Arc::default(),
             source,
@@ -594,7 +608,7 @@ mod retry_tests {
                     let protected = ProtectedRoots::new(&check_root.join("home"), []).unwrap();
                     let roots =
                         Arc::new(Preview::validate(&check_root.join("gpui"), protected).unwrap());
-                    let _lease = crate::lifetime::Lifetime::check_live_startup(&roots).unwrap();
+                    let _lease = crate::lifetime::Lifetime::check_live_startup(&roots);
                     opened.set(true);
                 },
                 cx,

@@ -230,7 +230,6 @@ pub struct OwnerWorkspaceEdit {
     /// The workspace receiving a transient Work claim on this edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claims_new_chats: Option<String>,
-    /// STAGE9-FLOOR: older agents ignore this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opened_folder: Option<String>,
     pub closed: Vec<String>,
@@ -365,7 +364,6 @@ pub enum Mutation {
         reason: crate::park::WakeReason,
     },
     CommitOwnerEdit(OwnerWorkspaceEdit),
-    // STAGE9-FLOOR: older agents reject this operation.
     EditRepo {
         workspace_uid: String,
         edit: crate::workspace_config::RepoEdit,
@@ -533,16 +531,7 @@ impl RemoteAgentBackend {
             .mutate(request)
             .await
             .map(tonic::Response::into_inner)
-            .map_err(|err| {
-                // STAGE9-FLOOR: this is the legacy server's JSON decode error.
-                if matches!(mutation, Mutation::EditRepo { .. })
-                    && err.code() == tonic::Code::InvalidArgument
-                    && err.message() == "invalid workspace catalog operation"
-                {
-                    return RemoteAgentClientError::new(super::content::UPDATE_AGENT);
-                }
-                catalog_error("mutate workspace catalog", err)
-            })
+            .map_err(|err| catalog_error("mutate workspace catalog", err))
     }
 
     pub async fn admit_catalog_checkout(

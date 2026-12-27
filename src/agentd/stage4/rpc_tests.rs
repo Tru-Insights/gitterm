@@ -452,7 +452,7 @@ async fn two_devices_patch_their_own_shards_over_rpc() {
 #[tokio::test]
 async fn activation_checks_the_gpui_root_digests() {
     use crate::agentd::protocol::v6::stage4_activation_server::Stage4Activation;
-    let fixture = fixture().await;
+    let fixture = fixture_with(br#"{"theme":"light"}"#, true).await;
     let gpui = fixture.services.host.root().parent().unwrap().join("gpui");
     std::fs::create_dir_all(&gpui).unwrap();
     std::fs::write(gpui.join("layout-a.json"), br#"{"version":1}"#).unwrap();
@@ -502,6 +502,52 @@ async fn activation_checks_the_gpui_root_digests() {
         current.map(|_| ()).map_err(|status| status.code()),
         Err(Code::Aborted)
     );
+}
+
+#[tokio::test]
+async fn activate_desktop_state_fenced_by_agent() {
+    use crate::agentd::protocol::v6::stage4_activation_server::Stage4Activation;
+    use gitterm_core::state_lock::{StateLock, LOCK_FILE};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fixture = fixture_with(br#"{"theme":"light"}"#, true).await;
+    let gpui = fixture.services.host.root().parent().unwrap().join("gpui");
+    let rpc = super::rpc::Stage4ActivationRpc(fixture.services.clone());
+    let activate = |confirmed| {
+        request(
+            pb::ActivateDesktopStateRequest {
+                gpui_root: gpui.to_string_lossy().into_owned(),
+                files: vec![],
+                confirmed,
+            },
+            true,
+            Some(&fixture.proofs[0]),
+        )
+    };
+    let old = StateLock::acquire(&gpui).unwrap();
+    let file = gpui.join(LOCK_FILE);
+    let inode = std::fs::metadata(&file).unwrap().ino();
+    for confirmed in [false, true] {
+        let refused = rpc
+            .activate_desktop_state(activate(confirmed))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        assert_eq!(
+            refused.message(),
+            "An older GitTerm is still running; quit it and retry"
+        );
+    }
+    drop(old);
+    rpc.activate_desktop_state(activate(false)).await.unwrap();
+    let held = StateLock::acquire(&gpui).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+
+    // Active P has no reason to open this file. A linked lock file would
+    // fail StateLock's single-link validation if the RPC tried opening it.
+    std::fs::hard_link(&file, gpui.join("lock-inode-probe")).unwrap();
+    rpc.activate_desktop_state(activate(false)).await.unwrap();
+    drop(held);
 }
 
 /// Review fix 2: a Live GPUI's default root with no `layout-*.json` (a fresh

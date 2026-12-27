@@ -28,6 +28,7 @@ fn authenticate<T>(body: T, token: &str) -> Request<T> {
     request
         .metadata_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    gitterm_core::remote::client::local_owner_headers(&mut request);
     request.metadata_mut().insert(
         gitterm_core::remote::catalog::REQUEST_CAPABILITY,
         gitterm_core::remote::catalog::CAPABILITY.parse().unwrap(),

@@ -67,7 +67,13 @@ reject_host_apis gitterm_compile_stage9_host_imports 'error[E0432]' \
 reject_host_apis gitterm_compile_stage9_preview_fixtures 'error[E0599]' \
     'named `fixture_launch` found for struct `ServiceContext`' \
     'named `recheck_git_work_trees` found for struct `ServiceContext`'
-reject_host_apis gitterm_compile_stage9_layout_writer     'error[E0599]' 'named `replace_layout` found for struct `WriterLease`'
+reject_host_apis gitterm_compile_stage9_state_lock 'error[E0599]' \
+    'named `acquire` found for struct `StateLock`' 'named `acquire_named` found for struct `StateLock`' \
+    'named `acquire_named_in_existing_root` found for struct `StateLock`' \
+    'named `try_acquire` found for struct `StateLock`' \
+    'named `try_acquire_shared_in_existing_root` found for struct `StateLock`'
+reject_host_apis gitterm_compile_stage9_atomic_writer 'could not find `atomic_file` in `gitterm_core`'
+reject_host_apis gitterm_compile_stage9_layout_writer 'error[E0599]' 'named `claim_writer` found for struct' 'cannot find `WriterLease` in `preview`'
 reject_host_apis gitterm_compile_stage9_store_imports 'error[E0432]' \
     '::launch_instructions' '::save_settings' '::write_launch_file' \
     '::save_to' '::create_work_folder' '::commit`' '::commit_for_shutdown'
@@ -79,5 +85,6 @@ scripts/cargo.sh rustc "${fixture[@]}" --features gitterm-browser/agent-host,git
     --cfg gitterm_compile_task_constructor --cfg gitterm_compile_worker_constructor \
     --cfg gitterm_compile_writable_store --cfg gitterm_compile_acp_host_imports \
     --cfg gitterm_compile_stage8_host_imports --cfg gitterm_compile_stage9_host_imports \
-    --cfg gitterm_compile_stage9_layout_writer --cfg gitterm_compile_stage9_preview_fixtures \
+    --cfg gitterm_compile_stage9_layout_writer --cfg gitterm_compile_stage9_atomic_writer --cfg gitterm_compile_stage9_state_lock \
+    --cfg gitterm_compile_stage9_preview_fixtures \
     --cfg gitterm_compile_stage9_store_imports --cfg gitterm_compile_stage9_store_methods

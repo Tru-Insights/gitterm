@@ -19,6 +19,13 @@ pub(crate) struct AgentFixture {
 }
 
 impl AgentFixture {
+    fn agent_root(home: &Path, temporary: &Path) -> PathBuf {
+        std::env::var_os(crate::local_agent::AGENT_ROOT_ENV)
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute() && root.starts_with(temporary))
+            .unwrap_or_else(|| home.join(".config/gitterm-v6-agent"))
+    }
+
     fn catalog_owner(&self) -> gitterm_core::remote::client::RemoteAgentBackend {
         let handshake = AgentClient::default().handshake(&self.config).unwrap();
         crate::local_agent::workspace_catalog_owner(
@@ -52,11 +59,12 @@ impl AgentFixture {
             .unwrap()
             .block_on(backend.catalog_snapshot())
             .unwrap();
-        let lock = std::sync::Arc::new(
-            gitterm_core::state_lock::StateLock::acquire(presentation).unwrap(),
-        );
         gitterm_core::desktop_store::DesktopStore::with_workspace_catalog(
-            lock, source, backend, snapshot, None,
+            presentation,
+            source,
+            backend,
+            snapshot,
+            None,
         )
         .unwrap()
     }
@@ -91,7 +99,7 @@ impl AgentFixture {
     ) -> Self {
         assert!(home.is_absolute() && home.starts_with(temporary));
         assert!(desktop.is_absolute() && desktop.starts_with(temporary));
-        let service = home.join(".config/gitterm-v6-agent");
+        let service = Self::agent_root(home, temporary);
         fs::create_dir_all(&service).unwrap();
         let token_file = service.join("token");
         fs::write(&token_file, uuid::Uuid::new_v4().to_string()).unwrap();
@@ -154,7 +162,7 @@ impl AgentFixture {
             desktop,
             temporary,
             Some(presentation),
-            home.join(".config/gitterm-v6-agent"),
+            Self::agent_root(home, temporary),
             false,
         )
     }
@@ -229,7 +237,7 @@ wait "$child"
                 );
         }
         let child = command.spawn().unwrap();
-        let config = crate::local_agent::agent_under(home).unwrap();
+        let config = crate::local_agent::agent_from_config_dir(&service).unwrap();
         let mut fixture = Self {
             child,
             config,
@@ -371,10 +379,8 @@ fn older_agent_reports_repo_settings_unavailable_after_catalog_connects() {
 #[test]
 fn live_workspace_actions_survive_reconnect_with_historical_bytes_unchanged() {
     use gitterm_core::{
-        desktop_store::DesktopStore, remote::catalog::Mutation, state_lock::StateLock,
-        workspace_config::ParkedInfo,
+        desktop_store::DesktopStore, remote::catalog::Mutation, workspace_config::ParkedInfo,
     };
-    use std::sync::Arc;
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -397,7 +403,7 @@ fn live_workspace_actions_survive_reconnect_with_historical_bytes_unchanged() {
     let connect = || {
         let initial = runtime.block_on(backend.catalog_snapshot()).unwrap();
         DesktopStore::with_workspace_catalog(
-            Arc::new(StateLock::acquire(&presentation).unwrap()),
+            &presentation,
             &desktop,
             backend.clone(),
             initial,
@@ -475,7 +481,6 @@ fn remote_workspace_views_keep_tabs_on_the_owning_agent() {
         desktop_store::DesktopStore,
         remote::catalog::{CATALOG_TAB_ID, Mutation},
         settings::WorkspaceColor,
-        state_lock::StateLock,
         workspace_config::new_work_config,
     };
     use std::sync::Arc;
@@ -549,7 +554,7 @@ fn remote_workspace_views_keep_tabs_on_the_owning_agent() {
     let connect = || {
         let snapshot = runtime.block_on(agent.catalog_snapshot()).unwrap();
         DesktopStore::with_workspace_catalog(
-            Arc::new(StateLock::acquire(&presentation).unwrap()),
+            &presentation,
             &laptop_state,
             agent.clone(),
             snapshot,
@@ -761,7 +766,6 @@ fn retained_agent_terminal_exit_wakes_workspace_with_no_desktop_connected() {
 fn settled_selection_skips_catalog() {
     use gitterm_core::{
         desktop_store::DesktopStore, remote::catalog::Mutation, stage4_settings::DeviceShard,
-        state_lock::StateLock,
     };
     use serde_json::{Map, Value, json};
     use std::sync::{Arc, Mutex};
@@ -797,7 +801,7 @@ fn settled_selection_skips_catalog() {
         .unwrap();
     let shard = Arc::new(Shard::default());
     let store = DesktopStore::with_workspace_catalog(
-        Arc::new(StateLock::acquire(&presentation).unwrap()),
+        &presentation,
         &desktop,
         backend.clone(),
         runtime.block_on(backend.catalog_snapshot()).unwrap(),

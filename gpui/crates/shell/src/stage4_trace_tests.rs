@@ -110,7 +110,7 @@ impl Roots {
     fn new(root: &Path) -> Self {
         let home = root.join("home");
         Self {
-            agent: home.join(".config/gitterm-v6-agent"),
+            agent: root.join("agent"),
             home,
             desktop: root.join("desktop"),
             gpui: root.join("gpui"),
@@ -476,13 +476,8 @@ exec /usr/bin/git "$@"
     let output = root.join("trace.log");
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.env_clear();
-    if let Some(binary) = agent_binary {
-        if no_agent {
-            // An explicit Tasks open must be able to take the bundle fallback.
-            command.env("GITTERM_V6_PREVIEW_TEST_AGENT", binary);
-        } else {
-            command.env("GITTERM_V6_FIXTURE_AGENT", binary);
-        }
+    if let Some(binary) = agent_binary.filter(|_| !no_agent) {
+        command.env("GITTERM_V6_FIXTURE_AGENT", binary);
     }
     if stage7 {
         command.env("GITTERM_STAGE7_AUDIT_CHECKOUT", &roots.checkout);
@@ -835,8 +830,7 @@ fn stage4_trace_child() {
         AgentFixture::start_for_stage4_audit(&roots.home, &roots.desktop, &temporary, &roots.gpui);
     let vault = MemoryVault::default();
     if scenario == stage8::SCENARIO {
-        stage8::exercise(&roots, &vault, &temporary);
-        drop(fixture);
+        stage8::exercise(&roots, &vault, &temporary, fixture);
         phase("finished");
         return;
     }
@@ -2170,6 +2164,7 @@ fn stage7_down(
     };
 
     phase("idle Stage 7 views");
+    cx.update(|cx| cx.set_global(crate::terminal_setup::ExerciseAgentShell));
     window
         .update(&mut cx, |_, window, cx| {
             shell.update(cx, |shell, cx| {
@@ -2229,6 +2224,8 @@ fn stage7_down(
                     shell.active(cx).store.regions.sidebar_mode,
                     SidebarMode::Find
                 );
+                shell.new_claude_chat(None, window, cx);
+                shell.new_terminal(window, cx);
             });
         })
         .unwrap();

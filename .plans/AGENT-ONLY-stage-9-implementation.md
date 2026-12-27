@@ -75,7 +75,7 @@ changes:
   listen, watch and write site outside `agent-host` items, and §1.2's list of
   core wrappers is derived from it. G2 covers the async-std-family crates and
   `open`. G4 watches only watcher, listener, XPC and LaunchServices imports.
-  G5 filters eslogger by PID after capture, fails on dropped events and
+  G5 follows signed-image executions and their descendants by audit token, fails on dropped events and
   states its run time. The dictation scenario runs only in the release proof,
   on the mini. G1–G4 run in the local mini gate, because CI runs only after
   merge.
@@ -313,8 +313,8 @@ close. Both watches wait for events without a response deadline.
 GPUI fetches a display snapshot on a revision while its window is visible,
 with one in flight and a trailing fetch if the revision advances. Hidden
 revisions only dirty the view. Showing a dirty window and completing an
-action each trigger a fetch. Results belong to the link that requested them.
-An older agent refreshes on show and after actions (STAGE9-FLOOR).
+action each trigger a fetch. Results belong to the link that requested them. Slice 5C removes the
+older local agent fallback under the review below.
 
 The task-pane and terminal lifecycle events publish the current labels and
 local callers on change and once per Ready link, including while hidden.
@@ -778,6 +778,52 @@ follows:
   GPUI root lock as an older GPUI gets the refusal; with none, the agent
   takes and releases the lock).
 
+### Slice 5C browser and GPUI floor review
+
+Fable reviewed these changes and the coordinator approved them on 12-27.
+These changes supersede the earlier local browser fallback and lease plan.
+
+- **R1b.** Keep the browser push capability gate. A Ready link without
+  `task_host_browser_push_v1` shows "Browser unavailable", renders the bar
+  once, sends no request on show or Open, and registers no timers in 60 s.
+- **R2b.** A show that starts no fetch redraws the browser bar. Losing the
+  link while hidden and then showing sends no request and renders the bar
+  once. A dirty push-capable show still sends one request and renders the
+  bar once.
+- **R3b.** A failed display fetch stays dirty. The callback only starts a
+  trailing fetch if a revision arrived during the request. A visible failed
+  fetch stays at one request and zero timers for 60 seconds. Hide and show
+  retries once and clears the error after success.
+- **R4b.** Delete the three local fallbacks and `Full`. Snapshot requests
+  require an explicit mode. Missing and `full` modes fail decoding before
+  caller admissions or labels change. The 70-pane push budgets stay in force.
+- **R5b.** Remove the client's `.task-host.lock`, `.stage4-n-client.lock` and
+  `.stage4-v-client.lock` leases together, including standalone Preview task
+  host startup. The desktop store takes a path for the historical presentation
+  root. The client leaves any existing lock files and `live-source.json`
+  intact. First Live activation completes the settings move before restart so
+  the agent's floor selects Live. The file-descriptor inventory allows
+  a Stage 9 process without cutover leases. Preview's in-memory save queue opens no
+  `.writer` file, and the legacy writer API is behind `agent-host`.
+- **R6b.** A guard owned by the Watch response stream releases the claim at
+  disposal without sending an event. On a conflict, an exited holder PID
+  permits the replacement. The same instance can reconnect, and disposal of
+  its old stream cannot clear the replacement claim. Competing Handshake and
+  owner RPCs use the same admission check. There is no claim timer or idle
+  wake. Live and Preview claims use separate root keys.
+- **R7b.** Fence the root only around the agent's P digest and source reads.
+  Active P does not open the lock. A busy lock before P activates produces
+  the older-GitTerm refusal. An available lock is released with the existing
+  file left in place. An absent root supplies no files and is never created
+  to acquire the fence.
+- The Stage 9 client marker is required on local owner requests at runtime.
+  The Stage 4 floor file still records only migrations, so replacing the app
+  and agent with Stage 8 does not leave a Stage 9 marker behind. The local
+  owner interceptor, owning legacy bearer and TaskHostLink check the floor.
+  Relay admission checks the same floor before stripping local metadata.
+  Older remote Macs keep their R1 client paths, including the Claude
+  guidelines seed for a remote launch with no tools workspace.
+
 ## 3. R4: bounded processing, latency and memory
 
 **Cost per event at real size** (70 panes, about 40 workspaces, a 10,000-event
@@ -1128,97 +1174,66 @@ That command covers lib and bin targets only, which is the shipped code,
 
 **G5 · Runtime process audit** (`scripts/audit-client-runtime.sh`).
 
-- **When (decided).** On the gate machine (the mini), once per batch gate
-  for PRs touching `gpui/`, `crates/gitterm-core/`, `crates/gitterm-browser/`,
-  `proto/` or `Cargo.lock` (those are the trigger paths), and for the release
-  proof. The coordinator runs it and acts on failures. eslogger needs root
-  and Full Disk Access. The owner grants Full Disk Access to the gate
-  terminal once, and adds a passwordless sudoers entry on the mini that is
-  limited to `/usr/bin/eslogger` (O9). Both grants can be removed after the
-  mini no longer needs the gate. The script runs `sudo -n eslogger` and
-  fails as an error, not a pass, if sudo asks for a password.
-- **Run time.** The per-PR run is 13 scenarios × 4 agent states, at about
-  20 s each (launch to ready about 5 s, scenario about 10 s, quit about 3 s,
-  post-filter about 2 s), plus a 10 s idle phase per state: about 18 minutes.
-  The script has a hard cap of 30 minutes and fails as an error past it. The
-  release proof adds the dictation scenario (4 states, about 40 s each) and
-  the 65 s idle phase per state: about 25 minutes in all. Slice 6 records the
-  measured times in its PR.
-- **Setup.** It launches the **shipped** GPUI binary with isolated `HOME`,
-  `GITTERM_V6_CONFIG_DIR`, `GITTERM_GPUI_CONFIG_DIR`,
-  `GITTERM_V6_AGENT_CONFIG_DIR` and `TMPDIR` under `$D`. The audit, standing
-  in for the OS supervisor, starts an isolated agent; GPUI does not. The UI is
-  driven with the existing isolated-HOME, AX and CGEvent-by-PID recipe.
-- **Processes and files (authoritative).** Run
-  `sudo -n eslogger exec fork create rename unlink close open link clone copyfile truncate --format json`
-  for the whole scenario. eslogger has no PID filter, so it records every
-  process. **After capture** the script keeps the events whose process is the
-  GPUI PID or a descendant (the descendant set is built from the captured
-  `fork` and `exec` events, by audit token, so a reused PID is not
-  confused). **Dropped events are an error:** a gap in the messages'
-  `global_seq_num` (or in a process's `seq_num`) fails the run as an error,
-  not a pass, because a dropped event could be the violation. The audit fails
-  on:
-  - any `exec` or `fork` whose parent is GPUI, except the fixture
-    `launchctl` that `S/os_activation.rs` runs (its path and arguments are
-    checked against the three allowed vectors);
-  - **any** `create`, `rename`, `unlink`, `link`, `clone`, `copyfile`,
-    `truncate` or `close`-with-modification by GPUI outside the framework
-    allowlist, wherever it is. The allowlist is path prefixes, each with a
-    reason: `~/Library/Caches/com.cree8.gitterm.gpui`, `~/Library/WebKit/…`,
-    Saved Application State, the scoped `gpui.stderr.log` and rotation
-    (W1), the Safe Mode marker (W2), `presentation-outbox.json` and its
-    atomic staging file in the GPUI root (W15), and the
-    `gitterm-v6-startup-<uuid>` marker in the user temp directory (W16).
-    The agent owns the instance lock (§2.12). Keychain writes run in
-    `securityd`;
-  - any GPUI `open` of a `models/*.bin` file.
-- **Launches through LaunchServices or XPC.** `cx.open_url` (a URL or file
-  click, Stage 8 E3) asks LaunchServices, and launchd runs the target, so
-  its `exec` parent is launchd, not GPUI. An XPC service launch looks the
-  same. The audit lists every `exec` whose responsible process is GPUI (the
-  ES `responsible_audit_token`; slice 0 confirms eslogger prints it on the
-  gate machine) and fails on any that is not the scenario's own click target.
-  Where the OS does not report a responsible process, such launches are out
-  of the audit's reach; G2 (no direct spawn) and G4 (no XPC or LaunchServices
-  open import beyond the allowlist) cover them.
-- **Cross-check without root, in CI after merge.** Hosted runners give no
-  Accessibility permission, so the UI cannot be driven there. The CI
-  cross-check is reduced to **launch, idle and quit**:
-  - sample GPUI's descendants every 25 ms (`proc_listchildpids` through a
-    small `examples/process_audit.rs`);
-  - snapshot and diff the whole isolated `HOME` tree before and after;
-  - check listeners every second with
-    `lsof -nP -a -p $PID -iTCP -sTCP:LISTEN`, `-iUDP` and `lsof -a -p $PID -U`.
+The coordinator and Fable approved this revision on 2026-12-27. The 52-case
+driven UI run, disposable login and activation catalog are superseded.
 
-  Any child process, any change outside the allowlist, or any listener fails
-  the run.
-- **Scenarios**, each with the agent enabled, unavailable, outdated and
-  restarted mid-run: startup; open a workspace; new chat; terminal; Find; open
-  a file and an artifact; Open in browser; Open in editor; attach an image;
-  Preview mode (with the agent unavailable or outdated it must show the
-  read-only panel and spawn nothing); Safe Mode; Start agent (fake
-  activation); quit. That is the per-PR set.
-- **Dictation scenario (decided): release proof only, on the mini, never on
-  the laptop.** The mini plays a `say` phrase into the loopback device slice
-  0 names (a virtual output looped to the default input; the speakers stay
-  muted) while the AX driver presses the shortcut. It asserts that the only
-  `Dictate` stream reaches the loopback endpoint, that a remote workspace's
-  fake remote agent receives no `Dictation` call, and that the text lands in
-  the composer.
-- **Idle phase:** 10 s with zero GPUI file events, zero children and zero
-  listeners, and GPUI CPU time within the desktop budget. A 10 s window
-  cannot see loops with a longer period: the 15 s loops (B2, B9) and the
-  task host's 15 s deadline (B7) would not fire in it. The timer source check
-  in G2 covers those loops; the release proof runs the idle phase for 65 s as
-  well.
-- **Negative control:** the same matrix run against the last v6 release
-  bundle must report its known violations, which the script names: it opens
-  the model file, starts the Preview agent child, spawns `osascript` for a
-  notification, writes `settings.json` on a theme change, and creates
-  `.task-host.lock`. If it reports none, the audit is broken. A second
-  control truncates a captured log to make a `global_seq_num` gap and must
-  fail as an error.
+- **Every gate and macOS CI.** Run `audit-client-runtime.sh idle <bundle> <sampler>`
+  on the shipped bundle with an isolated HOME, config roots and TMPDIR. Launch,
+  idle for ten seconds and quit in two states, first without an agent and then
+  with the audit's own bundled loopback agent. Both use Preview to avoid Live
+  enrollment in the login Keychain. The disposable agent uses the existing
+  private fixture Keychain interposer. The app is neither interposed nor driven
+  through the UI. Sample children every 25 ms, check TCP/UDP/UNIX listeners once
+  a second and diff the whole HOME tree. The snapshot observes the tree shared
+  with the fixture agent and cannot assign its writes to a process. The with-agent
+  fixture seeds the agent's empty Preview scratch lease before the comparison.
+  An unexpected change, listener or child fails the check.
+- **Trace coverage.** The checked
+  [runtime coverage table](../gpui/ownership-guard/runtime-coverage.md) maps each
+  of the 13 scenarios and four agent states to a trace, a justified shared
+  route or release proof. It identifies which entry point is exercised. The
+  interposer includes the Darwin rename, clone, copy, directory, link, symlink
+  and descriptor-truncate variants. A rootless control starts a real
+  `vfork` child and proves the descendant sampler detects it. A normal C
+  interposer cannot wrap `vfork` safely because the child shares the caller's
+  stack. Endpoint Security supplies independent process events at release.
+- **Installed release proof on the mini only.** The operator closes GitTerm
+  before running the release mode. G4 checks the installed executable and
+  signature. The capture must show the process exec with that path, signing
+  identifier, team and CDHash. It subscribes before launch and verifies create,
+  rename, delete and exec probes both before launch and at the end. Global and
+  per-event sequence gaps fail. The audited process set follows every exec of
+  that image and its descendants by audit token, including overlapping restarts.
+  The printed results contain only followed process effects, proof status and
+  audit diagnostics. The system-wide raw capture stays on that Mac in a private
+  mode-0700 directory. The release cap is 90 minutes.
+- **Release scenarios.** The operator uses `mark "<scenario>"` in a second
+  terminal. The mark is a file creation in the same capture, and marks made
+  with no live audited app fail. The first verified exec starts startup and
+  the startup mark ends it. Bracket the other actions with two marks. Mark quit
+  before quitting and run `finish` once GitTerm has closed. Startup, quit,
+  Open in browser and Start agent require their captured exec, exit,
+  app-responsible click-target exec and exact launchctl bootstrap or kickstart
+  vector, respectively. Missing evidence is **not proven**. For the remaining
+  actions, paired marks delimit the operator's observation and the audit checks
+  the captured process effects in that interval. Include 65 seconds of idle
+  with zero followed file activity or process launches. The optional Swift
+  helper requires a live capture member with the matching executable path and
+  running code hash. It needs Accessibility only when used to drive a window.
+- **Allowlist.** Derive HOME and config roots from the real launch environment
+  for the installed proof. Filesystem exceptions are the framework caches,
+  Saved Application State, W1 scoped stderr and rotation, W2 startup marker,
+  W15 presentation outbox and atomic staging, and W16 retry marker. A model
+  open, mutation outside the allowlist or unexpected descendant or
+  app-responsible launch fails. The OS may omit a responsible token, and a
+  browser already running may open a URL without an exec. Use G2 and G4 for
+  the former blind spot and mark the latter unproven.
+- **Controls.** The last-v6 disposable bundle's rootless Preview startup must
+  show `.task-host.lock`. The run also reports a Preview agent child if the old
+  bundle starts one headlessly. Model open, `osascript` and the
+  `settings.json` write are proven by the reader's negative controls only.
+  Outdated on the shipped binary remains unproven without a real outdated
+  agent observation. Deliberate sequence gaps must exit 2.
 
 **Release proof** (master plan, run and recorded in the Stage 9 PR):
 
@@ -1226,11 +1241,10 @@ That command covers lib and bin targets only, which is the shipped code,
    head, and again in CI after merge, for every supported client, including
    Preview and Safe Mode builds. The 1(b)–8 guards still pass. The
    Stage 2 packaging guard confirms that no Iced entry point (D14) ships.
-2. G5 passes on the mini for the full scenario matrix, the dictation
-   scenario included, with the 65 s idle phase and no dropped events. Its
-   negative controls fail as expected. Allowed exceptions are only the
-   `CLIENT_OWNED` rows, OS-protected connect credentials, framework caches
-   and the iOS OS input path.
+2. G5 passes both states at the gate and records the installed release proof
+   on the mini with a 65 s idle phase and no dropped events. Its negative
+   controls detect their planted effects. The separate dictation evidence in
+   §3 still requires the mini's approved input and remote-call setup.
 3. **Client-closed proof.** With every client closed, restart the agent
    against a fixture with active workers and uncertain receipts. Verify each
    outcome, retained identity and task and phone recovery (the Stage 5 and 6
@@ -1261,8 +1275,8 @@ its slice is reverted.
 | 3 | GPUI cutover | `Engine` becomes capture on its own thread plus a `Dictate` stream to the local agent; the `Connecting` phase with its three steps (§2.4) and `Started`; the microphone opens after `Accepted`; capture ID binding; the in-process authorization status and request, and the zero-frame fallback (§2.5); the origin-release observation; the quit drain; `DictationIndicator` entity; status-driven availability through `WatchStatus`; `stt_enabled` live from `HostSettings`; `[STT]` text moves to the indicator; delete the GPUI model path and `Transcriber` use; GPUI `stt` → `gitterm-core/stt-capture` | The existing `S/dictation.rs` tests, ported to a fake agent (origin kept across a focus switch, closed or replaced pane writes nowhere, capture layers respected, Preview refusal, second toggle during transcription, silent, empty and failed results); new: `unavailable_agent_never_opens_microphone` (engine `start` count 0 for stopped, outdated, missing model, `ACTIVE`); `connecting_phase_toggle_focus_close_and_timeout` (in each step: a second toggle aborts, focus change keeps the origin, a closed origin cancels, no `Accepted` in 2 s and no `Started` in 10 s time out; engine `start` count 0 before `Accepted`, stream dropped on its thread after); `indicator_text_per_connecting_step`; `capture_runs_off_ui_thread` (the fake engine records its thread; start and drop on the same non-UI thread); `running_stats_use_pre_resample_samples`; `denied_status_never_opens_device` (Denied and Restricted: engine `start` count 0, settings action shown); `not_determined_requests_before_start` (no `Start` until the fake request answers; a grant then records; a refusal shows the denied text; a toggle during the prompt returns to `Idle`); `muted_or_virtual_device_zero_frames_show_device_text` (Authorized, exact zeros: the fallback text, `Cancel` at stop, no `STALLED`); `unreadable_status_falls_back_to_zero_detection`; `paused_agent_does_not_interrupt_ten_seconds_of_recording`; `agent_restart_mid_recording_replays_the_whole_take`; `device_error_finishes_two_minutes_of_audio`; `closing_origin_during_recording_stops_capture`; `quit_during_capture_cancels_within_1s`; `stt_enabled_follows_host_settings_live` (off: next toggle shows "Dictation off"; an accepted capture finishes; on again: available without restart); `remote_pane_dictates_to_local_loopback` (the fake remote agent gets zero `Dictation` calls; the text reaches the remote composer through the existing path); `restart_transcribing_resend_failure_then_click_inserts_once_in_composer`; `missing_result_automatically_resends_after_deadline`; `closed_destination_releases_kept_take`; `app_quit_releases_kept_take`; `silent_recording_sends_cancel_not_finish`; `auto_stop_at_600s` (simulated clock); `stt_errors_shown_in_indicator`; `pulse_and_progress_render_only_indicator` (render counters); the idle budget assertion from §3 |
 | 4a | Recreate directory and resume (W11, implemented) | GPUI sends a separate `Find.RecreateDirectory` request before resuming. The agent matches the request to the current recorded cwd and creates it using a cancellation-aware, symlink-safe directory walk. No workspace-catalog containment applies | `find_recreate_directory_requires_owner_action`; `find_sidebar_review_f4_recreate_managed_worktree_uses_repo_workspace`; `stage7_agent_down_trace` with a planted client mkdir |
 | 4b | Unowned client work (P6, P11, B3, implemented) | P6: GPUI asks the agent's PR review action for the checkout and uses its reply. P11: the agent's Claude registry owns external Codex process observation. B3: the PTY emits the URL to the run tab and only the changed visible bottom panel is notified | `pr_review_checkout_is_resolved_by_owner`; `hosted_codex_cards_follow_the_launch_across_bash_and_reattach`; `run_url_uses_pty_event_without_scanning_panes`, `run_url_desktop_source_has_no_pane_scan` and `run_url_change_notifies_only_the_bottom_panel` |
-| 5 | Stage 9 floor, Preview, lock and core gating | Raise the local client floor through the Stage 4 mechanism. Delete every `STAGE9-FLOOR` item Stage 8 leaves: **both** Preview compatibility spawns in `S/chat/preview_agent.rs` (P1 `serve --preview-claude <root> <cwd> <uid>` and P2 `serve --addr 127.0.0.1:0`, or Stage 8's recorded literal) and **both** branches that choose them (no agent installed; `Handshake` without `preview_agent_v1`), so Preview shows Stage 8's read-only panel in both cases with no **Start agent**, **Update agent** or **Update now** (P3); and the agent's legacy `ReadFile`/`ListDir` handlers, which the agent now refuses for every caller (only the directory-only picker `ListDir` stays). The client's legacy-shape sender for older remote hosts stays (R1). Remove the STAGE9-FLOOR shared-guidelines seed in `S/chat/remote.rs` when the legacy Claude launch is cut over, and drop its three `ensure_guidelines_file` core-allowlist rows. Delete `Lifetime::acquire`'s directory creation and lock; add the agent's single-instance claim and its `ActivateDesktopState` fence (§2.12). Move core's and `gitterm-browser`'s spawn, listen, watch and write entry points and the `notify`, `warp` and `axum` dependencies behind `agent-host` (§4, Structure). **Stage 8 tests changed or replaced:** `legacy_handlers_listed` is replaced by `no_stage9_floor_markers_remain`; `gpui_spawns_only_os_activation` loses its `S/chat/preview_agent.rs` exception (only `S/os_activation.rs` is allowed, and a planted P1 or P2 vector now fails it); `preview_runs_bundle_agent` keeps its `PreviewAgent` assertions and drops the compatibility-spawn ones, which the two Preview tests below replace | `stage9_floor_refuses_older_clients` (a fixture client below the floor gets "Update GitTerm"); `preview_without_agent_spawns_nothing` (no agent installed: no child process by descendant sampling, the read-only panel, no Start, Update agent or Update now); `preview_with_pre_stage8_agent_spawns_nothing` (an agent whose `Handshake` lacks `preview_agent_v1`: the same assertions); `legacy_read_shapes_refused_for_every_caller` (with and without `gitterm-stage8: v1`, local owner and shared bearer); `picker_listdir_still_served`; `legacy_shape_sent_only_to_remote_without_content_v1` (R1); `no_stage9_floor_markers_remain` (counts 0); `second_gpui_instance_refused_by_agent`, `gpui_creates_no_lock_file`, `activate_desktop_state_fenced_by_agent` (§2.12); `core_host_entry_points_need_agent_host` (compile probes: each gated function, in both crates, fails to build in a fixture crate without `agent-host`) |
-| 6 | Final guard | G1–G4 and the core-side scan in `scripts/check-client-ownership.sh`, called by the local mini gate on every PR and by CI after merge, with negative controls; the G5 script on the mini (sudoers check, PID filter, drop detection, run-time cap) and its CI launch, idle and quit cross-check; the `CLIENT_OWNED` table; the pinned clippy list; the timer allowlist; the inventory test from slice 0 becomes part of the guard | The guard tests themselves; each negative control must fail |
+| 5 | Stage 9 floor, Preview, lock and core gating | Raise the local client floor through the Stage 4 mechanism. Delete every `STAGE9-FLOOR` item Stage 8 leaves: **both** Preview compatibility spawns in `S/chat/preview_agent.rs` (P1 `serve --preview-claude <root> <cwd> <uid>` and P2 `serve --addr 127.0.0.1:0`, or Stage 8's recorded literal) and **both** branches that choose them (no agent installed; `Handshake` without `preview_agent_v1`), so Preview shows Stage 8's read-only panel in both cases with no **Start agent**, **Update agent** or **Update now** (P3); and the agent's legacy `ReadFile`/`ListDir` handlers, which the agent now refuses for every caller (only the directory-only picker `ListDir` stays). The client's legacy-shape sender for older remote hosts stays (R1). Keep the reachable shared-guidelines seed in `S/chat/remote.rs` and its three core-allowlist rows under R1. Delete `Lifetime::acquire`'s directory creation and lock; add the agent's single-instance claim and its `ActivateDesktopState` fence (§2.12). Move core's and `gitterm-browser`'s spawn, listen, watch and write entry points and the `notify`, `warp` and `axum` dependencies behind `agent-host` (§4, Structure). **Stage 8 tests changed or replaced:** `legacy_handlers_listed` is replaced by `no_stage9_floor_markers_remain`; `gpui_spawns_only_os_activation` loses its `S/chat/preview_agent.rs` exception (only `S/os_activation.rs` is allowed, and a planted P1 or P2 vector fails it); `preview_runs_bundle_agent` keeps its `PreviewAgent` assertions and drops the compatibility-spawn ones, which the two Preview tests below replace | `stage9_floor_refuses_older_clients` (a fixture client below the floor gets "Update GitTerm"); `preview_without_agent_spawns_nothing` (no agent installed: no child process by descendant sampling, the read-only panel, no Start, Update agent or Update now); `preview_with_pre_stage8_agent_spawns_nothing` (an agent whose `Handshake` lacks `preview_agent_v1`: the same assertions); `legacy_read_shapes_refused_for_every_caller` (with and without `gitterm-stage8: v1`, local owner and shared bearer); `picker_listdir_still_served`; `legacy_shape_sent_only_to_remote_without_content_v1` (R1); `no_stage9_floor_markers_remain` (counts 0); `second_gpui_instance_refused_by_agent`, `gpui_creates_no_lock_file`, `activate_desktop_state_fenced_by_agent` (§2.12); `core_host_entry_points_need_agent_host` (compile probes: each gated function, in both crates, fails to build in a fixture crate without `agent-host`) |
+| 6 | Final guard | G1–G4 and the core-side scan in `scripts/check-client-ownership.sh`, called by the local mini gate on every PR and by CI after merge, with negative controls; the G5 two-state rootless run on the mini and CI, checked coverage table, and installed release proof on the mini (capture before launch, signed-image and audit-token tracking, marks, probes, drop detection and run-time cap); the `CLIENT_OWNED` table; the pinned clippy list; the timer allowlist; the inventory test from slice 0 becomes part of the guard | The guard tests themselves; each negative control must fail |
 | 7 | Release proof | Run and record §4 "Release proof" 1–6 | (evidence, recorded in the PR) |
 
 Slices 1, 2 and 2i are additive. Slice 3 is the dictation cutover. Slices
@@ -1368,7 +1382,7 @@ so no Stage 9 slice touches them.
 | O6 | Preview's agent | *Decided:* follow Stage 8's local-owner `PreviewAgent` stream (D11). Stage 9 deletes both `STAGE9-FLOOR` compatibility spawns (P1, P2), both branches that choose them, and the legacy read handlers (slice 5) | Coordinator, decided |
 | O7 | Client runtime files and calls | *Decided:* The client keeps the scoped launchctl call, `gpui.stderr.log` (W1), the Safe Mode marker (W2), the presentation outbox (W15), and the startup retry marker (W16). The recovery marker follows Stage 8 W6 (Stage 6). The agent owns the instance lock (C9) | Coordinator, decided |
 | O8 | A time-window STT quota | **None.** Only the host's own owner is admitted, and one capture runs at a time | Coordinator |
-| O9 | Run eslogger on the mini for G5 | **decided 2026-12-14**. The mini only. Grant Full Disk Access to the gate terminal and add a passwordless sudoers entry limited to `/usr/bin/eslogger` using `visudo`. Both grants can be removed afterwards. CI runs the launch, idle and quit cross-check | Owner (one-time action) |
+| O9 | Run eslogger on the mini for G5 | **decided 2026-12-14**. The mini only. Grant Full Disk Access to the gate terminal and add a passwordless sudoers entry limited to `/usr/bin/eslogger` using `visudo`. Both grants can be removed afterwards. The per-gate and CI check is rootless | Owner (one-time action) |
 | O11 | If the latency bar fails only under launchd | **Measure first; do not pre-empt.** If it fails, the options are a lower Whisper thread count, or `ProcessType` in the plist the installer writes (`Interactive` lifts launchd's limits for the whole agent, so it needs the owner). Slice 0's numbers decide | Coordinator; owner if `ProcessType` |
 | C1 | Attachments | *Decided:* Stage 8 D8. The agent's `PrepareImage` keeps `sips`, so output bytes match v6. Former slice 5a and O10 are deleted | Coordinator, decided |
 | C2 | Turn snapshots | *Decided:* Stage 8 M1. Former slice 5b's snapshot part is deleted | Coordinator, decided |
@@ -1376,12 +1390,12 @@ so no Stage 9 slice touches them.
 | C4 | Dictation concurrency | *Decided:* concurrency 1 with `ALREADY_ACTIVE`; no queue, no `BUSY`, no `QUEUED` | Coordinator, decided |
 | C5 | Sample format | *Decided:* f32 frames (about 64 kB/s over loopback), so transcripts can match v6 exactly. The former "PCM16 on the wire" behaviour change is deleted | Coordinator, decided |
 | C6 | Model trial load | *Decided:* only at transfer, install or adoption. Adoption of an existing model file counts as an install, because it is a one-time copy (§2.7 step 7). These three are the only triggers. The receipt is trusted afterwards; no load at service start | Coordinator, decided |
-| C7 | G5 authority | *Decided:* eslogger on the mini, once per batch gate for PRs touching `gpui/`, `crates/gitterm-core/`, `crates/gitterm-browser/`, `proto/` or `Cargo.lock`, plus the release proof. The per-PR run takes about 18 minutes, capped at 30. The coordinator acts on failures. O9 stays the owner's | Coordinator, decided |
+| C7 | G5 authority | *Revised 2026-12-27:* run the same rootless two-state check for every gate and in CI. Endpoint Security runs only on the mini for installed release proof with a 90-minute cap. The coordinator acts on failures. O9 stays the owner's | Coordinator, decided |
 | C8 | Guard structure | *Decided:* the spawn, listen, watch and write entry points of core and `gitterm-browser` go behind their `agent-host` features. G1 checks features and edges, not crate presence. The core-side scan pins what stays outside. G4 checks the GPUI binary's watched imports on every PR against a reviewed allowlist | Coordinator, decided |
 | C9 | Single-instance lock | *Decided:* the agent owns the lifetime lock. Its jobs go to 1(b), Stage 4, Stage 6 and the agent (W3, §2.12): the agent refuses a second local-owner GPUI session per root, and LaunchServices keeps handling normal relaunches. User-visible differences are in §6.20 | Coordinator, decided |
 | C10 | Legacy read shape to older remote hosts | *Decided:* keep v6 behaviour. A Stage 9 client still sends the legacy shape to a remote host whose agent lacks `content_v1`; that agent does the read (R1). Only the agent's legacy handlers are deleted | Coordinator, decided |
 | C11 | Preview below the floor | *Decided:* with no agent installed, or an agent older than Stage 8, Preview shows Stage 8's read-only panel, with no **Start agent**, **Update agent** or **Update now** in any state. Preview stops working on such a Mac (§6.13) | Coordinator, decided |
-| C12 | G5 dictation scenario | *Decided:* release proof only, on the mini, with audio played into a muted or loopback output that slice 0 names. Never on the laptop. The per-PR G5 runs every other scenario | Coordinator, decided |
+| C12 | G5 dictation scenario | *Decided:* release proof only, on the mini, with audio played into a muted or loopback output that slice 0 names. Never on the laptop. The checked G5 table assigns headless trace and installed release evidence | Coordinator, decided |
 | C13 | Where G1–G4 run | *Decided:* CI runs only after merge, so G1–G4 and the core-side scan run in the local mini gate on every PR. CI repeats them after merge | Coordinator, decided |
 
 Skipped as out of scope:

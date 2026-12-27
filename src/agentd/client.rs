@@ -319,9 +319,10 @@ mod tests {
             token_ref: "env:GITTERM_AGENT_PHASE4_TEST_TOKEN".to_string(),
         });
 
+        let picker = gitterm_core::remote::content::PICKER_WORKSPACE;
         let directory = backend
             .list_dir(
-                "workspace".to_string(),
+                picker.to_string(),
                 root.path().to_string_lossy().to_string(),
                 root.path().to_string_lossy().to_string(),
                 false,
@@ -330,16 +331,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(directory.remote_id, "phase4");
-        assert_eq!(directory.workspace_id, "workspace");
+        assert_eq!(directory.workspace_id, picker);
         let entries: Vec<(String, bool)> = directory
             .entries
             .into_iter()
             .map(|entry| (entry.name, entry.is_dir))
             .collect();
-        assert_eq!(
-            entries,
-            vec![("src".to_string(), true), ("Cargo.toml".to_string(), false),]
-        );
+        assert_eq!(entries, vec![("src".to_string(), true)]);
 
         server.abort();
     }

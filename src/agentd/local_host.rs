@@ -3666,7 +3666,7 @@ mod tests {
         .unwrap();
         let (guard, old) = ready_browser_link(&host);
         let snapshot = |link_generation, caller: &str| BrowserUiRequest::Snapshot {
-            mode: Default::default(),
+            mode: gitterm_browser::browser_mcp::BrowserSnapshotMode::Publish,
             labels: Default::default(),
             callers: vec![caller.into()],
             link_generation,
@@ -3675,6 +3675,17 @@ mod tests {
             .browser_ui(snapshot(old.clone(), "old"))
             .await
             .unwrap();
+        for mode in [None, Some(serde_json::json!("full"))] {
+            let mut wire = serde_json::json!({
+                "Snapshot": {"labels": {"planted": "label"}, "callers": ["planted"], "link_generation": old}
+            });
+            if let Some(mode) = mode {
+                wire["Snapshot"]["mode"] = mode;
+            }
+            assert!(serde_json::from_value::<BrowserUiRequest>(wire).is_err());
+            assert!(host.browser_terminal_caller("old"));
+            assert!(!host.browser_terminal_caller("planted"));
+        }
         let queued = snapshot(old.clone(), "old");
         drop(guard);
         let (_guard, new) = ready_browser_link(&host);
@@ -3869,12 +3880,13 @@ mod tests {
         .await;
         assert_ne!(status["result"]["isError"], true);
         std::fs::remove_file(profile.join("DevToolsActivePort")).unwrap();
+        let (_new_link, generation) = ready_browser_link(&host);
         owner
             .browser_ui(gitterm_browser::browser_mcp::BrowserUiRequest::Snapshot {
-                mode: Default::default(),
+                mode: gitterm_browser::browser_mcp::BrowserSnapshotMode::Display,
                 labels: Default::default(),
                 callers: vec![],
-                link_generation: String::new(),
+                link_generation: generation,
             })
             .await
             .unwrap();

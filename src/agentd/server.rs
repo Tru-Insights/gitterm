@@ -76,8 +76,11 @@ pub use gitterm_core::harness::remote_chat::CLAUDE_CHAT_PERSISTENT_CAPABILITY;
 pub const PHONE_CAPABILITY: &str = "phone";
 
 /// Hard ceiling for one ReadFile stream; requests may ask for less.
+#[cfg(target_os = "macos")]
 const READ_FILE_DEFAULT_MAX_BYTES: u64 = 2_000_000;
+#[cfg(target_os = "macos")]
 const READ_FILE_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "macos")]
 const READ_FILE_CHANNEL_DEPTH: usize = 4;
 const PICKER_WORKSPACE: &str = "workspace-picker";
 
@@ -450,6 +453,8 @@ impl GitTermAgentService {
         ];
         if self.health_root.is_some() {
             capabilities.push(super::lifecycle::CAPABILITY.into());
+            #[cfg(target_os = "macos")]
+            capabilities.push(gitterm_core::remote::lifecycle::GPUI_CLAIM_CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
         if self.updater.is_some() {
@@ -1677,6 +1682,7 @@ impl GitTermAgent for GitTermAgentService {
         let workspace_client = has_workspace_capability(request.metadata());
         #[cfg(target_os = "macos")]
         let floor_end = if let Some(floor) = &self.stage4_floor {
+            floor.check_stage9(request.metadata())?;
             let stores = Arc::new(super::stage4::floor::SessionStores::legacy_task_link(
                 request.metadata(),
             ));
@@ -1767,7 +1773,7 @@ impl GitTermAgent for GitTermAgentService {
         let proven = super::local_owner_server::owner_proof(&request).is_some();
         let desktop = self.desktop.clone().filter(|_| proven);
         // A local desktop must name every active Stage 4 handoff, or it
-        // would keep writing stores the agent now owns ("Update app").
+        // would keep writing stores the agent now owns ("Update GitTerm").
         #[cfg(target_os = "macos")]
         if proven || desktop_pid.is_some() {
             if let Some(floor) = &self.stage4_floor {
@@ -1801,6 +1807,10 @@ impl GitTermAgent for GitTermAgentService {
         };
 
         let mut capabilities = self.health_capabilities();
+        #[cfg(target_os = "macos")]
+        if proven && self.stage4.is_some() {
+            capabilities.push(gitterm_core::stage4::DESKTOP_FENCE_CAPABILITY.into());
+        }
         #[cfg(all(target_os = "macos", feature = "stt"))]
         if self.dictation.is_some() && dictation_owner {
             capabilities.push(super::dictation::CAPABILITY.into());
@@ -2026,25 +2036,11 @@ impl GitTermAgent for GitTermAgentService {
                 "workspace content requires a host catalog",
             ));
         }
-        let stage8 = has_content_capability(request.metadata());
-        if stage8 && request.get_ref().workspace_id != PICKER_WORKSPACE {
+        if request.get_ref().workspace_id != PICKER_WORKSPACE {
             return Err(use_workspace_shape());
         }
-        if Path::new(&request.get_ref().workspace_id).is_absolute() {
-            self.check_workspace_request(&request)?;
-        }
-        let mut request = request.into_inner();
-        let service = self.clone();
         tokio::task::spawn_blocking(move || {
-            if Path::new(&request.workspace_id).is_absolute() {
-                let root = service.authorize_legacy_path(&request.workspace_id, &request.root)?;
-                request.root = root.to_string_lossy().into_owned();
-            }
-            let mut listed = list_dir_response(request)?;
-            if stage8 {
-                listed.entries.retain(|entry| entry.is_dir);
-            }
-            Ok(Response::new(listed))
+            list_dir_response(request.into_inner()).map(Response::new)
         })
         .await
         .map_err(|error| Status::internal(format!("list remote directory: {error}")))?
@@ -2056,78 +2052,12 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
-        if !request.get_ref().workspace_uid.is_empty() {
-            return Err(Status::unimplemented(
-                "workspace content requires a host catalog",
-            ));
-        }
-        if has_content_capability(request.metadata()) {
+        if request.get_ref().workspace_uid.is_empty() {
             return Err(use_workspace_shape());
         }
-        if Path::new(&request.get_ref().workspace_id).is_absolute() {
-            self.check_workspace_request(&request)?;
-        }
-        let mut request = request.into_inner();
-        let service = self.clone();
-        let (path, total_size, read_limit) = tokio::task::spawn_blocking(move || {
-            if Path::new(&request.workspace_id).is_absolute() {
-                let root = service.authorize_legacy_path(&request.workspace_id, &request.root)?;
-                request.root = root.to_string_lossy().into_owned();
-            }
-            let admitted = validate_read_file_request(&request)?;
-            Ok::<_, Status>(admitted)
-        })
-        .await
-        .map_err(|error| Status::internal(format!("admit remote file read: {error}")))??;
-
-        let (tx, rx) = tokio::sync::mpsc::channel(READ_FILE_CHANNEL_DEPTH);
-        tokio::task::spawn_blocking(move || {
-            let mut file = match std::fs::File::open(&path) {
-                Ok(file) => file,
-                Err(err) => {
-                    let _ = tx.blocking_send(Err(Status::internal(format!(
-                        "could not open {}: {err}",
-                        path.display()
-                    ))));
-                    return;
-                }
-            };
-            let truncated = total_size > read_limit;
-            let mut remaining = read_limit;
-            let mut buf = vec![0u8; READ_FILE_CHUNK_BYTES];
-            loop {
-                let want = buf.len().min(remaining as usize);
-                if want == 0 {
-                    break;
-                }
-                match std::io::Read::read(&mut file, &mut buf[..want]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        remaining -= n as u64;
-                        let chunk = ReadFileChunk {
-                            data: buf[..n].to_vec(),
-                            total_size,
-                            truncated,
-                            ..Default::default()
-                        };
-                        if tx.blocking_send(Ok(chunk)).is_err() {
-                            return; // client went away
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.blocking_send(Err(Status::internal(format!(
-                            "read failed for {}: {err}",
-                            path.display()
-                        ))));
-                        return;
-                    }
-                }
-            }
-        });
-
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+        Err(Status::unimplemented(
+            "workspace content requires a host catalog",
+        ))
     }
 
     #[cfg(target_os = "macos")]
@@ -2136,19 +2066,15 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ListDirRequest>,
     ) -> Result<Response<ListDirResponse>, Status> {
-        let stage8 = has_content_capability(request.metadata());
-        if request.get_ref().workspace_uid.is_empty() {
-            if stage8 && request.get_ref().workspace_id != PICKER_WORKSPACE {
-                return Err(use_workspace_shape());
-            }
-            if Path::new(&request.get_ref().workspace_id).is_absolute() {
-                self.check_workspace_request(&request)?;
-            }
+        if request.get_ref().workspace_uid.is_empty()
+            && request.get_ref().workspace_id != PICKER_WORKSPACE
+        {
+            return Err(use_workspace_shape());
         }
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
             service
-                .list_content(request.into_inner(), stage8)
+                .list_content(request.into_inner())
                 .map(Response::new)
         })
         .await
@@ -2163,23 +2089,14 @@ impl GitTermAgent for GitTermAgentService {
         &self,
         request: Request<ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
-        let stage8 = has_content_capability(request.metadata());
         if request.get_ref().workspace_uid.is_empty() {
-            if stage8 {
-                return Err(use_workspace_shape());
-            }
-            if Path::new(&request.get_ref().workspace_id).is_absolute() {
-                self.check_workspace_request(&request)?;
-            }
+            return Err(use_workspace_shape());
         }
         let document_read =
             self.is_content_owner(&request) && content::is_document_read(request.get_ref());
         let request = request.into_inner();
-        let workspace_read = !request.workspace_uid.is_empty();
         let if_signature = request.if_signature;
-        let limit = if workspace_read
-            && gitterm_core::content::is_image_file(Path::new(&request.relative_path))
-        {
+        let limit = if gitterm_core::content::is_image_file(Path::new(&request.relative_path)) {
             gitterm_core::content::MAX_IMAGE_PREVIEW_BYTES
         } else {
             READ_FILE_DEFAULT_MAX_BYTES
@@ -2195,9 +2112,9 @@ impl GitTermAgent for GitTermAgentService {
             .await
             .map_err(|error| Status::internal(format!("admit remote file read: {error}")))??;
         let total_size = opened.metadata.len();
-        let signature = workspace_read.then(|| content::signature(&opened));
+        let signature = Some(content::signature(&opened));
         let (tx, rx) = tokio::sync::mpsc::channel(READ_FILE_CHANNEL_DEPTH);
-        if signature.is_some() && signature == if_signature {
+        if signature == if_signature {
             tx.try_send(Ok(ReadFileChunk {
                 total_size,
                 signature,
@@ -4101,62 +4018,8 @@ fn proto_file_status(status: super::git::GitFileStatus) -> super::protocol::v6::
     }
 }
 
-fn has_content_capability(metadata: &MetadataMap) -> bool {
-    metadata
-        .get(gitterm_core::remote::metadata::STAGE8_CAPABILITY)
-        .is_some_and(|value| value == "v1")
-}
-
 fn use_workspace_shape() -> Status {
     Status::failed_precondition("use_workspace_shape")
-}
-
-/// Validate a ReadFile request: path must be an existing regular file whose
-/// canonical location stays under the canonical root. Returns the canonical
-/// path, the file's total size, and the effective read limit.
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::result_large_err)]
-fn validate_read_file_request(request: &ReadFileRequest) -> Result<(PathBuf, u64, u64), Status> {
-    if request.workspace_id.trim().is_empty() {
-        return Err(Status::invalid_argument("workspace_id must not be empty"));
-    }
-    if request.root.trim().is_empty() {
-        return Err(Status::invalid_argument("root must not be empty"));
-    }
-    if request.path.trim().is_empty() {
-        return Err(Status::invalid_argument("path must not be empty"));
-    }
-
-    let root = canonical_dir(&request.root, "root")?;
-    let path = Path::new(&request.path);
-    if !path.is_absolute() {
-        return Err(Status::invalid_argument("path must be absolute"));
-    }
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|err| Status::not_found(format!("could not resolve path: {err}")))?;
-    if !canonical.starts_with(&root) {
-        return Err(Status::permission_denied(format!(
-            "path {} is outside root {}",
-            canonical.display(),
-            root.display()
-        )));
-    }
-    let metadata = std::fs::metadata(&canonical).map_err(|err| {
-        Status::not_found(format!("could not stat {}: {err}", canonical.display()))
-    })?;
-    if !metadata.is_file() {
-        return Err(Status::invalid_argument(format!(
-            "{} is not a regular file",
-            canonical.display()
-        )));
-    }
-
-    let read_limit = if request.max_bytes == 0 {
-        READ_FILE_DEFAULT_MAX_BYTES
-    } else {
-        request.max_bytes.min(READ_FILE_DEFAULT_MAX_BYTES)
-    };
-    Ok((canonical, metadata.len(), read_limit))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -4183,7 +4046,6 @@ fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status>
     }
 
     let mut dirs: Vec<DirEntry> = Vec::new();
-    let mut files: Vec<DirEntry> = Vec::new();
     let read_dir = std::fs::read_dir(&current_dir).map_err(|err| {
         Status::not_found(format!("could not read {}: {err}", current_dir.display()))
     })?;
@@ -4209,24 +4071,17 @@ fn list_dir_response(request: ListDirRequest) -> Result<ListDirResponse, Status>
                 entry.path().display()
             ))
         })?;
-        let is_dir = file_type.is_dir();
-        let item = DirEntry {
-            name,
-            // A `.git` file (worktree/submodule) counts as well as a dir.
-            is_git_repo: is_dir && path.join(".git").exists(),
-            path: path.to_string_lossy().to_string(),
-            is_dir,
-        };
-        if item.is_dir {
-            dirs.push(item);
-        } else {
-            files.push(item);
+        if file_type.is_dir() {
+            dirs.push(DirEntry {
+                name,
+                is_git_repo: path.join(".git").exists(),
+                path: path.to_string_lossy().to_string(),
+                is_dir: true,
+            });
         }
     }
 
     dirs.sort_by_key(|entry| entry.name.to_lowercase());
-    files.sort_by_key(|entry| entry.name.to_lowercase());
-    dirs.extend(files);
 
     Ok(ListDirResponse {
         workspace_id: request.workspace_id,
@@ -4619,7 +4474,8 @@ pub async fn serve_at(
             .await
             .map_err(|error| format!("start workspace catalog: {error:?}"))?,
         );
-        let floor = Arc::new(super::stage4::floor::Stage4Floor::load(&config.store_dir));
+        let floor =
+            Arc::new(super::stage4::floor::Stage4Floor::load(&config.store_dir).with_stage9());
         service.stage4_floor = Some(floor.clone());
         stage4_host = super::stage4::host::Stage4Host::open(&config.store_dir, floor.clone())
             .map(Some)
@@ -4953,6 +4809,7 @@ async fn serve_repair_only(
     listeners: listeners::TcpListeners,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut service = GitTermAgentService::new(config.agent_name).with_health(&config.store_dir);
+    service.stage4_floor = Some(Arc::new(super::stage4::floor::Stage4Floor::repair()));
     service.repair_only = true;
     service.updater =
         super::update::driver::UpdateDriver::new(config.store_dir.clone(), false).await?;
@@ -5061,18 +4918,52 @@ fn bearer_router(
     expected: Arc<String>,
     own: Arc<String>,
 ) -> tonic::transport::server::Router {
+    // When both bearer credentials are identical, only the proven
+    // owner listener can distinguish a local owner from a shared client.
+    let distinct_legacy_owner = expected != own;
+    let legacy_owner = move |request: &Request<()>| {
+        request
+            .remote_addr()
+            .is_some_and(|address| address.ip().is_loopback())
+            && is_authorized_metadata(request.metadata(), &own)
+    };
     #[cfg(target_os = "macos")]
-    let catalog = service
-        .catalog
-        .clone()
-        .map(super::protocol::v6::workspace_catalog_server::WorkspaceCatalogServer::new);
+    let check_floor = {
+        let floor = service.stage4_floor();
+        move |request: &Request<()>, local: bool| {
+            if let Some(floor) = floor.as_ref().filter(|_| local) {
+                floor.check_stage9(request.metadata())?;
+            }
+            Ok::<(), Status>(())
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let own_floor = {
+        let legacy_owner = legacy_owner.clone();
+        let check_floor = check_floor.clone();
+        move |request: &Request<()>| check_floor(request, legacy_owner(request))
+    };
+    #[cfg(target_os = "macos")]
+    let catalog = service.catalog.clone().map(|catalog| {
+        let check_floor = check_floor.clone();
+        let auth = catalog.clone();
+        super::protocol::v6::workspace_catalog_server::WorkspaceCatalogServer::with_interceptor(
+            catalog,
+            move |request: Request<()>| {
+                check_floor(&request, auth.is_legacy_owner(&request))?;
+                Ok(request)
+            },
+        )
+    });
     #[cfg(target_os = "macos")]
     let repo = service.repo_service().map(|repo| {
         let token = expected.clone();
+        let own_floor = own_floor.clone();
         super::protocol::v6::repo_server::RepoServer::with_interceptor(
             repo,
             move |request: Request<()>| {
                 if is_authorized_metadata(request.metadata(), &token) {
+                    own_floor(&request)?;
                     Ok(request)
                 } else {
                     Err(Status::unauthenticated(
@@ -5086,9 +4977,6 @@ fn bearer_router(
     let marks = service.stage4();
     #[cfg(target_os = "macos")]
     let attention_token = expected.clone();
-    // When both bearer credentials are identical, only the proven
-    // owner listener can distinguish a local owner from a shared client.
-    let distinct_legacy_owner = expected != own;
     let bearer = move |mut request: Request<()>| {
         if request
             .metadata()
@@ -5098,10 +4986,9 @@ fn bearer_router(
                 "connection relay requires the local owner listener",
             ));
         }
-        let legacy_owner = request
-            .remote_addr()
-            .is_some_and(|address| address.ip().is_loopback())
-            && is_authorized_metadata(request.metadata(), &own);
+        let legacy_owner = legacy_owner(&request);
+        #[cfg(target_os = "macos")]
+        check_floor(&request, legacy_owner)?;
         if legacy_owner && distinct_legacy_owner {
             request.extensions_mut().insert(LegacyContentOwner);
         }
@@ -5130,6 +5017,7 @@ fn bearer_router(
                     ));
                 }
                 if is_authorized_metadata(request.metadata(), &attention_token) {
+                    own_floor(&request)?;
                     Ok(request)
                 } else {
                     Err(Status::unauthenticated(
@@ -6001,105 +5889,35 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn list_dir_returns_sorted_filtered_entries() {
+    async fn picker_listdir_still_served() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("z-dir")).unwrap();
-        std::fs::create_dir(root.path().join("a-dir")).unwrap();
-        std::fs::create_dir(root.path().join("node_modules")).unwrap();
-        std::fs::create_dir(root.path().join("target")).unwrap();
-        std::fs::write(root.path().join("b.txt"), "b").unwrap();
-        std::fs::write(root.path().join("a.txt"), "a").unwrap();
-        std::fs::write(root.path().join(".hidden"), "hidden").unwrap();
-
-        let service = GitTermAgentService::new("test-agent".to_string());
-        let response = service
-            .list_dir(Request::new(ListDirRequest {
-                workspace_id: "workspace".to_string(),
-                root: root.path().to_string_lossy().to_string(),
-                current_dir: root.path().to_string_lossy().to_string(),
-                show_hidden: false,
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-
-        let entries: Vec<(String, bool)> = response
-            .entries
-            .into_iter()
-            .map(|entry| (entry.name, entry.is_dir))
-            .collect();
-        assert_eq!(
-            entries,
-            vec![
-                ("a-dir".to_string(), true),
-                ("z-dir".to_string(), true),
-                ("a.txt".to_string(), false),
-                ("b.txt".to_string(), false),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn list_dir_marks_git_repos() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("repo").join(".git")).unwrap();
-        // Linked worktrees and submodules carry a `.git` file, not a dir.
-        std::fs::create_dir(root.path().join("worktree")).unwrap();
-        std::fs::write(
-            root.path().join("worktree").join(".git"),
-            "gitdir: /elsewhere",
-        )
-        .unwrap();
-        std::fs::create_dir(root.path().join("plain")).unwrap();
+        for name in ["repo/.git", "plain", ".hidden", "node_modules", "target"] {
+            std::fs::create_dir_all(root.path().join(name)).unwrap();
+        }
         std::fs::write(root.path().join("file.txt"), "f").unwrap();
-
-        let service = GitTermAgentService::new("test-agent".to_string());
-        let response = service
-            .list_dir(Request::new(ListDirRequest {
-                workspace_id: "workspace".to_string(),
-                root: root.path().to_string_lossy().to_string(),
-                current_dir: root.path().to_string_lossy().to_string(),
-                show_hidden: false,
+        let path = root.path().to_string_lossy().into_owned();
+        let service = GitTermAgentService::new("test-agent".into());
+        for marked in [false, true] {
+            let mut request = Request::new(ListDirRequest {
+                workspace_id: PICKER_WORKSPACE.into(),
+                root: path.clone(),
+                current_dir: path.clone(),
                 ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-
-        let marks: Vec<(String, bool)> = response
-            .entries
-            .into_iter()
-            .map(|entry| (entry.name, entry.is_git_repo))
-            .collect();
-        assert_eq!(
-            marks,
-            vec![
-                ("plain".to_string(), false),
-                ("repo".to_string(), true),
-                ("worktree".to_string(), true),
-                ("file.txt".to_string(), false),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn list_dir_rejects_paths_outside_root() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let service = GitTermAgentService::new("test-agent".to_string());
-        let status = service
-            .list_dir(Request::new(ListDirRequest {
-                workspace_id: "workspace".to_string(),
-                root: root.path().to_string_lossy().to_string(),
-                current_dir: outside.path().to_string_lossy().to_string(),
-                show_hidden: false,
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err();
-
-        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+            });
+            if marked {
+                request.metadata_mut().insert(
+                    gitterm_core::remote::metadata::STAGE8_CAPABILITY,
+                    "v1".parse().unwrap(),
+                );
+            }
+            let response = service.list_dir(request).await.unwrap().into_inner();
+            let entries: Vec<_> = response
+                .entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.is_dir, entry.is_git_repo))
+                .collect();
+            assert_eq!(entries, [("plain", true, false), ("repo", true, true)]);
+        }
     }
 
     #[tokio::test]
@@ -6204,107 +6022,6 @@ pub(super) mod tests {
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::NotFound);
-    }
-
-    #[tokio::test]
-    async fn read_file_streams_content_within_root() {
-        use tokio_stream::StreamExt;
-
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("hello.txt"), "hello remote").unwrap();
-
-        let service = GitTermAgentService::new("test-agent".to_string());
-        let response = service
-            .read_file(Request::new(ReadFileRequest {
-                workspace_id: "workspace".to_string(),
-                root: root.path().to_string_lossy().to_string(),
-                path: root.path().join("hello.txt").to_string_lossy().to_string(),
-                max_bytes: 0,
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-
-        let mut data = Vec::new();
-        let mut stream = response;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.unwrap();
-            assert_eq!(chunk.total_size, 12);
-            assert!(!chunk.truncated);
-            data.extend_from_slice(&chunk.data);
-        }
-        assert_eq!(data, b"hello remote");
-    }
-
-    #[tokio::test]
-    async fn read_file_marks_truncation_at_max_bytes() {
-        use tokio_stream::StreamExt;
-
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("big.txt"), vec![b'x'; 1000]).unwrap();
-
-        let service = GitTermAgentService::new("test-agent".to_string());
-        let mut stream = service
-            .read_file(Request::new(ReadFileRequest {
-                workspace_id: "workspace".to_string(),
-                root: root.path().to_string_lossy().to_string(),
-                path: root.path().join("big.txt").to_string_lossy().to_string(),
-                max_bytes: 100,
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-
-        let mut data = Vec::new();
-        let mut truncated = false;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.unwrap();
-            assert_eq!(chunk.total_size, 1000);
-            truncated = chunk.truncated;
-            data.extend_from_slice(&chunk.data);
-        }
-        assert_eq!(data.len(), 100);
-        assert!(truncated);
-    }
-
-    #[tokio::test]
-    async fn read_file_rejects_paths_outside_root() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let outside_file = outside.path().join("secret.txt");
-        std::fs::write(&outside_file, "secret").unwrap();
-
-        let service = GitTermAgentService::new("test-agent".to_string());
-        let status = service
-            .read_file(Request::new(ReadFileRequest {
-                workspace_id: "workspace".to_string(),
-                root: root.path().to_string_lossy().to_string(),
-                path: outside_file.to_string_lossy().to_string(),
-                max_bytes: 0,
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::PermissionDenied);
-    }
-
-    #[tokio::test]
-    async fn read_file_rejects_directories() {
-        let root = tempfile::tempdir().unwrap();
-        let service = GitTermAgentService::new("test-agent".to_string());
-        let status = service
-            .read_file(Request::new(ReadFileRequest {
-                workspace_id: "workspace".to_string(),
-                root: root.path().to_string_lossy().to_string(),
-                path: root.path().to_string_lossy().to_string(),
-                max_bytes: 0,
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
     fn start_message(json: serde_json::Value) -> Option<ClaudeChatClientMessage> {
@@ -7493,10 +7210,14 @@ pub(super) mod tests {
             .await
             .map(drop)
             .expect_err("file read requires a host workspace");
-        for error in [git, directory, terminal, read] {
+        for error in [git, terminal] {
             assert_eq!(error.code(), tonic::Code::FailedPrecondition);
             assert_eq!(error.message(), "This folder needs a workspace on Mini");
             assert!(rpc_failed("legacy open", error).is_workspace_required());
+        }
+        for refused in [directory, read] {
+            assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(refused.message(), "use_workspace_shape");
         }
     }
 

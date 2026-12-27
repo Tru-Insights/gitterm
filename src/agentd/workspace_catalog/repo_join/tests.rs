@@ -1285,14 +1285,8 @@ async fn repo_join_conflicts_with_stale_desktop_edit_and_normal_retry_keeps_the_
     let initial = backend.catalog_snapshot().await.unwrap();
     let (resolution_permit, resolver_entered) =
         super::super::repo_keys::pause_resolution(unanswered.clone());
-    let desktop = DesktopStore::with_workspace_catalog(
-        Arc::new(StateLock::acquire(&presentation).unwrap()),
-        &home,
-        backend,
-        initial,
-        None,
-    )
-    .unwrap();
+    let desktop =
+        DesktopStore::with_workspace_catalog(&presentation, &home, backend, initial, None).unwrap();
     tokio::time::timeout(Duration::from_secs(5), resolver_entered)
         .await
         .unwrap()
