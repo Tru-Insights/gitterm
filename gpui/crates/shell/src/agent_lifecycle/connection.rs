@@ -349,7 +349,7 @@ impl Connection {
             Command::ConfirmUpdateNow(id, offer) if offer.checks_activity => {
                 (id, pb::AgentUpdatePolicy::Now, offer.activity)
             }
-            Command::ConfirmUpdateNow(id, _) => (id, pb::AgentUpdatePolicy::WhenIdle, None),
+            Command::ConfirmUpdateNow(id, _) => (id, pb::AgentUpdatePolicy::Now, None),
             Command::UpdateNow(_) => return Ok(()),
             Command::Cancel(request_id) => {
                 self.client
@@ -832,10 +832,8 @@ async fn connected(
                     continue;
                 }
                 match &command {
-                    Command::ConfirmUpdateNow(id, offer)
-                        if allowed.contains(&Command::UpdateNow(id.clone())) =>
-                    {
-                        if *offer == update_offer {
+                    Command::ConfirmUpdateNow(id, offer) => {
+                        if allowed.contains(&Command::UpdateNow(id.clone())) && offer.covers(update_offer) {
                             request_error = update(connection, command, rejected).await;
                             click_id = uuid::Uuid::new_v4().to_string();
                         } else {

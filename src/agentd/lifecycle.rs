@@ -133,7 +133,7 @@ impl Activity {
     fn close_admission(&self, force: bool, expected: Option<&AgentActivity>) -> bool {
         let sessions = self.sessions.borrow();
         let allow = expected.map_or(force || *sessions == AgentActivity::default(), |counts| {
-            counts == &*sessions
+            gitterm_core::remote::lifecycle::activity_within_confirmation(&sessions, counts)
         });
         self.task_work.send_if_modified(|state| {
             // An admitted launch can acquire a PTY after the counters were

@@ -20,10 +20,10 @@ use gpui::{
 use gpui_component::button::Button;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -824,8 +824,14 @@ fn resolve_legacy_views(
     };
     let mut resolved = Vec::new();
     let mut missing = Vec::new();
-    for view in legacy {
+    static LOGGED_INVALID_ENTRIES: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    for (index, view) in legacy.iter().enumerate() {
+        // The error quotes saved text, so the log names only the position.
         let Ok(view) = <LegacyHostView as serde::Deserialize>::deserialize(view) else {
+            let position = index + 1;
+            if LOGGED_INVALID_ENTRIES.lock().unwrap().insert(position) {
+                eprintln!("Could not read saved host workspace entry {position}");
+            }
             continue;
         };
         if view.remote_id != remote.id || view.root == "/" {
@@ -2869,12 +2875,15 @@ mod tests {
         no_uid.workspace_uid = None;
         let catalog = [good.clone(), duplicate.clone(), duplicate, no_uid];
         for open in [false, true] {
+            let mut malformed = legacy_view("Invalid", open);
+            malformed["open"] = serde_json::json!("fixture content must stay out of the log");
             let entries = [
                 legacy_view("/refused", open),
                 legacy_view("Missing", open),
                 legacy_view("Duplicate", open),
                 legacy_view("No UID", open),
                 serde_json::Value::Null,
+                malformed,
                 legacy_view(&good.name, false),
             ];
             let mut file = WorkspacesFile::default();

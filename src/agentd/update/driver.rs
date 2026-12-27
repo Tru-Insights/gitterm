@@ -4,7 +4,9 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use gitterm_core::remote::lifecycle::{UPDATE_ACTIVITY_CHANGED, UPDATE_ACTIVITY_CHANGED_MESSAGE};
+use gitterm_core::remote::lifecycle::{
+    activity_within_confirmation, UPDATE_ACTIVITY_CHANGED, UPDATE_ACTIVITY_CHANGED_MESSAGE,
+};
 use tokio::sync::{mpsc, watch, Mutex};
 
 use super::{
@@ -199,7 +201,7 @@ impl UpdateDriver {
             if let Some(update) = pending.as_ref() {
                 let pending = &update.receipt;
                 let expected = update.expected_activity;
-                if expected.is_some_and(|expected| expected != current) {
+                if expected.is_some_and(|shown| !activity_within_confirmation(&current, &shown)) {
                     self.require_new_confirmation(update).await?;
                     continue;
                 }
@@ -481,9 +483,29 @@ mod tests {
         assert!(!activity.close_for_confirmed_update(&expected));
         assert!(!activity.is_draining());
         let current = *activity.subscribe().borrow();
+        drop(terminal);
         assert!(activity.close_for_confirmed_update(&current));
         assert!(activity.admit_task_work().is_none());
-        drop((terminal, worker));
+        drop(worker);
+    }
+
+    #[tokio::test]
+    async fn start_session_is_refused_after_update_admission_closes() {
+        use crate::agentd::{
+            protocol::v6::{git_term_agent_server::GitTermAgent, StartSessionRequest},
+            server::GitTermAgentService,
+        };
+
+        let service = GitTermAgentService::new("fixture".into());
+        let activity = service.health_activity();
+        assert!(activity.close_for_confirmed_update(&AgentActivity::default()));
+        let error = service
+            .start_session(tonic::Request::new(StartSessionRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(error.message(), "Agent updating");
+        assert_eq!(activity.current().terminals, 0);
     }
 
     #[tokio::test]

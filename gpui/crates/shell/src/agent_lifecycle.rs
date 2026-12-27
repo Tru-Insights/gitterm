@@ -1,6 +1,7 @@
 //! The local agent's lifecycle state and the Settings and startup views of it.
 use std::{sync::Arc, time::Duration};
 
+use gitterm_core::remote::lifecycle::UPDATE_ACTIVITY_CHANGED_MESSAGE;
 use gpui::{
     App, AppContext as _, BorrowAppContext as _, Context, Entity, Global, InteractiveElement as _,
     IntoElement as _, ParentElement as _, Render, Styled as _, WeakEntity, Window, div, px, rgb,
@@ -419,20 +420,35 @@ fn request_update_now(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(entity) = health.upgrade() else {
-        return;
+    let entity = health.upgrade();
+    let current = entity
+        .as_ref()
+        .and_then(|health| health.read(cx).row.update_offer(id));
+    let approved = match (confirmed, current) {
+        (Some(shown), Some(current)) if shown.covers(current) => shown,
+        (Some(_), _) => {
+            window.open_alert_dialog(cx, |alert, _, _| {
+                alert.entrance(DialogEntrance::None).description(
+                    div()
+                        .debug_selector(|| "update-activity-changed".into())
+                        .child(UPDATE_ACTIVITY_CHANGED_MESSAGE),
+                )
+            });
+            return;
+        }
+        (None, Some(offer)) if offer.requires_confirmation() => {
+            confirm_update_now(health.clone(), id.into(), offer, window, cx);
+            return;
+        }
+        (None, Some(offer)) => offer,
+        (None, None) => return,
     };
-    let Some(offer) = entity.read(cx).row.update_offer(id) else {
-        return;
-    };
-    if confirmed.map_or_else(|| !offer.requires_confirmation(), |shown| shown == offer) {
+    if let Some(entity) = entity {
         let _ = entity
             .read(cx)
             .commands
-            .try_send(connection::Command::ConfirmUpdateNow(id.into(), offer));
-        return;
+            .try_send(connection::Command::ConfirmUpdateNow(id.into(), approved));
     }
-    confirm_update_now(health.clone(), id.into(), offer, window, cx);
 }
 
 fn confirm_update_now(
@@ -445,11 +461,6 @@ fn confirm_update_now(
     window.open_dialog(cx, move |dialog, _, _| {
         let health = health.clone();
         let id = id.clone();
-        let action = if offer.checks_activity {
-            "Update now"
-        } else {
-            "Update when idle"
-        };
         dialog
             .entrance(DialogEntrance::None)
             .title("Update the GitTerm agent?")
@@ -472,7 +483,7 @@ fn confirm_update_now(
                         Button::new("confirm-update-now")
                             .debug_selector(|| "confirm-update-now".into())
                             .danger()
-                            .label(action)
+                            .label("Update now")
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 request_update_now(&health, &id, Some(offer), window, cx);

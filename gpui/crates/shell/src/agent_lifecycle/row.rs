@@ -37,26 +37,26 @@ pub(super) struct UpdateOffer {
 }
 
 impl UpdateOffer {
+    pub(super) fn covers(self, current: Self) -> bool {
+        self.checks_activity == current.checks_activity
+            && match (self.activity, current.activity) {
+                (Some(shown), Some(current)) => {
+                    gitterm_core::remote::lifecycle::activity_within_confirmation(&current, &shown)
+                }
+                (shown, current) => shown == current,
+            }
+    }
+
     pub(super) fn requires_confirmation(self) -> bool {
         self.activity != Some(pb::AgentActivity::default())
     }
 
     pub(super) fn question(self) -> String {
         let Some(activity) = self.activity else {
-            return if self.checks_activity {
-                "The agent hasn’t reported its open work. Updating now may close open terminals and stop workers and other running work.".into()
-            } else {
-                "The agent hasn’t reported its open work. It can install the update when its work finishes.".into()
-            };
+            return "The agent hasn’t reported its open work. Updating now may close open terminals and stop workers and other running work.".into();
         };
         if activity == pb::AgentActivity::default() {
             return "The agent is now idle.".into();
-        }
-        if !self.checks_activity {
-            return format!(
-                "This agent can update after its open work finishes. Open work includes {}.",
-                activity_text(&activity),
-            );
         }
         let mut message = String::new();
         if activity.terminals > 0 {

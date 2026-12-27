@@ -500,6 +500,10 @@ fn update_now_checks_the_current_activity_and_cancel_sends_nothing(cx: &mut gpui
     cx.update(|_, cx| health.change(update_now_row(Some(latest)), cx));
     click(cx, "confirm-update-now");
     assert!(requests.try_recv().is_err());
+    assert!(cx.debug_bounds("update-activity-changed").is_some());
+    cx.update(|window, cx| window.close_dialog(cx));
+    click(cx, "Update now");
+    cx.update(|_, cx| health.change(update_now_row(Some(initial)), cx));
     click(cx, "confirm-update-now");
     assert_eq!(
         requests.try_recv().unwrap(),
@@ -507,6 +511,24 @@ fn update_now_checks_the_current_activity_and_cancel_sends_nothing(cx: &mut gpui
             "fixture-update".into(),
             update_now_row(Some(latest)).update_offer
         ),
+    );
+
+    click(cx, "Update now");
+    cx.update(|_, cx| health.change(Row::new("Update no longer offered"), cx));
+    click(cx, "confirm-update-now");
+    assert!(requests.try_recv().is_err());
+    assert!(cx.debug_bounds("update-activity-changed").is_some());
+    cx.update(|window, cx| window.close_dialog(cx));
+
+    let mut legacy = update_now_row(Some(initial));
+    legacy.update_offer.checks_activity = false;
+    cx.update(|_, cx| health.change(legacy.clone(), cx));
+    click(cx, "Update now");
+    assert!(requests.try_recv().is_err());
+    click(cx, "confirm-update-now");
+    assert_eq!(
+        requests.try_recv().unwrap(),
+        connection::Command::ConfirmUpdateNow("fixture-update".into(), legacy.update_offer),
     );
 
     cx.update(|_, cx| health.change(update_now_row(None), cx));
@@ -558,8 +580,10 @@ fn render_update_confirmation_offscreen() {
     });
     for (theme, dark) in [("light", false), ("dark", true)] {
         cx.update(|cx| crate::theme::apply(dark, None, cx));
-        for (state, activity) in [("busy", busy), ("unknown", None)] {
-            cx.update(|cx| health.change(update_now_row(activity), cx));
+        for (state, activity) in [("busy", busy), ("unknown", None), ("changed", busy)] {
+            let mut row = update_now_row(activity);
+            row.update_offer.checks_activity = false;
+            cx.update(|cx| health.change(row.clone(), cx));
             let window = cx
                 .open_window(size(px(620.), px(300.)), |window, cx| {
                     let panel = health_panel(cx, true).unwrap();
@@ -567,7 +591,12 @@ fn render_update_confirmation_offscreen() {
                 })
                 .unwrap();
             cx.update_window(window.into(), |_, window, cx| {
-                request_update_now(&health.0.downgrade(), "fixture-update", None, window, cx);
+                let (id, confirmed) = if state == "changed" {
+                    ("expired-offer", Some(row.update_offer))
+                } else {
+                    ("fixture-update", None)
+                };
+                request_update_now(&health.0.downgrade(), id, confirmed, window, cx);
                 window.draw(cx).clear(cx);
             })
             .unwrap();

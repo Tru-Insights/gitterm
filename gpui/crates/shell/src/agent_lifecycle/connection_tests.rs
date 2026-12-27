@@ -547,6 +547,48 @@ fn click(row: &Row) -> Option<String> {
 }
 
 #[tokio::test]
+async fn confirmed_update_on_an_agent_without_checked_updates_sends_plain_now() {
+    let root = tempfile::tempdir().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let fixture = Fixture::start(
+        root.path(),
+        Handshake {
+            calls: Arc::default(),
+            version: "6.0.0+1.fixture",
+            lifecycle: true,
+        },
+        Some(Lifecycle {
+            requests,
+            watches: Arc::default(),
+            refusal: None,
+            last_update: None,
+        }),
+    )
+    .await;
+    let socket = OwnerTransport::fixture(root.path().to_owned())
+        .for_preview()
+        .await
+        .unwrap();
+    let mut connection = Connection::open(socket).await.unwrap();
+    let offer = row::UpdateOffer {
+        activity: Some(pb::AgentActivity {
+            terminals: 2,
+            ..Default::default()
+        }),
+        checks_activity: false,
+    };
+    assert!(offer.question().contains("will close 2 terminals"));
+    connection
+        .request(Command::ConfirmUpdateNow("fixture-update".into(), offer))
+        .await
+        .unwrap();
+    let request = received.try_recv().unwrap();
+    assert_eq!(request.policy(), pb::AgentUpdatePolicy::Now);
+    assert_eq!(request.expected_activity, None);
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn preview_compatibility_requires_absence_or_a_successful_older_handshake() {
     use gitterm_core::remote::protocol::v6::{
         PreviewClaude, PreviewTasks, preview_agent_request::Kind,
