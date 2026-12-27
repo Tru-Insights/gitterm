@@ -34,6 +34,11 @@ jobs:
     - name: Check formatting
       run: cargo fmt -- --check
 
+    - name: Check capture-only dictation
+      run: |
+        scripts/cargo.sh check -p gitterm-core --no-default-features --features stt-capture
+        scripts/cargo.sh test -p gitterm-core --no-default-features --features stt-capture --lib dictation
+
     - name: Clippy
       run: cargo clippy -- -D warnings
 

@@ -75,7 +75,7 @@ tempfile = "3"
 [features]
 find-test-fixture = []
 default = ["stt"]
-stt = ["gitterm-core/stt"]
+stt = ["gitterm-core/stt-inference"]
 excalidraw = ["gitterm-core/excalidraw"]
 
 [dev-dependencies]

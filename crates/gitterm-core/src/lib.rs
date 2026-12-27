@@ -146,7 +146,7 @@ pub mod workspace_config;
 pub mod workspace_document;
 pub mod workspace_settings;
 
-#[cfg(feature = "stt")]
+#[cfg(any(feature = "stt-capture", feature = "stt-inference"))]
 pub mod dictation;
 
 #[cfg(feature = "runtime")]

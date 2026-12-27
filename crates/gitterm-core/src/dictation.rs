@@ -1,8 +1,20 @@
-//! Local dictation shared by desktop frontends. No microphone is opened until start.
+//! Shared speech-to-text primitives. Capture opens a microphone only on explicit start.
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+#[cfg(feature = "stt-capture")]
+mod capture;
+#[cfg(feature = "stt-capture")]
+pub use capture::*;
+#[cfg(feature = "stt-capture")]
+mod framing;
+#[cfg(feature = "stt-capture")]
+pub use framing::*;
+
+#[cfg(feature = "stt-inference")]
+mod inference;
+#[cfg(feature = "stt-inference")]
+pub use inference::*;
+
+pub const SAMPLE_RATE: u32 = 16_000;
 
 /// Iced's `SttTranscriptReady` terminal delivery: raw UTF-8, with no paste
 /// envelope, newline conversion, or submit appended.
@@ -10,54 +22,10 @@ pub fn terminal_transcript_bytes(text: String) -> Vec<u8> {
     text.into_bytes()
 }
 
-pub const MIN_RECORDING_SECONDS: f32 = 0.25;
-pub const MIN_RMS: f32 = 0.001;
-pub const MIN_PEAK: f32 = 0.01;
-
-pub fn audio_stats(samples: &[f32]) -> (f32, f32) {
-    if samples.is_empty() {
-        return (0.0, 0.0);
-    }
-
-    let mut sum_squares = 0.0f64;
-    let mut peak = 0.0f32;
-    for &sample in samples {
-        let abs = sample.abs();
-        peak = peak.max(abs);
-        let sample = sample as f64;
-        sum_squares += sample * sample;
-    }
-
-    let rms = (sum_squares / samples.len() as f64).sqrt() as f32;
-    (rms, peak)
-}
-
-fn downmix_f32(data: &[f32], channels: usize, buf: &mut Vec<f32>) {
-    // Convert to mono by averaging channels
-    if channels == 1 {
-        buf.extend_from_slice(data);
-    } else {
-        for chunk in data.chunks(channels) {
-            let sum: f32 = chunk.iter().sum();
-            buf.push(sum / channels as f32);
-        }
-    }
-}
-
-fn downmix_i16(data: &[i16], channels: usize, buf: &mut Vec<f32>) {
-    if channels == 1 {
-        buf.extend(data.iter().map(|&s| s as f32 / 32768.0));
-    } else {
-        for chunk in data.chunks(channels) {
-            let sum: f32 = chunk.iter().map(|&s| s as f32 / 32768.0).sum();
-            buf.push(sum / channels as f32);
-        }
-    }
-}
-
+#[cfg(any(feature = "stt-inference", test))]
 fn resample(mono_samples: Vec<f32>, input_sample_rate: u32) -> Vec<f32> {
     let input_rate = input_sample_rate as usize;
-    let output_rate = 16000usize;
+    let output_rate = SAMPLE_RATE as usize;
 
     // Resample to 16kHz for Whisper using linear interpolation
     if input_rate != output_rate {
@@ -78,244 +46,6 @@ fn resample(mono_samples: Vec<f32>, input_sample_rate: u32) -> Vec<f32> {
     }
 }
 
-/// Whether the recording passes Iced's duration and near-silence thresholds.
-pub fn should_transcribe(samples: &[f32], sample_rate: u32) -> bool {
-    let duration_secs = samples.len() as f32 / sample_rate as f32;
-    let (rms, peak) = audio_stats(samples);
-    !(duration_secs < MIN_RECORDING_SECONDS || (rms < MIN_RMS && peak < MIN_PEAK))
-}
-
-/// Iced's stop diagnostics, including the microphone-permission hint for silence.
-/// Formatting stays shared and can be checked without opening an input device.
-pub fn recording_diagnostics(samples: &[f32], sample_rate: u32) -> String {
-    if samples.is_empty() {
-        return "[STT] Recording stopped with no audio samples".into();
-    }
-    let duration_secs = samples.len() as f32 / sample_rate as f32;
-    let (rms, peak) = audio_stats(samples);
-    let mut message =
-        format!(
-        "[STT] Recording stopped: samples={} sample_rate={} duration={:.2}s rms={:.6} peak={:.6}",
-        samples.len(), sample_rate, duration_secs, rms, peak,
-    );
-    if !should_transcribe(samples, sample_rate) {
-        if duration_secs < MIN_RECORDING_SECONDS {
-            message.push_str(&format!(
-                "\n[STT] Ignoring recording shorter than {:.2}s",
-                MIN_RECORDING_SECONDS,
-            ));
-        } else {
-            message.push_str(&format!(
-                "\n[STT] Ignoring near-silent recording (rms={rms:.6}, peak={peak:.6}); check macOS microphone permission/input device",
-            ));
-        }
-    }
-    message
-}
-
-/// A running microphone stream and its mono sample buffer.
-/// Drop or stop it on the thread where it was started (CPAL's platform contract).
-pub struct Recorder {
-    stream: cpal::Stream,
-    audio_buffer: Arc<Mutex<Vec<f32>>>,
-    sample_rate: u32,
-}
-
-impl Recorder {
-    /// Use a supplied device/config, or Iced's default-input/fallback selection.
-    pub fn start(
-        input: Option<(cpal::Device, cpal::SupportedStreamConfig)>,
-        audio_buffer: Arc<Mutex<Vec<f32>>>,
-    ) -> Result<Self, String> {
-        let (device, config) = match input {
-            Some(input) => input,
-            None => Self::default_input()?,
-        };
-        let sample_rate = config.sample_rate().0;
-        let device_name = device
-            .name()
-            .unwrap_or_else(|_| "<unknown input device>".to_string());
-        eprintln!(
-            "[STT] Starting recording: device={} sample_rate={} channels={} format={:?}",
-            device_name,
-            sample_rate,
-            config.channels(),
-            config.sample_format()
-        );
-
-        {
-            let mut buf = audio_buffer.lock().unwrap();
-            buf.clear();
-        }
-
-        let channels = config.channels() as usize;
-        let buf = audio_buffer.clone();
-
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => device
-                .build_input_stream(
-                    &config.into(),
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        let mut buf = buf.lock().unwrap();
-                        downmix_f32(data, channels, &mut buf);
-                    },
-                    |err| eprintln!("[STT] Audio stream error: {}", err),
-                    None,
-                )
-                .map_err(|e| format!("Failed to build input stream: {}", e))?,
-            cpal::SampleFormat::I16 => device
-                .build_input_stream(
-                    &config.into(),
-                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        let mut buf = buf.lock().unwrap();
-                        downmix_i16(data, channels, &mut buf);
-                    },
-                    |err| eprintln!("[STT] Audio stream error: {}", err),
-                    None,
-                )
-                .map_err(|e| format!("Failed to build input stream: {}", e))?,
-            format => return Err(format!("Unsupported sample format: {:?}", format)),
-        };
-
-        stream
-            .play()
-            .map_err(|e| format!("Failed to start stream: {}", e))?;
-
-        Ok(Self {
-            stream,
-            audio_buffer,
-            sample_rate,
-        })
-    }
-
-    fn default_input() -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
-        let host = cpal::default_host();
-        let default = host.default_input_device();
-        let default_config = default.as_ref().map(|device| device.default_input_config());
-        let (device, config) = match (default, default_config) {
-            (Some(device), Some(Ok(config))) => (device, config),
-            (_, default_err) => {
-                // macOS can leave the default input pointing at a device that
-                // has gone (a headset or iPhone mic that disconnected; seen
-                // 2026-10-23). Record from the first input that answers instead.
-                let reason = match default_err {
-                    Some(Err(e)) => format!("the default input device failed ({e})"),
-                    _ => "there is no default input device".to_string(),
-                };
-                let fallback = host
-                    .input_devices()
-                    .map_err(|e| format!("Failed to list input devices after {reason}: {e}"))?
-                    .find_map(|device| {
-                        let config = device.default_input_config().ok()?;
-                        Some((device, config))
-                    })
-                    .ok_or_else(|| format!("No working input device: {reason}"))?;
-                eprintln!(
-                    "[STT] {reason}; recording from {} instead",
-                    fallback
-                        .0
-                        .name()
-                        .unwrap_or_else(|_| "<unknown input device>".to_string())
-                );
-                fallback
-            }
-        };
-
-        Ok((device, config))
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    /// Stop the stream before taking the captured mono samples.
-    pub fn stop(self) -> Vec<f32> {
-        drop(self.stream);
-        let mut buf = self.audio_buffer.lock().unwrap();
-        std::mem::take(&mut *buf)
-    }
-}
-
-/// A loaded Whisper model. The host controls its lifetime, as Iced did before extraction.
-pub struct Transcriber {
-    context: whisper_rs::WhisperContext,
-}
-
-impl Transcriber {
-    pub fn load(model_path: &Path) -> Result<Self, String> {
-        if !model_path.exists() {
-            let model_dir = model_path.parent().unwrap_or(model_path).display();
-            return Err(format!(
-                "Model not found. Download it with:\n  \
-                 mkdir -p \"{model_dir}\" && \\\n  \
-                 curl -L -o \"{}\" \\\n  \
-                 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
-                model_path.display()
-            ));
-        }
-        let path = model_path.to_str().ok_or_else(|| {
-            format!(
-                "Failed to load model: path is not valid UTF-8: {}",
-                model_path.display()
-            )
-        })?;
-        let context = whisper_rs::WhisperContext::new_with_params(
-            path,
-            whisper_rs::WhisperContextParameters::default(),
-        )
-        .map_err(|e| format!("Failed to load model: {}", e))?;
-        Ok(Self { context })
-    }
-
-    pub fn transcribe(
-        &self,
-        mono_samples: Vec<f32>,
-        input_sample_rate: u32,
-    ) -> Result<String, String> {
-        let resampled = resample(mono_samples, input_sample_rate);
-        // Run Whisper
-        let mut state = self
-            .context
-            .create_state()
-            .map_err(|e| format!("Failed to create whisper state: {}", e))?;
-
-        let mut params =
-            whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(Some("en"));
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        params.set_suppress_blank(true);
-        params.set_no_speech_thold(0.6);
-
-        state
-            .full(params, &resampled)
-            .map_err(|e| format!("Whisper transcription failed: {}", e))?;
-
-        let num_segments = state.full_n_segments();
-        let mut result = String::new();
-        for i in 0..num_segments {
-            if let Some(segment) = state.get_segment(i) {
-                if let Ok(segment_text) = segment.to_str_lossy() {
-                    result.push_str(&segment_text);
-                }
-            }
-        }
-
-        Ok(result.trim().to_string())
-    }
-}
-
-/// Transcribe with a model loaded for this call; hosts may retain a `Transcriber` instead.
-pub fn transcribe(
-    samples: Vec<f32>,
-    sample_rate: u32,
-    model_path: &Path,
-) -> Result<String, String> {
-    Transcriber::load(model_path)?.transcribe(samples, sample_rate)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,15 +56,6 @@ mod tests {
         assert!(terminal_transcript_bytes(String::new()).is_empty());
     }
     #[test]
-    fn downmix() {
-        let mut out = Vec::new();
-        downmix_f32(&[1.0, -1.0, 0.5, 0.25], 2, &mut out);
-        assert_eq!(out, [0.0, 0.375]);
-        out.clear();
-        downmix_i16(&[32767, -32768, 16384, 0], 2, &mut out);
-        assert_eq!(out, [-1.0 / 65536.0, 0.25]);
-    }
-    #[test]
     fn resampling() {
         assert_eq!(resample(vec![0.0, 1.0], 8000), [0.0, 0.5, 1.0, 1.0]);
         assert_eq!(
@@ -343,6 +64,7 @@ mod tests {
         );
         assert_eq!(resample(vec![0.0, 1.0], 16000), [0.0, 1.0]);
     }
+    #[cfg(feature = "stt-capture")]
     #[test]
     fn filter() {
         assert!(!should_transcribe(&[], 16000));
@@ -357,20 +79,7 @@ mod tests {
         assert!(!should_transcribe(&samples, 16000));
     }
 
-    #[test]
-    fn mono_and_partial_frames_preserve_capture_arithmetic() {
-        let mut out = Vec::new();
-        downmix_f32(&[0.5, -0.25], 1, &mut out);
-        assert_eq!(out, [0.5, -0.25]);
-        out.clear();
-        downmix_i16(&[i16::MIN, 0, i16::MAX], 1, &mut out);
-        assert_eq!(out, [-1.0, 0.0, 32767.0 / 32768.0]);
-        out.clear();
-        downmix_f32(&[1.0], 2, &mut out);
-        downmix_i16(&[16384], 2, &mut out);
-        assert_eq!(out, [0.5, 0.25]);
-    }
-
+    #[cfg(feature = "stt-capture")]
     #[test]
     fn empty_audio_and_resampling_rounding() {
         assert_eq!(audio_stats(&[]), (0.0, 0.0));
@@ -382,6 +91,7 @@ mod tests {
         assert_eq!(resample(vec![0.0, 1.0, 2.0], 24000), [0.0, 1.5]);
     }
 
+    #[cfg(feature = "stt-capture")]
     #[test]
     fn recording_diagnostics_match_iced_without_a_microphone() {
         assert_eq!(
@@ -396,6 +106,7 @@ mod tests {
             "[STT] Recording stopped: samples=4000 sample_rate=16000 duration=0.25s rms=0.000000 peak=0.000000\n[STT] Ignoring near-silent recording (rms=0.000000, peak=0.000000); check macOS microphone permission/input device");
     }
 
+    #[cfg(feature = "stt-inference")]
     #[test]
     fn missing_model_error_matches_iced() {
         let dir = tempfile::tempdir().unwrap();
@@ -407,6 +118,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "stt-inference")]
     #[test]
     fn invalid_model_returns_error_without_panicking() {
         let dir = tempfile::tempdir().unwrap();

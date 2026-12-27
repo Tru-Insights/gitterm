@@ -6,7 +6,7 @@ rust-version = "1.99"
 publish = false
 
 [features]
-stt = ["gitterm-core/stt"]
+stt = ["gitterm-core/stt-capture", "gitterm-core/stt-inference"]
 excalidraw = ["gitterm-core/excalidraw"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
