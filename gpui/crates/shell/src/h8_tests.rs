@@ -14,6 +14,9 @@ fn key(cx: &mut VisualTestContext, key: &str) {
     draw(cx);
 }
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    if selector.starts_with("roster-") && cx.debug_bounds(selector).is_none() {
+        click(cx, "chat-roster-toggle");
+    }
     let bounds = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing {selector}"));
@@ -391,6 +394,7 @@ fn tru274_late_non_primary_repo_worker_has_card_and_roster_row(cx: &mut TestAppC
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
     draw(cx);
+    click(cx, "chat-roster-toggle");
     assert!(cx.debug_bounds("roster-dlg:late-worker").is_some());
     chat.read_with(cx, |chat, _| {
         let card = chat
@@ -516,6 +520,7 @@ fn tru274_new_gpui_parent_keeps_late_consult_and_worker_after_save(cx: &mut Test
         assert!(chat.test_cards().iter().any(|card|
             card.delegation.delegation_id == "gpui-worker" && card.worker.is_some()));
     });
+    click(cx, "chat-roster-toggle");
     assert!(cx.debug_bounds("roster-dlg:gpui-worker").is_some());
     assert!(cx.debug_bounds("roster-dlg:gpui-consult").is_some());
 }
@@ -592,6 +597,7 @@ fn roster_refresh_finds_new_workers_and_preserves_local_dismissal(cx: &mut TestA
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     shell.update(cx, |shell, cx| shell.refresh_saved_facts(cx));
     draw(cx);
+    click(cx, "chat-roster-toggle");
     assert!(cx.debug_bounds("roster-dlg:new-worker").is_some());
     cx.read(|cx| {
         let shell = shell.read(cx);
@@ -631,6 +637,7 @@ fn roster_refresh_finds_new_workers_and_preserves_local_dismissal(cx: &mut TestA
 fn roster_is_fed_from_worker_fixture_and_row_click_stays_in_place(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (fixture, shell, cx) = fixture(cx, true);
+    click(cx, "chat-roster-toggle");
     assert!(cx.debug_bounds("roster-dlg:worker").is_some());
     cx.read(|cx| {
         let s = shell.read(cx);

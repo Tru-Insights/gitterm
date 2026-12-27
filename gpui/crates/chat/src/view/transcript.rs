@@ -314,9 +314,10 @@ impl ChatView {
             row.flashed = true;
             cx.notify();
         });
+        let overlay_top = self.roster_scroll.bounds().top();
         self.scroller.update(cx, |state, cx| {
             state.remeasure_items(index..index + 1, cx);
-            state.reveal_item(index, cx);
+            state.reveal_roster_item(index, overlay_top, cx);
         });
         self.flash_timer = Some(cx.spawn(async move |view, cx| {
             cx.background_executor()
