@@ -294,8 +294,11 @@ async fn supervise(
 ) -> Result<()> {
     let mut child = spawn_compatibility(
         Compatibility::Tasks { scratch },
+        // The audit names its agent itself; do not look for another one.
         #[cfg(test)]
-        Some(crate::chat::agent_fixture::fixture_binary()),
+        std::env::var_os("GITTERM_V6_PREVIEW_TEST_AGENT")
+            .is_none()
+            .then(crate::chat::agent_fixture::fixture_binary),
     )
     .context("start Preview task agent")?;
     // Child::wait closes its stdin, which the task agent watches for EOF.
