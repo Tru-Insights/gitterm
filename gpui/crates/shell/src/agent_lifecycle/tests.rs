@@ -128,6 +128,11 @@ fn lifecycle_states() {
             .collect::<Vec<_>>(),
         ["Show agent log", "Copy rollback command"]
     );
+    assert!(matches!(
+        &get("crash-loop").actions[1],
+        Action::Copy(_, command)
+            if command.ends_with("/Contents/MacOS/gitterm-v6-agent\" rollback-installed")
+    ));
     assert_eq!(
         get("pending").message,
         "Update to 6.0.0+2.fixture waits for 2 workers and 1 busy chat."

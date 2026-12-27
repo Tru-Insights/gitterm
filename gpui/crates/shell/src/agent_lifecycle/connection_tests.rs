@@ -85,6 +85,7 @@ struct Lifecycle {
     requests: mpsc::UnboundedSender<pb::RequestAgentUpdateRequest>,
     watches: Arc<AtomicUsize>,
     refusal: Option<pb::AgentUpdateError>,
+    last_update: Option<pb::AgentUpdateReceipt>,
 }
 
 #[tonic::async_trait]
@@ -100,6 +101,11 @@ impl pb::lifecycle_server::Lifecycle for Lifecycle {
         let ready = pb::AgentHealth {
             agent_version: "6.0.0+1.fixture".into(),
             state: pb::LifecycleState::Ready.into(),
+            last_error: self
+                .last_update
+                .as_ref()
+                .and_then(|last| last.last_error.clone()),
+            last_update: self.last_update.clone(),
             ..Default::default()
         };
         Ok(Response::new(Box::pin(
@@ -267,6 +273,7 @@ async fn gpui_requests_update_when_newer_and_remembers_a_typed_refusal() {
         requests: sent,
         watches: watches.clone(),
         refusal: None,
+        last_update: None,
     };
     let first = Fixture::start(&root, handshake.clone(), Some(lifecycle.clone())).await;
     let (_mode, modes) = watch::channel(Mode::Live);
@@ -331,4 +338,113 @@ async fn gpui_requests_update_when_newer_and_remembers_a_typed_refusal() {
     worker.abort();
     let _ = worker.await;
     third.stop().await;
+}
+
+#[tokio::test]
+async fn update_click_after_cancel_or_failure_sends_a_new_request() {
+    let home = tempfile::tempdir().unwrap();
+    let installation = Installation::new(home.path().to_owned());
+    let root = installation.root();
+    let app = home.path().join("Fixture App.app");
+    let bin = app.join("Contents/MacOS/gitterm-v6-agent");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::write(&bin, b"fixture candidate").unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({"package_path": &app})).unwrap(),
+    )
+    .unwrap();
+    let sha256 = fingerprint(fs::File::open(&bin).unwrap()).unwrap();
+    let handshake = Handshake {
+        calls: Arc::default(),
+        version: "6.0.0+1.fixture",
+        lifecycle: true,
+    };
+    let (sent, mut received) = mpsc::unbounded_channel();
+    let finished = |state: &str, sha256: &str, error: Option<&str>| Lifecycle {
+        requests: sent.clone(),
+        watches: Arc::default(),
+        refusal: None,
+        last_update: Some(pb::AgentUpdateReceipt {
+            state: state.into(),
+            sha256: sha256.into(),
+            last_error: error.map(|code| pb::AgentUpdateError {
+                code: code.into(),
+                detail: "fixture failure".into(),
+                sha256: sha256.into(),
+            }),
+            ..Default::default()
+        }),
+    };
+    let first = Fixture::start(
+        &root,
+        handshake.clone(),
+        Some(finished("cancelled", &sha256, None)),
+    )
+    .await;
+    let (_mode, modes) = watch::channel(Mode::Live);
+    let (commands, requests) = mpsc::channel(1);
+    let (publish, mut rows) = watch::channel(Row::new("fixture"));
+    let worker = tokio::spawn(monitor(
+        Environment {
+            root: root.clone(),
+            installation: Some(installation),
+            app: Some(app.canonicalize().unwrap()),
+            build: Some("6.0.0+2.fixture"),
+        },
+        Arc::default(),
+        modes,
+        requests,
+        publish,
+    ));
+    let automatic = automatic_id("6.0.0+1.fixture", "6.0.0+2.fixture", &sha256);
+    let mut sent_ids = Vec::new();
+    for _ in 0..2 {
+        let old = sent_ids.last().cloned();
+        row(&mut rows, |row| {
+            click(row).is_some_and(|id| Some(id) != old)
+        })
+        .await;
+        let id = click(&rows.borrow()).unwrap();
+        commands
+            .send(Command::UpdateWhenIdle(id.clone()))
+            .await
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // The first request is the click: a cancelled package is never requested automatically.
+        assert_eq!(request.request_id, id);
+        assert_ne!(id, automatic);
+        sent_ids.push(id);
+    }
+
+    let second = Fixture::start(
+        &root,
+        handshake,
+        Some(finished("failed", &sha256, Some("drain_timeout"))),
+    )
+    .await;
+    first.stop().await;
+    row(&mut rows, |row| {
+        click(row).is_some() && row.detail.as_deref() == Some("fixture failure")
+    })
+    .await;
+    let request = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.request_id, automatic);
+    worker.abort();
+    let _ = worker.await;
+    second.stop().await;
+}
+
+fn click(row: &Row) -> Option<String> {
+    row.actions.iter().find_map(|action| match action {
+        Action::Run("Update agent", Command::UpdateWhenIdle(id)) => Some(id.clone()),
+        _ => None,
+    })
 }

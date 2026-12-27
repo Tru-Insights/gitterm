@@ -126,11 +126,11 @@ impl Environment {
     }
 
     fn rollback(&self, mode: Mode) -> Option<Action> {
-        let installation = self.installation.as_ref().filter(|_| self.mutable(mode))?;
-        let binary = installation.home.join(".local/bin/gitterm-v6-agent.prev");
+        let app = self.app.as_ref().filter(|_| self.mutable(mode))?;
+        let binary = app.join("Contents/MacOS/gitterm-v6-agent");
         Some(Action::Copy(
             "Copy rollback command",
-            format!("{} rollback", quote(&binary)?),
+            format!("{} rollback-installed", quote(&binary)?),
         ))
     }
 

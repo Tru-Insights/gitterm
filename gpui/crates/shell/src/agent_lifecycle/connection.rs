@@ -512,6 +512,8 @@ async fn connected(
     let mut target = None;
     let mut package_matches = None;
     let mut auto_sent = false;
+    // The agent answers a repeated id with the finished receipt, so each click needs its own.
+    let mut click_id = uuid::Uuid::new_v4().to_string();
     let mut request_error = None;
     loop {
         if !matches!(
@@ -540,7 +542,10 @@ async fn connected(
             env.failed_package(target.version, &failure.detail)
         } else if let Some(health) = connection.health.as_ref().filter(|health| {
             health.state() != pb::LifecycleState::Ready
-                || health.last_error.is_some()
+                || health
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|error| env.update_error(mode, error).is_some())
                 || (!is_older && !needs_protocol_update && can_update)
         }) {
             let mut row = env.health(mode, health);
@@ -549,13 +554,20 @@ async fn connected(
                     .retain(|action| !matches!(action, Action::Run(_, Command::UpdateNow(_))));
             }
             row
-        } else if let Some(target) = target.as_ref().filter(|_| is_older && env.mutable(mode)) {
+        } else if target.is_some() && is_older && env.mutable(mode) {
             let mut row = Row::new("Update the agent to use this version of GitTerm.");
             row.actions.push(if mode == Mode::Safe {
-                Action::Run("Update now", Command::UpdateNow(target.id.clone()))
+                Action::Run("Update now", Command::UpdateNow(click_id.clone()))
             } else {
-                Action::Run("Update agent", Command::UpdateWhenIdle(target.id.clone()))
+                Action::Run("Update agent", Command::UpdateWhenIdle(click_id.clone()))
             });
+            if let Some(error) = connection
+                .health
+                .as_ref()
+                .and_then(|health| health.last_error.as_ref())
+            {
+                row = row.detail(&error.detail);
+            }
             row
         } else if !can_update || needs_protocol_update || (is_older && target.is_none()) {
             env.older(mode)
@@ -581,6 +593,11 @@ async fn connected(
             && !auto_sent
             && failed.is_none()
             && let Some(target) = &target
+            && let Some(health) = &connection.health
+            && !health
+                .last_update
+                .as_ref()
+                .is_some_and(|last| last.state == "cancelled" && last.sha256 == target.sha256)
         {
             if !matches!(*connection.socket.borrow(), ConnectionState::Connected(_)) {
                 return Down::Unavailable("The agent connection closed.".into());
@@ -606,11 +623,8 @@ async fn connected(
             command = commands.recv() => {
                 let Some(command) = command else { return Down::Other("The lifecycle panel closed.".into()); };
                 if env.mutable(*modes.borrow()) && allowed.contains(&command) {
-                    if matches!(command, Command::UpdateWhenIdle(_)) {
-                        if auto_sent { continue; }
-                        auto_sent = true;
-                    }
                     request_error = update(connection, command, rejected).await;
+                    click_id = uuid::Uuid::new_v4().to_string();
                 }
             }
         }
