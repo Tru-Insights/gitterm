@@ -215,7 +215,14 @@ exit 7
                 .unwrap();
             assert_eq!(retry.session_id, derived_id);
             let (input, mut output) = client
-                .attach_terminal_replay(&channels, derived_id, None, false)
+                .attach_terminal_replay_placed(
+                    &channels,
+                    derived_id,
+                    None,
+                    false,
+                    None,
+                    kind == "shell",
+                )
                 .await
                 .unwrap();
             input
@@ -231,18 +238,31 @@ exit 7
                 .unwrap();
             let mut replay = Vec::new();
             let mut run_url = None;
+            let mut initial_folder = None;
             loop {
                 match output.next().await.unwrap().unwrap() {
                     TerminalRecv::Data(bytes) | TerminalRecv::Replay { data: bytes, .. } => {
                         replay.extend(bytes)
                     }
                     TerminalRecv::RunUrl(url) => assert!(run_url.replace(url).is_none()),
+                    TerminalRecv::Folder(folder) => {
+                        assert_eq!(
+                            kind, "shell",
+                            "legacy attachments do not receive folder events"
+                        );
+                        assert!(folder.initial);
+                        assert!(initial_folder.replace(folder.cwd).is_none());
+                    }
                     TerminalRecv::Exited(code) => {
                         assert_eq!(code, 7);
                         break;
                     }
                 }
             }
+            assert_eq!(
+                initial_folder.as_deref(),
+                (kind == "shell").then_some(started.cwd.as_str())
+            );
             let expected_url = (!port.is_empty()).then(|| format!("http://localhost:{port}"));
             assert_eq!(run_url, expected_url);
             let mut expected_text = String::new();

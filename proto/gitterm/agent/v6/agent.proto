@@ -142,6 +142,8 @@ service GitTermAgent {
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   // Local owner only, capability "folder_facts_v1".
   rpc FolderFacts(FolderFactsRequest) returns (FolderFactsResponse);
+  // Local owner only. Used while the desktop still writes the legacy document.
+  rpc WorkspaceFolder(WorkspaceFolderRequest) returns (WorkspaceFolderResponse);
   rpc ListDir(ListDirRequest) returns (ListDirResponse);
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileChunk);
   rpc ListDocuments(ListDocumentsRequest) returns (ListDocumentsResponse);
@@ -409,6 +411,28 @@ message DirEntry {
   // Directory contains a `.git` entry (file or dir). False from agents
   // that predate it.
   bool is_git_repo = 4;
+}
+
+message WorkspaceFolderRequest {
+  oneof operation {
+    WorkspaceFolderCreate create = 1;
+    WorkspaceFolderFinish finish = 2;
+  }
+}
+
+message WorkspaceFolderCreate {
+  string parent = 1;
+  string name = 2;
+}
+
+message WorkspaceFolderFinish {
+  string creation_id = 1;
+  bool rollback = 2;
+}
+
+message WorkspaceFolderResponse {
+  string directory = 1;
+  string creation_id = 2;
 }
 
 message FolderFactsRequest {
@@ -680,6 +704,8 @@ message AttachRequest {
   // Treat its initial bytes as live on the first attach if all are still kept.
   bool live_from_start = 6;
   TerminalPlacement placement = 7;
+  // Opt in to the current folder and later title-derived folder changes.
+  bool folder_events = 8;
 }
 
 message TerminalLaunchIdentity {
@@ -700,7 +726,15 @@ message TerminalOutput {
     SessionExited exited = 2;
     TerminalReplay replay = 3;
     string run_url = 4;
+    TerminalFolder folder = 5;
   }
+}
+
+message TerminalFolder {
+  string cwd = 1;
+  // Git root of the launch directory, in the first attachment event only.
+  optional string git_root = 2;
+  bool initial = 3;
 }
 
 message TerminalReplay {

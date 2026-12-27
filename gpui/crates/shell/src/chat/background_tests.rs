@@ -1234,6 +1234,7 @@ fn tru309_double_click_and_enter_submit_one_create(cx: &mut gpui::TestAppContext
     let _cleanup = crate::test_app::Cleanup::new(cx);
     repo();
     let (shell, _host, cx) = shell(cx);
+    cx.update(|_, cx| cx.set_global(crate::content::client::FixtureFolders(root())));
     let sheet = shell.update_in(cx, |shell, window, cx| {
         shell.open_new_work_sheet(window, cx);
         shell.new_work_sheet.clone().unwrap()

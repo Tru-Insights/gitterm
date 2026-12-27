@@ -65,6 +65,7 @@ impl OwnerAgent {
                 let capabilities = [
                     content::CAPABILITY,
                     content::FOLDER_FACTS_CAPABILITY,
+                    content::WORKSPACE_FOLDER_CAPABILITY,
                     "artifacts_v1",
                     "logs_v1",
                     gitterm_core::remote::IMAGE_STREAM_CAPABILITY,
@@ -148,7 +149,6 @@ impl FixtureFolders {
                     ignores_case: Some(false),
                     entries_known: listed,
                     entries,
-                    ..Default::default()
                 };
                 (path, fact)
             })
@@ -172,6 +172,30 @@ impl FolderQuery {
                 .owner_transport()
                 .0,
         })
+    }
+
+    pub(crate) async fn workspace_folder(
+        &self,
+        operation: pb::workspace_folder_request::Operation,
+    ) -> Result<pb::WorkspaceFolderResponse, String> {
+        let (owner, runtime) = match self {
+            Self::Owner { owner, runtime } => (owner.clone(), runtime),
+            #[cfg(test)]
+            Self::Fixture(_) => return Err("Fixture has no owner connection".into()),
+        };
+        run(runtime, async move {
+            let agent = owner.connect().await?;
+            if !agent.has(content::WORKSPACE_FOLDER_CAPABILITY) {
+                return Err(content::UPDATE_AGENT.into());
+            }
+            ContentClient::new(agent.backend, true)
+                .await
+                .map_err(message)?
+                .workspace_folder(operation)
+                .await
+                .map_err(message)
+        })
+        .await
     }
 
     pub(crate) async fn read(

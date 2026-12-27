@@ -289,6 +289,7 @@ impl SessionManager {
             },
             managed_launch: None,
             instructions: std::sync::Mutex::new(None),
+            folder: None,
             worker: None,
             title_source: None,
             writer: Default::default(),

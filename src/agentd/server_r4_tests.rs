@@ -158,6 +158,7 @@ for line in sys.stdin:
         phone_host: None,
         local: None,
         workspace_config_root: Some(config.clone()),
+        workspace_folders: Arc::default(),
         #[cfg(target_os = "macos")]
         catalog: None,
         #[cfg(target_os = "macos")]

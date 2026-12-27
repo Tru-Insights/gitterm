@@ -249,7 +249,7 @@ mod tests {
                 .expect("stream open");
             match item.unwrap() {
                 TerminalRecv::Data(data) => seen.push_str(&String::from_utf8_lossy(&data)),
-                TerminalRecv::Replay { .. } | TerminalRecv::RunUrl(_) => {
+                TerminalRecv::Replay { .. } | TerminalRecv::RunUrl(_) | TerminalRecv::Folder(_) => {
                     panic!("unexpected replay envelope")
                 }
                 TerminalRecv::Exited(code) => panic!("unexpected exit {code}: {seen:?}"),
@@ -268,7 +268,9 @@ mod tests {
             match item {
                 Some(Ok(TerminalRecv::Exited(_))) | None => break,
                 Some(Ok(TerminalRecv::Data(_))) => continue,
-                Some(Ok(TerminalRecv::Replay { .. } | TerminalRecv::RunUrl(_))) => {
+                Some(Ok(
+                    TerminalRecv::Replay { .. } | TerminalRecv::RunUrl(_) | TerminalRecv::Folder(_),
+                )) => {
                     panic!("unexpected replay envelope")
                 }
                 Some(Err(err)) => panic!("stream error: {err}"),

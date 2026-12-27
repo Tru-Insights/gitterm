@@ -1203,11 +1203,12 @@ impl crate::Shell {
             .collect();
         let previous_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let sheet = cx.new(|cx| {
+            let home = new_work_home(cx);
             let mut sheet = crate::workspace_sheet::WorkspaceSheet::new(
                 mode,
                 NewWorkSheet::default(),
                 existing,
-                dirs::home_dir(),
+                home,
                 window,
                 cx,
             );
@@ -1329,7 +1330,7 @@ impl crate::Shell {
                     .try_global::<crate::workspace_config::LiveWorkspaces>()
                     .is_some() =>
             {
-                if let Some(home) = dirs::home_dir() {
+                if let Some(home) = new_work_home(cx) {
                     self.change_live_workspace(
                         crate::workspace_config::LiveWorkspaceAction::Create {
                             name: name.clone(),
@@ -2389,15 +2390,61 @@ impl crate::Shell {
                     .then_some(())?;
                 owner.iced_workspace(target)?.workspace_uid.clone()
             });
+        let folder_client = crate::content::client::FolderQuery::for_app(cx);
+        #[cfg(test)]
+        let fixture = matches!(
+            &folder_client,
+            Ok(crate::content::client::FolderQuery::Fixture(_))
+        );
+        #[cfg(not(test))]
+        let fixture = false;
         let save = cx.background_executor().spawn(async move {
-            crate::workspace_config::save_live_workspace_for(
+            use gitterm_core::remote::protocol::v6::{
+                WorkspaceFolderCreate, WorkspaceFolderFinish, workspace_folder_request::Operation,
+            };
+            let legacy = if !fixture
+                && !store.uses_agent_catalog()
+                && let crate::workspace_config::LiveWorkspaceAction::Create { name, home, .. } =
+                    &action
+            {
+                let parent = home
+                    .join("Work")
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "Workspace parent must be UTF-8")?;
+                let client = folder_client?;
+                let folder = client
+                    .workspace_folder(Operation::Create(WorkspaceFolderCreate {
+                        parent,
+                        name: name.clone(),
+                    }))
+                    .await?;
+                Some((client, folder))
+            } else {
+                None
+            };
+            let saved = crate::workspace_config::save_live_workspace_for(
                 &store,
                 action,
                 selected,
                 binding,
                 keep_running,
                 work_park_claim,
-            )
+                legacy
+                    .as_ref()
+                    .map(|(_, folder)| std::path::PathBuf::from(&folder.directory)),
+            );
+            if let Some((client, folder)) = legacy
+                && let Err(error) = client
+                    .workspace_folder(Operation::Finish(WorkspaceFolderFinish {
+                        creation_id: folder.creation_id,
+                        rollback: saved.is_err(),
+                    }))
+                    .await
+            {
+                eprintln!("Finish workspace folder: {error}");
+            }
+            saved
         });
         cx.spawn_in(window, async move |shell, cx| {
             let saved = save.await;
@@ -4279,4 +4326,13 @@ mod tests {
             assert!(cx.debug_bounds(selector).is_some(), "row {shown} shown");
         }
     }
+}
+
+fn new_work_home(cx: &gpui::App) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(fixture) = cx.try_global::<crate::content::client::FixtureFolders>() {
+        return Some(fixture.0.join("home"));
+    }
+    let _ = cx;
+    dirs::home_dir()
 }

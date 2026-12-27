@@ -204,6 +204,12 @@ impl git_term_agent_server::GitTermAgent for Fixture {
     ) -> Result<Response<ListDocumentsResponse>, Status> {
         Err(Status::unimplemented("fixture"))
     }
+    async fn workspace_folder(
+        &self,
+        _: Request<WorkspaceFolderRequest>,
+    ) -> Result<Response<WorkspaceFolderResponse>, Status> {
+        Err(Status::unimplemented("workspace folder"))
+    }
     async fn folder_facts(
         &self,
         _: Request<FolderFactsRequest>,

@@ -39,7 +39,9 @@ use crate::harness::{HarnessCommand, HarnessEvent};
 pub(super) use gitterm_core::remote::phone::agent_host::canonical_dir;
 use gitterm_core::remote::phone::agent_host::workspace_cwd;
 
-use super::protocol::v6::{FolderFactsRequest, FolderFactsResponse};
+use super::protocol::v6::{
+    FolderFactsRequest, FolderFactsResponse, WorkspaceFolderRequest, WorkspaceFolderResponse,
+};
 
 #[cfg(target_os = "macos")]
 pub(super) mod artifacts;
@@ -58,6 +60,8 @@ mod preview_tasks;
 mod terminal_start;
 #[path = "worker_summaries.rs"]
 pub(super) mod worker_summaries;
+#[cfg(target_os = "macos")]
+mod workspace_folder;
 #[cfg(unix)]
 pub use preview_tasks::serve as serve_preview_tasks;
 
@@ -124,6 +128,8 @@ pub struct GitTermAgentService {
     phone_host: Option<Arc<super::phone_http::AgentPhoneController>>,
     local: Option<(Arc<super::local_host::LocalHost>, Arc<String>)>,
     workspace_config_root: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    workspace_folders: Arc<workspace_folder::Claims>,
     #[cfg(target_os = "macos")]
     catalog: Option<CatalogService>,
     #[cfg(target_os = "macos")]
@@ -322,6 +328,8 @@ impl GitTermAgentService {
             phone_host: None,
             local: None,
             workspace_config_root: None,
+            #[cfg(target_os = "macos")]
+            workspace_folders: Arc::default(),
             #[cfg(target_os = "macos")]
             catalog: None,
             #[cfg(target_os = "macos")]
@@ -1782,6 +1790,8 @@ impl GitTermAgent for GitTermAgentService {
         }
         if folder_owner {
             capabilities.push(gitterm_core::remote::content::FOLDER_FACTS_CAPABILITY.into());
+            #[cfg(target_os = "macos")]
+            capabilities.push(gitterm_core::remote::content::WORKSPACE_FOLDER_CAPABILITY.into());
         }
         #[cfg(target_os = "macos")]
         if proven && self.preview_supervisor.is_some() && !request_is_relayed {
@@ -2230,6 +2240,34 @@ impl GitTermAgent for GitTermAgentService {
             .await
             .map(Response::new)
             .map_err(Status::invalid_argument)
+    }
+
+    async fn workspace_folder(
+        &self,
+        request: Request<WorkspaceFolderRequest>,
+    ) -> Result<Response<WorkspaceFolderResponse>, Status> {
+        if !self.is_content_owner(&request) {
+            return Err(Status::permission_denied("local owner required"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let operation = request
+                .into_inner()
+                .operation
+                .ok_or_else(|| Status::invalid_argument("Workspace folder operation required"))?;
+            let service = self.clone();
+            tokio::task::spawn_blocking(move || {
+                service.change_workspace_folder(operation).map_err(Box::new)
+            })
+            .await
+            .map_err(|error| Status::internal(format!("Workspace folder worker: {error}")))?
+            .map(Response::new)
+            .map_err(|status| *status)
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err(Status::unimplemented(
+            "Workspace folder creation requires a macOS agent",
+        ))
     }
 
     #[allow(clippy::result_large_err)]
@@ -2700,6 +2738,17 @@ impl GitTermAgent for GitTermAgentService {
         if safe_replay {
             handles.output_rx.include_run_url();
         }
+        let (folder, watch) = if attach.folder_events {
+            let (folder, watch) = session.terminal_folder();
+            (
+                Some(Ok(TerminalOutput {
+                    output: Some(terminal_output::Output::Folder(folder)),
+                })),
+                watch,
+            )
+        } else {
+            (None, None)
+        };
         let replay = if safe_replay {
             Some(Ok(TerminalOutput {
                 output: Some(terminal_output::Output::Replay(
@@ -2732,22 +2781,44 @@ impl GitTermAgent for GitTermAgentService {
                 })
                 .map(Ok);
             return Ok(Response::new(Box::pin(tokio_stream::iter(
-                replay.into_iter().chain(url).chain([exit]),
+                replay.into_iter().chain(folder).chain(url).chain([exit]),
             ))));
         }
 
         // Poll the cursor at transport speed. A lone attachment can pause
         // its PTY, while competing readers recover independently.
-        let output =
-            futures_util::stream::unfold(Some(handles.output_rx), move |state| async move {
-                let mut receiver = state?;
-                let (output, next) = match receiver.recv().await {
-                    Ok(SessionOutput::Data(data)) => {
-                        (terminal_output::Output::Data(data), Some(receiver))
+        let output = futures_util::stream::unfold(
+            Some((handles.output_rx, watch)),
+            move |state| async move {
+                let (mut receiver, mut folder) = state?;
+                let read = if let Some(watcher) = &mut folder {
+                    tokio::select! {
+                        biased;
+                        changed = watcher.changed() => {
+                            if changed.is_ok() {
+                                let cwd = watcher.borrow_and_update().to_string();
+                                return Some((Ok(TerminalOutput {
+                                    output: Some(terminal_output::Output::Folder(
+                                        super::protocol::v6::TerminalFolder { cwd, git_root: None, initial: false }
+                                    )),
+                                }), Some((receiver, folder))));
+                            }
+                            folder = None;
+                            receiver.recv().await
+                        }
+                        output = receiver.recv() => output,
                     }
+                } else {
+                    receiver.recv().await
+                };
+                let (output, next) = match read {
+                    Ok(SessionOutput::Data(data)) => (
+                        terminal_output::Output::Data(data),
+                        Some((receiver, folder)),
+                    ),
                     Ok(SessionOutput::RunUrl(url)) => (
                         terminal_output::Output::RunUrl(url.to_string()),
-                        Some(receiver),
+                        Some((receiver, folder)),
                     ),
                     Ok(SessionOutput::Exited(code)) => (
                         terminal_output::Output::Exited(SessionExited { exit_code: code }),
@@ -2764,7 +2835,7 @@ impl GitTermAgent for GitTermAgentService {
                                     position: Some(receiver.position()),
                                 },
                             ),
-                            Some(receiver),
+                            Some((receiver, folder)),
                         )
                     }
                     Err(_) => {
@@ -2782,7 +2853,8 @@ impl GitTermAgent for GitTermAgentService {
                     }),
                     next,
                 ))
-            });
+            },
+        );
 
         tokio::spawn(async move {
             while let Ok(Some(message)) = input.message().await {
@@ -2821,7 +2893,7 @@ impl GitTermAgent for GitTermAgentService {
         });
 
         Ok(Response::new(Box::pin(
-            tokio_stream::iter(replay).chain(output),
+            tokio_stream::iter(replay.into_iter().chain(folder)).chain(output),
         )))
     }
 
@@ -6279,6 +6351,8 @@ pub(super) mod tests {
             phone_host: None,
             local: None,
             workspace_config_root: None,
+            #[cfg(target_os = "macos")]
+            workspace_folders: Arc::default(),
             #[cfg(target_os = "macos")]
             catalog: None,
             #[cfg(target_os = "macos")]

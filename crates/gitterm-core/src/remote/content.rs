@@ -4,6 +4,7 @@ use super::{client::RemoteAgentBackend, metadata::STAGE8_CAPABILITY, protocol::v
 use pb::git_term_agent_client::GitTermAgentClient;
 use tonic::{transport::Channel, Request, Status};
 
+pub const WORKSPACE_FOLDER_CAPABILITY: &str = "workspace_folder_v1";
 pub const FOLDER_FACTS_CAPABILITY: &str = "folder_facts_v1";
 pub const MAX_FOLDER_FACT_PATHS: usize = 256;
 pub const CAPABILITY: &str = "content_v1";
@@ -50,6 +51,19 @@ impl ContentClient {
                 .insert(STAGE8_CAPABILITY, "v1".parse().expect("static metadata"));
         }
         Ok(request)
+    }
+
+    pub async fn workspace_folder(
+        &mut self,
+        operation: pb::workspace_folder_request::Operation,
+    ) -> Result<pb::WorkspaceFolderResponse, Status> {
+        let request = self.request(pb::WorkspaceFolderRequest {
+            operation: Some(operation),
+        })?;
+        self.client
+            .workspace_folder(request)
+            .await
+            .map(tonic::Response::into_inner)
     }
 
     pub async fn folder_facts(

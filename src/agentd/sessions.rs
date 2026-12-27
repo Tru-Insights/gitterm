@@ -7,6 +7,8 @@
 //! Sessions do not survive an agent restart; tmux-behind-agent is the
 //! documented upgrade path if that ever matters.
 
+mod title_folder;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::{
@@ -93,6 +95,7 @@ pub(crate) struct TerminalTitleListener {
     #[cfg(target_os = "macos")]
     source: Option<Arc<TerminalTitleSource>>,
     last: std::cell::RefCell<Option<String>>,
+    folders: Option<title_folder::Candidates>,
 }
 
 struct WorkerProgress {
@@ -144,11 +147,10 @@ impl TerminalTitleListener {
         #[cfg(target_os = "macos")]
         let attention = self.source.as_ref();
         #[cfg(target_os = "macos")]
-        if attention.is_none() && self.progress.is_none() {
-            return;
-        }
+        let observed = attention.is_some() || self.progress.is_some() || self.folders.is_some();
         #[cfg(not(target_os = "macos"))]
-        if self.progress.is_none() {
+        let observed = self.progress.is_some() || self.folders.is_some();
+        if !observed {
             return;
         }
         let mut last = self.last.borrow_mut();
@@ -156,6 +158,9 @@ impl TerminalTitleListener {
             return;
         }
         last.clone_from(&title);
+        if let Some(folders) = &self.folders {
+            folders.title(title.as_deref());
+        }
         if let Some((progress, title)) = self.progress.as_ref().zip(title.as_deref()) {
             progress.inbox.title(&progress.session, title);
         }
@@ -181,7 +186,7 @@ impl alacritty_terminal::event::EventListener for TerminalTitleListener {
 struct TerminalModes(
     Term<VoidListener>,
     Option<Box<run_url::Scanner>>,
-    #[cfg(target_os = "macos")] TerminalTitleListener,
+    TerminalTitleListener,
 );
 
 impl Handler for TerminalModes {
@@ -275,7 +280,6 @@ impl Handler for TerminalModes {
         self.0.set_keyboard_mode(mode, behavior);
     }
 
-    #[cfg(target_os = "macos")]
     fn set_title(&mut self, title: Option<String>) {
         self.2.set_title(title);
     }
@@ -286,7 +290,6 @@ impl Handler for TerminalModes {
             scanner.clear_line(LineClearMode::All);
             scanner.set_column(0);
         }
-        #[cfg(target_os = "macos")]
         self.2.set_title(None);
     }
 }
@@ -384,14 +387,10 @@ pub(super) fn test_attention_parsers(
 impl OutputBuffer {
     #[cfg(test)]
     fn new() -> Self {
-        Self::with_title(
-            false,
-            #[cfg(target_os = "macos")]
-            TerminalTitleListener::default(),
-        )
+        Self::with_title(false, TerminalTitleListener::default())
     }
 
-    fn with_title(run: bool, #[cfg(target_os = "macos")] title: TerminalTitleListener) -> Self {
+    fn with_title(run: bool, title: TerminalTitleListener) -> Self {
         let config = Config {
             scrolling_history: 0,
             kitty_keyboard: true,
@@ -402,7 +401,6 @@ impl OutputBuffer {
             TerminalModes(
                 Term::new(config, &TermSize::new(2, 2), VoidListener),
                 run.then(Box::default),
-                #[cfg(target_os = "macos")]
                 title,
             ),
         );
@@ -900,6 +898,7 @@ pub(crate) struct SessionHandle {
     info: SessionInfo,
     managed_launch: Option<AgentSessionLaunch>,
     instructions: Mutex<Option<tempfile::TempDir>>,
+    folder: Option<tokio::sync::watch::Receiver<Arc<str>>>,
     worker: Option<Arc<WorkerSession>>,
     #[cfg(target_os = "macos")]
     title_source: Option<Arc<TerminalTitleSource>>,
@@ -1258,6 +1257,8 @@ impl SessionManager {
                 None
             }
         });
+        let initial_cwd = cwd_canonical.to_string_lossy().into_owned();
+        let (folders, folder) = title_folder::track(&initial_cwd).unzip();
         let worker_progress = worker_launch.as_ref().and_then(|launch| {
             launch.progress.as_ref().map(|inbox| {
                 Arc::new(WorkerProgress {
@@ -1277,11 +1278,13 @@ impl SessionManager {
                     #[cfg(target_os = "macos")]
                     TerminalTitleListener {
                         progress: worker_progress.clone(),
+                        folders: folders.clone(),
                         ..TerminalTitleListener::new(title_source.clone())
                     },
                     #[cfg(not(target_os = "macos"))]
                     TerminalTitleListener {
                         progress: worker_progress.clone(),
+                        folders: folders.clone(),
                         ..TerminalTitleListener::default()
                     },
                 ))),
@@ -1318,7 +1321,7 @@ impl SessionManager {
             git_root: super::server::folder_facts::nearest_git_root(&cwd_canonical)
                 .and_then(|path| path.to_str())
                 .map(str::to_owned),
-            cwd: cwd_canonical.to_string_lossy().to_string(),
+            cwd: initial_cwd,
             running: true,
             exit_code: 0,
             created_unix_secs,
@@ -1326,8 +1329,12 @@ impl SessionManager {
 
         let output = Arc::new(OutputBuffer::with_title(
             info.kind == "run" && worker.is_none(),
-            #[cfg(target_os = "macos")]
-            TerminalTitleListener::new(title_source.clone().filter(|_| worker.is_none())),
+            TerminalTitleListener {
+                folders: folders.filter(|_| worker.is_none()),
+                #[cfg(target_os = "macos")]
+                source: title_source.clone().filter(|_| worker.is_none()),
+                ..TerminalTitleListener::default()
+            },
         ));
         #[cfg(unix)]
         let group = ordinary_child
@@ -1344,6 +1351,7 @@ impl SessionManager {
             info: info.clone(),
             managed_launch,
             instructions: Mutex::new(instructions),
+            folder,
             worker: worker.clone(),
             #[cfg(target_os = "macos")]
             title_source,
@@ -1656,6 +1664,27 @@ impl SessionManager {
 }
 
 impl SessionHandle {
+    pub(super) fn terminal_folder(
+        &self,
+    ) -> (
+        super::protocol::v6::TerminalFolder,
+        Option<tokio::sync::watch::Receiver<Arc<str>>>,
+    ) {
+        let mut watcher = self.folder.clone();
+        let cwd = watcher.as_mut().map_or_else(
+            || self.info.cwd.clone(),
+            |watcher| watcher.borrow_and_update().to_string(),
+        );
+        (
+            super::protocol::v6::TerminalFolder {
+                cwd,
+                git_root: self.info.git_root.clone(),
+                initial: true,
+            },
+            watcher,
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn has_exited(&self) -> bool {
         self.output.exit_code().is_some()
@@ -2142,7 +2171,6 @@ mod tests {
     async fn run_url_uses_pty_event_without_scanning_panes() {
         let output = Arc::new(OutputBuffer::with_title(
             true,
-            #[cfg(target_os = "macos")]
             TerminalTitleListener::default(),
         ));
         let ordinary = Arc::new(OutputBuffer::new());

@@ -26,6 +26,7 @@ pub(super) fn apply(
     principal: &str,
     intent: &str,
     operation: &Mutation,
+    #[cfg(target_os = "macos")] rollback: &mut Option<super::managed_folder::CreatedFolder>,
 ) -> Result<Created> {
     let (workspace, initial) = match operation {
         Mutation::OpenFolder {
@@ -85,7 +86,16 @@ pub(super) fn apply(
                     }
                 }
             }
-            let folder = managed(lock, principal, intent, operation, parent, name)?;
+            let folder = managed(
+                lock,
+                principal,
+                intent,
+                operation,
+                parent,
+                name,
+                #[cfg(target_os = "macos")]
+                rollback,
+            )?;
             (
                 new_work_config(name, &folder, *color, start),
                 initial_tab.as_ref(),
@@ -130,6 +140,7 @@ fn managed(
     operation: &Mutation,
     parent: &str,
     name: &str,
+    rollback: &mut Option<super::managed_folder::CreatedFolder>,
 ) -> Result<PathBuf> {
     use base64::Engine;
     let serialized = serde_json::to_vec(operation)
@@ -143,6 +154,7 @@ fn managed(
         fingerprint,
         Path::new(parent),
         name,
+        rollback,
     )
 }
 

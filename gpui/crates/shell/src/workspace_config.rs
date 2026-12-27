@@ -2289,7 +2289,7 @@ pub(crate) fn save_live_workspace(
     action: LiveWorkspaceAction,
     active: Option<gitterm_core::park::Key>,
 ) -> Result<LiveWorkspaceSaved, String> {
-    save_live_workspace_for(store, action, active, None, false, None)
+    save_live_workspace_for(store, action, active, None, false, None, None)
 }
 
 pub(crate) fn save_live_workspace_for(
@@ -2299,6 +2299,7 @@ pub(crate) fn save_live_workspace_for(
     bound: Option<SavedWorkspaceTarget>,
     keep_running: bool,
     work_park_claim: Option<String>,
+    legacy_folder: Option<PathBuf>,
 ) -> Result<LiveWorkspaceSaved, String> {
     use gitterm_core::{park, workspace_config::ParkedInfo};
     if store.uses_agent_catalog()
@@ -2342,8 +2343,12 @@ pub(crate) fn save_live_workspace_for(
         result.order = Some(order);
         return Ok(result);
     }
-    let created = if let LiveWorkspaceAction::Create { name, home, .. } = &action {
-        Some(
+    #[cfg(test)]
+    let fixture_create = legacy_folder.is_none();
+    let folder = match (&action, legacy_folder) {
+        (LiveWorkspaceAction::Create { .. }, Some(folder)) => Some(folder),
+        #[cfg(test)]
+        (LiveWorkspaceAction::Create { name, home, .. }, None) => Some(
             gitterm_core::workspace_config::create_work_folder(&home.join("Work"), name).map_err(
                 |error| {
                     format!(
@@ -2352,11 +2357,15 @@ pub(crate) fn save_live_workspace_for(
                     )
                 },
             )?,
-        )
-    } else {
-        None
+        ),
+        #[cfg(not(test))]
+        (LiveWorkspaceAction::Create { .. }, None) => {
+            return Err("Workspace folder is unavailable".into());
+        }
+        _ => None,
     };
-    let folder = created.clone();
+    #[cfg(test)]
+    let created = if fixture_create { folder.clone() } else { None };
     let keep_running = keep_running && store.uses_agent_catalog();
     let local_uid = match &action {
         LiveWorkspaceAction::LocalFolder { session_uid, .. } => Some(session_uid.clone()),
@@ -2704,6 +2713,7 @@ pub(crate) fn save_live_workspace_for(
             saved
         },
     ));
+    #[cfg(test)]
     if result.is_err()
         && let Some(created) = created
     {
@@ -2739,6 +2749,7 @@ fn next_workspace_color(
         .unwrap_or(colors[used.len() % colors.len()])
 }
 
+#[cfg(test)]
 fn cleanup_created_workspace_folder(
     store: &gitterm_core::desktop_store::DesktopStore,
     created: &Path,

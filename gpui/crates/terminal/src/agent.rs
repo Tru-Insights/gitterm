@@ -307,6 +307,7 @@ async fn attach_with_retry(
             expected_launch.cloned(),
             live_from_start,
             placement.cloned(),
+            true,
         );
         let result = tokio::select! {
             _ = stopped(io) => return Ok(Attachment::Stopped),
@@ -642,6 +643,13 @@ async fn drive(
                         } else {
                             state.position = None;
                         }
+                    }
+                }
+                Some(Ok(TerminalRecv::Folder(folder))) => {
+                    if folder.initial {
+                        events.report_launch_location(folder.cwd, folder.git_root);
+                    } else {
+                        events.report_cwd(folder.cwd.into());
                     }
                 }
                 Some(Ok(TerminalRecv::RunUrl(url))) => {

@@ -135,12 +135,9 @@ impl Pane {
                 || *reason != gitterm_core::attention::AttentionReason::HumanInputRequired
         })
     }
-    pub(crate) fn terminal_title_changed(&mut self, title: &str, cx: &mut Context<Self>) {
+    pub(crate) fn terminal_title_changed(&mut self, title: &str, _cx: &mut Context<Self>) {
         self.terminal_input_answered = false;
         self.terminal_title = Some(title.into());
-        if let Some(cwd) = title_directory(title, dirs::home_dir().as_deref()) {
-            self.terminal_directory_changed(&cwd, cx);
-        }
     }
 
     pub(crate) fn watch_launch_location(
@@ -920,38 +917,4 @@ impl crate::Shell {
             ),
         )
     }
-}
-
-// Iced's TabState::extract_dir_from_title: only existing absolute/home paths.
-fn title_directory(title: &str, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
-    let try_path = |s: &str| {
-        let s = s.trim();
-        let path = if s == "~" {
-            home?.to_path_buf()
-        } else if let Some(rest) = s.strip_prefix("~/") {
-            home?.join(rest)
-        } else if s.starts_with('/') {
-            s.into()
-        } else {
-            return None;
-        };
-        path.is_dir().then_some(path)
-    };
-    if let Some((start, _)) = title.split_once(" (")
-        && let Some(path) = try_path(start)
-    {
-        return Some(path);
-    }
-    if let Some(path) = try_path(title) {
-        return Some(path);
-    }
-    for sep in ['—', ':'] {
-        for part in title.split(sep) {
-            let part = part.split_once(" (").map_or(part, |(start, _)| start);
-            if let Some(path) = try_path(part) {
-                return Some(path);
-            }
-        }
-    }
-    None
 }

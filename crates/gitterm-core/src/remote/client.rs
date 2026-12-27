@@ -272,6 +272,7 @@ pub enum TerminalRecv {
     },
     Exited(i32),
     RunUrl(String),
+    Folder(super::protocol::v6::TerminalFolder),
 }
 
 /// Share one terminal connection per endpoint on the caller's I/O runtime.
@@ -1350,6 +1351,7 @@ impl RemoteAgentBackend {
                 safe_replay: false,
                 expected_launch: None,
                 live_from_start: false,
+                folder_events: false,
             },
             None,
         )
@@ -1369,6 +1371,7 @@ impl RemoteAgentBackend {
             expected_launch,
             live_from_start,
             None,
+            false,
         )
         .await
     }
@@ -1380,6 +1383,7 @@ impl RemoteAgentBackend {
         expected_launch: Option<super::protocol::v6::TerminalLaunchIdentity>,
         live_from_start: bool,
         placement: Option<super::protocol::v6::TerminalPlacement>,
+        folder_events: bool,
     ) -> Result<TerminalAttachment, RemoteAgentClientError> {
         self.attach_terminal_inner(
             AttachRequest {
@@ -1390,6 +1394,7 @@ impl RemoteAgentBackend {
                 safe_replay: true,
                 expected_launch,
                 live_from_start,
+                folder_events,
             },
             if matches!(self.transport, BackendTransport::Direct(_)) {
                 Some(channels.channel(&self.config.endpoint)?)
@@ -1510,6 +1515,7 @@ impl RemoteAgentBackend {
                         position: replay.position,
                     },
                     Some(terminal_output::Output::RunUrl(url)) => TerminalRecv::RunUrl(url),
+                    Some(terminal_output::Output::Folder(folder)) => TerminalRecv::Folder(folder),
                     None => TerminalRecv::Data(prost::bytes::Bytes::new()),
                 })
         });

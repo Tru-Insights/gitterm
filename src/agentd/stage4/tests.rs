@@ -57,7 +57,7 @@ fn stage4_proto_additive() {
             "CatalogDocument" => &[(5, "repo_keys_follow")],
             "CatalogWatchEvent" => &[(3, "repo_keys")],
             "PrWatchAction" => &[(2, "review_scope")],
-            "TerminalOutput" => &[(4, "run_url")],
+            "TerminalOutput" => &[(4, "run_url"), (5, "folder")],
             "ListDirRequest" => &[(5, "workspace_uid"), (6, "root_id"), (7, "relative_path")],
             "ReadFileRequest" => &[
                 (5, "workspace_uid"),
@@ -74,7 +74,7 @@ fn stage4_proto_additive() {
                 (12, "ensure_workspace_docs"),
                 (13, "preparation"),
             ],
-            "AttachRequest" => &[(7, "placement")],
+            "AttachRequest" => &[(7, "placement"), (8, "folder_events")],
             "TaskHostEvent" => &[(10, "task_host_error_changed")],
             "ReplayDone" => &[(2, "link_generation")],
             "ClaudeChatServerMessage" => &[(5, "followed_checkout")],
