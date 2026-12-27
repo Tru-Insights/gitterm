@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::Path};
 use gitterm_core::{
     checkout_name::repo_name,
     settings::WorkspaceColor,
-    workspace_config::{RepoConfig, WorkspaceConfig, WorkspaceTabConfig, WorkspaceTarget},
+    workspace_config::{RepoConfig, RepoKey, WorkspaceConfig, WorkspaceTabConfig, WorkspaceTarget},
     workspace_settings::{Edit, EnvEdit},
 };
 use gpui::{
@@ -70,23 +70,41 @@ pub struct SheetModel {
 impl SheetModel {
     /// Reads like Iced's `view_workspace_settings_modal`. `repos` is the
     /// catalog's repo list (for repo env); `config_dir` is Iced's config dir.
+    #[cfg(test)]
     pub fn read(
         ws: &WorkspaceConfig,
         repos: &[RepoConfig],
         config_dir: &Path,
         current_tab: Option<&WorkspaceTabConfig>,
     ) -> Self {
+        Self::read_catalog(ws, repos, config_dir, current_tab, |dir, location| {
+            Some(RepoKey::of_config(dir, location))
+        })
+    }
+
+    fn read_catalog(
+        ws: &WorkspaceConfig,
+        repos: &[RepoConfig],
+        config_dir: &Path,
+        current_tab: Option<&WorkspaceTabConfig>,
+        key_for: impl Fn(
+            &str,
+            Option<&gitterm_core::remote::config::WorkspaceLocationConfig>,
+        ) -> Option<RepoKey>,
+    ) -> Self {
         let home = ws.home_dir();
         // A legacy remote workspace keeps its settings in its own fields.
         let base: HashMap<String, String> = if ws.is_legacy_remote() {
             ws.env.clone()
         } else {
-            let key = ws.repo_key(home);
-            repos
-                .iter()
-                .find(|repo| Some(repo.key()) == key)
+            key_for(home, ws.location.as_ref())
+                .and_then(|key| {
+                    repos.iter().find(|repo| {
+                        key_for(&repo.dir, repo.location.as_ref()).as_ref() == Some(&key)
+                    })
+                })
                 .map(|repo| repo.env.clone())
-                .unwrap_or_default()
+                .unwrap_or_else(|| ws.env.clone())
         };
         let env_map = gitterm_core::workspace_config::layered_env(&base, &ws.env_overrides);
         let mut env: Vec<_> = env_map
@@ -999,11 +1017,22 @@ impl crate::Shell {
             .find(|state| state.workspace.id == id)
             .and_then(|state| state.active_session)
             .and_then(|session| self.session_tab(session, cx));
-        Some(SheetModel::read(
+        Some(SheetModel::read_catalog(
             ws,
             &catalog.repos,
             &catalog.source,
             current_tab,
+            |dir, location| {
+                #[cfg(test)]
+                if self.repo_paths.is_empty()
+                    && !cx
+                        .try_global::<crate::workspace_config::LiveWorkspaces>()
+                        .is_some_and(|live| live.0.uses_agent_catalog())
+                {
+                    return Some(RepoKey::of_config(dir, location));
+                }
+                RepoKey::from_catalog(dir, location, |dir| self.repo_paths.get(dir).cloned())
+            },
         ))
     }
 

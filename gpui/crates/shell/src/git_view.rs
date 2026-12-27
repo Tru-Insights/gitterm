@@ -1360,6 +1360,7 @@ impl crate::Shell {
         }
         let path_for_job = path.clone();
         let store = desktop.0.clone();
+        let keys = store.repo_keys();
         let mounted = if local {
             self.live_mounted_tab_updates(workspace, cx)
         } else {
@@ -1374,11 +1375,30 @@ impl crate::Shell {
                         &file.workspaces[index].tabs,
                         mounted,
                     )?;
-                    file.edit_desktop_sessions(
+                    file.edit_desktop_sessions_with_repo_keys(
                         &target_for_job,
+                        None,
                         gitterm_core::workspace_config::DesktopSessionEdit::RefreshTabs(mounted),
+                        |dir, location| {
+                            crate::workspace_config::catalog_repo_key(
+                                dir,
+                                location,
+                                keys.as_deref(),
+                            )
+                        },
                     )?;
-                    file.open_worktree_tab(&target_for_job, &path_for_job)?;
+                    let checkout = path_for_job
+                        .to_str()
+                        .and_then(|path| keys.as_ref()?.canonical_path(path))
+                        .unwrap_or_else(|| path_for_job.clone());
+                    file.open_worktree_tab_matching(&target_for_job, &path_for_job, |dir| {
+                        std::path::Path::new(dir) == checkout
+                            || keys
+                                .as_ref()
+                                .and_then(|keys| keys.canonical_path(dir))
+                                .as_ref()
+                                == Some(&checkout)
+                    })?;
                     Ok(())
                 })
                 .wait_ordered()

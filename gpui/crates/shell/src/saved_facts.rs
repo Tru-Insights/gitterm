@@ -920,7 +920,8 @@ mod tests {
         };
         sample("seed", &catalog, &store, None, SavedFactsChange::default());
         file.workspaces[20].name = "Renamed fixture park".into();
-        let catalog = IcedCatalog::from_document_after(root.path(), file, Some(&catalog), None);
+        let catalog =
+            IcedCatalog::from_document_after(root.path(), file, Some(&catalog), None, None);
         let (before, after) = sample(
             "catalog",
             &catalog,

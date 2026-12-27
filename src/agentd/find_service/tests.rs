@@ -239,6 +239,7 @@ async fn find_repo_join_runs_for_a_claim_after_publication() {
             "late-claim".into(),
             snapshot.revision,
             Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+                opened_folder: None,
                 workspaces: vec![ChangedRow {
                     workspace_uid: "late".into(),
                     row: late,

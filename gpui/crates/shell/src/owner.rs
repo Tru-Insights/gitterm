@@ -803,6 +803,9 @@ impl WorkspaceOwner {
             file,
             self.iced_catalog(),
             receipt,
+            cx.try_global::<crate::workspace_config::LiveWorkspaces>()
+                .and_then(|store| store.0.repo_keys())
+                .as_deref(),
         );
         self.install_catalog(catalog, receipt.map(|(id, _)| id), true, cx);
     }
@@ -1023,6 +1026,7 @@ impl WorkspaceOwner {
                 .0
                 .clone();
             let uid = target.session_uid.clone();
+            let keys = desktop.repo_keys();
             return Ok(Some(desktop.transact_workspaces_if(
                 move |file| {
                     let Ok(index) = binding.index(file) else {
@@ -1033,7 +1037,13 @@ impl WorkspaceOwner {
                         .iter()
                         .any(|repo| !repo.bottom_terminals.is_empty())
                     {
-                        file.normalize_repos();
+                        file.normalize_repos_with(|dir, location| {
+                            crate::workspace_config::catalog_repo_key(
+                                dir,
+                                location,
+                                keys.as_deref(),
+                            )
+                        });
                     }
                     let terminals = &mut file.workspaces[index].bottom_terminals;
                     let at = match &bottom {

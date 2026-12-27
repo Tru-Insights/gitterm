@@ -640,7 +640,7 @@ fn repo_edit_immediately_preserves_run_focus_restart_and_shortcut(cx: &mut TestA
         let repos = shell.bottom_repos(cx);
         assert_eq!(
             repos[0].key,
-            gitterm_core::workspace_config::RepoKey::local(&changed)
+            Some(gitterm_core::workspace_config::RepoKey::local(&changed))
         );
         assert_eq!(
             repos[0].command.as_deref(),
@@ -879,7 +879,7 @@ fn background_repo_refresh_uses_only_repo_key(cx: &mut TestAppContext) {
     shell.update(cx, |shell, cx| {
         assert_eq!(
             shell.bottom_repos(cx)[0].key,
-            gitterm_core::workspace_config::RepoKey::local(&second)
+            Some(gitterm_core::workspace_config::RepoKey::local(&second))
         );
         shell.owner.update(cx, |owner, _| {
             let mut workspaces = owner.iced_catalog().unwrap().workspaces().to_vec();

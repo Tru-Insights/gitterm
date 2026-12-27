@@ -18,7 +18,7 @@ fn input() -> Input {
     ]
     .into_iter()
     .map(|(name, command, run_state)| Repo {
-        key: key(name),
+        key: Some(key(name)),
         name: name.into(),
         command: Some(command.into()),
         run_state,
@@ -164,10 +164,10 @@ fn optional_controls_and_selected_run_url_only() {
     input.repos[0].command = None;
     input.mirroring = true;
     input.repos.push(Repo {
-        key: RepoKey::RemoteAgent {
+        key: Some(RepoKey::RemoteAgent {
             remote_id: "remote".into(),
             root: "/repo".into(),
-        },
+        }),
         name: "remote".into(),
         command: Some("must not run".into()),
         run_state: RunState::Run,

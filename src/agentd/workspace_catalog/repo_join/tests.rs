@@ -178,6 +178,7 @@ fn revision(writer: &CatalogWriter) -> u64 {
 fn claim(writer: &CatalogWriter, uid: &str) -> Mutation {
     let snapshot = writer.snapshot().unwrap();
     Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+        opened_folder: None,
         workspaces: vec![ChangedRow {
             workspace_uid: uid.into(),
             row: snapshot.workspace_row(uid).unwrap().clone(),
@@ -672,6 +673,7 @@ fn repo_join_uncertain_owner_commit_replays_the_original_claim() {
 
 fn owner_edit(uid: &str, row: Value, claim: Option<&str>) -> Mutation {
     Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+        opened_folder: None,
         workspaces: vec![ChangedRow {
             workspace_uid: uid.into(),
             row,

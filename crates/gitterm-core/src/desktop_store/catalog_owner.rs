@@ -309,6 +309,7 @@ pub(super) fn owner_edit(
         }
     }
     Ok(Some(Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+        opened_folder: None,
         work_park_claim: None,
         claims_new_chats: None,
         workspaces: rows,

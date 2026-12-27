@@ -3912,8 +3912,8 @@ impl crate::Shell {
             return;
         }
         let renamed = matches!(&edit, gitterm_core::workspace_config::RepoEdit::Rename(_));
-        match self.owner.read(cx).saved_workspace_for_edit(workspace) {
-            Ok(saved) if target.matches(saved) => {}
+        let uid = match self.owner.read(cx).saved_workspace_for_edit(workspace) {
+            Ok(saved) if target.matches(saved) => saved.workspace_uid.clone(),
             Ok(_) => {
                 self.repo_error("Workspace changed while this action was open".into(), cx);
                 return;
@@ -3922,7 +3922,7 @@ impl crate::Shell {
                 self.repo_error(error, cx);
                 return;
             }
-        }
+        };
         let alias = if let gitterm_core::workspace_config::RepoEdit::Rename(draft) = &edit {
             match self.owner.read(cx).prepare_rename_alias(&target, draft) {
                 Ok(alias) => alias,
@@ -3941,6 +3941,21 @@ impl crate::Shell {
         });
         let root = store.0.root().to_path_buf();
         let work = cx.background_executor().spawn(async move {
+            if !renamed && store.0.uses_agent_catalog() {
+                let result = uid
+                    .ok_or_else(|| "Workspace has no owning catalog identity".into())
+                    .and_then(|workspace_uid| {
+                        store
+                            .0
+                            .catalog_action(gitterm_core::remote::catalog::Mutation::EditRepo {
+                                workspace_uid,
+                                edit,
+                            })
+                            .wait_ordered()
+                            .map(|(order, (_, file))| (order, file))
+                    });
+                return (result, None);
+            }
             let aliases = if let Some((aliases, receipt)) = alias {
                 if let Err(error) = crate::preview::finish(Ok(receipt)).await {
                     return (Err(format!("Save workspace identity: {error:#}")), None);
@@ -3954,7 +3969,22 @@ impl crate::Shell {
                 .transact_workspaces_with_order(
                     move |file| {
                         let index = target.index(file)?;
-                        file.edit_repo(&target, edit)?;
+                        match edit {
+                            gitterm_core::workspace_config::RepoEdit::Rename(name) => {
+                                gitterm_core::workspace_config::rename_workspace(
+                                    &mut file.workspaces[index].name,
+                                    &name,
+                                );
+                            }
+                            #[cfg(test)]
+                            edit => file.edit_repo(&target, edit)?,
+                            #[cfg(not(test))]
+                            _ => {
+                                return Err(
+                                    "The owning agent's workspace catalog is unavailable".into()
+                                );
+                            }
+                        }
                         Ok(index)
                     },
                     move |file, index, order| {
@@ -4185,38 +4215,58 @@ impl crate::Shell {
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let query = crate::content::client::FolderQuery::for_app(cx);
-        cx.spawn(async move |shell, cx| {
-            let result = async {
-                let query = query?;
-                #[cfg(test)]
-                let fixture_command = match &query {
-                    crate::content::client::FolderQuery::Fixture(_) => {
-                        gitterm_core::workspace_config::detect_run_command(&path)
-                    }
-                    _ => None,
-                };
-                #[cfg(not(test))]
-                let fixture_command = None;
-                let mut rows = query.read(vec![path.clone()], None).await?;
-                let dir = rows
-                    .remove(&path)
-                    .filter(|fact| fact.is_directory == Some(true))
-                    .and_then(|row| row.canonical_path)
-                    .ok_or("The selected folder is unavailable")?;
-                Ok(gitterm_core::workspace_config::RepoEdit::Add {
-                    dir: dir.into(),
-                    // The catalog mutation detects the run command on the host.
-                    detected_command: fixture_command,
-                })
-            }
-            .await;
-            _ = shell.update(cx, |shell, cx| match result {
-                Ok(edit) => shell.save_repo_edit(workspace, target, edit, cx),
-                Err(error) => shell.repo_error(error, cx),
-            });
-        })
-        .detach();
+        if cx
+            .try_global::<crate::workspace_config::LiveWorkspaces>()
+            .is_some_and(|store| store.0.uses_agent_catalog())
+        {
+            self.save_repo_edit(
+                workspace,
+                target,
+                gitterm_core::workspace_config::RepoEdit::Add {
+                    dir: path,
+                    detected_command: None,
+                },
+                cx,
+            );
+            return;
+        }
+        #[cfg(not(test))]
+        self.repo_error(
+            "The owning agent's workspace catalog is unavailable".into(),
+            cx,
+        );
+        #[cfg(test)]
+        {
+            let query = crate::content::client::FolderQuery::for_app(cx);
+            cx.spawn(async move |shell, cx| {
+                let result = async {
+                    let query = query?;
+                    let fixture_command = match &query {
+                        crate::content::client::FolderQuery::Fixture(_) => {
+                            gitterm_core::workspace_config::detect_run_command(&path)
+                        }
+                        _ => None,
+                    };
+                    let mut rows = query.read(vec![path.clone()], None).await?;
+                    let dir = rows
+                        .remove(&path)
+                        .filter(|fact| fact.is_directory == Some(true))
+                        .and_then(|row| row.canonical_path)
+                        .ok_or("The selected folder is unavailable")?;
+                    Ok(gitterm_core::workspace_config::RepoEdit::Add {
+                        dir: dir.into(),
+                        // The catalog mutation detects the run command on the host.
+                        detected_command: fixture_command,
+                    })
+                }
+                .await;
+                _ = shell.update(cx, |shell, cx| match result {
+                    Ok(edit) => shell.save_repo_edit(workspace, target, edit, cx),
+                    Err(error) => shell.repo_error(error, cx),
+                });
+            })
+            .detach();
+        }
     }
 }
 

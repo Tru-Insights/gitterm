@@ -230,6 +230,8 @@ pub struct OwnerWorkspaceEdit {
     /// The workspace receiving a transient Work claim on this edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claims_new_chats: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_folder: Option<String>,
     pub closed: Vec<String>,
     pub order: Option<Vec<String>>,
     pub active_workspace: Option<usize>,
@@ -362,6 +364,10 @@ pub enum Mutation {
         reason: crate::park::WakeReason,
     },
     CommitOwnerEdit(OwnerWorkspaceEdit),
+    EditRepo {
+        workspace_uid: String,
+        edit: crate::workspace_config::RepoEdit,
+    },
     PatchTabFields {
         workspace_uid: String,
         tabs: Vec<ChangedTabFields>,
@@ -394,6 +400,7 @@ impl Mutation {
         match self {
             Self::SetOpen(open) => Some(&open.workspace_uid),
             Self::PatchWorkspace { workspace_uid, .. }
+            | Self::EditRepo { workspace_uid, .. }
             | Self::EditDesktopTabs { workspace_uid, .. }
             | Self::PatchTabFields { workspace_uid, .. }
             | Self::MoveTab { workspace_uid, .. }

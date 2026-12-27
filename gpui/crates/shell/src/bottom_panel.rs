@@ -41,7 +41,7 @@ pub enum RunState {
 
 #[derive(Clone, Debug)]
 pub struct Repo {
-    pub key: RepoKey,
+    pub key: Option<RepoKey>,
     pub name: String,
     pub command: Option<String>,
     pub run_state: RunState,
@@ -134,7 +134,7 @@ impl Input {
         let repos: Vec<_> = self
             .repos
             .iter()
-            .filter(|repo| repo.key.is_local())
+            .filter(|repo| repo.key.as_ref().is_none_or(RepoKey::is_local))
             .collect();
         if repos.len() > 1 {
             controls.push(Control::new("▾", Action::RepoPicker));
@@ -142,8 +142,8 @@ impl Input {
                 for repo in &repos {
                     controls.push(Control::new(
                         format!("+ {}", repo.name),
-                        Action::Emit(Outcome::AddTerminal {
-                            repo: Some(repo.key.clone()),
+                        repo.key.clone().map_or(Action::RepoPending, |key| {
+                            Action::Emit(Outcome::AddTerminal { repo: Some(key) })
                         }),
                     ));
                 }
@@ -156,19 +156,17 @@ impl Input {
         if let Some(repo) = self
             .active_tab()
             .and_then(|tab| tab.run_repo.as_ref())
-            .and_then(|key| repos.iter().find(|repo| &repo.key == key))
+            .and_then(|key| repos.iter().find(|repo| repo.key.as_ref() == Some(key)))
             && let Some(url) = &repo.url
+            && let Some(key) = &repo.key
         {
             controls.push(Control::new(
                 format!("🔗 {url}"),
-                Action::Emit(Outcome::OpenUrl {
-                    repo: repo.key.clone(),
-                }),
+                Action::Emit(Outcome::OpenUrl { repo: key.clone() }),
             ));
         }
         for repo in repos {
-            if let Some(command) = &repo.command {
-                let key = repo.key.clone();
+            if let Some((command, key)) = repo.command.as_ref().zip(repo.key.clone()) {
                 let outcome = match repo.run_state {
                     RunState::Run => Outcome::Run { repo: key },
                     RunState::Focus => Outcome::Focus { repo: key },
@@ -239,6 +237,7 @@ pub enum Outcome {
 pub enum Action {
     Emit(Outcome),
     RepoPicker,
+    RepoPending,
     QuickPicker,
     Spacer,
 }
@@ -297,7 +296,11 @@ impl BottomPanel {
     pub fn set_run_url(&mut self, tab: usize, key: &RepoKey, url: &str, cx: &mut Context<Self>) {
         if self.input.visible()
             && self.input.active == Some(tab)
-            && let Some(repo) = self.input.repos.iter_mut().find(|repo| &repo.key == key)
+            && let Some(repo) = self
+                .input
+                .repos
+                .iter_mut()
+                .find(|repo| repo.key.as_ref() == Some(key))
             && repo.url.as_deref() != Some(url)
         {
             repo.url = Some(url.to_owned());
@@ -323,7 +326,7 @@ impl BottomPanel {
             }
             Action::RepoPicker => self.repo_picker_open = !self.repo_picker_open,
             Action::QuickPicker => self.quick_picker_open = !self.input.quick_commands.is_empty(),
-            Action::Spacer => {}
+            Action::RepoPending | Action::Spacer => {}
         }
         cx.notify();
     }
@@ -367,8 +370,14 @@ impl BottomPanel {
         }
         let selected = matches!(control.action, Action::Emit(Outcome::SelectTab { id }) if self.input.active == Some(id));
         let tab = matches!(control.action, Action::Emit(Outcome::SelectTab { .. }));
-        let disabled = !self.input.mirroring
-            && matches!(control.action, Action::Emit(Outcome::OpenTerminalLogs));
+        let disabled_reason = match control.action {
+            Action::RepoPending => Some("Repo settings are unavailable"),
+            Action::Emit(Outcome::OpenTerminalLogs) if !self.input.mirroring => {
+                Some("Turn on Mirror to open terminal logs")
+            }
+            _ => None,
+        };
+        let disabled = disabled_reason.is_some();
         let color = match &control.action {
             Action::Emit(Outcome::OpenTerminalLogs) if disabled => p.muted,
             Action::Emit(Outcome::Run { .. } | Outcome::Focus { .. } | Outcome::Restart { .. }) => {
@@ -404,8 +413,7 @@ impl BottomPanel {
                 gpui::Role::Button
             })
             .aria_label(hint)
-            .when(disabled, |s| {
-                let hint = "Turn on Mirror to open terminal logs";
+            .when_some(disabled_reason, |s, hint| {
                 s.aria_description(hint)
                     .opacity(0.5)
                     .tooltip(move |window, cx| {

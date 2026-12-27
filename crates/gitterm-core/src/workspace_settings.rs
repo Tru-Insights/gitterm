@@ -1,7 +1,8 @@
 //! Workspace settings shared by Iced's modal and GPUI's sheet.
 use crate::{
+    remote::config::WorkspaceLocationConfig,
     settings::WorkspaceColor,
-    workspace_config::{layered_env, WorkspaceTarget, WorkspacesFile},
+    workspace_config::{layered_env, RepoKey, WorkspaceTarget, WorkspacesFile},
 };
 use std::{
     collections::HashMap,
@@ -107,28 +108,44 @@ impl<C> WorkspacesFile<C> {
         target: &WorkspaceTarget,
         edit: EnvEdit,
     ) -> Result<(), String> {
+        self.edit_workspace_env_with(target, edit, |dir, location| {
+            Some(RepoKey::of_config(dir, location))
+        })
+    }
+
+    pub(crate) fn edit_workspace_env_with(
+        &mut self,
+        target: &WorkspaceTarget,
+        edit: EnvEdit,
+        key_for: impl Fn(&str, Option<&WorkspaceLocationConfig>) -> Option<RepoKey>,
+    ) -> Result<(), String> {
         let index = target.index(self)?;
-        self.normalize_repos();
+        self.normalize_repos_with(&key_for);
         let ws = &mut self.workspaces[index];
-        let key = ws.repo_key(ws.home_dir());
         if ws.is_legacy_remote() {
             let base = ws.legacy_env_base.get_or_insert_with(|| ws.env.clone());
             edit.apply(&mut ws.env_overrides, Some(base));
             ws.env = layered_env(base, &ws.env_overrides);
         } else {
+            let key = key_for(ws.home_dir(), ws.location.as_ref())
+                .ok_or("The owning agent has not published this repo's settings")?;
             let base = self
                 .repos
                 .iter_mut()
-                .find(|repo| Some(repo.key()) == key)
+                .find(|repo| key_for(&repo.dir, repo.location.as_ref()).as_ref() == Some(&key))
                 .map(|repo| &mut repo.env);
             edit.apply(&mut ws.env_overrides, base);
             // Iced's workspace_config writes the effective home env for older builds.
-            for ws in self
-                .workspaces
-                .iter_mut()
-                .filter(|ws| ws.active && ws.repo_key(ws.home_dir()) == key)
-            {
-                if let Some(repo) = self.repos.iter().find(|repo| Some(repo.key()) == key) {
+            for ws in self.workspaces.iter_mut().filter(|ws| {
+                ws.active
+                    && !ws.is_legacy_remote()
+                    && key_for(ws.home_dir(), ws.location.as_ref()).as_ref() == Some(&key)
+            }) {
+                if let Some(repo) = self
+                    .repos
+                    .iter()
+                    .find(|repo| key_for(&repo.dir, repo.location.as_ref()).as_ref() == Some(&key))
+                {
                     ws.env = layered_env(&repo.env, &ws.env_overrides);
                 }
             }

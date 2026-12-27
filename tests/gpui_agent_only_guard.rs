@@ -97,6 +97,24 @@ fn listener_method(name: &str) -> bool {
     )
 }
 
+fn workspace_folder_method(name: &str) -> bool {
+    matches!(
+        name,
+        "normalize_repos"
+            | "repo"
+            | "repo_key"
+            | "edit_repo"
+            | "edit_desktop_sessions"
+            | "edit_desktop_sessions_for_session"
+            | "open_worktree_tab"
+            | "env_for_workspace"
+            | "workspace_env"
+            | "stale_env_copies"
+            | "join_discovered_repos"
+            | "join_discovered_repos_at"
+    )
+}
+
 fn classify(path: &str) -> Option<Effect> {
     let (prefix, name) = path.rsplit_once("::").unwrap_or(("", path));
     let parent = prefix.rsplit("::").next().unwrap();
@@ -195,6 +213,18 @@ fn classify(path: &str) -> Option<Effect> {
     }
     if folder_operation(name) && matches!(parent, "fs" | "Path" | "PathBuf" | "File" | "DirEntry")
         || parent == "libc" && matches!(name, "pathconf" | "stat" | "lstat" | "access")
+        || parent == "RepoKey" && matches!(name, "local" | "of_config")
+        || parent == "RepoConfig" && name == "key"
+        || parent == "guidelines" && name == "repo_key"
+        || parent == "workspace_config"
+            && matches!(
+                name,
+                "detect_run_command"
+                    | "fold_worktree_checkout_path"
+                    | "check_remove_repo"
+                    | "initial_workspace"
+            )
+        || matches!(parent, "WorkspaceConfig" | "WorkspacesFile") && workspace_folder_method(name)
     {
         return Some(Effect::Folder);
     }
@@ -486,7 +516,12 @@ impl<'ast> Visit<'ast> for Inspect<'_> {
                     _ => {}
                 }
                 let effect = match name.as_str() {
-                    name if folder_operation(name) => Some(Effect::Folder),
+                    name if folder_operation(name)
+                        || workspace_folder_method(name)
+                        || name == "key" && call.args.is_empty() =>
+                    {
+                        Some(Effect::Folder)
+                    }
                     name if listener_method(name) => Some(Effect::Listen),
                     "set_len" | "create_private_dir" | "flush_outbox" => Some(Effect::Write),
                     "write" | "append" | "truncate" | "create" | "create_new"
@@ -663,6 +698,17 @@ const WRITES: &[Exception] = &[
 // Pin other probes by operand so a new call still needs a workspace-path review.
 #[rustfmt::skip]
 const OTHER_FOLDERS: &[Exception] = &[
+    ("crates/shell/src/workspace_bar.rs", "project_home", "entry.key()", "pull request identity"),
+    ("crates/shell/src/workspace_bar.rs", "project_home", "entry.key()", "pull request identity"),
+    ("crates/shell/src/workspace_bar.rs", "project_home", "next.entry.key()", "pull request identity"),
+    ("crates/shell/src/workspace_bar.rs", "project_home", "pr.key()", "pull request identity"),
+    ("crates/shell/src/data.rs", "read_projected", "pr.key()", "pull request identity"),
+    ("crates/shell/src/data.rs", "read_projected", "pr.key()", "pull request identity"),
+    ("crates/shell/src/work_sidebar.rs", "pull_request_rows", "row.entry.key()", "pull request identity"),
+    ("crates/shell/src/work_sidebar.rs", "confirm_model", "row.entry.key()", "pull request identity"),
+    ("crates/shell/src/lib.rs", "guard_app_shortcut", "key.key()", "keyboard binding"),
+    ("crates/shell/src/lib.rs", "bottom_repos", "self.task_directories.repo_key(&dir)", "task projection uses its already published checkout identity"),
+    ("crates/shell/src/workspace_settings_sheet.rs", "read_catalog", "gitterm_core::guidelines::repo_key(Path::new(tab.repo_dir.as_deref().unwrap_or(&tab.dir),))", "legacy guidelines settings use the main checkout of linked worktrees; the repo key feed carries checkout identity only"),
     ("crates/review/src/fixture.rs", "load", "dir.canonicalize()", "Explicit review fixture directory"),
     ("crates/review/src/fixture.rs", "load", "root.join(relative).canonicalize()", "Keep review fixture patches inside the supplied fixture directory"),
     ("crates/shell/src/task_host_preview.rs", "task_link", "metadata.is_file()", "scratch task endpoint token is a regular file"),
@@ -724,10 +770,7 @@ static OBSERVED: std::sync::LazyLock<Vec<Observed>> = std::sync::LazyLock::new(|
 });
 
 fn check(effect: Effect, allowed: &[Exception]) -> Vec<String> {
-    let mut unused: BTreeSet<_> = allowed
-        .iter()
-        .map(|(file, function, op, _)| (*file, *function, *op))
-        .collect();
+    let mut unused = allowed.to_vec();
     let mut violations = Vec::new();
     for Observed {
         file,
@@ -744,11 +787,11 @@ fn check(effect: Effect, allowed: &[Exception]) -> Vec<String> {
             if effect == Effect::Spawn && matches!(key.0, ACTIVATION | PREVIEW) {
                 continue;
             }
-            let permitted = allowed
+            if let Some(index) = unused
                 .iter()
-                .find(|(file, function, op, _)| key == (*file, *function, *op))
-                .is_some_and(|&(file, function, op, _)| unused.remove(&(file, function, op)));
-            if permitted {
+                .position(|(file, function, op, _)| key == (*file, *function, *op))
+            {
+                unused.swap_remove(index);
                 continue;
             }
             violations.push(format!(
@@ -769,12 +812,10 @@ fn check(effect: Effect, allowed: &[Exception]) -> Vec<String> {
             }
         }
     }
-    for (file, function, op, reason) in allowed {
-        if unused.contains(&(*file, *function, *op)) {
-            violations.push(format!(
-                "unused {effect:?} exception: {file}::{function} {op} ({reason})"
-            ));
-        }
+    for (file, function, op, reason) in unused {
+        violations.push(format!(
+            "unused {effect:?} exception: {file}::{function} {op} ({reason})"
+        ));
     }
     violations.sort();
     violations
@@ -1042,6 +1083,31 @@ fn expanded_client_effects_have_planted_controls() {
             compatibility_module,
         )
         .is_some());
+    }
+}
+
+#[test]
+fn core_workspace_folder_reads_are_detected() {
+    for operation in [
+        "Alias::local(path)",
+        "RepoConfig::key(repo)",
+        "repo.key()",
+        "workspace.repo_key(path)",
+        "file.normalize_repos()",
+        "file.edit_repo(target, edit)",
+        "file.open_worktree_tab(target, path)",
+        "guidelines::repo_key(path)",
+        "project_command(path)",
+    ] {
+        let source = format!(
+            "use gitterm_core::{{guidelines, workspace_config::{{RepoKey as Alias, RepoConfig, detect_run_command as project_command}}}}; fn bad() {{ {operation}; }}"
+        );
+        assert!(
+            inspect(&source).sites.iter().any(|site| {
+                site.effect == Effect::Folder && site.operation == compact(operation)
+            }),
+            "{operation}"
+        );
     }
 }
 

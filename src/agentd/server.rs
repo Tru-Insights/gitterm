@@ -6549,6 +6549,7 @@ pub(super) mod tests {
                 uuid::Uuid::new_v4().to_string(),
                 snapshot.revision,
                 Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+                    opened_folder: None,
                     work_park_claim: None,
                     claims_new_chats: None,
                     workspaces,

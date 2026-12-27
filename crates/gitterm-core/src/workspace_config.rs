@@ -162,6 +162,22 @@ impl RepoKey {
         }
     }
 
+    pub fn from_catalog(
+        dir: &str,
+        location: Option<&WorkspaceLocationConfig>,
+        local: impl FnOnce(&str) -> Option<PathBuf>,
+    ) -> Option<Self> {
+        match location {
+            Some(WorkspaceLocationConfig::RemoteAgent { remote_id, .. }) => {
+                Some(RepoKey::RemoteAgent {
+                    remote_id: remote_id.clone(),
+                    root: dir.to_string(),
+                })
+            }
+            Some(WorkspaceLocationConfig::Local { .. }) | None => local(dir).map(RepoKey::Local),
+        }
+    }
+
     /// A checkout on this Mac.
     pub fn is_local(&self) -> bool {
         matches!(self, RepoKey::Local(_))
@@ -430,6 +446,18 @@ impl WorkspacesFile {
         session_uid: Option<&str>,
         edit: DesktopSessionEdit,
     ) -> Result<(), String> {
+        self.edit_desktop_sessions_with_repo_keys(target, session_uid, edit, |dir, location| {
+            Some(RepoKey::of_config(dir, location))
+        })
+    }
+
+    pub fn edit_desktop_sessions_with_repo_keys(
+        &mut self,
+        target: &WorkspaceTarget,
+        session_uid: Option<&str>,
+        edit: DesktopSessionEdit,
+        key_for: impl Fn(&str, Option<&WorkspaceLocationConfig>) -> Option<RepoKey>,
+    ) -> Result<(), String> {
         let index = target.index_for_session(self, session_uid)?;
         if !matches!(edit, DesktopSessionEdit::Select(_))
             && self
@@ -438,7 +466,7 @@ impl WorkspacesFile {
                 .any(|repo| !repo.bottom_terminals.is_empty())
         {
             // Iced migrates repo-owned terminals before building runtime inventory.
-            self.normalize_repos();
+            self.normalize_repos_with(key_for);
         }
         let workspace = &mut self.workspaces[index];
         if !matches!(edit, DesktopSessionEdit::Select(_))
@@ -609,10 +637,24 @@ impl<C> WorkspacesFile<C> {
     /// gives each workspace the terminals of every repo it lists, home
     /// first: a repo's terminals shared by several workspaces go to each.
     pub fn normalize_repos(&mut self) {
+        self.normalize_repos_with(|dir, location| Some(RepoKey::of_config(dir, location)));
+    }
+
+    /// Prepare the legacy workspace fields using the caller's repo identities.
+    /// An unpublished key retains its spelling and its legacy settings.
+    pub fn normalize_repos_with(
+        &mut self,
+        key_for: impl Fn(&str, Option<&WorkspaceLocationConfig>) -> Option<RepoKey>,
+    ) {
         let repo_terminals: Vec<(RepoKey, Vec<BottomTerminalConfig>)> = self
             .repos
             .iter_mut()
-            .map(|repo| (repo.key(), std::mem::take(&mut repo.bottom_terminals)))
+            .filter_map(|repo| {
+                Some((
+                    key_for(&repo.dir, repo.location.as_ref())?,
+                    std::mem::take(&mut repo.bottom_terminals),
+                ))
+            })
             .collect();
         let terminals_on_repos = repo_terminals.iter().any(|(_, t)| !t.is_empty());
         let mut created: Vec<RepoKey> = Vec::new();
@@ -627,10 +669,17 @@ impl<C> WorkspacesFile<C> {
             ws.home = Some(home.clone());
             ws.repos.retain(|dir| *dir != home);
             ws.repos.insert(0, home.clone());
-            let Some(key) = ws.repo_key(&home) else {
+            if ws.is_legacy_remote() {
+                continue;
+            }
+            let Some(key) = key_for(&home, ws.location.as_ref()) else {
                 continue;
             };
-            match self.repos.iter_mut().find(|repo| repo.key() == key) {
+            match self
+                .repos
+                .iter_mut()
+                .find(|repo| key_for(&repo.dir, repo.location.as_ref()).as_ref() == Some(&key))
+            {
                 None => {
                     self.repos.push(ws.own_home_repo());
                     created.push(key);
@@ -647,8 +696,11 @@ impl<C> WorkspacesFile<C> {
             return;
         }
         for ws in &mut self.workspaces {
+            if ws.is_legacy_remote() {
+                continue;
+            }
             let stored = |dir: &String| {
-                let key = ws.repo_key(dir)?;
+                let key = key_for(dir, ws.location.as_ref())?;
                 repo_terminals.iter().find(|(k, _)| *k == key)
             };
             // A home the repo section never held (a legacy remote, an entry
@@ -861,7 +913,7 @@ impl WorkspaceTarget {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RepoEdit {
     Rename(String),
     Add {
@@ -1045,18 +1097,22 @@ impl<C> WorkspacesFile<C> {
         target: &WorkspaceTarget,
         path: &Path,
     ) -> Result<usize, String> {
+        let key = RepoKey::local(path);
+        self.open_worktree_tab_matching(target, path, |dir| RepoKey::local(Path::new(dir)) == key)
+    }
+
+    pub fn open_worktree_tab_matching(
+        &mut self,
+        target: &WorkspaceTarget,
+        path: &Path,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<usize, String> {
         let index = target.index(self)?;
         let ws = &mut self.workspaces[index];
-        let key = RepoKey::local(path);
         let index = ws
             .tabs
             .iter()
-            .position(|t| {
-                RepoKey::local(Path::new(&t.dir)) == key
-                    || t.repo_dir
-                        .as_deref()
-                        .is_some_and(|d| RepoKey::local(Path::new(d)) == key)
-            })
+            .position(|t| matches(&t.dir) || t.repo_dir.as_deref().is_some_and(&matches))
             .unwrap_or_else(|| {
                 ws.tabs.push(WorkspaceTabConfig {
                     extra: Default::default(),
@@ -1207,6 +1263,13 @@ pub fn initial_directory() -> PathBuf {
 /// Iced's empty-start workspace: the current directory, Lavender, one terminal.
 /// This only builds a value; Preview may use it without writing Iced's catalog.
 pub fn initial_workspace(cwd: &Path) -> WorkspaceConfig {
+    initial_workspace_with_run_command(cwd, detect_run_command(cwd))
+}
+
+pub fn initial_workspace_with_run_command(
+    cwd: &Path,
+    run_command: Option<String>,
+) -> WorkspaceConfig {
     let name = cwd
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -1217,7 +1280,7 @@ pub fn initial_workspace(cwd: &Path) -> WorkspaceConfig {
         WorkspaceColor::Lavender,
         crate::work::catalog::WorkStart::default(),
     );
-    workspace.run_command = detect_run_command(cwd);
+    workspace.run_command = run_command;
     workspace.tabs.push(WorkspaceTabConfig {
         extra: Default::default(),
         dir: workspace.dir.clone(),

@@ -59,6 +59,7 @@ enum WorkClaims<T> {
     None,
     Park(String),
     NewChats(fn(&T) -> usize),
+    OpenFolder(fn(&T) -> usize),
 }
 
 struct StoreState {
@@ -387,6 +388,10 @@ impl StoreState {
                                 .filter(|uid| {
                                     edit.workspaces.iter().any(|row| &row.workspace_uid == uid)
                                 });
+                        }
+                        WorkClaims::OpenFolder(row) => {
+                            edit.opened_folder =
+                                candidate.workspaces[row(&result)].workspace_uid.clone();
                         }
                     }
                 }
@@ -977,6 +982,7 @@ impl DesktopStore {
     pub fn transact_workspaces_parking<T: 'static, U: Send + 'static>(
         &self,
         work_park_claim: Option<String>,
+        opened_folder: Option<fn(&T) -> usize>,
         edit: impl FnOnce(&mut WorkspacesFile) -> Result<T, String> + Send + 'static,
         publish: impl FnOnce(&WorkspacesFile, T) -> U + Send + 'static,
     ) -> Receipt<U> {
@@ -984,7 +990,10 @@ impl DesktopStore {
             edit,
             move |file, result, _| publish(file, result),
             true,
-            work_park_claim.map_or(WorkClaims::None, WorkClaims::Park),
+            work_park_claim.map_or_else(
+                || opened_folder.map_or(WorkClaims::None, WorkClaims::OpenFolder),
+                WorkClaims::Park,
+            ),
         )
     }
 
@@ -1145,18 +1154,30 @@ impl DesktopStore {
             });
         }
         let root = self.root().to_path_buf();
+        let keys = self.repo_keys();
         self.try_edit_workspaces(move |file| {
+            use crate::workspace_config::RepoKey;
+            let key_for =
+                |dir: &str, location: Option<&crate::remote::config::WorkspaceLocationConfig>| {
+                    match &keys {
+                        Some(keys) => {
+                            RepoKey::from_catalog(dir, location, |path| keys.canonical_path(path))
+                        }
+                        None => Some(RepoKey::of_config(dir, location)),
+                    }
+                };
             let index = target.index(file)?;
             match edit {
-                Edit::Env(edit) => file.edit_workspace_env(&target, edit)?,
+                Edit::Env(edit) => file.edit_workspace_env_with(&target, edit, key_for)?,
                 Edit::Profile(name) => {
                     // Like Iced, a profile that vanished between render and click is a no-op.
                     if let Some(profile) = crate::workspace_settings::load_profiles(&root)
                         .and_then(|mut profiles| profiles.remove(&name))
                     {
-                        file.edit_workspace_env(
+                        file.edit_workspace_env_with(
                             &target,
                             crate::workspace_settings::EnvEdit::Profile(profile),
+                            key_for,
                         )?;
                     }
                 }

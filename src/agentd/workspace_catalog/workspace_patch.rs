@@ -242,6 +242,7 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
         Mutation::OpenFolder { .. }
         | Mutation::CreateWorkspace { .. }
         | Mutation::CommitOwnerEdit(_)
+        | Mutation::EditRepo { .. }
         | Mutation::MoveTab { .. }
         | Mutation::SelectWorkspace { .. }
         | Mutation::Reorder { .. }
