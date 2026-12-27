@@ -117,8 +117,8 @@ the code comes back.
 
 | ID | Where | Process | Today | Destination |
 |---|---|---|---|---|
-| M1 | `S/chat/background.rs:10` (`SNAPSHOT_SWEEP` = 1 h), `:23-75` (`snapshot_job`), `:78-100,145-154,203-246` (sweep at start, hourly, at chat close); `S/chat.rs:2236-2305` (maintenance queue); retention `C/turn_snapshots.rs:16` (14 days) | GPUI, every instance | Deletes expired turn snapshots in `<desktop root>/turn-snapshots` and `$TMPDIR`. The agent writes snapshots for its own chats (`A/local_host/acp.rs:528-530,688-692`) | Agent maintenance job (§2.4, D10) |
-| M2 | `BIN/install.rs:151-159` (`StandardOutPath`/`StandardErrorPath` = `agent.{stdout,stderr}.log`) | launchd, agent | Never rotated | Agent rotation (§2.4) |
+| M1 | `S/chat/background.rs` (one-off maintenance requests); retention `C/turn_snapshots.rs` (14 days) | Agent | GPUI only asks for maintenance. The agent deletes snapshots from `<desktop root>/turn-snapshots` and cleans up private temporary artifacts. | Agent startup and hourly sweeps and close hook. GPUI requests cleanup when a workspace is marked Done or a saved chat has no live recorder (§2.4, D10). |
+| M2 | `BIN/install.rs` (`StandardOutPath`/`StandardErrorPath` = `agent.{stdout,stderr}.log`) | launchd, agent | The agent keeps the inherited logs open in append mode. | The agent copies to `.1` and truncates the active log (§2.4). |
 | M3 | Browser recordings (`recordings/`) | agent (Stage 6 moves them) | No retention anywhere in v6 | **Skipped.** v6 has no recording retention and nobody asked for one |
 | M4 | GPUI stderr log rotation (`G/stderr_log.rs:65-90`) | GPUI | Rotation at start | Follows W4 |
 
@@ -427,18 +427,30 @@ size limit. The legacy agent service retains its existing limit.
   `README.md:145` (the "log server uses ports 33030-34029" sentence): logs
   are opened from **Open terminal logs**, served by the agent on a port the
   OS picks, behind a link that changes on every agent restart.
-- **Agent logs.** At start, and on the agent's single hourly maintenance
-  tick, rename `agent.stdout.log`/`agent.stderr.log` to `.1` when over 20 MB
-  and reopen file descriptors 1 and 2 onto fresh files (`dup2`), as
-  `G/stderr_log.rs` does. The first occurrence of a diagnostic is written
-  immediately. The existing minute reaper writes repeat counts in first-seen
-  order. New lines are written through when the repeat table is full.
-- **Turn snapshots.** The same hourly tick, plus a chat-close hook, runs
-  `turn_snapshots::maintain_cancellable` once per host for the agent's
-  catalog workspaces. It runs whether or not any client is open. Live
-  recorders clean up on close. The maintenance task also accepts explicit
-  closes of saved chats without a running recorder. Slice 3 maintains
-  the present desktop snapshot folder. D10 moves it in slice 5.
+- **Agent logs.** At start, set append mode on launchd's inherited stdout
+  and stderr. At start and on the existing hourly tick, copy each log over
+  20 MB to a temporary file, sync it, publish it as `.1`, then truncate the
+  open log. Children and grandchildren keep writing to the same inode.
+  Lines appended during rotation are copied to `.1` in up to five short
+  passes, then the log is truncated even if a child is still writing, so a
+  busy log cannot grow without limit. An append can still race the final
+  size check and truncate. A full disk
+  leaves the active log intact and reports once per incident. The first
+  occurrence of a diagnostic is written immediately. The existing minute
+  reaper writes repeat counts in first-seen order. New lines are written
+  through when the repeat table is full.
+- **Turn snapshots.** The agent's existing hourly maintenance worker sweeps
+  the desktop snapshot folder with 14 days of retention. It also sweeps
+  once after startup when the agent root has no completion timestamp or the
+  timestamp is over 24 hours old. Both sweeps run off the serving runtime
+  and write the timestamp after success. GPUI drops its startup and hourly
+  sweep requests. Claude and ACP close hooks clean up the closed chat,
+  including a close over the shared host connection. GPUI can request cleanup
+  for a saved chat without a live recorder. It also requests cleanup when
+  the catalog saves a workspace as Done, including saved chats with no pane.
+  Stopping a task does not clean up snapshots. The agent's snapshot sites
+  are `A/local_host/acp.rs`, `src/turn_snapshots.rs`, `A/repo_feed/reads.rs`,
+  `A/server/maintenance.rs`, and `A/task_host/snapshot_maintenance.rs` (D10).
 - **Show agent log** in the lifecycle panel hands `file://<agent root>/agent.stderr.log`
   to the platform opener. That works while the agent is down, which is when
   it is needed. GPUI never reads the file.
@@ -1554,7 +1566,7 @@ logs** opens the URL; `AgentHealth` and §3.2's states replace the loop;
 `S/os_activation.rs` holds G6 within the §3.3 bounds; `G/macos.rs` uses
 `cx.open_url`; Preview uses `PreviewAgent` (agent side in this slice:
 `preview_agent_v1`, binary verification and the copy) and keeps the named
-compatibility spawn (§3.6). Delete L1–L4, W1–W3, E1, E4, M1, G2–G5 and the GPUI side of
+compatibility spawn (§3.6). Delete L1–L4, W1–W3, E1, E4, G2–G5 and the GPUI side of
 E5. The owning agent recreates the recorded directory on the explicit
 **Recreate directory & resume** action (W10).
 - Task checkout admission currently matches the task's saved workspace
@@ -1562,9 +1574,8 @@ E5. The owning agent recreates the recorded directory on the explicit
   Renaming the workspace breaks that match. Resolve task ownership by
   stable workspace identity in slice 5, preserving admission for existing
   task records.
-- One-time data move (D10) and the pre-cutover app and agent rollback rule.
-  `turn_snapshots_move_once` verifies the receipt, repeat start and failed
-  move. Keep the current folder accessible to a rolled-back app and agent.
+- Remove the GPUI startup and hourly snapshot sweep requests (M1). Snapshot
+  maintenance and log rotation follow §2.4.
 - `viewer_reads_through_agent`: an isolated GPUI with a fixture agent opens a
   file, a plan and a folder; the agent records each request; the GPUI
   process opens no file under the fixture workspace (file-access probe).
@@ -1780,9 +1791,7 @@ source and dependency test:
 10. **Agent logs rotate** at 20 MB and repeated lines collapse; v6 lets
     them grow.
 11. **Turn snapshot cleanup runs once per host in the agent**, also with
-    GPUI closed. Slice 3 keeps the existing folder. Slice 5 moves the
-    snapshots into the agent root alongside the app cutover and its
-    rollback rule (D10).
+    GPUI closed. Stage 8 keeps the existing desktop snapshot folder (D10).
 12. **Distinct down states**: not installed, stopped, update failed
     (crash-looping), authentication failure, agent too old, app too old and
     update pending each have their own text and action. **Repair** is no
@@ -1889,17 +1898,12 @@ Three kinds, as the review settled them:
    agent, which loses them exactly when the agent is unavailable. (The Safe
    Mode launch marker, W7, is a separate exception and not part of this
    call: it is how GPUI detects its own crash loop.)
-10. **D10 · Turn snapshot location.** Slice 5 owns the one-time move of
-    `turn-snapshots/` into the agent root with a receipt and an explicit
-    rollback rule. The desktop folder is used by the GPUI sweep
-    (`S/chat/background.rs:33,145,224`), the live ACP recorder
-    (`A/local_host/acp.rs:528`), the Claude adapter
-    (`src/harness/claude.rs:182`, `src/turn_snapshots.rs:17–29`) and the
-    Repo review reader (`A/repo_feed/reads.rs:232`). GPUI's direct recorder
-    is a fixture (`S/chat/provider.rs:411,447`). The separate ACP recorder
-    under the agent root is history-only (`A/local_host/acp.rs:688–699`).
-    Moving early would hide history from a pre-cutover app served by a
-    rolled-back agent, and its next capture would create a second store.
+10. **D10 · Turn snapshot location.** Turn snapshots stay in the desktop
+    folder through Stage 8. The agent is their only reader and writer (the
+    five sites in §2.4). The agent root already holds a second store for
+    history-only ACP chats, so a move would be a merge. If Stage 9 retires
+    the desktop folder, the move happens at that floor as one rename, with
+    no link and no rollback rule, after deciding how the two stores combine.
 11. **D11 · Preview children are supervised by the local agent**, which
     runs the Preview bundle's own agent binary after verifying it, not its
     own. Preview never touches the user's Live job: no **Start agent**,
