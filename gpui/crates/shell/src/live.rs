@@ -75,7 +75,13 @@ pub fn launch_mode(
     args: &mut Vec<std::ffi::OsString>,
 ) -> Result<(crate::launch::LaunchMode, bool)> {
     gitterm_core::worker_process::handle_recorder(args);
-    args.retain(|arg| arg != "--restart-normally");
+    args.retain(|arg| {
+        arg != "--restart-normally"
+            && arg != crate::startup_retry::SPENT
+            && !arg
+                .to_str()
+                .is_some_and(|arg| arg.starts_with(crate::startup_retry::CHAIN))
+    });
     // Cargo/debug and unbundled launches always default to Preview.
     let installed = installed_executable(&std::env::current_exe()?);
     let automatic = installed && !args.iter().any(|a| a == "--live" || a == "--preview");
@@ -154,6 +160,7 @@ pub(crate) fn install_activation(cx: &mut gpui::App) {
                 crate::live_catalog_startup::Waiting {
                     message: "Connecting to this Mac's workspace catalog…".into(),
                     inactive: true,
+                    unavailable: false,
                 },
                 cx,
             )

@@ -283,7 +283,9 @@ impl gpui::Global for Stage4Live {}
 /// Why the connect step could not finish.
 #[derive(Debug)]
 pub(crate) enum ConnectError {
-    /// Retryable: the agent is down, busy, or the move failed.
+    /// The connection did not become available.
+    AgentUnavailable(String),
+    /// Retry is an explicit choice for move or data errors.
     Waiting(String),
     /// The agent presents a new installation ID; the owner decides.
     NewInstallation(String),
@@ -294,10 +296,19 @@ pub(crate) enum ConnectError {
 impl std::fmt::Display for ConnectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Waiting(message) | Self::NewInstallation(message) | Self::UpdateApp(message) => {
-                f.write_str(message)
-            }
+            Self::AgentUnavailable(message)
+            | Self::Waiting(message)
+            | Self::NewInstallation(message)
+            | Self::UpdateApp(message) => f.write_str(message),
         }
+    }
+}
+
+fn startup_connect_error(error: Stage4Error) -> ConnectError {
+    if error.is_startup_unavailable() {
+        ConnectError::AgentUnavailable(error.to_string())
+    } else {
+        connect_error(error)
     }
 }
 
@@ -326,7 +337,7 @@ pub(crate) fn connect(
         .map_err(|error| {
             ConnectError::Waiting(format!("Start the settings connection: {error}"))
         })?;
-    let agent = client::LocalAgent::read(agent_root).map_err(connect_error)?;
+    let agent = client::LocalAgent::read(agent_root).map_err(startup_connect_error)?;
     let label = format!(
         "GitTerm on {}",
         std::env::var("HOST").unwrap_or_else(|_| "this Mac".into())
@@ -343,7 +354,7 @@ pub(crate) fn connect(
                 "This Mac's agent did not answer. Start or update it, then retry.".into(),
             )
         })?
-        .map_err(connect_error)?;
+        .map_err(startup_connect_error)?;
         // First use: D, then P. The agent decides whether this root counts
         // as supplied (its default root does, even with no P source file in
         // it; another root needs the owner's confirmation), so the app
@@ -437,21 +448,56 @@ fn try_connect(source: &Path, trust_new: bool) -> Result<(), ConnectError> {
 struct MovingSettings {
     source: PathBuf,
     message: String,
+    waiting_line: Option<&'static str>,
     new_installation: bool,
     running: bool,
+    backoff: crate::startup_retry::Backoff,
+    #[cfg(test)]
+    fixture: Option<SettingsFixture>,
 }
 
+#[cfg(test)]
+type SettingsFixture = Arc<dyn Fn(bool) -> Result<(), ConnectError> + Send + Sync>;
+
 impl MovingSettings {
-    fn retry(&mut self, trust_new: bool, cx: &mut gpui::Context<Self>) {
+    fn waiting(&mut self, cx: &mut gpui::Context<Self>) {
+        use crate::startup_retry;
+        let Some(delay) = self.backoff.take_delay() else {
+            self.waiting_line = Some(startup_retry::RETRY);
+            return;
+        };
+        self.waiting_line = Some(startup_retry::WAITING);
+        let timer = cx.background_executor().timer(delay);
+        self.backoff.timer = Some(cx.spawn(async move |view, cx| {
+            timer.await;
+            _ = view.update(cx, |view, cx| view.retry(false, true, cx));
+        }));
+    }
+
+    fn retry(&mut self, trust_new: bool, automatic: bool, cx: &mut gpui::Context<Self>) {
         if self.running {
             return;
         }
+        self.backoff.timer.take();
         self.running = true;
-        self.message = "Moving this Mac's settings, PR and chat data to its agent…".into();
+        if self.waiting_line.is_none() {
+            self.message = "Moving this Mac's settings, PR and chat data to its agent…".into();
+        }
         let source = self.source.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { try_connect(&source, trust_new) });
+        let marker = automatic
+            .then(|| crate::startup_retry::auto_restart_marker(cx))
+            .flatten();
+        #[cfg(test)]
+        let fixture = self.fixture.clone();
+        let task = cx.background_executor().spawn(async move {
+            let connect = || try_connect(&source, trust_new);
+            #[cfg(test)]
+            let connect = || fixture.map_or_else(connect, |test| test(trust_new));
+            connect()?;
+            crate::startup_retry::mark_restart(marker).map_err(|error| {
+                ConnectError::Waiting(format!("Save automatic restart marker: {error}"))
+            })
+        });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             _ = view.update(cx, |view, cx| match result {
@@ -461,6 +507,12 @@ impl MovingSettings {
                     view.running = false;
                     view.new_installation = matches!(error, ConnectError::NewInstallation(_));
                     view.message = error.to_string();
+                    if matches!(error, ConnectError::AgentUnavailable(_)) {
+                        view.waiting(cx);
+                    } else {
+                        view.waiting_line = None;
+                        view.backoff.stop();
+                    }
                     cx.notify();
                 }
             });
@@ -482,7 +534,7 @@ impl gpui::Render for MovingSettings {
             Button::new("retry-settings-move")
                 .label("Retry")
                 .disabled(self.running)
-                .on_click(cx.listener(|view, _, _, cx| view.retry(false, cx))),
+                .on_click(cx.listener(|view, _, _, cx| view.retry(false, false, cx))),
         );
         if self.new_installation {
             buttons = buttons.child(
@@ -502,19 +554,28 @@ impl gpui::Render for MovingSettings {
                         );
                         cx.spawn(async move |view, cx| {
                             if answer.await.ok() == Some(0) {
-                                _ = view.update(cx, |view, cx| view.retry(true, cx));
+                                _ = view.update(cx, |view, cx| view.retry(true, false, cx));
                             }
                         })
                         .detach();
                     })),
             );
         }
+        let palette = crate::theme::Palette::current(cx);
         gpui::div()
+            .size_full()
+            .bg(gpui::rgb(palette.base))
+            .text_color(gpui::rgb(palette.text))
             .p_6()
             .flex()
             .flex_col()
             .gap_4()
-            .child(gpui::div().text_xl().child("Moving settings"))
+            .child(gpui::div().text_xl().child(if self.waiting_line.is_some() {
+                crate::startup_retry::TITLE
+            } else {
+                "Moving settings"
+            }))
+            .children(self.waiting_line)
             .child(self.message.clone())
             .child(buttons)
     }
@@ -528,11 +589,23 @@ pub(crate) fn show_window(
     use gpui::AppContext as _;
     eprintln!("[gpui-startup] {error}");
     cx.open_window(gpui::WindowOptions::default(), |_, cx| {
-        cx.new(|_| MovingSettings {
-            source,
-            new_installation: matches!(error, ConnectError::NewInstallation(_)),
-            message: error.to_string(),
-            running: false,
+        cx.new(|cx| {
+            let mut view = MovingSettings {
+                source,
+                new_installation: matches!(error, ConnectError::NewInstallation(_)),
+                message: error.to_string(),
+                waiting_line: None,
+                running: false,
+                backoff: crate::startup_retry::Backoff::new(
+                    crate::startup_retry::auto_restart_marker(cx).is_some(),
+                ),
+                #[cfg(test)]
+                fixture: None,
+            };
+            if matches!(error, ConnectError::AgentUnavailable(_)) {
+                view.waiting(cx);
+            }
+            view
         })
     })?;
     Ok(())
@@ -1593,7 +1666,7 @@ mod tests {
             &KeychainVault,
         );
         assert!(
-            matches!(result, Err(ConnectError::Waiting(_))),
+            matches!(result, Err(ConnectError::AgentUnavailable(_))),
             "expected the agent-down wait"
         );
         assert_eq!((listing(desktop.path()), listing(gpui.path())), before);
@@ -1776,5 +1849,96 @@ mod tests {
         assert!(agent.applied.lock().unwrap().is_empty());
         live.flush_outbox();
         assert!(!dirs.1.path().join(outbox::OUTBOX_FILE).exists());
+    }
+}
+
+#[cfg(test)]
+mod startup_retry_tests {
+    use super::*;
+    use gpui::AppContext as _;
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn startup_retry_is_for_the_connection_and_skips_floor_and_store_failures() {
+        let unavailable = |message: &str| Stage4Error::from(tonic::Status::unavailable(message));
+        assert!(matches!(
+            startup_connect_error(unavailable(stage4::AGENT_UNAVAILABLE)),
+            ConnectError::Waiting(message) if message.contains(stage4::AGENT_UNAVAILABLE)
+        ));
+        assert!(matches!(
+            startup_connect_error(unavailable("fixture disconnected")),
+            ConnectError::AgentUnavailable(message) if message.contains("fixture disconnected")
+        ));
+        for operation in ["HostSettings", "Presentation", "Connections"] {
+            let message = format!("{operation} fixture unavailable");
+            assert!(matches!(
+                connect_error(unavailable(&message)),
+                ConnectError::Waiting(detail) if detail.contains(&message)
+            ));
+        }
+    }
+
+    #[gpui::test]
+    fn startup_retry_moving_settings_uses_neither_trust_nor_retries_after_refusal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("fixture-restart");
+        let restarts = Rc::new(Cell::new(0));
+        let _restart = cx.update(|cx| {
+            cx.set_global(crate::startup_retry::RestartChain(Some(marker.clone())));
+            let restarts = restarts.clone();
+            cx.on_app_restart(move |_| restarts.set(restarts.get() + 1))
+        });
+        for refused in [true, false] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let view = cx.update(|cx| {
+                cx.new(|cx| {
+                    let mut view = MovingSettings {
+                        source: "/fixture".into(),
+                        message: String::new(),
+                        waiting_line: None,
+                        running: false,
+                        new_installation: false,
+                        backoff: crate::startup_retry::Backoff::new(true),
+                        fixture: Some(Arc::new({
+                            let calls = calls.clone();
+                            move |trust_new| {
+                                assert!(!trust_new);
+                                let count = calls.fetch_add(1, Ordering::Relaxed);
+                                if refused {
+                                    Err(ConnectError::NewInstallation("fixture needs trust".into()))
+                                } else if count == 0 {
+                                    Err(ConnectError::AgentUnavailable("fixture agent down".into()))
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        })),
+                    };
+                    view.waiting(cx);
+                    view
+                })
+            });
+            cx.run_until_parked();
+            for delay in [1, 2, 4, 60] {
+                cx.background_executor
+                    .advance_clock(Duration::from_secs(delay));
+                cx.run_until_parked();
+            }
+            if refused {
+                assert_eq!(restarts.get(), 0);
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                assert!(cx.read(|cx| view.read(cx).new_installation));
+            } else {
+                assert_eq!(restarts.get(), 1);
+                assert_eq!(calls.load(Ordering::Relaxed), 2);
+                assert!(marker.exists());
+            }
+        }
     }
 }

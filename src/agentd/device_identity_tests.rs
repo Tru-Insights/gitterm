@@ -1410,7 +1410,7 @@ async fn desktop_enrollment_client() {
     let empty = tempfile::tempdir().unwrap();
     assert!(matches!(
         LocalAgent::read(empty.path()),
-        Err(Stage4Error::AgentDown(_))
+        Err(Stage4Error::AgentUnavailable(_))
     ));
     std::fs::write(agent.records().join(stage4_client::TOKEN_FILE), TOKEN).unwrap();
     let local = LocalAgent::read(agent.records()).unwrap();

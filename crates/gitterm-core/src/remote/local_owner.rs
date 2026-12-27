@@ -88,18 +88,43 @@ pub type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
 pub type ClientStream = tokio_rustls::client::TlsStream<TcpStream>;
 
 #[derive(Debug)]
-pub struct ProofError(String);
+pub struct ProofError {
+    message: String,
+    unavailable: bool,
+}
 
 impl std::fmt::Display for ProofError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for ProofError {}
 
 fn fail(message: impl Into<String>) -> ProofError {
-    ProofError(message.into())
+    ProofError {
+        message: message.into(),
+        unavailable: false,
+    }
+}
+
+fn unavailable(message: impl Into<String>) -> ProofError {
+    ProofError {
+        unavailable: true,
+        ..fail(message)
+    }
+}
+
+pub(super) fn transport_unavailable(error: &tonic::transport::Error) -> bool {
+    use std::error::Error as _;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(proof) = cause.downcast_ref::<ProofError>() {
+            return proof.unavailable;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -336,14 +361,20 @@ pub async fn connect(
     expected_installation: Option<&str>,
 ) -> Result<(ClientStream, String), ProofError> {
     tokio::time::timeout(PROOF_TIMEOUT, async {
-        let tcp = TcpStream::connect(address)
-            .await
-            .map_err(|e| fail(format!("connect local owner listener {address}: {e}")))?;
+        let tcp = TcpStream::connect(address).await.map_err(|error| {
+            let message = format!("connect local owner listener {address}: {error}");
+            match error.kind() {
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut => {
+                    unavailable(message)
+                }
+                _ => fail(message),
+            }
+        })?;
         let _ = tcp.set_nodelay(true);
         connect_stream(tcp, owner_token, expected_installation).await
     })
     .await
-    .map_err(|_| fail("local owner proof timed out"))?
+    .map_err(|_| unavailable("local owner proof timed out"))?
 }
 
 /// `connect` on an already-open socket (for tests and relays).
@@ -587,7 +618,13 @@ impl tonic::codegen::Service<tonic::codegen::http::Uri> for Connector {
                 })
                 .await
                 .map_err(|_| fail("read the local owner address"))?
-                .map_err(|_| fail("read the local owner address"))?,
+                .map_err(|error| {
+                    if error.is_startup_unavailable() {
+                        unavailable("read the local owner address")
+                    } else {
+                        fail("read the local owner address")
+                    }
+                })?,
                 None => super::stage4_client::LocalAgent::new(
                     this.address,
                     this.owner_token.as_str().to_owned(),

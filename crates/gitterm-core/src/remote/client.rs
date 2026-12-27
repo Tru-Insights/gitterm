@@ -484,8 +484,9 @@ impl RemoteAgentBackend {
             BackendTransport::Direct(_) => connect_channel(&self.config.endpoint).await,
             BackendTransport::OwnerRoot(root) => super::local_owner::channel_at_root(root, None)
                 .await
-                .map_err(|_| RemoteAgentClientError {
+                .map_err(|error| RemoteAgentClientError {
                     transport_unavailable: true,
+                    startup_unavailable: super::local_owner::transport_unavailable(&error),
                     ..RemoteAgentClientError::new("This Mac's agent is unavailable")
                 }),
             BackendTransport::Enrolled { session, .. } => Ok(session.channel()),
@@ -1871,6 +1872,7 @@ pub struct RemoteAgentClientError {
     workspace_required: bool,
     catalog_inactive: bool,
     transport_unavailable: bool,
+    startup_unavailable: bool,
     authentication: bool,
     terminal_instance: Option<String>,
 }
@@ -1900,6 +1902,8 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
         && status.details() == super::catalog::INACTIVE_STATUS.as_bytes();
     error.authentication = status.code() == tonic::Code::Unauthenticated;
     error.transport_unavailable = status.code() == tonic::Code::Unavailable;
+    error.startup_unavailable =
+        error.transport_unavailable && status.message() != crate::stage4::AGENT_UNAVAILABLE;
     error
 }
 
@@ -1948,6 +1952,7 @@ impl RemoteAgentClientError {
             workspace_required: false,
             catalog_inactive: false,
             transport_unavailable: false,
+            startup_unavailable: false,
             authentication: false,
             terminal_instance: None,
         }
@@ -1961,6 +1966,7 @@ impl RemoteAgentClientError {
             workspace_required: false,
             catalog_inactive: false,
             transport_unavailable: false,
+            startup_unavailable: false,
             authentication: false,
             terminal_instance: None,
         }
@@ -1969,6 +1975,10 @@ impl RemoteAgentClientError {
     /// The pinned service could not be reached or is currently unavailable.
     pub fn is_transport_unavailable(&self) -> bool {
         self.transport_unavailable
+    }
+
+    pub fn is_startup_unavailable(&self) -> bool {
+        self.startup_unavailable
     }
 
     pub fn is_unauthenticated(&self) -> bool {
@@ -2006,6 +2016,47 @@ impl Error for RemoteAgentClientError {}
 #[cfg(test)]
 mod ownership_error_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_retry_owner_channel_distinguishes_absence_from_invalid_config() {
+        let root = tempfile::tempdir().unwrap();
+        let result = || async {
+            super::super::local_owner::channel_at_root(root.path(), None)
+                .await
+                .unwrap_err()
+        };
+        assert!(super::super::local_owner::transport_unavailable(
+            &result().await
+        ));
+        let address_file = root.path().join(super::super::local_owner::ADDRESS_FILE);
+        std::fs::write(&address_file, "malformed").unwrap();
+        assert!(!super::super::local_owner::transport_unavailable(
+            &result().await
+        ));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::write(&address_file, socket.local_addr().unwrap().to_string()).unwrap();
+        std::fs::write(root.path().join("token"), "fixture-token").unwrap();
+        drop(socket);
+        assert!(super::super::local_owner::transport_unavailable(
+            &result().await
+        ));
+        assert!(
+            rpc_failed("handshake", tonic::Status::unavailable("fixture")).is_startup_unavailable()
+        );
+        assert!(!rpc_failed(
+            "handshake",
+            tonic::Status::unavailable(crate::stage4::AGENT_UNAVAILABLE),
+        )
+        .is_startup_unavailable());
+        assert!(
+            !rpc_failed("handshake", tonic::Status::permission_denied("fixture"))
+                .is_startup_unavailable()
+        );
+        assert!(
+            !rpc_failed("handshake", tonic::Status::failed_precondition("fixture"))
+                .is_startup_unavailable()
+        );
+    }
 
     #[test]
     fn workspace_required_names_the_configured_mac() {

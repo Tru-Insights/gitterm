@@ -84,7 +84,9 @@ impl DeviceCredential {
 
 #[derive(Debug)]
 pub enum Stage4Error {
-    /// The agent is not running, not listening, or did not prove the token.
+    /// The owner's endpoint is absent, refused the connection, or timed out.
+    AgentUnavailable(String),
+    /// The endpoint or the proof did not meet the local-owner contract.
     AgentDown(String),
     /// The agent presents another installation than the one trusted.
     NewInstallation {
@@ -102,7 +104,9 @@ pub enum Stage4Error {
 impl std::fmt::Display for Stage4Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::AgentDown(reason) => write!(f, "This Mac's agent is not available: {reason}"),
+            Self::AgentDown(reason) | Self::AgentUnavailable(reason) => {
+                write!(f, "This Mac's agent is not available: {reason}")
+            }
             Self::NewInstallation { .. } => f.write_str(
                 "This Mac's agent has a new installation ID. Trust it only if you reinstalled or restored the agent.",
             ),
@@ -136,9 +140,28 @@ impl Stage4Error {
     /// The agent is down or not answering.
     pub fn is_unavailable(&self) -> bool {
         match self {
-            Self::AgentDown(_) => true,
+            Self::AgentDown(_) | Self::AgentUnavailable(_) => true,
             Self::Rpc(status) => status.code() == tonic::Code::Unavailable,
             _ => false,
+        }
+    }
+
+    pub fn is_startup_unavailable(&self) -> bool {
+        match self {
+            Self::AgentUnavailable(_) => true,
+            Self::Rpc(status) => {
+                status.code() == tonic::Code::Unavailable
+                    && status.message() != stage4::AGENT_UNAVAILABLE
+            }
+            _ => false,
+        }
+    }
+
+    fn owner_transport(error: tonic::transport::Error) -> Self {
+        if local_owner::transport_unavailable(&error) {
+            Self::AgentUnavailable(error.to_string())
+        } else {
+            Self::AgentDown(error.to_string())
         }
     }
 }
@@ -193,7 +216,12 @@ impl LocalAgent {
         let address_path = agent_root.join(local_owner::ADDRESS_FILE);
         let address = std::fs::read_to_string(&address_path)
             .map_err(|error| {
-                Stage4Error::AgentDown(format!("read {}: {error}", address_path.display()))
+                let message = format!("read {}: {error}", address_path.display());
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    Stage4Error::AgentUnavailable(message)
+                } else {
+                    Stage4Error::AgentDown(message)
+                }
             })?
             .trim()
             .parse::<SocketAddr>()
@@ -281,10 +309,16 @@ async fn handshake(
     channel: Channel,
     headers: &Stage4Headers,
 ) -> Result<pb::HandshakeResponse, Stage4Error> {
-    Ok(pb::git_term_agent_client::GitTermAgentClient::new(channel)
-        .handshake(headers.apply(Request::new(handshake_request())))
-        .await?
-        .into_inner())
+    Ok(
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            pb::git_term_agent_client::GitTermAgentClient::new(channel)
+                .handshake(headers.apply(Request::new(handshake_request())))
+                .await
+        })
+        .await
+        .map_err(|_| Stage4Error::AgentUnavailable("the handshake timed out".into()))??
+        .into_inner(),
+    )
 }
 
 /// Connect, check the installation, and enroll on first use. `stores` is
@@ -301,7 +335,7 @@ pub async fn open(
 ) -> Result<Stage4Session, Stage4Error> {
     let probe = local_owner::channel(agent.address, agent.token.clone(), None)
         .await
-        .map_err(|error| Stage4Error::AgentDown(error.to_string()))?;
+        .map_err(Stage4Error::owner_transport)?;
     let unproven = Stage4Headers::new(stores, None);
     let hello = handshake(probe, &unproven).await?;
     if hello
@@ -337,7 +371,7 @@ pub async fn open(
     let channel = agent
         .owner_channel(Some(installation_id.clone()))
         .await
-        .map_err(|error| Stage4Error::AgentDown(error.to_string()))?;
+        .map_err(Stage4Error::owner_transport)?;
     let credential = enroll(&channel, vault, &installation_id, label).await?;
     let secret = credential.secret_bytes()?;
     let device = local_owner::device_proof(&credential.device_id, &secret)

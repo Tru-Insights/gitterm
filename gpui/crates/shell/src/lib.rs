@@ -71,8 +71,10 @@ mod legacy_workspace_import;
 mod lifetime;
 mod live;
 mod live_catalog_startup;
+mod os_activation;
 mod safe_mode;
 mod startup_failure;
+mod startup_retry;
 mod view_preferences;
 pub use live::launch_mode;
 pub use startup_failure::show_startup_failure;
@@ -7254,6 +7256,34 @@ enum StartupWait {
     Settings(stage4_live::ConnectError),
 }
 
+impl std::fmt::Display for StartupWait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Catalog(waiting) => formatter.write_str(&waiting.message),
+            Self::Settings(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl StartupWait {
+    fn unavailable(&self) -> bool {
+        match self {
+            Self::Catalog(waiting) => waiting.unavailable,
+            Self::Settings(error) => {
+                matches!(error, stage4_live::ConnectError::AgentUnavailable(_))
+            }
+        }
+    }
+}
+
+fn prepare_catalog(source: &std::path::Path) -> Result<Result<LiveStartup, StartupWait>> {
+    match live_catalog_startup::open(source) {
+        Ok(prepared) => LiveStartup::prepare(source, prepared, &stage4_live::KeychainVault)
+            .map(|prepared| prepared.map_err(StartupWait::Settings)),
+        Err(waiting) => Ok(Err(StartupWait::Catalog(waiting))),
+    }
+}
+
 impl LiveStartup {
     fn prepare(
         source: &std::path::Path,
@@ -7412,17 +7442,13 @@ pub fn run(
     let connect = live_requested || (detect_catalog && !sample && folders.is_empty());
     let source = connect.then(live::selected_root).transpose()?;
     let platform = gpui_kit::platform::current_platform(false);
-    let app = gpui::Application::with_platform(platform.clone()).with_restart_arguments(
-        std::env::args_os()
-            .skip(1)
-            .filter(|arg| arg != "--restart-normally")
-            .chain([std::ffi::OsString::from("--restart-normally")])
-            .collect(),
-    );
+    let (restart_chain, args) = startup_retry::configure();
+    let app = gpui::Application::with_platform(platform.clone()).with_restart_arguments(args);
     let lifetime = Rc::new(std::cell::RefCell::<Option<lifetime::Shutdown>>::new(None));
     let active = lifetime.clone();
     app.run(move |cx| {
         gpui_kit::init(cx);
+        cx.set_global(restart_chain);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 lifetime::quit(cx);
@@ -7479,16 +7505,23 @@ fn start_from_catalog(
         cx,
         {
             let source = source.clone();
-            move || match live_catalog_startup::open(&source) {
-                Ok(prepared) => {
-                    LiveStartup::prepare(&source, prepared, &stage4_live::KeychainVault)
-                        .map(|prepared| prepared.map_err(StartupWait::Settings))
-                }
-                Err(waiting) => Ok(Err(StartupWait::Catalog(waiting))),
+            move || {
+                let prepared = prepare_catalog(&source);
+                let installed = !live_requested
+                    && matches!(&prepared, Ok(Err(waiting)) if waiting.unavailable())
+                    && os_activation::installed_for_auto_detection();
+                (prepared, installed)
             }
         },
-        move |prepared, cx| match prepared {
+        move |(prepared, installed), cx| match prepared {
             Ok(Ok(ready)) => open(Some(ready), cx),
+            Ok(Err(waiting)) if installed => {
+                if let Err(error) =
+                    live_catalog_startup::show_detection_window(source, waiting, open, cx)
+                {
+                    startup_failure::show(cx, &format!("{error:#}"));
+                }
+            }
             Ok(Err(_)) if !live_requested => open(None, cx),
             Ok(Err(StartupWait::Catalog(waiting))) => {
                 if let Err(error) = live_catalog_startup::show_window(source, waiting, cx) {
