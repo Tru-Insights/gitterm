@@ -99,6 +99,7 @@ the code comes back.
 | W8 | `S/task_host_preview.rs:41-60`; `S/task_host.rs:176-216` (fixture only) | GPUI Preview | The shipped path creates scratch directories and copies the desktop task seed into the child's scratch `desktop/tasks.json`. The old Iced seeder exists only in tests | Earlier-stage gap (§1.8). Move the production seed and scratch writes with Preview supervision (§3.6). The compatibility path needs an agent-side seed before the Stage 8 guard can close |
 | W9 | `S/task_host.rs:875-886,915-923` | GPUI | Removes the per-launch instance directory after the desktop log server and terminals drain | 1(b) gap (§1.8). Remove with the remaining desktop host/log lifecycle |
 | W10 | `S/sessions.rs:3225-3237` | GPUI | **Recreate directory & resume** creates the saved conversation directory when the user explicitly selects that action | Agent, in the resume operation for the owning host (§5 slice 5) |
+| W11 | `S/startup_retry.rs` | GPUI startup | A successful automatic startup retry leaves an empty `gitterm-v6-startup-<uuid>` file in the account's Darwin temporary directory | **Exception, kept.** The matching relaunch removes the 0-byte file and carries the spent retry in its restart arguments (§3.2) |
 
 ### 1.3 Editor, URL and command launches
 
@@ -490,8 +491,9 @@ Excalidraw and file pages from bytes the agent streamed), input, thumbnails
 decoded in-process, and handing an authorized URL or file path to the
 platform on an explicit click (`cx.open_url`). Plus the OS activation call of
 D1, Preview's compatibility spawn of exactly two argument vectors until a
-Stage 8 agent is installed (§3.6), and two client files: `gpui.stderr.log` (D9) and the
-Safe Mode launch marker (W7).
+Stage 8 agent is installed (§3.6), and three client-file exceptions:
+`gpui.stderr.log` (D9), the Safe Mode launch marker (W7) and the automatic
+startup restart marker (W11).
 
 **Save dialogs.** GPUI has no save or export dialog today (no
 `prompt_for_new_path` anywhere). The master plan's per-gesture save grant is
@@ -519,7 +521,9 @@ through the agent.
     `Handshake.task_activity` and its terminal count, and requires
     `--restart-agent` when work is busy or any terminal is live. Without
     it, the GPUI install completes, the agent stays as it is, and the
-    script says how to finish. With it (or when idle), the installer
+    script says how to finish. A plain repeat reuses the same staged
+    receipt after an explicit retry of a previously failed package.
+    With `--restart-agent` (or when idle), the installer
     installs the permanent guard from the self-checked bundle binary.
     It stages the old and new executable and plist pair and arms the
     guard before committing activation (§3.4). The guard remains
@@ -568,6 +572,11 @@ through the agent.
   agent restarts only right after an install the user ran, or when the
   user asks. The **Update now** button sends `{ now }`, which is the
   explicit approval to restart terminals.
+  GPUI uses the companion agent's build version and fingerprints its binary
+  once per launch. It sends requests only from the recorded installation.
+  When the running agent predates the update RPCs, the installer must
+  finish the transition. GPUI offers to copy the bundle's `update --package`
+  command.
 - **The mini and other remote hosts** keep their own supervisor and deploy
   recipe. GPUI shows "Update the agent on <host>" from `Hosts.Watch` and
   offers no remote action.
@@ -587,9 +596,12 @@ through the agent.
 ### 3.2 Health projection
 
 One `Lifecycle.Watch` subscription per installation, held by a single
-`AgentHealth` entity in GPUI. The Settings panel, the startup offer and the
-status chip observe that entity and nothing else does. While connected,
-GPUI runs no timer and no probe for lifecycle.
+`AgentHealth` entity in GPUI. The Settings panel and the startup offer
+observe that entity. While connected, GPUI runs no timer and no probe for
+lifecycle. An older agent without `Lifecycle` is handshaken once per
+connection. The existing local-owner transport reports when HTTP/2 drops
+the proven socket. The app names its Stage 4 stores in the handshake and
+stops reconnecting until relaunch if the agent refuses its client floor.
 
 When the connection fails, GPUI classifies the failure once per attempt:
 
@@ -597,23 +609,54 @@ When the connection fails, GPUI classifies the failure once per attempt:
 |---|---|---|---|
 | Not installed | No token file or no LaunchAgent plist for the pinned root | "The GitTerm agent isn't installed on this Mac. Paste this command in Terminal." | **Copy install command** (clipboard). A fresh Mac needs Terminal for this step |
 | Stopped | Plist present and valid (§3.3); `launchctl print` says not loaded, or loaded and not crash-looping; connection refused or timed out | "The agent isn't running." | **Start agent** (D1). Single-flight per endpoint and root |
-| Update failed / crash-looping | `launchctl print` says loaded, not running, with a non-zero `last exit code` and more than one run since load; or the plist is a symlink or does not match (§3.3) | "The agent keeps failing to start (update failed)." with the last exit code | **Show agent log**, **Copy rollback command**. Never **Start agent** |
+| Update failed / crash-looping | `launchctl print` says loaded, not running, with a non-zero `last exit code` and more than one run since load | "The agent keeps failing to start (update failed)." with the last exit code | **Show agent log**, **Copy rollback command** |
+| Changed launchd file | The plist is a symlink or does not match (§3.3) | "The agent's launchd file has been changed. Run the installer to repair it." | **Show agent log**, **Copy install command** |
 | Starting after Start agent | Activation requested within the last 15 s | "Starting the agent…" | none |
 | Authentication failure | Transport answers; token refused | "This Mac's agent token doesn't match. Run the installer to repair it." | **Copy install command** |
-| Incompatible: agent older | Protocol lower, or a required capability missing | "Update the agent to use <feature>." | **Update agent** when the update RPCs are available; otherwise **Copy install command** |
-| Incompatible: app older | Agent refuses the client floor | "Update GitTerm." | none |
+| Incompatible: agent older | Protocol lower, capability missing or GPUI is running outside the recorded installation | "Update the agent to use this version of GitTerm." when GPUI can request the update. Otherwise, "The agent update is waiting for open work to finish. Run the installer again when you are ready." | **Update agent** (**Update now** in Safe Mode) when available on the recorded installation. Otherwise **Copy install command**, **Copy command that ends open terminals** |
+| Incompatible: app older | Agent refuses the client floor | "This GitTerm is older than its agent. Update GitTerm." | none |
 | Update pending | `Lifecycle.Watch.state` | "Update to <v> waits for 2 workers and 1 busy chat." | **Update now**, **Cancel** |
 | Draining | `Lifecycle.Watch.state` | "Preparing to restart the agent…" | **Cancel**, subject to the activation boundary |
 | Activating / starting / restoring | Update receipt; health projection when connected | "Installing the agent update…", "Starting the updated agent…" or "Restoring the previous agent…", respectively | none |
 | Guard unavailable before drain | Typed update error from the serving agent or installer | "The update guard could not run. The agent update did not start." with the reason | **Show update guard log**, **Copy install command** |
 | Guard unavailable during startup | Unfinished startup and the guard was disabled after acknowledging the arm | "The update guard is unavailable. Re-enable it in Login Items to recover the agent." | **Show update guard log**, **Copy install command** |
 | Restore failed after five attempts | `failed` receipt with the restore error; the agent reports it if serving | "The previous agent could not be restored. Run the installer to repair it." with the reason | **Show update guard log**, **Copy install command** |
-| Ready | Stream connected | Version and activity in Settings | none |
+| Ready | Stream connected | Version and activity in Settings. If the remote listener is waiting, "Remote access is waiting for this Mac's network address (<address>)." | none |
 
 Reconnect while down uses backoff (1, 2, 4 … 30 s), on the shared runtime,
 plus an immediate attempt after **Start agent** or any user action that
 needs the agent. Two GPUI windows or two clients starting together both send
 the same `kickstart`; launchd starts the job once.
+
+Startup retries a typed agent-unavailable outcome at 1, 2, 4 seconds up to
+15 seconds. The startup windows show "Waiting for the GitTerm agent" and
+"GitTerm will open by itself when the agent is ready." with the agent's
+message underneath. Moving workspaces and Moving settings label actual
+move attempts or failures. The retry makes no trust or last-saved decision.
+A successful automatic restart spends the retry for the launch chain.
+The app writes a 0-byte marker (W11) before restarting. GPUI's macOS restart
+uses `open --args` to pass the launch's UUID, and the next launch consumes
+the matching file. The path comes from `confstr(_CS_DARWIN_USER_TEMP_DIR)`,
+independent of the restarted app's environment. A spent flag follows
+subsequent restarts of that launch chain.
+
+Automatic catalog detection also waits when the default installation has
+both the LaunchAgent plist and the agent token. That path checks the catalog
+without activating it and offers **Open Preview**. An inactive catalog or
+another refusal after the wait opens Preview. If the owner chooses Preview
+while a retry is preparing Live, Preview mounts after the preparation has
+released its Live lease.
+
+If a specific network address has not appeared at startup, the agent
+binds loopback and serves locally. It retries the configured remote
+address from 1 second up to 30 seconds, including during repair-only
+startup. A candidate may commit with the local listener bound. Other
+startup bind errors remain fatal. A later non-address bind error is reported
+and retried at 30 seconds. An update drain pauses the network retry, which
+resumes if a failed drain reopens admission. If a bound address later disappears, the listener
+keeps its original socket while the OS controls reachability. The agent
+does not rebind it. A listener that actually ends still ends the serving
+loop as before.
 
 **Agent-down behaviour of views.** Read-only views keep their last
 acknowledged content, marked stale. Content loads, **Open in browser**,
@@ -1009,12 +1052,12 @@ could not observe macOS background-item notifications.
 |---|---|---|
 | Stage 8 | Stage 8, same build | Normal |
 | Stage 8, newer build | Stage 8, older build | GPUI sends `RequestUpdate { when_idle }`. Views needing a newer capability show **Update agent** until done |
-| Stage 8 | Before Stage 8 (no `content_v1`, `lifecycle_v1`) | Only reachable if the installer was skipped. Local content, artifacts, editor, image attach and terminal logs are disabled with "Update the agent: run the installer". Health comes from `Handshake`; **Start agent** works. No local fallback |
+| Stage 8 | Before Stage 8 (no `content_v1`, `lifecycle_v1`, or `agent_update_v1`) | The installer finishes a staged transition when work is idle or the owner opts to restart. The waiting row offers **Copy install command** and **Copy command that ends open terminals**. Health takes one `Handshake` per connection and uses HTTP/2 socket closure when there is no Lifecycle service. **Start agent** works. Local content, artifacts, editor, image attach and terminal logs require the later capabilities |
 | Before Stage 8 (rolled back) | Stage 8 | The old GPUI works: every Stage 8 change is additive, and it sends no `gitterm-stage8` header, so the legacy read shapes serve it. It brings back its own helpers (log server, temp pages, editor spawn) and its 5 s loop, which never downgrades the agent (`older_than`). Its bundle carries the old `install` and is outside the Stage 8 guard contract. Stage 4 and 6 floors still apply. Stage 9's guard and client floor close this window |
 | Stage 8 Preview | No agent installed, or installed agent before Stage 8 | Preview spawns P1 and P2 from its own bundle through the named exception (§3.6) |
-| Stage 8 Preview | Stage 8 agent installed but down | Preview says to start the agent from GitTerm; no spawn, no **Start agent** (§3.6) |
+| Stage 8 Preview | Stage 8 agent installed but down | While the lifecycle panel is visible, Preview shows "Preview needs the GitTerm agent. Start it from GitTerm." with **Show agent log** (§3.6) |
 | Stage 8 | Remote host before Stage 8 | Remote reads use the legacy `ReadFile`/`ListDir` shape (§2.2). Other Stage 8 actions do not apply to remote hosts |
-| any | Agent refuses the client's floor | "Update GitTerm" |
+| any | Agent refuses the client's floor | "This GitTerm is older than its agent. Update GitTerm." |
 
 ### 3.6 Preview, Safe Mode and custom roots
 
@@ -1056,7 +1099,8 @@ could not observe macOS background-item notifications.
 - **Preview never touches the user's Live job.** It never calls the
   activation module (§3.3), never sends `RequestUpdate`, and offers no
   **Start agent**, **Update agent** or **Update now**. Its lifecycle panel
-  is shown, which v6 hides, and reports two things: the Preview agent's
+  is shown, which v6 hides, and holds the installed agent's read-only
+  health connection only while the panel is visible. It reports two things: the Preview agent's
   health, and whether the installed agent is reachable. When the installed
   agent is stopped, crash-looping, or refuses the token, the panel says
   "Preview needs the GitTerm agent. Start it from GitTerm." with **Show
@@ -1075,8 +1119,9 @@ could not observe macOS background-item notifications.
   It is the second, named spawn exception in the slice 6 guard, and it is
   deleted at the Stage 9 client floor, with the legacy content shapes
   (§2.2).
-- **Safe Mode** shows the health panel and allows the explicit **Start
-  agent**, but never sends an automatic update request (D12).
+- **Safe Mode** shows the health panel and allows explicit **Start agent**,
+  **Update now** and **Cancel**. The automatic update request is disabled
+  (D12).
 - **Custom roots and addresses** come from `GITTERM_V6_AGENT_CONFIG_DIR` and
   the agent's `config.json`, discovered as today (`S/local_agent.rs:166-208`).
   One `AgentHealth` per pinned endpoint and root.
@@ -1108,9 +1153,17 @@ checking for unfinished work. A debug-build check
 compares counters with a full enumeration after each transition in tests;
 production never enumerates for health.
 
-**Redraw.** A health event notifies only `AgentHealth`'s observers: the
-status chip, the Settings panel when it is open, and the startup offer. No
-pane, sidebar or workspace bar observes it.
+**Redraw.** A health event compares the built rows for each visible surface.
+With Settings closed and the banner unchanged, Shell renders zero times.
+With Settings open, identical text and actions notify nothing. A visible
+change can re-enter Shell once through GPUI's ancestor invalidation, without
+calling `prepare_render` or rendering the cached spine, session strip,
+workspace bar, Work sidebar, or hidden panes. The visible pane and one
+workspace panel may render once. A counter-only change in Settings arms a
+single trailing one-second timer. State, text and action changes draw
+immediately. Startup windows draw separately. The main-window banner
+invalidates its own view only when its built row appears, disappears or
+changes. Its position keeps the cached chrome in place.
 
 ### 4.2 Logs
 
@@ -1158,7 +1211,13 @@ collapse per 60 s.
   (20 attention pulses, 2 base clock ticks, at most 22 raw spine renders in
   ten idle seconds).
 - `health_event_renders_only_status_views`: at 70 panes and 40 workspaces,
-  100 health changes cause zero renders outside the three status views.
+  check 100 changes with Settings closed, 100 identical open rows,
+  100 counter changes in one second, one visible state change, and a
+  banner appearing once. Assert the Shell, prepare, cached chrome, sidebar
+  and hidden-pane budgets above. Compare a full health frame, an attention
+  pulse and a Shell-only frame with a 10,000-event visible chat in debug
+  and release. The health frame must be no slower than the pulse. In
+  release, it must stay within 1 ms of the Shell-only frame.
 - `idle_lifecycle_does_no_work`: ten connected idle minutes (simulated
   clock): zero repeat lifecycle RPCs after Watch connects, zero process
   spawns, and zero timers registered by lifecycle code.
@@ -1545,7 +1604,8 @@ source and dependency test:
 - `gpui_writes_no_artifacts`: no `std::fs::write`, `File::create`,
   `OpenOptions::…write/create/append`, `tempfile::`, `create_dir_all`,
   `rename` or `remove_*` outside `cfg(test)` except `G/stderr_log.rs` (D9),
-  the Safe Mode launch marker in `S/safe_mode.rs` (W7), and the files a
+  the Safe Mode launch marker in `S/safe_mode.rs` (W7), the empty startup
+  restart marker in `S/startup_retry.rs` (W11), and the files a
   named earlier-stage exception lists (OS-protected connect credentials are
   Keychain, not files). `S/lifetime.rs` is not an exception (W6).
 - `legacy_handlers_listed`: the agent's legacy `ReadFile`/`ListDir`
@@ -1590,6 +1650,8 @@ source and dependency test:
    the agent itself on GPUI's or the installer's request. Automatic update
    when idle is kept, now judged by the agent's own counters. On a fresh
    Mac, **Copy install command** means pasting the command into Terminal.
+   GPUI no longer finishes a staged first update. Run the installer again
+   when work is idle, or use `--restart-agent` to end open terminals.
    *Tell the owner.*
 2. **`install-gpui.sh` also updates the agent.** It no longer leaves the
    agent for GPUI's next launch. When work is busy or a terminal is live it
@@ -1597,6 +1659,8 @@ source and dependency test:
    final state, refuses a package that already failed unless told to retry,
    and the second Mac installs a release only after the first reports
    `done`. *Tell the owner.*
+   If a package was explicitly retried and staged while work was busy,
+   a plain repeat applies that same receipt once work is idle.
 3. **An update still restarts the agent**, as in v6: workers end Interrupted
    and can be resumed, terminals restart, chats reattach. A `when_idle`
    update now waits for the agent's real activity, **live terminals
@@ -1655,13 +1719,14 @@ source and dependency test:
     installed, Preview starts its own bundle's agents as today (two fixed
     argument vectors). Preview never starts or updates the user's agent.
     *Tell the owner (with D11).*
-14. **Safe Mode shows the agent status** and allows Start; v6 hid the panel.
+14. **Safe Mode shows the agent status** and allows **Start agent**,
+    **Update now** and **Cancel**. The automatic request stays disabled.
 15. **Preview needs the installed agent**, except on the compatibility path
     (no agent installed, or one that predates `PreviewAgent`). With a
     Stage 8 agent installed but stopped, Preview's chats and tasks do not
     start until the agent is started from GitTerm.
 16. **Preview shows the lifecycle panel**, which v6 hides in Preview. It is
-    read-only there: no Start or Update action.
+    read-only there and stays connected only while the panel is visible.
 17. **Unbundled dev runs lose Preview's agent.** The `~/.local/bin`
     fallback of `attach_binary` for a `cargo run` Preview is gone.
     `PreviewAgent` needs a signed bundle (built by `scripts/bundle-gpui.sh`),
@@ -1677,6 +1742,9 @@ source and dependency test:
 19. **`install-gpui.sh` exits non-zero when the agent update fails**
     (failed, rolled back or refused package), even though the GPUI install
     succeeded. Its last line says which part failed.
+20. **A missing network address no longer blocks local startup.** The agent
+    serves this Mac while it waits to bind the configured remote address.
+    The app's startup windows retry when the agent is unavailable.
 
 ## 7. Decisions
 
