@@ -522,11 +522,49 @@ async fn run(agent: &str, program: &str, restart: bool) {
         )
     })
     .await;
+    let roots = gitterm_core::turn_snapshots::SnapshotRoots::new(
+        fixture.desktop.join("turn-snapshots"),
+        root.path().into(),
+    )
+    .unwrap();
+    use gitterm_core::turn_snapshots;
+    let before_close = turn_snapshots::turns(&roots, checkout, PROVIDER_ID)
+        .await
+        .unwrap();
+    assert!(
+        !before_close.is_empty(),
+        "ACP turns must have snapshots to clean"
+    );
+    let snapshot = before_close
+        .iter()
+        .find_map(|turn| turn.start.as_deref().or(turn.end.as_deref()))
+        .unwrap();
+    turn_snapshots::save(&roots, checkout, "other-saved-acp", 1, "start", snapshot)
+        .await
+        .unwrap();
     send(HarnessCommand::CloseTab);
     wait_for_event(&mut stream, |event| {
         matches!(event, HarnessEvent::ProcessExited { .. })
     })
     .await;
+    tokio::time::timeout(TIMEOUT, async {
+        while !turn_snapshots::turns(&roots, checkout, PROVIDER_ID)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closing an ACP chat must clean its snapshots");
+    assert_eq!(
+        turn_snapshots::turns(&roots, checkout, "other-saved-acp")
+            .await
+            .unwrap()
+            .len(),
+        1,
+    );
     let trace = fs::read_to_string(&launches).unwrap();
     assert_eq!(trace.lines().count(), if restart { 2 } else { 1 });
     assert_eq!(

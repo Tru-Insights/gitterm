@@ -40,11 +40,19 @@ async fn wait_for_removed(store: &Path, reference: &str) {
 
 #[tokio::test]
 async fn turn_snapshots_maintained_without_clients() {
+    for age in [None, Some(STARTUP_MAX_AGE_SECS + 60), Some(60)] {
+        check_maintenance(age).await;
+    }
+}
+
+async fn check_maintenance(age: Option<i64>) {
     let temp = tempfile::tempdir().unwrap();
     let fixture = temp.path().canonicalize().unwrap();
     let desktop = fixture.join("desktop");
+    let agent = fixture.join("agent");
     let checkout = fixture.join("checkout");
     std::fs::create_dir(&desktop).unwrap();
+    std::fs::create_dir(&agent).unwrap();
     std::fs::create_dir(&checkout).unwrap();
     git(&checkout, &["init", "-q"], None);
     git(
@@ -70,9 +78,19 @@ async fn turn_snapshots_maintained_without_clients() {
         git(&store, &["update-ref", reference, &fresh], None);
     }
     git(&store, &["update-ref", old_ref, &old], None);
+    let live = turn_snapshots::snapshot(&roots, &checkout)
+        .await
+        .unwrap()
+        .unwrap();
 
-    let service =
-        GitTermAgentService::new("fixture".into()).with_workspace_config_root(desktop.clone());
+    let service = GitTermAgentService::new("fixture".into())
+        .with_workspace_config_root(desktop.clone())
+        .with_health(&agent);
+    let stamp = agent.join(SWEEP_STAMP);
+    let previous = age.map(|age| (chrono::Utc::now().timestamp() - age).to_string());
+    if let Some(previous) = &previous {
+        std::fs::write(&stamp, previous).unwrap();
+    }
     let stopping = CancellationToken::new();
     let (send, closed) = mpsc::unbounded_channel();
     let job = tokio::spawn(run(
@@ -83,24 +101,58 @@ async fn turn_snapshots_maintained_without_clients() {
         stopping.clone(),
         closed,
     ));
-    time::pause();
-    tokio::task::yield_now().await;
-    // Close cleanup can run in the first minutes, but the global sweep
-    // must wait until the first hourly boundary.
-    time::advance(Duration::from_secs(120)).await;
-    time::resume();
     send.send(ClosedChat {
         id: "close-me".into(),
         checkout,
     })
     .unwrap();
     wait_for_removed(&store, close_ref).await;
-    assert_eq!(git(&store, &["rev-parse", old_ref], None), old);
+    let before_tick = std::fs::read_to_string(&stamp).unwrap();
+    if age == Some(60) {
+        assert_eq!(&before_tick, previous.as_ref().unwrap());
+        assert_eq!(git(&store, &["rev-parse", old_ref], None), old);
+    } else {
+        assert_ne!(Some(&before_tick), previous.as_ref());
+        assert!(git(&store, &["for-each-ref", old_ref], None).is_empty());
+        let tree = git(&store, &["mktree"], None);
+        let old = git(
+            &store,
+            &["commit-tree", &tree, "-m", "expired before the hourly tick"],
+            Some("2001-01-01T00:00:00Z"),
+        );
+        git(&store, &["update-ref", old_ref, &old], None);
+    }
+    assert_eq!(git(&store, &["rev-parse", other_ref], None), fresh);
+    git(&store, &["cat-file", "-e", live.as_str()], None);
     time::pause();
     time::advance(PERIOD).await;
     time::resume();
     wait_for_removed(&store, old_ref).await;
     assert_eq!(git(&store, &["rev-parse", other_ref], None), fresh);
+    git(&store, &["cat-file", "-e", live.as_str()], None);
     stopping.cancel();
     job.await.unwrap();
+    assert!(!startup_sweep_due(&stamp, chrono::Utc::now().timestamp()).unwrap());
+}
+
+#[tokio::test]
+async fn failed_sweep_does_not_record_completion() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let stamp = root.join(SWEEP_STAMP);
+    let desktop = root.join("desktop");
+    let store = desktop.join("turn-snapshots");
+    std::fs::create_dir_all(store.join("a".repeat(64))).unwrap();
+    let roots = SnapshotRoots::new(store, root.clone()).unwrap();
+    let service =
+        GitTermAgentService::new("fixture".into()).with_workspace_config_root(desktop.clone());
+    sweep_and_record(
+        &service,
+        &desktop,
+        &roots,
+        Some(&stamp),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(!stamp.exists());
 }

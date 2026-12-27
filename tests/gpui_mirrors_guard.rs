@@ -121,7 +121,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("terminal/src/agent.rs", "drive", "sleep_until(until.into())"),
     // Existing local process, browser telemetry, terminal and file sampling.
     ("shell/src/browser.rs", "start_browser_poll", "timer(Duration::from_secs(1))"),
-    ("shell/src/chat/background.rs", "watch_chat_background", "timer(SNAPSHOT_SWEEP)"),
     ("shell/src/lib.rs", "run_repo", "timer(std::time::Duration::from_secs(2))"),
     ("shell/src/lifetime.rs", "watch_signals", "timer(Duration::from_millis(200))"),
     ("shell/src/view_preferences.rs", "sync_log_mirroring", "timer(std::time::Duration::from_millis(20))"),

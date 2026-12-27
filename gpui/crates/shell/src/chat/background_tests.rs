@@ -658,28 +658,13 @@ fn row16_agent_facts_rpc_preserves_child_links(cx: &mut gpui::TestAppContext) {
     active(&shell, cx).update(cx, |pane, cx| pane.close(cx));
 }
 
-fn legacy_ref(repo: &Path) {
-    git(
-        repo,
-        &[
-            "update-ref",
-            "refs/gitterm/turns/placeholder/1/start",
-            "HEAD",
-        ],
-    );
-}
-fn has_legacy(repo: &Path) -> bool {
-    !git(repo, &["for-each-ref", "refs/gitterm/turns/"]).is_empty()
-}
-
 #[gpui::test]
-fn row15_ev313_startup_hourly_and_close_cleanup_snapshots(cx: &mut gpui::TestAppContext) {
-    if isolated("row15_ev313_startup_hourly_and_close_cleanup_snapshots") {
+fn row15_ev313_close_cleans_restored_chat_snapshots(cx: &mut gpui::TestAppContext) {
+    if isolated("row15_ev313_close_cleans_restored_chat_snapshots") {
         return;
     }
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let repo = repo();
-    legacy_ref(&repo);
     let (shell, _host, cx) = shell_with_catalog_fixture(cx, false, vec![], true, |path| {
         edit_catalog(path, |file| {
             file["workspaces"][0]["tabs"][0]["chat_session_id"] =
@@ -688,30 +673,19 @@ fn row15_ev313_startup_hourly_and_close_cleanup_snapshots(cx: &mut gpui::TestApp
     });
     let shutdown = shell.read_with(cx, |shell, cx| shell.owner.read(cx).chat_shutdown.clone());
     shutdown.drain().unwrap();
-    assert!(!has_legacy(&repo), "startup must remove legacy refs");
-    legacy_ref(&repo);
-    cx.executor().advance_clock(Duration::from_secs(3600));
-    cx.run_until_parked();
-    shutdown.drain().unwrap();
-    assert!(
-        !has_legacy(&repo),
-        "hourly sweep must run without selecting a chat"
-    );
+    seed_snapshot(&repo, "placeholder-turn-chat");
+    seed_snapshot(&repo, "placeholder-other");
     let pane = active(&shell, cx);
     pane.update(cx, |pane, cx| {
         assert_eq!(
             pane.saved.session_id.as_deref(),
             Some("placeholder-turn-chat")
         );
-        legacy_ref(&repo);
-        // Close is also the park-Done and task-Stop hook; no runtime is needed.
         pane.close(cx);
     });
     shutdown.drain().unwrap();
-    assert!(
-        !has_legacy(&repo),
-        "closing an idle/restored chat must clean refs"
-    );
+    assert_eq!(snapshot_count(&repo, "placeholder-turn-chat"), 0);
+    assert_eq!(snapshot_count(&repo, "placeholder-other"), 1);
 }
 
 fn seed_snapshot(repo: &Path, chat: &str) {
@@ -834,6 +808,9 @@ fn f3_done_unloaded_park_cleans_saved_chats_only(cx: &mut gpui::TestAppContext) 
             file["workspaces"].as_array_mut().unwrap().push(stopped)
         });
     });
+    let live = active(&shell, cx);
+    send_turn(&live, cx);
+    assert_eq!(snapshot_count(&repo, "placeholder-turn-chat"), 1);
     let shutdown = shell.read_with(cx, |s, cx| s.owner.read(cx).chat_shutdown.clone());
     shutdown.drain().unwrap();
     for id in [
@@ -870,6 +847,11 @@ fn f3_done_unloaded_park_cleans_saved_chats_only(cx: &mut gpui::TestAppContext) 
         assert_eq!(snapshot_count(&repo, id), 0, "Done must clean {id}");
     }
     assert_eq!(snapshot_count(&repo, "placeholder-other"), 1);
+    assert_eq!(
+        snapshot_count(&repo, "placeholder-turn-chat"),
+        1,
+        "marking another workspace Done must keep the live chat's snapshots"
+    );
 }
 
 #[gpui::test]

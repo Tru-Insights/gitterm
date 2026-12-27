@@ -10,8 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SNAPSHOT_SWEEP: Duration = Duration::from_secs(3600);
-
 #[cfg(test)]
 #[path = "quit_tests.rs"]
 mod quit_tests;
@@ -119,22 +117,6 @@ impl crate::Shell {
                     }
                 }
             }));
-        if crate::safe_mode::active(cx) {
-            return;
-        }
-        self.sweep_turn_snapshots(cx);
-        cx.spawn(async move |shell, cx| {
-            loop {
-                cx.background_executor().timer(SNAPSHOT_SWEEP).await;
-                if shell
-                    .update(cx, |shell, cx| shell.sweep_turn_snapshots(cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     /// Iced's mark_parked_done also cleans saved chats with no loaded pane.
@@ -186,13 +168,6 @@ impl crate::Shell {
                 .chat_shutdown
                 .request_snapshot_maintenance(SnapshotScope::WorkspaceUid(uid.clone()), cx);
         }
-    }
-
-    fn sweep_turn_snapshots(&self, cx: &gpui::App) {
-        self.owner
-            .read(cx)
-            .chat_shutdown
-            .request_snapshot_maintenance(SnapshotScope::Sweep(true), cx);
     }
 
     fn watch_turn_titles(
