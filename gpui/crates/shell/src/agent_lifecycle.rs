@@ -2,8 +2,8 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    App, AppContext as _, BorrowAppContext as _, Context, Entity, Global, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Render, Styled as _, WeakEntity, Window, div, px, rgb,
+    App, AppContext as _, BorrowAppContext as _, Context, Entity, Global, IntoElement as _,
+    ParentElement as _, Render, Styled as _, WeakEntity, Window, div, px, rgb,
 };
 use gpui_component::{Sizable as _, button::Button};
 use tokio::sync::{OnceCell, mpsc, watch};
@@ -217,20 +217,7 @@ impl Render for Banner {
         let Some(row) = self.row.as_ref() else {
             return gpui::Empty.into_any_element();
         };
-        let palette = crate::theme::Palette::current(cx);
-        // Keep the chrome in place when the banner appears or changes height.
-        render_row(row, &self.commands, cx)
-            .occlude()
-            .absolute()
-            .top(px(40.))
-            .right(px(8.))
-            .max_w(gpui::relative(0.7))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(palette.border))
-            .bg(rgb(palette.mantle))
-            .shadow_md()
-            .into_any_element()
+        render_row(row, &self.commands, cx).into_any_element()
     }
 }
 

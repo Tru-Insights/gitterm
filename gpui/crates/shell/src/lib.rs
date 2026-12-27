@@ -7045,6 +7045,7 @@ impl Render for Shell {
                         .flex()
                         .flex_col()
                         .children(safe_mode::banner(cx))
+                        .children(self.agent_banner.clone())
                         .child(self.chrome.session_strip())
                         .child(
                             div()
@@ -7066,7 +7067,6 @@ impl Render for Shell {
                         )
                         .child(self.chrome.workspace_bar()),
                 )
-                .children(self.agent_banner.clone())
                 .children(self.new_work_sheet.clone())
                 .children(self.remote_overlays())
                 .children(self.browser_evidence_view(window, cx))
@@ -7084,6 +7084,7 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .children(safe_mode::banner(cx))
+            .children(self.agent_banner.clone())
             .child(self.chrome.session_strip());
         if let Some(error) = &state.error {
             content = content.child(div().p_2().text_color(rgb(p.red)).child(error.clone()));
@@ -7183,9 +7184,6 @@ impl Render for Shell {
                     }))
                     .child(self.chrome.workspace_bar()),
             )
-            .when(self.settings_sheet.is_none(), |shell| {
-                shell.children(self.agent_banner.clone())
-            })
             .children(self.session_picker.clone())
             .children(self.park_sheet.clone())
             .children(self.new_work_sheet.clone())

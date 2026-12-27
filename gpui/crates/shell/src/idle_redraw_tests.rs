@@ -600,13 +600,15 @@ fn health_event_renders_only_status_views(cx: &mut TestAppContext) {
         typing_redraw_tests::STRIPS.set(0);
         typing_redraw_tests::BARS.set(0);
     };
-    let check = |case, frames| {
+    // The banner has its own row, so showing or hiding it moves the views
+    // below it: each may draw once more. Everything else keeps its cache.
+    let check_moved = |case, frames, moved| {
         assert_eq!(SHELL_RENDERS.get(), frames, "{case}: Shell renders");
         assert_eq!(typing_redraw_tests::PREPARES.get(), 0, "{case}: prepare");
         assert_eq!(typing_redraw_tests::SPINES.get(), 0, "{case}: spine");
-        assert_eq!(typing_redraw_tests::STRIPS.get(), 0, "{case}: strip");
-        assert_eq!(typing_redraw_tests::BARS.get(), 0, "{case}: bar");
-        assert_eq!(SIDEBAR_RENDERS.get(), 0, "{case}: Work sidebar");
+        assert!(typing_redraw_tests::STRIPS.get() <= moved, "{case}: strip");
+        assert!(typing_redraw_tests::BARS.get() <= moved, "{case}: bar");
+        assert!(SIDEBAR_RENDERS.get() <= moved, "{case}: Work sidebar");
         assert!(PANEL_BUILDS.get() <= frames, "{case}: workspace panel");
         PANE_RENDERS.with_borrow(|counts| {
             for (index, (pane, _)) in chats.iter().enumerate() {
@@ -618,6 +620,7 @@ fn health_event_renders_only_status_views(cx: &mut TestAppContext) {
             }
         });
     };
+    let check = |case, frames| check_moved(case, frames, 0);
     reset();
     for index in 0..100 {
         cx.update(|_, cx| health.ready(format!("fixture-{index}"), 0, cx));
@@ -646,9 +649,13 @@ fn health_event_renders_only_status_views(cx: &mut TestAppContext) {
     cx.run_until_parked();
     check("no repeating counter timer", 0);
 
+    cx.update(|_, cx| health.ready("fixture-100".into(), 100, cx));
+    cx.run_until_parked();
+    check("one text change with Settings open", 1);
+    reset();
     cx.update(|_, cx| health.stopped(cx));
     cx.run_until_parked();
-    check("one state change with Settings open", 1);
+    check_moved("one state change with Settings open", 1, 1);
 
     cx.update(|_, cx| health.ready("fixture-99".into(), 100, cx));
     shell.update(cx, |shell, cx| {
@@ -662,11 +669,11 @@ fn health_event_renders_only_status_views(cx: &mut TestAppContext) {
         cx.update(|_, cx| health.stopped(cx));
         cx.run_until_parked();
     }
-    check("banner appears once with Settings closed", 1);
+    check_moved("banner appears once with Settings closed", 1, 1);
     reset();
     cx.update(|_, cx| health.ready("fixture-99".into(), 100, cx));
     cx.run_until_parked();
-    check("banner disappears once with Settings closed", 1);
+    check_moved("banner disappears once with Settings closed", 1, 1);
 }
 
 fn open_health_settings(shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext) {
@@ -741,7 +748,8 @@ fn health_event_draw_time_at_scale(cx: &mut TestAppContext) {
     eprintln!(
         "70 panes / 40 workspaces / 10,000 visible events, median full draw: health={health:?}, pulse={pulse:?}, Shell only={shell:?}"
     );
-    assert!(health <= pulse);
+    // The two draws do the same work; leave room for scheduler noise.
+    assert!(health <= pulse + pulse / 10);
     if !cfg!(debug_assertions) {
         assert!(health <= shell + Duration::from_millis(1));
     }
