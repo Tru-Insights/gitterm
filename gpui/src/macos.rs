@@ -21,25 +21,8 @@ pub fn run(terminal: gitterm_terminal::AgentTerminal) {
                 let view = cx.new(|cx| {
                     let config = gitterm_terminal::TerminalConfig::default();
                     let backend = gitterm_terminal::Backend::agent_terminal(terminal, &config);
-                    gitterm_terminal::TerminalView::new(backend, config, cx).with_url_opener(
-                        |url| {
-                            let url = url.to_owned();
-                            std::thread::spawn(move || {
-                                match std::process::Command::new("/usr/bin/open")
-                                    .arg("--")
-                                    .arg(&url)
-                                    .status()
-                                {
-                                    Ok(status) if status.success() => {}
-                                    result => {
-                                        eprintln!(
-                                            "[gitterm-terminal] URL opener failed: {result:?}"
-                                        )
-                                    }
-                                }
-                            });
-                        },
-                    )
+                    gitterm_terminal::TerminalView::new(backend, config, cx)
+                        .with_app_url_opener(|url, cx| cx.open_url(url))
                 });
                 let terminal = view.clone();
                 cx.on_app_quit(move |cx| {

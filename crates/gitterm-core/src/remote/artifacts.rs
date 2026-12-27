@@ -2,7 +2,7 @@ use super::{
     client::RemoteAgentBackend,
     protocol::v6::{
         artifacts_client::ArtifactsClient, CreateArtifactRequest, CreateArtifactResponse,
-        PrepareImageRequest, PrepareImageResponse,
+        OpenInEditorRequest, PrepareImageRequest, PrepareImageResponse,
     },
 };
 use crate::chat::types::MAX_IMAGE_BYTES;
@@ -31,6 +31,20 @@ impl RemoteAgentBackend {
             .create_artifact(request)
             .await
             .map(tonic::Response::into_inner)
+    }
+
+    pub async fn open_in_editor(&self, input: OpenInEditorRequest) -> Result<(), Status> {
+        let mut request = Request::new(input);
+        self.authorize_route(&mut request)
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let channel = self
+            .channel()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        ArtifactsClient::new(channel)
+            .open_in_editor(request)
+            .await
+            .map(|_| ())
     }
 
     #[allow(clippy::result_large_err)] // Preserve the server's gRPC status and details.

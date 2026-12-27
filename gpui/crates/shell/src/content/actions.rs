@@ -84,11 +84,13 @@ impl Shell {
             return;
         }
         #[cfg(test)]
+        if cx
+            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .is_none()
         {
-            let _ = window;
             self.editor_requests.push(request);
+            return;
         }
-        #[cfg(not(test))]
         if request.terminal {
             let cwd = self
                 .active(cx)
@@ -112,22 +114,28 @@ impl Shell {
                 cx,
             );
         } else {
+            use super::client::{self, OwnerAgent};
             let setting = self.editor.clone();
-            let built =
-                gitterm_core::editor::build_open_command(&setting, &request.path, request.line);
-            let executor = self.editor_executor.clone();
+            let agent = OwnerAgent::for_app(cx);
+            let target = self.viewer_target(workspace, &request.path, cx);
+            let runtime = cx
+                .try_global::<crate::local_agent::lifecycle::HealthHub>()
+                .map(|health| health.owner_transport().0);
             cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let result = match built {
-                            Ok(editor) => executor
-                                .block_on(gitterm_core::editor::launch_command(editor.command)),
-                            Err(error) => Err(error),
-                        };
-                        result.map_err(|error| gitterm_core::editor::open_error(&setting, &error))
+                let result = async {
+                    let agent = agent?;
+                    let target = target?;
+                    let runtime = runtime.ok_or("The GitTerm agent runtime is unavailable.")?;
+                    client::run(&runtime, async move {
+                        agent
+                            .connect()
+                            .await?
+                            .open_editor(target, request.line, &setting)
+                            .await
                     })
-                    .await;
+                    .await
+                }
+                .await;
                 _ = this.update(cx, |this, cx| {
                     this.owner.update(cx, |owner, cx| {
                         owner.error = result.err();

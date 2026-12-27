@@ -498,3 +498,76 @@ fn local_artifacts() -> Vec<std::ffi::OsString> {
     names.sort();
     names
 }
+
+#[test]
+fn open_in_editor_sends_line_and_reports_exit() {
+    use crate::chat::agent_fixture::{AgentFixture, STAGE4_FIXTURE_KEYCHAIN_LIBRARY};
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = root.path();
+    let home = root.join("home");
+    let source = root.join("source");
+    let work = root.join("work");
+    let presentation = root.join("presentation");
+    for directory in [&home, &source, &work, &presentation] {
+        fs::create_dir(directory).unwrap();
+    }
+    let note = work.join("note with spaces.txt");
+    fs::write(&note, "editor fixture").unwrap();
+    fs::write(source.join("workspaces.json"), serde_json::json!({
+        "active_workspace":0,
+        "workspaces":[{"workspace_uid":UID,"name":"Editor","abbrev":"E","color":"blue","dir":work,"tabs":[]}]
+    }).to_string()).unwrap();
+    let editor = root.join("editor.sh");
+    let argv = root.join("argv");
+    fs::write(
+        &editor,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+            argv.display()
+        ),
+    )
+    .unwrap();
+    let setting = format!("/bin/sh '{}' '{{path}}' '{{line}}'", editor.display());
+    fs::write(
+        source.join("settings.json"),
+        serde_json::json!({"editor":setting}).to_string(),
+    )
+    .unwrap();
+    crate::stage4_trace_tests::build_library(
+        root,
+        &root.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+    let fixture = AgentFixture::start_for_stage4_audit(&home, &source, root, &presentation);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let vault = gitterm_core::remote::stage4_client::MemoryVault::default();
+    let live =
+        crate::stage4_live::connect(&fixture.state_dir, &source, &presentation, false, &vault)
+            .unwrap();
+    let session = live.agent_session().unwrap();
+    runtime.block_on(async {
+        let agent = OwnerAgent::live(session).connect().await.unwrap();
+        let target = Target::new(UID.into(), "workspace".into(), &work, &note).unwrap();
+        let error = agent
+            .open_editor(target, Some(17), &setting)
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("Could not open in "), "{error}");
+        assert!(error.contains("exit status: 7"), "{error}");
+        assert_eq!(
+            fs::read_to_string(argv).unwrap(),
+            format!("{}\n17\n", note.display())
+        );
+    });
+}

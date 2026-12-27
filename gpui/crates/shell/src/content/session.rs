@@ -766,37 +766,8 @@ impl Shell {
             return;
         };
         let local = remote.is_none().then(|| {
-            let owner = self.owner.read(cx);
             let agent = super::client::OwnerAgent::for_app(cx)?;
-            let mut target = if let Some(checkout_id) =
-                self.agent_file_checkout(event.workspace, &event.path, cx)
-            {
-                let uid = owner
-                    .iced_workspace(event.workspace)
-                    .and_then(|row| row.workspace_uid.clone())
-                    .ok_or("This workspace has no catalog identity.")?;
-                let parent = event
-                    .path
-                    .parent()
-                    .ok_or("Provider file has no directory.")?;
-                let mut target = super::client::Target::new(
-                    uid,
-                    format!("provider:{}", event.path.display()),
-                    parent,
-                    &event.path,
-                )?;
-                target.provider_checkout_id = checkout_id;
-                target
-            } else {
-                super::client::local_target(owner, event.workspace, &event.path)?
-            };
-            if let Some(name) = target
-                .relative
-                .file_name()
-                .filter(|_| target.root_id == "guidelines")
-            {
-                target.relative = name.into();
-            }
+            let target = self.viewer_target(event.workspace, &event.path, cx)?;
             Ok((agent, target))
         });
         #[cfg(test)]

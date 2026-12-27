@@ -196,6 +196,39 @@ impl Agent {
             .map_err(message)
     }
 
+    pub(crate) async fn open_editor(
+        &self,
+        target: Target,
+        line: Option<usize>,
+        setting: &str,
+    ) -> Result<(), String> {
+        if !self.has("artifacts_v1") {
+            return Err(content::UPDATE_AGENT.into());
+        }
+        let request = target.read_request(0, None)?;
+        let line = line
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| "Line number exceeds the editor's supported range.")?;
+        self.backend
+            .open_in_editor(pb::OpenInEditorRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                workspace_uid: request.workspace_uid,
+                root_id: request.root_id,
+                relative_path: request.relative_path,
+                provider_checkout_id: request.provider_checkout_id,
+                line,
+            })
+            .await
+            .map_err(|status| {
+                if matches!(status.code(), Code::FailedPrecondition | Code::Internal) {
+                    gitterm_core::editor::open_error(setting, status.message())
+                } else {
+                    message(status)
+                }
+            })
+    }
+
     pub(crate) async fn create_browser_page(
         &self,
         path: &Path,
@@ -559,3 +592,26 @@ pub(crate) fn picker_listing(
 
 #[cfg(test)]
 mod tests;
+
+impl crate::Shell {
+    pub(super) fn viewer_target(
+        &self,
+        workspace: WorkspaceId,
+        path: &Path,
+        cx: &App,
+    ) -> Result<Target, String> {
+        let owner = self.owner.read(cx);
+        if let Some(checkout) = self.agent_file_checkout(workspace, path, cx) {
+            let uid = owner
+                .iced_workspace(workspace)
+                .and_then(|row| row.workspace_uid.clone())
+                .ok_or("This workspace has no catalog identity.")?;
+            let parent = path.parent().ok_or("Provider file has no directory.")?;
+            let mut target =
+                Target::new(uid, format!("provider:{}", path.display()), parent, path)?;
+            target.provider_checkout_id = checkout;
+            return Ok(target);
+        }
+        local_target(owner, workspace, path)
+    }
+}

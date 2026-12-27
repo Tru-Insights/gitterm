@@ -259,8 +259,6 @@ pub struct Shell {
     local: bool,
     selected_files: HashMap<WorkspaceId, FileOpen>,
     editor: String,
-    #[cfg(not(test))]
-    editor_executor: std::sync::Arc<tokio::runtime::Runtime>,
     #[cfg(test)]
     editor_requests: Vec<content::actions::OpenEditor>,
     chat_find: HashSet<gpui::EntityId>,
@@ -990,13 +988,6 @@ impl Shell {
             local,
             selected_files: HashMap::new(),
             editor: settings.editor.clone(),
-            #[cfg(not(test))]
-            editor_executor: std::sync::Arc::new(
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .enable_all()
-                    .build()?,
-            ),
             #[cfg(test)]
             editor_requests: Vec::new(),
             chat_find: HashSet::new(),
