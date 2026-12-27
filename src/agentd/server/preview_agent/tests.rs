@@ -487,7 +487,16 @@ fn scratch_recovery_uses_the_child_lease_and_keeps_unknown_legacy_children() {
     assert!(live.is_dir());
     assert!(legacy.is_dir());
     drop(holder);
-    prune_scratch(&root, true).unwrap();
+    // A child another test is starting can hold the released lease until it
+    // execs, and cleanup rightly keeps the directory until then.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        prune_scratch(&root, true).unwrap();
+        if !live.exists() || std::time::Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(!live.exists());
     assert!(!legacy.exists());
 }

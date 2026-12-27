@@ -376,3 +376,57 @@ async fn work_documents_authored_under_repo_docs_need_no_file_descriptor() {
     fs::remove_file(file).unwrap();
     visible(&mut updates, |rows, _| rows.documents.is_empty()).await;
 }
+
+#[tokio::test]
+async fn work_documents_read_a_repos_worktrees_with_the_real_git() {
+    let _native = NATIVE_WORK_TESTS.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap();
+    let repo = home.join("repo");
+    let linked = home.join("linked");
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(repo.join("docs/plan.md"), "# Repo plan").unwrap();
+    let git = |args: &[&str]| {
+        let output = gitterm_core::git_status::git_command()
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "first"]);
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "side",
+        linked.to_str().unwrap(),
+    ]);
+    fs::create_dir(linked.join(".plans")).unwrap();
+    fs::write(linked.join(".plans/side.md"), "# Side plan").unwrap();
+
+    let mut inputs = request(&home, Vec::new());
+    inputs.request.as_mut().unwrap().repos = vec![repo];
+    let feed = Feed::open(
+        Some(inputs),
+        super::super::RepoGit(tokio::runtime::Handle::current()),
+    )
+    .unwrap();
+    let mut updates = feed.updates();
+    visible(&mut updates, |rows, _| {
+        ["Repo plan", "Side plan"]
+            .iter()
+            .all(|title| rows.documents.iter().any(|d| d.title == *title))
+    })
+    .await;
+}
