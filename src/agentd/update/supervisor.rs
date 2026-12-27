@@ -7,7 +7,10 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 
-use super::{arm::Watch, paths::GENERATION_ENV};
+use super::{
+    arm::Watch,
+    paths::{Paths, GENERATION_ENV},
+};
 
 #[derive(Debug)]
 pub(super) struct Job {
@@ -16,6 +19,15 @@ pub(super) struct Job {
 }
 
 pub(super) trait Supervisor {
+    #[cfg(not(test))]
+    fn verify_update_signature(&self, paths: &Paths, staged: &Path, repair: bool) -> Result<()>;
+
+    #[cfg(test)]
+    fn verify_update_signature(&self, _: &Paths, _: &Path, _: bool) -> Result<()> {
+        // The fake supervisor tests use byte fixtures to exercise guard ordering.
+        Ok(())
+    }
+
     fn job(&self, label: &str) -> Result<Option<Job>>;
     fn bootstrap(&self, plist: &Path) -> Result<()>;
     fn bootout(&self, label: &str) -> Result<()>;
@@ -84,6 +96,27 @@ impl Launchd {
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl Supervisor for Launchd {
+    fn verify_update_signature(&self, paths: &Paths, staged: &Path, repair: bool) -> Result<()> {
+        // Arming is synchronous. Keep its signing subprocesses bounded even
+        // when called without an ambient runtime.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(async {
+                            let requirement =
+                                super::activation::update_signing_requirement(paths, repair)
+                                    .await?;
+                            super::package::verify_signature(staged, requirement.as_deref()).await
+                        })
+                })
+                .join()
+                .map_err(|_| anyhow::anyhow!("the update signature check stopped unexpectedly"))?
+        })
+    }
+
     fn job(&self, label: &str) -> Result<Option<Job>> {
         let (status, output) = self.command(&["print", &self.target(label)], COMMAND_TIMEOUT)?;
         if status.code() == Some(113) {

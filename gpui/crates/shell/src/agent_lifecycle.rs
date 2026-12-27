@@ -1,11 +1,16 @@
 //! The local agent's lifecycle state and the Settings and startup views of it.
 use std::{sync::Arc, time::Duration};
 
+use gitterm_core::remote::lifecycle::UPDATE_ACTIVITY_CHANGED_MESSAGE;
 use gpui::{
-    App, AppContext as _, BorrowAppContext as _, Context, Entity, Global, IntoElement as _,
-    ParentElement as _, Render, Styled as _, WeakEntity, Window, div, px, rgb,
+    App, AppContext as _, BorrowAppContext as _, Context, Entity, Global, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Render, Styled as _, WeakEntity, Window, div, px, rgb,
 };
-use gpui_component::{Sizable as _, button::Button};
+use gpui_component::{
+    Sizable as _, WindowExt,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogEntrance,
+};
 use tokio::sync::{OnceCell, mpsc, watch};
 
 #[path = "agent_lifecycle/connection.rs"]
@@ -37,6 +42,51 @@ pub(crate) enum Mode {
     Live,
     Safe,
     Preview,
+}
+
+/// Readiness for content actions, independent of the health row's activity counters.
+#[derive(Clone)]
+pub(crate) struct ActionAvailability {
+    pub(crate) reason: Option<Arc<str>>,
+    pub(crate) generation: u64,
+}
+
+impl ActionAvailability {
+    pub(crate) fn new(reason: Option<&str>) -> Self {
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            reason: reason.map(Arc::from),
+            generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn publish(tx: &watch::Sender<Self>, reason: Option<&str>) {
+        tx.send_if_modified(|previous| {
+            if previous.reason.as_deref() == reason {
+                return false;
+            }
+            *previous = Self::new(reason);
+            true
+        });
+    }
+}
+
+pub(crate) fn action_watch(
+    cx: &mut App,
+) -> Option<(Entity<AgentHealth>, watch::Receiver<ActionAvailability>)> {
+    cx.try_global::<HealthHub>()?;
+    let health = cx.update_global::<HealthHub, _>(HealthHub::health);
+    let states = health.read(cx).availability.subscribe();
+    Some((health, states))
+}
+
+pub(crate) fn action_reason(cx: &App) -> Option<Arc<str>> {
+    action_availability(cx)?.reason
+}
+
+pub(crate) fn action_availability(cx: &App) -> Option<ActionAvailability> {
+    let health = cx.try_global::<HealthHub>()?.shared.as_ref()?.upgrade()?;
+    Some(health.read(cx).availability.borrow().clone())
 }
 
 pub(crate) struct HealthHub {
@@ -84,6 +134,12 @@ impl HealthHub {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_preview_package(mut self, package: std::path::PathBuf) -> Self {
+        self.preview = self.preview.with_fixture_package(package);
+        self
+    }
+
     pub(crate) fn mount(mode: Mode, cx: &mut App) {
         if cx.try_global::<Self>().is_none() {
             return;
@@ -115,8 +171,9 @@ impl HealthHub {
     }
 }
 
-struct AgentHealth {
+pub(crate) struct AgentHealth {
     row: Row,
+    availability: watch::Sender<ActionAvailability>,
     mode: watch::Sender<Mode>,
     commands: mpsc::Sender<connection::Command>,
     worker: tokio::task::JoinHandle<()>,
@@ -134,6 +191,7 @@ impl AgentHealth {
         let (mode, modes) = watch::channel(mode);
         let (commands, requests) = mpsc::channel(1);
         let row = Row::connecting();
+        let availability = watch::channel(ActionAvailability::new(row.action_reason())).0;
         let (publish, mut rows) = watch::channel(row.clone());
         let worker = runtime.spawn(connection::run(package, owner, modes, requests, publish));
         let updates = cx.spawn(async move |entity, cx| {
@@ -142,6 +200,13 @@ impl AgentHealth {
                 if entity
                     .update(cx, |entity, cx| {
                         if entity.row != row {
+                            if entity.row.content_actions != row.content_actions
+                                || entity.row.action_reason() != row.action_reason()
+                            {
+                                entity
+                                    .availability
+                                    .send_replace(ActionAvailability::new(row.action_reason()));
+                            }
                             entity.row = row;
                             cx.notify();
                         }
@@ -154,6 +219,7 @@ impl AgentHealth {
         });
         Self {
             row,
+            availability,
             mode,
             commands,
             worker,
@@ -170,7 +236,6 @@ impl Drop for AgentHealth {
 
 pub(crate) struct HealthPanel {
     health: Entity<AgentHealth>,
-    commands: mpsc::Sender<connection::Command>,
     displayed: Row,
     counter_timer: Option<gpui::Task<()>>,
     _subscription: gpui::Subscription,
@@ -183,7 +248,6 @@ pub(crate) fn health_panel(cx: &mut App, settings: bool) -> Option<Entity<Health
     let health = cx.update_global::<HealthHub, _>(HealthHub::health);
     Some(cx.new(|cx: &mut Context<HealthPanel>| {
         let displayed = health.read(cx).row.clone();
-        let commands = health.read(cx).commands.clone();
         let subscription = cx.observe(&health, move |panel, _, cx| {
             panel.health_changed(settings, cx);
         });
@@ -213,7 +277,6 @@ pub(crate) fn health_panel(cx: &mut App, settings: bool) -> Option<Entity<Health
         });
         HealthPanel {
             health,
-            commands,
             displayed,
             counter_timer: None,
             _subscription: subscription,
@@ -249,7 +312,7 @@ impl HealthPanel {
 
 pub(crate) struct Banner {
     row: Option<Row>,
-    commands: mpsc::Sender<connection::Command>,
+    health: WeakEntity<AgentHealth>,
     _subscription: gpui::Subscription,
 }
 
@@ -258,7 +321,6 @@ impl Banner {
         let health = cx.try_global::<HealthHub>()?.live.clone()?;
         Some(cx.new(|cx: &mut Context<Self>| {
             let row = health.read(cx).row.banner();
-            let commands = health.read(cx).commands.clone();
             let subscription = cx.observe(&health, |banner, health, cx| {
                 let next = health.read(cx).row.banner();
                 if banner.row != next {
@@ -268,7 +330,7 @@ impl Banner {
             });
             Self {
                 row,
-                commands,
+                health: health.downgrade(),
                 _subscription: subscription,
             }
         }))
@@ -280,7 +342,7 @@ impl Render for Banner {
         let Some(row) = self.row.as_ref() else {
             return gpui::Empty.into_any_element();
         };
-        render_row(row, &self.commands, cx).into_any_element()
+        render_row(row, &self.health, cx).into_any_element()
     }
 }
 
@@ -298,11 +360,11 @@ impl Render for HealthPanel {
                     .text_color(rgb(palette.text))
                     .child(status.message())
             }))
-            .child(render_row(&self.displayed, &self.commands, cx))
+            .child(render_row(&self.displayed, &self.health.downgrade(), cx))
     }
 }
 
-fn render_row(row: &Row, commands: &mpsc::Sender<connection::Command>, cx: &App) -> gpui::Div {
+fn render_row(row: &Row, health: &WeakEntity<AgentHealth>, cx: &App) -> gpui::Div {
     let palette = crate::theme::Palette::current(cx);
     div()
         .flex()
@@ -321,20 +383,107 @@ fn render_row(row: &Row, commands: &mpsc::Sender<connection::Command>, cx: &App)
                 .gap(px(6.))
                 .children(row.actions.iter().cloned().map(|action| {
                     let label = action.label();
-                    let commands = commands.clone();
-                    Button::new(label).small().label(label).on_click(
-                        move |_, _, cx| match &action {
+                    let health = health.clone();
+                    Button::new(label)
+                        .small()
+                        .label(label)
+                        .debug_selector(move || label.into())
+                        .on_click(move |_, window, cx| match &action {
                             Action::Copy(_, text) => {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
                             }
                             Action::Log(_, url) => cx.open_url(url),
-                            Action::Run(_, request) => {
-                                let _ = commands.try_send(request.clone());
+                            Action::Run(_, connection::Command::UpdateNow(id)) => {
+                                request_update_now(&health, id, None, window, cx);
                             }
-                        },
-                    )
+                            Action::Run(_, request) => {
+                                if let Some(health) = health.upgrade() {
+                                    let _ = health.read(cx).commands.try_send(request.clone());
+                                }
+                            }
+                        })
                 }))
         }))
+}
+
+fn request_update_now(
+    health: &WeakEntity<AgentHealth>,
+    id: &str,
+    confirmed: Option<row::UpdateOffer>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let entity = health.upgrade();
+    let current = entity
+        .as_ref()
+        .and_then(|health| health.read(cx).row.update_offer(id));
+    let approved = match (confirmed, current) {
+        (Some(shown), Some(current)) if shown.covers(current) => shown,
+        (Some(_), _) => {
+            window.open_alert_dialog(cx, |alert, _, _| {
+                alert.entrance(DialogEntrance::None).description(
+                    div()
+                        .debug_selector(|| "update-activity-changed".into())
+                        .child(UPDATE_ACTIVITY_CHANGED_MESSAGE),
+                )
+            });
+            return;
+        }
+        (None, Some(offer)) if offer.requires_confirmation() => {
+            confirm_update_now(health.clone(), id.into(), offer, window, cx);
+            return;
+        }
+        (None, Some(offer)) => offer,
+        (None, None) => return,
+    };
+    if let Some(entity) = entity {
+        let _ = entity
+            .read(cx)
+            .commands
+            .try_send(connection::Command::ConfirmUpdateNow(id.into(), approved));
+    }
+}
+
+fn confirm_update_now(
+    health: WeakEntity<AgentHealth>,
+    id: String,
+    offer: row::UpdateOffer,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let health = health.clone();
+        let id = id.clone();
+        dialog
+            .entrance(DialogEntrance::None)
+            .title("Update the GitTerm agent?")
+            .w(px(420.))
+            .centered()
+            .close_button(false)
+            .child(div().text_size(px(13.)).child(offer.question()))
+            .footer(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("cancel-update-now")
+                            .debug_selector(|| "cancel-update-now".into())
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("confirm-update-now")
+                            .debug_selector(|| "confirm-update-now".into())
+                            .danger()
+                            .label("Update now")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                request_update_now(&health, &id, Some(offer), window, cx);
+                            }),
+                    ),
+            )
+    });
 }
 
 #[cfg(test)]
@@ -348,6 +497,10 @@ impl HealthFixture {
             let (commands, _) = mpsc::channel(1);
             AgentHealth {
                 row: Row::connecting(),
+                availability: watch::channel(ActionAvailability::new(
+                    Row::connecting().action_reason(),
+                ))
+                .0,
                 mode,
                 commands,
                 worker: runtime.spawn(async {}),
@@ -363,6 +516,7 @@ impl HealthFixture {
 
     fn change(&self, row: Row, cx: &mut App) {
         self.0.update(cx, |health, cx| {
+            ActionAvailability::publish(&health.availability, row.action_reason());
             health.row = row;
             cx.notify();
         });
@@ -370,27 +524,26 @@ impl HealthFixture {
 
     pub(crate) fn ready(&self, version: String, terminals: u64, cx: &mut App) {
         use gitterm_core::remote::protocol::v6 as pb;
-        self.change(
-            row::Environment {
-                root: Default::default(),
-                installation: None,
-                app: None,
-                build: None,
-            }
-            .health(
-                Mode::Live,
-                &pb::AgentHealth {
-                    state: pb::LifecycleState::Ready.into(),
-                    agent_version: version,
-                    activity: Some(pb::AgentActivity {
-                        terminals,
-                        ..Default::default()
-                    }),
+        let mut ready = row::Environment {
+            root: Default::default(),
+            installation: None,
+            app: None,
+            build: None,
+        }
+        .health(
+            Mode::Live,
+            &pb::AgentHealth {
+                state: pb::LifecycleState::Ready.into(),
+                agent_version: version,
+                activity: Some(pb::AgentActivity {
+                    terminals,
                     ..Default::default()
-                },
-            ),
-            cx,
+                }),
+                ..Default::default()
+            },
         );
+        ready.content_actions = row::ContentActions::Available(1);
+        self.change(ready, cx);
     }
 
     pub(crate) fn stopped(&self, cx: &mut App) {

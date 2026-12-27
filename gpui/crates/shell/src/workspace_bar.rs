@@ -1774,6 +1774,7 @@ impl crate::Shell {
                 .detach();
             }
             Outcome::OpenRemoteWorkspace(session_name) => {
+                let keys = store.repo_keys();
                 self.owner
                     .update(cx, |owner, _| owner.begin_workspace_save());
                 let home = dirs::home_dir().unwrap_or_else(|| ".".into());
@@ -1785,14 +1786,20 @@ impl crate::Shell {
                                 gitterm_core::workspace_config::WorkspaceTarget::of(&workspace)
                                     .index(file)
                             },
-                            |file, index| {
+                            move |file, index| {
                                 let mut saved =
                                     crate::workspace_config::LiveWorkspaceSaved::from_document(
                                         file, index,
                                     );
                                 // Catalog reads normalize legacy repo records in memory.
                                 let mut projected = file.clone();
-                                projected.normalize_repos();
+                                projected.normalize_repos_with(|dir, location| {
+                                    crate::workspace_config::catalog_repo_key(
+                                        dir,
+                                        location,
+                                        keys.as_deref(),
+                                    )
+                                });
                                 saved.repos = projected.repos;
                                 saved
                             },

@@ -7,6 +7,7 @@ use super::{
     },
     overlay::*,
 };
+use crate::local_agent::lifecycle::{self, ActionAvailability};
 use gitterm_core::{page_navigation::PageNavigationContext, page_store::PageStore};
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, IntoElement as _, ParentElement as _,
@@ -136,12 +137,13 @@ pub(crate) enum BrowserContent {
     Original(Target),
 }
 
-pub(crate) type LocalFetch = Result<(OwnerAgent, Target), String>;
+type LocalFetch = Result<Target, String>;
 
 struct Entry {
     source: Source,
     dark: Option<bool>,
     read_generation: u64,
+    checked_connection: Option<u64>,
     read: Option<Task<()>>,
     stale: Option<String>,
     viewer: RetainedViewer<WindowHost>,
@@ -161,7 +163,7 @@ pub(crate) struct ContentRequest {
 pub struct ContentWindow {
     entries: HashMap<String, Entry>,
     next_read: u64,
-    disconnect: Option<Task<()>>,
+    source_watch: Option<Task<()>>,
     pub(super) visits: super::session::ViewerVisits,
     pub selected: Option<String>,
     covered: [bool; 3],
@@ -230,7 +232,7 @@ impl ContentWindow {
         Self {
             entries: HashMap::new(),
             next_read: 0,
-            disconnect: None,
+            source_watch: None,
             visits: Default::default(),
             selected: None,
             covered: [false; 3],
@@ -271,11 +273,6 @@ impl ContentWindow {
             pane,
             source: path.clone(),
         };
-        let signature = self
-            .entries
-            .get(&id)
-            .filter(|entry| entry.dark == Some(dark) && entry.viewer.origin() == Some(&origin))
-            .and_then(|entry| entry.viewer.document()?.signature);
         let source = match &remote {
             Some(connection) => Source::Remote {
                 connection: connection.clone(),
@@ -307,6 +304,7 @@ impl ContentWindow {
                 source: source.clone(),
                 dark: None,
                 read_generation: 0,
+                checked_connection: None,
                 read: None,
                 stale: None,
                 viewer,
@@ -317,15 +315,68 @@ impl ContentWindow {
             cx.notify();
             return;
         }
+        entry.source = source;
+        self.read(&id, origin, dark, cx);
+        if self.selected.as_deref() == Some(&id) {
+            self.source_watch = None;
+            self.watch_selected(&id, cx);
+        }
+        self.apply_covers(window, cx);
+    }
+
+    fn read(&mut self, id: &str, origin: Origin, dark: bool, cx: &mut Context<Self>) {
+        let signature = self
+            .entries
+            .get(id)
+            .filter(|entry| entry.dark == Some(dark) && entry.viewer.origin() == Some(&origin))
+            .and_then(|entry| entry.viewer.document()?.signature);
+        let availability = self.availability(id, cx);
+        let entry = self.entries.get_mut(id).expect("file viewer");
+        if let Some(reason) = availability
+            .as_ref()
+            .and_then(|state| state.reason.as_deref())
+        {
+            entry.read = None;
+            entry.read_generation = 0;
+            entry.checked_connection = None;
+            if entry.viewer.retained_document().is_some() {
+                entry.stale = Some(reason.into());
+            } else {
+                let ticket = entry.viewer.begin_content(origin);
+                entry.viewer.complete_content(&ticket, Err(reason.into()));
+            }
+            cx.notify();
+            return;
+        }
+        let (remote, local, root, relative) = match &entry.source {
+            Source::Local {
+                root,
+                relative,
+                fetch,
+            } => (None, fetch.clone(), root.clone(), relative.clone()),
+            Source::Remote {
+                connection,
+                root,
+                relative,
+            } => (
+                Some(connection.clone()),
+                None,
+                root.clone(),
+                relative.clone(),
+            ),
+            _ => return,
+        };
+        let path = root.join(&relative);
         self.next_read += 1;
         let generation = self.next_read;
         entry.read_generation = generation;
-        entry.source = source;
+        entry.checked_connection = availability.map(|state| state.generation);
         let look = super::TextLook::current(cx);
         let runtime = cx
-            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .try_global::<lifecycle::HealthHub>()
             .map(|health| health.owner_transport().0);
-
+        let owner = local.as_ref().map(|_| OwnerAgent::for_app(cx));
+        let id = id.to_owned();
         entry.read = Some(cx.spawn(async move |this, cx| {
             let result = async {
                 let signature = signature.and_then(super::request_signature);
@@ -359,8 +410,8 @@ impl ContentWindow {
                     match remote {
                         Some(source) => client::read_remote(&source, &input, signature).await,
                         None => {
-                            let (owner, target) =
-                                local.ok_or("This file has no workspace grant.")??;
+                            let target = local.ok_or("This file has no workspace grant.")??;
+                            let owner = owner.ok_or("The GitTerm agent is unavailable.")??;
                             target
                                 .read(&owner.connect().await?, &input, signature)
                                 .await
@@ -393,14 +444,12 @@ impl ContentWindow {
                         entry.stale = None;
                         let ticket = entry.viewer.begin_content(origin);
                         entry.viewer.complete_content(&ticket, Ok(document));
-                        this.watch_selected(&id, cx);
                         cx.notify();
                     }
                     Ok(None) => {
                         if entry.stale.take().is_some() {
                             cx.notify();
                         }
-                        this.watch_selected(&id, cx);
                     }
                     Err(error) if entry.viewer.document().is_some() => {
                         if entry.stale.as_ref() != Some(&error) {
@@ -416,7 +465,6 @@ impl ContentWindow {
                 }
             });
         }));
-        self.apply_covers(window, cx);
     }
     /// A dedicated read-only document prepared off-thread, with the same cover,
     /// geometry and stale-completion handling as ordinary Viewer content.
@@ -452,6 +500,7 @@ impl ContentWindow {
                 Entry {
                     dark: None,
                     read_generation: 0,
+                    checked_connection: None,
                     read: None,
                     stale: None,
                     source: Source::Prepared,
@@ -487,14 +536,10 @@ impl ContentWindow {
                         }
                     }
                     result => {
-                        let online = result.is_ok();
                         entry.stale = None;
                         let ticket = entry.viewer.begin_content(origin);
                         if entry.viewer.complete_content(&ticket, result) {
                             cx.notify();
-                        }
-                        if online {
-                            this.watch_selected(&key, cx);
                         }
                     }
                 }
@@ -527,6 +572,7 @@ impl ContentWindow {
             Some(Entry {
                 dark: None,
                 read_generation: 0,
+                checked_connection: None,
                 read: None,
                 stale: None,
                 source: Source::Page { store: current, .. },
@@ -560,6 +606,7 @@ impl ContentWindow {
                 Entry {
                     dark: None,
                     read_generation: 0,
+                    checked_connection: None,
                     read: None,
                     stale: None,
                     source: Source::Page {
@@ -722,7 +769,7 @@ impl ContentWindow {
                         local: true,
                     });
                 }
-                let (_, target) = fetch.clone().ok_or("This file has no workspace grant.")??;
+                let target = fetch.clone().ok_or("This file has no workspace grant.")??;
                 Ok(BrowserContent::Original(target))
             }
             Source::Remote {
@@ -811,7 +858,7 @@ impl ContentWindow {
         }
         if self.selected.as_deref() == Some(id) {
             self.selected = None;
-            self.disconnect = None;
+            self.source_watch = None;
         }
     }
     pub fn set_focus_target(&mut self, scope: FocusHandle, pane: FocusHandle) {
@@ -829,43 +876,111 @@ impl ContentWindow {
         {
             if previous.viewer.retained_document().is_some() && previous.read.take().is_some() {
                 previous.read_generation = 0;
+                previous.checked_connection = None;
             }
             previous.viewer.select(false, None);
         }
-        self.disconnect = None;
+        self.source_watch = None;
         self.selected = id;
         if let Some(id) = self.selected.clone() {
             self.watch_selected(&id, cx);
         }
     }
 
-    fn watch_selected(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.disconnect.is_some()
-            || self.selected.as_deref() != Some(id)
-            || !self.entries.get(id).is_some_and(|entry| {
-                matches!(entry.source, Source::Local { .. } | Source::Prepared)
-                    && entry.viewer.document().is_some()
-                    && entry.stale.is_none()
-            })
-        {
-            return;
+    fn availability(&self, id: &str, cx: &App) -> Option<ActionAvailability> {
+        match &self.entries.get(id)?.source {
+            Source::Remote { connection, .. } => Some(connection.content.as_ref()?.availability()),
+            Source::Local { .. } | Source::Prepared => lifecycle::action_availability(cx),
+            Source::Page { .. } => None,
         }
-        let Some(down) = client::owner_down(cx) else {
+    }
+
+    pub(crate) fn action_reason(&self, id: &str, cx: &App) -> Option<std::sync::Arc<str>> {
+        self.availability(id, cx).and_then(|state| state.reason)
+    }
+
+    fn watch_selected(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.entries.get(id) else {
             return;
         };
+        let (health, mut states) = match &entry.source {
+            Source::Local { .. } | Source::Prepared => {
+                let Some((health, states)) = lifecycle::action_watch(cx) else {
+                    return;
+                };
+                (Some(health), states)
+            }
+            Source::Remote { connection, .. } => {
+                let Some(content) = &connection.content else {
+                    return;
+                };
+                (None, content.watch_availability())
+            }
+            Source::Page { .. } => return,
+        };
+        let initial = states.borrow_and_update().clone();
+        self.connection_changed(id, initial, cx);
         let id = id.to_owned();
-        self.disconnect = Some(cx.spawn(async move |this, cx| {
-            let error = down.await;
-            _ = this.update(cx, |this, cx| {
-                this.disconnect = None;
-                if let Some(entry) = this.entries.get_mut(&id)
-                    && entry.stale.as_deref() != Some(error)
+        self.source_watch = Some(cx.spawn(async move |this, cx| {
+            let _health = health;
+            while states.changed().await.is_ok() {
+                let state = states.borrow_and_update().clone();
+                if this
+                    .update(cx, |this, cx| {
+                        if this.selected.as_deref() == Some(&id) {
+                            this.connection_changed(&id, state, cx);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
                 {
-                    entry.stale = Some(error.into());
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn connection_changed(&mut self, id: &str, state: ActionAvailability, cx: &mut Context<Self>) {
+        let Some(entry) = self.entries.get_mut(id) else {
+            return;
+        };
+        if let Some(reason) = state.reason {
+            if entry.viewer.retained_document().is_some() {
+                if entry.read.take().is_some() {
+                    entry.read_generation = 0;
+                }
+                entry.checked_connection = None;
+                if entry.stale.as_deref() != Some(&reason) {
+                    entry.stale = Some(reason.to_string());
                     cx.notify();
                 }
-            });
-        }));
+            }
+            return;
+        }
+        if entry.checked_connection == Some(state.generation) {
+            return;
+        }
+        entry.checked_connection = Some(state.generation);
+        if entry.read.is_some() {
+            return;
+        }
+        let (root, relative) = match &entry.source {
+            Source::Local { root, relative, .. } | Source::Remote { root, relative, .. } => {
+                (root, relative)
+            }
+            _ => return,
+        };
+        let Some(mut origin) = entry.viewer.origin().cloned() else {
+            return;
+        };
+        // Revalidation changes the read-only surface, never the external editor's buffer.
+        origin.source = root.join(relative);
+        self.read(
+            id,
+            origin,
+            gpui_component::Theme::global(cx).mode.is_dark(),
+            cx,
+        );
     }
 
     /// A menu, dialog, picker or drag is over native content.
@@ -992,6 +1107,108 @@ impl ContentWindow {
 mod tests {
     use super::*;
     use gpui::{AppContext as _, IntoElement, Render, TestAppContext};
+
+    #[::core::prelude::v1::test]
+    #[ignore = "exports light and dark Viewer frames using offscreen Metal"]
+    fn render_retained_viewer_offscreen() {
+        use crate::{
+            Shell, WorkspaceOwner, data, owner::FileOpen, preview, theme, workspace_config,
+        };
+        use gpui::{HeadlessAppContext, px, size};
+        use std::sync::Arc;
+
+        let output = PathBuf::from(std::env::var_os("GITTERM_STAGE8_VIEWER_RENDER_DIR").unwrap());
+        std::fs::create_dir_all(&output).unwrap();
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        let source = root.path().join("source");
+        let work = root.path().join("work");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(
+            work.join("notes.txt"),
+            "Notes kept from the previous connection.",
+        )
+        .unwrap();
+        std::fs::write(source.join("workspaces.json"), serde_json::json!({
+            "active_workspace": 0,
+            "workspaces": [{"workspace_uid": "viewer-fixture", "name": "Workspace", "abbrev": "W", "color": "blue", "dir": work, "tabs": []}]
+        }).to_string()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (theme_name, dark) in [("light", false), ("dark", true)] {
+            let mut cx = HeadlessAppContext::with_platform(
+                Arc::new(gpui_apple::AppleTextSystem::new()),
+                Arc::new(()),
+                || {
+                    Ok(Some(Box::new(
+                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new()?,
+                    )))
+                },
+            );
+            cx.update(gpui_component::init);
+            cx.update(|cx| theme::apply(dark, None, cx));
+            let mut store = preview::tests::guarded_store(&root.path().join(theme_name));
+            let model = workspace_config::load_iced_workspaces_from(&mut store, &source);
+            let layout = store.guard.as_ref().unwrap().preview().layout();
+            let window = cx
+                .open_window(size(px(1100.), px(540.)), |window, cx| {
+                    let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
+                    cx.new(|cx| {
+                        let mut shell = Shell::with_owner(
+                            Rc::new(data::LocalData(owner.clone())),
+                            owner,
+                            &layout,
+                            true,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                        let workspace = shell.active_workspace(cx).unwrap();
+                        shell.open_file_viewer(
+                            &FileOpen {
+                                workspace,
+                                path: work.join("notes.txt"),
+                                changed: None,
+                                from_files: true,
+                            },
+                            window,
+                            cx,
+                        );
+                        let health = lifecycle::HealthFixture::install(&runtime, cx);
+                        health.stopped(cx);
+                        shell.content.update(cx, |viewer, cx| {
+                            let id = viewer.selected.clone().unwrap();
+                            let entry = viewer.entries.get_mut(&id).unwrap();
+                            entry.read = None;
+                            entry.read_generation = 0;
+                            let origin = entry.viewer.origin().unwrap().clone();
+                            let ticket = entry.viewer.begin_content(origin);
+                            assert!(entry.viewer.complete_content(
+                                &ticket,
+                                Document::local_file(&work, Path::new("notes.txt"), dark),
+                            ));
+                            for (ticket, result) in entry.viewer.host_mut().navigation() {
+                                entry.viewer.complete_navigation(&ticket, result);
+                            }
+                            viewer.watch_selected(&id, cx);
+                            assert!(viewer.failure(&id).is_some());
+                            assert!(viewer.document(&id).is_some());
+                        });
+                        shell
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            cx.capture_screenshot(window.into())
+                .unwrap()
+                .save(output.join(format!("{theme_name}-viewer-offline.png")))
+                .unwrap();
+        }
+    }
     #[::core::prelude::v1::test]
     fn retained_extensions_keep_feature_gate() {
         for path in ["a.md", "a.html", "a.htm", "A.MD", "A.HTML"] {
@@ -1040,6 +1257,7 @@ mod tests {
                     Entry {
                         dark: None,
                         read_generation: 0,
+                        checked_connection: None,
                         read: None,
                         stale: None,
                         source: Source::Local {

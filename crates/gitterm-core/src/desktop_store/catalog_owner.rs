@@ -309,6 +309,7 @@ pub(super) fn owner_edit(
         }
     }
     Ok(Some(Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+        opened_folder: None,
         work_park_claim: None,
         claims_new_chats: None,
         workspaces: rows,
@@ -550,6 +551,7 @@ fn a_receipt_uses_a_queued_watch_delta_before_requesting_a_snapshot() {
         device_views: None,
         catalog_updates: None,
         published_workspaces: None,
+        repo_keys: None,
     };
     send.send(Ok(CatalogWatchEvent {
         event: Some(catalog_watch_event::Event::DeltaJson(

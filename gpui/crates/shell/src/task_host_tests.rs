@@ -311,6 +311,89 @@ fn preview_runs_beside_desktop_lifetime_lock(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn preview_starts_supervised_tasks_at_launch(cx: &mut TestAppContext) {
+    use crate::{
+        chat::agent_fixture::{AgentFixture, STAGE4_FIXTURE_KEYCHAIN_LIBRARY, fixture_binary},
+        local_agent::lifecycle::HealthHub,
+    };
+
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    cx.background_executor.allow_parking();
+    let fixture = Fixture::new();
+    let root = fixture.roots.root().parent().unwrap();
+    let home = root.join("agent-home");
+    let presentation = root.join("agent-presentation");
+    std::fs::create_dir(&home).unwrap();
+    let workspaces: gitterm_core::workspace_config::WorkspacesFile = Default::default();
+    std::fs::write(
+        fixture.iced.join("workspaces.json"),
+        serde_json::to_vec(&workspaces).unwrap(),
+    )
+    .unwrap();
+    crate::stage4_trace_tests::build_library(
+        root,
+        &root.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+    let agent = AgentFixture::start_for_stage4_audit(&home, &fixture.iced, root, &presentation);
+    let app = root.join("Fixture.app");
+    let macos = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::copy("/usr/bin/true", macos.join("fixture-app")).unwrap();
+    std::fs::copy(fixture_binary(), macos.join("gitterm-v6-agent")).unwrap();
+    let info = plist::Dictionary::from_iter([
+        ("CFBundleIdentifier", "com.cree8.gitterm.gpui"),
+        ("CFBundleExecutable", "fixture-app"),
+        ("CFBundlePackageType", "APPL"),
+    ]);
+    plist::to_file_xml(app.join("Contents/Info.plist"), &info).unwrap();
+    let sign = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(sign.status.success(), "{sign:?}");
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let lifetime = crate::lifetime::Lifetime::acquire(&fixture.roots).unwrap();
+    let (config, _) = fixture.config();
+    let hub = HealthHub::fixture(runtime.handle().clone(), agent.state_dir.clone())
+        .with_preview_package(app);
+    let activity = hub.preview_launcher().subscribe();
+    let owner = cx
+        .update(|cx| {
+            cx.set_global(hub);
+            cx.set_global(lifetime.barrier.clone());
+            TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx)
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.run_until_parked();
+        if activity.borrow().message() == "Preview agent running under the GitTerm agent" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            cx.read(|cx| owner.read(cx).notice.clone())
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    owner.update(cx, |owner, _| owner.shutdown());
+    lifetime.finish().unwrap();
+    assert_eq!(activity.borrow().message(), "Preview agent stopped");
+}
+
+#[gpui::test]
 fn second_process_host_on_same_root_refused(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     cx.background_executor.allow_parking();

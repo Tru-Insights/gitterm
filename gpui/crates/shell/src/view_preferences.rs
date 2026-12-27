@@ -198,7 +198,9 @@ impl Shell {
     }
 
     pub(super) fn open_terminal_logs(&self, cx: &mut Context<Self>) {
-        if !self.bottom.read(cx).input.mirroring {
+        if !self.bottom.read(cx).input.mirroring
+            || crate::local_agent::lifecycle::action_reason(cx).is_some()
+        {
             return;
         }
         let agent = match crate::content::client::OwnerAgent::for_app(cx) {

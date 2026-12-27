@@ -1360,6 +1360,21 @@ impl crate::Shell {
         }
         let path_for_job = path.clone();
         let store = desktop.0.clone();
+        let keys = store.repo_keys();
+        let folder_query = (selected_before.is_none() && store.uses_agent_catalog()).then(|| {
+            let paths = std::iter::once(path.clone())
+                .chain(saved.tabs.iter().flat_map(|tab| {
+                    std::iter::once(PathBuf::from(&tab.dir))
+                        .chain(tab.repo_dir.iter().map(PathBuf::from))
+                }))
+                .collect();
+            (crate::content::client::FolderQuery::for_app(cx), paths)
+        });
+        #[cfg(test)]
+        let folder_query = folder_query.filter(|_| {
+            cx.try_global::<crate::local_agent::lifecycle::HealthHub>()
+                .is_some()
+        });
         let mounted = if local {
             self.live_mounted_tab_updates(workspace, cx)
         } else {
@@ -1367,6 +1382,10 @@ impl crate::Shell {
         };
         let target_for_job = target.clone();
         let work = cx.background_executor().spawn(async move {
+            let facts = match folder_query {
+                Some((query, paths)) => query?.read(paths, None).await?,
+                None => Default::default(),
+            };
             store
                 .try_edit_workspaces(move |file| {
                     let index = target_for_job.index(file)?;
@@ -1374,11 +1393,32 @@ impl crate::Shell {
                         &file.workspaces[index].tabs,
                         mounted,
                     )?;
-                    file.edit_desktop_sessions(
+                    file.edit_desktop_sessions_with_repo_keys(
                         &target_for_job,
+                        None,
                         gitterm_core::workspace_config::DesktopSessionEdit::RefreshTabs(mounted),
+                        |dir, location| {
+                            crate::workspace_config::catalog_repo_key(
+                                dir,
+                                location,
+                                keys.as_deref(),
+                            )
+                        },
                     )?;
-                    file.open_worktree_tab(&target_for_job, &path_for_job)?;
+                    let canonical = |path: &std::path::Path| {
+                        facts
+                            .get(path)
+                            .and_then(|row| row.canonical_path.as_deref())
+                            .map(PathBuf::from)
+                            .or_else(|| keys.as_ref()?.canonical_path(path.to_str()?))
+                    };
+                    let checkout = canonical(&path_for_job).unwrap_or_else(|| path_for_job.clone());
+                    file.open_worktree_tab_matching(&target_for_job, &path_for_job, |dir| {
+                        let dir = std::path::Path::new(dir);
+                        dir == path_for_job
+                            || dir == checkout
+                            || canonical(dir).as_ref() == Some(&checkout)
+                    })?;
                     Ok(())
                 })
                 .wait_ordered()
@@ -2254,12 +2294,14 @@ mod action_tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+        let linked_alias = root.path().join("linked-alias");
+        std::os::unix::fs::symlink(&linked, &linked_alias).unwrap();
         let source = root.path().join("iced");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{
             "name":"Placeholder", "abbrev":"P", "color":"blue", "dir":main, "repos":[main], "tabs":[
                 {"dir":main, "session_uid":"main-shell"},
-                {"dir":linked, "repo_dir":linked, "session_uid":"linked-shell"}
+                {"dir":linked_alias, "repo_dir":linked_alias, "session_uid":"linked-shell"}
             ]
         }]}).to_string()).unwrap();
         (root, main, linked)
@@ -2272,12 +2314,41 @@ mod action_tests {
         let _test_app = crate::test_app::Cleanup::new(cx);
         cx.background_executor.allow_parking();
         cx.update(gpui_component::init);
-        let (root, _, linked) = saved_worktree_fixture();
+        let (root, main, linked) = saved_worktree_fixture();
         let source = root.path().join("iced");
-        let (_agent, desktop) =
-            crate::chat::agent_fixture::AgentFixture::desktop(root.path(), &source);
+        use crate::chat::agent_fixture::{AgentFixture, STAGE4_FIXTURE_KEYCHAIN_LIBRARY};
+        let home = root.path().join("home");
+        let presentation = root.path().join("presentation");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&presentation).unwrap();
+        crate::stage4_trace_tests::build_library(
+            root.path(),
+            &root.path().join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+            "stage4_agent_isolation.c",
+            &[
+                "-Wno-deprecated-declarations",
+                "-framework",
+                "CoreFoundation",
+                "-framework",
+                "Security",
+            ],
+        );
+        let agent =
+            AgentFixture::start_for_stage4_audit(&home, &source, root.path(), &presentation);
+        let desktop = agent.connect_desktop(&source, &root.path().join("desktop-presentation"));
         let file = desktop.committed_workspaces().wait().unwrap();
-        cx.update(|cx| cx.set_global(crate::workspace_config::LiveWorkspaces(desktop)));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::local_agent::lifecycle::HealthHub::fixture(
+                runtime.handle().clone(),
+                agent.state_dir.clone(),
+            ));
+            cx.set_global(crate::workspace_config::LiveWorkspaces(desktop.clone()));
+        });
         let mut store = crate::preview::tests::guarded_store(&root.path().join("preview"));
         let catalog = crate::workspace_config::IcedCatalog::from_document(&source, file);
         let model = crate::WorkspaceStatus::from_iced(&catalog);
@@ -2295,6 +2366,39 @@ mod action_tests {
             )
             .unwrap()
         });
+        let _repo = crate::repo_client::attach_fixture_scope(cx, &main, &[&linked]);
+        let view = shell.read_with(cx, |shell, cx| {
+            shell
+                .active(cx)
+                .panes
+                .values()
+                .find_map(|pane| pane.read(cx).git.clone())
+                .unwrap()
+        });
+        view.update(cx, |view, cx| {
+            view.set_visible(true, cx);
+            view.show_worktrees_for_test(cx);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !view.read_with(cx, |view, _| view.has_worktree(&linked)) {
+            cx.run_until_parked();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worktree feed did not arrive"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let query = cx
+            .read(crate::content::client::FolderQuery::for_app)
+            .unwrap();
+        let alias = root.path().join("linked-alias");
+        let facts = runtime
+            .block_on(query.read(vec![linked.clone(), alias.clone()], None))
+            .unwrap();
+        assert_eq!(
+            facts[&alias].canonical_path.as_deref(),
+            Some(linked.to_str().unwrap())
+        );
         let imported = cx.read(|cx| shell.read(cx).active(cx).sessions[1].id);
         cx.read(|cx| {
             let shell = shell.read(cx);
@@ -2324,7 +2428,16 @@ mod action_tests {
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "saved tab did not focus"
+                    "saved tab did not focus: {:?}, {:?}",
+                    cx.read(|cx| shell.read(cx).owner.read(cx).error.clone()),
+                    desktop.committed_workspaces().wait().map(|file| (
+                        file.workspaces[0].active_tab,
+                        file.workspaces[0]
+                            .tabs
+                            .iter()
+                            .map(|tab| tab.dir.clone())
+                            .collect::<Vec<_>>(),
+                    )),
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -2339,6 +2452,12 @@ mod action_tests {
                 crate::pane::PaneContent::IcedSession(_)
             ));
         });
+        assert_eq!(
+            desktop.committed_workspaces().wait().unwrap().workspaces[0]
+                .tabs
+                .len(),
+            2
+        );
     }
 
     #[gpui::test]

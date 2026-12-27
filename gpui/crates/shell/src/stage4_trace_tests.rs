@@ -293,6 +293,7 @@ fn stage7_collection_input(roots: &Roots, path: &Path) -> bool {
 
 fn run_audit(scenario: &str) -> Trace {
     let cold = scenario.starts_with("cold-live");
+    let no_agent = stage8::without_agent(scenario);
     let stage7 = scenario.starts_with("stage7-down");
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();
@@ -476,7 +477,12 @@ exec /usr/bin/git "$@"
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.env_clear();
     if let Some(binary) = agent_binary {
-        command.env("GITTERM_V6_FIXTURE_AGENT", binary);
+        if no_agent {
+            // An explicit Tasks open must be able to take the bundle fallback.
+            command.env("GITTERM_V6_PREVIEW_TEST_AGENT", binary);
+        } else {
+            command.env("GITTERM_V6_FIXTURE_AGENT", binary);
+        }
     }
     if stage7 {
         command.env("GITTERM_STAGE7_AUDIT_CHECKOUT", &roots.checkout);
@@ -534,6 +540,9 @@ exec /usr/bin/git "$@"
     );
     if scenario == stage8::SCENARIO {
         stage8::assert_observed(&roots, root, &stderr);
+    }
+    if no_agent {
+        stage8::assert_cold_start(&roots, &stderr, scenario);
     }
     trace
 }
@@ -802,8 +811,14 @@ fn stage4_trace_child() {
                 | "hosts-rebind"
         ) || scenario.starts_with("repo-")
             || scenario.starts_with("stage7-down")
+            || stage8::without_agent(&scenario)
     );
     let roots = Roots::from_child();
+    if stage8::without_agent(&scenario) {
+        stage8::exercise_without_agent(&roots, &scenario);
+        phase("finished");
+        return;
+    }
     if scenario.starts_with("cold-live") {
         cold_live(&roots, scenario.ends_with("restore-effects"));
         phase("finished");
@@ -1978,8 +1993,17 @@ fn cold_live(roots: &Roots, negative: bool) {
             let windows = cx.windows();
             windows.len() == 1
                 && windows[0]
-                    .downcast::<live_catalog_startup::MovingWorkspaces>()
-                    .is_some()
+                    .downcast::<gpui_component::Root>()
+                    .is_some_and(|window| {
+                        window
+                            .update(cx, |root, _, _| {
+                                root.view()
+                                    .clone()
+                                    .downcast::<live_catalog_startup::MovingWorkspaces>()
+                                    .is_ok()
+                            })
+                            .unwrap_or(false)
+                    })
         })
     });
     if negative {

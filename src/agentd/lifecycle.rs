@@ -134,11 +134,24 @@ impl Activity {
 
     #[cfg(target_os = "macos")]
     pub(super) fn close_for_update(&self, force: bool) -> bool {
+        self.close_admission(force, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn close_for_confirmed_update(&self, expected: &AgentActivity) -> bool {
+        self.close_admission(false, Some(expected))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn close_admission(&self, force: bool, expected: Option<&AgentActivity>) -> bool {
         let sessions = self.sessions.borrow();
+        let allow = expected.map_or(force || *sessions == AgentActivity::default(), |counts| {
+            gitterm_core::remote::lifecycle::activity_within_confirmation(&sessions, counts)
+        });
         self.task_work.send_if_modified(|state| {
-            if state.draining
-                || !(force || (state.count == 0 && *sessions == AgentActivity::default()))
-            {
+            // An admitted launch can acquire a PTY after the counters were
+            // sampled. Wait for it to publish or finish before closing the gate.
+            if state.draining || !allow || (!force && state.count != 0) {
                 return false;
             }
             state.draining = true;
@@ -300,7 +313,12 @@ impl Lifecycle for HealthService {
                 _ => return Err(Status::invalid_argument("update policy is required")),
             };
             let receipt = updater
-                .request(&request.request_id, policy, request.retry_failed_package)
+                .request(
+                    &request.request_id,
+                    policy,
+                    request.retry_failed_package,
+                    request.expected_activity,
+                )
                 .await
                 .map_err(|error| {
                     use gitterm_core::remote::lifecycle::{update_refusal, PACKAGE_FAILED_BEFORE};
@@ -426,13 +444,16 @@ fn update_receipt(
 fn watch_updates(
     mut health: AgentHealth,
     mut activity: watch::Receiver<AgentActivity>,
-    mut updates: watch::Receiver<Option<super::update::receipt::Receipt>>,
+    mut updates: watch::Receiver<Option<super::update::driver::DriverUpdate>>,
     mut remote_access: watch::Receiver<Option<RemoteAccessStatus>>,
 ) -> HealthStream {
     project_update(
         &mut health,
         *activity.borrow_and_update(),
-        updates.borrow_and_update().as_ref(),
+        updates
+            .borrow_and_update()
+            .as_ref()
+            .map(|update| &update.receipt),
     );
     health.remote_access = remote_access.borrow_and_update().clone();
     let state = (
@@ -457,7 +478,10 @@ fn watch_updates(
                     project_update(
                         &mut latest,
                         *activity.borrow_and_update(),
-                        updates.borrow_and_update().as_ref(),
+                        updates
+                            .borrow_and_update()
+                            .as_ref()
+                            .map(|update| &update.receipt),
                     );
                     latest.remote_access = remote_access.borrow_and_update().clone();
                     if latest != last {

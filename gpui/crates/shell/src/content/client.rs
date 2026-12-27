@@ -22,7 +22,7 @@ use tonic::{Code, Status};
 
 use crate::{
     WorkspaceId,
-    local_agent::lifecycle::{HealthHub, OwnerTransport},
+    local_agent::lifecycle::{ActionAvailability, HealthHub, OwnerTransport},
     remote_client::source::RemoteSource,
 };
 
@@ -151,6 +151,7 @@ impl FixtureFolders {
                     ignores_case: Some(false),
                     entries_known: listed,
                     entries,
+                    guidelines: None,
                 };
                 (path, fact)
             })
@@ -214,10 +215,34 @@ impl FolderQuery {
             owner
                 .connect()
                 .await?
-                .folder_facts(paths, list_entries)
+                .folder_facts(paths, list_entries, None)
                 .await
         })
         .await
+    }
+
+    pub(crate) async fn repo_guidelines(
+        self,
+        path: PathBuf,
+    ) -> Result<Option<pb::FolderGuidelines>, String> {
+        match self {
+            Self::Owner { owner, runtime } => {
+                run(&runtime, async move {
+                    let rows = owner
+                        .connect()
+                        .await?
+                        .folder_facts(vec![path.clone()], None, Some(path.clone()))
+                        .await?;
+                    Ok(rows
+                        .into_iter()
+                        .find(|(dir, _)| *dir == path)
+                        .and_then(|(_, row)| row.guidelines))
+                })
+                .await
+            }
+            #[cfg(test)]
+            Self::Fixture(_) => Ok(None),
+        }
     }
 }
 
@@ -285,6 +310,7 @@ impl Agent {
         &self,
         paths: Vec<PathBuf>,
         list_entries: Option<PathBuf>,
+        guidelines_path: Option<PathBuf>,
     ) -> Result<HashMap<PathBuf, pb::FolderFact>, String> {
         if !self.has(content::FOLDER_FACTS_CAPABILITY) {
             return Err(content::UPDATE_AGENT.into());
@@ -297,6 +323,8 @@ impl Agent {
             .filter(|path| seen.insert(path.clone()))
             .collect();
         let list_entries = list_entries.and_then(|path| path.into_os_string().into_string().ok());
+        let guidelines_path =
+            guidelines_path.and_then(|path| path.into_os_string().into_string().ok());
         let mut client = ContentClient::new(self.backend.clone(), true)
             .await
             .map_err(message)?;
@@ -306,6 +334,10 @@ impl Agent {
                 .folder_facts(pb::FolderFactsRequest {
                     paths: batch.to_owned(),
                     list_entries: list_entries
+                        .as_ref()
+                        .filter(|path| batch.contains(path))
+                        .cloned(),
+                    guidelines_path: guidelines_path
                         .as_ref()
                         .filter(|path| batch.contains(path))
                         .cloned(),
@@ -511,17 +543,39 @@ type WorkspaceResolution = Arc<OnceCell<pb::CatalogHostWorkspace>>;
 /// Host health supplies capabilities. Catalog publications bound the lifetime of
 /// checkout resolutions. Requests already in flight hold their own cell.
 pub(crate) struct RemoteContent {
-    capabilities: Arc<[String]>,
+    capabilities: Mutex<Arc<[String]>>,
     catalog: Mutex<Option<HashMap<String, WorkspaceResolution>>>,
-    disconnected: std::sync::atomic::AtomicBool,
+    availability: tokio::sync::watch::Sender<ActionAvailability>,
 }
+
+pub(crate) const REMOTE_AGENT_DOWN: &str = "The file’s owning agent is unavailable.";
 
 impl RemoteContent {
     pub(crate) fn new(capabilities: &[String]) -> Self {
         Self {
-            capabilities: capabilities.into(),
+            capabilities: Mutex::new(capabilities.into()),
             catalog: Mutex::new(None),
-            disconnected: false.into(),
+            availability: tokio::sync::watch::channel(ActionAvailability::new(None)).0,
+        }
+    }
+
+    pub(crate) fn watch_availability(&self) -> tokio::sync::watch::Receiver<ActionAvailability> {
+        self.availability.subscribe()
+    }
+
+    pub(crate) fn availability(&self) -> ActionAvailability {
+        self.availability.borrow().clone()
+    }
+
+    pub(crate) fn connect(&self, capabilities: &[String]) {
+        let mut current = self.capabilities.lock().unwrap();
+        if current.as_ref() != capabilities {
+            *current = capabilities.into();
+            self.catalog_changed(false);
+            self.availability
+                .send_replace(ActionAvailability::new(None));
+        } else {
+            ActionAvailability::publish(&self.availability, None);
         }
     }
 
@@ -530,8 +584,7 @@ impl RemoteContent {
     }
 
     pub(crate) fn disconnect(&self) {
-        self.disconnected
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        ActionAvailability::publish(&self.availability, Some(REMOTE_AGENT_DOWN));
         self.catalog_changed(false);
     }
 
@@ -547,14 +600,14 @@ pub(crate) async fn remote_agent(source: &RemoteSource) -> Result<Agent, String>
     let backend = source.client.backend(&source.spec.remote)?;
     // An open file keeps its source across a reconnect, so a stale connection
     // asks the agent again.
-    if let Some(connection) = source.content.as_ref().filter(|connection| {
-        !connection
-            .disconnected
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }) {
+    if let Some(connection) = source
+        .content
+        .as_ref()
+        .filter(|connection| connection.availability.borrow().reason.is_none())
+    {
         return Ok(Agent {
             backend,
-            capabilities: connection.capabilities.clone(),
+            capabilities: connection.capabilities.lock().unwrap().clone(),
         });
     }
     Agent::from_backend(backend).await
@@ -902,6 +955,9 @@ pub(crate) fn prepare_image_connection(
 ) -> Result<gitterm_gpui_chat::ImageConnection, String> {
     static IMAGE_UPLOAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+    if let Some(reason) = crate::local_agent::lifecycle::action_reason(cx) {
+        return Err(reason.to_string());
+    }
     let owner = OwnerAgent::for_app(cx)?;
     let runtime = cx
         .try_global::<HealthHub>()

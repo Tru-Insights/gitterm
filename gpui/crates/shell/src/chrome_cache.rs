@@ -211,7 +211,7 @@ pub(super) struct RepoSnapshot {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ResolvedRepo {
-    pub key: gitterm_core::workspace_config::RepoKey,
+    pub key: Option<gitterm_core::workspace_config::RepoKey>,
     pub name: String,
     pub command: Option<String>,
 }
@@ -248,24 +248,19 @@ impl RepoSnapshot {
     pub(super) fn catalog_key(catalog: &workspace_config::IcedCatalog) -> RepoCatalogKey {
         RepoCatalogKey(catalog.saved_key())
     }
+    #[cfg(test)]
     pub(super) fn resolve(catalog: &workspace_config::IcedCatalog) -> Self {
         Self::project(catalog, |dir| {
-            #[cfg(test)]
             crate::typing_redraw_tests::REPO_KEY_RESOLVES
                 .set(crate::typing_redraw_tests::REPO_KEY_RESOLVES.get() + 1);
-            #[cfg(test)]
-            let path = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
-            #[cfg(not(test))]
-            let path = PathBuf::from(dir);
-            Some(path)
+            Some(std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir)))
         })
-        .expect("local repo resolver supplies fallback keys")
     }
 
     pub(super) fn project(
         catalog: &workspace_config::IcedCatalog,
         local: impl FnMut(&str) -> Option<PathBuf>,
-    ) -> Option<Self> {
+    ) -> Self {
         Self::project_rows(catalog, local, None)
     }
 
@@ -276,9 +271,7 @@ impl RepoSnapshot {
         changed: &ChangedRepoPaths,
         active: Option<WorkspaceId>,
     ) -> bool {
-        let Some(next) = Self::project_rows(catalog, local, Some(changed)) else {
-            return false;
-        };
+        let next = Self::project_rows(catalog, local, Some(changed));
         let redraw = active.is_some_and(|id| {
             next.workspaces
                 .get(&id)
@@ -288,6 +281,9 @@ impl RepoSnapshot {
             self.env.remove(key);
         }
         self.env.extend(next.env);
+        for id in next.workspaces.keys() {
+            self.homes.remove(id);
+        }
         self.workspaces.extend(next.workspaces);
         self.homes.extend(next.homes);
         redraw
@@ -297,7 +293,7 @@ impl RepoSnapshot {
         catalog: &workspace_config::IcedCatalog,
         mut local: impl FnMut(&str) -> Option<PathBuf>,
         changed: Option<&ChangedRepoPaths>,
-    ) -> Option<Self> {
+    ) -> Self {
         use gitterm_core::{remote::config::WorkspaceLocationConfig, workspace_config::RepoKey};
         let mut keys = HashMap::new();
         let mut resolve = |dir: &str, location: Option<&WorkspaceLocationConfig>| {
@@ -308,22 +304,16 @@ impl RepoSnapshot {
                 _ => None,
             };
             keys.entry((machine, dir.to_owned()))
-                .or_insert_with(|| match location {
-                    Some(WorkspaceLocationConfig::RemoteAgent { remote_id, .. }) => {
-                        Some(RepoKey::RemoteAgent {
-                            remote_id: remote_id.clone(),
-                            root: dir.to_owned(),
-                        })
-                    }
-                    _ => local(dir).map(RepoKey::Local),
-                })
+                .or_insert_with(|| RepoKey::from_catalog(dir, location, &mut local))
                 .clone()
         };
         let mut result = Self::default();
         let mut repos = HashMap::new();
         // Preserve catalog's first match when aliases have the same key.
         for repo in catalog.repos.iter() {
-            let key = resolve(&repo.dir, repo.location.as_ref())?;
+            let Some(key) = resolve(&repo.dir, repo.location.as_ref()) else {
+                continue;
+            };
             repos.entry(key.clone()).or_insert(repo);
             if changed.is_none_or(|changes| changes.settings.contains(&key)) {
                 result.env.entry(key).or_insert_with(|| repo.env.clone());
@@ -353,18 +343,30 @@ impl RepoSnapshot {
                     continue;
                 }
             }
-            let home = resolve(saved.home_dir(), saved.location.as_ref())?;
-            result.homes.insert(workspace, home.clone());
+            let home = resolve(saved.home_dir(), saved.location.as_ref());
+            if let Some(key) = &home {
+                result.homes.insert(workspace, key.clone());
+                if !repos.contains_key(key) {
+                    result
+                        .env
+                        .entry(key.clone())
+                        .or_insert_with(|| saved.env.clone());
+                }
+            }
             let rows = paths
                 .map(|dir| {
-                    let key = resolve(dir, saved.location.as_ref())?;
-                    let command = repos
-                        .get(&key)
-                        .map(|r| r.run_command.clone())
-                        .unwrap_or_else(|| {
-                            (key == home).then(|| saved.run_command.clone()).flatten()
-                        });
-                    Some(ResolvedRepo {
+                    let key = resolve(dir, saved.location.as_ref());
+                    let command = key.as_ref().and_then(|key| {
+                        repos
+                            .get(key)
+                            .map(|r| r.run_command.clone())
+                            .unwrap_or_else(|| {
+                                (Some(key) == home.as_ref())
+                                    .then(|| saved.run_command.clone())
+                                    .flatten()
+                            })
+                    });
+                    ResolvedRepo {
                         key,
                         name: Path::new(dir)
                             .file_name()
@@ -372,12 +374,12 @@ impl RepoSnapshot {
                             .to_string_lossy()
                             .into_owned(),
                         command,
-                    })
+                    }
                 })
-                .collect::<Option<_>>()?;
+                .collect();
             result.workspaces.insert(workspace, rows);
         }
-        Some(result)
+        result
     }
 }
 
@@ -388,6 +390,63 @@ mod repo_tests {
         run::{self, BottomTerminalFact, RunTabAction, RunTabFact},
         workspace_config::{RepoKey, WorkspacesFile},
     };
+
+    #[test]
+    fn unpublished_repo_keys_keep_rows_in_catalog_order() {
+        let file: WorkspacesFile = serde_json::from_value(serde_json::json!({
+            "active_workspace":0,
+            "repos":[{"dir":"/fixture/main","run_command":"make run"}],
+            "workspaces":[{
+                "name":"Fixture","abbrev":"F","dir":"/fixture/alias","color":"blue",
+                "repos":["/fixture/alias","/fixture/missing","/fixture/main"],"tabs":[]
+            }]
+        }))
+        .unwrap();
+        let catalog = workspace_config::IcedCatalog::from_document(Path::new("/fixture"), file);
+        let workspace = catalog.active.unwrap();
+        let main = PathBuf::from("/fixture/main");
+        let mut snapshot = RepoSnapshot::project(&catalog, |dir| {
+            (dir == "/fixture/main").then(|| main.clone())
+        });
+        let rows = &snapshot.workspaces[&workspace];
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["alias", "missing", "main"]
+        );
+        assert_eq!(rows[0].key, None);
+        assert_eq!(rows[1].key, None);
+        assert_eq!(rows[2].command.as_deref(), Some("make run"));
+        let changes = ChangedRepoPaths {
+            aliases: HashSet::from(["/fixture/alias".into(), "/fixture/missing".into()]),
+            ..Default::default()
+        };
+        let resolve = |dir: &str| {
+            Some(if dir == "/fixture/missing" {
+                dir.into()
+            } else {
+                main.clone()
+            })
+        };
+        assert!(snapshot.patch_paths(&catalog, resolve, &changes, Some(workspace)));
+        assert!(!snapshot.patch_paths(&catalog, resolve, &changes, Some(workspace)));
+        let rows = &snapshot.workspaces[&workspace];
+        assert_eq!(rows[0].name, "alias");
+        assert_eq!(rows[0].key, rows[2].key);
+        assert_eq!(rows[0].command.as_deref(), Some("make run"));
+        assert_eq!(rows[1].key, Some(RepoKey::Local("/fixture/missing".into())));
+        let without_alias = |dir: &str| {
+            if dir == "/fixture/alias" {
+                None
+            } else {
+                resolve(dir)
+            }
+        };
+        assert!(snapshot.patch_paths(&catalog, without_alias, &changes, Some(workspace)));
+        let rows = &snapshot.workspaces[&workspace];
+        assert_eq!(rows[0].name, "alias");
+        assert_eq!(rows[0].key, None);
+        assert_eq!(rows[2].command.as_deref(), Some("make run"));
+    }
 
     #[test]
     fn repo_snapshot_matches_legacy_keys_settings_and_run_actions() {
@@ -429,7 +488,7 @@ mod repo_tests {
                         .find(|r| r.key() == key)
                         .or_else(|| (home.key() == key).then_some(&home))
                         .and_then(|r| r.run_command.clone());
-                    Some((key, command))
+                    Some((Some(key), command))
                 })
                 .collect();
             let new: Vec<_> = snapshot
@@ -441,7 +500,10 @@ mod repo_tests {
                 .collect();
             assert_eq!(new, old);
         }
-        let key = &snapshot.workspaces[&WorkspaceId::fixture(1)][0].key;
+        let key = snapshot.workspaces[&WorkspaceId::fixture(1)][0]
+            .key
+            .as_ref()
+            .unwrap();
         assert_eq!(key, &RepoKey::local(&alias));
         assert_eq!(snapshot.env.get(key), catalog.repos.first().map(|r| &r.env));
         let facts = |running| {
@@ -472,12 +534,12 @@ mod repo_tests {
             std::os::unix::fs::symlink(&other, &alias).unwrap();
             assert_eq!(
                 snapshot.workspaces[&WorkspaceId::fixture(1)][0].key,
-                RepoKey::local(&repo)
+                Some(RepoKey::local(&repo))
             );
             let refreshed = RepoSnapshot::resolve(&catalog);
             assert_eq!(
                 refreshed.workspaces[&WorkspaceId::fixture(1)][0].key,
-                RepoKey::local(&other)
+                Some(RepoKey::local(&other))
             );
         }
     }

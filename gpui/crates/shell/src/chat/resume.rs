@@ -1422,7 +1422,9 @@ mod tests {
             file["workspaces"][0]["tabs"] = serde_json::json!([]);
         });
         cx.update(|_, cx| {
-            cx.set_global(crate::content::client::FixtureFolders(temp.path().into()))
+            cx.set_global(crate::content::client::FixtureFolders(
+                temp.path().canonicalize().unwrap(),
+            ))
         });
         shell.update_in(cx, |shell, window, cx| {
             shell.new_claude_chat(None, window, cx)

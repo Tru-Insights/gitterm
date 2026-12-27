@@ -5,7 +5,9 @@ use gitterm_core::{
         catalog::{OwnerCatalogDelta, OwnerWorkspaceEdit},
         config::WorkspaceLocationConfig,
     },
-    workspace_config::WorkspaceConfig,
+    workspace_config::{
+        detect_run_command, RepoEdit, WorkspaceConfig, WorkspaceTarget, WorkspacesFile,
+    },
 };
 use serde_json::Value;
 
@@ -19,11 +21,82 @@ type Changes = (
     bool,
 );
 
+pub(super) fn edit_repo(
+    catalog: &mut Catalog,
+    uid: &str,
+    edit: RepoEdit,
+) -> Result<(BTreeSet<usize>, Option<OwnerCatalogDelta>)> {
+    let mut document = catalog.snapshot.document.clone();
+    document.entry("active_workspace").or_insert(0.into());
+    let mut file: WorkspacesFile<String> = serde_json::from_value(Value::Object(document))
+        .map_err(|error| CatalogError::Invalid(format!("read repo settings: {error}")))?;
+    let index = super::unique_index(catalog.rows()?, "workspace_uid", uid)?;
+    let workspace = &file.workspaces[index];
+    if !workspace.active {
+        return Err(CatalogError::Target);
+    }
+    let target = WorkspaceTarget::of(workspace);
+    let edit = match edit {
+        RepoEdit::Add { dir, .. } => {
+            if !dir.is_absolute() {
+                return Err(CatalogError::Target);
+            }
+            let dir = std::fs::canonicalize(&dir)
+                .ok()
+                .filter(|path| path.is_dir())
+                .ok_or_else(|| {
+                    CatalogError::Invalid(format!(
+                        "repo directory is unavailable: {}",
+                        dir.display()
+                    ))
+                })?;
+            RepoEdit::Add {
+                detected_command: detect_run_command(&dir),
+                dir,
+            }
+        }
+        RepoEdit::Rename(_) => return Err(CatalogError::Target),
+        edit => edit,
+    };
+    let before = file.workspaces.clone();
+    file.edit_repo(&target, edit)
+        .map_err(CatalogError::Invalid)?;
+    let mut changed = BTreeSet::new();
+    for (index, (before, after)) in before.iter().zip(&file.workspaces).enumerate() {
+        if before != after {
+            let row = serde_json::to_value(after).map_err(|error| {
+                CatalogError::Invalid(format!("encode workspace repo edit: {error}"))
+            })?;
+            catalog.rows()?[index] = row;
+            changed.insert(index);
+        }
+    }
+    let repos = update_owner_field(&mut catalog.snapshot.document, "repos", Some(&file.repos))?;
+    let owner = repos.map(|repos| OwnerCatalogDelta {
+        repos: Some(repos),
+        collapsed_repo_groups: None,
+    });
+    Ok((changed, owner))
+}
+
 pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<Changes> {
     let mut changed = BTreeSet::new();
     let mut targeted = HashSet::new();
     let order;
     let mut visibility_changed = false;
+    let existing_repos: Vec<gitterm_core::workspace_config::RepoConfig> =
+        if edit.opened_folder.is_some() {
+            catalog
+                .snapshot
+                .document
+                .get("repos")
+                .map(|rows| serde_json::from_value(rows.clone()))
+                .transpose()
+                .map_err(|error| CatalogError::Invalid(format!("read catalog repos: {error}")))?
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     {
         let rows = catalog.rows()?;
         let requested_tabs: HashSet<_> = edit
@@ -49,6 +122,15 @@ pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<
             .map(|(id, uid)| (id.to_owned(), uid.to_owned()))
             .collect();
         let mut moved = HashSet::new();
+        let opened_folder = edit
+            .opened_folder
+            .as_ref()
+            .and_then(|uid| edit.workspaces.iter().find(|row| &row.workspace_uid == uid))
+            .filter(|row| {
+                !rows
+                    .iter()
+                    .any(|old| old["workspace_uid"] == row.workspace_uid)
+            });
         let mut positions = HashMap::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
             let uid = row["workspace_uid"].as_str().ok_or(CatalogError::Target)?;
@@ -72,6 +154,27 @@ pub(super) fn apply(catalog: &mut Catalog, edit: &OwnerWorkspaceEdit) -> Result<
                 .transpose()?;
             let mut row = update.row.clone();
             validate_row(&mut row, position.map(|index| &rows[index]))?;
+            if opened_folder.is_some_and(|opened| opened.workspace_uid == uid) {
+                let workspace: WorkspaceConfig<String> =
+                    serde_json::from_value(row.clone()).map_err(|_| CatalogError::Target)?;
+                let path = std::path::Path::new(workspace.home_dir());
+                let key = gitterm_core::workspace_config::RepoKey::local(path);
+                let stored = existing_repos.iter().find(|repo| repo.key() == key);
+                let command = stored
+                    .map_or_else(|| detect_run_command(path), |repo| repo.run_command.clone());
+                row["run_command"] = serde_json::to_value(command).map_err(|error| {
+                    CatalogError::Invalid(format!("encode run command: {error}"))
+                })?;
+                if let Some(repo) = stored {
+                    row["env"] = serde_json::to_value(gitterm_core::workspace_config::layered_env(
+                        &repo.env,
+                        &workspace.env_overrides,
+                    ))
+                    .map_err(|error| {
+                        CatalogError::Invalid(format!("encode repo environment: {error}"))
+                    })?;
+                }
+            }
             let moved_here: Vec<_> = row["tabs"]
                 .as_array()
                 .into_iter()

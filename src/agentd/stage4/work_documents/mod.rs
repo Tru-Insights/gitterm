@@ -46,7 +46,8 @@ impl Hub {
             return Ok(feed);
         }
         let feed = Arc::new(
-            Feed::open(None, RepoGit).map_err(|error| format!("Start Work documents: {error}"))?,
+            Feed::open(None, RepoGit(tokio::runtime::Handle::current()))
+                .map_err(|error| format!("Start Work documents: {error}"))?,
         );
         let refresh = Arc::new(Notify::new());
         let driver = tokio::spawn(drive(
@@ -99,10 +100,12 @@ impl Drop for Lease {
     }
 }
 
-struct RepoGit;
+/// The feed runs on its own thread, and bounded Git reads need a runtime.
+struct RepoGit(tokio::runtime::Handle);
 
 impl GitDiscovery for RepoGit {
     fn list_worktrees(&mut self, repo: &Path) -> Result<Vec<WorktreeInfo>, String> {
+        let _runtime = self.0.enter();
         crate::agentd::repo_feed::document_worktrees(repo)
     }
 

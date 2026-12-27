@@ -18,7 +18,7 @@ fn input() -> Input {
     ]
     .into_iter()
     .map(|(name, command, run_state)| Repo {
-        key: key(name),
+        key: Some(key(name)),
         name: name.into(),
         command: Some(command.into()),
         run_state,
@@ -164,10 +164,10 @@ fn optional_controls_and_selected_run_url_only() {
     input.repos[0].command = None;
     input.mirroring = true;
     input.repos.push(Repo {
-        key: RepoKey::RemoteAgent {
+        key: Some(RepoKey::RemoteAgent {
             remote_id: "remote".into(),
             root: "/repo".into(),
-        },
+        }),
         name: "remote".into(),
         command: Some("must not run".into()),
         run_state: RunState::Run,
@@ -544,6 +544,15 @@ fn host_escape_routes_quick_picker_before_plans_and_search(cx: &mut TestAppConte
 fn open_terminal_logs_control_requires_mirroring(cx: &mut TestAppContext) {
     let _cleanup = crate::test_app::Cleanup::new(cx);
     let (view, cx, outcomes) = fixture(cx, input());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let health = cx.update(|_, cx| {
+        let health = crate::local_agent::lifecycle::HealthFixture::install(&runtime, cx);
+        health.stopped(cx);
+        health
+    });
     click("bottom-control-16", cx);
     assert!(outcomes.borrow().is_empty());
     view.update(cx, |panel, cx| {
@@ -551,6 +560,9 @@ fn open_terminal_logs_control_requires_mirroring(cx: &mut TestAppContext) {
         input.mirroring = true;
         panel.set_input(input, cx);
     });
+    click("bottom-control-16", cx);
+    assert!(outcomes.borrow().is_empty());
+    cx.update(|_, cx| health.ready("fixture".into(), 0, cx));
     click("bottom-control-16", cx);
     assert_eq!(*outcomes.borrow(), [Outcome::OpenTerminalLogs]);
 }

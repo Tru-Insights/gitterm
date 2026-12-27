@@ -13,7 +13,8 @@ use super::{
     },
     guard,
     package::{
-        agent_version, capture, package_hash, resolve_package, verify_package, verify_store_support,
+        agent_version, capture, package_hash, resolve_package, signing_requirement,
+        stage_verified_package, verify_bundle, verify_installed_signature, verify_store_support,
     },
     paths::{Paths, GENERATION_ENV},
     receipt::{
@@ -124,7 +125,7 @@ pub async fn stage(
     let (from, use_retained_backup) = if kind == UpdateKind::Update {
         (AGENT_VERSION.to_owned(), false)
     } else {
-        let installed = agent_version(&paths.binary).await;
+        let installed = installed_version(paths).await;
         let plist_readable = installed_plist_readable(paths).await?;
         let use_retained = installed.is_err() || !plist_readable;
         if use_retained {
@@ -132,6 +133,7 @@ pub async fn stage(
             blocking(move || verified_backup(&previous))
                 .await
                 .context("repair requires a verified previous agent pair")?;
+            verify_installed_signature(&paths.prev_binary()).await?;
             verify_store_support(&paths.prev_binary(), &paths.root).await?;
         }
         let from = match installed {
@@ -204,8 +206,22 @@ async fn installed_plist_readable(paths: &Paths) -> Result<bool> {
     blocking(move || Ok(plist::Value::from_file(plist).is_ok())).await
 }
 
+async fn installed_version(paths: &Paths) -> Result<String> {
+    verify_installed_signature(&paths.binary).await?;
+    agent_version(&paths.binary).await
+}
+
+pub async fn installed_pair_usable(paths: &Paths) -> Result<bool> {
+    Ok(installed_plist_readable(paths).await? && installed_version(paths).await.is_ok())
+}
+
 pub async fn needs_first_install(paths: &Paths, lock: &UpdateLock) -> Result<bool> {
-    if installed_plist_readable(paths).await? && agent_version(&paths.binary).await.is_ok() {
+    let installed = lock.read()?;
+    if installed
+        .as_ref()
+        .is_some_and(|receipt| !receipt.state.can_cancel() && !receipt.finalized)
+        || installed_pair_usable(paths).await?
+    {
         return Ok(false);
     }
     let paths = paths.clone();
@@ -223,15 +239,37 @@ pub async fn needs_first_install(paths: &Paths, lock: &UpdateLock) -> Result<boo
     .await
 }
 
+pub(super) async fn update_signing_requirement(
+    paths: &Paths,
+    use_retained_backup: bool,
+) -> Result<Option<String>> {
+    match verify_installed_signature(&paths.binary).await {
+        Ok(()) => signing_requirement(&paths.binary).await,
+        Err(_) if use_retained_backup => {
+            let backup = paths.clone();
+            blocking(move || verified_backup(&backup))
+                .await
+                .context("repair requires a verified previous agent pair")?;
+            let previous = paths.prev_binary();
+            verify_installed_signature(&previous).await?;
+            signing_requirement(&previous).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn prepare_package(
     paths: &Paths,
     package: std::path::PathBuf,
     hash: String,
     receipt: &mut Receipt,
 ) -> Result<()> {
-    let staged = verify_package(
+    verify_bundle(package.clone()).await?;
+    let requirement = update_signing_requirement(paths, receipt.use_retained_backup).await?;
+    let staged = stage_verified_package(
         package,
         hash,
+        requirement,
         paths.next_binary(),
         &paths.root,
         &paths.token(),
@@ -331,12 +369,6 @@ pub(super) fn arm(
     {
         bail!("staged executable changed");
     }
-    let source = if receipt.kind == UpdateKind::Transition {
-        (staged, receipt.sha256.clone())
-    } else {
-        open_running_image()?;
-        (std::env::current_exe()?, running_sha256()?)
-    };
     let (old_binary_path, old_plist_path, installed, old_plist) = if receipt.use_retained_backup {
         let retained = verified_backup(paths)?;
         (
@@ -352,6 +384,20 @@ pub(super) fn arm(
             hash_file(&paths.binary)?,
             hash_file(&paths.plist)?,
         )
+    };
+    // A committed activation is resumed by the guard. Only an uncommitted
+    // receipt can get here, while the installed signing reference is still in place.
+    supervisor.verify_update_signature(paths, &staged, receipt.use_retained_backup)?;
+    if hash_file(&staged)? != receipt.sha256
+        || file_identity(&open_regular(&staged)?)? != receipt.staged_identity
+    {
+        bail!("staged executable changed during signing verification");
+    }
+    let source = if receipt.kind == UpdateKind::Transition {
+        (staged.clone(), receipt.sha256.clone())
+    } else {
+        open_running_image()?;
+        (std::env::current_exe()?, running_sha256()?)
     };
     copy_checked(
         &old_binary_path,
@@ -503,7 +549,13 @@ pub fn apply_staged_update(receipt: Receipt) -> Result<()> {
 
 fn apply_staged_at(paths: Paths, receipt: Receipt) -> Result<()> {
     let supervisor = Launchd::current();
-    if receipt.kind != UpdateKind::Transition || receipt.state != UpdateState::Staged {
+    if receipt.kind != UpdateKind::Transition {
+        bail!("apply-update requires an installer transition");
+    }
+    if !receipt.state.can_cancel() {
+        return wait_for_finish(&paths, &receipt, &supervisor);
+    }
+    if receipt.state != UpdateState::Staged {
         bail!("apply-update requires a staged installer transition");
     }
     let armed = match arm(&paths, &receipt, &supervisor) {
@@ -533,6 +585,10 @@ fn apply_staged_at(paths: Paths, receipt: Receipt) -> Result<()> {
 
 pub async fn rollback(before_done: bool) -> Result<()> {
     let paths = blocking(Paths::live).await?;
+    rollback_at(paths, before_done).await
+}
+
+pub(super) async fn rollback_at(paths: Paths, before_done: bool) -> Result<()> {
     let supervisor = Launchd::current();
     let initial = blocking({
         let root = paths.root.clone();
@@ -869,6 +925,7 @@ pub(super) fn wait_for_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const STAGE_FIXTURE_ROOT: &str = "GITTERM_SLICE4_STAGE_FIXTURE_ROOT";
 
@@ -929,6 +986,13 @@ esac
             ),
         )
         .unwrap();
+        fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
+        let installed_source = paths.home.join("installed.c");
+        fs::write(
+            &installed_source,
+            "#include <stdio.h>\nint main(void) { puts(\"5.0.0\"); return 0; }\n",
+        )
+        .unwrap();
         for (program, args) in [
             (
                 "/usr/bin/clang",
@@ -944,13 +1008,28 @@ esac
                     bundle.as_os_str(),
                 ],
             ),
+            (
+                "/usr/bin/clang",
+                vec![
+                    installed_source.as_os_str(),
+                    OsStr::new("-o"),
+                    paths.binary.as_os_str(),
+                ],
+            ),
+            (
+                "/usr/bin/codesign",
+                vec![
+                    OsStr::new("--force"),
+                    OsStr::new("--sign"),
+                    OsStr::new("-"),
+                    paths.binary.as_os_str(),
+                ],
+            ),
         ] {
             capture(Path::new(program), &args).await.unwrap();
         }
         fs::create_dir_all(&paths.root).unwrap();
-        fs::create_dir_all(paths.binary.parent().unwrap()).unwrap();
         fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
-        fs::write(&paths.binary, b"serving agent").unwrap();
         fs::write(&paths.plist, b"serving plist").unwrap();
         fs::write(paths.token(), b"fixture-token").unwrap();
         fs::set_permissions(paths.token(), fs::Permissions::from_mode(0o600)).unwrap();
@@ -964,8 +1043,6 @@ esac
 
     #[tokio::test]
     async fn plain_update_resumes_a_staged_retry_of_a_failed_package() {
-        use std::{fs, os::unix::fs::PermissionsExt as _};
-
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::under(
             home.path().canonicalize().unwrap(),
@@ -973,8 +1050,6 @@ esac
         );
         let package = signed_stage_fixture(&paths).await;
         let hash = package_hash(&package).unwrap();
-        fs::write(&paths.binary, b"#!/bin/sh\nprintf '5.0.0\\n'\n").unwrap();
-        fs::set_permissions(&paths.binary, fs::Permissions::from_mode(0o700)).unwrap();
         plist::to_file_xml(&paths.plist, &plist::Dictionary::new()).unwrap();
 
         let mut failure = super::super::receipt::tests::sample();
@@ -1022,6 +1097,8 @@ esac
         );
         let package = signed_stage_fixture(&paths).await;
         let hash = package_hash(&package).unwrap();
+        let installed = hash_file(&paths.binary).unwrap();
+        assert_ne!(hash, installed);
         for (destination, point) in [
             (paths.next_binary(), Point::PartialCopy),
             (paths.next_plist(), Point::BeforeSync),
@@ -1084,7 +1161,7 @@ esac
             let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
             lock.reset_for_first_install().unwrap();
         }
-        assert_eq!(fs::read(&paths.binary).unwrap(), b"serving agent");
+        assert_eq!(hash_file(&paths.binary).unwrap(), installed);
         assert_eq!(fs::read(&paths.plist).unwrap(), b"serving plist");
     }
 
@@ -1145,6 +1222,96 @@ esac
         assert!(!needs_first_install(&paths, &lock).await.unwrap());
         std::fs::remove_file(paths.prev_plist()).unwrap();
         assert!(needs_first_install(&paths, &lock).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn damaged_install_uses_only_a_verified_retained_signing_reference() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path().to_owned(), "org.example.repair-signature");
+        let package = signed_stage_fixture(&paths).await;
+        plist::to_file_xml(&paths.plist, &plist::Dictionary::new()).unwrap();
+
+        let retain = || {
+            RetainedBackup {
+                sha256: hash_file(&paths.prev_binary()).unwrap(),
+                plist_sha256: hash_file(&paths.prev_plist()).unwrap(),
+            }
+            .write(&UpdateLock::try_acquire(&paths.root).unwrap().unwrap())
+            .unwrap();
+        };
+        fs::copy(
+            super::super::package::package_binary(&package),
+            paths.prev_binary(),
+        )
+        .unwrap();
+        fs::copy(&paths.plist, paths.prev_plist()).unwrap();
+        retain();
+        fs::remove_file(&paths.binary).unwrap();
+        fs::write(&paths.binary, b"damaged installed image").unwrap();
+
+        let repair = stage(
+            &paths,
+            &package,
+            None,
+            UpdateKind::Transition,
+            UpdatePolicy::Now,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(repair.use_retained_backup);
+        assert_eq!(repair.state, UpdateState::Staged);
+        assert_eq!(hash_file(&paths.next_binary()).unwrap(), repair.sha256);
+
+        fs::remove_file(paths.prev_binary()).unwrap();
+        fs::copy("/usr/bin/true", paths.prev_binary()).unwrap();
+        assert!(update_signing_requirement(&paths, true).await.is_err());
+        retain();
+        let requirement = update_signing_requirement(&paths, true)
+            .await
+            .unwrap()
+            .unwrap();
+        super::super::package::verify_signature(Path::new("/usr/bin/true"), Some(&requirement))
+            .await
+            .unwrap();
+        let error = prepare_package(&paths, package, repair.sha256.clone(), &mut repair.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("same publisher"), "{error:#}");
+
+        // A receipt staged by an older installer still gets checked before
+        // making rollback copies or loading the guard.
+        let error = blocking(move || Ok(arm(&paths, &repair, &Launchd::current()).err().unwrap()))
+            .await
+            .unwrap();
+        assert!(error.to_string().contains("same publisher"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_committed_transition_resumes_without_the_staged_image() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path().to_owned(), "org.example.resume-activation");
+        fs::create_dir_all(&paths.root).unwrap();
+        let mut starting = super::super::receipt::tests::sample();
+        starting.kind = UpdateKind::Transition;
+        starting.state = UpdateState::Starting;
+        starting.finalized = false;
+        let lock = UpdateLock::try_acquire(&paths.root).unwrap().unwrap();
+        lock.write(&starting).unwrap();
+        let resume = blocking({
+            let paths = paths.clone();
+            let receipt = starting.clone();
+            move || apply_staged_at(paths, receipt)
+        });
+        let finish = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            starting.transition(UpdateState::Done).unwrap();
+            starting.finalized = true;
+            lock.write(&starting).unwrap();
+        };
+        let (result, ()) = tokio::join!(resume, finish);
+        result.unwrap();
     }
 
     #[tokio::test]

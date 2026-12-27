@@ -84,11 +84,14 @@ async fn staged_copy_is_verified() {
         let bundle = fixture_bundle(root, "com.cree8.gitterm.gpui");
         let binary = package::package_binary(&bundle);
         sign_bundle(&bundle).await;
+        let installed = root.join("gitterm-v6-agent");
+        fs::copy(&binary, &installed).unwrap();
         let hash = package::package_hash(&bundle).unwrap();
         let next = root.join("gitterm-v6-agent.next");
         let staged = package::verify_package(
             bundle.clone(),
             hash.clone(),
+            &installed,
             next.clone(),
             root,
             &token,
@@ -103,6 +106,7 @@ async fn staged_copy_is_verified() {
         let error = package::verify_package(
             bundle,
             hash.clone(),
+            &installed,
             next.clone(),
             root,
             &token,
@@ -137,10 +141,12 @@ async fn package_trust() {
         .contains("writable only by its owner"));
     fs::set_permissions(&bundle, fs::Permissions::from_mode(0o755)).unwrap();
 
+    let installed = root.join("gitterm-v6-agent");
     let verify = |current: &'static str| {
         package::verify_package(
             bundle.clone(),
             package::package_hash(&bundle).unwrap(),
+            &installed,
             root.join("agent.next"),
             root,
             &token,
@@ -154,6 +160,7 @@ async fn package_trust() {
         .contains("identifier"));
     write_bundle_metadata(&bundle, "com.cree8.gitterm.gpui");
     sign_bundle(&bundle).await;
+    fs::copy(package::package_binary(&bundle), &installed).unwrap();
     let newer = "999.0.0";
     let error = verify(newer).await.unwrap_err();
     assert!(error.to_string().contains("older than"), "{error:#}");
@@ -179,6 +186,7 @@ async fn update_fixture(root: &Path) -> (Paths, std::path::PathBuf) {
         plist: root.join("org.example.agent.plist"),
         label: "org.example.agent".into(),
     };
+    fs::copy(package::package_binary(&bundle), &paths.binary).unwrap();
     fs::create_dir(&paths.root).unwrap();
     token_file(&paths.root);
     fs::write(

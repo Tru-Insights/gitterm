@@ -4,6 +4,9 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use gitterm_core::remote::lifecycle::{
+    activity_within_confirmation, UPDATE_ACTIVITY_CHANGED, UPDATE_ACTIVITY_CHANGED_MESSAGE,
+};
 use tokio::sync::{mpsc, watch, Mutex};
 
 use super::{
@@ -20,8 +23,25 @@ pub(in crate::agentd) const CAPABILITY: &str = "agent_update_v1";
 
 pub(in crate::agentd) struct UpdateDriver {
     paths: Paths,
-    changes: watch::Sender<Option<Receipt>>,
+    changes: watch::Sender<Option<DriverUpdate>>,
     operations: Mutex<()>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(in crate::agentd) struct DriverUpdate {
+    pub(in crate::agentd) receipt: Receipt,
+    // Persist this request as WhenIdle. After an agent restart the approval
+    // is gone, so the receipt can only proceed once there is no open work.
+    expected_activity: Option<AgentActivity>,
+}
+
+impl From<Receipt> for DriverUpdate {
+    fn from(receipt: Receipt) -> Self {
+        Self {
+            receipt,
+            expected_activity: None,
+        }
+    }
 }
 
 impl UpdateDriver {
@@ -47,14 +67,14 @@ impl UpdateDriver {
             }
             Ok(Some(Arc::new(Self {
                 paths,
-                changes: watch::channel(receipt).0,
+                changes: watch::channel(receipt.map(DriverUpdate::from)).0,
                 operations: Mutex::new(()),
             })))
         })
         .await?
     }
 
-    pub(in crate::agentd) fn subscribe(&self) -> watch::Receiver<Option<Receipt>> {
+    pub(in crate::agentd) fn subscribe(&self) -> watch::Receiver<Option<DriverUpdate>> {
         self.changes.subscribe()
     }
 
@@ -63,11 +83,20 @@ impl UpdateDriver {
         id: &str,
         policy: UpdatePolicy,
         retry_failed_package: bool,
+        expected_activity: Option<AgentActivity>,
     ) -> Result<Receipt> {
         if id.is_empty() || id.len() > 256 {
             bail!("request_id must contain 1 to 256 bytes");
         }
+        if expected_activity.is_some() && policy != UpdatePolicy::Now {
+            bail!("only Update now can include expected activity");
+        }
         let _serial = self.operations.lock().await;
+        let durable_policy = if expected_activity.is_some() {
+            UpdatePolicy::WhenIdle
+        } else {
+            policy
+        };
         let copy = self.paths.clone();
         let package =
             tokio::task::spawn_blocking(move || activation::recorded_package(&copy)).await??;
@@ -76,7 +105,7 @@ impl UpdateDriver {
             &package,
             Some(id),
             UpdateKind::Update,
-            policy,
+            durable_policy,
             retry_failed_package,
             id.starts_with("install:"),
         )
@@ -86,25 +115,47 @@ impl UpdateDriver {
         let latest = tokio::task::spawn_blocking(move || {
             let lock = UpdateLock::acquire(&copy.root, LOCK_TIMEOUT)?;
             let mut latest = lock.read()?.context("no update receipt")?;
-            if latest.state.can_cancel() && latest.request_id == id {
+            let accepted = latest.state.can_cancel() && latest.request_id == id;
+            if accepted {
                 if latest.state == UpdateState::Staged {
                     latest.transition(UpdateState::UpdatePending)?;
                 }
                 if policy == UpdatePolicy::Now {
-                    latest.policy = policy;
+                    latest.policy = durable_policy;
+                    if latest
+                        .last_error
+                        .as_ref()
+                        .is_some_and(|error| error.code == UPDATE_ACTIVITY_CHANGED)
+                    {
+                        latest.last_error = None;
+                    }
                 }
                 lock.write(&latest)?;
             }
-            Ok::<_, anyhow::Error>(latest)
+            Ok::<_, anyhow::Error>((latest, accepted))
         })
         .await?;
-        if let Ok(latest) = latest {
-            self.changes.send_replace(Some(latest));
+        if let Ok((latest, accepted)) = latest {
+            self.changes.send_modify(|current| {
+                let expected_activity = if accepted && policy == UpdatePolicy::Now {
+                    expected_activity
+                } else {
+                    current
+                        .as_ref()
+                        .filter(|update| update.receipt == latest)
+                        .and_then(|update| update.expected_activity)
+                };
+                *current = Some(DriverUpdate {
+                    receipt: latest,
+                    expected_activity,
+                });
+            });
         }
         receipt?;
         self.changes
             .borrow()
-            .clone()
+            .as_ref()
+            .map(|update| update.receipt.clone())
             .context("missing update receipt")
     }
 
@@ -126,7 +177,7 @@ impl UpdateDriver {
             Ok::<_, anyhow::Error>(receipt)
         })
         .await??;
-        self.changes.send_replace(Some(cancelled.clone()));
+        self.changes.send_replace(Some(cancelled.clone().into()));
         Ok(cancelled)
     }
 
@@ -144,9 +195,18 @@ impl UpdateDriver {
             let pending = changes.borrow_and_update().clone();
             let current = *activity.borrow_and_update();
             let work = task_work.borrow_and_update().count;
-            let pending = pending.filter(|r| r.kind == UpdateKind::Update && r.state.can_cancel());
-            if let Some(pending) = pending.as_ref() {
-                if can_drain(pending.policy, &current, work) {
+            let pending = pending.filter(|update| {
+                update.receipt.kind == UpdateKind::Update && update.receipt.state.can_cancel()
+            });
+            if let Some(update) = pending.as_ref() {
+                let pending = &update.receipt;
+                let expected = update.expected_activity;
+                if expected.is_some_and(|shown| !activity_within_confirmation(&current, &shown)) {
+                    self.require_new_confirmation(update).await?;
+                    continue;
+                }
+                if expected.map_or_else(|| can_drain(pending.policy, &current, work), |_| work == 0)
+                {
                     let package_changed = {
                         let package = pending.package.clone();
                         let original = pending.sha256.clone();
@@ -178,7 +238,7 @@ impl UpdateDriver {
                             let root = self.paths.root.clone();
                             let latest =
                                 tokio::task::spawn_blocking(move || Receipt::read(&root)).await??;
-                            self.changes.send_replace(latest);
+                            self.changes.send_replace(latest.map(DriverUpdate::from));
                             continue;
                         }
                         Err(error) => {
@@ -193,7 +253,12 @@ impl UpdateDriver {
                     let gate = gate.clone();
                     let result = tokio::task::spawn_blocking(move || {
                         let mut armed = activation::arm(&paths, &input, &Launchd::current())?;
-                        if !gate.close_for_update(input.policy == UpdatePolicy::Now) {
+                        let closed = if let Some(expected) = expected {
+                            gate.close_for_confirmed_update(&expected)
+                        } else {
+                            gate.close_for_update(input.policy == UpdatePolicy::Now)
+                        };
+                        if !closed {
                             armed.disarm(&paths)?;
                             return Ok(None);
                         }
@@ -209,7 +274,7 @@ impl UpdateDriver {
                     .await?;
                     match result {
                         Ok(Some((armed, receipt))) => {
-                            self.changes.send_replace(Some(receipt));
+                            self.changes.send_replace(Some(receipt.into()));
                             drain
                                 .send(Drain {
                                     paths: self.paths.clone(),
@@ -244,6 +309,36 @@ impl UpdateDriver {
         }
     }
 
+    async fn require_new_confirmation(&self, changed: &DriverUpdate) -> Result<()> {
+        let _serial = self.operations.lock().await;
+        if self.changes.borrow().as_ref() != Some(changed) {
+            return Ok(());
+        }
+        let root = self.paths.root.clone();
+        let expected = changed.receipt.clone();
+        let latest = tokio::task::spawn_blocking(move || {
+            let lock = UpdateLock::acquire(&root, LOCK_TIMEOUT)?;
+            let mut latest = lock.read()?.context("pending receipt disappeared")?;
+            // Arming may have written the rollback hashes before finding
+            // new work. It is still the same pending request.
+            if latest.request_id == expected.request_id
+                && latest.candidate_generation == expected.candidate_generation
+                && latest.state.can_cancel()
+                && latest.policy == UpdatePolicy::WhenIdle
+            {
+                latest.last_error = Some(UpdateFailure {
+                    code: UPDATE_ACTIVITY_CHANGED.into(),
+                    detail: UPDATE_ACTIVITY_CHANGED_MESSAGE.into(),
+                });
+                lock.write(&latest)?;
+            }
+            Ok::<_, anyhow::Error>(latest)
+        })
+        .await??;
+        self.changes.send_replace(Some(latest.into()));
+        Ok(())
+    }
+
     async fn fail_if_pending(&self, pending: &Receipt, code: &str, detail: String) -> Result<()> {
         let paths = self.paths.clone();
         let request_id = pending.request_id.clone();
@@ -259,7 +354,7 @@ impl UpdateDriver {
             Ok::<_, anyhow::Error>(latest)
         })
         .await??;
-        self.changes.send_replace(Some(receipt));
+        self.changes.send_replace(Some(receipt.into()));
         Ok(())
     }
 }
@@ -376,6 +471,99 @@ pub(in crate::agentd) fn can_drain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_update_rechecks_counts_and_waits_for_in_flight_launches() {
+        let activity = Activity::default();
+        let terminal = activity.pty_started(false);
+        let expected = *activity.subscribe().borrow();
+        let launch = activity.admit_task_work().unwrap();
+        assert!(!activity.close_for_confirmed_update(&expected));
+        let worker = activity.pty_started(true);
+        drop(launch);
+        assert!(!activity.close_for_confirmed_update(&expected));
+        assert!(!activity.is_draining());
+        let current = *activity.subscribe().borrow();
+        drop(terminal);
+        assert!(activity.close_for_confirmed_update(&current));
+        assert!(activity.admit_task_work().is_none());
+        drop(worker);
+    }
+
+    #[tokio::test]
+    async fn start_session_is_refused_after_update_admission_closes() {
+        use crate::agentd::{
+            protocol::v6::{git_term_agent_server::GitTermAgent, StartSessionRequest},
+            server::GitTermAgentService,
+        };
+
+        let service = GitTermAgentService::new("fixture".into());
+        let activity = service.health_activity();
+        assert!(activity.close_for_confirmed_update(&AgentActivity::default()));
+        let error = service
+            .start_session(tonic::Request::new(StartSessionRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(error.message(), "Agent updating");
+        assert_eq!(activity.current().terminals, 0);
+    }
+
+    #[tokio::test]
+    async fn changed_activity_clears_approval_and_keeps_the_idle_update() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path().to_owned(), "org.example.update-confirmation");
+        std::fs::create_dir_all(&paths.root).unwrap();
+        let mut receipt = super::super::receipt::tests::sample();
+        receipt.kind = UpdateKind::Update;
+        receipt.policy = UpdatePolicy::WhenIdle;
+        receipt.state = UpdateState::UpdatePending;
+        let mut after_arm = receipt.clone();
+        after_arm.prev_sha256 = Some("verified installed image".into());
+        UpdateLock::try_acquire(&paths.root)
+            .unwrap()
+            .unwrap()
+            .write(&after_arm)
+            .unwrap();
+        let driver = Arc::new(UpdateDriver {
+            changes: watch::channel(Some(DriverUpdate {
+                receipt,
+                expected_activity: Some(AgentActivity::default()),
+            }))
+            .0,
+            paths,
+            operations: Mutex::new(()),
+        });
+        let activity = Activity::default();
+        let terminal = activity.pty_started(false);
+        let (send, mut drain) = mpsc::channel(1);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut updates = driver.subscribe();
+        let task = tokio::spawn(driver.clone().drive(activity.clone(), send, stop.clone()));
+        let update = tokio::time::timeout(
+            Duration::from_secs(5),
+            updates.wait_for(|update| {
+                update
+                    .as_ref()
+                    .is_some_and(|update| update.expected_activity.is_none())
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone()
+        .unwrap();
+        assert_eq!(update.receipt.state, UpdateState::UpdatePending);
+        assert_eq!(
+            update.receipt.last_error.unwrap().code,
+            UPDATE_ACTIVITY_CHANGED
+        );
+        assert!(drain.try_recv().is_err());
+        assert!(!activity.is_draining());
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        drop(terminal);
+    }
 
     #[tokio::test]
     async fn drained_agent_honors_shutdown_before_guard_finishes() {

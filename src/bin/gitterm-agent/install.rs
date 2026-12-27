@@ -56,7 +56,7 @@ pub(super) fn run(
 
 fn install_with_package(
     home: &Path,
-    source: &Path,
+    binary: Vec<u8>,
     uid: u32,
     launchctl: &dyn Launchctl,
     package: Option<&Path>,
@@ -70,7 +70,6 @@ fn install_with_package(
     let plist_path = home
         .join("Library/LaunchAgents")
         .join(format!("{AGENT_SERVICE_LABEL}.plist"));
-    let binary = fs::read(source)?;
     write_install_settings(home, package)?;
     fs::create_dir_all(executable.parent().ok_or("missing binary parent")?)?;
     fs::create_dir_all(plist_path.parent().ok_or("missing plist parent")?)?;
@@ -210,10 +209,17 @@ pub(super) fn prepare_install_root(home: &Path) -> Result<()> {
 pub(super) fn install_first(
     paths: &gitterm::agentd::update::paths::Paths,
     source: &Path,
+    expected_hash: Option<&str>,
     package: Option<&Path>,
     permitted_job: Option<Option<i32>>,
     lock: &gitterm::agentd::update::receipt::UpdateLock,
 ) -> Result<()> {
+    let binary = fs::read(source)?;
+    if expected_hash
+        .is_some_and(|expected| gitterm::agentd::state_handoff::sha256_hex(&binary) != expected)
+    {
+        return Err("The verified agent executable changed. Rerun the installer from a verified GitTerm package.".into());
+    }
     let job = gitterm::agentd::update::installed_agent_job(paths)?;
     if job.is_some() && job != permitted_job {
         return Err(
@@ -224,7 +230,7 @@ pub(super) fn install_first(
     gitterm::agentd::update::reset_for_first_install(paths, lock)?;
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
-    install_with_package(&paths.home, source, uid, &SystemLaunchctl, package, |_| {
+    install_with_package(&paths.home, binary, uid, &SystemLaunchctl, package, |_| {
         let current = gitterm::agentd::update::installed_agent_job(paths)?;
         if current.is_some() && current != permitted_job {
             return Err(
@@ -256,7 +262,7 @@ pub(super) fn installed_files(
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn install(home: &Path, source: &Path, uid: u32, launchctl: &dyn Launchctl) -> Result<()> {
-    install_with_package(home, source, uid, launchctl, None, |service| {
+    install_with_package(home, fs::read(source)?, uid, launchctl, None, |service| {
         launchctl.run(&["print", service])
     })
 }

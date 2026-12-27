@@ -38,8 +38,20 @@ impl Installation {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn scratch(home: PathBuf, label: &str) -> Self {
+        let id = label
+            .strip_prefix("org.example.gitterm-stage8-outage.")
+            .unwrap();
+        assert!(uuid::Uuid::parse_str(id).is_ok());
+        let mut installed = Self::new(home);
+        installed.plist.set_file_name(format!("{label}.plist"));
+        installed.service = format!("{}/{label}", installed.domain);
+        installed
+    }
+
     pub(super) fn exists(&self) -> bool {
-        installed_at(&self.home)
+        self.plist.symlink_metadata().is_ok() && self.root().join("token").exists()
     }
 
     pub(super) fn root(&self) -> PathBuf {
@@ -66,7 +78,8 @@ impl Installation {
             let plist = value.as_dictionary()?;
             let binary = self.home.join(".local/bin/gitterm-v6-agent");
             let args = plist.get("ProgramArguments")?.as_array()?;
-            (plist.get("Label")?.as_string()? == LABEL
+            let label = self.service.rsplit_once('/')?.1;
+            (plist.get("Label")?.as_string()? == label
                 && !plist.contains_key("Program")
                 && !plist.contains_key("BundleProgram")
                 && args.len() == 2
@@ -286,8 +299,9 @@ pub(crate) fn isolated() -> bool {
 
 pub(crate) fn installed_for_auto_detection() -> bool {
     !isolated()
-        && account_home()
-            .is_ok_and(|home| installed_at(&home) && dirs::home_dir().as_ref() == Some(&home))
+        && account_home().is_ok_and(|home| {
+            dirs::home_dir().as_ref() == Some(&home) && Installation::new(home).exists()
+        })
 }
 
 /// A damaged or inaccessible installation must not permit a compatibility spawn.
@@ -307,11 +321,6 @@ pub(crate) fn preview_installation_absent(home: &Path, root: &Path) -> bool {
             path.symlink_metadata()
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         })
-}
-
-fn installed_at(home: &Path) -> bool {
-    plist_path(home).symlink_metadata().is_ok()
-        && home.join(".config/gitterm-v6-agent/token").exists()
 }
 
 #[cfg(test)]
@@ -359,11 +368,11 @@ mod tests {
         let root = home.path().join(".config/gitterm-v6-agent");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("token"), "fixture-token").unwrap();
-        assert!(!installed_at(home.path()));
+        assert!(!Installation::new(home.path().to_owned()).exists());
         let launch = home.path().join("Library/LaunchAgents");
         std::fs::create_dir_all(&launch).unwrap();
         std::fs::write(launch.join(format!("{LABEL}.plist")), "fixture-plist").unwrap();
-        assert!(installed_at(home.path()));
+        assert!(Installation::new(home.path().to_owned()).exists());
     }
 
     #[tokio::test]

@@ -342,7 +342,9 @@ impl TaskHostOwner {
         cx: &mut App,
     ) -> Result<Entity<Self>> {
         let startup = mirror::Startup {
-            decision: mirror::Decision::ReadOnly("Starting the Preview task agent".into()),
+            decision: mirror::Decision::ReadOnly(
+                crate::preview_launch::Status::default().message().into(),
+            ),
             ..Default::default()
         };
         let owner = Self::start_with(config, Some(lock), None, startup, cx)?;
@@ -356,24 +358,36 @@ impl TaskHostOwner {
             owner.preview_agent = Some(preview_child::Agent::new(
                 cx.global::<crate::lifetime::Barrier>(),
             ));
-            owner.use_preview_tasks(cx);
+            owner.start_preview_tasks(false, cx);
         });
         Ok(owner)
     }
 
     pub(crate) fn use_preview_tasks(&mut self, cx: &mut Context<Self>) {
-        let Some(agent) = &self.preview_agent else {
+        self.start_preview_tasks(true, cx);
+    }
+
+    fn start_preview_tasks(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        if self.is_shut_down() {
+            return;
+        }
+        let Some(agent) = &mut self.preview_agent else {
             return;
         };
-        if agent.attempt.is_some() || self.is_shut_down() {
+        if agent.attempt.is_some() {
+            agent.opened_tasks |= explicit;
             return;
         }
         let start = agent.start(
             crate::preview_launch::Launcher::current(cx),
             self.roots.clone(),
             self.iced_config.clone(),
+            explicit,
             cx,
         );
+        if explicit {
+            self.raise("Starting the Preview task agent".into(), cx);
+        }
         let attempt = cx.spawn(async move |owner, cx| {
             let started = start.await;
             let ended = owner.update(cx, |owner, cx| {
@@ -381,14 +395,23 @@ impl TaskHostOwner {
                     return None;
                 }
                 match started {
-                    Ok((link, ended)) => {
+                    Ok(Some((link, ended))) => {
                         owner.mirror = mirror::Decision::Mirror(Arc::new(link)).into_mirror();
                         owner._mirror_poll = owner.start_task_mirror(None, cx);
                         Some(ended)
                     }
+                    Ok(None) => {
+                        let agent = owner.preview_agent.as_mut()?;
+                        agent.attempt.take();
+                        if std::mem::take(&mut agent.opened_tasks) {
+                            owner.start_preview_tasks(true, cx);
+                        }
+                        None
+                    }
                     Err(error) => {
                         if let Some(agent) = &mut owner.preview_agent {
                             agent.attempt.take();
+                            agent.opened_tasks = false;
                         }
                         owner.raise(format!("Preview tasks: {error:#}"), cx);
                         None
@@ -407,11 +430,19 @@ impl TaskHostOwner {
                     );
                     if let Some(agent) = &mut owner.preview_agent {
                         agent.attempt.take();
+                        agent.opened_tasks = false;
                     }
                 });
             }
         });
         self.preview_agent.as_mut().unwrap().attempt = Some(attempt);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_attempt_pending(&self) -> bool {
+        self.preview_agent
+            .as_ref()
+            .is_some_and(|agent| agent.attempt.is_some())
     }
 
     pub(crate) fn start_live(

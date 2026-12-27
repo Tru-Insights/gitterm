@@ -22,7 +22,7 @@ use tonic::{Code, Request, Status, Streaming, transport::Channel};
 
 use super::{
     Mode,
-    row::{APP_OLDER, Action, Environment, Row},
+    row::{self, APP_OLDER, Action, Environment, Row},
 };
 use crate::os_activation::{self, Installation};
 
@@ -31,11 +31,12 @@ const MAX_RECONNECT: Duration = Duration::from_secs(30);
 const STARTING: Duration = Duration::from_secs(15);
 const BUILD: Option<&str> = option_env!("GITTERM_V6_AGENT_BUILD_VERSION");
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Command {
     Start,
     UpdateWhenIdle(String),
     UpdateNow(String),
+    ConfirmUpdateNow(String, row::UpdateOffer),
     Cancel(String),
 }
 
@@ -343,9 +344,13 @@ impl Connection {
     }
 
     async fn request(&mut self, command: Command) -> Result<(), Box<Status>> {
-        let (request_id, policy) = match command {
-            Command::UpdateWhenIdle(id) => (id, pb::AgentUpdatePolicy::WhenIdle),
-            Command::UpdateNow(id) => (id, pb::AgentUpdatePolicy::Now),
+        let (request_id, policy, expected_activity) = match command {
+            Command::UpdateWhenIdle(id) => (id, pb::AgentUpdatePolicy::WhenIdle, None),
+            Command::ConfirmUpdateNow(id, offer) if offer.checks_activity => {
+                (id, pb::AgentUpdatePolicy::Now, offer.activity)
+            }
+            Command::ConfirmUpdateNow(id, _) => (id, pb::AgentUpdatePolicy::Now, None),
+            Command::UpdateNow(_) => return Ok(()),
             Command::Cancel(request_id) => {
                 self.client
                     .cancel_update(owner_request(pb::CancelAgentUpdateRequest { request_id }))
@@ -360,6 +365,7 @@ impl Connection {
                 request_id,
                 policy: policy.into(),
                 retry_failed_package: false,
+                expected_activity,
             }))
             .await
             .map_err(Box::new)?;
@@ -627,7 +633,13 @@ pub(crate) async fn audit_update(root: PathBuf) -> Box<Status> {
     // No package is recorded for this fixture. A structured agent refusal proves
     // that the real request arrived without handing off or restarting anything.
     connection
-        .request(Command::UpdateNow("stage8-audit-no-package".into()))
+        .request(Command::ConfirmUpdateNow(
+            "stage8-audit-no-package".into(),
+            row::UpdateOffer {
+                activity: None,
+                checks_activity: true,
+            },
+        ))
         .await
         .unwrap_err()
 }
@@ -659,6 +671,7 @@ async fn connected(
     // The agent answers a repeated id with the finished receipt, so each click needs its own.
     let mut click_id = uuid::Uuid::new_v4().to_string();
     let mut request_error = None;
+    let mut content_epoch = None;
     loop {
         if !matches!(
             *connection.socket.borrow_and_update(),
@@ -731,6 +744,46 @@ async fn connected(
         if let Some(reason) = request_error.as_ref() {
             row = row.detail(reason);
         }
+        let accepting = connection.health.as_ref().is_none_or(|health| {
+            matches!(
+                health.state(),
+                pb::LifecycleState::Ready | pb::LifecycleState::UpdatePending
+            )
+        });
+        if accepting {
+            use super::row::ContentActions;
+            row.content_actions = if !needs_protocol_update
+                && ["content_v1", "artifacts_v1", "logs_v1"]
+                    .into_iter()
+                    .all(|name| capability(&connection.hello, name))
+            {
+                ContentActions::Available(
+                    *content_epoch
+                        .get_or_insert_with(|| super::ActionAvailability::new(None).generation),
+                )
+            } else {
+                ContentActions::UpdateAgent
+            };
+        } else {
+            content_epoch = None;
+        }
+        let update_offer = row::UpdateOffer {
+            activity: connection
+                .health
+                .as_ref()
+                .and_then(|health| health.activity),
+            checks_activity: capability(
+                &connection.hello,
+                gitterm_core::remote::lifecycle::CHECKED_UPDATE,
+            ),
+        };
+        if row
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::Run(_, Command::UpdateNow(_))))
+        {
+            row.update_offer = update_offer;
+        }
         let allowed: Vec<_> = row
             .actions
             .iter()
@@ -773,9 +826,23 @@ async fn connected(
             changed = modes.changed() => if changed.is_err() { return Down::Other("The lifecycle panel closed.".into()); },
             command = commands.recv() => {
                 let Some(command) = command else { return Down::Other("The lifecycle panel closed.".into()); };
-                if env.mutable(*modes.borrow()) && allowed.contains(&command) {
-                    request_error = update(connection, command, rejected).await;
-                    click_id = uuid::Uuid::new_v4().to_string();
+                if !env.mutable(*modes.borrow()) {
+                    continue;
+                }
+                match &command {
+                    Command::ConfirmUpdateNow(id, offer) => {
+                        if allowed.contains(&Command::UpdateNow(id.clone())) && offer.covers(update_offer) {
+                            request_error = update(connection, command, rejected).await;
+                            click_id = uuid::Uuid::new_v4().to_string();
+                        } else {
+                            request_error = Some(gitterm_core::remote::lifecycle::UPDATE_ACTIVITY_CHANGED_MESSAGE.into());
+                        }
+                    }
+                    _ if allowed.contains(&command) && !matches!(command, Command::UpdateNow(_)) => {
+                        request_error = update(connection, command, rejected).await;
+                        click_id = uuid::Uuid::new_v4().to_string();
+                    }
+                    _ => {}
                 }
             }
         }

@@ -1272,7 +1272,7 @@ impl crate::Shell {
                         .filter(|dir| !dir.ancestors().any(|ancestor| task_dirs.contains(ancestor)))
                         .collect();
                     let rows = if let Some(agent) = owner_agent {
-                        agent.folder_facts(candidates.clone(), None).await
+                        agent.folder_facts(candidates.clone(), None, None).await
                     } else if let Ok(query) = query {
                         query.read(candidates.clone(), None).await
                     } else {

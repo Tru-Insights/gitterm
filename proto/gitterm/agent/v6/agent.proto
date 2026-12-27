@@ -15,6 +15,8 @@ message RequestAgentUpdateRequest {
   string request_id = 1;
   AgentUpdatePolicy policy = 2;
   bool retry_failed_package = 3;
+  // A Now request with counts may close admission only if they still match.
+  AgentActivity expected_activity = 4;
 }
 
 message CancelAgentUpdateRequest {
@@ -576,6 +578,8 @@ message FolderFactsRequest {
   repeated string paths = 1;
   // Optional listing for one of the requested paths.
   optional string list_entries = 2;
+  // Resolve the settings switch for one of the requested paths.
+  optional string guidelines_path = 3;
 }
 
 message FolderFactsResponse {
@@ -593,6 +597,15 @@ message FolderFact {
   repeated bytes entries = 5;
   bool entries_known = 6;
   bool git_directory = 7;
+  optional FolderGuidelines guidelines = 8;
+}
+
+message FolderGuidelines {
+  string repo_path = 1;
+  bool off = 2;
+  // Saved entries that cover repo_path, in their original spelling.
+  repeated string exclusions = 3;
+  optional uint64 settings_revision = 4;
 }
 
 message ReadFileRequest {

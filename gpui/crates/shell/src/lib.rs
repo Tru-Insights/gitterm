@@ -405,11 +405,13 @@ impl Shell {
             owner.set_notifications_enabled(settings.notifications.needs_you, cx);
             owner.watch_notification_setting(cx);
         });
-        let bottom = cx.new(|_| {
-            bottom_panel::BottomPanel::new(bottom_panel::Input::from_settings(
+        let bottom = cx.new(|cx| {
+            let mut bottom = bottom_panel::BottomPanel::new(bottom_panel::Input::from_settings(
                 settings,
                 client_height,
-            ))
+            ));
+            bottom.watch_log_availability(cx);
+            bottom
         });
         let usage_input = usage::UsageInput {
             limits_unavailable: matches!(
@@ -488,13 +490,15 @@ impl Shell {
                     .expect("shell owns pane until window closes"),
             )
         });
-        let mut subscriptions = vec![cx.observe(&content, |this, _, cx| {
-            for state in &this.workspaces {
-                for pane in state.panes.values() {
-                    if matches!(pane.read(cx).content, pane::PaneContent::Content(_)) {
-                        pane.update(cx, |_, cx| cx.notify());
-                    }
-                }
+        let mut subscriptions = vec![cx.observe(&content, |this, content, cx| {
+            if let Some(id) = &content.read(cx).selected
+                && let Some(pane) = this
+                    .registry
+                    .borrow()
+                    .get(id)
+                    .and_then(|pane| pane.upgrade())
+            {
+                pane.update(cx, |_, cx| cx.notify());
             }
             cx.notify();
         })];
@@ -2242,9 +2246,16 @@ impl Shell {
             vec![]
         };
         let root = store.root().to_path_buf();
+        let keys = store.repo_keys();
         // Enqueue on the UI turn so a later action cannot overtake this edit.
         let receipt = store.edit_runtime_workspaces(move |file| {
             use gitterm_core::workspace_config::DesktopSessionEdit;
+            let key_for = |dir: &str,
+                           location: Option<
+                &gitterm_core::remote::config::WorkspaceLocationConfig,
+            >| {
+                workspace_config::catalog_repo_key(dir, location, keys.as_deref())
+            };
             let (index, witness) = binding.write_address(file)?;
             let witness = witness.map(str::to_owned);
             let tabs = &file.workspaces[index].tabs;
@@ -2258,13 +2269,19 @@ impl Shell {
             };
             let mounted = workspace_config::resolve_tab_updates(tabs, mounted)?;
             if !mounted.is_empty() {
-                file.edit_desktop_sessions_for_session(
+                file.edit_desktop_sessions_with_repo_keys(
                     binding.target(),
                     witness.as_deref(),
                     DesktopSessionEdit::RefreshTabs(mounted),
+                    key_for,
                 )?;
             }
-            file.edit_desktop_sessions_for_session(binding.target(), witness.as_deref(), edit)
+            file.edit_desktop_sessions_with_repo_keys(
+                binding.target(),
+                witness.as_deref(),
+                edit,
+                key_for,
+            )
         });
         // Iced add_bottom_terminal also saves the expanded console setting.
         let settings = expand_console
@@ -3769,23 +3786,19 @@ impl Shell {
         let catalog = self.owner.read(cx).iced_catalog();
         let key = catalog.map(chrome_cache::RepoSnapshot::catalog_key);
         if key != self.repo_snapshot_key {
-            let snapshot = match catalog {
-                Some(catalog)
-                    if cx
-                        .try_global::<workspace_config::LiveWorkspaces>()
-                        .is_some_and(|live| live.0.uses_agent_catalog()) =>
+            self.repo_snapshot = catalog.map_or_else(Default::default, |catalog| {
+                #[cfg(test)]
+                if !cx
+                    .try_global::<workspace_config::LiveWorkspaces>()
+                    .is_some_and(|live| live.0.uses_agent_catalog())
                 {
-                    chrome_cache::RepoSnapshot::project(catalog, |dir| {
-                        self.repo_paths.get(dir).cloned()
-                    })
+                    return chrome_cache::RepoSnapshot::resolve(catalog);
                 }
-                Some(catalog) => Some(chrome_cache::RepoSnapshot::resolve(catalog)),
-                None => Some(Default::default()),
-            };
-            if let Some(snapshot) = snapshot {
-                self.repo_snapshot = snapshot;
-                self.repo_snapshot_key = key;
-            }
+                chrome_cache::RepoSnapshot::project(catalog, |dir| {
+                    self.repo_paths.get(dir).cloned()
+                })
+            });
+            self.repo_snapshot_key = key;
         }
     }
     #[cfg(test)]
@@ -3916,16 +3929,13 @@ impl Shell {
             let resolve = |path: &str| self.repo_paths.get(path).cloned();
             let bottom_changed = if update.replace || self.repo_snapshot_key.as_ref() != Some(&key)
             {
-                if let Some(snapshot) = chrome_cache::RepoSnapshot::project(catalog, resolve) {
-                    let changed = active.is_some_and(|id| {
-                        self.repo_snapshot.workspaces.get(&id) != snapshot.workspaces.get(&id)
-                    });
-                    self.repo_snapshot = snapshot;
-                    self.repo_snapshot_key = Some(key);
-                    changed
-                } else {
-                    false
-                }
+                let snapshot = chrome_cache::RepoSnapshot::project(catalog, resolve);
+                let changed = active.is_some_and(|id| {
+                    self.repo_snapshot.workspaces.get(&id) != snapshot.workspaces.get(&id)
+                });
+                self.repo_snapshot = snapshot;
+                self.repo_snapshot_key = Some(key);
+                changed
             } else {
                 self.repo_snapshot
                     .patch_paths(catalog, resolve, &changed, active)
@@ -3936,7 +3946,7 @@ impl Shell {
                 for repo in &mut input.repos {
                     repo.url = previous
                         .iter()
-                        .find(|old| old.key == repo.key)
+                        .find(|old| old.key.is_some() && old.key == repo.key)
                         .and_then(|old| old.url.clone());
                 }
                 self.bottom
@@ -4977,7 +4987,10 @@ impl Shell {
             .map(|s| s.id.token() as usize);
         input.repos = self.bottom_repos(cx);
         if let Some(run) = selected.and_then(|id| self.run_tabs.get(id))
-            && let Some(repo) = input.repos.iter_mut().find(|repo| repo.key == run.repo)
+            && let Some(repo) = input
+                .repos
+                .iter_mut()
+                .find(|repo| repo.key.as_ref() == Some(&run.repo))
         {
             repo.url.clone_from(&run.detected_url);
         }
@@ -5020,8 +5033,8 @@ impl Shell {
                 .map(|repo| {
                     let key = repo.key.clone();
                     let command = repo.command.clone();
-                    let action = command.as_deref().map(|command| {
-                        gitterm_core::run::run_tab_action(self.bottom_facts(cx), &key, command)
+                    let action = command.as_deref().zip(key.as_ref()).map(|(command, key)| {
+                        gitterm_core::run::run_tab_action(self.bottom_facts(cx), key, command)
                     });
                     let run_state = match action {
                         Some(gitterm_core::run::RunTabAction::Focus(_)) => {
@@ -5046,7 +5059,7 @@ impl Shell {
             .terminal_cwd(state.workspace.id, cx)
             .into_iter()
             .map(|dir| bottom_panel::Repo {
-                key: self.task_directories.repo_key(&dir),
+                key: Some(self.task_directories.repo_key(&dir)),
                 name: state.workspace.name.clone(),
                 command: None,
                 run_state: bottom_panel::RunState::Run,
@@ -5121,13 +5134,20 @@ impl Shell {
             O::AddTerminal { repo } => {
                 let cwd = match repo {
                     None => None,
-                    Some(key) if self.bottom_repos(cx).iter().any(|r| r.key == key) => match key {
-                        gitterm_core::workspace_config::RepoKey::Local(dir) => Some(dir),
-                        _ => {
-                            self.preview_unavailable("Remote terminal", cx);
-                            return;
+                    Some(key)
+                        if self
+                            .bottom_repos(cx)
+                            .iter()
+                            .any(|r| r.key.as_ref() == Some(&key)) =>
+                    {
+                        match key {
+                            gitterm_core::workspace_config::RepoKey::Local(dir) => Some(dir),
+                            _ => {
+                                self.preview_unavailable("Remote terminal", cx);
+                                return;
+                            }
                         }
-                    },
+                    }
                     Some(_) => {
                         self.preview_unavailable("Repository terminal", cx);
                         return;
@@ -5243,7 +5263,7 @@ impl Shell {
     ) {
         use gitterm_core::run::{self, RunCommandUnavailable as U, RunTabAction};
         let repos = self.bottom_repos(cx);
-        let repo = repos.iter().find(|repo| repo.key == key);
+        let repo = repos.iter().find(|repo| repo.key.as_ref() == Some(&key));
         let command = match run::resolve_run_command(
             repo.is_some(),
             repo.map(|repo| run::RunCommandFact {
@@ -7624,7 +7644,13 @@ fn open_shell(
         if let (Some(desktop), Some(file)) = (&live_desktop, live_workspaces) {
             store.load()?;
             store.parked.clear();
-            let catalog = workspace_config::IcedCatalog::from_document(desktop.root(), file);
+            let catalog = workspace_config::IcedCatalog::from_document_after(
+                desktop.root(),
+                file,
+                None,
+                None,
+                desktop.repo_keys().as_deref(),
+            );
             let model = WorkspaceStatus::from_iced(&catalog);
             store.iced = Some(catalog);
             (model, workspace_notice)
@@ -7648,9 +7674,12 @@ fn open_shell(
         *catalog = workspace_config::IcedCatalog::from_document(
             &catalog.source,
             gitterm_core::workspace_config::WorkspacesFile {
-                workspaces: vec![gitterm_core::workspace_config::initial_workspace(
-                    &gitterm_core::workspace_config::initial_directory(),
-                )],
+                workspaces: vec![
+                    gitterm_core::workspace_config::initial_workspace_with_run_command(
+                        &gitterm_core::workspace_config::initial_directory(),
+                        None,
+                    ),
+                ],
                 ..Default::default()
             },
         );

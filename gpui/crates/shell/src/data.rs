@@ -1303,7 +1303,10 @@ impl IcedWorkData {
                 let run_command = document
                     .repos
                     .iter()
-                    .find(|r| r.dir == *dir && r.key().is_local())
+                    .find(|r| {
+                        r.dir == *dir
+                            && !matches!(r.location, Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }))
+                    })
                     .and_then(|r| r.run_command.clone());
                 if previous.is_some_and(|before| {
                     path != facts.home

@@ -547,6 +547,15 @@ impl Catalog {
                 ) = desktop_edits::apply(self, edit)?;
                 (None, None, None)
             }
+            Mutation::EditRepo {
+                workspace_uid,
+                edit,
+            } => {
+                self.check_revision(expected)?;
+                (additional_rows, owner_delta) =
+                    desktop_edits::edit_repo(self, workspace_uid, edit.clone())?;
+                (None, Some(workspace_uid.clone()), None)
+            }
             Mutation::MoveTab {
                 workspace_uid,
                 destination_uid,

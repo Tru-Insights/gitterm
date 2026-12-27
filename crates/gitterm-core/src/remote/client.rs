@@ -2038,6 +2038,7 @@ pub struct RemoteAgentClientError {
     workspace_required: bool,
     catalog_inactive: bool,
     transport_unavailable: bool,
+    timed_out: bool,
     startup_unavailable: bool,
     authentication: bool,
     terminal_instance: Option<String>,
@@ -2068,6 +2069,8 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
         && status.details() == super::catalog::INACTIVE_STATUS.as_bytes();
     error.authentication = status.code() == tonic::Code::Unauthenticated;
     error.transport_unavailable = status.code() == tonic::Code::Unavailable;
+    error.timed_out = status.code() == tonic::Code::DeadlineExceeded
+        || (status.code() == tonic::Code::Cancelled && status.message() == "Timeout expired");
     error.startup_unavailable =
         error.transport_unavailable && status.message() != crate::stage4::AGENT_UNAVAILABLE;
     error
@@ -2118,6 +2121,7 @@ impl RemoteAgentClientError {
             workspace_required: false,
             catalog_inactive: false,
             transport_unavailable: false,
+            timed_out: false,
             startup_unavailable: false,
             authentication: false,
             terminal_instance: None,
@@ -2132,6 +2136,7 @@ impl RemoteAgentClientError {
             workspace_required: false,
             catalog_inactive: false,
             transport_unavailable: false,
+            timed_out: false,
             startup_unavailable: false,
             authentication: false,
             terminal_instance: None,
@@ -2141,6 +2146,10 @@ impl RemoteAgentClientError {
     /// The pinned service could not be reached or is currently unavailable.
     pub fn is_transport_unavailable(&self) -> bool {
         self.transport_unavailable
+    }
+
+    pub fn is_timed_out(&self) -> bool {
+        self.timed_out
     }
 
     pub fn is_startup_unavailable(&self) -> bool {

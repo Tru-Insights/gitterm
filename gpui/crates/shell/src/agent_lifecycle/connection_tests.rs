@@ -20,6 +20,9 @@ use tonic::{
 
 use super::*;
 
+#[path = "outage_tests.rs"]
+mod outage;
+
 const TOKEN: &str = "lifecycle-fixture-token";
 
 #[derive(Clone)]
@@ -141,13 +144,22 @@ struct Fixture {
 
 impl Fixture {
     async fn start(root: &Path, handshake: Handshake, lifecycle: Option<Lifecycle>) -> Self {
+        Self::start_with_credential(root, handshake, lifecycle, TOKEN).await
+    }
+
+    async fn start_with_credential(
+        root: &Path,
+        handshake: Handshake,
+        lifecycle: Option<Lifecycle>,
+        credential: &str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         fs::write(
             root.join(local_owner::ADDRESS_FILE),
             listener.local_addr().unwrap().to_string(),
         )
         .unwrap();
-        fs::write(root.join("token"), TOKEN).unwrap();
+        fs::write(root.join("token"), credential).unwrap();
         let (send, socket) = oneshot::channel();
         let task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
@@ -155,12 +167,12 @@ impl Fixture {
             let tcp = tokio::net::TcpStream::from_std(duplicate.try_clone().unwrap()).unwrap();
             send.send(duplicate).unwrap();
             let identity = local_owner::ServerIdentity::generate().unwrap();
-            let tls = local_owner::accept(tcp, &identity, TOKEN)
-                .await
-                .unwrap()
-                .admit("fixture")
-                .await
-                .unwrap();
+            let Ok(session) = local_owner::accept(tcp, &identity, TOKEN).await else {
+                return;
+            };
+            let Ok(tls) = session.admit("fixture").await else {
+                return;
+            };
             let incoming =
                 tokio_stream::once(Ok::<_, std::io::Error>(tls)).chain(tokio_stream::pending());
             Server::builder()
@@ -183,10 +195,12 @@ impl Fixture {
 }
 
 async fn row(rx: &mut watch::Receiver<Row>, check: impl Fn(&Row) -> bool) {
-    let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(check))
+    if !tokio::time::timeout(Duration::from_secs(5), rx.wait_for(check))
         .await
-        .unwrap()
-        .unwrap();
+        .is_ok_and(|result| result.is_ok())
+    {
+        panic!("health did not reach the expected row: {:?}", *rx.borrow());
+    }
 }
 
 #[tokio::test]
@@ -517,6 +531,48 @@ fn click(row: &Row) -> Option<String> {
         Action::Run("Update agent", Command::UpdateWhenIdle(id)) => Some(id.clone()),
         _ => None,
     })
+}
+
+#[tokio::test]
+async fn confirmed_update_on_an_agent_without_checked_updates_sends_plain_now() {
+    let root = tempfile::tempdir().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let fixture = Fixture::start(
+        root.path(),
+        Handshake {
+            calls: Arc::default(),
+            version: "6.0.0+1.fixture",
+            lifecycle: true,
+        },
+        Some(Lifecycle {
+            requests,
+            watches: Arc::default(),
+            refusal: None,
+            last_update: None,
+        }),
+    )
+    .await;
+    let socket = OwnerTransport::fixture(root.path().to_owned())
+        .for_preview()
+        .await
+        .unwrap();
+    let mut connection = Connection::open(socket).await.unwrap();
+    let offer = row::UpdateOffer {
+        activity: Some(pb::AgentActivity {
+            terminals: 2,
+            ..Default::default()
+        }),
+        checks_activity: false,
+    };
+    assert!(offer.question().contains("will close 2 terminals"));
+    connection
+        .request(Command::ConfirmUpdateNow("fixture-update".into(), offer))
+        .await
+        .unwrap();
+    let request = received.try_recv().unwrap();
+    assert_eq!(request.policy(), pb::AgentUpdatePolicy::Now);
+    assert_eq!(request.expected_activity, None);
+    fixture.stop().await;
 }
 
 #[tokio::test]

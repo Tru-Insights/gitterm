@@ -38,7 +38,11 @@ pub(super) struct Agent {
     stop: watch::Sender<bool>,
     child: Arc<Mutex<Option<Child>>>,
     pub(super) attempt: Option<gpui::Task<()>>,
+    pub(super) opened_tasks: bool,
 }
+
+type Link = crate::local_agent::PreviewTaskLink;
+type Started = (Link, oneshot::Receiver<()>);
 
 impl Agent {
     pub(super) fn new(barrier: &crate::lifetime::Barrier) -> Self {
@@ -56,6 +60,7 @@ impl Agent {
             stop,
             child,
             attempt: None,
+            opened_tasks: false,
         }
     }
 
@@ -69,8 +74,9 @@ impl Agent {
         launcher: Launcher,
         roots: Arc<gitterm_core::preview::Preview>,
         source: PathBuf,
+        allow_compatibility: bool,
         cx: &gpui::App,
-    ) -> gpui::Task<Result<(crate::local_agent::PreviewTaskLink, oneshot::Receiver<()>)>> {
+    ) -> gpui::Task<Result<Option<Started>>> {
         let slot = self.child.clone();
         let stop = self.stop.subscribe();
         cx.background_executor().spawn(async move {
@@ -79,9 +85,14 @@ impl Agent {
                 old.finish()?;
             }
             ensure!(!*stop.borrow(), "Preview is closing");
-            let (child, link, ended) = start(launcher, roots, source, stop)?;
-            *slot = Some(child);
-            Ok((link, ended))
+            Ok(
+                start(launcher, roots, source, allow_compatibility, stop)?.map(
+                    |(child, link, ended)| {
+                        *slot = Some(child);
+                        (link, ended)
+                    },
+                ),
+            )
         })
     }
 }
@@ -90,12 +101,9 @@ fn start(
     launcher: Launcher,
     roots: Arc<gitterm_core::preview::Preview>,
     source: PathBuf,
+    allow_compatibility: bool,
     closing: watch::Receiver<bool>,
-) -> Result<(
-    Child,
-    crate::local_agent::PreviewTaskLink,
-    oneshot::Receiver<()>,
-)> {
+) -> Result<Option<(Child, Link, oneshot::Receiver<()>)>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -106,20 +114,35 @@ fn start(
         .name("preview-task-agent".into())
         .spawn(move || {
             let _ended = ended_tx;
-            runtime.block_on(open(launcher, &roots, &source, ready, stopping, closing))
+            runtime.block_on(open(
+                launcher,
+                &roots,
+                &source,
+                allow_compatibility,
+                ready,
+                stopping,
+                closing,
+            ))
         })?;
     let child = Child { stop, supervisor };
     let link = endpoint
         .recv()
         .context("Preview task agent did not start")??;
-    Ok((child, link, ended_rx))
+    match link {
+        Some(link) => Ok(Some((child, link, ended_rx))),
+        None => {
+            child.finish()?;
+            Ok(None)
+        }
+    }
 }
 
 async fn open(
     launcher: Launcher,
     roots: &gitterm_core::preview::Preview,
     source: &Path,
-    ready: std::sync::mpsc::SyncSender<Result<crate::local_agent::PreviewTaskLink>>,
+    allow_compatibility: bool,
+    ready: std::sync::mpsc::SyncSender<Result<Option<Link>>>,
     mut stopping: oneshot::Receiver<()>,
     mut closing: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -136,7 +159,7 @@ async fn open(
                 .context("read Preview task agent address")
                 .and_then(|address| task_link(roots, &PathBuf::from(endpoint.token_file), address));
             let started = link.is_ok();
-            if ready.send(link).is_ok() && started {
+            if ready.send(link.map(Some)).is_ok() && started {
                 let _running = launcher.running(true);
                 tokio::select! {
                     _ = &mut stopping => {}
@@ -146,7 +169,13 @@ async fn open(
             }
             Ok(())
         }
-        Ok(None) => compatibility(launcher, roots, source, ready, stopping, closing).await,
+        Ok(None) if allow_compatibility => {
+            compatibility(launcher, roots, source, ready, stopping, closing).await
+        }
+        Ok(None) => {
+            let _ = ready.send(Ok(None));
+            Ok(())
+        }
         Err(error) => {
             let _ = ready.send(Err(error));
             Ok(())
@@ -158,7 +187,7 @@ async fn compatibility(
     launcher: Launcher,
     roots: &gitterm_core::preview::Preview,
     source: &Path,
-    ready: std::sync::mpsc::SyncSender<Result<crate::local_agent::PreviewTaskLink>>,
+    ready: std::sync::mpsc::SyncSender<Result<Option<Link>>>,
     stopping: oneshot::Receiver<()>,
     mut closing: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -259,14 +288,17 @@ fn task_link(
 async fn supervise(
     scratch: &Path,
     roots: &gitterm_core::preview::Preview,
-    ready: std::sync::mpsc::SyncSender<Result<crate::local_agent::PreviewTaskLink>>,
+    ready: std::sync::mpsc::SyncSender<Result<Option<Link>>>,
     stopping: impl std::future::Future<Output = ()>,
     launcher: Launcher,
 ) -> Result<()> {
     let mut child = spawn_compatibility(
         Compatibility::Tasks { scratch },
+        // The audit names its agent itself; do not look for another one.
         #[cfg(test)]
-        Some(crate::chat::agent_fixture::fixture_binary()),
+        std::env::var_os("GITTERM_V6_PREVIEW_TEST_AGENT")
+            .is_none()
+            .then(crate::chat::agent_fixture::fixture_binary),
     )
     .context("start Preview task agent")?;
     // Child::wait closes its stdin, which the task agent watches for EOF.
@@ -299,7 +331,7 @@ async fn supervise(
         .and_then(|value| value);
     let link = address.and_then(|address| task_link(roots, &scratch.join("agent/token"), address));
     let started = link.is_ok();
-    if ready.send(link).is_ok() && started {
+    if ready.send(link.map(Some)).is_ok() && started {
         let _running = launcher.running(false);
         tokio::select! {
             () = stopping => {}
