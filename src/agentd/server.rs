@@ -3780,6 +3780,7 @@ fn start_terminal_request<Lease>(
         rows: request.rows.min(u16::MAX as u32) as u16,
         adopt_codex_session_id: request.adopt_codex_session_id,
         local_browser: request.local_browser,
+        ensure_workspace_docs: false,
     };
     let info = if !request.terminal_uid.is_empty() {
         let browser_env = local_browser

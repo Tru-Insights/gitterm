@@ -822,6 +822,28 @@ fn clicking_open_file_reuses_unchanged_snapshot_and_reloads_iced_change_signatur
         )
         .unwrap();
     open(&shell, path.clone(), cx);
+    let wait_for_text = |cx: &mut VisualTestContext, expected: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.executor().advance_clock(Duration::from_millis(30));
+            draw(cx);
+            if cx.read(|cx| {
+                shell
+                    .read(cx)
+                    .content
+                    .read(cx)
+                    .document(&id)
+                    .is_some_and(|doc| doc.text == expected)
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reopened document never appeared"
+            );
+        }
+    };
+    wait_for_text(cx, "AFTER!");
     cx.read(|cx| {
         let shell = shell.read(cx);
         let doc = shell.content.read(cx).document(&id).unwrap();
@@ -841,6 +863,7 @@ fn clicking_open_file_reuses_unchanged_snapshot_and_reloads_iced_change_signatur
         )
         .unwrap();
     open(&shell, path, cx);
+    wait_for_text(cx, "longer snapshot");
     cx.read(|cx| {
         assert_eq!(
             shell.read(cx).content.read(cx).document(&id).unwrap().text,

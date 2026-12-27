@@ -316,6 +316,7 @@ pub struct RemoteAgentBackend {
 enum BackendTransport {
     Direct(fn(&str) -> Result<String, RemoteAgentClientError>),
     OwnerRoot(std::path::PathBuf),
+    OwnerChannel(Channel),
     Enrolled {
         session: super::stage4_client::Stage4Session,
         relay: bool,
@@ -457,6 +458,19 @@ impl RemoteAgentBackend {
         }
     }
 
+    pub fn from_owner_channel(channel: Channel, client_version: &'static str) -> Self {
+        Self {
+            config: RemoteAgentClientConfig {
+                remote_id: String::new(),
+                name: "This Mac".into(),
+                endpoint: String::new(),
+                token_ref: String::new(),
+            },
+            transport: BackendTransport::OwnerChannel(channel),
+            client_version,
+        }
+    }
+
     pub(super) fn enrolled(
         mut config: RemoteAgentClientConfig,
         session: super::stage4_client::Stage4Session,
@@ -489,6 +503,7 @@ impl RemoteAgentBackend {
                     startup_unavailable: super::local_owner::transport_unavailable(&error),
                     ..RemoteAgentClientError::new("This Mac's agent is unavailable")
                 }),
+            BackendTransport::OwnerChannel(channel) => Ok(channel.clone()),
             BackendTransport::Enrolled { session, .. } => Ok(session.channel()),
         }
     }
@@ -1114,6 +1129,7 @@ impl RemoteAgentBackend {
                 rows,
                 adopt_codex_session_id: None,
                 local_browser: false,
+                ensure_workspace_docs: false,
             },
             false,
         )
@@ -1211,7 +1227,7 @@ impl RemoteAgentBackend {
                 terminal_uid,
                 adopt_codex_session_id: launch.adopt_codex_session_id,
                 local_browser: launch.local_browser,
-                ensure_workspace_docs: false,
+                ensure_workspace_docs: launch.ensure_workspace_docs,
             },
             use_workspace_uid,
         )
@@ -1689,7 +1705,10 @@ impl RemoteAgentBackend {
             })
     }
 
-    fn authorize_route<T>(&self, request: &mut Request<T>) -> Result<(), RemoteAgentClientError> {
+    pub(super) fn authorize_route<T>(
+        &self,
+        request: &mut Request<T>,
+    ) -> Result<(), RemoteAgentClientError> {
         use super::metadata::{AUTHORIZATION, CONNECTION};
         match &self.transport {
             BackendTransport::Direct(resolve) => {
@@ -1700,7 +1719,7 @@ impl RemoteAgentBackend {
                 bearer.set_sensitive(true);
                 request.metadata_mut().insert(AUTHORIZATION, bearer);
             }
-            BackendTransport::OwnerRoot(_) => {
+            BackendTransport::OwnerRoot(_) | BackendTransport::OwnerChannel(_) => {
                 local_owner_headers(request);
             }
             BackendTransport::Enrolled { session, relay } => {

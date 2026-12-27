@@ -113,6 +113,7 @@ fn saved_remote_terminal_source(
             rows: 0,
             adopt_codex_session_id: Some(conversation),
             local_browser: false,
+            ensure_workspace_docs: false,
         };
         return Ok(crate::terminal_setup::remote_pty(
             AgentTerminalSource::Start {
@@ -170,6 +171,7 @@ fn saved_remote_terminal_source(
                 rows: 0,
                 adopt_codex_session_id,
                 local_browser: false,
+                ensure_workspace_docs: false,
             };
             return Ok(crate::terminal_setup::remote_pty(
                 AgentTerminalSource::Start {
@@ -2613,6 +2615,7 @@ impl Shell {
             rows: 32,
             adopt_codex_session_id: codex.then(|| entry.id.clone()),
             local_browser: false,
+            ensure_workspace_docs: false,
         };
         self.start_remote_agent_session(workspace, launch, Some(entry), window, cx)
     }

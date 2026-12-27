@@ -644,6 +644,7 @@ fn retained_agent_terminal_exit_wakes_workspace_with_no_desktop_connected() {
             rows: 24,
             adopt_codex_session_id: None,
             local_browser: false,
+            ensure_workspace_docs: false,
         };
         let mut outside = launch.clone();
         outside.cwd = root.to_string_lossy().into_owned();

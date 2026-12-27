@@ -418,9 +418,12 @@ impl TaskHostOwner {
         }
         self.authorize_process("Launch session", &[cwd.to_path_buf()])?;
         let env = self.live_terminal_env(workspace, cwd)?;
+        let ensure_workspace_docs =
+            !bottom && command.is_some_and(gitterm_core::guidelines::starts_a_harness);
         let command = command
             .map(|command| self.ordinary_runtime_command(command, cwd, workspace, !bottom, cx));
-        let launch = self.live_launch_spec(cwd, command.as_deref(), &env)?;
+        let mut launch = self.live_launch_spec(cwd, command.as_deref(), &env)?;
+        launch.ensure_workspace_docs = ensure_workspace_docs;
         if !bottom {
             self.host.issue_caller(&target.session_uid);
         }
@@ -741,7 +744,10 @@ impl TaskHostOwner {
                     stop_on_close: true,
                 }
             } else {
-                let launch = self.live_launch_spec(&cwd, runtime.as_deref(), &env)?;
+                let mut launch = self.live_launch_spec(&cwd, runtime.as_deref(), &env)?;
+                launch.ensure_workspace_docs = command
+                    .as_deref()
+                    .is_some_and(gitterm_core::guidelines::starts_a_harness);
                 let workspace_uid = saved_workspace(workspace, cx)
                     .and_then(|workspace| workspace.workspace_uid.clone());
                 let catalog_workspace = workspace_uid.is_some()
@@ -766,8 +772,14 @@ impl TaskHostOwner {
                     let absent_runtime = absent_startup.startup_command.as_deref().map(|command| {
                         self.ordinary_runtime_command(command, &cwd, workspace, true, cx)
                     });
+                    let mut launch =
+                        self.live_launch_spec(&cwd, absent_runtime.as_deref(), &env)?;
+                    launch.ensure_workspace_docs = absent_startup
+                        .startup_command
+                        .as_deref()
+                        .is_some_and(gitterm_core::guidelines::starts_a_harness);
                     let absent = crate::terminal_setup::managed_start(
-                        self.live_launch_spec(&cwd, absent_runtime.as_deref(), &env)?,
+                        launch,
                         workspace_uid.clone(),
                         session_id.clone(),
                         agent_kind.into(),
@@ -894,15 +906,6 @@ impl TaskHostOwner {
             "instance-{}",
             self.host.services().task_mcp().instance_id()
         ));
-        if self.is_live()
-            && let Some(places) = &places
-            && let Err(error) = std::fs::create_dir_all(&places.docs_dir)
-        {
-            eprintln!(
-                "[guidelines] cannot create the work's docs folder {}: {error}",
-                places.docs_dir.display()
-            );
-        }
         gitterm_core::guidelines::launch_instructions(
             gitterm_core::guidelines::for_launch(root, cwd, workspace_off, instruction_file),
             places.as_ref(),

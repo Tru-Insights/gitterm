@@ -1,6 +1,7 @@
 //! Window-owned local content surfaces. The dock owns identities, never native visibility.
 use super::{
     Document, Origin,
+    client::{self, OwnerAgent, Target},
     host::{
         LocalWebKitHost, NavigationResult, PagePolicy, PageRequest, SnapshotResult, SurfaceHost,
     },
@@ -101,6 +102,7 @@ impl SurfaceHost for WindowHost {
             .unwrap_or(Ok(()))
     }
 }
+#[derive(Clone)]
 enum Source {
     Remote {
         connection: crate::remote_client::source::RemoteSource,
@@ -111,6 +113,7 @@ enum Source {
     Local {
         root: PathBuf,
         relative: PathBuf,
+        fetch: Option<LocalFetch>,
     },
     Page {
         url: String,
@@ -125,9 +128,14 @@ pub(crate) struct PageRoutes {
     pub github_accounts: BTreeMap<String, String>,
     pub linear_workspaces: BTreeSet<String>,
 }
+pub(crate) type LocalFetch = Result<(OwnerAgent, Target), String>;
+
 struct Entry {
     source: Source,
     dark: Option<bool>,
+    read_generation: u64,
+    read: Option<Task<()>>,
+    stale: Option<String>,
     viewer: RetainedViewer<WindowHost>,
     covers: [Option<CoverId>; 3],
 }
@@ -135,6 +143,7 @@ struct Entry {
 /// before native callbacks and in pane prepaint, before any popup is painted.
 pub(crate) struct ContentRequest {
     pub remote: Option<crate::remote_client::source::RemoteSource>,
+    pub local: Option<LocalFetch>,
     pub root: PathBuf,
     pub relative: PathBuf,
     pub workspace: u64,
@@ -143,6 +152,8 @@ pub(crate) struct ContentRequest {
 }
 pub struct ContentWindow {
     entries: HashMap<String, Entry>,
+    next_read: u64,
+    disconnect: Option<Task<()>>,
     pub(super) visits: super::session::ViewerVisits,
     pub selected: Option<String>,
     covered: [bool; 3],
@@ -210,6 +221,8 @@ impl ContentWindow {
         });
         Self {
             entries: HashMap::new(),
+            next_read: 0,
+            disconnect: None,
             visits: Default::default(),
             selected: None,
             covered: [false; 3],
@@ -237,125 +250,164 @@ impl ContentWindow {
     ) {
         let ContentRequest {
             remote,
+            local,
             root,
             relative,
             workspace,
             pane,
             dark,
         } = request;
-        if let Some(entry) = self
+        let path = root.join(&relative);
+        let origin = Origin {
+            workspace,
+            pane,
+            source: path.clone(),
+        };
+        let signature = self
             .entries
             .get(&id)
-            .filter(|entry| entry.dark == Some(dark))
-        {
-            if matches!(entry.viewer.state(), State::Loading) {
-                return;
-            }
-            let signature = if remote.is_none() {
-                gitterm_core::content::file_version_signature(&root.join(&relative))
-            } else {
-                None
-            };
-            if signature.is_some()
-                && entry
-                    .viewer
-                    .document()
-                    .is_some_and(|doc| doc.signature == signature)
-            {
-                return;
-            }
-        }
-        if let Some(mut previous) = self.entries.remove(&id) {
-            previous.viewer.clear();
-        }
-        let host = match WindowHost::new(window, None) {
-            Ok(host) => host,
-            Err(error) => {
-                // Keep a normal failed entry so host failure remains inline.
-                let mut viewer = RetainedViewer::new(WindowHost {
+            .filter(|entry| entry.dark == Some(dark) && entry.viewer.origin() == Some(&origin))
+            .and_then(|entry| entry.viewer.document()?.signature);
+        let source = match &remote {
+            Some(connection) => Source::Remote {
+                connection: connection.clone(),
+                root: root.clone(),
+                relative: relative.clone(),
+            },
+            None => Source::Local {
+                root: root.clone(),
+                relative: relative.clone(),
+                fetch: local.clone(),
+            },
+        };
+        let entry = self.entries.entry(id.clone()).or_insert_with(|| {
+            let mut host_error = None;
+            let host = WindowHost::new(window, None).unwrap_or_else(|error| {
+                host_error = Some(error);
+                WindowHost {
                     native: None,
                     navigation: vec![],
                     page: None,
-                });
-                let ticket = viewer.begin_content(Origin {
-                    workspace,
-                    pane,
-                    source: root.join(&relative),
-                });
-                viewer.complete_content(&ticket, Err(error));
-                self.entries.insert(
-                    id,
-                    Entry {
-                        dark: Some(dark),
-                        source: if remote.is_some() {
-                            Source::Remote {
-                                connection: remote.clone().expect("remote file source"),
-                                root: root.clone(),
-                                relative: relative.clone(),
-                            }
-                        } else {
-                            Source::Local {
-                                root: root.clone(),
-                                relative: relative.clone(),
-                            }
-                        },
-                        viewer,
-                        covers: [None; 3],
-                    },
-                );
-                cx.notify();
-                return;
-            }
-        };
-        let mut viewer = RetainedViewer::new(host);
-        let ticket = viewer.begin_content(Origin {
-            workspace,
-            pane,
-            source: root.join(&relative),
-        });
-        self.entries.insert(
-            id.clone(),
-            Entry {
-                dark: Some(dark),
-                source: if remote.is_some() {
-                    Source::Remote {
-                        connection: remote.clone().expect("remote file source"),
-                        root: root.clone(),
-                        relative: relative.clone(),
-                    }
-                } else {
-                    Source::Local {
-                        root: root.clone(),
-                        relative: relative.clone(),
-                    }
-                },
-                viewer,
-                covers: [None; 3],
-            },
-        );
-        let look = super::TextLook::current(cx);
-        // The root/path/theme travel with the job; never consult active workspace at completion.
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    match remote {
-                        Some(source) => {
-                            Document::remote_file(&source, &root.join(&relative), dark, look)
-                        }
-                        None => Document::local_file_with_look(&root, &relative, dark, look),
-                    }
-                })
-                .await;
-            _ = this.update(cx, |this, cx| {
-                if let Some(entry) = this.entries.get_mut(&id) {
-                    entry.viewer.complete_content(&ticket, result);
-                    cx.notify();
                 }
             });
-        })
-        .detach();
-        // Newly opened entries also inherit covers that predate their creation.
+            let mut viewer = RetainedViewer::new(host);
+            let ticket = viewer.begin_content(origin.clone());
+            if let Some(error) = host_error {
+                viewer.complete_content(&ticket, Err(error));
+            }
+            Entry {
+                source: source.clone(),
+                dark: None,
+                read_generation: 0,
+                read: None,
+                stale: None,
+                viewer,
+                covers: [None; 3],
+            }
+        });
+        if entry.viewer.error().is_some() && entry.viewer.host().native.is_none() {
+            cx.notify();
+            return;
+        }
+        self.next_read += 1;
+        let generation = self.next_read;
+        entry.read_generation = generation;
+        entry.source = source;
+        let look = super::TextLook::current(cx);
+        let runtime = cx
+            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .map(|health| health.owner_transport().0);
+
+        entry.read = Some(cx.spawn(async move |this, cx| {
+            let result = async {
+                let signature = signature.and_then(super::request_signature);
+                let is_local = remote.is_none();
+                #[cfg(test)]
+                if runtime.is_none() && local.is_none() {
+                    return cx
+                        .background_executor()
+                        .spawn(async move {
+                            match remote {
+                                Some(source) => {
+                                    Document::remote_file(&source, &path, dark, look).map(Some)
+                                }
+                                None => {
+                                    let current =
+                                        gitterm_core::content::file_version_signature(&path)
+                                            .and_then(super::request_signature);
+                                    if current.is_some() && current == signature {
+                                        return Ok(None);
+                                    }
+                                    Document::local_file_with_look(&root, &relative, dark, look)
+                                        .map(Some)
+                                }
+                            }
+                        })
+                        .await;
+                }
+                let runtime = runtime.ok_or("The GitTerm agent runtime is unavailable.")?;
+                let input = path.clone();
+                let content = client::run(&runtime, async move {
+                    match remote {
+                        Some(source) => client::read_remote(&source, &input, signature).await,
+                        None => {
+                            let (owner, target) =
+                                local.ok_or("This file has no workspace grant.")??;
+                            target
+                                .read(&owner.connect().await?, &input, signature)
+                                .await
+                        }
+                    }
+                })
+                .await?;
+                if content.unchanged {
+                    return Ok(None);
+                }
+                cx.background_executor()
+                    .spawn(async move {
+                        Document::from_agent(&path, content, is_local, dark, look).map(Some)
+                    })
+                    .await
+            }
+            .await;
+            _ = this.update(cx, |this, cx| {
+                let Some(entry) = this
+                    .entries
+                    .get_mut(&id)
+                    .filter(|entry| entry.read_generation == generation)
+                else {
+                    return;
+                };
+                entry.read = None;
+                match result {
+                    Ok(Some(document)) => {
+                        entry.dark = Some(dark);
+                        entry.stale = None;
+                        let ticket = entry.viewer.begin_content(origin);
+                        entry.viewer.complete_content(&ticket, Ok(document));
+                        this.watch_selected(&id, cx);
+                        cx.notify();
+                    }
+                    Ok(None) => {
+                        if entry.stale.take().is_some() {
+                            cx.notify();
+                        }
+                        this.watch_selected(&id, cx);
+                    }
+                    Err(error) if entry.viewer.document().is_some() => {
+                        if entry.stale.as_ref() != Some(&error) {
+                            entry.stale = Some(error);
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        let ticket = entry.viewer.begin_content(origin);
+                        entry.viewer.complete_content(&ticket, Err(error));
+                        cx.notify();
+                    }
+                }
+            });
+        }));
         self.apply_covers(window, cx);
     }
     /// A dedicated read-only document prepared off-thread, with the same cover,
@@ -364,51 +416,82 @@ impl ContentWindow {
         &mut self,
         id: String,
         origin: Origin,
-        prepare: impl FnOnce() -> Result<Document, String> + Send + 'static,
+        prepare: impl std::future::Future<Output = Result<Document, String>> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close(&id);
         self.close_requested = false;
+        let keep = self
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.viewer.origin())
+            .is_some_and(|held| held.workspace == origin.workspace && held.pane == origin.pane);
         let mut failed = None;
-        let host = WindowHost::new(window, None).unwrap_or_else(|error| {
-            failed = Some(error);
-            WindowHost {
-                native: None,
-                navigation: vec![],
-                page: None,
-            }
-        });
-        let mut viewer = RetainedViewer::new(host);
-        let ticket = viewer.begin_content(origin);
-        self.entries.insert(
-            id.clone(),
-            Entry {
-                dark: None,
-                source: Source::Prepared,
-                viewer,
-                covers: [None; 3],
-            },
-        );
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(error) = failed {
-                        Err(error)
-                    } else {
-                        prepare()
-                    }
-                })
-                .await;
-            _ = this.update(cx, |this, cx| {
-                if let Some(entry) = this.entries.get_mut(&id) {
-                    entry.viewer.complete_content(&ticket, result);
-                    cx.notify();
+        if !keep {
+            self.close(&id);
+            let host = WindowHost::new(window, None).unwrap_or_else(|error| {
+                failed = Some(error);
+                WindowHost {
+                    native: None,
+                    navigation: vec![],
+                    page: None,
                 }
             });
-        })
-        .detach();
+            let mut viewer = RetainedViewer::new(host);
+            viewer.begin_content(origin.clone());
+            self.entries.insert(
+                id.clone(),
+                Entry {
+                    dark: None,
+                    read_generation: 0,
+                    read: None,
+                    stale: None,
+                    source: Source::Prepared,
+                    viewer,
+                    covers: [None; 3],
+                },
+            );
+        }
+        self.next_read += 1;
+        let generation = self.next_read;
+        let entry = self.entries.get_mut(&id).expect("prepared entry");
+        entry.read_generation = generation;
+        let key = id.clone();
+        entry.read = Some(cx.spawn(async move |this, cx| {
+            let result = match failed {
+                Some(error) => Err(error),
+                None => prepare.await,
+            };
+            _ = this.update(cx, |this, cx| {
+                let Some(entry) = this
+                    .entries
+                    .get_mut(&key)
+                    .filter(|entry| entry.read_generation == generation)
+                else {
+                    return;
+                };
+                entry.read = None;
+                match result {
+                    Err(error) if entry.viewer.document().is_some() => {
+                        if entry.stale.as_ref() != Some(&error) {
+                            entry.stale = Some(error);
+                            cx.notify();
+                        }
+                    }
+                    result => {
+                        let online = result.is_ok();
+                        entry.stale = None;
+                        let ticket = entry.viewer.begin_content(origin);
+                        if entry.viewer.complete_content(&ticket, result) {
+                            cx.notify();
+                        }
+                        if online {
+                            this.watch_selected(&key, cx);
+                        }
+                    }
+                }
+            });
+        }));
         self.apply_covers(window, cx);
         cx.notify();
     }
@@ -435,6 +518,9 @@ impl ContentWindow {
         let reused = match self.entries.get(&id) {
             Some(Entry {
                 dark: None,
+                read_generation: 0,
+                read: None,
+                stale: None,
                 source: Source::Page { store: current, .. },
                 viewer,
                 ..
@@ -465,6 +551,9 @@ impl ContentWindow {
                 id.clone(),
                 Entry {
                     dark: None,
+                    read_generation: 0,
+                    read: None,
+                    stale: None,
                     source: Source::Page {
                         url: url.clone(),
                         store: store.clone(),
@@ -571,6 +660,7 @@ impl ContentWindow {
             Source::Local {
                 root: entry_root,
                 relative: entry_relative,
+                ..
             }
             | Source::Remote {
                 root: entry_root,
@@ -589,9 +679,14 @@ impl ContentWindow {
             .then(|| viewer.document())
             .flatten()
     }
+    #[cfg(test)]
+    pub(crate) fn failure(&self, id: &str) -> Option<&str> {
+        let entry = self.entries.get(id)?;
+        entry.stale.as_deref().or_else(|| entry.viewer.error())
+    }
     pub(crate) fn source(&self, id: &str) -> Option<(PathBuf, PathBuf)> {
         match &self.entries.get(id)?.source {
-            Source::Local { root, relative } | Source::Remote { root, relative, .. } => {
+            Source::Local { root, relative, .. } | Source::Remote { root, relative, .. } => {
                 Some((root.clone(), relative.clone()))
             }
             Source::Page { .. } | Source::Prepared => None,
@@ -644,13 +739,22 @@ impl ContentWindow {
             .entries
             .iter_mut()
             .filter_map(|(id, entry)| {
-                let (root, relative, remote) = match &entry.source {
-                    Source::Local { root, relative } => (root.clone(), relative.clone(), None),
+                let (root, relative, remote, local) = match &entry.source {
+                    Source::Local {
+                        root,
+                        relative,
+                        fetch,
+                    } => (root.clone(), relative.clone(), None, fetch.clone()),
                     Source::Remote {
                         root,
                         relative,
                         connection,
-                    } => (root.clone(), relative.clone(), Some(connection.clone())),
+                    } => (
+                        root.clone(),
+                        relative.clone(),
+                        Some(connection.clone()),
+                        None,
+                    ),
                     _ => return None,
                 };
                 // The file is unchanged, so make `open` render it again.
@@ -662,6 +766,7 @@ impl ContentWindow {
                         root,
                         relative,
                         remote,
+                        local,
                         workspace: origin.workspace,
                         pane: origin.pane,
                         dark,
@@ -681,21 +786,63 @@ impl ContentWindow {
         }
         if self.selected.as_deref() == Some(id) {
             self.selected = None;
+            self.disconnect = None;
         }
     }
     pub fn set_focus_target(&mut self, scope: FocusHandle, pane: FocusHandle) {
         self.focus_scope = Some(scope);
         self.fallback_focus = pane;
     }
-    pub fn select(&mut self, id: Option<String>) {
-        if self.selected != id {
-            // Do not reuse geometry from another layout/workspace's previous frame.
-            for entry in self.entries.values_mut() {
-                entry.viewer.select(false, None);
+    pub fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.selected == id {
+            return;
+        }
+        if let Some(previous) = self
+            .selected
+            .as_ref()
+            .and_then(|previous| self.entries.get_mut(previous))
+        {
+            if previous.read.take().is_some() {
+                previous.read_generation = 0;
             }
-            self.selected = id;
+            previous.viewer.select(false, None);
+        }
+        self.disconnect = None;
+        self.selected = id;
+        if let Some(id) = self.selected.clone() {
+            self.watch_selected(&id, cx);
         }
     }
+
+    fn watch_selected(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.disconnect.is_some()
+            || self.selected.as_deref() != Some(id)
+            || !self.entries.get(id).is_some_and(|entry| {
+                matches!(entry.source, Source::Local { .. } | Source::Prepared)
+                    && entry.viewer.document().is_some()
+                    && entry.stale.is_none()
+            })
+        {
+            return;
+        }
+        let Some(down) = client::owner_down(cx) else {
+            return;
+        };
+        let id = id.to_owned();
+        self.disconnect = Some(cx.spawn(async move |this, cx| {
+            let error = down.await;
+            _ = this.update(cx, |this, cx| {
+                this.disconnect = None;
+                if let Some(entry) = this.entries.get_mut(&id)
+                    && entry.stale.as_deref() != Some(error)
+                {
+                    entry.stale = Some(error.into());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// A menu, dialog, picker or drag is over native content.
     pub fn covered(&self) -> bool {
         self.covered.iter().any(|covered| *covered)
@@ -771,31 +918,46 @@ impl ContentWindow {
             .size_full()
             .relative()
             .overflow_hidden()
-            .children(image.map(|image| img(image).size_full().absolute()))
-            .children(message.map(|text| div().p_3().child(text)))
+            .flex()
+            .flex_col()
+            .children(
+                entry
+                    .stale
+                    .as_ref()
+                    .map(|text| div().p_2().child(format!("Content is stale. {text}"))),
+            )
             .child(
-                canvas(
-                    move |bounds, window, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.sync_covers(window, cx);
-                            if let Some(entry) = this.entries.get_mut(&id) {
-                                let geometry = Geometry {
-                                    x: f64::from(bounds.origin.x),
-                                    y: f64::from(bounds.origin.y),
-                                    width: f64::from(bounds.size.width),
-                                    height: f64::from(bounds.size.height),
-                                    scale: window.scale_factor() as f64,
-                                };
-                                entry
-                                    .viewer
-                                    .select(this.selected.as_ref() == Some(&id), Some(geometry));
-                            }
-                        });
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
+                div()
+                    .relative()
+                    .flex_1()
+                    .overflow_hidden()
+                    .children(image.map(|image| img(image).size_full().absolute()))
+                    .children(message.map(|text| div().p_3().child(text)))
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.sync_covers(window, cx);
+                                    if let Some(entry) = this.entries.get_mut(&id) {
+                                        let geometry = Geometry {
+                                            x: f64::from(bounds.origin.x),
+                                            y: f64::from(bounds.origin.y),
+                                            width: f64::from(bounds.size.width),
+                                            height: f64::from(bounds.size.height),
+                                            scale: window.scale_factor() as f64,
+                                        };
+                                        entry.viewer.select(
+                                            this.selected.as_ref() == Some(&id),
+                                            Some(geometry),
+                                        );
+                                    }
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
             )
             .into_any_element()
     }
@@ -828,7 +990,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|window, cx| TestView(cx.new(|cx| ContentWindow::new(window, cx))));
         let content = view.read_with(cx, |view, _| view.0.clone());
-        content.update(cx, |content, _| {
+        content.update(cx, |content, cx| {
             for (id, workspace, text) in [
                 ("first", 1, "first snapshot"),
                 ("second", 2, "second snapshot"),
@@ -852,9 +1014,13 @@ mod tests {
                     id.into(),
                     Entry {
                         dark: None,
+                        read_generation: 0,
+                        read: None,
+                        stale: None,
                         source: Source::Local {
                             root: root.path().to_owned(),
                             relative: "shared.txt".into(),
+                            fetch: None,
                         },
                         viewer,
                         covers: [None; 3],
@@ -862,13 +1028,13 @@ mod tests {
                 );
             }
             for (id, expected) in [("first", "first snapshot"), ("second", "second snapshot")] {
-                content.select(Some(id.into()));
+                content.select(Some(id.into()), cx);
                 assert_eq!(
                     content.displayed_text(root.path(), Path::new("shared.txt")),
                     Some(expected)
                 );
             }
-            content.select(None);
+            content.select(None, cx);
             assert_eq!(
                 content.displayed_text(root.path(), Path::new("shared.txt")),
                 None
@@ -893,6 +1059,7 @@ mod tests {
                     "a".into(),
                     ContentRequest {
                         remote: None,
+                        local: None,
                         root: root.path().into(),
                         relative: "a.html".into(),
                         workspace: 1,
@@ -902,7 +1069,7 @@ mod tests {
                     window,
                     cx,
                 );
-                this.select(Some("a".into()));
+                this.select(Some("a".into()), cx);
                 let entry = this.entries.get_mut("a").unwrap();
                 let ticket = entry.viewer.begin_content(Origin {
                     workspace: 1,
@@ -955,6 +1122,7 @@ mod tests {
                     "a".into(),
                     ContentRequest {
                         remote: None,
+                        local: None,
                         root: root.path().into(),
                         relative: "a.html".into(),
                         workspace: 1,

@@ -2480,6 +2480,7 @@ mod tests {
             rows: 24,
             adopt_codex_session_id: None,
             local_browser: false,
+            ensure_workspace_docs: false,
         };
         let uid = "pty-placeholder";
         let started = manager
@@ -2593,6 +2594,7 @@ mod tests {
             rows: 24,
             adopt_codex_session_id: None,
             local_browser: true,
+            ensure_workspace_docs: false,
         };
         let info = manager
             .start_managed_terminal(

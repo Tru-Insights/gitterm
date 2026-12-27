@@ -168,12 +168,14 @@ impl Shell {
                         cwd,
                         repo,
                         task_root: None,
+                        task_id: None,
                         task_context: false,
                         panel_repo: None,
                         follow: Default::default(),
                     }
                 });
                 tab.task_root = task_root;
+                tab.task_id = task.clone();
                 tab.task_context = task.is_some();
                 let root = tab.panel_root();
                 owner.dispatch(
@@ -338,7 +340,7 @@ impl Shell {
         self.selected_files.remove(&workspace);
         self.content.update(cx, |content, cx| {
             content.open_page(id.clone(), url, store, routes, origin, window, cx);
-            content.select(Some(id.clone()));
+            content.select(Some(id.clone()), cx);
             content.visits.insert(
                 workspace,
                 ViewerVisit {
@@ -719,13 +721,6 @@ impl Shell {
             crate::content_pane_id(event.workspace, &event.path),
             cx,
         );
-        let Some(state) = self
-            .workspaces
-            .iter_mut()
-            .find(|w| w.workspace.id == event.workspace)
-        else {
-            return;
-        };
         // Work roots may be outside the home checkout; validate against the
         // selected root, then let core enforce canonical containment/symlinks.
         let root = self
@@ -770,6 +765,49 @@ impl Shell {
         let Some(root) = root else {
             return;
         };
+        let local = remote.is_none().then(|| {
+            let owner = self.owner.read(cx);
+            let agent = super::client::OwnerAgent::for_app(cx)?;
+            let mut target = if let Some(checkout_id) =
+                self.agent_file_checkout(event.workspace, &event.path, cx)
+            {
+                let uid = owner
+                    .iced_workspace(event.workspace)
+                    .and_then(|row| row.workspace_uid.clone())
+                    .ok_or("This workspace has no catalog identity.")?;
+                let parent = event
+                    .path
+                    .parent()
+                    .ok_or("Provider file has no directory.")?;
+                let mut target = super::client::Target::new(
+                    uid,
+                    format!("provider:{}", event.path.display()),
+                    parent,
+                    &event.path,
+                )?;
+                target.provider_checkout_id = checkout_id;
+                target
+            } else {
+                super::client::local_target(owner, event.workspace, &event.path)?
+            };
+            if let Some(name) = target
+                .relative
+                .file_name()
+                .filter(|_| target.root_id == "guidelines")
+            {
+                target.relative = name.into();
+            }
+            Ok((agent, target))
+        });
+        #[cfg(test)]
+        let local = if cx
+            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .is_some()
+        {
+            local
+        } else {
+            None
+        };
         let Ok(relative) = event.path.strip_prefix(&root) else {
             self.owner.update(cx, |owner, cx| {
                 owner.error = Some(format!(
@@ -778,6 +816,13 @@ impl Shell {
                 ));
                 cx.notify();
             });
+            return;
+        };
+        let Some(state) = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.workspace.id == event.workspace)
+        else {
             return;
         };
         if !state.panes.contains_key(&id) {
@@ -808,6 +853,7 @@ impl Shell {
                 id.clone(),
                 super::window::ContentRequest {
                     remote,
+                    local,
                     root: root.clone(),
                     relative: relative.to_owned(),
                     workspace: event.workspace.token(),
@@ -819,7 +865,7 @@ impl Shell {
             )
         });
         self.content
-            .update(cx, |content, _| content.select(Some(id.clone())));
+            .update(cx, |content, cx| content.select(Some(id.clone()), cx));
         self.show_workspace_pane(event.workspace, &id, window, cx);
     }
 
@@ -868,7 +914,7 @@ impl Shell {
             cx.emit(crate::files_view::FileViewerClosed(workspace))
         });
         self.content.update(cx, |content, cx| {
-            content.select(None);
+            content.select(None, cx);
             cx.notify();
         });
         cx.notify();

@@ -525,7 +525,7 @@ exec /usr/bin/git "$@"
     trace
 }
 
-fn build_library(root: &Path, dylib: &Path, source: &str, flags: &[&str]) {
+pub(crate) fn build_library(root: &Path, dylib: &Path, source: &str, flags: &[&str]) {
     let compiler = Command::new("/usr/bin/cc")
         .args(["-Wall", "-Wextra", "-Werror", "-dynamiclib"])
         .args(flags)

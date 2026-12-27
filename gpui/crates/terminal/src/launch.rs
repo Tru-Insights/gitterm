@@ -14,6 +14,7 @@ pub struct TerminalLaunch {
     pub rows: usize,
     /// Trusted shell command, entered once when shell integration reports readiness.
     pub startup_command: Option<String>,
+    pub ensure_workspace_docs: bool,
 }
 impl Default for TerminalLaunch {
     fn default() -> Self {
@@ -38,6 +39,7 @@ impl Default for TerminalLaunch {
             cols: 80,
             rows: 24,
             startup_command: None,
+            ensure_workspace_docs: false,
         }
     }
 }

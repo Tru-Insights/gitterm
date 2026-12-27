@@ -6,6 +6,7 @@
 //! A local message can only request viewer dismissal. Document links follow the
 //! Iced Viewer network/navigation policy; a remote Page has its own login store and policy.
 pub(crate) mod actions;
+pub(crate) mod client;
 pub(crate) mod focus;
 pub mod host;
 pub mod overlay;
@@ -32,6 +33,7 @@ impl TextLook {
         }
     }
 
+    #[cfg(test)]
     fn standard(dark: bool) -> Self {
         Self {
             font: crate::theme::UI_FONT_SIZE,
@@ -78,13 +80,27 @@ pub struct Document {
     page_url: Option<String>,
 }
 
+fn request_signature(
+    signature: gitterm_core::content::FileVersionSignature,
+) -> Option<gitterm_core::remote::protocol::v6::FileSignature> {
+    Some(gitterm_core::remote::protocol::v6::FileSignature {
+        size: signature.file_len,
+        mtime_seconds: (signature.modified_unix_nanos / 1_000_000_000)
+            .try_into()
+            .ok()?,
+        mtime_nanoseconds: (signature.modified_unix_nanos % 1_000_000_000) as u32,
+    })
+}
+
 impl Document {
     /// Run on a worker. Keep core size limits, Markdown assets and optional
     /// Excalidraw validation; a failed/unsupported read is an explicit error.
+    #[cfg(test)]
     pub fn local_file(root: &Path, relative: &Path, dark: bool) -> Result<Self, String> {
         Self::local_file_with_look(root, relative, dark, TextLook::standard(dark))
     }
 
+    #[cfg(test)]
     pub(super) fn local_file_with_look(
         root: &Path,
         relative: &Path,
@@ -115,33 +131,9 @@ impl Document {
         // explicitly because an empty core text payload can also be an empty file.
         std::fs::File::open(&path).map_err(|error| format!("Read {}: {error}", path.display()))?;
         if let Some(path) = &load.image_path {
-            use base64::Engine as _;
             let bytes =
                 std::fs::read(path).map_err(|error| format!("Read {}: {error}", path.display()))?;
-            let ext = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let mime = match ext.as_str() {
-                "jpg" | "jpeg" => "image/jpeg",
-                "ico" => "image/x-icon",
-                "png" => "image/png",
-                "gif" => "image/gif",
-                "webp" => "image/webp",
-                "bmp" => "image/bmp",
-                _ => unreachable!("core classifies supported image formats"),
-            };
-            let background = if dark { "#1e1e2e" } else { "#eff1f5" };
-            return Ok(Self {
-                html: format!(
-                    "<!doctype html><html><meta charset=\"utf-8\"><body style=\"margin:0;padding:16px;background:{background};text-align:center\"><img alt=\"Image preview\" style=\"max-width:100%;object-fit:contain\" src=\"data:{mime};base64,{}\"></body></html>",
-                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                ),
-                text: String::new(),
-                signature: load.file_signature,
-                page_url: None,
-            });
+            return Ok(Self::image(path, &bytes, dark, load.file_signature));
         }
         if load.file_content.is_empty() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
             return Err(format!(
@@ -152,6 +144,7 @@ impl Document {
         Self::text_load(&path, load, dark, look)
     }
 
+    #[cfg(test)]
     pub(crate) fn remote_file(
         source: &crate::remote_client::source::RemoteSource,
         path: &Path,
@@ -172,6 +165,96 @@ impl Document {
             });
         }
         Self::text_load(path, load, dark, look)
+    }
+
+    pub(super) fn from_agent(
+        path: &Path,
+        file: gitterm_core::remote::content::FileBytes,
+        local: bool,
+        dark: bool,
+        look: TextLook,
+    ) -> Result<Self, String> {
+        use gitterm_core::content::{
+            FileVersionSignature, is_image_file, source::SourceFileContent,
+        };
+        let signature = file.signature.as_ref().and_then(|signature| {
+            let seconds = u128::try_from(signature.mtime_seconds).ok()?;
+            Some(FileVersionSignature {
+                modified_unix_nanos: seconds * 1_000_000_000
+                    + u128::from(signature.mtime_nanoseconds),
+                file_len: signature.size,
+            })
+        });
+        if local && is_image_file(path) {
+            if file.truncated {
+                return Err("This image exceeds the 64 MiB preview limit.".into());
+            }
+            return Ok(Self::image(path, &file.bytes, dark, signature));
+        }
+        if local
+            && std::str::from_utf8(&file.bytes)
+                .is_err_and(|error| !file.truncated || error.error_len().is_some())
+        {
+            return Err("Cannot preview binary or invalid text.".into());
+        }
+        let mut load = gitterm_core::content::shape_source_file_load(
+            0,
+            path.to_owned(),
+            Ok(SourceFileContent {
+                data: file.bytes,
+                total_size: file.total_size,
+                truncated: file.truncated,
+            }),
+            dark,
+        );
+        load.file_signature = signature;
+        if let Some(html) = load.webview_content {
+            return Ok(Self {
+                html: look.page(path, html),
+                text: load.file_content,
+                signature,
+                page_url: None,
+            });
+        }
+        if local && actions::is_rendered(path) {
+            return Err(load
+                .file_preview_notice
+                .unwrap_or_else(|| "Invalid or unsupported retained content.".into()));
+        }
+        Self::text_load(path, load, dark, look)
+    }
+
+    fn image(
+        path: &Path,
+        bytes: &[u8],
+        dark: bool,
+        signature: Option<gitterm_core::content::FileVersionSignature>,
+    ) -> Self {
+        use base64::Engine as _;
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "ico" => "image/x-icon",
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            _ => unreachable!("core classifies supported image formats"),
+        };
+        let background = if dark { "#1e1e2e" } else { "#eff1f5" };
+        Self {
+            html: format!(
+                "<!doctype html><html><meta charset=\"utf-8\"><body style=\"margin:0;padding:16px;background:{background};text-align:center\"><img alt=\"Image preview\" style=\"max-width:100%;object-fit:contain\" src=\"data:{mime};base64,{}\"></body></html>",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            ),
+            text: String::new(),
+            signature,
+            page_url: None,
+        }
     }
 
     fn text_load(
@@ -247,6 +330,7 @@ impl Document {
     /// A local plans document, with the same relative-path and canonical-root
     /// checks as core plans routes. The captured root must change with workspace.
     /// No HTTP listener or ambient cwd/config lookup is started by this adapter.
+    #[cfg(test)]
     pub fn plan(root: &Path, relative: &str, dark: bool) -> Result<Self, String> {
         if !gitterm_core::plans::is_safe_relative_md_path(relative) {
             return Err(format!("Invalid plan path: {relative}"));

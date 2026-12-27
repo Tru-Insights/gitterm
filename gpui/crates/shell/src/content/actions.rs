@@ -215,7 +215,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn viewer_error(&self, error: String, cx: &mut Context<Self>) {
+    pub(crate) fn viewer_error(&self, error: String, cx: &mut Context<Self>) {
         self.owner.update(cx, |owner, cx| {
             owner.error = Some(error);
             cx.notify();

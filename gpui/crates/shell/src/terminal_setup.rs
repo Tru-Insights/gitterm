@@ -244,6 +244,7 @@ pub(crate) fn managed_start(
             rows: 0,
             adopt_codex_session_id: None,
             local_browser,
+            ensure_workspace_docs: catalog_workspace && launch.ensure_workspace_docs,
         },
     })
 }

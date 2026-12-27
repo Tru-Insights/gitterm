@@ -337,7 +337,7 @@ pub struct Shell {
     visible_work_sidebar: Option<WorkspaceId>,
     work_subscriptions: HashMap<WorkspaceId, Subscription>,
     agent_sidebars: HashMap<WorkspaceId, Entity<agent_sidebar::AgentSidebar>>,
-    agent_subscriptions: HashMap<WorkspaceId, Subscription>,
+    agent_subscriptions: HashMap<WorkspaceId, (Subscription, Subscription)>,
     /// The branch checkout last opened in review per workspace; the sidebar
     /// marks it only while that review is still the visible viewer.
     branch_reviews: HashMap<WorkspaceId, std::path::PathBuf>,
@@ -1301,9 +1301,9 @@ impl Shell {
                     .find_map(|state| state.panes.get(id).map(|pane| pane.focus_handle(cx)))
             })
             .unwrap_or_else(|| self.focus.clone());
-        self.content.update(cx, |content, _| {
+        self.content.update(cx, |content, cx| {
             content.set_focus_target(self.focus.clone(), focus);
-            content.select(selected);
+            content.select(selected, cx);
         });
     }
     fn open_review(&mut self, event: &FileOpen, window: &mut Window, cx: &mut Context<Self>) {
@@ -1624,8 +1624,18 @@ impl Shell {
                 *dir = roots.map(|roots| roots.1);
             }
         }
+        let files_workspace = self
+            .workspaces
+            .iter()
+            .find(|state| {
+                active == Some(state.workspace.id)
+                    && !state.store.regions.sidebar_collapsed
+                    && state.store.regions.sidebar_mode == SidebarMode::Files
+            })
+            .map(|state| state.workspace.id);
         self.owner.update(cx, |owner, cx| {
             owner.set_git_visible(visible, enter, cx);
+            owner.set_files_visible(files_workspace, cx);
             for (workspace, visible) in reviews {
                 owner.set_review_visible(workspace, visible, cx);
             }
@@ -7762,10 +7772,6 @@ fn open_shell(
                         .expect("create sample shell")
                 } else {
                     content::visual::install(cx);
-                    // Read-only: the Agent pane lists the agent's config.
-                    if let Some(home) = dirs::home_dir() {
-                        cx.set_global(agent_sidebar::AgentHome(home.join(".claude")));
-                    }
                     let owner = cx.new(|cx| WorkspaceOwner::new(model, Some(store), cx));
                     let data = Rc::new(data::LocalData(owner.clone()));
                     let mut shell = Shell::with_owner_settings(

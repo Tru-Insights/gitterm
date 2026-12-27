@@ -15,6 +15,7 @@ mod row;
 #[cfg(test)]
 #[path = "agent_lifecycle/tests.rs"]
 mod tests;
+pub(crate) use connection::OwnerTransport;
 use row::{Action, Row};
 
 /// Bridge for synchronous unary RPC callers that already run in a background job.
@@ -40,6 +41,7 @@ pub(crate) struct HealthHub {
     runtime: tokio::runtime::Handle,
     mode: Mode,
     package: Arc<OnceCell<Option<connection::Bundle>>>,
+    owner: Arc<OwnerTransport>,
     shared: Option<WeakEntity<AgentHealth>>,
     // Live needs its subscription with Settings closed, including Safe Mode.
     live: Option<Entity<AgentHealth>>,
@@ -52,8 +54,22 @@ impl HealthHub {
             runtime,
             mode: Mode::Startup,
             package: Arc::default(),
+            owner: Arc::default(),
             shared: None,
             live: None,
+        }
+    }
+
+    pub(crate) fn owner_transport(&self) -> (tokio::runtime::Handle, Arc<OwnerTransport>) {
+        (self.runtime.clone(), self.owner.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(runtime: tokio::runtime::Handle, root: std::path::PathBuf) -> Self {
+        Self {
+            owner: Arc::new(OwnerTransport::fixture(root)),
+            mode: Mode::Preview,
+            ..Self::new(runtime)
         }
     }
 
@@ -74,8 +90,15 @@ impl HealthHub {
         if let Some(health) = self.shared.as_ref().and_then(WeakEntity::upgrade) {
             return health;
         }
-        let health = cx
-            .new(|cx| AgentHealth::new(self.runtime.clone(), self.mode, self.package.clone(), cx));
+        let health = cx.new(|cx| {
+            AgentHealth::new(
+                self.runtime.clone(),
+                self.mode,
+                self.package.clone(),
+                self.owner.clone(),
+                cx,
+            )
+        });
         self.shared = Some(health.downgrade());
         health
     }
@@ -94,13 +117,14 @@ impl AgentHealth {
         runtime: tokio::runtime::Handle,
         mode: Mode,
         package: Arc<OnceCell<Option<connection::Bundle>>>,
+        owner: Arc<OwnerTransport>,
         cx: &mut Context<Self>,
     ) -> Self {
         let (mode, modes) = watch::channel(mode);
         let (commands, requests) = mpsc::channel(1);
         let row = Row::connecting();
         let (publish, mut rows) = watch::channel(row.clone());
-        let worker = runtime.spawn(connection::run(package, modes, requests, publish));
+        let worker = runtime.spawn(connection::run(package, owner, modes, requests, publish));
         let updates = cx.spawn(async move |entity, cx| {
             while rows.changed().await.is_ok() {
                 let row = rows.borrow_and_update().clone();

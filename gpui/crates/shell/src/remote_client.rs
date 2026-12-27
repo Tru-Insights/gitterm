@@ -11,7 +11,7 @@ use gitterm_core::remote::{
     client::{RemoteAgentBackend, RemoteAgentHandshake},
     config::RemoteAgentConfig,
     phone_panel::{PairedPhoneInfo, PhonePairing},
-    source::{SourceDirListing, SourceHost, SourcePath, WorkspaceSource},
+    source::{SourceDirListing, SourceHost, SourcePath},
     ssh_sessions::{RemoteHostConfig, RemoteSessionsSnapshot},
 };
 
@@ -327,7 +327,6 @@ impl RunningChats {
 }
 
 /// The agent workspace id Iced's folder picker lists through.
-const PICKER_WORKSPACE: &str = "workspace-picker";
 
 #[derive(Default)]
 pub struct AgentClient {
@@ -752,22 +751,16 @@ impl RemoteClient for AgentClient {
         })?
     }
     fn list_dir(&self, remote: &RemoteAgentConfig, dir: String) -> SourceDirListing {
-        let listing = self.backend(remote).and_then(|backend| {
-            let source = WorkspaceSource::<PreviewSourceHost>::RemoteAgent {
-                workspace_id: PICKER_WORKSPACE.into(),
-                root: "/".into(),
-                client: backend,
-            };
-            block_on(source.list_dir(0, SourcePath::Remote(dir.clone()), true))
+        use crate::content::client::{Agent, picker_listing};
+        let result = self.backend(remote).and_then(|backend| {
+            block_on(async {
+                Agent::from_backend(backend)
+                    .await?
+                    .picker(dir.clone(), true)
+                    .await
+            })?
         });
-        listing.unwrap_or_else(|error| SourceDirListing {
-            tab_id: 0,
-            current_dir: SourcePath::Remote(dir.clone()),
-            display_dir: format!("{dir}/"),
-            parent: None,
-            entries: vec![],
-            error: Some(error),
-        })
+        picker_listing(result, SourcePath::Remote(dir))
     }
     fn chat_preview(
         &self,

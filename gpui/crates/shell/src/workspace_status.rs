@@ -136,6 +136,7 @@ impl WorkspaceStatus {
                     terminal_dir: Some(tab.dir.clone().into()),
                     repo: tab.repo_dir.as_ref().unwrap_or(&tab.dir).into(),
                     task_root: None,
+                    task_id: tab.task_id.clone(),
                     task_context: tab.task_id.is_some(),
                     panel_repo: None,
                     follow: Default::default(),

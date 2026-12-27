@@ -13,6 +13,8 @@ pub mod connect;
 #[cfg(feature = "runtime")]
 pub mod connection_snapshot;
 #[cfg(feature = "runtime")]
+pub mod content;
+#[cfg(feature = "runtime")]
 pub mod find;
 pub mod folders;
 #[cfg(feature = "runtime")]

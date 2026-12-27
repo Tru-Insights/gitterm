@@ -71,6 +71,8 @@ pub struct WorkspaceOwner {
     pub(crate) chats: std::collections::HashMap<String, Entity<crate::chat::ChatPane>>,
     pub files: std::collections::HashMap<crate::data::WorkspaceId, crate::files::FileTree>,
     file_jobs: crate::files::FileJobs,
+    file_disconnect: Option<Task<()>>,
+    files_workspace: Option<crate::WorkspaceId>,
     pub(crate) source_client: Arc<dyn crate::remote_client::RemoteClient>,
     pub(crate) reviews: std::collections::HashMap<
         crate::data::WorkspaceId,
@@ -306,8 +308,17 @@ impl WorkspaceOwner {
             while let Some(outcome) = file_receiver.recv().await {
                 if owner
                     .update(cx, |owner, cx| {
-                        if let Some(tree) = owner.files.get_mut(&outcome.request.workspace) {
-                            tree.complete(outcome);
+                        let workspace = outcome.request.workspace;
+                        let success = outcome.result.is_ok();
+                        if owner
+                            .files
+                            .get_mut(&workspace)
+                            .is_some_and(|tree| tree.complete(outcome))
+                            && owner.model.active() == Some(workspace)
+                        {
+                            if success {
+                                owner.watch_files(workspace, cx);
+                            }
                             cx.notify();
                         }
                     })
@@ -429,6 +440,8 @@ impl WorkspaceOwner {
             files: Default::default(),
             reviews: Default::default(),
             file_jobs: Default::default(),
+            file_disconnect: None,
+            files_workspace: None,
             #[cfg(not(test))]
             source_client: Arc::new(crate::remote_client::AgentClient::for_app(cx)),
             #[cfg(test)]
@@ -1461,12 +1474,14 @@ impl WorkspaceOwner {
                         .checkout
                         .map(PathBuf::from)
                 });
-                let request = self
-                    .files
-                    .entry(workspace)
-                    .or_default()
-                    .refresh(workspace, cwd.clone());
-                self.run_file_job(request, cx);
+                if self.check_file_visibility(workspace, cx) {
+                    let request = self
+                        .files
+                        .entry(workspace)
+                        .or_default()
+                        .refresh(workspace, cwd.clone());
+                    self.run_file_job(request, cx);
+                }
                 cx.spawn(async move |owner, cx| {
                     let checkout = discovery.await.ok().flatten();
                     _ = owner.update(cx, |owner, cx| {
@@ -1753,13 +1768,59 @@ impl WorkspaceOwner {
             }
             return;
         }
-        if refresh_files
-            && self.executor.is_some()
+        if refresh_files {
+            self.refresh_visible_files(cx);
+        }
+        cx.notify();
+    }
+    pub(crate) fn set_files_visible(&mut self, workspace: Option<crate::WorkspaceId>, cx: &App) {
+        if self.files_workspace == workspace {
+            return;
+        }
+        if let Some(previous) = self.files_workspace {
+            self.file_jobs.cancel_workspace(previous);
+        }
+        self.file_disconnect = None;
+        self.files_workspace = workspace;
+        self.refresh_visible_files(cx);
+    }
+
+    fn watch_files(&mut self, workspace: crate::WorkspaceId, cx: &mut Context<Self>) {
+        if self.files_workspace != Some(workspace)
+            || self.file_disconnect.is_some()
+            || self
+                .model
+                .workspaces
+                .iter()
+                .any(|row| row.id == workspace && row.remote)
+        {
+            return;
+        }
+        let Some(down) = crate::content::client::owner_down(cx) else {
+            return;
+        };
+        self.file_disconnect = Some(cx.spawn(async move |owner, cx| {
+            let reason = down.await;
+            _ = owner.update(cx, |owner, cx| {
+                owner.file_disconnect = None;
+                if owner
+                    .files
+                    .get_mut(&workspace)
+                    .is_some_and(|tree| tree.mark_stale(reason))
+                {
+                    cx.emit(FileListingStale(workspace));
+                }
+            });
+        }));
+    }
+
+    fn refresh_visible_files(&mut self, cx: &App) {
+        if self.executor.is_some()
             && let Some(workspace) = self
                 .model
                 .workspaces
                 .iter()
-                .find(|w| Some(w.id) == self.model.active())
+                .find(|w| self.check_file_visibility(w.id, cx))
         {
             let request = self.files.entry(workspace.id).or_default().refresh(
                 workspace.id,
@@ -1781,10 +1842,38 @@ impl WorkspaceOwner {
             );
             self.run_file_job(request, cx);
         }
-        cx.notify();
     }
+
+    fn check_file_visibility(&self, workspace: crate::WorkspaceId, _cx: &App) -> bool {
+        #[cfg(test)]
+        if _cx
+            .try_global::<crate::local_agent::lifecycle::HealthHub>()
+            .is_none()
+        {
+            return self.model.active() == Some(workspace);
+        }
+        self.files_workspace == Some(workspace) && self.model.active() == Some(workspace)
+    }
+
     fn run_file_job(&mut self, request: crate::files::Request, cx: &App) {
-        let source = self.remote_source(request.workspace, cx);
+        use crate::{content::client, files::Source};
+        let source = self
+            .remote_source(request.workspace, cx)
+            .and_then(|remote| {
+                #[cfg(test)]
+                if cx
+                    .try_global::<crate::local_agent::lifecycle::HealthHub>()
+                    .is_none()
+                {
+                    return Ok(Source::Fixture(remote));
+                }
+                if let Some(remote) = remote {
+                    return Ok(Source::Remote(remote));
+                }
+                let agent = client::OwnerAgent::for_app(cx)?;
+                let target = client::local_target(self, request.workspace, &request.path)?;
+                Ok(Source::Owner(agent, target))
+            });
         if let Some(executor) = &self.executor {
             self.file_jobs
                 .execute(executor.handle(), request, source, self.file_sender.clone());
@@ -1811,14 +1900,13 @@ impl WorkspaceOwner {
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if let Some(request) = self
+        if self
             .files
             .get_mut(&workspace)
-            .and_then(|tree| tree.more(workspace, path))
+            .is_some_and(|tree| tree.more(&path))
         {
-            self.run_file_job(request, cx);
+            cx.notify();
         }
-        cx.notify();
     }
     pub fn open_file(
         &mut self,
@@ -2485,6 +2573,9 @@ pub(crate) struct CatalogPublished {
 impl EventEmitter<CatalogPublished> for WorkspaceOwner {}
 impl EventEmitter<RepoStatusChanged> for WorkspaceOwner {}
 
+pub(crate) struct FileListingStale(pub crate::WorkspaceId);
+impl EventEmitter<FileListingStale> for WorkspaceOwner {}
+
 /// File activation shared by Files and Git status; unchanged files retain the log fallback.
 #[derive(Clone, Debug)]
 pub struct FileOpen {
@@ -2765,6 +2856,7 @@ mod parity_tests {
                 terminal_dir: Some(root.clone()),
                 repo: root.clone(),
                 task_root: None,
+                task_id: None,
                 task_context: false,
                 panel_repo: None,
                 follow,

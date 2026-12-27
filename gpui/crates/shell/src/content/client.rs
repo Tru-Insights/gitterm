@@ -1,0 +1,508 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use gitterm_core::{
+    content::{
+        MAX_FULL_TEXT_LOAD_BYTES, MAX_IMAGE_PREVIEW_BYTES, MAX_INLINE_WEBVIEW_BYTES, is_image_file,
+        repo_content_id,
+    },
+    remote::{
+        client::RemoteAgentBackend,
+        content::{self, ContentClient, FileBytes},
+        protocol::v6 as pb,
+        stage4_client::Stage4Session,
+    },
+};
+use gpui::App;
+use tonic::{Code, Status};
+
+use crate::{
+    WorkspaceId,
+    local_agent::lifecycle::{HealthHub, OwnerTransport},
+    remote_client::source::RemoteSource,
+};
+
+const PREVIEW_NEEDS_AGENT: &str = "Preview needs the GitTerm agent. Start it from GitTerm.";
+const AGENT_DOWN: &str = "This Mac’s agent is unavailable.";
+
+#[derive(Clone)]
+pub(crate) enum OwnerAgent {
+    Live(Arc<Stage4Session>),
+    Preview(Arc<OwnerTransport>),
+}
+
+#[derive(Clone)]
+pub(crate) struct Agent {
+    backend: RemoteAgentBackend,
+    capabilities: Vec<String>,
+}
+
+impl OwnerAgent {
+    pub(crate) fn live(session: Stage4Session) -> Self {
+        Self::Live(Arc::new(session))
+    }
+
+    pub(crate) fn for_app(cx: &App) -> Result<Self, String> {
+        if let Some(live) = cx.try_global::<crate::stage4_live::Stage4Live>() {
+            return live
+                .agent_session()
+                .map(Self::live)
+                .ok_or_else(|| AGENT_DOWN.into());
+        }
+        cx.try_global::<HealthHub>()
+            .map(|health| Self::Preview(health.owner_transport().1))
+            .ok_or_else(|| PREVIEW_NEEDS_AGENT.into())
+    }
+
+    pub(crate) async fn connect(&self) -> Result<Agent, String> {
+        match self {
+            Self::Live(session) => {
+                let backend = session.stage7_backend(None);
+                let capabilities = [content::CAPABILITY, "artifacts_v1", "logs_v1"]
+                    .into_iter()
+                    .filter(|capability| session.has_capability(capability))
+                    .map(str::to_owned)
+                    .collect();
+                Ok(Agent {
+                    backend,
+                    capabilities,
+                })
+            }
+            Self::Preview(transport) => {
+                let connection = transport.for_preview().await?;
+                Ok(Agent {
+                    backend: RemoteAgentBackend::from_owner_channel(
+                        connection.channel,
+                        env!("CARGO_PKG_VERSION"),
+                    ),
+                    capabilities: connection.hello.capabilities,
+                })
+            }
+        }
+    }
+}
+
+pub(crate) fn owner_down(
+    cx: &App,
+) -> Option<impl std::future::Future<Output = &'static str> + use<>> {
+    let online = cx
+        .try_global::<crate::stage4_live::Stage4Live>()
+        .map(crate::stage4_live::Stage4Live::session_online);
+    let preview = if online.is_none() {
+        Some(cx.try_global::<HealthHub>()?.owner_transport().1)
+    } else {
+        None
+    };
+    Some(async move {
+        if let Some(mut online) = online {
+            let _ = online.wait_for(|state| *state == Some(false)).await;
+            AGENT_DOWN
+        } else {
+            if let Some(preview) = preview {
+                preview.wait_for_close().await;
+            }
+            PREVIEW_NEEDS_AGENT
+        }
+    })
+}
+
+pub(crate) async fn run<T: Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    future: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    let mut job = crate::find_sidebar::agent::Job(runtime.spawn(future));
+    (&mut job.0)
+        .await
+        .map_err(|error| format!("Agent request stopped: {error}"))?
+}
+
+impl Agent {
+    pub(crate) async fn from_backend(backend: RemoteAgentBackend) -> Result<Self, String> {
+        let handshake = backend
+            .handshake()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            backend,
+            capabilities: handshake.capabilities,
+        })
+    }
+
+    pub(crate) fn has(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|entry| entry == capability)
+    }
+
+    async fn content(&self, allow_legacy: bool) -> Result<ContentClient, String> {
+        let scoped = self.has(content::CAPABILITY);
+        if !scoped && !allow_legacy {
+            return Err(content::UPDATE_AGENT.into());
+        }
+        ContentClient::new(self.backend.clone(), scoped)
+            .await
+            .map_err(message)
+    }
+
+    pub(crate) async fn documents(
+        &self,
+        workspace_uid: String,
+    ) -> Result<pb::ListDocumentsResponse, String> {
+        self.content(false)
+            .await?
+            .documents(pb::ListDocumentsRequest { workspace_uid })
+            .await
+            .map_err(message)
+    }
+
+    pub(crate) async fn provider_config(
+        &self,
+        workspace_uid: String,
+        root_id: String,
+    ) -> Result<pb::ListProviderConfigResponse, String> {
+        self.content(false)
+            .await?
+            .provider_config(pb::ListProviderConfigRequest {
+                workspace_uid,
+                root_id,
+            })
+            .await
+            .map_err(message)
+    }
+
+    pub(crate) async fn preview_guidelines(&self, target: Target) -> Result<(), String> {
+        match self
+            .content(false)
+            .await?
+            .read(target.read_request(1, None)?)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(status) if status.code() == Code::NotFound => {
+                Err("Edit guidelines · not available in preview".into())
+            }
+            Err(status) => Err(message(status)),
+        }
+    }
+
+    pub(crate) async fn ensure_guidelines(&self, workspace_uid: String) -> Result<(), String> {
+        self.content(false)
+            .await?
+            .ensure_guidelines(pb::EnsureGuidelinesRequest {
+                workspace_uid,
+                kind: pb::GuidelinesKind::Shared.into(),
+            })
+            .await
+            .map_err(message)
+    }
+
+    pub(crate) async fn picker(
+        &self,
+        path: String,
+        legacy_remote: bool,
+    ) -> Result<pb::ListDirResponse, String> {
+        self.content(legacy_remote)
+            .await?
+            .list(pb::ListDirRequest {
+                workspace_id: content::PICKER_WORKSPACE.into(),
+                root: "/".into(),
+                current_dir: path,
+                show_hidden: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(message)
+    }
+}
+
+pub(crate) async fn remote_agent(source: &RemoteSource) -> Result<Agent, String> {
+    let backend = source.client.backend(&source.spec.remote)?;
+    Agent::from_backend(backend).await
+}
+
+async fn remote_target(
+    agent: &Agent,
+    source: &RemoteSource,
+    path: &Path,
+) -> Result<Target, String> {
+    let root = Path::new(&source.spec.root);
+    let key = &source.spec.workspace_id;
+    if !Path::new(key).is_absolute() {
+        return Target::new(key.clone(), "workspace".into(), root, path);
+    }
+    let catalog = agent
+        .backend
+        .catalog_host_rows()
+        .await
+        .map_err(|error| error.to_string())?;
+    let admitted = agent
+        .backend
+        .resolve_catalog_checkout(catalog.catalog_id, source.spec.root.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    let row = catalog
+        .rows
+        .iter()
+        .find(|row| row.workspace_uid == admitted.workspace_uid)
+        .ok_or("This workspace is unavailable in the agent catalog.")?;
+    let (root, id) = root_for(path, Path::new(&row.root), &row.repos)
+        .ok_or("The path is outside this workspace's folders.")?;
+    Target::new(row.workspace_uid.clone(), id, &root, path)
+}
+
+pub(crate) async fn read_remote(
+    source: &RemoteSource,
+    path: &Path,
+    signature: Option<pb::FileSignature>,
+) -> Result<FileBytes, String> {
+    let agent = remote_agent(source).await?;
+    if agent.has(content::CAPABILITY) {
+        return remote_target(&agent, source, path)
+            .await?
+            .read(&agent, path, signature)
+            .await;
+    }
+    agent
+        .content(true)
+        .await?
+        .read(pb::ReadFileRequest {
+            workspace_id: source.spec.workspace_id.clone(),
+            root: source.spec.root.clone(),
+            path: path.to_string_lossy().into_owned(),
+            max_bytes: max_file_bytes(path),
+            ..Default::default()
+        })
+        .await
+        .map_err(message)
+}
+
+pub(crate) async fn list_remote(
+    source: &RemoteSource,
+    path: &Path,
+    show_hidden: bool,
+) -> Result<pb::ListDirResponse, String> {
+    let agent = remote_agent(source).await?;
+    if agent.has(content::CAPABILITY) {
+        return remote_target(&agent, source, path)
+            .await?
+            .list(&agent, show_hidden)
+            .await;
+    }
+    agent
+        .content(true)
+        .await?
+        .list(pb::ListDirRequest {
+            workspace_id: source.spec.workspace_id.clone(),
+            root: source.spec.root.clone(),
+            current_dir: path.to_string_lossy().into_owned(),
+            show_hidden,
+            ..Default::default()
+        })
+        .await
+        .map_err(message)
+}
+
+fn message(status: Status) -> String {
+    match status.code() {
+        Code::Unimplemented => content::UPDATE_AGENT.into(),
+        Code::PermissionDenied | Code::InvalidArgument => {
+            "GitTerm could not admit this path to the workspace.".into()
+        }
+        Code::Unavailable => "The workspace's agent is unavailable.".into(),
+        Code::NotFound => "The requested content could not be found.".into(),
+        _ => status.message().into(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub(crate) workspace_uid: String,
+    pub(crate) root_id: String,
+    pub(crate) relative: PathBuf,
+    pub(crate) provider_checkout_id: String,
+}
+
+impl Target {
+    pub(crate) fn new(
+        workspace_uid: String,
+        root_id: String,
+        root: &Path,
+        path: &Path,
+    ) -> Result<Self, String> {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| "The path is outside this workspace's folders.")?;
+        Ok(Self {
+            workspace_uid,
+            root_id,
+            relative: relative.to_owned(),
+            provider_checkout_id: String::new(),
+        })
+    }
+
+    fn relative(&self) -> Result<String, String> {
+        let relative = self.relative.to_str().ok_or("This path is not UTF-8.")?;
+        if relative.starts_with('/') || relative.split('/').any(|part| part == "..") {
+            return Err("A path within the workspace is required.".into());
+        }
+        Ok(relative.into())
+    }
+
+    pub(crate) fn read_request(
+        &self,
+        max_bytes: u64,
+        signature: Option<pb::FileSignature>,
+    ) -> Result<pb::ReadFileRequest, String> {
+        Ok(pb::ReadFileRequest {
+            workspace_uid: self.workspace_uid.clone(),
+            root_id: self.root_id.clone(),
+            relative_path: self.relative()?,
+            provider_checkout_id: self.provider_checkout_id.clone(),
+            max_bytes,
+            if_signature: signature,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) async fn read(
+        &self,
+        agent: &Agent,
+        path: &Path,
+        signature: Option<pb::FileSignature>,
+    ) -> Result<FileBytes, String> {
+        agent
+            .content(false)
+            .await?
+            .read(self.read_request(max_file_bytes(path), signature)?)
+            .await
+            .map_err(message)
+    }
+
+    pub(crate) async fn list(
+        &self,
+        agent: &Agent,
+        show_hidden: bool,
+    ) -> Result<pb::ListDirResponse, String> {
+        agent
+            .content(false)
+            .await?
+            .list(pb::ListDirRequest {
+                workspace_uid: self.workspace_uid.clone(),
+                root_id: self.root_id.clone(),
+                relative_path: self.relative()?,
+                show_hidden,
+                ..Default::default()
+            })
+            .await
+            .map_err(message)
+    }
+}
+
+pub(crate) fn max_file_bytes(path: &Path) -> u64 {
+    if is_image_file(path) {
+        MAX_IMAGE_PREVIEW_BYTES
+    } else if super::actions::is_rendered(path) {
+        MAX_INLINE_WEBVIEW_BYTES
+    } else {
+        MAX_FULL_TEXT_LOAD_BYTES
+    }
+}
+
+pub(crate) fn root_for(path: &Path, dir: &Path, repos: &[String]) -> Option<(PathBuf, String)> {
+    let (plans, docs) = gitterm_core::workspace_config::document_roots(dir);
+    let home = [
+        (dir.to_owned(), "workspace".into()),
+        (plans, "plans".into()),
+        (docs, "docs".into()),
+    ];
+    home.into_iter()
+        .chain(
+            repos
+                .iter()
+                .filter(|repo| Path::new(repo) != dir)
+                .map(|repo| (PathBuf::from(repo), repo_content_id(repo))),
+        )
+        .filter(|(root, _)| path.starts_with(root))
+        .max_by_key(|(root, _)| root.components().count())
+}
+
+pub(crate) fn local_target(
+    owner: &crate::WorkspaceOwner,
+    workspace: WorkspaceId,
+    path: &Path,
+) -> Result<Target, String> {
+    let saved = owner
+        .iced_workspace(workspace)
+        .ok_or("This workspace is unavailable in the catalog.")?;
+    let uid = saved
+        .workspace_uid
+        .clone()
+        .ok_or("This workspace has no catalog identity.")?;
+    if let Some(context) = owner
+        .model
+        .active_sessions
+        .get(&workspace)
+        .and_then(|id| owner.model.session_contexts.get(id))
+        && let (Some(task), Some(root)) = (&context.task_id, &context.task_root)
+        && path.starts_with(root)
+    {
+        return Target::new(uid, format!("task:{task}"), root, path);
+    }
+    let home = Path::new(&saved.dir);
+    let guidelines = gitterm_core::guidelines::guidelines_path;
+    if let Some(catalog) = owner.iced_catalog()
+        && path == guidelines(&catalog.source)
+    {
+        return Target::new(uid, "guidelines".into(), &catalog.source, path);
+    }
+    let (root, id) = root_for(path, home, &saved.repos)
+        .ok_or("The path is outside this workspace's folders.")?;
+    Target::new(uid, id, &root, path)
+}
+
+pub(crate) fn picker_listing(
+    result: Result<pb::ListDirResponse, String>,
+    requested: gitterm_core::content::source::SourcePath,
+) -> gitterm_core::content::source::SourceDirListing {
+    use gitterm_core::content::source::{SourceDirEntry, SourceDirListing, SourcePath};
+    let path = |value: String| match &requested {
+        SourcePath::Local(_) => SourcePath::Local(value.into()),
+        SourcePath::Remote(_) => SourcePath::Remote(value),
+    };
+    match result {
+        Ok(listing) => {
+            let parent = Path::new(&listing.current_dir)
+                .parent()
+                .map(|dir| path(dir.to_string_lossy().into_owned()));
+            SourceDirListing {
+                tab_id: 0,
+                display_dir: format!("{}/", listing.current_dir.trim_end_matches('/')),
+                current_dir: path(listing.current_dir),
+                parent,
+                entries: listing
+                    .entries
+                    .into_iter()
+                    .filter(|entry| entry.is_dir)
+                    .map(|entry| SourceDirEntry {
+                        name: entry.name,
+                        path: path(entry.path),
+                        is_dir: entry.is_dir,
+                        is_git_repo: entry.is_git_repo,
+                    })
+                    .collect(),
+                error: None,
+            }
+        }
+        Err(error) => SourceDirListing {
+            tab_id: 0,
+            display_dir: requested.display(),
+            current_dir: requested,
+            parent: None,
+            entries: Vec::new(),
+            error: Some(error),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests;

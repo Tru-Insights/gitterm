@@ -97,8 +97,8 @@ fn large_directory_pages_in_sorted_order() {
             .iter()
             .any(|row| matches!(row, Row::More { .. }))
     );
-    let request = tree.more(WorkspaceId::fixture(1), child).unwrap();
-    finish(&mut tree, request);
+    fs::remove_dir_all(&child).unwrap();
+    assert!(tree.more(&child));
     assert_eq!(names(&tree).len(), PAGE_SIZE + 3);
     assert_eq!(names(&tree)[PAGE_SIZE + 2], "2002");
     assert!(
@@ -164,7 +164,7 @@ fn jobs_use_owners_runtime_and_publish_errors_without_panicking() {
     let mut jobs = FileJobs::default();
     let mut tree = FileTree::default();
     let request = tree.refresh(WorkspaceId::fixture(1), dir.path().join("missing"));
-    jobs.execute(runtime.handle(), request, Ok(None), sender);
+    jobs.execute(runtime.handle(), request, Ok(Source::Fixture(None)), sender);
     let outcome = runtime.block_on(async { receiver.recv().await.unwrap() });
     tree.complete(outcome);
     assert!(matches!(&tree.rows()[0], Row::Error { .. }));

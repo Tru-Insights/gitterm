@@ -259,36 +259,93 @@ fn write_controls_change_nothing_and_show_their_notice(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn edit_guidelines_opens_viewer_when_file_exists(cx: &mut TestAppContext) {
+fn edit_guidelines_opens_viewer_when_agent_admits_file(cx: &mut TestAppContext) {
+    use crate::chat::agent_fixture::{AgentFixture, STAGE4_FIXTURE_KEYCHAIN_LIBRARY};
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (f, cx) = fixture(cx, true);
+    let root = f._root.path();
+    let home = root.join("guidelines-home");
+    let presentation = root.join("guidelines-presentation");
+    for directory in [&home, &presentation] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    crate::stage4_trace_tests::build_library(
+        root,
+        &root.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+    let agent = AgentFixture::start_for_stage4_audit(&home, &f.source, root, &presentation);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    cx.update(|_, cx| {
+        cx.set_global(crate::local_agent::lifecycle::HealthHub::fixture(
+            runtime.handle().clone(),
+            agent.state_dir.clone(),
+        ));
+    });
     let before = snapshot(&f.source);
     click(cx, "pstrip-settings");
     click(cx, "settings-edit-guidelines");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(40));
+        draw(cx);
+        let opened = cx.read(|cx| {
+            let shell = f.shell.read(cx);
+            let workspace = shell.active(cx).workspace.id;
+            let content = shell.content.read(cx);
+            if let Some(sheet) = &shell.settings_sheet {
+                assert!(
+                    sheet.read(cx).notice().is_none(),
+                    "{:?}",
+                    sheet.read(cx).notice()
+                );
+            }
+            let Some(id) = shell.session_viewer_pane(workspace, cx) else {
+                return false;
+            };
+            assert!(content.failure(&id).is_none(), "{:?}", content.failure(&id));
+            content
+                .document(&id)
+                .is_some_and(|document| document.html().contains("fixture guidelines text"))
+        });
+        if opened {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "guidelines file did not open in the viewer"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(cx.debug_bounds("settings-card").is_none(), "sheet closes");
-    let opened = cx.read(|cx| {
-        let shell = f.shell.read(cx);
-        let state = shell.active(cx);
-        let path = f.source.join("agent-guidelines.md");
-        state
-            .panes
-            .contains_key(&content_pane_id(state.workspace.id, &path))
-    });
-    assert!(opened, "guidelines file opens in the viewer");
     assert_eq!(snapshot(&f.source), before);
 }
 
 #[gpui::test]
-fn edit_guidelines_without_file_shows_notice_and_creates_nothing(cx: &mut TestAppContext) {
+fn edit_guidelines_without_agent_keeps_preview_sheet_and_creates_nothing(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (f, cx) = fixture(cx, false);
     let before = snapshot(&f.source);
     click(cx, "pstrip-settings");
     click(cx, "settings-edit-guidelines");
-    assert_eq!(
-        notice(&f, cx).as_deref(),
-        Some("Edit guidelines \u{00B7} not available in preview")
-    );
+    cx.read(|cx| {
+        let sheet = f.shell.read(cx).settings_sheet.as_ref().unwrap();
+        assert_eq!(
+            sheet.read(cx).notice(),
+            Some("Preview needs the GitTerm agent. Start it from GitTerm.")
+        );
+    });
     assert!(
         cx.debug_bounds("settings-card").is_some(),
         "sheet stays open"

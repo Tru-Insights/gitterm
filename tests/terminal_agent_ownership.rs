@@ -177,6 +177,7 @@ exit 7
                 rows: 24,
                 adopt_codex_session_id: None,
                 local_browser: false,
+                ensure_workspace_docs: false,
             };
             let started = client
                 .start_managed_terminal_for(

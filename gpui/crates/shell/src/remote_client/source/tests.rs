@@ -251,6 +251,7 @@ fn remote_parity_live_directory_listing_and_file_preview(cx: &mut TestAppContext
                 "remote".into(),
                 crate::content::window::ContentRequest {
                     remote: Some(source),
+                    local: None,
                     root: ROOT.into(),
                     relative: "src/example.rs".into(),
                     workspace: 1,
@@ -260,7 +261,7 @@ fn remote_parity_live_directory_listing_and_file_preview(cx: &mut TestAppContext
                 window,
                 cx,
             );
-            content.select(Some("remote".into()));
+            content.select(Some("remote".into()), cx);
         })
     });
     let deadline = Instant::now() + Duration::from_secs(10);

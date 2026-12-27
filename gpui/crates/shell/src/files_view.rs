@@ -134,6 +134,15 @@ impl FilesView {
             cx.observe(&owner, |this, _, cx| this.sync(cx)).detach();
             cx.subscribe(
                 &owner,
+                |this, _, event: &crate::owner::FileListingStale, cx| {
+                    if event.0 == this.workspace {
+                        this.sync(cx);
+                    }
+                },
+            )
+            .detach();
+            cx.subscribe(
+                &owner,
                 |this, _, published: &crate::owner::CatalogPublished, cx| {
                     if published.changed_files.contains(&this.workspace) {
                         this.sync(cx);

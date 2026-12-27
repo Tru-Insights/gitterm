@@ -1920,6 +1920,7 @@ fn terminal_launch(app: &Desktop) -> AgentSessionLaunch {
         rows: 24,
         adopt_codex_session_id: None,
         local_browser: false,
+        ensure_workspace_docs: false,
     }
 }
 

@@ -15,7 +15,7 @@ use gitterm_core::remote::{
     stage4_client::LocalAgent,
 };
 use tokio::{
-    sync::{OnceCell, mpsc, watch},
+    sync::{Mutex, OnceCell, mpsc, watch},
     time::Instant,
 };
 use tonic::{Code, Request, Status, Streaming, transport::Channel};
@@ -153,6 +153,73 @@ enum Down {
     Other(String),
 }
 
+#[derive(Clone)]
+pub(crate) struct OwnerSocket {
+    pub(crate) channel: Channel,
+    pub(crate) hello: pb::HandshakeResponse,
+    socket: watch::Receiver<ConnectionState>,
+    generation: ConnectionState,
+}
+
+#[derive(Default)]
+pub(crate) struct OwnerTransport {
+    open: Mutex<Option<OwnerSocket>>,
+    #[cfg(test)]
+    fixture_root: Option<PathBuf>,
+}
+
+impl OwnerTransport {
+    async fn connect(&self, root: PathBuf) -> Result<OwnerSocket, Down> {
+        let mut connection = self.open.lock().await;
+        if let Some(open) = connection.as_ref().filter(|open| {
+            matches!(open.generation, ConnectionState::Connected(_))
+                && *open.socket.borrow() == open.generation
+        }) {
+            return Ok(open.clone());
+        }
+        *connection = None;
+        let opened = OwnerSocket::open(root).await?;
+        *connection = Some(opened.clone());
+        Ok(opened)
+    }
+
+    pub(crate) async fn for_preview(&self) -> Result<OwnerSocket, String> {
+        let unavailable = || "Preview needs the GitTerm agent. Start it from GitTerm.".to_owned();
+        #[cfg(not(test))]
+        let root = super::super::system_agent_root();
+        #[cfg(test)]
+        let root = self
+            .fixture_root
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(super::super::system_agent_root);
+        let root = root.map_err(|_| unavailable())?;
+        match tokio::time::timeout(CONNECT_TIMEOUT, self.connect(root)).await {
+            Ok(Ok(connection)) => Ok(connection),
+            Ok(Err(Down::ClientFloor)) => Err(APP_OLDER.into()),
+            _ => Err(unavailable()),
+        }
+    }
+
+    pub(crate) async fn wait_for_close(&self) {
+        let Some(connection) = self.open.lock().await.clone() else {
+            return;
+        };
+        let mut socket = connection.socket;
+        let _ = socket
+            .wait_for(|state| *state != connection.generation)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(root: PathBuf) -> Self {
+        Self {
+            fixture_root: Some(root),
+            ..Self::default()
+        }
+    }
+}
+
 impl From<Status> for Down {
     fn from(status: Status) -> Self {
         match status.code() {
@@ -181,7 +248,7 @@ struct Connection {
     health: Option<pb::AgentHealth>,
 }
 
-impl Connection {
+impl OwnerSocket {
     async fn open(root: PathBuf) -> Result<Self, Down> {
         let agent = tokio::task::spawn_blocking(move || LocalAgent::read(&root))
             .await
@@ -214,6 +281,25 @@ impl Connection {
             .handshake(request)
             .await?
             .into_inner();
+        let generation = *socket.borrow();
+        Ok(Self {
+            channel,
+            hello,
+            socket,
+            generation,
+        })
+    }
+}
+
+impl Connection {
+    async fn open(
+        OwnerSocket {
+            channel,
+            hello,
+            socket,
+            ..
+        }: OwnerSocket,
+    ) -> Result<Self, Down> {
         let mut client = LifecycleClient::new(channel);
         let updates = if capability(&hello, "lifecycle_v1") {
             match client.watch(owner_request(pb::WatchHealthRequest {})).await {
@@ -376,6 +462,7 @@ fn publish(tx: &watch::Sender<Row>, row: Row) {
 
 pub(super) async fn run(
     package: Arc<OnceCell<Option<Bundle>>>,
+    transport: Arc<OwnerTransport>,
     modes: watch::Receiver<Mode>,
     commands: mpsc::Receiver<Command>,
     rows: watch::Sender<Row>,
@@ -395,12 +482,13 @@ pub(super) async fn run(
             return;
         }
     };
-    monitor(env, package, modes, commands, rows).await;
+    monitor(env, package, transport, modes, commands, rows).await;
 }
 
 async fn monitor(
     env: Environment,
     package: Arc<OnceCell<Option<Bundle>>>,
+    transport: Arc<OwnerTransport>,
     mut modes: watch::Receiver<Mode>,
     mut commands: mpsc::Receiver<Command>,
     rows: watch::Sender<Row>,
@@ -410,26 +498,29 @@ async fn monitor(
     let mut start_error = None;
     let mut rejected = None;
     loop {
-        let result =
-            match tokio::time::timeout(CONNECT_TIMEOUT, Connection::open(env.root.clone())).await {
-                Ok(Ok(mut connection)) => {
-                    delay = Duration::from_secs(1);
-                    starting = None;
-                    start_error = None;
-                    connected(
-                        &env,
-                        &mut connection,
-                        &package,
-                        &mut modes,
-                        &mut commands,
-                        &rows,
-                        &mut rejected,
-                    )
-                    .await
-                }
-                Ok(Err(error)) => error,
-                Err(_) => Down::Unavailable("This Mac's agent did not answer in time.".into()),
-            };
+        let result = match tokio::time::timeout(CONNECT_TIMEOUT, async {
+            Connection::open(transport.connect(env.root.clone()).await?).await
+        })
+        .await
+        {
+            Ok(Ok(mut connection)) => {
+                delay = Duration::from_secs(1);
+                starting = None;
+                start_error = None;
+                connected(
+                    &env,
+                    &mut connection,
+                    &package,
+                    &mut modes,
+                    &mut commands,
+                    &rows,
+                    &mut rejected,
+                )
+                .await
+            }
+            Ok(Err(error)) => error,
+            Err(_) => Down::Unavailable("This Mac's agent did not answer in time.".into()),
+        };
         if matches!(result, Down::ClientFloor) {
             publish(&rows, Row::new(APP_OLDER));
             return;
