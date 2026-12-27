@@ -815,21 +815,30 @@ fn resolve_legacy_views(
     remote: &RemoteAgentConfig,
     catalog: &[AgentWorkspace],
 ) -> Result<LegacyViewResolution, String> {
-    let Some(legacy) = file.extra.get("legacy_host_views") else {
+    let Some(legacy) = file
+        .extra
+        .get("legacy_host_views")
+        .and_then(|value| value.as_array())
+    else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let views: Vec<LegacyHostView> = serde_json::from_value(legacy.clone())
-        .map_err(|error| format!("Read legacy host views: {error}"))?;
     let mut resolved = Vec::new();
     let mut missing = Vec::new();
-    for view in views.into_iter().filter(|view| view.remote_id == remote.id) {
-        if view.root == "/" {
+    for view in legacy {
+        let Ok(view) = <LegacyHostView as serde::Deserialize>::deserialize(view) else {
+            continue;
+        };
+        if view.remote_id != remote.id || view.root == "/" {
             continue;
         }
         let target = if Path::new(&view.workspace_id).is_absolute() {
-            client
-                .resolve_workspace_checkout(remote, Path::new(&view.root))
-                .and_then(|uid| unique(catalog, &uid))
+            match client.resolve_workspace_checkout(remote, Path::new(&view.root)) {
+                Ok(uid) => unique(catalog, &uid),
+                Err(error) if error.is_transport_unavailable() || error.is_timed_out() => {
+                    return Err(error.to_string());
+                }
+                Err(error) => Err(error.to_string()),
+            }
         } else {
             unique_name(catalog, &view.workspace_id)
         };
@@ -843,10 +852,11 @@ fn resolve_legacy_views(
                     resolved.push((host.clone(), view));
                 }
             }
-            _ => missing.push(format!(
+            _ if view.open => missing.push(format!(
                 "{} needs a workspace on {}",
                 view.name, remote.name
             )),
+            _ => {}
         }
     }
     Ok((resolved, missing))
@@ -2820,6 +2830,8 @@ mod tests {
     mod stream_fixture;
 
     use super::*;
+    use gitterm_core::remote::client::{RemoteAgentClientError, rpc_failed};
+
     fn remote() -> RemoteAgentConfig {
         serde_json::from_value(serde_json::json!({"id":"mini","name":"Mac Mini","endpoint":"http://127.0.0.1:1","auth":{"type":"token","token_ref":"fixture"}})).unwrap()
     }
@@ -2833,6 +2845,86 @@ mod tests {
             agent_enabled: true,
         }
     }
+    fn legacy_view(workspace_id: &str, open: bool) -> serde_json::Value {
+        serde_json::json!({
+            "remote_id": "mini", "workspace_id": workspace_id, "root": "/host/work",
+            "name": workspace_id, "open": open, "selected": false
+        })
+    }
+
+    #[test]
+    fn unmatched_legacy_entries_only_warn_when_open_and_keep_refreshing() {
+        let client = Fake {
+            checkout_error: Some(rpc_failed(
+                "resolve host workspace",
+                tonic::Status::permission_denied("checkout was rejected"),
+            )),
+            ..Fake::default()
+        };
+        let good = host();
+        let mut duplicate = host();
+        duplicate.name = "Duplicate".into();
+        let mut no_uid = host();
+        no_uid.name = "No UID".into();
+        no_uid.workspace_uid = None;
+        let catalog = [good.clone(), duplicate.clone(), duplicate, no_uid];
+        for open in [false, true] {
+            let entries = [
+                legacy_view("/refused", open),
+                legacy_view("Missing", open),
+                legacy_view("Duplicate", open),
+                legacy_view("No UID", open),
+                serde_json::Value::Null,
+                legacy_view(&good.name, false),
+            ];
+            let mut file = WorkspacesFile::default();
+            let saved = serde_json::json!(entries);
+            file.extra.insert("legacy_host_views".into(), saved.clone());
+            let (resolved, notices) =
+                resolve_legacy_views(&file, &client, &remote(), &catalog).unwrap();
+            let [(row, view)] = resolved.as_slice() else {
+                panic!("expected the good entry to resolve");
+            };
+            assert_eq!(row.workspace_uid, good.workspace_uid);
+            assert!(!view.open);
+            assert_eq!(file.extra["legacy_host_views"], saved);
+            if open {
+                assert_eq!(
+                    notices,
+                    ["/refused", "Missing", "Duplicate", "No UID"]
+                        .map(|name| format!("{name} needs a workspace on Mac Mini"))
+                );
+            } else {
+                assert!(notices.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_workspace_timeout_and_disconnect_reach_retry() {
+        for status in [
+            tonic::Status::unavailable("fixture host offline"),
+            tonic::Status::deadline_exceeded("fixture timed out"),
+            tonic::Status::cancelled("Timeout expired"),
+        ] {
+            let error = rpc_failed("resolve host workspace", status);
+            let expected = error.to_string();
+            let client = Fake {
+                checkout_error: Some(error),
+                ..Fake::default()
+            };
+            let mut file = WorkspacesFile::default();
+            file.extra.insert(
+                "legacy_host_views".into(),
+                serde_json::json!([legacy_view("/host/work", false)]),
+            );
+            assert_eq!(
+                resolve_legacy_views(&file, &client, &remote(), &[]).err(),
+                Some(expected)
+            );
+        }
+    }
+
     fn chat() -> RunningClaudeChat {
         RunningClaudeChat {
             chat_id: "chat-handle".into(),
@@ -3480,6 +3572,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         catalog: Option<Vec<AgentWorkspace>>,
+        checkout_error: Option<RemoteAgentClientError>,
         tab_requests: Option<std::sync::atomic::AtomicUsize>,
         summary_requests: std::sync::Mutex<Vec<Vec<String>>>,
         summary_gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -3503,9 +3596,16 @@ mod tests {
             &self,
             remote: &RemoteAgentConfig,
             cwd: &Path,
-        ) -> Result<String, String> {
-            workspace_containing(&self.list_workspaces(remote)?, cwd, &remote.name)
+        ) -> Result<String, RemoteAgentClientError> {
+            if let Some(error) = self.checkout_error.clone() {
+                return Err(error);
+            }
+            let rows = self
+                .list_workspaces(remote)
+                .map_err(RemoteAgentClientError::new)?;
+            workspace_containing(&rows, cwd, &remote.name)
                 .map(|row| host_workspace_key(row).to_owned())
+                .map_err(RemoteAgentClientError::new)
         }
 
         fn admit_workspace_checkout(

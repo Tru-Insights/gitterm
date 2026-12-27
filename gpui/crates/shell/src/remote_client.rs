@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use gitterm_core::remote::{
-    client::{RemoteAgentBackend, RemoteAgentHandshake},
+    client::{RemoteAgentBackend, RemoteAgentClientError, RemoteAgentHandshake},
     config::RemoteAgentConfig,
     phone_panel::{PairedPhoneInfo, PhonePairing},
     source::{SourceDirListing, SourceHost, SourcePath},
@@ -56,8 +56,10 @@ pub trait RemoteClient: Send + Sync {
         &self,
         _remote: &RemoteAgentConfig,
         _cwd: &Path,
-    ) -> Result<String, String> {
-        Err("Host workspace lookup unavailable".into())
+    ) -> Result<String, RemoteAgentClientError> {
+        Err(RemoteAgentClientError::new(
+            "Host workspace lookup unavailable",
+        ))
     }
     fn admit_workspace_checkout(
         &self,
@@ -613,23 +615,30 @@ impl RemoteClient for AgentClient {
         &self,
         remote: &RemoteAgentConfig,
         cwd: &Path,
-    ) -> Result<String, String> {
-        let backend = self.backend(remote)?;
+    ) -> Result<String, RemoteAgentClientError> {
+        let backend = self.backend(remote).map_err(RemoteAgentClientError::new)?;
         let cwd = cwd
             .to_str()
-            .ok_or("Host checkout path is not UTF-8")?
+            .ok_or_else(|| RemoteAgentClientError::new("Host checkout path is not UTF-8"))?
             .to_owned();
         block_on(async {
-            let catalog = backend
-                .catalog_host_rows()
-                .await
-                .map_err(|error| error.to_string())?;
-            backend
-                .resolve_catalog_checkout(catalog.catalog_id, cwd)
-                .await
-                .map(|admitted| admitted.workspace_uid)
-                .map_err(|error| error.to_string())
-        })?
+            // The relay shares a streaming channel with no per-call deadline.
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let catalog = backend.catalog_host_rows().await?;
+                backend
+                    .resolve_catalog_checkout(catalog.catalog_id, cwd)
+                    .await
+                    .map(|admitted| admitted.workspace_uid)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(gitterm_core::remote::client::rpc_failed(
+                    "resolve host workspace",
+                    tonic::Status::deadline_exceeded("The host did not answer in time"),
+                ))
+            })
+        })
+        .map_err(RemoteAgentClientError::new)?
     }
     fn admit_workspace_checkout(
         &self,
