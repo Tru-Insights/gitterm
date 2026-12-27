@@ -224,24 +224,24 @@ impl FolderQuery {
     pub(crate) async fn repo_guidelines(
         self,
         path: PathBuf,
-    ) -> Result<Option<pb::FolderGuidelines>, String> {
+    ) -> Result<pb::FolderGuidelines, String> {
+        let unavailable = "Could not check guidelines for this repo.";
         match self {
             Self::Owner { owner, runtime } => {
                 run(&runtime, async move {
-                    let rows = owner
+                    let mut rows = owner
                         .connect()
                         .await?
                         .folder_facts(vec![path.clone()], None, Some(path.clone()))
                         .await?;
-                    Ok(rows
-                        .into_iter()
-                        .find(|(dir, _)| *dir == path)
-                        .and_then(|(_, row)| row.guidelines))
+                    rows.remove(&path)
+                        .and_then(|row| row.guidelines)
+                        .ok_or_else(|| unavailable.into())
                 })
                 .await
             }
             #[cfg(test)]
-            Self::Fixture(_) => Ok(None),
+            Self::Fixture(_) => Err(unavailable.into()),
         }
     }
 }
@@ -548,7 +548,7 @@ pub(crate) struct RemoteContent {
     availability: tokio::sync::watch::Sender<ActionAvailability>,
 }
 
-pub(crate) const REMOTE_AGENT_DOWN: &str = "The file’s owning agent is unavailable.";
+pub(crate) const REMOTE_AGENT_DOWN: &str = "Can’t reach the Mac this file is on.";
 
 impl RemoteContent {
     pub(crate) fn new(capabilities: &[String]) -> Self {

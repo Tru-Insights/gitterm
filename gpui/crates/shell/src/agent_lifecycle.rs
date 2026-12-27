@@ -18,6 +18,13 @@ mod tests;
 pub(crate) use connection::OwnerTransport;
 #[cfg(test)]
 pub(crate) use connection::audit_update;
+#[cfg(test)]
+pub(crate) async fn agent_without_folder_facts(
+    root: &std::path::Path,
+) -> impl Future<Output = ()> + use<> {
+    let fixture = connection::agent_without_folder_facts(root).await;
+    async move { fixture.stop().await }
+}
 use row::{Action, Row};
 
 /// Bridge for synchronous unary RPC callers that already run in a background job.

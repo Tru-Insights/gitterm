@@ -228,9 +228,9 @@ pub struct OwnerWorkspaceEdit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_park_claim: Option<String>,
     /// The workspace receiving a transient Work claim on this edit.
-    /// STAGE9-FLOOR: older agents ignore this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claims_new_chats: Option<String>,
+    /// STAGE9-FLOOR: older agents ignore this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opened_folder: Option<String>,
     pub closed: Vec<String>,

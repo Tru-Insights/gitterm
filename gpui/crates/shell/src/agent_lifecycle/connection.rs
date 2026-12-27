@@ -635,6 +635,8 @@ pub(crate) async fn audit_update(root: PathBuf) -> Box<Status> {
 #[cfg(test)]
 #[path = "connection_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::agent_without_folder_facts;
 
 async fn connected(
     env: &Environment,

@@ -102,6 +102,9 @@ pub enum Edit {
     Color(WorkspaceColor),
 }
 
+pub(crate) const REPO_SETTINGS_PENDING: &str =
+    "The owning agent has not published this repo's settings";
+
 impl<C> WorkspacesFile<C> {
     pub fn edit_workspace_env(
         &mut self,
@@ -127,8 +130,7 @@ impl<C> WorkspacesFile<C> {
             edit.apply(&mut ws.env_overrides, Some(base));
             ws.env = layered_env(base, &ws.env_overrides);
         } else {
-            let key = key_for(ws.home_dir(), ws.location.as_ref())
-                .ok_or("The owning agent has not published this repo's settings")?;
+            let key = key_for(ws.home_dir(), ws.location.as_ref()).ok_or(REPO_SETTINGS_PENDING)?;
             let base = self
                 .repos
                 .iter_mut()

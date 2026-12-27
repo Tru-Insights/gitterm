@@ -137,7 +137,7 @@ impl pb::lifecycle_server::Lifecycle for Lifecycle {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     socket: oneshot::Receiver<std::net::TcpStream>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -185,13 +185,26 @@ impl Fixture {
         Self { socket, task }
     }
 
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         if let Err(error) = self.socket.await.unwrap().shutdown(Shutdown::Both) {
             assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
         }
         self.task.abort();
         let _ = self.task.await;
     }
+}
+
+pub(crate) async fn agent_without_folder_facts(root: &Path) -> Fixture {
+    Fixture::start(
+        root,
+        Handshake {
+            calls: Default::default(),
+            version: "6.0.0+1",
+            lifecycle: false,
+        },
+        None,
+    )
+    .await
 }
 
 async fn row(rx: &mut watch::Receiver<Row>, check: impl Fn(&Row) -> bool) {

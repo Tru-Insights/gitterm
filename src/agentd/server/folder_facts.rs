@@ -87,10 +87,11 @@ pub(super) async fn read(
                 DEADLINE,
                 tokio::task::spawn_blocking(move || {
                     let mut row = inspect(&reservation.0, list);
-                    if let (Some(path), Some((root, settings))) = (&row.canonical_path, guidelines)
-                    {
-                        row.guidelines =
-                            repo_guidelines(Path::new(path), &root, settings.as_deref());
+                    let path = row.canonical_path.as_deref().map(Path::new).or_else(|| {
+                        (row.is_directory == Some(false)).then_some(reservation.0.as_path())
+                    });
+                    if let (Some(path), Some((root, settings))) = (path, guidelines) {
+                        row.guidelines = repo_guidelines(path, &root, settings.as_deref());
                     }
                     row
                 }),
@@ -257,6 +258,37 @@ mod tests {
         assert!(facts.off);
         assert_eq!(facts.exclusions, [exclusion]);
         assert!(rows[1].guidelines.is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_folder_still_reports_repo_guidelines() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("missing");
+        let path = path.to_str().unwrap().to_owned();
+        guidelines::save_settings(
+            root.path(),
+            &guidelines::GuidelinesSettings {
+                enabled: true,
+                off_repos: vec![path.clone()],
+            },
+        )
+        .unwrap();
+        let response = read(
+            FolderFactsRequest {
+                paths: vec![path.clone()],
+                guidelines_path: Some(path.clone()),
+                ..Default::default()
+            },
+            Some((root.path().to_owned(), None)),
+        )
+        .await
+        .unwrap();
+        let row = &response.rows[0];
+        assert_eq!(row.is_directory, Some(false));
+        assert!(row.canonical_path.is_none());
+        let facts = row.guidelines.as_ref().unwrap();
+        assert_eq!(facts.repo_path, path);
+        assert!(facts.off);
     }
 
     #[tokio::test]

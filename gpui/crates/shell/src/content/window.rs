@@ -520,6 +520,7 @@ impl ContentWindow {
                 None => prepare.await,
             };
             _ = this.update(cx, |this, cx| {
+                let outage = this.availability(&key, cx).and_then(|state| state.reason);
                 let Some(entry) = this
                     .entries
                     .get_mut(&key)
@@ -530,13 +531,18 @@ impl ContentWindow {
                 entry.read = None;
                 match result {
                     Err(error) if entry.viewer.document().is_some() => {
-                        if entry.stale.as_ref() != Some(&error) {
-                            entry.stale = Some(error);
+                        let stale = Some(outage.map_or(error, |reason| reason.to_string()));
+                        if entry.stale != stale {
+                            entry.stale = stale;
                             cx.notify();
                         }
                     }
                     result => {
-                        entry.stale = None;
+                        entry.stale = result
+                            .as_ref()
+                            .ok()
+                            .and(outage)
+                            .map(|reason| reason.to_string());
                         let ticket = entry.viewer.begin_content(origin);
                         if entry.viewer.complete_content(&ticket, result) {
                             cx.notify();
@@ -944,6 +950,17 @@ impl ContentWindow {
         let Some(entry) = self.entries.get_mut(id) else {
             return;
         };
+        if matches!(entry.source, Source::Prepared) {
+            if let Some(reason) = state.reason {
+                entry.checked_connection = None;
+                if entry.viewer.retained_document().is_some() {
+                    entry.stale = Some(reason.to_string());
+                }
+            } else if entry.checked_connection.replace(state.generation).is_none() {
+                entry.stale = None;
+            }
+            return;
+        }
         if let Some(reason) = state.reason {
             if entry.viewer.retained_document().is_some() {
                 if entry.read.take().is_some() {
@@ -1052,6 +1069,24 @@ impl ContentWindow {
         let message = entry.viewer.error().map(str::to_owned).or_else(|| {
             (entry.viewer.state() == State::Loading).then(|| "Loading content…".into())
         });
+        let surface = div()
+            .relative()
+            .flex_1()
+            .overflow_hidden()
+            .children(image.map(|image| img(image).size_full().absolute()))
+            .children(message.map(|text| div().p_3().child(text)));
+        // The offscreen renderer has no WebKit surface. Paint the retained
+        // plain text into its fixture frame so the output shows the file.
+        #[cfg(test)]
+        let surface = surface.children(cx.try_global::<tests::RenderFileText>().and_then(|_| {
+            let document = entry.viewer.document()?;
+            Some(
+                div()
+                    .p_3()
+                    .font_family("Menlo")
+                    .child(document.text.clone()),
+            )
+        }));
         let id = id.to_owned();
         let entity = entity.clone();
         div()
@@ -1060,44 +1095,37 @@ impl ContentWindow {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .children(
-                entry
-                    .stale
-                    .as_ref()
-                    .map(|text| div().p_2().child(format!("Content is stale. {text}"))),
-            )
-            .child(
+            .children(entry.stale.as_ref().map(|text| {
                 div()
-                    .relative()
-                    .flex_1()
-                    .overflow_hidden()
-                    .children(image.map(|image| img(image).size_full().absolute()))
-                    .children(message.map(|text| div().p_3().child(text)))
-                    .child(
-                        canvas(
-                            move |bounds, window, cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.sync_covers(window, cx);
-                                    if let Some(entry) = this.entries.get_mut(&id) {
-                                        let geometry = Geometry {
-                                            x: f64::from(bounds.origin.x),
-                                            y: f64::from(bounds.origin.y),
-                                            width: f64::from(bounds.size.width),
-                                            height: f64::from(bounds.size.height),
-                                            scale: window.scale_factor() as f64,
-                                        };
-                                        entry.viewer.select(
-                                            this.selected.as_ref() == Some(&id),
-                                            Some(geometry),
-                                        );
-                                    }
-                                });
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    ),
+                    .p_2()
+                    .child(format!("Showing the last loaded version. {text}"))
+            }))
+            .child(
+                surface.child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.sync_covers(window, cx);
+                                if let Some(entry) = this.entries.get_mut(&id) {
+                                    let geometry = Geometry {
+                                        x: f64::from(bounds.origin.x),
+                                        y: f64::from(bounds.origin.y),
+                                        width: f64::from(bounds.size.width),
+                                        height: f64::from(bounds.size.height),
+                                        scale: window.scale_factor() as f64,
+                                    };
+                                    entry.viewer.select(
+                                        this.selected.as_ref() == Some(&id),
+                                        Some(geometry),
+                                    );
+                                }
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                ),
             )
             .into_any_element()
     }
@@ -1107,6 +1135,9 @@ impl ContentWindow {
 mod tests {
     use super::*;
     use gpui::{AppContext as _, IntoElement, Render, TestAppContext};
+
+    pub(super) struct RenderFileText;
+    impl gpui::Global for RenderFileText {}
 
     #[::core::prelude::v1::test]
     #[ignore = "exports light and dark Viewer frames using offscreen Metal"]
@@ -1148,7 +1179,10 @@ mod tests {
                 },
             );
             cx.update(gpui_component::init);
-            cx.update(|cx| theme::apply(dark, None, cx));
+            cx.update(|cx| {
+                theme::apply(dark, None, cx);
+                cx.set_global(RenderFileText);
+            });
             let mut store = preview::tests::guarded_store(&root.path().join(theme_name));
             let model = workspace_config::load_iced_workspaces_from(&mut store, &source);
             let layout = store.guard.as_ref().unwrap().preview().layout();
@@ -1194,7 +1228,10 @@ mod tests {
                             }
                             viewer.watch_selected(&id, cx);
                             assert!(viewer.failure(&id).is_some());
-                            assert!(viewer.document(&id).is_some());
+                            assert_eq!(
+                                viewer.document(&id).unwrap().text.trim(),
+                                "Notes kept from the previous connection."
+                            );
                         });
                         shell
                     })
@@ -1333,6 +1370,85 @@ mod tests {
                 content.close("first");
             });
         }
+    }
+
+    #[gpui::test]
+    fn prepared_viewer_keeps_its_read_during_outage_and_clears_on_recovery(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let health = cx.update(|cx| {
+            let health = lifecycle::HealthFixture::install(&runtime, cx);
+            health.ready("fixture".into(), 0, cx);
+            health
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| TestView(cx.new(|cx| ContentWindow::new(window, cx))));
+        let content = view.read_with(cx, |view, _| view.0.clone());
+        let origin = Origin {
+            workspace: 1,
+            pane: 1,
+            source: "plans".into(),
+        };
+        cx.update(|window, cx| {
+            content.update(cx, |content, cx| {
+                content.open_prepared(
+                    "plans".into(),
+                    origin.clone(),
+                    std::future::ready(Ok(Document::plans_viewer("last plan".into()))),
+                    window,
+                    cx,
+                );
+                content.select(Some("plans".into()), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        assert_eq!(
+            content.read_with(cx, |content, _| content
+                .document("plans")
+                .unwrap()
+                .html()
+                .to_owned()),
+            "last plan"
+        );
+        let (send, pending) = tokio::sync::oneshot::channel();
+        cx.update(|window, cx| {
+            content.update(cx, |content, cx| {
+                content.open_prepared(
+                    "plans".into(),
+                    origin,
+                    async move { pending.await.map_err(|_| "closed".to_owned()) },
+                    window,
+                    cx,
+                );
+            });
+            health.stopped(cx);
+        });
+        cx.run_until_parked();
+        content.read_with(cx, |content, _| {
+            assert!(content.failure("plans").is_some());
+            assert_eq!(content.document("plans").unwrap().html(), "last plan");
+        });
+        assert!(send.send(Document::plans_viewer("new plan".into())).is_ok());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        content.read_with(cx, |content, _| {
+            assert!(content.failure("plans").is_some());
+            assert_eq!(content.document("plans").unwrap().html(), "new plan");
+        });
+        cx.update(|_, cx| health.ready("fixture".into(), 0, cx));
+        cx.run_until_parked();
+        content.read_with(cx, |content, _| {
+            assert!(content.failure("plans").is_none());
+            assert_eq!(content.document("plans").unwrap().html(), "new plan");
+        });
     }
 
     #[gpui::test]

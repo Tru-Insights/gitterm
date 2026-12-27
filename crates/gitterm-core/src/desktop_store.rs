@@ -94,6 +94,8 @@ struct RepoKeysState {
     error: Option<String>,
 }
 
+const REPO_SETTINGS_UPDATE: &str = "Repo settings need an updated agent";
+
 impl RepoKeys {
     fn new() -> Self {
         Self {
@@ -107,7 +109,7 @@ impl RepoKeys {
         if repo_keys_follow || state.received_frame {
             return;
         }
-        let error = "Repo settings need an updated agent";
+        let error = REPO_SETTINGS_UPDATE;
         if state.error.as_deref() != Some(error) {
             let update = CatalogRepoKeys {
                 revision,
@@ -151,6 +153,15 @@ impl RepoKeys {
         }
         state.error.clone_from(&update.error);
         let _ = self.changes.send(Arc::new(update));
+    }
+
+    fn settings_error(&self, error: String) -> String {
+        if error == crate::workspace_settings::REPO_SETTINGS_PENDING
+            && self.state.lock().unwrap().error.as_deref() == Some(REPO_SETTINGS_UPDATE)
+        {
+            return REPO_SETTINGS_UPDATE.into();
+        }
+        error
     }
 
     pub fn canonical_path(&self, configured: &str) -> Option<std::path::PathBuf> {
@@ -285,18 +296,22 @@ mod repo_keys_tests {
             crate::remote::protocol::v6::CatalogDocument::decode(&b"\x0a\x07fixture\x10\x01"[..])
                 .unwrap();
         let keys = RepoKeys::new();
+        let pending = crate::workspace_settings::REPO_SETTINGS_PENDING;
+        assert_eq!(keys.settings_error(pending.into()), pending);
         let (_, mut changes) = keys.subscribe();
         keys.catalog_snapshot(snapshot.revision, snapshot.repo_keys_follow);
         assert_eq!(
             changes.try_recv().unwrap().error.as_deref(),
             Some("Repo settings need an updated agent")
         );
+        assert_eq!(keys.settings_error(pending.into()), REPO_SETTINGS_UPDATE);
         keys.accept(CatalogRepoKeys {
             replace: true,
             revision: 1,
             ..Default::default()
         });
         assert_eq!(changes.try_recv().unwrap().error, None);
+        assert_eq!(keys.settings_error(pending.into()), pending);
     }
 }
 
@@ -1247,19 +1262,22 @@ impl DesktopStore {
                     let keys = keys.as_ref()?;
                     RepoKey::from_catalog(dir, location, |path| keys.canonical_path(path))
                 };
+            let edit_env = |file: &mut WorkspacesFile, edit| {
+                file.edit_workspace_env_with(&target, edit, key_for)
+                    .map_err(|error| match &keys {
+                        Some(keys) => keys.settings_error(error),
+                        None => error,
+                    })
+            };
             let index = target.index(file)?;
             match edit {
-                Edit::Env(edit) => file.edit_workspace_env_with(&target, edit, key_for)?,
+                Edit::Env(edit) => edit_env(file, edit)?,
                 Edit::Profile(name) => {
                     // Like Iced, a profile that vanished between render and click is a no-op.
                     if let Some(profile) = crate::workspace_settings::load_profiles(&root)
                         .and_then(|mut profiles| profiles.remove(&name))
                     {
-                        file.edit_workspace_env_with(
-                            &target,
-                            crate::workspace_settings::EnvEdit::Profile(profile),
-                            key_for,
-                        )?;
+                        edit_env(file, crate::workspace_settings::EnvEdit::Profile(profile))?;
                     }
                 }
                 Edit::GuidelinesWorkspace(on) => file.workspaces[index].guidelines_off = !on,
