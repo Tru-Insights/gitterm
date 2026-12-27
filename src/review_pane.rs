@@ -1276,6 +1276,12 @@ mod tests {
                 "commit.gpgsign=false",
                 "-c",
                 "core.hooksPath=/dev/null",
+                // Git tidies in the background after a commit, which can break
+                // the next one when a test commits hundreds of times in a row.
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
             ])
             .args(args)
             .current_dir(dir)

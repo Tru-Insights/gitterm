@@ -62,7 +62,8 @@ else:
     f'[dependencies]\n{dependency}\n'
 )
 PY
-        tree --manifest-path "$work/Cargo.toml" --offline > "$work/$name.tree" || return 1
+        # The copied lock pins versions; a clean machine may still need to fetch them.
+        tree --manifest-path "$work/Cargo.toml" > "$work/$name.tree" || return 1
         code=0
         python3 "$guard/dependency_edges.py" ownership-negative "$work/$name.tree" > "$work/$name.log" 2>&1 || code=$?
         [[ "$code" == 2 ]] || { cat "$work/$name.log" >&2; return 1; }
@@ -118,7 +119,7 @@ Path(sys.argv[2]).write_text(
 )
 PY
     if CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/gpui/target}" scripts/cargo.sh clippy \
-        --manifest-path "$work/Cargo.toml" --offline -- \
+        --manifest-path "$work/Cargo.toml" -- \
         -D clippy::disallowed_methods -D clippy::disallowed_types > "$work/clippy.log" 2>&1; then
         echo 'G2 fixture compiled without a denied call' >&2
         return 1
