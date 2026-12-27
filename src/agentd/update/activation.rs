@@ -82,7 +82,11 @@ pub async fn stage(
     }
     if let Some(error) = prior_failure {
         if !retry {
-            bail!("package_failed_before {hash}: {}", error.detail);
+            return Err(PackageFailedBefore {
+                hash,
+                detail: error.detail,
+            }
+            .into());
         }
     }
     if let Some(active) = active.as_ref() {
@@ -260,13 +264,21 @@ async fn prepare_package(
     Ok(())
 }
 
-pub fn automatic_id(from: &str, to: &str, hash: &str) -> String {
-    let identity = format!("{from}\0{to}\0{hash}");
-    format!(
-        "auto:{}",
-        crate::agentd::state_handoff::sha256_hex(identity.as_bytes())
-    )
+pub use gitterm_core::remote::lifecycle::automatic_id;
+
+#[derive(Debug)]
+pub(in crate::agentd) struct PackageFailedBefore {
+    pub(in crate::agentd) hash: String,
+    pub(in crate::agentd) detail: String,
 }
+
+impl std::fmt::Display for PackageFailedBefore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "package_failed_before {}: {}", self.hash, self.detail)
+    }
+}
+
+impl std::error::Error for PackageFailedBefore {}
 
 pub(super) struct Armed {
     arm: Arm,

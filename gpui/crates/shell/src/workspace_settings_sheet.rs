@@ -214,6 +214,7 @@ pub struct WorkspaceSettingsSheet {
     notice: Option<String>,
     save_pending: bool,
     decisions: Entity<SelectState<Vec<DecisionsChoice>>>,
+    agent_health: Option<Entity<crate::local_agent::lifecycle::HealthPanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -275,8 +276,7 @@ impl WorkspaceSettingsSheet {
             let SelectEvent::Confirm(dir) = event;
             this.edit("Decisions repo", Edit::Decisions(dir.clone().flatten()), cx);
         }));
-        subscriptions
-            .push(cx.observe_global::<crate::local_agent::lifecycle::State>(|_, cx| cx.notify()));
+        let agent_health = crate::local_agent::lifecycle::health_panel(cx, true);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -295,6 +295,7 @@ impl WorkspaceSettingsSheet {
             notice: None,
             save_pending: false,
             decisions,
+            agent_health,
             _subscriptions: subscriptions,
         }
     }
@@ -938,7 +939,7 @@ impl Render for WorkspaceSettingsSheet {
             .child(spacer(16.))
             .child(chrome)
             .child(spacer(16.))
-            .children(crate::local_agent::lifecycle::panel(cx, true))
+            .children(self.agent_health.clone())
             .children(ranking)
             .child(spacer(16.))
             .child(decisions)

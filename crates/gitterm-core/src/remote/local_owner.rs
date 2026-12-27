@@ -91,6 +91,7 @@ pub type ClientStream = tokio_rustls::client::TlsStream<TcpStream>;
 pub struct ProofError {
     message: String,
     unavailable: bool,
+    authentication: bool,
 }
 
 impl std::fmt::Display for ProofError {
@@ -105,6 +106,7 @@ fn fail(message: impl Into<String>) -> ProofError {
     ProofError {
         message: message.into(),
         unavailable: false,
+        authentication: false,
     }
 }
 
@@ -115,16 +117,24 @@ fn unavailable(message: impl Into<String>) -> ProofError {
     }
 }
 
-pub(super) fn transport_unavailable(error: &tonic::transport::Error) -> bool {
+pub fn transport_unavailable(error: &tonic::transport::Error) -> bool {
+    proof_failure(error).is_some_and(|proof| proof.unavailable)
+}
+
+pub fn transport_authentication_failed(error: &tonic::transport::Error) -> bool {
+    proof_failure(error).is_some_and(|proof| proof.authentication)
+}
+
+fn proof_failure(error: &tonic::transport::Error) -> Option<&ProofError> {
     use std::error::Error as _;
     let mut source = error.source();
     while let Some(cause) = source {
         if let Some(proof) = cause.downcast_ref::<ProofError>() {
-            return proof.unavailable;
+            return Some(proof);
         }
         source = cause.source();
     }
-    false
+    None
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -406,9 +416,10 @@ pub async fn connect_stream(
     let transcript = transcript(&client_nonce, &server_nonce, &digest);
     let key = proof_key(owner_token);
     if !verify(&key, SERVER_LABEL, &[&transcript], server_proof) {
-        return Err(fail(
-            "the local agent did not prove the owner token; refusing to connect",
-        ));
+        return Err(ProofError {
+            authentication: true,
+            ..fail("the local agent did not prove the owner token; refusing to connect")
+        });
     }
 
     let provider = provider();
@@ -561,9 +572,13 @@ pub async fn channel(
             owner_token: Arc::new(owner_token),
             expected_installation: expected_installation.map(Arc::new),
             root: None,
+            observed: None,
         })
         .await
 }
+
+mod observed;
+pub use observed::{channel_with_connection, ConnectionState};
 
 fn owner_endpoint() -> tonic::transport::Endpoint {
     use super::metadata::{RELAY_CONNECTION_WINDOW, RELAY_STREAM_WINDOW};
@@ -583,6 +598,7 @@ pub(super) async fn channel_at_root(
             owner_token: Arc::new(String::new()),
             expected_installation: expected_installation.map(Arc::new),
             root: Some(Arc::new(root.to_path_buf())),
+            observed: None,
         })
         .await
 }
@@ -593,10 +609,11 @@ struct Connector {
     owner_token: Arc<String>,
     expected_installation: Option<Arc<String>>,
     root: Option<Arc<std::path::PathBuf>>,
+    observed: Option<tokio::sync::watch::Sender<ConnectionState>>,
 }
 
 impl tonic::codegen::Service<tonic::codegen::http::Uri> for Connector {
-    type Response = hyper_util::rt::TokioIo<ClientStream>;
+    type Response = hyper_util::rt::TokioIo<observed::Stream>;
     type Error = ProofError;
     type Future = std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
@@ -612,6 +629,15 @@ impl tonic::codegen::Service<tonic::codegen::http::Uri> for Connector {
     fn call(&mut self, _uri: tonic::codegen::http::Uri) -> Self::Future {
         let this = self.clone();
         Box::pin(async move {
+            // An observed channel leaves reconnection to its caller. A unary
+            // request racing EOF must not reconnect without a new Handshake.
+            if this
+                .observed
+                .as_ref()
+                .is_some_and(|state| *state.borrow() != ConnectionState::Connecting)
+            {
+                return Err(unavailable("the observed local owner connection ended"));
+            }
             let agent = match this.root {
                 Some(root) => tokio::task::spawn_blocking(move || {
                     super::stage4_client::LocalAgent::read(&root)
@@ -636,7 +662,10 @@ impl tonic::codegen::Service<tonic::codegen::http::Uri> for Connector {
                 this.expected_installation.as_deref().map(String::as_str),
             )
             .await?;
-            Ok(hyper_util::rt::TokioIo::new(stream))
+            Ok(hyper_util::rt::TokioIo::new(observed::Stream::new(
+                stream,
+                this.observed,
+            )))
         })
     }
 }

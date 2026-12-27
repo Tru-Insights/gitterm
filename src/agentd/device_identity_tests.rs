@@ -696,7 +696,12 @@ async fn agent_fixture(os: &Arc<MemoryBinding>, health: bool) -> Agent {
     let service = GitTermAgentService::new("fixture".into())
         .with_workspace_config_root(config.path().to_path_buf());
     let service = if health {
-        service.with_health(records.path())
+        let service = service.with_health(records.path());
+        #[cfg(target_os = "macos")]
+        let service = service.with_stage4_floor(crate::agentd::stage4::floor::Stage4Floor::load(
+            records.path(),
+        ));
+        service
     } else {
         service
     };
@@ -743,6 +748,51 @@ async fn agent_fixture(os: &Arc<MemoryBinding>, health: bool) -> Agent {
         legacy,
         service: fixture_service,
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn observed_health_connection_names_the_stores_before_and_after_the_floor_rises() {
+    use crate::agentd::protocol::v6::{lifecycle_client::LifecycleClient, WatchHealthRequest};
+    use gitterm_core::{
+        remote::{client::local_desktop_headers, stage4_client::LocalAgent},
+        stage4,
+    };
+
+    let agent = agent_fixture(&Arc::new(MemoryBinding::default()), true).await;
+    let local = LocalAgent::new(agent.local_owner, TOKEN.into());
+    let (channel, _connection) = local_owner::channel_with_connection(&local, None)
+        .await
+        .unwrap();
+    let mut handshake = GitTermAgentClient::new(channel.clone());
+    let request = || {
+        let mut request = Request::new(handshake_request());
+        local_desktop_headers(&mut request, std::process::id());
+        request
+    };
+    handshake.handshake(request()).await.unwrap();
+    let mut request = Request::new(WatchHealthRequest {});
+    gitterm_core::remote::client::local_owner_headers(&mut request);
+    let mut watch = LifecycleClient::new(channel)
+        .watch(request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(watch.message().await.unwrap().unwrap().root.is_some());
+
+    let floor = agent.service.stage4_floor().unwrap();
+    let drain = floor.drain_connections();
+    assert!(!drain.has_old_sessions());
+    let lock = gitterm_core::state_lock::StateLock::acquire_named(
+        agent.records(),
+        ".health-floor-fixture.lock",
+    )
+    .unwrap();
+    floor.raise(&lock, stage4::HANDOFF_CONNECTIONS).unwrap();
+    drop(drain);
+    let mut request = Request::new(handshake_request());
+    local_desktop_headers(&mut request, std::process::id());
+    handshake.handshake(request).await.unwrap();
 }
 
 fn with_device<T>(message: T, proof: &str) -> Request<T> {

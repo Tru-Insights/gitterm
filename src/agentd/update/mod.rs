@@ -11,6 +11,7 @@ pub mod receipt;
 mod stores;
 mod supervisor;
 
+pub(super) use activation::PackageFailedBefore;
 pub use activation::{
     apply_update, automatic_id, installed_agent_job, installed_agent_running, needs_first_install,
     reset_for_first_install, rollback, stage,

@@ -17,6 +17,8 @@ pub mod folders;
 #[cfg(feature = "runtime")]
 pub mod launch;
 #[cfg(feature = "runtime")]
+pub mod lifecycle;
+#[cfg(feature = "runtime")]
 pub mod local_owner;
 pub mod metadata;
 pub mod phone_panel;

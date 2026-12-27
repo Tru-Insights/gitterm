@@ -25,7 +25,10 @@ pub(in crate::agentd) struct UpdateDriver {
 }
 
 impl UpdateDriver {
-    pub(in crate::agentd) async fn new(root: std::path::PathBuf) -> Result<Option<Arc<Self>>> {
+    pub(in crate::agentd) async fn new(
+        root: std::path::PathBuf,
+        guard_unavailable_at_startup: bool,
+    ) -> Result<Option<Arc<Self>>> {
         tokio::task::spawn_blocking(move || {
             let Ok(paths) = Paths::live() else {
                 return Ok(None);
@@ -33,7 +36,15 @@ impl UpdateDriver {
             if !paths.same_root(&root) {
                 return Ok(None);
             }
-            let receipt = Receipt::read(&paths.root)?;
+            let mut receipt = Receipt::read(&paths.root)?;
+            if guard_unavailable_at_startup {
+                if let Some(receipt) = &mut receipt {
+                    receipt.last_error = Some(UpdateFailure {
+                        code: "guard_unavailable_at_startup".into(),
+                        detail: "The update guard did not finish the armed update".into(),
+                    });
+                }
+            }
             Ok(Some(Arc::new(Self {
                 paths,
                 changes: watch::channel(receipt).0,

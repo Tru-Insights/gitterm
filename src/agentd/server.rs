@@ -4269,8 +4269,11 @@ pub async fn serve_at(
     .with_local_host_at(&config.store_dir, (*own_token).clone(), acp_workspace_root)?;
     #[cfg(target_os = "macos")]
     {
-        service.updater =
-            super::update::driver::UpdateDriver::new(config.store_dir.clone()).await?;
+        service.updater = super::update::driver::UpdateDriver::new(
+            config.store_dir.clone(),
+            starting_update == super::update::StartupMode::GuardUnavailable,
+        )
+        .await?;
     }
 
     #[cfg(target_os = "macos")]
@@ -4594,7 +4597,8 @@ async fn serve_repair_only(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut service = GitTermAgentService::new(config.agent_name).with_health(&config.store_dir);
     service.repair_only = true;
-    service.updater = super::update::driver::UpdateDriver::new(config.store_dir.clone()).await?;
+    service.updater =
+        super::update::driver::UpdateDriver::new(config.store_dir.clone(), false).await?;
     let (drain, mut requested) = tokio::sync::mpsc::channel(1);
     let stopping = tokio_util::sync::CancellationToken::new();
     let _stop_update = stopping.clone().drop_guard();

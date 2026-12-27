@@ -1,0 +1,334 @@
+use std::{
+    convert::Infallible,
+    future::{Ready, ready},
+    net::Shutdown,
+    pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
+    task::{Context, Poll},
+};
+
+use gitterm_core::{remote::lifecycle::update_refusal, stage4};
+use tokio::{net::TcpListener, sync::oneshot};
+use tokio_stream::{Stream, StreamExt as _};
+use tonic::{
+    Response,
+    body::BoxBody,
+    codegen::{BoxFuture, Service, http},
+    server::{Grpc, NamedService, UnaryService},
+    transport::Server,
+};
+
+use super::*;
+
+const TOKEN: &str = "lifecycle-fixture-token";
+
+#[derive(Clone)]
+struct Handshake {
+    calls: Arc<AtomicUsize>,
+    version: &'static str,
+    lifecycle: bool,
+}
+
+impl NamedService for Handshake {
+    const NAME: &'static str = pb::git_term_agent_server::SERVICE_NAME;
+}
+
+impl Service<http::Request<BoxBody>> for Handshake {
+    type Response = http::Response<BoxBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<BoxBody>) -> Self::Future {
+        assert!(request.uri().path().ends_with("/Handshake"));
+        let fixture = self.clone();
+        Box::pin(async move {
+            let mut grpc = Grpc::new(tonic::codec::ProstCodec::default());
+            Ok(grpc.unary(fixture, request).await)
+        })
+    }
+}
+
+impl UnaryService<pb::HandshakeRequest> for Handshake {
+    type Response = pb::HandshakeResponse;
+    type Future = Ready<Result<Response<Self::Response>, Status>>;
+
+    fn call(&mut self, request: Request<pb::HandshakeRequest>) -> Self::Future {
+        assert_eq!(
+            request
+                .metadata()
+                .get(stage4::STORES_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            stage4::stores_header_value(stage4::CLIENT_STORES)
+        );
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        ready(Ok(Response::new(pb::HandshakeResponse {
+            agent_version: self.version.into(),
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: if self.lifecycle {
+                vec!["lifecycle_v1".into(), "agent_update_v1".into()]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        })))
+    }
+}
+
+#[derive(Clone)]
+struct Lifecycle {
+    requests: mpsc::UnboundedSender<pb::RequestAgentUpdateRequest>,
+    watches: Arc<AtomicUsize>,
+    refusal: Option<pb::AgentUpdateError>,
+}
+
+#[tonic::async_trait]
+impl pb::lifecycle_server::Lifecycle for Lifecycle {
+    type WatchStream = Pin<Box<dyn Stream<Item = Result<pb::AgentHealth, Status>> + Send>>;
+
+    async fn watch(
+        &self,
+        request: Request<pb::WatchHealthRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        assert!(request.metadata().contains_key(stage4::STORES_HEADER));
+        self.watches.fetch_add(1, Ordering::Relaxed);
+        let ready = pb::AgentHealth {
+            agent_version: "6.0.0+1.fixture".into(),
+            state: pb::LifecycleState::Ready.into(),
+            ..Default::default()
+        };
+        Ok(Response::new(Box::pin(
+            tokio_stream::once(Ok(ready)).chain(tokio_stream::pending()),
+        )))
+    }
+
+    async fn request_update(
+        &self,
+        request: Request<pb::RequestAgentUpdateRequest>,
+    ) -> Result<Response<pb::AgentUpdateReceipt>, Status> {
+        assert!(request.metadata().contains_key(stage4::STORES_HEADER));
+        self.requests.send(request.into_inner()).unwrap();
+        if let Some(failure) = &self.refusal {
+            Err(update_refusal(failure))
+        } else {
+            Ok(Response::new(pb::AgentUpdateReceipt::default()))
+        }
+    }
+
+    async fn cancel_update(
+        &self,
+        _: Request<pb::CancelAgentUpdateRequest>,
+    ) -> Result<Response<pb::AgentUpdateReceipt>, Status> {
+        panic!("the fixture was not asked to cancel")
+    }
+}
+
+struct Fixture {
+    socket: oneshot::Receiver<std::net::TcpStream>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Fixture {
+    async fn start(root: &Path, handshake: Handshake, lifecycle: Option<Lifecycle>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        fs::write(
+            root.join(local_owner::ADDRESS_FILE),
+            listener.local_addr().unwrap().to_string(),
+        )
+        .unwrap();
+        fs::write(root.join("token"), TOKEN).unwrap();
+        let (send, socket) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let duplicate = tcp.into_std().unwrap();
+            let tcp = tokio::net::TcpStream::from_std(duplicate.try_clone().unwrap()).unwrap();
+            send.send(duplicate).unwrap();
+            let identity = local_owner::ServerIdentity::generate().unwrap();
+            let tls = local_owner::accept(tcp, &identity, TOKEN)
+                .await
+                .unwrap()
+                .admit("fixture")
+                .await
+                .unwrap();
+            let incoming =
+                tokio_stream::once(Ok::<_, std::io::Error>(tls)).chain(tokio_stream::pending());
+            Server::builder()
+                .add_service(handshake)
+                .add_optional_service(lifecycle.map(pb::lifecycle_server::LifecycleServer::new))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        Self { socket, task }
+    }
+
+    async fn stop(self) {
+        if let Err(error) = self.socket.await.unwrap().shutdown(Shutdown::Both) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+        }
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+async fn row(rx: &mut watch::Receiver<Row>, check: impl Fn(&Row) -> bool) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(check))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn idle_lifecycle_does_no_work_and_handshakes_once_with_a_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handshake = Handshake {
+        calls: calls.clone(),
+        version: "6.0.0+1.fixture",
+        lifecycle: false,
+    };
+    let fixture = Fixture::start(root.path(), handshake.clone(), None).await;
+    let (_mode, modes) = watch::channel(Mode::Preview);
+    let (_commands, requests) = mpsc::channel(1);
+    let (publish, mut rows) = watch::channel(Row::new("fixture"));
+    let worker = tokio::spawn(monitor(
+        Environment {
+            root: root.path().to_owned(),
+            installation: None,
+            app: None,
+            build: None,
+        },
+        Arc::default(),
+        modes,
+        requests,
+        publish,
+    ));
+    row(&mut rows, |row| {
+        row.detail.as_deref() == Some("Agent version 6.0.0+1.fixture")
+    })
+    .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    tokio::time::resume();
+
+    let next = Fixture::start(
+        root.path(),
+        Handshake {
+            version: "6.0.0+2.fixture",
+            ..handshake
+        },
+        None,
+    )
+    .await;
+    fixture.stop().await;
+    row(&mut rows, |row| {
+        row.detail.as_deref() == Some("Agent version 6.0.0+2.fixture")
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    worker.abort();
+    let _ = worker.await;
+    next.stop().await;
+}
+
+#[tokio::test]
+async fn gpui_requests_update_when_newer_and_remembers_a_typed_refusal() {
+    let home = tempfile::tempdir().unwrap();
+    let installation = Installation::new(home.path().to_owned());
+    let root = installation.root();
+    let app = home.path().join("Fixture App.app");
+    let bin = app.join("Contents/MacOS/gitterm-v6-agent");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::write(&bin, b"fixture candidate").unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({"package_path": &app})).unwrap(),
+    )
+    .unwrap();
+    let sha256 = fingerprint(fs::File::open(&bin).unwrap()).unwrap();
+    let source = "6.0.0+1.fixture";
+    let build = "6.0.0+2.fixture";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handshake = Handshake {
+        calls: calls.clone(),
+        version: source,
+        lifecycle: true,
+    };
+    let (sent, mut received) = mpsc::unbounded_channel();
+    let watches = Arc::new(AtomicUsize::new(0));
+    let lifecycle = Lifecycle {
+        requests: sent,
+        watches: watches.clone(),
+        refusal: None,
+    };
+    let first = Fixture::start(&root, handshake.clone(), Some(lifecycle.clone())).await;
+    let (_mode, modes) = watch::channel(Mode::Live);
+    let (_commands, requests) = mpsc::channel(1);
+    let (publish, mut rows) = watch::channel(Row::new("fixture"));
+    let worker = tokio::spawn(monitor(
+        Environment {
+            root: root.clone(),
+            installation: Some(installation),
+            app: Some(app.canonicalize().unwrap()),
+            build: Some(build),
+        },
+        Arc::default(),
+        modes,
+        requests,
+        publish,
+    ));
+    let request_id = automatic_id(source, build, &sha256);
+    let request = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.policy(), pb::AgentUpdatePolicy::WhenIdle);
+    assert_eq!(request.request_id, request_id);
+    assert!(!request.retry_failed_package);
+    assert_eq!(watches.load(Ordering::Relaxed), 1);
+
+    let second = Fixture::start(
+        &root,
+        handshake.clone(),
+        Some(Lifecycle {
+            refusal: Some(pb::AgentUpdateError {
+                code: PACKAGE_FAILED_BEFORE.into(),
+                sha256,
+                detail: "fixture refused candidate".into(),
+            }),
+            ..lifecycle.clone()
+        }),
+    )
+    .await;
+    first.stop().await;
+    let request = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.request_id, request_id);
+    row(&mut rows, |row| {
+        row.message
+            .starts_with("Update to 6.0.0+2.fixture failed earlier")
+    })
+    .await;
+    let third = Fixture::start(&root, handshake, Some(lifecycle)).await;
+    second.stop().await;
+    row(&mut rows, |row| row.message.contains("isn't installed")).await;
+    row(&mut rows, |row| {
+        row.message
+            .starts_with("Update to 6.0.0+2.fixture failed earlier")
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert!(received.try_recv().is_err());
+    worker.abort();
+    let _ = worker.await;
+    third.stop().await;
+}

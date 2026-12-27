@@ -23,12 +23,12 @@ if [ -n "$GIT_STATUS" ]; then
 fi
 BUILD_VERSION="$BUILD_VERSION+$(date -u +%Y%m%dT%H%M%SZ)"
 export CARGO_BUILD_JOBS=4
+AGENT_VERSION=$(awk '/^version = /{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)
+export GITTERM_V6_AGENT_BUILD_VERSION="$AGENT_VERSION+$(git show -s --format=%ct HEAD).$(git rev-parse --short HEAD)"
 nice -n 19 "$SCRIPT_DIR/cargo.sh" build --manifest-path "$PROJECT_DIR/gpui/Cargo.toml" --release --locked --features stt
 # Build from this checkout into its own root target, never a shared worker target.
 AGENT_TARGET_DIR="$PROJECT_DIR/target"
-AGENT_VERSION=$(awk '/^version = /{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)
-GITTERM_V6_AGENT_BUILD_VERSION="$AGENT_VERSION+$(git show -s --format=%ct HEAD).$(git rev-parse --short HEAD)" \
-    CARGO_TARGET_DIR="$AGENT_TARGET_DIR" nice -n 19 "$SCRIPT_DIR/cargo.sh" build --release --locked --bin gitterm-v6-agent -j 4
+CARGO_TARGET_DIR="$AGENT_TARGET_DIR" nice -n 19 "$SCRIPT_DIR/cargo.sh" build --release --locked --bin gitterm-v6-agent -j 4
 # Stage a fresh bundle so a rebuild cannot ship obsolete executables.
 STAGE=$(mktemp -d "$TARGET_DIR/.gitterm-gpui-bundle.XXXXXX")
 trap 'rm -rf -- "$STAGE"' EXIT

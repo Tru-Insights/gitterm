@@ -1,0 +1,53 @@
+use std::io::{self, Read};
+
+use prost::Message as _;
+use ring::digest::{Context, SHA256};
+use tonic::{Code, Status};
+
+use super::protocol::v6::AgentUpdateError;
+
+pub const PACKAGE_FAILED_BEFORE: &str = "package_failed_before";
+
+pub fn fingerprint(mut binary: impl Read) -> io::Result<String> {
+    let mut digest = Context::new(&SHA256);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = binary.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hex(digest.finish().as_ref()));
+        }
+        digest.update(&buffer[..read]);
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(output, "{byte:02x}").expect("writing into a String cannot fail");
+    }
+    output
+}
+
+pub fn automatic_id(from: &str, to: &str, hash: &str) -> String {
+    let identity = format!("{from}\0{to}\0{hash}");
+    format!(
+        "auto:{}",
+        hex(ring::digest::digest(&SHA256, identity.as_bytes()).as_ref())
+    )
+}
+
+pub fn update_refusal(error: &AgentUpdateError) -> Status {
+    let description = format!("{} {}: {}", error.code, error.sha256, error.detail);
+    Status::with_details(
+        Code::FailedPrecondition,
+        description,
+        error.encode_to_vec().into(),
+    )
+}
+
+pub fn decode_update_refusal(status: &Status) -> Option<AgentUpdateError> {
+    (status.code() == Code::FailedPrecondition && !status.details().is_empty())
+        .then(|| AgentUpdateError::decode(status.details()).ok())
+        .flatten()
+}

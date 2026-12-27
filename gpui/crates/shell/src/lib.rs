@@ -296,6 +296,7 @@ pub struct Shell {
     park_subscription: Option<Subscription>,
     new_work_sheet: Option<Entity<workspace_sheet::WorkspaceSheet>>,
     settings_sheet: Option<Entity<workspace_settings_sheet::WorkspaceSettingsSheet>>,
+    agent_banner: Option<Entity<local_agent::lifecycle::Banner>>,
     settings_subscription: Option<Subscription>,
     new_work_subscription: Option<Subscription>,
     find_state: Rc<RefCell<find_sidebar::State>>,
@@ -949,7 +950,6 @@ impl Shell {
                 shell.refresh_remote_find(window, cx);
             },
         ));
-        subscriptions.push(cx.observe_global::<local_agent::lifecycle::State>(|_, cx| cx.notify()));
         let chrome = chrome_cache::Chrome::new(cx);
         let mut shell = Self {
             chrome,
@@ -1031,6 +1031,7 @@ impl Shell {
             park_subscription: None,
             new_work_sheet: None,
             settings_sheet: None,
+            agent_banner: local_agent::lifecycle::Banner::mount(cx),
             settings_subscription: None,
             new_work_subscription: None,
             find_state: Default::default(),
@@ -7044,7 +7045,6 @@ impl Render for Shell {
                         .flex()
                         .flex_col()
                         .children(safe_mode::banner(cx))
-                        .children(local_agent::lifecycle::panel(cx, false))
                         .child(self.chrome.session_strip())
                         .child(
                             div()
@@ -7066,6 +7066,7 @@ impl Render for Shell {
                         )
                         .child(self.chrome.workspace_bar()),
                 )
+                .children(self.agent_banner.clone())
                 .children(self.new_work_sheet.clone())
                 .children(self.remote_overlays())
                 .children(self.browser_evidence_view(window, cx))
@@ -7083,7 +7084,6 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .children(safe_mode::banner(cx))
-            .children(local_agent::lifecycle::panel(cx, false))
             .child(self.chrome.session_strip());
         if let Some(error) = &state.error {
             content = content.child(div().p_2().text_color(rgb(p.red)).child(error.clone()));
@@ -7183,6 +7183,9 @@ impl Render for Shell {
                     }))
                     .child(self.chrome.workspace_bar()),
             )
+            .when(self.settings_sheet.is_none(), |shell| {
+                shell.children(self.agent_banner.clone())
+            })
             .children(self.session_picker.clone())
             .children(self.park_sheet.clone())
             .children(self.new_work_sheet.clone())
@@ -7441,6 +7444,12 @@ pub fn run(
     );
     let connect = live_requested || (detect_catalog && !sample && folders.is_empty());
     let source = connect.then(live::selected_root).transpose()?;
+    let health_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("agent-health")
+        .enable_all()
+        .build()?;
+    let health_handle = health_runtime.handle().clone();
     let platform = gpui_kit::platform::current_platform(false);
     let (restart_chain, args) = startup_retry::configure();
     let app = gpui::Application::with_platform(platform.clone()).with_restart_arguments(args);
@@ -7449,6 +7458,7 @@ pub fn run(
     app.run(move |cx| {
         gpui_kit::init(cx);
         cx.set_global(restart_chain);
+        cx.set_global(local_agent::lifecycle::HealthHub::new(health_handle));
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 lifetime::quit(cx);
@@ -7673,6 +7683,15 @@ fn open_shell(
         .then(|| task_host::HostConfig::production(preview.roots.clone()))
         .transpose()?;
     cx.set_global(safe_mode);
+    use local_agent::lifecycle::{HealthHub, Mode as HealthMode};
+    HealthHub::mount(
+        match mode {
+            launch::LaunchMode::Preview => HealthMode::Preview,
+            launch::LaunchMode::Live if safe_mode.0 => HealthMode::Safe,
+            launch::LaunchMode::Live => HealthMode::Live,
+        },
+        cx,
+    );
     launch_marker.install(started.elapsed(), cx);
     // AppKit termination does not return from run(), so the native
     // callback must own the drains.

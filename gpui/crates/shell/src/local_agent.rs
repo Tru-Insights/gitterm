@@ -628,6 +628,10 @@ fn watch_agent_tasks(
 pub(super) const AGENT_ROOT_ENV: &str = "GITTERM_V6_AGENT_CONFIG_DIR";
 
 fn system_agent() -> Result<RemoteAgentConfig, String> {
+    agent_from_config_dir(&system_agent_root()?)
+}
+
+fn system_agent_root() -> Result<std::path::PathBuf, String> {
     use gitterm_core::{config_paths, state_lock};
     let home = dirs::home_dir().ok_or("Local agent home is unavailable")?;
     let desktop = config_paths::desktop_config_dir().map_err(|e| e.to_string())?;
@@ -644,7 +648,7 @@ fn system_agent() -> Result<RemoteAgentConfig, String> {
             "An isolated desktop requires a separate {AGENT_ROOT_ENV}"
         ));
     }
-    agent_from_config_dir(&agent)
+    Ok(agent)
 }
 
 fn system_backend() -> Result<gitterm_core::remote::client::RemoteAgentBackend, String> {

@@ -258,7 +258,6 @@ pub(crate) struct TaskHostOwner {
     agent: agent::AgentHost,
     #[cfg(test)]
     _agent_link: Option<Task<()>>,
-    _agent_lifecycle: Option<Task<()>>,
     /// The shell's panes holding task sessions, as last pushed.
     panes: Vec<TaskPane>,
     pub(crate) terminal_callers: Vec<gitterm_core::delegation_state::Caller>,
@@ -673,7 +672,6 @@ impl TaskHostOwner {
                 agent: agent::AgentHost::default(),
                 #[cfg(test)]
                 _agent_link: None,
-                _agent_lifecycle: None,
                 panes: Vec::new(),
                 terminal_callers: Vec::new(),
                 roots,
@@ -701,17 +699,6 @@ impl TaskHostOwner {
                 _reseed: reseed,
                 _quit: quit,
             };
-            if owner.is_live()
-                && !cfg!(test)
-                && !crate::safe_mode::active(cx)
-                && std::env::var_os(crate::local_agent::AGENT_ROOT_ENV).is_none()
-                && crate::local_agent::lifecycle::manages_root(
-                    owner.host.services().state_root(),
-                    dirs::home_dir().as_deref(),
-                )
-            {
-                owner._agent_lifecycle = Some(crate::local_agent::lifecycle::start(cx));
-            }
             owner._mirror_poll = owner.start_task_mirror(mirror_connection, cx);
             owner
         }))

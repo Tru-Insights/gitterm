@@ -475,17 +475,31 @@ fn big_fixture_with_remote(
     BigChats,
     &mut gpui::VisualTestContext,
 ) {
+    big_fixture_sized(cx, remote, 7)
+}
+
+fn big_fixture_sized(
+    cx: &mut TestAppContext,
+    remote: bool,
+    workspaces: usize,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Entity<Shell>,
+    BigChats,
+    &mut gpui::VisualTestContext,
+) {
     let checkouts = tempfile::tempdir_in("/private/tmp").unwrap();
     let (root, shell, cx) = h2_tests::fixture_with(cx, false, |file| {
         file["workspaces"] = serde_json::json!(
-            (0..7)
+            (0..workspaces)
                 .map(|w| {
                     let dir = checkouts.path().join(format!("work-{w}"));
                     std::fs::create_dir(&dir).unwrap();
                     serde_json::json!({
                     "name": format!("Workspace {w}"), "abbrev": "W", "color": "blue",
                     "dir": dir, "active_tab": 0,
-                    "tabs": (0..if w == 0 {11} else {10}).map(|_| serde_json::json!({
+                        "tabs": (0..if workspaces == 7 { if w == 0 {11} else {10} } else { if w < 30 {2} else {1} }).map(|_| serde_json::json!({
                         "dir": dir, "tab_kind": "agent",
                         "agent_config": {"backend":"claude", "model":"default"},
                         "chat_session_id":"saved-chat"
@@ -554,7 +568,7 @@ fn big_fixture_with_remote(
         cx.notify();
         chats
     });
-    assert_eq!(chats.len(), 71);
+    assert_eq!(chats.len(), if workspaces == 7 { 71 } else { 70 });
     (root, checkouts, shell, chats, cx)
 }
 
@@ -562,6 +576,175 @@ fn big_fixture_with_remote(
 #[gpui::test]
 fn big_workspace_attention_pulse_budget(cx: &mut TestAppContext) {
     check_attention_pulse_budget(cx, false);
+}
+
+#[gpui::test]
+fn health_event_renders_only_status_views(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let health =
+        cx.update(|cx| crate::local_agent::lifecycle::HealthFixture::install(&runtime, cx));
+    let (_root, _checkouts, shell, chats, cx) = big_fixture_sized(cx, false, 40);
+    cx.run_until_parked();
+    let _repo = wait_for_idle_loads(&shell, cx);
+
+    let reset = || {
+        SHELL_RENDERS.set(0);
+        PANEL_BUILDS.set(0);
+        SIDEBAR_RENDERS.set(0);
+        PANE_RENDERS.with_borrow_mut(|counts| counts.clear());
+        typing_redraw_tests::PREPARES.set(0);
+        typing_redraw_tests::SPINES.set(0);
+        typing_redraw_tests::STRIPS.set(0);
+        typing_redraw_tests::BARS.set(0);
+    };
+    let check = |case, frames| {
+        assert_eq!(SHELL_RENDERS.get(), frames, "{case}: Shell renders");
+        assert_eq!(typing_redraw_tests::PREPARES.get(), 0, "{case}: prepare");
+        assert_eq!(typing_redraw_tests::SPINES.get(), 0, "{case}: spine");
+        assert_eq!(typing_redraw_tests::STRIPS.get(), 0, "{case}: strip");
+        assert_eq!(typing_redraw_tests::BARS.get(), 0, "{case}: bar");
+        assert_eq!(SIDEBAR_RENDERS.get(), 0, "{case}: Work sidebar");
+        assert!(PANEL_BUILDS.get() <= frames, "{case}: workspace panel");
+        PANE_RENDERS.with_borrow(|counts| {
+            for (index, (pane, _)) in chats.iter().enumerate() {
+                let allowed = if index == 0 { frames } else { 0 };
+                assert!(
+                    counts.get(&pane.entity_id()).copied().unwrap_or(0) <= allowed,
+                    "{case}: pane {index} rendered"
+                );
+            }
+        });
+    };
+    reset();
+    for index in 0..100 {
+        cx.update(|_, cx| health.ready(format!("fixture-{index}"), 0, cx));
+        cx.run_until_parked();
+    }
+    check("Settings closed, 100 Ready changes", 0);
+
+    open_health_settings(&shell, cx);
+    reset();
+    for _ in 0..100 {
+        cx.update(|_, cx| health.ready("fixture-99".into(), 0, cx));
+        cx.run_until_parked();
+    }
+    check("Settings open, 100 identical rows", 0);
+
+    for index in 1..=100 {
+        cx.update(|_, cx| health.ready("fixture-99".into(), index, cx));
+        cx.run_until_parked();
+    }
+    check("100 counter changes inside one second", 0);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    check("trailing counter redraw", 1);
+    reset();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    check("no repeating counter timer", 0);
+
+    cx.update(|_, cx| health.stopped(cx));
+    cx.run_until_parked();
+    check("one state change with Settings open", 1);
+
+    cx.update(|_, cx| health.ready("fixture-99".into(), 100, cx));
+    shell.update(cx, |shell, cx| {
+        shell.settings_sheet.as_ref().unwrap().update(cx, |_, cx| {
+            cx.emit(workspace_settings_sheet::Outcome::Close);
+        });
+    });
+    h2_tests::draw(cx);
+    reset();
+    for _ in 0..2 {
+        cx.update(|_, cx| health.stopped(cx));
+        cx.run_until_parked();
+    }
+    check("banner appears once with Settings closed", 1);
+    reset();
+    cx.update(|_, cx| health.ready("fixture-99".into(), 100, cx));
+    cx.run_until_parked();
+    check("banner disappears once with Settings closed", 1);
+}
+
+fn open_health_settings(shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext) {
+    shell.update_in(cx, |shell, window, cx| {
+        let workspace = shell.active_workspace(cx).unwrap();
+        shell.open_settings_sheet(workspace, window, cx);
+        assert!(shell.settings_sheet.is_some());
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+#[ignore = "wall-clock draw comparison, run on its own in debug and release"]
+fn health_event_draw_time_at_scale(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let health =
+        cx.update(|cx| crate::local_agent::lifecycle::HealthFixture::install(&runtime, cx));
+    let (_root, _checkouts, shell, chats, cx) = big_fixture_sized(cx, false, 40);
+    let _repo = wait_for_idle_loads(&shell, cx);
+    open_health_settings(&shell, cx);
+    let owner = shell.read_with(cx, |shell, _| shell.owner.clone());
+    let (_, pending) = &chats[69];
+    pending.update(cx, |chat, cx| {
+        let source = chat.runtime_source();
+        chat.receive_runtime_event(
+            &source,
+            gitterm_core::chat::runtime::RuntimeEvent::Harness(
+                gitterm_core::chat::types::HarnessEvent::RuntimeRequest {
+                    request_id: "health-budget-request".into(),
+                    tool_use_id: "health-budget-request".into(),
+                    kind: gitterm_core::chat::types::RuntimeRequestKind::Permission {
+                        tool_name: "fixture".into(),
+                        input: serde_json::json!({}),
+                        suggestions: vec![],
+                        decision_reason: None,
+                    },
+                },
+            ),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        let elapsed = cx.update(|window, cx| {
+            let start = Instant::now();
+            window.draw(cx).clear(cx);
+            start.elapsed()
+        });
+        cx.run_until_parked();
+        elapsed
+    };
+    let mut status = Vec::new();
+    let mut pulse = Vec::new();
+    let mut shell_only = Vec::new();
+    for _ in 0..21 {
+        cx.update(|_, cx| health.stopped(cx));
+        status.push(draw(cx));
+        shell_only.push(draw(cx));
+        assert!(owner.update(cx, |owner, cx| owner.tick_attention_pulse(cx)));
+        pulse.push(draw(cx));
+        cx.update(|_, cx| health.ready("fixture".into(), 0, cx));
+        cx.run_until_parked();
+    }
+    let median = |mut samples: Vec<Duration>| {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    };
+    let (health, pulse, shell) = (median(status), median(pulse), median(shell_only));
+    eprintln!(
+        "70 panes / 40 workspaces / 10,000 visible events, median full draw: health={health:?}, pulse={pulse:?}, Shell only={shell:?}"
+    );
+    assert!(health <= pulse);
+    if !cfg!(debug_assertions) {
+        assert!(health <= shell + Duration::from_millis(1));
+    }
 }
 
 #[gpui::test]

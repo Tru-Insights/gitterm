@@ -252,7 +252,18 @@ impl Lifecycle for HealthService {
             let receipt = updater
                 .request(&request.request_id, policy, request.retry_failed_package)
                 .await
-                .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+                .map_err(|error| {
+                    use gitterm_core::remote::lifecycle::{update_refusal, PACKAGE_FAILED_BEFORE};
+                    if let Some(failed) = error.downcast_ref::<super::update::PackageFailedBefore>()
+                    {
+                        return update_refusal(&super::protocol::v6::AgentUpdateError {
+                            code: PACKAGE_FAILED_BEFORE.into(),
+                            detail: failed.detail.clone(),
+                            sha256: failed.hash.clone(),
+                        });
+                    }
+                    Status::failed_precondition(format!("{error:#}"))
+                })?;
             let current = *self.agent.health_activity().subscribe().borrow();
             return Ok(Response::new(update_receipt(&receipt, &current)));
         }

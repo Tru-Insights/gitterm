@@ -106,6 +106,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("shell/src/stage4_live.rs", "watch_presentation", "sleep(backoff)"),
     ("shell/src/stage4_live.rs", "send_loop", "sleep(COALESCE)"),
     ("shell/src/stage4_live.rs", "send_loop", "sleep(backoff)"),
+    ("shell/src/agent_lifecycle/connection.rs", "monitor", "sleep(sleep)"),
     ("shell/src/connections_live.rs", "watch", "sleep(Duration::from_secs(3))"),
     ("shell/src/pr_stream.rs", "start", "timer(delay)"),
     ("shell/src/repo_client.rs", "run", "sleep(retry)"),
@@ -116,8 +117,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("shell/src/find_sidebar/agent.rs", "stream", "sleep(delay)"),
     // Existing bounded startup/save waits and terminal synchronized-output deadline.
     ("shell/src/task_host.rs", "start_with", "sleep(Duration::from_millis(5))"),
-    ("shell/src/agent_lifecycle.rs", "start", "timer(Duration::from_millis(250))"),
-    ("shell/src/agent_lifecycle.rs", "start", "check(true, approved, automatic, may_start, &system)"),
     ("shell/src/chat/resume.rs", "persist_live_tab", "timer(poll.empty_poll(false))"),
     ("terminal/src/agent.rs", "drive", "sleep_until(until.into())"),
     // Existing local process, browser telemetry, terminal and file sampling.

@@ -563,24 +563,7 @@ impl RemoteAgentBackend {
         let channel = self.channel().await?;
         let mut client = GitTermAgentClient::new(channel);
         if let Some(pid) = desktop_pid {
-            request.metadata_mut().insert(
-                crate::remote::catalog::LOCAL_DESKTOP_PID,
-                pid.to_string()
-                    .parse()
-                    .expect("PID is valid ASCII metadata"),
-            );
-            // Name the Stage 4 stores this build has cut over to; the agent
-            // refuses a local desktop that misses an active one.
-            request.metadata_mut().insert(
-                crate::stage4::REQUEST_CAPABILITY,
-                tonic::metadata::MetadataValue::from_static(crate::stage4::REQUEST_VERSION),
-            );
-            request.metadata_mut().insert(
-                crate::stage4::STORES_HEADER,
-                crate::stage4::stores_header_value(crate::stage4::CLIENT_STORES)
-                    .parse()
-                    .expect("handoff names are valid ASCII metadata"),
-            );
+            local_desktop_headers(&mut request, pid);
         }
 
         let response = client
@@ -1716,8 +1699,7 @@ impl RemoteAgentBackend {
                 request.metadata_mut().insert(AUTHORIZATION, bearer);
             }
             BackendTransport::OwnerRoot(_) => {
-                super::stage4_client::Stage4Headers::new(crate::stage4::CLIENT_STORES, None)
-                    .apply_to(request);
+                local_owner_headers(request);
             }
             BackendTransport::Enrolled { session, relay } => {
                 session.authorize(request);
@@ -1752,6 +1734,20 @@ impl RemoteAgentBackend {
         );
         Ok(())
     }
+}
+
+pub fn local_owner_headers<T>(request: &mut Request<T>) {
+    super::stage4_client::Stage4Headers::new(crate::stage4::CLIENT_STORES, None).apply_to(request);
+}
+
+pub fn local_desktop_headers<T>(request: &mut Request<T>, pid: u32) {
+    local_owner_headers(request);
+    request.metadata_mut().insert(
+        super::catalog::LOCAL_DESKTOP_PID,
+        pid.to_string()
+            .parse()
+            .expect("PID is valid ASCII metadata"),
+    );
 }
 
 /// Decode a wire chat entry. Entries with an unknown backend label

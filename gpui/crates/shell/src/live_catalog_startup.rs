@@ -130,6 +130,7 @@ pub(crate) struct MovingWorkspaces {
     backoff: Backoff,
     detection: Option<OpenDetected>,
     preview_requested: bool,
+    agent_health: Option<gpui::Entity<crate::local_agent::lifecycle::HealthPanel>>,
     #[cfg(test)]
     fixture: Option<CatalogFixture>,
 }
@@ -294,6 +295,7 @@ impl Render for MovingWorkspaces {
             }))
             .children(self.waiting_line)
             .child(self.message.clone())
+            .children(self.agent_health.clone())
             .child(
                 div()
                     .flex()
@@ -399,6 +401,7 @@ pub(crate) fn show_window(
                 backoff: Backoff::new(startup_retry::auto_restart_marker(cx).is_some()),
                 detection: None,
                 preview_requested: false,
+                agent_health: crate::local_agent::lifecycle::health_panel(cx, false),
                 #[cfg(test)]
                 fixture: None,
             };
@@ -430,6 +433,7 @@ pub(super) fn show_detection_window(
                 backoff: Backoff::new(startup_retry::auto_restart_marker(cx).is_some()),
                 detection: Some(Box::new(open)),
                 preview_requested: false,
+                agent_health: crate::local_agent::lifecycle::health_panel(cx, false),
                 #[cfg(test)]
                 fixture: None,
             };
@@ -680,6 +684,7 @@ mod retry_tests {
                         backoff: Backoff::new(startup_retry::auto_restart_marker(cx).is_some()),
                         detection: None,
                         preview_requested: false,
+                        agent_health: None,
                         fixture: Some(fixture),
                     };
                     view.waiting(handle, cx);

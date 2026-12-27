@@ -452,6 +452,7 @@ struct MovingSettings {
     new_installation: bool,
     running: bool,
     backoff: crate::startup_retry::Backoff,
+    agent_health: Option<gpui::Entity<crate::local_agent::lifecycle::HealthPanel>>,
     #[cfg(test)]
     fixture: Option<SettingsFixture>,
 }
@@ -577,6 +578,7 @@ impl gpui::Render for MovingSettings {
             }))
             .children(self.waiting_line)
             .child(self.message.clone())
+            .children(self.agent_health.clone())
             .child(buttons)
     }
 }
@@ -599,6 +601,7 @@ pub(crate) fn show_window(
                 backoff: crate::startup_retry::Backoff::new(
                     crate::startup_retry::auto_restart_marker(cx).is_some(),
                 ),
+                agent_health: crate::local_agent::lifecycle::health_panel(cx, false),
                 #[cfg(test)]
                 fixture: None,
             };
@@ -1905,6 +1908,7 @@ mod startup_retry_tests {
                         running: false,
                         new_installation: false,
                         backoff: crate::startup_retry::Backoff::new(true),
+                        agent_health: None,
                         fixture: Some(Arc::new({
                             let calls = calls.clone();
                             move |trust_new| {
