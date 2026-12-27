@@ -8,7 +8,8 @@ use super::{
     claude_chats::ChatActivity,
     protocol::v6::{
         lifecycle_server::Lifecycle, AgentActivity, AgentHealth, AgentUpdateReceipt,
-        CancelAgentUpdateRequest, LifecycleState, RequestAgentUpdateRequest, WatchHealthRequest,
+        CancelAgentUpdateRequest, LifecycleState, RemoteAccessStatus, RequestAgentUpdateRequest,
+        WatchHealthRequest,
     },
     server::{GitTermAgentService, PROTOCOL_VERSION},
 };
@@ -20,6 +21,7 @@ const MIN_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) struct Activity {
     sessions: watch::Sender<AgentActivity>,
     task_work: watch::Sender<TaskWorkState>,
+    remote_access: watch::Sender<Option<RemoteAccessStatus>>,
 }
 
 impl Default for Activity {
@@ -27,11 +29,22 @@ impl Default for Activity {
         Self {
             sessions: watch::Sender::new(AgentActivity::default()),
             task_work: watch::Sender::new(TaskWorkState::default()),
+            remote_access: watch::Sender::new(None),
         }
     }
 }
 
 impl Activity {
+    pub(super) fn set_remote_access(&self, status: RemoteAccessStatus) {
+        self.remote_access.send_if_modified(|previous| {
+            if previous.as_ref() == Some(&status) {
+                return false;
+            }
+            *previous = Some(status);
+            true
+        });
+    }
+
     pub(super) fn chat_changed(&self, before: ChatActivity, after: ChatActivity) {
         if before == after {
             return;
@@ -136,7 +149,7 @@ impl Activity {
 #[derive(Default)]
 pub(super) struct TaskWorkState {
     pub(super) count: usize,
-    draining: bool,
+    pub(super) draining: bool,
 }
 
 pub(super) struct TaskWork(watch::Sender<TaskWorkState>);
@@ -208,6 +221,7 @@ impl Lifecycle for HealthService {
                     health,
                     self.agent.health_activity().subscribe(),
                     updater.subscribe(),
+                    self.agent.health_activity().remote_access.subscribe(),
                 )));
             }
         }
@@ -352,26 +366,30 @@ fn watch_updates(
     mut health: AgentHealth,
     mut activity: watch::Receiver<AgentActivity>,
     mut updates: watch::Receiver<Option<super::update::receipt::Receipt>>,
+    mut remote_access: watch::Receiver<Option<RemoteAccessStatus>>,
 ) -> HealthStream {
     project_update(
         &mut health,
         *activity.borrow_and_update(),
         updates.borrow_and_update().as_ref(),
     );
+    health.remote_access = remote_access.borrow_and_update().clone();
     let state = (
         activity,
         updates,
+        remote_access,
         health.clone(),
         Instant::now() + MIN_INTERVAL,
     );
     Box::pin(
         stream::once(async move { Ok(health) }).chain(stream::unfold(
             state,
-            |(mut activity, mut updates, mut last, mut deadline)| async move {
+            |(mut activity, mut updates, mut remote_access, mut last, mut deadline)| async move {
                 loop {
                     tokio::select! {
                         result = activity.changed() => result.ok()?,
                         result = updates.changed() => result.ok()?,
+                        result = remote_access.changed() => result.ok()?,
                     }
                     tokio::time::sleep_until(deadline).await;
                     let mut latest = last.clone();
@@ -380,10 +398,14 @@ fn watch_updates(
                         *activity.borrow_and_update(),
                         updates.borrow_and_update().as_ref(),
                     );
+                    latest.remote_access = remote_access.borrow_and_update().clone();
                     if latest != last {
                         last = latest.clone();
                         deadline = Instant::now() + MIN_INTERVAL;
-                        return Some((Ok(latest), (activity, updates, last, deadline)));
+                        return Some((
+                            Ok(latest),
+                            (activity, updates, remote_access, last, deadline),
+                        ));
                     }
                 }
             },
@@ -425,25 +447,34 @@ fn project_update(
 
 fn watch_activity(mut health: AgentHealth, activity: &Activity) -> HealthStream {
     let mut rx = activity.sessions.subscribe();
+    let mut remote_access = activity.remote_access.subscribe();
     health.activity = Some(*rx.borrow_and_update());
-    let state = (rx, health.clone(), Instant::now() + MIN_INTERVAL);
+    health.remote_access = remote_access.borrow_and_update().clone();
+    let state = (
+        rx,
+        remote_access,
+        health.clone(),
+        Instant::now() + MIN_INTERVAL,
+    );
     Box::pin(
         stream::once(async move { Ok(health) }).chain(stream::unfold(
             state,
-            |(mut rx, mut health, mut deadline)| async move {
+            |(mut rx, mut remote_access, mut health, mut deadline)| async move {
                 loop {
-                    rx.changed().await.ok()?;
-                    if Some(*rx.borrow_and_update()) == health.activity {
-                        continue;
+                    tokio::select! {
+                        result = rx.changed() => result.ok()?,
+                        result = remote_access.changed() => result.ok()?,
                     }
                     // Only an actual change arms this one-shot delay. Changes
                     // during the delay need no queue: sample the latest at expiry.
                     tokio::time::sleep_until(deadline).await;
                     let latest = *rx.borrow_and_update();
-                    if Some(latest) != health.activity {
+                    let remote = remote_access.borrow_and_update().clone();
+                    if Some(latest) != health.activity || remote != health.remote_access {
                         health.activity = Some(latest);
+                        health.remote_access = remote;
                         deadline = Instant::now() + MIN_INTERVAL;
-                        return Some((Ok(health.clone()), (rx, health, deadline)));
+                        return Some((Ok(health.clone()), (rx, remote_access, health, deadline)));
                     }
                 }
             },

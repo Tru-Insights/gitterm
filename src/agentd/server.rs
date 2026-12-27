@@ -44,6 +44,7 @@ pub(super) mod artifacts;
 mod content;
 #[cfg(target_os = "macos")]
 mod content_fd;
+mod listeners;
 pub(super) mod maintenance;
 #[cfg(unix)]
 mod preview_tasks;
@@ -4216,14 +4217,7 @@ pub async fn serve_at(
         let root = config.store_dir.clone();
         tokio::task::spawn_blocking(move || super::update::startup(&root)).await??
     };
-    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
-    let local_listener =
-        if config.bind_addr.ip().is_loopback() || config.bind_addr.ip().is_unspecified() {
-            None
-        } else {
-            let address = gitterm_core::remote::task_host_link::local_address(config.bind_addr);
-            Some(tokio::net::TcpListener::bind(address).await?)
-        };
+    let listeners = listeners::TcpListeners::bind(config.bind_addr).await?;
     #[cfg(target_os = "macos")]
     let starting_update = {
         let root = config.store_dir.clone();
@@ -4231,10 +4225,10 @@ pub async fn serve_at(
             .await??
     };
     let expected_token = Arc::new(config.auth_token.clone());
-    let own_token = super::local_host::own_token(&config.store_dir)?;
+    let own_token = Arc::new(super::local_host::own_token(&config.store_dir)?);
     #[cfg(target_os = "macos")]
     if starting_update == super::update::StartupMode::RepairOnly {
-        return serve_repair_only(config, expected_token, Arc::new(own_token), listener).await;
+        return serve_repair_only(config, expected_token, own_token, listeners).await;
     }
     // Hold the fence across recovery, serving and provider shutdown. A second
     // agent pointed at this store must never signal first agent's live providers.
@@ -4272,7 +4266,7 @@ pub async fn serve_at(
             .unwrap_or_else(|| desktop_root.clone()),
     )
     .with_health(&config.store_dir)
-    .with_local_host_at(&config.store_dir, own_token.clone(), acp_workspace_root)?;
+    .with_local_host_at(&config.store_dir, (*own_token).clone(), acp_workspace_root)?;
     #[cfg(target_os = "macos")]
     {
         service.updater =
@@ -4484,7 +4478,7 @@ pub async fn serve_at(
     #[cfg(target_os = "macos")]
     let stage4_shutdown = service.stage4.clone();
     let local_owner = {
-        let (service, owner_token) = (service.clone(), Arc::new(own_token.clone()));
+        let (service, owner_token) = (service.clone(), own_token.clone());
         let store_dir = config.store_dir.clone();
         async move {
             if let Some((bound, identity)) = local_owner {
@@ -4501,26 +4495,7 @@ pub async fn serve_at(
         }
     };
     tokio::pin!(local_owner);
-    let remote = serve_bound(
-        service.clone(),
-        expected_token.clone(),
-        Arc::new(own_token.clone()),
-        listener,
-    );
-    let serving = async {
-        match local_listener {
-            None => remote.await,
-            Some(listener) => {
-                let local = serve_bound(
-                    service.clone(),
-                    expected_token,
-                    Arc::new(own_token),
-                    listener,
-                );
-                tokio::select! { result = remote => result, result = local => result }
-            }
-        }
-    };
+    let serving = listeners.serve(service.clone(), expected_token, own_token, stopping.clone());
     tokio::pin!(serving);
     #[cfg(target_os = "macos")]
     let (update_task, update_rx) = {
@@ -4615,7 +4590,7 @@ async fn serve_repair_only(
     config: AgentServerConfig,
     expected_token: Arc<String>,
     own_token: Arc<String>,
-    listener: tokio::net::TcpListener,
+    listeners: listeners::TcpListeners,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut service = GitTermAgentService::new(config.agent_name).with_health(&config.store_dir);
     service.repair_only = true;
@@ -4624,7 +4599,7 @@ async fn serve_repair_only(
     let stopping = tokio_util::sync::CancellationToken::new();
     let _stop_update = stopping.clone().drop_guard();
     let _driver = service.updater.clone().map(|updater| {
-        tokio::spawn(updater.drive(service.health_activity().clone(), drain, stopping))
+        tokio::spawn(updater.drive(service.health_activity().clone(), drain, stopping.clone()))
     });
     let owner_proof = async {
         let serve = async {
@@ -4641,14 +4616,22 @@ async fn serve_repair_only(
         }
         std::future::pending::<Result<(), Box<dyn Error + Send + Sync>>>().await
     };
-    let readonly = serve_bound(service.clone(), expected_token, own_token.clone(), listener);
+    let readonly = listeners.serve(
+        service.clone(),
+        expected_token,
+        own_token.clone(),
+        stopping.clone(),
+    );
     let shutdown_signal = task_shutdown_signal();
     tokio::pin!(shutdown_signal);
     tokio::select! {
         result = readonly => result.map_err(Into::into),
         result = owner_proof => result,
         result = &mut shutdown_signal => result.map_err(Into::into),
-        Some(drain) = requested.recv() => drain.activate(shutdown_signal).await.map_err(Into::into),
+        Some(drain) = requested.recv() => {
+            stopping.cancel();
+            drain.activate(shutdown_signal).await.map_err(Into::into)
+        },
     }
 }
 
@@ -5953,7 +5936,7 @@ pub(super) mod tests {
         })
     }
 
-    fn start_json(cwd: &str) -> serde_json::Value {
+    pub(super) fn start_json(cwd: &str) -> serde_json::Value {
         serde_json::json!({"cwd": cwd, "model": "haiku", "permission_mode": "default",
                            "effort": null, "resume": null, "chrome": false})
     }
@@ -6036,13 +6019,14 @@ pub(super) mod tests {
         }
     }
 
-    type FakeChat = (
+    pub(super) type FakeChat = (
         super::super::claude_chats::TestEvents,
         tokio::sync::mpsc::UnboundedReceiver<HarnessCommand>,
         ClaudeSessionConfig,
     );
 
-    fn fake_chat_service() -> (GitTermAgentService, Arc<std::sync::Mutex<Vec<FakeChat>>>) {
+    pub(super) fn fake_chat_service() -> (GitTermAgentService, Arc<std::sync::Mutex<Vec<FakeChat>>>)
+    {
         let spawned: Arc<std::sync::Mutex<Vec<FakeChat>>> = Arc::default();
         let registry = {
             let spawned = spawned.clone();

@@ -1176,13 +1176,13 @@ esac
             .unwrap();
         // These startup operations can write a one-way receipt or admit RPCs.
         // The candidate must prove the bound listener before reaching them.
-        let bind = production.find("TcpListener::bind").unwrap();
+        let bind = production.find("TcpListeners::bind").unwrap();
         let commit = production.find("super::update::candidate_commit").unwrap();
         assert!(bind < commit);
         for boundary in [
             "CatalogService::for_agent",
             "with_task_host(&task_root)",
-            "serve_bound(",
+            "listeners.serve(",
         ] {
             assert!(commit < production.find(boundary).unwrap(), "{boundary}");
         }
