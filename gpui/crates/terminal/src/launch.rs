@@ -15,6 +15,7 @@ pub struct TerminalLaunch {
     /// Trusted shell command, entered once when shell integration reports readiness.
     pub startup_command: Option<String>,
     pub ensure_workspace_docs: bool,
+    pub agent_preparation: Option<gitterm_core::remote::protocol::v6::TerminalPreparation>,
 }
 impl Default for TerminalLaunch {
     fn default() -> Self {
@@ -40,10 +41,25 @@ impl Default for TerminalLaunch {
             rows: 24,
             startup_command: None,
             ensure_workspace_docs: false,
+            agent_preparation: None,
         }
     }
 }
 impl TerminalLaunch {
+    pub fn prepare_on_agent(&mut self, workspace_environment: bool, guidelines: bool) {
+        use gitterm_core::remote::protocol::v6::{TerminalPreparation, TerminalShell};
+        self.agent_preparation
+            .get_or_insert_with(TerminalPreparation::default)
+            .shell = Some(TerminalShell {
+            startup_command: self.startup_command.take(),
+            shell: std::env::var("SHELL").ok(),
+            lang: std::env::var("LANG").ok(),
+            workspace_environment,
+            guidelines,
+            instructions: None,
+        });
+    }
+
     /// Keep the application launch argv/env from Iced's shared builder intact.
     pub fn from_command(command: gitterm_core::task_host::command::TerminalCommand) -> Self {
         Self {

@@ -47,7 +47,7 @@ pub(super) mod artifacts;
 mod content;
 #[cfg(target_os = "macos")]
 mod content_fd;
-mod folder_facts;
+pub(super) mod folder_facts;
 #[cfg(target_os = "macos")]
 mod listeners;
 pub(super) mod maintenance;
@@ -55,6 +55,7 @@ pub(super) mod maintenance;
 pub(super) mod preview_agent;
 #[cfg(unix)]
 mod preview_tasks;
+mod terminal_start;
 #[path = "worker_summaries.rs"]
 pub(super) mod worker_summaries;
 #[cfg(unix)]
@@ -1776,6 +1777,9 @@ impl GitTermAgent for GitTermAgentService {
         };
 
         let mut capabilities = self.health_capabilities();
+        if self.health_root.is_some() {
+            capabilities.push(gitterm_core::remote::launch::TERMINAL_PREPARATION_CAPABILITY.into());
+        }
         if folder_owner {
             capabilities.push(gitterm_core::remote::content::FOLDER_FACTS_CAPABILITY.into());
         }
@@ -2509,23 +2513,50 @@ impl GitTermAgent for GitTermAgentService {
         if request.workspace_id.trim().is_empty() {
             return Err(Status::invalid_argument("workspace_id must not be empty"));
         }
+        let prepares_shell = request
+            .preparation
+            .as_ref()
+            .is_some_and(|prep| prep.shell.is_some());
+        if prepares_shell && request.terminal_uid.is_empty() {
+            return Err(Status::invalid_argument(
+                "Shell preparation requires a managed terminal UID",
+            ));
+        }
+        if !content_owner
+            && request
+                .preparation
+                .as_ref()
+                .and_then(|prep| prep.shell.as_ref())
+                .is_some_and(|shell| {
+                    shell.guidelines || shell.instructions.is_some() || shell.workspace_environment
+                })
+        {
+            return Err(Status::permission_denied(
+                "Workspace terminal preparation requires the local owner",
+            ));
+        }
         let path_workspace = Path::new(&request.workspace_id).is_absolute();
-        if path_workspace || catalog_workspace {
+        if path_workspace || catalog_workspace || request.preparation.is_some() {
             let service = self.clone();
             let workspace_id = request.workspace_id.clone();
-            let cwd = request.cwd;
-            request.cwd = tokio::task::spawn_blocking(move || {
+            request = tokio::task::spawn_blocking(move || {
+                terminal_start::select_cwd(&mut request)?;
+                let cwd = &request.cwd;
                 if path_workspace && !catalog_workspace {
-                    return service
-                        .authorize_legacy_path(&workspace_id, &cwd)?
+                    request.cwd = service
+                        .authorize_legacy_path(&workspace_id, cwd)?
                         .into_os_string()
                         .into_string()
-                        .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"));
+                        .map_err(|_| Status::invalid_argument("canonical cwd must be UTF-8"))?;
+                    return Ok::<_, Status>(request);
+                }
+                if !catalog_workspace {
+                    return Ok(request);
                 }
                 let workspace = service.admitted_workspace(|row| {
                     row.workspace_uid.as_deref() == Some(workspace_id.as_str())
                 })?;
-                let cwd = workspace_cwd(&cwd, &workspace.dir, &workspace.repos)?;
+                let cwd = workspace_cwd(cwd, &workspace.dir, &workspace.repos)?;
                 if ensure_workspace_docs {
                     if let Some(places) =
                         gitterm_core::guidelines::config_document_places(&workspace)
@@ -2538,7 +2569,8 @@ impl GitTermAgent for GitTermAgentService {
                         }
                     }
                 }
-                Ok(cwd)
+                request.cwd = cwd;
+                Ok(request)
             })
             .await
             .map_err(|error| Status::internal(format!("admit remote terminal: {error}")))??;
@@ -2547,18 +2579,19 @@ impl GitTermAgent for GitTermAgentService {
             .adopt_codex_session_id
             .as_ref()
             .and_then(|_| self.workspace_config_root.clone());
-        let sessions = self.sessions.clone();
+        let service = self.clone();
         let info = tokio::task::spawn_blocking(move || {
             let home = request
                 .adopt_codex_session_id
                 .as_ref()
                 .and_then(|_| dirs::home_dir());
             start_terminal_request(
-                &sessions,
+                &service.sessions,
                 request,
                 catalog_workspace,
                 home.as_deref(),
                 local_browser.as_deref(),
+                |workspace, launch| service.prepare_desktop_shell(workspace, launch),
                 || {
                     let root = match &desktop_root {
                         Some(root) => root.as_path(),
@@ -3785,6 +3818,10 @@ fn start_terminal_request<Lease>(
     catalog_workspace: bool,
     home: Option<&Path>,
     local_browser: Option<&super::local_host::LocalHost>,
+    prepare: impl FnOnce(
+        &str,
+        &mut gitterm_core::remote::launch::AgentSessionLaunch,
+    ) -> Result<Option<tempfile::TempDir>, String>,
     probe: impl FnOnce() -> Result<Option<Lease>, String>,
 ) -> Result<Session, String> {
     use gitterm_core::remote::launch::{ICED_PROBE_ERROR_NOTICE, ICED_RUNNING_NOTICE};
@@ -3820,6 +3857,7 @@ fn start_terminal_request<Lease>(
         adopt_codex_session_id: request.adopt_codex_session_id,
         local_browser: request.local_browser,
         ensure_workspace_docs: false,
+        preparation: request.preparation,
     };
     let info = if !request.terminal_uid.is_empty() {
         let browser_env = local_browser
@@ -3833,6 +3871,7 @@ fn start_terminal_request<Lease>(
             catalog_workspace,
             browser_env,
             request.placement,
+            prepare,
         )
     } else if catalog_workspace {
         sessions.start_catalog_terminal(request.workspace_id, launch, request.placement)
@@ -3913,6 +3952,7 @@ fn proto_session(info: super::sessions::SessionInfo) -> Session {
         exit_code: info.exit_code,
         created_unix_secs: info.created_unix_secs,
         read_only: None,
+        git_root: info.git_root.unwrap_or_default(),
     }
 }
 
@@ -5262,6 +5302,7 @@ pub(super) mod tests {
                 false,
                 Some(root),
                 None,
+                |_, _| Ok(None),
                 || StateLock::try_acquire(root, LOCK_FILE).map_err(|error| error.to_string()),
             )
             .unwrap()
@@ -5280,11 +5321,16 @@ pub(super) mod tests {
         assert_eq!(manager.list_sessions("ws").len(), 1);
         assert_eq!(start("second").session_id, "term-second");
 
-        let error =
-            start_terminal_request(&manager, request("third"), false, Some(root), None, || {
-                Err::<Option<StateLock>, _>("fixture probe error".into())
-            })
-            .unwrap();
+        let error = start_terminal_request(
+            &manager,
+            request("third"),
+            false,
+            Some(root),
+            None,
+            |_, _| Ok(None),
+            || Err::<Option<StateLock>, _>("fixture probe error".into()),
+        )
+        .unwrap();
         assert!(error.session_id.is_empty());
         let read_only = error.read_only.unwrap();
         assert_eq!(read_only.notice, ICED_PROBE_ERROR_NOTICE);

@@ -21,12 +21,64 @@ pub fn terminal_command(
     config_root: &Path,
     configure_browser: impl Fn(&str, &str) -> String,
 ) -> TerminalCommand {
+    let shell = std::env::var("SHELL").ok();
+    let lang = std::env::var("LANG").ok();
+    let (command, integration) = terminal_command_inner(
+        cwd,
+        startup_command,
+        extra_env,
+        config_root,
+        configure_browser,
+        shell.as_deref(),
+        lang.as_deref(),
+    );
+    if let Err(error) = integration {
+        eprintln!("[terminal] write zsh integration: {error}");
+    }
+    command
+}
+
+/// The desktop's shell and locale are inputs, including when either is unset.
+pub fn terminal_command_for_desktop(
+    cwd: &Path,
+    startup_command: Option<&str>,
+    extra_env: &[(&str, &str)],
+    config_root: &Path,
+    configure_browser: impl Fn(&str, &str) -> String,
+    shell: Option<&str>,
+    lang: Option<&str>,
+) -> Result<TerminalCommand, String> {
+    let (command, integration) = terminal_command_inner(
+        cwd,
+        startup_command,
+        extra_env,
+        config_root,
+        configure_browser,
+        shell,
+        lang,
+    );
+    integration?;
+    Ok(command)
+}
+
+fn terminal_command_inner(
+    cwd: &Path,
+    startup_command: Option<&str>,
+    extra_env: &[(&str, &str)],
+    config_root: &Path,
+    configure_browser: impl Fn(&str, &str) -> String,
+    desktop_shell: Option<&str>,
+    desktop_lang: Option<&str>,
+) -> (TerminalCommand, Result<(), String>) {
     #[cfg(target_os = "windows")]
-    let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_string());
+    let shell = desktop_shell
+        .map(str::to_owned)
+        .or_else(|| std::env::var("COMSPEC").ok())
+        .unwrap_or_else(|| "powershell.exe".to_string());
 
     #[cfg(not(target_os = "windows"))]
-    let shell = std::env::var("SHELL")
-        .ok()
+    let shell = desktop_shell
+        .map(str::to_owned)
         .or_else(|| {
             let user = std::env::var("USER").ok()?;
             let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
@@ -48,7 +100,7 @@ pub fn terminal_command(
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert(
             "LANG".to_string(),
-            std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string()),
+            desktop_lang.unwrap_or("en_US.UTF-8").to_owned(),
         );
         if let Ok(home) = std::env::var("HOME") {
             env.insert("HOME".to_string(), home.clone());
@@ -63,6 +115,7 @@ pub fn terminal_command(
 
     #[cfg(target_os = "windows")]
     {
+        let _ = desktop_lang;
         for (key, value) in std::env::vars() {
             env.insert(key, value);
         }
@@ -106,6 +159,7 @@ pub fn terminal_command(
     let is_bash = shell.contains("bash");
     let is_windows = cfg!(target_os = "windows");
 
+    let mut integration = Ok(());
     let args = if is_windows {
         if let Some(cmd) = runtime_startup_command.as_deref() {
             let lower = shell.to_lowercase();
@@ -131,7 +185,6 @@ pub fn terminal_command(
         let gitterm_zshrc = format!("{gitterm_dir}/.zshrc");
         let codex_zsh_integration = crate::task_commands::mcp_protocol::codex_zsh_integration();
 
-        let _ = std::fs::create_dir_all(&gitterm_dir);
         let zshrc_content = format!(
             r#"# GitTerm shell integration - sets terminal title on directory change
 _gitterm_set_title() {{ print -Pn "\e]0;%~\a" }}
@@ -151,7 +204,14 @@ if [[ -n "$GITTERM_STARTUP_CMD" ]]; then
 fi
 "#
         );
-        let _ = std::fs::write(&gitterm_zshrc, zshrc_content);
+        integration = std::fs::create_dir_all(&gitterm_dir)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                crate::atomic_file::write_atomically(
+                    Path::new(&gitterm_zshrc),
+                    zshrc_content.as_bytes(),
+                )
+            });
 
         env.insert("ZDOTDIR".to_string(), gitterm_dir);
         vec!["-l".to_string()]
@@ -163,12 +223,15 @@ fi
         vec!["-l".to_string()]
     };
 
-    TerminalCommand {
-        program: shell,
-        args,
-        env,
-        cwd: cwd.to_path_buf(),
-    }
+    (
+        TerminalCommand {
+            program: shell,
+            args,
+            env,
+            cwd: cwd.to_path_buf(),
+        },
+        integration,
+    )
 }
 
 /// Only task worker launchers may opt into the auto-approving ACP adapter.

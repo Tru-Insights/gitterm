@@ -114,12 +114,13 @@ fn saved_remote_terminal_source(
             adopt_codex_session_id: Some(conversation),
             local_browser: false,
             ensure_workspace_docs: false,
+            preparation: None,
         };
         return Ok(crate::terminal_setup::remote_pty(
             AgentTerminalSource::Start {
                 workspace: workspace.into(),
                 catalog_workspace: saved.extra.contains_key("agent_workspace_uid"),
-                launch,
+                launch: Box::new(launch),
                 terminal_uid: uid.into(),
                 reattach: true,
             },
@@ -172,12 +173,13 @@ fn saved_remote_terminal_source(
                 adopt_codex_session_id,
                 local_browser: false,
                 ensure_workspace_docs: false,
+                preparation: None,
             };
             return Ok(crate::terminal_setup::remote_pty(
                 AgentTerminalSource::Start {
                     workspace: workspace.into(),
                     catalog_workspace: saved.extra.contains_key("agent_workspace_uid"),
-                    launch,
+                    launch: Box::new(launch),
                     terminal_uid: uid.into(),
                     reattach: true,
                 },
@@ -2647,6 +2649,7 @@ impl Shell {
             adopt_codex_session_id: codex.then(|| entry.id.clone()),
             local_browser: false,
             ensure_workspace_docs: false,
+            preparation: None,
         };
         self.start_remote_agent_session(workspace, launch, Some(entry), window, cx)
     }
@@ -2708,7 +2711,10 @@ impl Shell {
         enum Start {
             RunningClaude,
             Attached(String),
-            AdoptCodex(String, gitterm_core::remote::launch::AgentSessionLaunch),
+            AdoptCodex(
+                String,
+                Box<gitterm_core::remote::launch::AgentSessionLaunch>,
+            ),
         }
         cx.spawn_in(window, async move |shell, cx| {
             let result = cx
@@ -2717,7 +2723,7 @@ impl Shell {
                     let store = store.ok_or_else(|| "Live workspace store unavailable".to_string())?;
                     validate_remote_launch(&store, &key, &location)?;
                     if launch.adopt_codex_session_id.is_some() {
-                        return Ok((remote, Start::AdoptCodex(workspace_id, launch)));
+                        return Ok((remote, Start::AdoptCodex(workspace_id, Box::new(launch))));
                     }
                     if kind_for_start == "claude" && let Some(chat) = &chat_id {
                         match running_chats.lookup(client.as_ref(), &remote, chat) {

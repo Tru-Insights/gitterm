@@ -884,6 +884,7 @@ pub struct SessionInfo {
     pub kind: String,
     pub command: String,
     pub cwd: String,
+    pub git_root: Option<String>,
     pub running: bool,
     pub exit_code: i32,
     pub created_unix_secs: u64,
@@ -898,6 +899,7 @@ enum PtyReader {
 pub(crate) struct SessionHandle {
     info: SessionInfo,
     managed_launch: Option<AgentSessionLaunch>,
+    instructions: Mutex<Option<tempfile::TempDir>>,
     worker: Option<Arc<WorkerSession>>,
     #[cfg(target_os = "macos")]
     title_source: Option<Arc<TerminalTitleSource>>,
@@ -960,6 +962,7 @@ impl SessionManager {
         let _ = self.workspace_catalog.set(catalog);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_managed_terminal(
         &self,
         workspace_id: String,
@@ -968,6 +971,7 @@ impl SessionManager {
         catalog_workspace: bool,
         browser_env: Option<[(String, String); 2]>,
         placement: Option<TerminalPlacement>,
+        prepare: impl FnOnce(&str, &mut AgentSessionLaunch) -> Result<Option<tempfile::TempDir>, String>,
     ) -> Result<SessionInfo, String> {
         let id = managed_terminal_id(uid)?;
         let cwd = std::path::Path::new(&launch.cwd);
@@ -1019,31 +1023,36 @@ impl SessionManager {
                 return Err("Desktop terminal is still starting; reopen it to attach".into());
             }
         }
-        if let Some([url, token]) = browser_env {
-            for (name, value) in &mut launch.env {
-                if name == "GITTERM_STARTUP_CMD" {
-                    *value = gitterm_browser::browser_mcp::configure_browser_command(value, &url.1);
+        let result = (|| {
+            let instructions = prepare(&workspace_id, &mut launch)?;
+            if let Some([url, token]) = browser_env {
+                for (name, value) in &mut launch.env {
+                    if name == "GITTERM_STARTUP_CMD" {
+                        *value =
+                            gitterm_browser::browser_mcp::configure_browser_command(value, &url.1);
+                    }
                 }
+                launch
+                    .env
+                    .retain(|(name, _)| name != &url.0 && name != &token.0);
+                launch.env.extend([url, token]);
             }
-            launch
-                .env
-                .retain(|(name, _)| name != &url.0 && name != &token.0);
-            launch.env.extend([url, token]);
-        }
-        let result = self.spawn_session(
-            workspace_id,
-            launch.cwd,
-            launch.kind,
-            launch.command,
-            launch.env,
-            launch.cols,
-            launch.rows,
-            None,
-            id.clone(),
-            Some(spec),
-            catalog_workspace,
-            placement,
-        );
+            self.spawn_session(
+                workspace_id,
+                launch.cwd,
+                launch.kind,
+                launch.command,
+                launch.env,
+                launch.cols,
+                launch.rows,
+                None,
+                id.clone(),
+                Some(spec),
+                catalog_workspace,
+                placement,
+                instructions,
+            )
+        })();
         self.pending_terminals
             .lock()
             .expect("terminal reservations poisoned")
@@ -1099,6 +1108,7 @@ impl SessionManager {
             None,
             false,
             None,
+            None,
         )
     }
 
@@ -1121,6 +1131,7 @@ impl SessionManager {
             None,
             true,
             placement,
+            None,
         )
     }
 
@@ -1139,6 +1150,7 @@ impl SessionManager {
         managed_launch: Option<AgentSessionLaunch>,
         _catalog_workspace: bool,
         _placement: Option<TerminalPlacement>,
+        instructions: Option<tempfile::TempDir>,
     ) -> Result<SessionInfo, String> {
         if worker_launch.is_none() && self.shutting_down.load(Ordering::Acquire) {
             return Err("Terminal host is shutting down".into());
@@ -1303,6 +1315,9 @@ impl SessionManager {
             workspace_id,
             kind,
             command: argv.join(" "),
+            git_root: super::server::folder_facts::nearest_git_root(&cwd_canonical)
+                .and_then(|path| path.to_str())
+                .map(str::to_owned),
             cwd: cwd_canonical.to_string_lossy().to_string(),
             running: true,
             exit_code: 0,
@@ -1328,6 +1343,7 @@ impl SessionManager {
         let handle = Arc::new(SessionHandle {
             info: info.clone(),
             managed_launch,
+            instructions: Mutex::new(instructions),
             worker: worker.clone(),
             #[cfg(target_os = "macos")]
             title_source,
@@ -1768,6 +1784,18 @@ impl SessionHandle {
                     }
                 }
             });
+        }
+        if let Some(instructions) = self
+            .instructions
+            .lock()
+            .expect("instructions poisoned")
+            .take()
+        {
+            if let Some(runtime) = &self.runtime {
+                runtime.spawn_blocking(move || drop(instructions));
+            } else {
+                drop(instructions);
+            }
         }
         self.output.finish(code);
         #[cfg(target_os = "macos")]
@@ -2481,10 +2509,19 @@ mod tests {
             adopt_codex_session_id: None,
             local_browser: false,
             ensure_workspace_docs: false,
+            preparation: None,
         };
         let uid = "pty-placeholder";
         let started = manager
-            .start_managed_terminal("ws".into(), launch.clone(), uid, false, None, None)
+            .start_managed_terminal(
+                "ws".into(),
+                launch.clone(),
+                uid,
+                false,
+                None,
+                None,
+                |_, _| Ok(None),
+            )
             .unwrap();
         let attach = manager.attach(&started.session_id, 80, 24).unwrap();
         drop(attach);
@@ -2499,6 +2536,7 @@ mod tests {
                 false,
                 None,
                 None,
+                |_, _| Ok(None),
             )
             .unwrap();
         assert_eq!(retry.session_id, started.session_id);
@@ -2510,7 +2548,8 @@ mod tests {
                 uid,
                 false,
                 None,
-                None
+                None,
+                |_, _| Ok(None),
             )
             .is_err());
         assert!(manager
@@ -2524,6 +2563,7 @@ mod tests {
                 false,
                 None,
                 None,
+                |_, _| Ok(None),
             )
             .is_err());
 
@@ -2560,7 +2600,9 @@ mod tests {
         assert!(output.contains("35 104\r\nfinished"), "{output:?}");
         assert!(
             !manager
-                .start_managed_terminal("ws".into(), launch, uid, false, None, None)
+                .start_managed_terminal("ws".into(), launch, uid, false, None, None, |_, _| Ok(
+                    None
+                ))
                 .unwrap()
                 .running
         );
@@ -2595,6 +2637,7 @@ mod tests {
             adopt_codex_session_id: None,
             local_browser: true,
             ensure_workspace_docs: false,
+            preparation: None,
         };
         let info = manager
             .start_managed_terminal(
@@ -2607,6 +2650,7 @@ mod tests {
                     (BROWSER_MCP_TOKEN_ENV.into(), "fixture-secret".into()),
                 ]),
                 None,
+                |_, _| Ok(None),
             )
             .unwrap();
         assert_eq!(wait_for_exit(&manager, &info.session_id), 0);

@@ -236,6 +236,7 @@ fn launch_spec(root: &Path, active: bool) -> AgentSessionLaunch {
         adopt_codex_session_id: None,
         local_browser: false,
         ensure_workspace_docs: false,
+        preparation: None,
     }
 }
 
@@ -250,7 +251,7 @@ fn mount(root: &Path, client: Option<&RemoteAgentBackend>, id: String, active: b
                 source: AgentTerminalSource::Start {
                     catalog_workspace: false,
                     workspace: "pty-benchmark".into(),
-                    launch,
+                    launch: Box::new(launch),
                     terminal_uid: id,
                     reattach: false,
                 },
@@ -931,7 +932,7 @@ fn positional_reattach_checks_the_launch_and_preserves_the_unrelated_pty() {
                 source: AgentTerminalSource::Start {
                     catalog_workspace: false,
                     workspace: "pty-benchmark".into(),
-                    launch,
+                    launch: Box::new(launch),
                     terminal_uid: uid.into(),
                     reattach: true,
                 },

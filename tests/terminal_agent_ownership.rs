@@ -178,6 +178,7 @@ exit 7
                 adopt_codex_session_id: None,
                 local_browser: false,
                 ensure_workspace_docs: false,
+                preparation: None,
             };
             let started = client
                 .start_managed_terminal_for(

@@ -17,12 +17,19 @@ pub enum Action {
     Ignore,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchLocation {
+    pub cwd: std::path::PathBuf,
+    pub git_root: Option<std::path::PathBuf>,
+}
+
 /// One slot per UI effect. No output bytes or growing event backlog live here.
 #[derive(Default)]
 pub struct PendingEvents {
     pub title: Option<String>,
     pub run_url: Option<String>,
     pub cwd: Option<std::path::PathBuf>,
+    pub launch_location: Option<LaunchLocation>,
     pub clipboard_store: Option<String>,
     pub bell: bool,
     pub exited: bool,
@@ -82,6 +89,16 @@ pub(crate) struct EventProxy(Arc<Shared>);
 impl EventProxy {
     pub(crate) fn report_run_url(&self, url: String) {
         self.queue_effect(|pending| pending.run_url = Some(url));
+        self.mark_dirty();
+    }
+
+    pub(crate) fn report_launch_location(&self, cwd: String, git_root: Option<String>) {
+        self.queue_effect(|pending| {
+            pending.launch_location = Some(LaunchLocation {
+                cwd: cwd.into(),
+                git_root: git_root.map(Into::into),
+            });
+        });
         self.mark_dirty();
     }
 

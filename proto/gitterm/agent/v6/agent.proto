@@ -588,6 +588,7 @@ message Session {
   uint64 created_unix_secs = 8;
   // An adoption blocked by Iced has history but no PTY/session ID.
   TerminalReadOnly read_only = 9;
+  string git_root = 10;
 }
 
 message TerminalReadOnly {
@@ -618,6 +619,21 @@ message StartSessionRequest {
   TerminalPlacement placement = 11;
   // Local owner only, for a catalog workspace's agent launch instructions.
   bool ensure_workspace_docs = 12;
+  TerminalPreparation preparation = 13;
+}
+
+message TerminalPreparation {
+  optional string fallback_cwd = 1;
+  TerminalShell shell = 2;
+}
+
+message TerminalShell {
+  optional string startup_command = 1;
+  optional string shell = 2;
+  optional string lang = 3;
+  bool workspace_environment = 4;
+  bool guidelines = 5;
+  optional string instructions = 6;
 }
 
 enum TerminalArea {

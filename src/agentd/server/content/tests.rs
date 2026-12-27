@@ -1152,6 +1152,7 @@ async fn terminal_launch_treats_docs_creation_as_best_effort_for_the_local_owner
             cols: 80,
             rows: 24,
             ensure_workspace_docs: true,
+            preparation: None,
             ..Default::default()
         });
         if owner {

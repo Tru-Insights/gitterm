@@ -240,7 +240,7 @@ fn terminal_agent_fixture(
     tokio::sync::mpsc::UnboundedSender<crate::local_agent::Command>,
 ) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let agent = crate::chat::agent_fixture::AgentFixture::start(
+    let agent = crate::chat::agent_fixture::AgentFixture::start_with_distinct_bearer(
         &home, agent_desktop, fixture.iced.parent().unwrap(),
     );
     let (config, _) = fixture.config();

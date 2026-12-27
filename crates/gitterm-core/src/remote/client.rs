@@ -231,6 +231,7 @@ pub struct RemoteAgentSession {
     pub kind: String,
     pub command: String,
     pub cwd: String,
+    pub git_root: Option<String>,
     pub running: bool,
     pub exit_code: i32,
     pub created_unix_secs: u64,
@@ -1130,6 +1131,7 @@ impl RemoteAgentBackend {
                 adopt_codex_session_id: None,
                 local_browser: false,
                 ensure_workspace_docs: false,
+                preparation: None,
             },
             false,
         )
@@ -1148,9 +1150,21 @@ impl RemoteAgentBackend {
     async fn start_unmanaged_terminal(
         &self,
         workspace_id: String,
-        launch: super::launch::AgentSessionLaunch,
+        mut launch: super::launch::AgentSessionLaunch,
         use_workspace_uid: bool,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        let fallback = if launch.preparation.is_some()
+            && !self
+                .handshake()
+                .await?
+                .capabilities
+                .iter()
+                .any(|capability| capability == super::launch::TERMINAL_PREPARATION_CAPABILITY)
+        {
+            legacy_terminal_launch(&mut launch)?
+        } else {
+            None
+        };
         self.start_terminal_request(
             StartSessionRequest {
                 placement: None,
@@ -1169,8 +1183,10 @@ impl RemoteAgentBackend {
                 adopt_codex_session_id: None,
                 local_browser: false,
                 ensure_workspace_docs: false,
+                preparation: launch.preparation,
             },
             use_workspace_uid,
+            fallback,
         )
         .await
     }
@@ -1205,7 +1221,7 @@ impl RemoteAgentBackend {
     pub async fn start_managed_terminal_placed(
         &self,
         workspace_id: String,
-        launch: super::launch::AgentSessionLaunch,
+        mut launch: super::launch::AgentSessionLaunch,
         terminal_uid: String,
         use_workspace_uid: bool,
         placement: Option<super::protocol::v6::TerminalPlacement>,
@@ -1228,6 +1244,14 @@ impl RemoteAgentBackend {
                 super::launch::ICED_PROBE_ERROR_NOTICE,
             ));
         }
+        let legacy_fallback = if capabilities
+            .iter()
+            .any(|capability| capability == super::launch::TERMINAL_PREPARATION_CAPABILITY)
+        {
+            None
+        } else {
+            legacy_terminal_launch(&mut launch)?
+        };
         self.start_terminal_request(
             StartSessionRequest {
                 placement: self.owner_placement(placement),
@@ -1246,29 +1270,45 @@ impl RemoteAgentBackend {
                 adopt_codex_session_id: launch.adopt_codex_session_id,
                 local_browser: launch.local_browser,
                 ensure_workspace_docs: launch.ensure_workspace_docs,
+                preparation: launch.preparation,
             },
             use_workspace_uid,
+            legacy_fallback,
         )
         .await
     }
 
     async fn start_terminal_request(
         &self,
-        request: StartSessionRequest,
+        mut input: StartSessionRequest,
         use_workspace_uid: bool,
+        fallback: Option<String>,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
-        let mut request = Request::new(request);
-        self.authorize(&mut request)?;
-        if use_workspace_uid {
-            request.metadata_mut().insert(
-                crate::remote::catalog::WORKSPACE_UID_SELECTOR,
-                tonic::metadata::MetadataValue::from_static("1"),
-            );
-        }
         let channel = self.channel().await?;
-        let response = GitTermAgentClient::new(channel)
-            .start_session(request)
-            .await
+        let mut client = GitTermAgentClient::new(channel);
+        let request = |input| {
+            let mut request = Request::new(input);
+            self.authorize(&mut request)?;
+            if use_workspace_uid {
+                request.metadata_mut().insert(
+                    crate::remote::catalog::WORKSPACE_UID_SELECTOR,
+                    tonic::metadata::MetadataValue::from_static("1"),
+                );
+            }
+            Ok::<_, RemoteAgentClientError>(request)
+        };
+        let result = if let Some(fallback) = fallback.filter(|cwd| cwd != &input.cwd) {
+            match client.start_session(request(input.clone())?).await {
+                Err(status) if terminal_folder_refused(&status) => {
+                    input.cwd = fallback;
+                    client.start_session(request(input)?).await
+                }
+                result => result,
+            }
+        } else {
+            client.start_session(request(input)?).await
+        };
+        let response = result
             .map_err(|err| workspace_rpc_failed("start_session", err, &self.config.name))?
             .into_inner();
         Ok(session_from_proto(response))
@@ -1863,6 +1903,42 @@ pub(super) fn chat_entry_from_proto(entry: ChatEntry) -> Option<crate::chats::Ch
     })
 }
 
+fn legacy_terminal_launch(
+    launch: &mut super::launch::AgentSessionLaunch,
+) -> Result<Option<String>, RemoteAgentClientError> {
+    let Some(preparation) = launch.preparation.take() else {
+        return Ok(None);
+    };
+    if let Some(shell) = preparation.shell {
+        if shell
+            .startup_command
+            .as_ref()
+            .is_some_and(|command| !command.trim().is_empty())
+        {
+            return Err(RemoteAgentClientError::new(super::content::UPDATE_AGENT));
+        }
+        if let Some(shell) = shell.shell {
+            launch.command = vec![shell, "-l".into()];
+        }
+        if let Some(lang) = shell.lang {
+            launch.env.push(("LANG".into(), lang));
+        }
+    }
+    Ok(preparation.fallback_cwd)
+}
+
+fn terminal_folder_refused(status: &tonic::Status) -> bool {
+    use tonic::Code;
+    let message = status.message();
+    matches!(status.code(), Code::NotFound | Code::InvalidArgument)
+        && (message.starts_with("could not resolve cwd")
+            || message.starts_with("could not resolve root")
+            || message.starts_with("cwd must be")
+            || message.starts_with("cwd is not a directory")
+            || message.starts_with("root is not a directory")
+            || (message.starts_with("cwd ") && message.ends_with("is not a directory")))
+}
+
 fn session_from_proto(session: super::protocol::v6::Session) -> RemoteAgentSession {
     RemoteAgentSession {
         session_id: session.session_id,
@@ -1870,6 +1946,7 @@ fn session_from_proto(session: super::protocol::v6::Session) -> RemoteAgentSessi
         kind: session.kind,
         command: session.command,
         cwd: session.cwd,
+        git_root: (!session.git_root.is_empty()).then_some(session.git_root),
         running: session.running,
         exit_code: session.exit_code,
         created_unix_secs: session.created_unix_secs,
@@ -2180,5 +2257,65 @@ mod ownership_error_tests {
             !rpc_failed("task_host_link", tonic::Status::unavailable("offline"))
                 .is_failed_precondition()
         );
+    }
+}
+
+#[cfg(test)]
+mod terminal_preparation_tests {
+    use super::*;
+    use crate::remote::{
+        launch::AgentSessionLaunch,
+        protocol::v6::{TerminalPreparation, TerminalShell},
+    };
+
+    #[test]
+    fn older_agent_opens_plain_shell_and_refuses_to_drop_startup_command() {
+        let launch = AgentSessionLaunch {
+            kind: "shell".into(),
+            cwd: "/fixture/saved".into(),
+            command: vec![],
+            env: vec![],
+            cols: 80,
+            rows: 24,
+            adopt_codex_session_id: None,
+            local_browser: false,
+            ensure_workspace_docs: false,
+            preparation: Some(TerminalPreparation {
+                fallback_cwd: Some("/fixture/repo".into()),
+                shell: Some(TerminalShell {
+                    shell: Some("/bin/zsh".into()),
+                    lang: Some("en_US.UTF-8".into()),
+                    ..Default::default()
+                }),
+            }),
+        };
+        let mut plain = launch.clone();
+        assert_eq!(
+            legacy_terminal_launch(&mut plain).unwrap().as_deref(),
+            Some("/fixture/repo")
+        );
+        assert_eq!(plain.command, ["/bin/zsh", "-l"]);
+        assert!(plain.preparation.is_none());
+        let mut scripted = launch;
+        scripted
+            .preparation
+            .as_mut()
+            .unwrap()
+            .shell
+            .as_mut()
+            .unwrap()
+            .startup_command = Some("printf hello".into());
+        assert_eq!(
+            legacy_terminal_launch(&mut scripted)
+                .unwrap_err()
+                .to_string(),
+            super::super::content::UPDATE_AGENT
+        );
+        assert!(terminal_folder_refused(&tonic::Status::not_found(
+            "could not resolve cwd"
+        )));
+        assert!(!terminal_folder_refused(&tonic::Status::unavailable(
+            "agent offline"
+        )));
     }
 }

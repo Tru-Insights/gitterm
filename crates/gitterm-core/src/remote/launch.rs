@@ -156,7 +156,7 @@ pub fn remote_session_attach_command(
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentSessionLaunch {
     pub kind: String,
     pub cwd: String,
@@ -167,8 +167,10 @@ pub struct AgentSessionLaunch {
     pub adopt_codex_session_id: Option<String>,
     pub local_browser: bool,
     pub ensure_workspace_docs: bool,
+    pub preparation: Option<super::protocol::v6::TerminalPreparation>,
 }
 
+pub const TERMINAL_PREPARATION_CAPABILITY: &str = "terminal_preparation_v1";
 pub const MANAGED_TERMINAL_CAPABILITY: &str = "managed_terminal_uid";
 pub const ADOPT_CODEX_CAPABILITY: &str = "adopt_saved_codex";
 pub const ICED_RUNNING_NOTICE: &str = "Close the old GitTerm (Iced) to continue this chat here";
@@ -235,6 +237,12 @@ pub fn agent_session_launch(
         adopt_codex_session_id: None,
         local_browser: false,
         ensure_workspace_docs: false,
+        preparation: remote_browser_dir.filter(|dir| *dir != root).map(|_| {
+            super::protocol::v6::TerminalPreparation {
+                fallback_cwd: Some(root.to_owned()),
+                shell: None,
+            }
+        }),
     }
 }
 
@@ -371,6 +379,7 @@ mod tests {
                 adopt_codex_session_id: None,
                 local_browser: false,
                 ensure_workspace_docs: false,
+                preparation: None,
             }
         );
         let claude = agent_session_launch(

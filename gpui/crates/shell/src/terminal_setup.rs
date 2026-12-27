@@ -249,7 +249,7 @@ pub(crate) fn managed_start(
         catalog_workspace,
         terminal_uid,
         reattach,
-        launch: AgentSessionLaunch {
+        launch: Box::new(AgentSessionLaunch {
             cwd,
             kind,
             command: std::iter::once(launch.program).chain(launch.args).collect(),
@@ -264,7 +264,8 @@ pub(crate) fn managed_start(
             adopt_codex_session_id: None,
             local_browser,
             ensure_workspace_docs: catalog_workspace && launch.ensure_workspace_docs,
-        },
+            preparation: launch.agent_preparation,
+        }),
     })
 }
 

@@ -481,7 +481,7 @@ pub fn launch_instructions(
     }
 }
 
-fn write_launch_file(launch_dir: &Path, text: &str) -> Result<PathBuf, String> {
+pub fn write_launch_file(launch_dir: &Path, text: &str) -> Result<PathBuf, String> {
     let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     let name: String = digest.as_ref()[..8]
         .iter()

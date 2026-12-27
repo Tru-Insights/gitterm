@@ -67,10 +67,12 @@ fn stage4_proto_additive() {
                 (9, "provider_checkout_id"),
             ],
             "ReadFileChunk" => &[(4, "signature"), (5, "unchanged")],
+            "Session" => &[(10, "git_root")],
             "StartSessionRequest" => &[
                 (10, "local_browser"),
                 (11, "placement"),
                 (12, "ensure_workspace_docs"),
+                (13, "preparation"),
             ],
             "AttachRequest" => &[(7, "placement")],
             "TaskHostEvent" => &[(10, "task_host_error_changed")],

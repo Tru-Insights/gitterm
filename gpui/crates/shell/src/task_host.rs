@@ -290,6 +290,7 @@ pub(crate) struct TaskHostOwner {
 }
 
 impl TaskHostOwner {
+    #[cfg(test)]
     fn workspace_document(
         &self,
     ) -> Result<Arc<gitterm_core::workspace_config::WorkspacesFile>, String> {
@@ -472,6 +473,7 @@ impl TaskHostOwner {
         !self.host.services().is_preview()
     }
 
+    #[cfg(test)]
     pub(super) fn process_root(&self) -> &Path {
         if self.is_live() {
             self.host.services().state_root()
@@ -832,10 +834,6 @@ impl TaskHostOwner {
         if let Some(runtime) = self.runtime.take() {
             let lock = self.lock.take();
             let reply = self.reap_reply.take();
-            let instance_dir = self.process_root().join(format!(
-                "instance-{}",
-                self.host.services().task_mcp().instance_id()
-            ));
             let reap = move || {
                 // Retain standalone host ownership until every shutdown phase
                 // completes. Production also has the shell's outer lock guard.
@@ -853,15 +851,6 @@ impl TaskHostOwner {
                             )
                             .context("close unpublished terminal before shutdown")?
                             .map_err(anyhow::Error::msg)?;
-                    }
-                    match std::fs::remove_dir_all(&instance_dir) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!("remove instance {}", instance_dir.display())
-                            });
-                        }
                     }
                     Ok(())
                 })();

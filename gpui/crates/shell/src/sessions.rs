@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) enum PaneAction {
     Removed(Target),
     Resume,
+    AgentUpdate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,9 +26,17 @@ pub(crate) fn subscribe(
         pane,
         window,
         |shell, pane, event: &PaneAction, window, cx| {
-            let PaneAction::Removed(target) = event else {
-                shell.resume_terminal_pane(pane, window, cx);
-                return;
+            let target = match event {
+                PaneAction::Removed(target) => target,
+                PaneAction::Resume => {
+                    shell.resume_terminal_pane(pane, window, cx);
+                    return;
+                }
+                PaneAction::AgentUpdate => {
+                    let workspace = pane.read(cx).workspace;
+                    shell.open_settings_sheet(workspace, window, cx);
+                    return;
+                }
             };
             let missing = shell.workspaces.iter().any(|state| {
                 state.store.terminals.is_some()

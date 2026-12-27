@@ -62,7 +62,7 @@ impl AgentFixture {
     }
 
     pub(crate) fn start(home: &Path, desktop: &Path, temporary: &Path) -> Self {
-        Self::start_with_presentation(home, desktop, temporary, None)
+        Self::start_with_presentation(home, desktop, temporary, None, false)
     }
 
     pub(crate) fn start_for_stage4_audit(
@@ -71,7 +71,15 @@ impl AgentFixture {
         temporary: &Path,
         presentation: &Path,
     ) -> Self {
-        Self::start_with_presentation(home, desktop, temporary, Some(presentation))
+        Self::start_with_presentation(home, desktop, temporary, Some(presentation), false)
+    }
+
+    pub(crate) fn start_with_distinct_bearer(
+        home: &Path,
+        desktop: &Path,
+        temporary: &Path,
+    ) -> Self {
+        Self::start_with_presentation(home, desktop, temporary, None, true)
     }
 
     fn start_with_presentation(
@@ -79,6 +87,7 @@ impl AgentFixture {
         desktop: &Path,
         temporary: &Path,
         presentation: Option<&Path>,
+        distinct_bearer: bool,
     ) -> Self {
         assert!(home.is_absolute() && home.starts_with(temporary));
         assert!(desktop.is_absolute() && desktop.starts_with(temporary));
@@ -108,7 +117,14 @@ impl AgentFixture {
         )
         .unwrap();
         drop((socket, task_mcp, browser_mcp));
-        let fixture = Self::spawn(home, desktop, temporary, presentation, service);
+        let fixture = Self::spawn(
+            home,
+            desktop,
+            temporary,
+            presentation,
+            service,
+            distinct_bearer,
+        );
         let source = desktop.canonicalize().unwrap();
         let backend = fixture.catalog_owner();
         tokio::runtime::Builder::new_current_thread()
@@ -139,6 +155,7 @@ impl AgentFixture {
             temporary,
             Some(presentation),
             home.join(".config/gitterm-v6-agent"),
+            false,
         )
     }
 
@@ -148,6 +165,7 @@ impl AgentFixture {
         temporary: &Path,
         presentation: Option<&Path>,
         service: PathBuf,
+        distinct_bearer: bool,
     ) -> Self {
         assert!(home.is_absolute() && home.starts_with(temporary));
         assert!(desktop.is_absolute() && desktop.starts_with(temporary));
@@ -195,6 +213,9 @@ wait "$child"
                     temporary.display()
                 ),
             );
+        if distinct_bearer {
+            command.arg("--token").arg(uuid::Uuid::new_v4().to_string());
+        }
         if let Some(presentation) = presentation {
             command
                 .env("GITTERM_GPUI_CONFIG_DIR", presentation)
@@ -645,6 +666,7 @@ fn retained_agent_terminal_exit_wakes_workspace_with_no_desktop_connected() {
             adopt_codex_session_id: None,
             local_browser: false,
             ensure_workspace_docs: false,
+            preparation: None,
         };
         let mut outside = launch.clone();
         outside.cwd = root.to_string_lossy().into_owned();

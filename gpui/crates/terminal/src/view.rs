@@ -988,6 +988,9 @@ impl TerminalView {
     /// Deliver pending UI effects even when an embedding tab is hidden.
     pub fn process_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let events = self.backend.take_events();
+        if let Some(location) = events.launch_location {
+            cx.emit(location);
+        }
         if let Some(startup) = events.restored_startup {
             cx.emit(startup);
         }
@@ -1448,3 +1451,5 @@ mod gate;
 mod tool_gate;
 
 impl gpui::EventEmitter<gitterm_core::task_host::RestoredStartup> for TerminalView {}
+
+impl gpui::EventEmitter<crate::events::LaunchLocation> for TerminalView {}

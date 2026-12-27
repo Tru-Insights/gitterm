@@ -34,7 +34,7 @@ pub enum AgentTerminalSource {
     Start {
         workspace: String,
         catalog_workspace: bool,
-        launch: AgentSessionLaunch,
+        launch: Box<AgentSessionLaunch>,
         terminal_uid: String,
         reattach: bool,
     },
@@ -168,7 +168,7 @@ impl AgentTerminal {
                 let launch = AgentSessionLaunch {
                     cols: size.num_cols,
                     rows: size.num_lines,
-                    ..launch
+                    ..*launch
                 };
                 if uid.starts_with("pty-") {
                     owns_session = true;
@@ -192,6 +192,7 @@ impl AgentTerminal {
                     return Ok(());
                 }
                 debug_assert_eq!(info.session_id, session_id);
+                events.report_launch_location(info.cwd, info.git_root);
                 if let Some(startup) = restored_startup {
                     events.report_restored_startup(startup);
                 }

@@ -277,6 +277,7 @@ impl SessionManager {
                 },
                 kind: "shell".into(),
                 command: "fixture".into(),
+                git_root: None,
                 cwd: if worker {
                     "/tmp/fixture-task-folder".into()
                 } else {
@@ -287,6 +288,7 @@ impl SessionManager {
                 created_unix_secs: 0,
             },
             managed_launch: None,
+            instructions: std::sync::Mutex::new(None),
             worker: None,
             title_source: None,
             writer: Default::default(),

@@ -43,3 +43,5 @@ mod test_app;
 #[cfg(unix)]
 pub type TerminalProcessGroup =
     std::sync::Arc<gitterm_core::worker_process::OwnedProcessGroup<std::process::Child>>;
+
+pub use events::LaunchLocation;

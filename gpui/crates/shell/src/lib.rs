@@ -3453,6 +3453,7 @@ fn adopt_view(
     });
     pane.update(cx, |pane, cx| {
         Pane::watch_terminal_input(&view, cx);
+        pane.watch_launch_location(&view, cx);
         pane.content = pane::PaneContent::Terminal(view);
         cx.notify();
     });
@@ -5449,26 +5450,9 @@ impl Shell {
             }
             #[cfg(not(test))]
             {
-                if let Some(cwd) = &launch.cwd {
-                    let env = launch
-                        .env
-                        .iter()
-                        .filter_map(|(key, value)| {
-                            value.as_deref().map(|value| (key.as_str(), value))
-                        })
-                        .collect::<Vec<_>>();
-                    gitterm_terminal::TerminalLaunch::from_command(
-                        gitterm_core::task_host::command::terminal_command(
-                            cwd,
-                            launch.startup_command.as_deref(),
-                            &env,
-                            &self.config_dir,
-                            gitterm_browser::browser_mcp::configure_browser_command,
-                        ),
-                    )
-                } else {
-                    launch
-                }
+                let mut launch = launch;
+                launch.prepare_on_agent(false, false);
+                launch
             }
         };
         pane.update(cx, |pane, cx| {
@@ -5479,8 +5463,6 @@ impl Shell {
             pane.exit_pending = false;
         });
         let target = pane.read(cx).session.clone();
-        let mut launch = launch;
-        browser::terminal_environment(&mut launch, cx);
         #[cfg(test)]
         let fixture = (!use_agent).then(|| {
             let mut fixture = launch.clone();
@@ -5596,6 +5578,7 @@ impl Shell {
             }));
         pane.update(cx, |pane, cx| {
             Pane::watch_terminal_input(&view, cx);
+            pane.watch_launch_location(&view, cx);
             pane.content = pane::PaneContent::Terminal(view);
             cx.notify();
         });
