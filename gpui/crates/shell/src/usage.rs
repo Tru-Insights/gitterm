@@ -47,7 +47,7 @@ pub enum UsageState {
 /// plan limits render even before the first transcript scan completes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageInput {
-    pub report: Option<Box<UsageReport>>,
+    pub report: Option<std::sync::Arc<UsageReport>>,
     pub window: UsageWindow,
     pub repo: Option<(RepoKey, String)>,
     pub chart_tokens: bool,
@@ -97,7 +97,7 @@ impl UsagePage {
             UsageState::Error(error) => input.error = Some(error),
             UsageState::Report(report) => {
                 input.window = report.window;
-                input.report = Some(report);
+                input.report = Some(report.into());
             }
         }
         Self::from_input(input)
@@ -976,9 +976,7 @@ fn repo_name(repo: &gitterm_core::usage::RepoRow) -> String {
 fn empty_limits(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "No reading yet: the next turn of a GitTerm Claude chat brings one.",
-        Provider::Codex => {
-            "No reading yet: no Codex rollout with rate limits under ~/.codex/sessions."
-        }
+        Provider::Codex => "This Mac’s agent has no Codex limit reading yet.",
     }
 }
 fn limit_source(provider: Provider) -> &'static str {

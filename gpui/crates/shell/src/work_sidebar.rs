@@ -341,8 +341,8 @@ impl Row {
 #[derive(Clone, PartialEq)]
 pub(crate) struct MirrorWorkers {
     pub machine: String,
-    pub rows: Vec<gitterm_core::remote::protocol::v6::WorkerSummary>,
-    pub offline: bool,
+    pub rows: Option<crate::remote_workspaces::WorkerRows>,
+    pub unavailable: Option<&'static str>,
 }
 
 const PR_STALE: &str = "Pull request state is stale. Start or reconnect the GitTerm agent.";
@@ -361,6 +361,7 @@ pub struct WorkSidebar {
     rename_subscription: Option<Subscription>,
     edit_subscription: Option<Subscription>,
     tasks: Vec<gitterm_core::tasks::TaskRecord>,
+    tasks_revision: u64,
     mirror_workers: Option<MirrorWorkers>,
     running_task_ids: HashSet<String>,
     running_chats: Vec<(PathBuf, Option<String>)>,
@@ -390,6 +391,11 @@ pub struct WorkSidebar {
     work_claims: bool,
     work_watch: Option<crate::work_client::Watch>,
     work_updates: Option<gpui::Task<()>>,
+    find_watch: Option<gpui::Task<()>>,
+    find_scope: Option<(crate::folder_picker::Machine, String)>,
+    find_rows: Option<std::sync::Arc<Vec<gitterm_core::chats::ChatIndexEntry>>>,
+    find_dirty: bool,
+    find_error: Option<String>,
     confirm: Option<PrActionConfirm>,
     live_guard: Option<Result<gitterm_core::work::pr_live::Guard, String>>,
     /// The open panel's focus, for Escape.
@@ -484,6 +490,7 @@ impl WorkSidebar {
             rename_subscription: None,
             edit_subscription: None,
             tasks: vec![],
+            tasks_revision: 0,
             mirror_workers: None,
             running_task_ids: HashSet::new(),
             running_chats: vec![],
@@ -512,6 +519,11 @@ impl WorkSidebar {
             work_claims: false,
             work_watch: None,
             work_updates: None,
+            find_watch: None,
+            find_scope: None,
+            find_rows: None,
+            find_dirty: false,
+            find_error: None,
             confirm: None,
             live_guard: None,
             confirm_focus: None,
@@ -568,6 +580,10 @@ impl WorkSidebar {
         &self.tasks
     }
 
+    pub(crate) fn shell_inputs(&self) -> (u64, bool) {
+        (self.tasks_revision, self.confirm_open())
+    }
+
     /// Distinct live repo roots in Iced's newest-chat order, with exact activity
     /// times. Available after the background Work load; shortcut wiring is host-owned.
     pub fn repo_recency(&self) -> &[(PathBuf, std::time::SystemTime)] {
@@ -596,6 +612,7 @@ impl WorkSidebar {
     fn set_work_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.repo_visible = visible;
         self.sync_repo_watch(cx);
+        self.sync_work_find(cx);
         if !visible {
             self.work_watch = None;
             self.work_updates = None;
@@ -622,6 +639,131 @@ impl WorkSidebar {
                 }
             }));
         }
+    }
+
+    pub(crate) fn sync_work_find(&mut self, cx: &mut Context<Self>) {
+        use crate::find_sidebar::{agent, search};
+        use gitterm_core::remote::config::WorkspaceLocationConfig;
+        let target = self
+            .repo_visible
+            .then(|| {
+                let source = self.source.as_ref()?;
+                let saved = source.saved(self.workspace.id, cx)?;
+                let owner = source.owner.upgrade()?;
+                let executor = owner.read(cx).repo_executor()?;
+                let (machine, uid) = match saved.location.as_ref() {
+                    Some(WorkspaceLocationConfig::RemoteAgent {
+                        remote_id,
+                        workspace_id,
+                        ..
+                    }) => (Some(remote_id.clone()), workspace_id.clone()),
+                    _ => (None, saved.workspace_uid.clone()?),
+                };
+                Some((executor, (machine, uid)))
+            })
+            .flatten();
+        let Some((executor, (machine, uid))) = target else {
+            self.find_watch = None;
+            return;
+        };
+        let key = (machine.clone(), uid.clone());
+        if self.find_scope.as_ref() != Some(&key) {
+            self.find_scope = Some(key);
+            self.find_rows = None;
+            self.find_watch = None;
+        }
+        if self.find_watch.is_some() {
+            return;
+        }
+        let backend = match search::backend(cx, &machine) {
+            Ok(backend) => backend,
+            Err(error) => {
+                self.find_error = Some(error);
+                return;
+            }
+        };
+        let scope = agent::workspace_scope(uid);
+        let watcher = backend.clone();
+        let watch_scope = scope.clone();
+        let (watch, mut updates) = agent::stream(executor.handle(), move || {
+            agent::watch(watcher.clone(), watch_scope.clone())
+        });
+        let mut last = self.find_rows.clone();
+        self.find_watch = Some(cx.spawn(async move |view, cx| {
+            let _watch = watch;
+            while let Some(update) = updates.recv().await {
+                let result = if let Err(error) = update {
+                    Err(error)
+                } else {
+                    let backend = backend.clone();
+                    let scope = scope.clone();
+                    let previous = last.clone();
+                    let mut job = agent::Job(executor.spawn(async move {
+                        let result = agent::query(
+                            &backend,
+                            gitterm_core::remote::protocol::v6::FindQueryRequest {
+                                scope: Some(scope),
+                                page_size: agent::PAGE_SIZE,
+                                ..Default::default()
+                            },
+                            usize::MAX,
+                        )
+                        .await?;
+                        tokio::task::spawn_blocking(move || {
+                            let rows: Vec<_> =
+                                result.rows.into_iter().map(|row| row.chat).collect();
+                            (previous.as_deref() != Some(&rows)).then(|| std::sync::Arc::new(rows))
+                        })
+                        .await
+                        .map_err(|_| {
+                            Box::new(gitterm_core::remote::repo::Status::internal(
+                                "Work chat projection stopped",
+                            ))
+                        })
+                    }));
+                    match (&mut job.0).await {
+                        Ok(Ok(rows)) => Ok(rows),
+                        Ok(Err(error))
+                            if error.code() == gitterm_core::remote::repo::Code::Aborted =>
+                        {
+                            continue;
+                        }
+                        Ok(Err(error)) => Err(gitterm_core::remote::repo::message(*error)),
+                        Err(_) => break,
+                    }
+                };
+                if let Ok(Some(rows)) = &result {
+                    last = Some(rows.clone());
+                }
+                if view
+                    .update(cx, |view, cx| match result {
+                        Ok(rows) => {
+                            if view.find_error.take().is_some() {
+                                cx.notify();
+                            }
+                            if let Some(rows) = rows {
+                                view.find_rows = Some(rows);
+                                if view.loading {
+                                    view.find_dirty = true;
+                                } else {
+                                    view.load(true, cx);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("Work chats are stale · {error}");
+                            if view.find_error.as_ref() != Some(&message) {
+                                view.find_error = Some(message);
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     #[cfg(test)]
@@ -1021,6 +1163,7 @@ impl WorkSidebar {
         if self.source.is_none() {
             self.source = cx.try_global::<IcedWorkSource>().cloned();
         }
+        self.sync_work_find(cx);
         self.work_claims = self
             .source
             .as_ref()
@@ -1101,7 +1244,7 @@ impl WorkSidebar {
             crate::workspace_config::ChatFactsSource::Preview
         );
         let previous = self.previous_data.clone();
-        let join_target = gitterm_core::workspace_config::WorkspaceTarget::of(&saved);
+        let find_rows = self.find_rows.clone();
         let desktop = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
             .cloned();
@@ -1115,7 +1258,6 @@ impl WorkSidebar {
                     .and_then(|owner| owner.read(cx).iced_catalog().cloned())
             })
             .flatten();
-        let owner = source.owner.clone();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let cache = self.read_cache.clone();
         #[cfg(test)]
@@ -1176,6 +1318,7 @@ impl WorkSidebar {
                         focus.clone(),
                         previous.as_ref(),
                         &facts_source,
+                        find_rows.as_deref().map(Vec::as_slice),
                         |data| {
                             _ = sender.send((
                                 Ok(data.clone()),
@@ -1190,59 +1333,7 @@ impl WorkSidebar {
             })
         });
         cx.spawn(async move |view, cx| {
-            while let Some((mut result, plans, accounts, loaded_focus)) = receiver.recv().await {
-                if let (Some(desktop), Ok(data)) = (&desktop, &result)
-                    && !data.facts.auto_added.is_empty()
-                {
-                    let desktop = desktop.clone();
-                    let root = desktop.0.root().to_path_buf();
-                    let target = join_target.clone();
-                    let dirs = data.facts.auto_added.clone();
-                    let saved = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::workspace_config::persist_auto_repo_joins(
-                                &desktop.0, target, dirs,
-                            )
-                        })
-                        .await;
-                    match saved {
-                        Ok((order, file)) => {
-                            if let Ok(data) = &mut result
-                                && let Ok(index) = join_target.index(&file)
-                            {
-                                let saved = &file.workspaces[index];
-                                data.facts.repos.retain(|repo| {
-                                    saved.repos.iter().any(|dir| {
-                                        gitterm_core::workspace_config::RepoKey::local(
-                                            std::path::Path::new(dir),
-                                        ) == gitterm_core::workspace_config::RepoKey::local(
-                                            &repo.dir,
-                                        )
-                                    })
-                                });
-                                for repo in &mut data.facts.repos {
-                                    repo.run_command = file
-                                        .repos
-                                        .iter()
-                                        .find(|saved| {
-                                            saved.key()
-                                                == gitterm_core::workspace_config::RepoKey::local(
-                                                    &repo.dir,
-                                                )
-                                        })
-                                        .and_then(|saved| saved.run_command.clone());
-                                }
-                            }
-                            let _ = owner.update(cx, |owner, cx| {
-                                owner.apply_desktop_ack(&root, (order, file), cx)
-                            });
-                        }
-                        Err(error) => {
-                            result = Err(anyhow::anyhow!("Save discovered repos: {error}"));
-                        }
-                    }
-                }
+            while let Some((result, plans, accounts, loaded_focus)) = receiver.recv().await {
                 let updated = view.update(cx, |this, cx| {
                     if this.focus != requested_focus
                         || this.catalog_generation != catalog_generation
@@ -1256,7 +1347,6 @@ impl WorkSidebar {
                     this.loaded_at = Some(std::time::Instant::now());
                     match result {
                         Ok(data) => {
-                            crate::workspace_config::chat_index_loaded(&data.indexed_chats, cx);
                             #[cfg(not(test))]
                             let mut data = data;
                             #[cfg(not(test))]
@@ -1274,7 +1364,10 @@ impl WorkSidebar {
                                 data.branches.clone(),
                             );
                             this.workspace = data.facts;
-                            this.tasks = data.tasks;
+                            if this.tasks != data.tasks {
+                                this.tasks = data.tasks;
+                                this.tasks_revision += 1;
+                            }
                             this.running_task_ids = data.running_task_ids;
                             this.repo_recency = data.repo_recency;
                             this.pull_requests = data.pull_requests;
@@ -1303,7 +1396,10 @@ impl WorkSidebar {
             job.await;
             _ = view.update(cx, |this, cx| {
                 this.loading = false;
-                if this.focus != requested_focus || this.catalog_generation != catalog_generation {
+                if std::mem::take(&mut this.find_dirty)
+                    || this.focus != requested_focus
+                    || this.catalog_generation != catalog_generation
+                {
                     this.load(true, cx);
                 }
                 cx.notify();
@@ -1413,6 +1509,9 @@ impl WorkSidebar {
         );
         let mut rows = vec![title];
         if let Some(error) = &self.error {
+            rows.push(Row::text(error));
+        }
+        if let Some(error) = &self.find_error {
             rows.push(Row::text(error));
         }
         if self.prs_offline {
@@ -1878,9 +1977,10 @@ impl WorkSidebar {
     pub(crate) fn set_mirror_workers(
         &mut self,
         projection: Option<MirrorWorkers>,
+        rows_changed: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.mirror_workers != projection {
+        if rows_changed || self.mirror_workers != projection {
             self.mirror_workers = projection;
             cx.notify();
         }
@@ -1890,27 +1990,32 @@ impl WorkSidebar {
         if let Some(MirrorWorkers {
             machine,
             rows: workers,
-            offline,
+            unavailable,
         }) = &self.mirror_workers
         {
+            let workers = workers
+                .as_ref()
+                .map(crate::remote_workspaces::WorkerRows::read);
             let mut header = Row::text("Workers");
             header.heading = true;
-            header.badges.push(workers.len().to_string());
+            header
+                .badges
+                .push(workers.as_ref().map_or(0, |rows| rows.len()).to_string());
             rows.push(header);
             let mut note = Row::text(format!("Workers run on {machine}"));
             note.small = true;
             note.quiet = true;
-            if *offline {
-                note.badges.push("unreachable".into());
+            if let Some(label) = unavailable {
+                note.badges.push((*label).into());
             }
             rows.push(note);
-            for worker in workers {
+            for worker in workers.iter().flat_map(|rows| rows.values()) {
                 let mut row = Row::text(if worker.issue_key.is_empty() {
                     worker.title.clone()
                 } else {
                     format!("{} · {}", worker.issue_key, worker.title)
                 });
-                row.quiet = *offline;
+                row.quiet = unavailable.is_some();
                 row.badges.push(worker.state.clone());
                 if worker.attention {
                     row.badges.push("!".into());
@@ -3687,7 +3792,7 @@ impl crate::Shell {
             None
         };
         let pending = self.owner.update(cx, |owner, cx| {
-            owner.workspace_save_pending = true;
+            owner.begin_workspace_save();
             cx.notify();
             renamed.then(|| owner.register_workspace_rename(workspace))
         });
@@ -3918,8 +4023,7 @@ impl crate::Shell {
                     }
                     FolderPickerOutcome::MachineSelected(_) | FolderPickerOutcome::Cancel => {}
                 }
-                shell.remote.picker = None;
-                shell.focus.focus(window, cx);
+                shell.drop_folder_picker(window, cx);
                 shell.cover_sheet(false, window, cx);
                 cx.notify();
             },
@@ -3927,6 +4031,7 @@ impl crate::Shell {
         self.remote.picker_return_focus = Some(self.focus.clone());
         self.remote.picker = Some((picker, subscription));
         self.cover_sheet(true, window, cx);
+        self.watch_picker_recents(window, cx);
         cx.notify();
     }
 
@@ -4104,13 +4209,13 @@ impl crate::Shell {
                 }
             }
         }
-        self.owner
-            .update(cx, |o, _| o.workspace_save_pending = true);
+        self.owner.update(cx, |o, _| o.begin_workspace_save());
         let root = store.0.root().to_path_buf();
         let save = cx.background_executor().spawn(async move {
             store
                 .0
-                .transact_workspaces_with(
+                .transact_chat_workspace(
+                    made,
                     move |file| file.chat_workspace(edit)?.index(file),
                     |file, index| (file.clone(), file.workspaces[index].clone()),
                 )
@@ -4377,6 +4482,7 @@ impl crate::Shell {
                 sidebar.update(cx, |view, cx| {
                     if view.repo_scope_generation != Some(generation) {
                         view.sync_repo_watch(cx);
+                        view.sync_work_find(cx);
                     }
                 });
             }

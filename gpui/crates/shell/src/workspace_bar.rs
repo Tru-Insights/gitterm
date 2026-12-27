@@ -816,6 +816,7 @@ pub enum Outcome {
     SelectWorkspace(WorkspaceId),
     OpenSettings(WorkspaceId),
     NewWork,
+    OpenWork,
     OpenReady,
     OpenParked,
     ToggleTerminal,
@@ -902,7 +903,10 @@ impl Input {
         entries
     }
     fn workspace_actions(&self, has_workspaces: bool) -> Vec<(String, Outcome)> {
-        let mut entries = vec![("Open a workspace…".into(), Outcome::NewWork)];
+        let mut entries = vec![
+            ("New workspace…".into(), Outcome::NewWork),
+            ("Open a workspace…".into(), Outcome::OpenWork),
+        ];
         if let Some(workspace) = self.workspaces.iter().find(|workspace| {
             Some(workspace.id) == self.active && workspace.placement.group == workspace::LOCAL_GROUP
         }) {
@@ -1674,7 +1678,7 @@ impl crate::Shell {
             Outcome::ToggleReposZone(key) => {
                 let root = store.root().to_path_buf();
                 self.owner
-                    .update(cx, |owner, _| owner.workspace_save_pending = true);
+                    .update(cx, |owner, _| owner.begin_workspace_save());
                 let save = cx.background_executor().spawn(async move {
                     store
                         .try_edit_workspaces(move |file| {
@@ -1702,7 +1706,7 @@ impl crate::Shell {
             }
             Outcome::OpenRemoteWorkspace(session_name) => {
                 self.owner
-                    .update(cx, |owner, _| owner.workspace_save_pending = true);
+                    .update(cx, |owner, _| owner.begin_workspace_save());
                 let home = dirs::home_dir().unwrap_or_else(|| ".".into());
                 let save = cx.background_executor().spawn(async move {
                     crate::workspace_config::LiveWorkspaceSaved::wait(
@@ -1977,6 +1981,7 @@ pub(crate) mod tests {
                 .map(|(label, _)| label.as_str())
                 .collect::<Vec<_>>(),
             [
+                "New workspace…",
                 "Open a workspace…",
                 "Add a repo to Docs and the release…",
                 "Open a repo…",
@@ -1984,14 +1989,15 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(actions[0].1, Outcome::NewWork);
+        assert_eq!(actions[1].1, Outcome::OpenWork);
         assert_eq!(
-            actions[3].1,
+            actions[4].1,
             Outcome::ToggleReposZone(workspace::LOCAL_GROUP.into())
         );
-        assert_eq!(i.workspace_actions(false).len(), 3);
+        assert_eq!(i.workspace_actions(false).len(), 4);
         i.repos_on_bar = true;
         assert_eq!(
-            i.workspace_actions(true)[3].0,
+            i.workspace_actions(true)[4].0,
             "✓ Show folder workspaces on the bar"
         );
     }

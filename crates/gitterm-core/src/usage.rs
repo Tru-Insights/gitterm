@@ -101,7 +101,7 @@ pub fn scan_usage_local(
 }
 
 /// The panel's time window, ending today (local time).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum UsageWindow {
     Days7,
     #[default]
@@ -138,7 +138,7 @@ impl UsageWindow {
 /// Token counts by billing category. `cache_write_1h` is the part of
 /// `cache_write` written with the one-hour TTL (Claude only), which bills
 /// at a higher rate.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
     pub uncached_input: u64,
     pub cache_read: u64,
@@ -382,7 +382,7 @@ impl UsageSources {
 }
 
 /// Totals for one slice of the report.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Bucket {
     pub tokens: Tokens,
     /// USD at list rates, over priced models only.
@@ -414,14 +414,14 @@ pub fn harness_index(backend: ChatBackend) -> usize {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayRow {
     pub date: NaiveDate,
     /// Indexed by [`harness_index`].
     pub by_harness: [Bucket; 3],
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelRow {
     pub model: String,
     pub harness: ChatBackend,
@@ -433,7 +433,7 @@ pub struct ModelRow {
 /// when resolved, else the recorded cwd; None for records with no cwd.
 pub type RepoKey = Option<PathBuf>;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepoRow {
     /// Display name: the repo root's (or cwd's) last component.
     pub name: String,
@@ -446,7 +446,7 @@ pub struct RepoRow {
 }
 
 /// The report for one population (with or without headless runs).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageView {
     pub totals: Bucket,
     /// Indexed by [`harness_index`].
@@ -459,7 +459,28 @@ pub struct UsageView {
     pub repos: Vec<RepoRow>,
     /// The same view narrowed to each repo in `repos`, so a repo filter
     /// needs no rescan. Empty in a narrowed view.
+    #[serde(with = "repo_views")]
     pub per_repo: HashMap<RepoKey, UsageView>,
+}
+
+// Optional paths are not JSON object keys. A sequence preserves None and
+// keeps a real path distinct from the unknown-repository bucket.
+mod repo_views {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        views: &HashMap<RepoKey, UsageView>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(views)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<RepoKey, UsageView>, D::Error> {
+        Vec::<(RepoKey, UsageView)>::deserialize(deserializer)
+            .map(|views| views.into_iter().collect())
+    }
 }
 
 impl UsageView {
@@ -469,7 +490,7 @@ impl UsageView {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScanStats {
     pub files_seen: usize,
     /// Files skipped because their mtime predates the window.
@@ -486,7 +507,7 @@ pub struct ScanStats {
     pub elapsed: Duration,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageReport {
     pub window: UsageWindow,
     pub start: NaiveDate,

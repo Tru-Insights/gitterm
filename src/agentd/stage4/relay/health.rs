@@ -48,6 +48,8 @@ pub(super) struct Link {
     state: Mutex<LinkState>,
     pub socket_opened: Notify,
     down: watch::Sender<bool>,
+    recovered: watch::Sender<()>,
+    pub native_attention: watch::Sender<bool>,
     probing: AtomicBool,
     probed: Arc<Notify>,
     pub changed: Arc<tokio_util::sync::CancellationToken>,
@@ -83,6 +85,8 @@ impl Link {
             state: Mutex::default(),
             socket_opened: Notify::new(),
             down: watch::channel(false).0,
+            recovered: watch::channel(()).0,
+            native_attention: watch::channel(false).0,
             probing: AtomicBool::default(),
             probed: Arc::default(),
         }
@@ -123,11 +127,19 @@ impl Link {
         }
     }
 
+    pub fn recoveries(&self) -> watch::Receiver<()> {
+        self.recovered.subscribe()
+    }
+
     fn verified(&self, hello: &Hello) {
         let mut journal = self.rows.lock().unwrap();
         if self.changed.is_cancelled() {
             return;
         }
+        let recovered = journal
+            .rows
+            .get(&self.id)
+            .is_some_and(|row| row.state() != State::Connected);
         Self::save(
             &mut journal,
             pb::HostConnectionHealth {
@@ -139,6 +151,9 @@ impl Link {
             },
         );
         self.set_down(false);
+        if recovered {
+            self.recovered.send_replace(());
+        }
     }
 
     pub fn connecting(&self) {
@@ -192,6 +207,12 @@ impl Link {
         });
         let mut state = self.state.lock().unwrap();
         if state.socket_open {
+            let native = hello.has(crate::agentd::attention_service::CLOSE_CAPABILITY);
+            self.native_attention.send_if_modified(|previous| {
+                let changed = *previous != native;
+                *previous = native;
+                changed
+            });
             self.verified(&hello);
             state.hello = Some(hello.clone());
             self.probed.notify_waiters();

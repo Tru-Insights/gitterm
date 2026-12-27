@@ -711,15 +711,13 @@ async fn agent(os: &Arc<MemoryBinding>) -> Agent {
         listener,
     ));
     // The legacy listener exactly as `serve` runs it.
-    let legacy = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap()
-    };
-    tokio::spawn(crate::agentd::server::serve_address(
+    let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legacy = legacy_listener.local_addr().unwrap();
+    tokio::spawn(crate::agentd::server::serve_bound(
         service,
         Arc::new("shared-bearer".into()),
         Arc::new(TOKEN.into()),
-        legacy,
+        legacy_listener,
     ));
     for _ in 0..100 {
         if tokio::net::TcpStream::connect(legacy).await.is_ok() {

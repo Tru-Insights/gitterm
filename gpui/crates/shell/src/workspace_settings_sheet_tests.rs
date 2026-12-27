@@ -661,7 +661,7 @@ fn live_pending_save_visibly_disables_writes_and_preserves_env_draft(cx: &mut Te
     // Its blocking receipt must not run on GPUI's deterministic test executor.
     f.shell.update(cx, |shell, cx| {
         shell.owner.update(cx, |owner, cx| {
-            owner.workspace_save_pending = true;
+            owner.begin_workspace_save();
             cx.notify();
         })
     });

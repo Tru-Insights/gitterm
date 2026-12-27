@@ -5,12 +5,15 @@ use gitterm_core::{
     harness::{acp_launch, remote_chat::RemoteAcpChatStart},
 };
 
+#[cfg(test)]
 #[derive(Default)]
 struct AttentionPanes(
     std::cell::RefCell<std::collections::HashMap<String, gpui::WeakEntity<ChatPane>>>,
 );
+#[cfg(test)]
 impl gpui::Global for AttentionPanes {}
 
+#[cfg(test)]
 pub(crate) fn host_attention(
     uid: &str,
     busy: bool,
@@ -200,6 +203,7 @@ impl ChatPane {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn register_acp_attention(&mut self, cx: &mut Context<Self>) {
         let pane = cx.weak_entity();
         self.acp_attention_owner = Some(pane.entity_id());
@@ -209,6 +213,7 @@ impl ChatPane {
             .insert(self.controller.target.session_uid.clone(), pane);
     }
 
+    #[cfg(test)]
     pub(super) fn unregister_acp_attention(&mut self, cx: &gpui::App) {
         if let Some(id) = self.acp_attention_owner.take()
             && let Some(panes) = cx.try_global::<AttentionPanes>()
@@ -307,6 +312,7 @@ impl ChatPane {
             })
             .detach();
         self.live_claim = Some(claim.clone());
+        #[cfg(test)]
         if self.acp_attention_owner.is_none() {
             self.register_acp_attention(cx);
         }

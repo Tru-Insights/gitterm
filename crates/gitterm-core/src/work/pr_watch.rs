@@ -77,6 +77,8 @@ pub struct LivePrs {
     pub root: PathBuf,
     task_store_path: PathBuf,
     task_inputs: Arc<Mutex<Option<TaskInputs>>>,
+    #[cfg(feature = "agent-host")]
+    repo_task_inputs: tokio::sync::watch::Sender<u64>,
     worker_wake: Arc<tokio::sync::Notify>,
     services: Arc<crate::preview::service::ServiceContext>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -382,6 +384,8 @@ impl LivePrs {
             catalog_source: None,
             task_store_path,
             task_inputs: Default::default(),
+            #[cfg(feature = "agent-host")]
+            repo_task_inputs: tokio::sync::watch::channel(0).0,
             worker_wake: Default::default(),
             services,
             home,
@@ -433,6 +437,8 @@ impl LivePrs {
         let dirty = self.discovery_dirty.clone();
         let wake = self.wake.clone();
         let workers = self.worker_wake.clone();
+        #[cfg(feature = "agent-host")]
+        let repo_tasks = self.repo_task_inputs.clone();
         store.observe_commits(move |store, tasks, delegations| {
             let Some(state) = inputs.upgrade() else {
                 return;
@@ -442,10 +448,14 @@ impl LivePrs {
                 let Some(inputs) = state.as_mut() else {
                     return;
                 };
-                (
-                    inputs.apply(store, tasks, delegations),
-                    !inputs.pending_workers.is_empty(),
-                )
+                #[cfg(feature = "agent-host")]
+                let repos_changed = inputs.repo_join_changed(store, tasks, delegations);
+                let discover = inputs.apply(store, tasks, delegations);
+                #[cfg(feature = "agent-host")]
+                if repos_changed {
+                    repo_tasks.send_modify(|version| *version += 1);
+                }
+                (discover, !inputs.pending_workers.is_empty())
             };
             if discover {
                 let owner = background
@@ -478,6 +488,7 @@ impl LivePrs {
         // Keep the committed-task observer and its event sources across the
         // root switch so the executor does not reindex every task in the hold.
         next.task_inputs = self.task_inputs.clone();
+        next.repo_task_inputs = self.repo_task_inputs.clone();
         next.background_owner = self.background_owner.clone();
         next.discovery_dirty = self.discovery_dirty.clone();
         next.wake = self.wake.clone();
@@ -505,6 +516,18 @@ impl LivePrs {
             .unwrap()
             .as_ref()
             .map(|inputs| (inputs.revision, inputs.store.clone()))
+    }
+
+    #[cfg(feature = "agent-host")]
+    pub fn subscribe_repo_task_inputs(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.repo_task_inputs.subscribe()
+    }
+
+    /// Repo discovery uses the same task view as PR discovery and runs on a
+    /// blocking worker so the legacy task-file fallback can read there.
+    #[cfg(feature = "agent-host")]
+    pub fn tasks_for_repo_join(&self) -> Result<Arc<crate::tasks::TaskStore>, String> {
+        self.read_task_inputs()
     }
 
     fn read_task_inputs(&self) -> Result<Arc<crate::tasks::TaskStore>, String> {
@@ -2205,7 +2228,8 @@ impl LivePrs {
             .catalog_source
             .as_ref()
             .ok_or("workspace catalog unavailable")?;
-        let file = source()?;
+        let mut file = source()?;
+        Arc::make_mut(&mut file).normalize_repos();
         let local = |location: Option<&WorkspaceLocationConfig>| {
             location.is_none_or(|loc| matches!(loc, WorkspaceLocationConfig::Local { .. }))
         };

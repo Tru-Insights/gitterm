@@ -265,6 +265,10 @@ fn validate_row(row: &mut Value, before: Option<&Value>) -> Result<()> {
         }
     }
     let fields = row.as_object_mut().ok_or(CatalogError::Target)?;
+    super::workspace_patch::retain_auto_repos(
+        fields,
+        before.and_then(|row| row.get(gitterm_core::workspace_config::REPOS_AUTO_ADDED)),
+    );
     let keep_running = fields
         .remove("keep_running")
         .and_then(|value| value.as_bool())

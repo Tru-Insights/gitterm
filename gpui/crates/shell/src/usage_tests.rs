@@ -154,7 +154,7 @@ fn fixture_input() -> UsageInput {
         "secondary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": now + 6 * 86400}
     }), now).unwrap());
     UsageInput {
-        report: Some(Box::new(fixture_report())),
+        report: Some(std::sync::Arc::new(fixture_report())),
         window: UsageWindow::Days7,
         plan_limits,
         now,
@@ -309,7 +309,7 @@ fn initial_and_failed_scans_show_plan_limits_without_success_fixtures() {
 #[test]
 fn repo_and_headless_filters_use_core_views_and_keep_all_repo_rows() {
     let mut input = fixture_input();
-    let report = input.report.as_mut().unwrap();
+    let report = std::sync::Arc::make_mut(input.report.as_mut().unwrap());
     report.headless_responses = 1;
     report.interactive = empty_view();
     let key = Some(PathBuf::from("/fixture/repo"));

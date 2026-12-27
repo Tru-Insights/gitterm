@@ -119,7 +119,7 @@ impl MirrorLink for MirrorFake {
 struct MirrorPeer {
     commands: tokio::sync::mpsc::UnboundedReceiver<MirrorCommand>,
     events: tokio::sync::mpsc::UnboundedSender<MirrorEvent>,
-    workers: std::sync::mpsc::Sender<Result<MirrorSnapshot, String>>,
+    workers: tokio::sync::mpsc::UnboundedSender<Result<MirrorSnapshot, String>>,
 }
 fn mirror_peer(fake: &MirrorFake, fixture: &Fixture) -> MirrorPeer {
     let (commands, output) = tokio::sync::mpsc::unbounded_channel();
@@ -135,11 +135,8 @@ fn mirror_peer(fake: &MirrorFake, fixture: &Fixture) -> MirrorPeer {
             commands,
             events: input,
         });
-    let (workers, receiver) = std::sync::mpsc::channel();
-    *fake.watch.lock().unwrap() = Some(MirrorWorkers {
-        receiver,
-        alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-    });
+    let (workers, receiver) = tokio::sync::mpsc::unbounded_channel();
+    *fake.watch.lock().unwrap() = Some(MirrorWorkers { receiver });
     MirrorPeer {
         commands: output,
         events,
@@ -973,9 +970,14 @@ fn tru150_mirror_find_and_backfill_leave_pr_facts_to_agent(cx: &mut TestAppConte
     ].into_iter().map(|line| line.to_string()+"\n").collect::<String>();
     std::fs::write(projects.join("mirror-find.jsonl"), transcript).unwrap();
     assert!(gitterm_core::find::build_local_index(&home).iter().any(|entry| entry.id == "mirror-find"));
+    let (_runtime, _find) = crate::find_sidebar::tests::attach_find_fixture(
+        vcx, &fixture.iced.parent().unwrap().join("find-agent"), &home,
+        Default::default(), true,
+    );
     shell.update_in(vcx, |shell, window, cx| {
-        shell.find_home = Some(home);
-        shell.reduce_find(gitterm_core::find::state::Intent::LoadIndex { machine: None, now: std::time::Instant::now(), force: true }, window, cx);
+        shell.open_find_sidebar(window, cx);
+        let owner = shell.find_owner(cx);
+        shell.find_outcome(&owner, &crate::find_sidebar::FindOutcome::SetScope(gitterm_core::chats::ChatScope::Machine), window, cx);
     });
     wait_until(vcx, |cx| shell.read_with(cx, |shell, _| shell.find_state.borrow().index(&None).is_some_and(|index| index.entries.iter().any(|e| e.id == "mirror-find"))));
     assert!(!fixture.iced.join("chat-meta/claude-mirror-find.json").exists());
@@ -1106,15 +1108,48 @@ fn tru150_mirror_readiness_timeout_logs_once(cx: &mut TestAppContext) {
     // may end this connection, rather than an EOF or a transport error.
     let _peer = mirror_peer(&fake, &fixture);
     let (owner, _) = start_mirror(&fixture, fake, cx);
-    let start = Instant::now();
-    loop {
-        cx.run_until_parked();
-        if owner.read_with(cx, |owner, _| owner.notice.as_ref().is_some_and(|n| n.contains("not ready within 15 seconds"))) { break; }
-        assert!(start.elapsed() < Duration::from_secs(20));
-        cx.executor().advance_clock(Duration::from_millis(50));
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(start.elapsed() >= Duration::from_secs(15));
+    let timed_out = |cx: &mut TestAppContext| {
+        owner.read_with(cx, |owner, _| owner.notice.as_ref().is_some_and(|n| n.contains("not ready within 15 seconds")))
+    };
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(14));
+    cx.run_until_parked();
+    assert!(!timed_out(cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(timed_out(cx));
+    owner.update(cx, |owner, _| owner.shutdown());
+}
+
+#[gpui::test]
+fn task_mirror_no_poll_sleep(cx: &mut TestAppContext) {
+    if child("task_mirror_no_poll_sleep") { return; }
+    cx.background_executor.allow_parking();
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let (fixture, _git) = fixture();
+    let fake = Arc::new(MirrorFake::default());
+    let mut peer = mirror_peer(&fake, &fixture);
+    let (owner, _) = start_mirror(&fixture, fake, cx);
+    peer.events.send(MirrorEvent::ReplayDone {
+        task_host_error: String::new(),
+        link_generation: "fixture-link".into(),
+    }).unwrap();
+    assert_eq!(mirror_command(&mut peer, cx), MirrorCommand::Ready);
+    peer.workers.send(Ok(MirrorSnapshot {
+        revision: 1,
+        ..Default::default()
+    })).unwrap();
+    mirror_wait(cx, |cx| owner.read_with(cx, |owner, _| owner.test_worker_revision() == Some(1)));
+    let wakes = owner.read_with(cx, |owner, _| owner.test_mirror_ingress_wakes());
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(owner.read_with(cx, |owner, _| owner.test_mirror_ingress_wakes()), wakes);
+    peer.workers.send(Ok(MirrorSnapshot {
+        revision: 2,
+        ..Default::default()
+    })).unwrap();
+    cx.run_until_parked();
+    assert_eq!(owner.read_with(cx, |owner, _| owner.test_worker_revision()), Some(2));
     owner.update(cx, |owner, _| owner.shutdown());
 }
 

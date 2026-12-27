@@ -3,8 +3,7 @@
 //! Invalidation inputs (all state notifications fan out through Shell::observe_self):
 //! - Catalog/order/placement/name/color, active workspace/tab, task selection:
 //!   owner observer and Shell navigation/session/park actions.
-//! - Tab title/input/running/reason/pending: pane observers and
-//!   sync_notification_panes' ChatPane observer (also for hidden chats).
+//! - Tab titles come from pane observers. Attention deltas invalidate their visible chrome.
 //! - Task attention/lifecycle/title/timestamp/location, worker reports and tab
 //!   task identity: host observer, sidebar roster observer, saved-facts completion.
 //! - Woke badges, pulse: owner notifications; pulse uses its dedicated three-view event.
@@ -89,6 +88,7 @@ impl Chrome {
     /// worker snapshots, pane attention/title/running state, usage and pulse.
     pub(super) fn invalidate(&self, cx: &mut App) {
         self.invalidate_task_rail(cx);
+        self.attention.borrow_mut().take();
         self.invalidate_pulse(cx);
     }
     /// Only these three views read the attention phase. Navigation shares the
@@ -97,8 +97,24 @@ impl Chrome {
         self.strip.update(cx, |_, cx| cx.notify());
     }
 
-    pub(super) fn invalidate_pulse(&self, cx: &mut App) {
+    pub(super) fn invalidate_attention(
+        &self,
+        changed: notifications::AttentionChanged,
+        cx: &mut App,
+    ) {
         self.attention.borrow_mut().take();
+        if changed.spine {
+            self.spine.update(cx, |_, cx| cx.notify());
+        }
+        if changed.strip {
+            self.redraw_strip(cx);
+        }
+        if changed.bar {
+            self.bar_input.borrow_mut().take();
+            self.bar.update(cx, |_, cx| cx.notify());
+        }
+    }
+    pub(super) fn invalidate_pulse(&self, cx: &mut App) {
         self.bar_input.borrow_mut().take();
         for view in [&self.spine, &self.strip, &self.bar] {
             view.update(cx, |_, cx| cx.notify());

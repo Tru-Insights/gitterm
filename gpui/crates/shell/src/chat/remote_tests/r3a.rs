@@ -667,7 +667,7 @@ fn close_case(cx: &mut TestAppContext, busy: bool, worker: bool, app_hosted: boo
             2,
             false,
         );
-        close_wait(cx, |cx| pane.read_with(cx, |p, _| p.is_working()));
+        close_wait(cx, |cx| pane.read_with(cx, |p, cx| p.is_working(cx)));
     }
     if worker {
         use gitterm_core::tasks::*;

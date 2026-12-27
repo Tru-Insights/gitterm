@@ -312,8 +312,24 @@ pub(crate) fn fixture_records(
 fn find_mount_select_close_filters_and_tab_owners(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (root, shell, cx) = fixture(cx);
+    let (_runtime, _find) = crate::find_sidebar::tests::attach_find_fixture(
+        cx,
+        &root.path().join("find-agent"),
+        &root.path().join("home"),
+        Default::default(),
+        true,
+    );
     let before = std::fs::read(root.path().join("iced/workspaces.json")).unwrap();
     click(cx, "Find");
+    crate::find_sidebar::tests::wait_find(cx, |cx| {
+        shell.read_with(cx, |shell, _| {
+            shell
+                .find_state
+                .borrow()
+                .index(&None)
+                .is_some_and(|index| index.entries.len() == 3)
+        })
+    });
     assert!(cx.debug_bounds("find-sidebar").is_some());
     let (owner, sidebar, session_entity) = cx.read(|cx| {
         let shell = shell.read(cx);
@@ -341,7 +357,11 @@ fn find_mount_select_close_filters_and_tab_owners(cx: &mut TestAppContext) {
             id: ChatRef::new(None, "closed"),
         })
     });
-    draw(cx);
+    crate::find_sidebar::tests::wait_find(cx, |cx| {
+        shell.read_with(cx, |shell, _| {
+            shell.find_state.borrow().preview(&owner).is_some()
+        })
+    });
     assert!(cx.debug_bounds("find-centre").is_some());
     cx.read(|cx| {
         let shell = shell.read(cx);
@@ -372,7 +392,12 @@ fn find_mount_select_close_filters_and_tab_owners(cx: &mut TestAppContext) {
         ));
         cx.emit(FindOutcome::SetQuery("closed".into()));
     });
-    draw(cx);
+    crate::find_sidebar::tests::wait_find(cx, |cx| {
+        shell.read_with(cx, |shell, _| {
+            let state = shell.find_state.borrow();
+            state.answered(&None) && state.filtered_entries().len() == 1
+        })
+    });
     cx.read(|cx| {
         assert_eq!(
             shell.read(cx).find_state.borrow().filtered_entries().len(),

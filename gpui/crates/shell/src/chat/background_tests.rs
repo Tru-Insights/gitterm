@@ -203,12 +203,27 @@ fn shell_with_chats(
     Entity<crate::task_host::TaskHostOwner>,
     &mut gpui::VisualTestContext,
 ) {
+    shell_with_rows(cx, peer, chats, |_| {})
+}
+
+fn shell_with_rows(
+    cx: &mut gpui::TestAppContext,
+    peer: bool,
+    chats: Vec<String>,
+    edit_tab: impl FnOnce(&mut serde_json::Value),
+) -> (
+    Entity<crate::Shell>,
+    Entity<crate::task_host::TaskHostOwner>,
+    &mut gpui::VisualTestContext,
+) {
     cx.background_executor.allow_parking();
     cx.update(gpui_component::init);
     let base = root();
     let config = base.join("config");
     let repo = base.join("repo");
-    std::fs::write(config.join("workspaces.json"), serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","abbrev":"P","color":"blue","dir":repo,"workspace_uid":"50000000-0000-4000-8000-000000000001","chats":chats,"tabs":[{"dir":repo.join("nested"),"repo_dir":repo,"tab_kind":"agent","session_uid":"gpui-500-1","agent_config":{"backend":"claude","model":"default","permission_mode":"default"}}]}]}).to_string()).unwrap();
+    let mut document = serde_json::json!({"active_workspace":0,"workspaces":[{"name":"Placeholder","abbrev":"P","color":"blue","dir":repo,"workspace_uid":"50000000-0000-4000-8000-000000000001","chats":chats,"tabs":[{"dir":repo.join("nested"),"repo_dir":repo,"tab_kind":"agent","session_uid":"gpui-500-1","agent_config":{"backend":"claude","model":"default","permission_mode":"default"}}]}]});
+    edit_tab(&mut document["workspaces"][0]["tabs"][0]);
+    std::fs::write(config.join("workspaces.json"), document.to_string()).unwrap();
     if peer {
         let path = config.join("workspaces.json");
         let mut file: gitterm_core::workspace_config::WorkspacesFile =
@@ -273,7 +288,8 @@ fn shell_with_chats(
         )
         .unwrap()
     });
-    shell.update(cx, |shell, _| shell.find_home = Some(base.join("home")));
+    let find_backend = crate::remote_client::fixture_backend(agent_config.clone());
+    cx.update(|_, cx| cx.set_global(crate::find_sidebar::search::ExactAccess(Ok(find_backend))));
     host.update(cx, |host, cx| {
         host.start_fixture_agent_link(agent_config, cx)
     });
@@ -345,10 +361,10 @@ fn tru274_first_provider_ack_confirms_mounted_live_chat(cx: &mut gpui::TestAppCo
             );
         });
         wait(cx, |cx| {
-            pane.read_with(cx, |pane, _| {
+            pane.read_with(cx, |pane, cx| {
                 pane.saved.session_id.as_deref() == Some("placeholder-turn-chat")
                     && pane.user_prompts().len() == turn
-                    && !pane.is_working()
+                    && !pane.is_working(cx)
             })
         });
         pane.read_with(cx, |pane, _| {
@@ -401,8 +417,8 @@ fn first_live_send_waits_for_durable_save_then_dispatches(cx: &mut gpui::TestApp
         assert!(pane.controller.runtime.is_none());
     });
     wait(cx, |cx| {
-        pane.read_with(cx, |pane, _| {
-            pane.user_prompts().len() == 1 && !pane.is_working()
+        pane.read_with(cx, |pane, cx| {
+            pane.user_prompts().len() == 1 && !pane.is_working(cx)
         })
     });
     pane.update(cx, |pane, cx| {
@@ -464,7 +480,7 @@ fn row26_exit_preserves_history_and_resumes_owned_chat(cx: &mut gpui::TestAppCon
         );
     });
     wait(cx, |cx| {
-        pane.read_with(cx, |p, _| p.user_prompts().len() == 2 && !p.is_working())
+        pane.read_with(cx, |p, cx| p.user_prompts().len() == 2 && !p.is_working(cx))
     });
     assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "2");
     pane.update(cx, |pane, cx| {
@@ -495,8 +511,8 @@ fn row26_exit_preserves_history_and_resumes_owned_chat(cx: &mut gpui::TestAppCon
         );
     });
     wait(cx, |cx| {
-        pane.read_with(cx, |pane, _| {
-            pane.user_prompts().len() == 3 && !pane.is_working()
+        pane.read_with(cx, |pane, cx| {
+            pane.user_prompts().len() == 3 && !pane.is_working(cx)
         })
     });
     assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "3");
@@ -690,7 +706,9 @@ fn send_turn(pane: &Entity<ChatPane>, cx: &mut gpui::VisualTestContext) {
         );
     });
     wait(cx, |cx| {
-        pane.read_with(cx, |p, _| p.saved.session_id.is_some() && !p.is_working())
+        pane.read_with(cx, |p, cx| {
+            p.saved.session_id.is_some() && !p.is_working(cx)
+        })
     });
 }
 
@@ -872,6 +890,7 @@ fn f4_fresh_conversation_invalidates_previous_title(cx: &mut gpui::TestAppContex
         chat.read_with(cx, |p, _| p.chat_session_id()).as_deref(),
         Some("placeholder-turn-chat")
     );
+    assert_eq!(active(&shell, cx), chat);
     chat.update(cx, |p, cx| p.close(cx));
 }
 
@@ -994,7 +1013,6 @@ fn rereview_f3_fresh_conversation_resets_strip_to_folder(cx: &mut gpui::TestAppC
     });
     cx.run_until_parked();
     shell.update(cx, |shell, cx| {
-        shell.find_home = None; // No new index title can mask the folder fallback.
         let pane = shell.active_chat_pane(cx).unwrap();
         pane.update(cx, |pane, _| {
             pane.title = "Previous title".into();
@@ -1035,4 +1053,238 @@ fn start_explicit_fresh_chat(chat: &Entity<ChatPane>, cx: &mut gpui::VisualTestC
         chat.save_durable_open(cx).unwrap();
     });
     wait(cx, |cx| chat.read_with(cx, |p, _| p.durable_open_saved));
+}
+
+#[gpui::test]
+fn strip_titles_without_index(cx: &mut gpui::TestAppContext) {
+    if isolated("strip_titles_without_index") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let cwd = repo();
+    let (shell, _host, cx) = shell(cx);
+    let pane = active(&shell, cx);
+    pane.update(cx, |pane, cx| {
+        pane.saved.session_id = Some("fixture-title-lag".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // Trigger the turn-end lookup with no transcript to read. The fixture
+    // desktop has no index home, so only the agent can later supply the title.
+    shell.update_in(cx, |shell, window, cx| {
+        shell.refresh_strip_titles(true, window, cx);
+        assert!(shell.strip_title_wait.is_some());
+    });
+    let project = root().join("home/.claude/projects/title-lag");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("fixture-title-lag.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user", "cwd": cwd, "timestamp": chrono::Utc::now().to_rfc3339(),
+                "message": {"role": "user", "content": "Title published after the turn"},
+            })
+        ),
+    )
+    .unwrap();
+    wait(cx, |cx| {
+        shell.read_with(cx, |shell, cx| {
+            shell.strip_title_wait.is_none()
+                && shell
+                    .active(cx)
+                    .sessions
+                    .iter()
+                    .any(|session| session.title == "Title published after the turn")
+        })
+    });
+}
+
+#[gpui::test]
+fn tru309_restores_chat_with_empty_repo_directory(cx: &mut gpui::TestAppContext) {
+    if !isolated("tru309_restores_chat_with_empty_repo_directory") {
+        tru309_restore_and_save(cx, false);
+    }
+}
+
+#[gpui::test]
+fn tru309_restores_chat_with_both_directories_empty(cx: &mut gpui::TestAppContext) {
+    if !isolated("tru309_restores_chat_with_both_directories_empty") {
+        tru309_restore_and_save(cx, true);
+    }
+}
+
+fn tru309_restore_and_save(cx: &mut gpui::TestAppContext, empty_dir: bool) {
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let folder = repo();
+    let (shell, _host, cx) = shell_with_rows(cx, false, vec![], |tab| {
+        tab["repo_dir"] = "".into();
+        tab["dir"] = if empty_dir {
+            "".into()
+        } else {
+            folder.to_str().unwrap().into()
+        };
+    });
+    let pane = active(&shell, cx);
+    pane.read_with(cx, |pane, _| assert_eq!(pane.cwd(), folder));
+    pane.update(cx, |pane, cx| pane.persist_live_tab(cx))
+        .unwrap();
+    pane.read_with(cx, |pane, _| pane.shutdown.drain()).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root().join("config/workspaces.json")).unwrap())
+            .unwrap();
+    let tab = &saved["workspaces"][0]["tabs"][0];
+    assert_eq!(tab["dir"], folder.to_str().unwrap());
+    assert_eq!(tab["repo_dir"], folder.to_str().unwrap());
+}
+
+#[gpui::test]
+fn tru309_new_chat_inherits_the_repaired_local_directory(cx: &mut gpui::TestAppContext) {
+    if isolated("tru309_new_chat_inherits_the_repaired_local_directory") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    let folder = repo();
+    let (shell, _host, cx) = shell_with_rows(cx, false, vec![], |tab| {
+        tab["repo_dir"] = "".into();
+        tab["dir"] = "".into();
+    });
+    let original = active(&shell, cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.new_claude_chat(None, window, cx)
+    });
+    let opened = active(&shell, cx);
+    assert!(opened != original);
+    opened.read_with(cx, |pane, _| assert_eq!(pane.cwd(), folder));
+}
+
+#[gpui::test]
+fn tru309_agent_created_workspace_starts_its_first_chat(cx: &mut gpui::TestAppContext) {
+    if isolated("tru309_agent_created_workspace_starts_its_first_chat") {
+        return;
+    }
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    repo();
+    let (shell, _host, cx) = shell(cx);
+    let desktop = cx.read(|cx| {
+        cx.global::<super::agent_fixture::AgentFixtureOwner>()
+            ._process
+            .connect_desktop(&root().join("config"), &root().join("presentation"))
+    });
+    let home = root().join("home");
+    cx.update(|_, cx| {
+        cx.set_global(crate::workspace_config::LiveWorkspaces(desktop.clone()));
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        shell.change_live_workspace(
+            crate::workspace_config::LiveWorkspaceAction::Create {
+                name: "Created work".into(),
+                start: Default::default(),
+                home,
+            },
+            crate::sessions::WorkspaceCompletion::Open { created: true },
+            window,
+            cx,
+        );
+    });
+    wait(cx, |cx| {
+        shell.read_with(cx, |s, cx| !s.owner.read(cx).workspace_save_pending)
+    });
+    let pane = active(&shell, cx);
+    let saved = desktop.committed_workspaces().wait().unwrap();
+    let created = saved
+        .workspaces
+        .iter()
+        .find(|row| row.name == "Created work")
+        .unwrap();
+    pane.update(cx, |pane, cx| {
+        assert_eq!(
+            pane.submit_prompt("first prompt".into(), cx).state,
+            gitterm_gpui_chat::adapter::ReceiptState::ChannelAccepted
+        );
+    });
+    wait(cx, |cx| {
+        pane.read_with(cx, |pane, cx| {
+            assert!(pane.resume_error.is_none(), "{:?}", pane.resume_error);
+            pane.saved.session_id.as_deref() == Some("placeholder-turn-chat")
+                && !pane.is_working(cx)
+        })
+    });
+    let cwd = Path::new(&created.dir);
+    assert!(cwd.is_absolute());
+    pane.read_with(cx, |pane, _| assert_eq!(pane.cwd(), cwd));
+    assert_eq!(std::fs::read_to_string(cwd.join("counter")).unwrap(), "1");
+    pane.update(cx, |pane, cx| pane.close(cx));
+}
+
+#[gpui::test]
+fn tru309_double_click_and_enter_submit_one_create(cx: &mut gpui::TestAppContext) {
+    if isolated("tru309_double_click_and_enter_submit_one_create") {
+        return;
+    }
+    use crate::workspace_sheet::WorkspaceSheetOutcome;
+    let _cleanup = crate::test_app::Cleanup::new(cx);
+    repo();
+    let (shell, _host, cx) = shell(cx);
+    let sheet = shell.update_in(cx, |shell, window, cx| {
+        shell.open_new_work_sheet(window, cx);
+        shell.new_work_sheet.clone().unwrap()
+    });
+    sheet.update_in(cx, |sheet, window, cx| {
+        sheet.search_for_test("Created work", window, cx);
+    });
+    let requests = std::rc::Rc::new(std::cell::Cell::new(0));
+    let observed = requests.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&sheet, move |_, outcome: &WorkspaceSheetOutcome, _| {
+            if matches!(outcome, WorkspaceSheetOutcome::Create { .. }) {
+                observed.set(observed.get() + 1);
+            }
+        })
+        .detach();
+    });
+    crate::h2_tests::draw(cx);
+    // Dispatch the rapid inputs without advancing the executor that handles
+    // the save, as if the writer were still busy.
+    let click = |cx: &mut gpui::VisualTestContext, click_count| {
+        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+        let position = cx.debug_bounds("workspace-sheet-create").unwrap().center();
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    click_count,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    click_count,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        });
+    };
+    click(cx, 1);
+    assert!(shell.read_with(cx, |shell, cx| shell.owner.read(cx).workspace_save_pending));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    click(cx, 2);
+    cx.update(|window, cx| {
+        use gpui::Focusable as _;
+        sheet.read(cx).focus_handle(cx).focus(window, cx);
+        window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+    });
+    wait(cx, |cx| {
+        shell.read_with(cx, |shell, cx| !shell.owner.read(cx).workspace_save_pending)
+    });
+    assert_eq!(requests.get(), 1);
+    assert_eq!(
+        std::fs::read_dir(root().join("home/Work")).unwrap().count(),
+        1
+    );
 }

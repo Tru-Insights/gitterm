@@ -345,7 +345,7 @@ mod interaction_tests {
             notice(&shell, label, cx);
         }
         // "+" and "Open a repo…" open the in-app folder picker (D24, read-only).
-        for selector in ["pstrip-machine-add-0", "pstrip-repo-action-0-2"] {
+        for selector in ["pstrip-machine-add-0", "pstrip-repo-action-0-3"] {
             click(cx, "pstrip-all-workspaces");
             click(cx, selector);
             assert!(cx.debug_bounds("folder-picker").is_some(), "{selector}");
@@ -353,9 +353,9 @@ mod interaction_tests {
             assert!(cx.debug_bounds("folder-picker").is_none(), "{selector}");
         }
         for (selector, label) in [
-            ("pstrip-repo-action-0-1", "Add a repo to acme-api…"),
+            ("pstrip-repo-action-0-2", "Add a repo to acme-api…"),
             (
-                "pstrip-repo-action-0-3",
+                "pstrip-repo-action-0-4",
                 "✓ Show folder workspaces on the bar",
             ),
             ("pstrip-remote-workspace-0", "+ Fixture:repo"),

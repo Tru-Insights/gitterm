@@ -152,6 +152,127 @@ impl Drop for IndexFixture {
 }
 
 #[tokio::test]
+async fn find_repo_join_runs_for_a_claim_after_publication() {
+    use crate::agentd::{
+        pr_watch,
+        workspace_catalog::{initialize, Activation, CatalogWriter},
+    };
+    use gitterm_core::{
+        chat_facts::{self, ChatChild, ChatFacts, ChildKind},
+        remote::catalog::{ChangedRow, Mutation, OwnerWorkspaceEdit},
+    };
+
+    let fixture = IndexFixture::new(1);
+    let facts_dir = chat_facts::facts_dir(&fixture.path);
+    let facts = chat_facts::facts_path(&facts_dir, ChatBackend::Claude, "0").unwrap();
+    chat_facts::runtime::write_facts(
+        &facts,
+        &ChatFacts {
+            children: vec![ChatChild {
+                extra: Default::default(),
+                session_id: "saved-worker".into(),
+                kind: ChildKind::Worker,
+                delegation_id: None,
+                task_id: None,
+                title: Some("Saved worker".into()),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    chat_facts::runtime::write_facts(
+        &chat_facts::facts_path(&facts_dir, ChatBackend::Codex, "saved-worker").unwrap(),
+        &ChatFacts {
+            repo_work: vec![fixture.other.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fixture.live.request_refresh();
+    fixture.refresh();
+    let row = |uid, chats| {
+        json!({
+            "workspace_uid": uid, "name": "Work", "abbrev": "W", "color": "blue",
+            "dir": fixture.cwd, "tabs": [], "chats": chats,
+        })
+    };
+    let late = row("late", vec![]);
+    initialize(
+        &fixture.path,
+        Activation {
+            source: fixture.path.join("legacy"),
+            source_identity: None,
+            source_file: None,
+            backup: None,
+            replaces: None,
+        },
+        json!({"active_workspace": 0, "workspaces": [row("owned", vec!["0"]), late]})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    let catalog = CatalogWriter::start(fixture.path.clone()).await.unwrap();
+    let mut changes = catalog.subscribe();
+    let index_refresh = catalog.work_inputs().catalog.subscribe();
+    let stopped = CancellationToken::new();
+    let job = tokio::spawn(pr_watch::join_index_repos(
+        Arc::new(fixture.live.clone()),
+        Some(catalog.clone()),
+        stopped.clone(),
+    ));
+
+    let first = tokio::time::timeout(Duration::from_secs(3), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.rows.len(), 1);
+    assert_eq!(first.rows[0].workspace_uid, "owned");
+    let snapshot = catalog.snapshot().unwrap();
+    let walks = fixture.owner.passes_started();
+    let seq = fixture.source().snapshot().seq;
+    let late = snapshot.workspace_row("late").unwrap().clone();
+    catalog
+        .mutate(
+            None,
+            "local-owner".into(),
+            "late-claim".into(),
+            snapshot.revision,
+            Mutation::CommitOwnerEdit(OwnerWorkspaceEdit {
+                workspaces: vec![ChangedRow {
+                    workspace_uid: "late".into(),
+                    row: late,
+                }],
+                claims_new_chats: Some("late".into()),
+                work_park_claim: None,
+                closed: vec![],
+                order: None,
+                active_workspace: None,
+                repos: None,
+                collapsed_repo_groups: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(3), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.rows.len(), 1);
+    assert_eq!(second.rows[0].workspace_uid, "late");
+    assert_eq!(
+        second.rows[0].row["repos"],
+        json!([fixture.cwd, fixture.other])
+    );
+    // A join that added a repo is an ordinary catalog change for PRs and Find.
+    assert!(index_refresh.has_changed().unwrap());
+    assert_eq!(fixture.owner.passes_started(), walks);
+    assert_eq!(fixture.source().snapshot().seq, seq);
+    stopped.cancel();
+    job.await.unwrap();
+}
+
+#[tokio::test]
 async fn find_query_never_walks() {
     let fixture = IndexFixture::new(3);
     let generation = fixture.owner.snapshot().generation;
@@ -270,6 +391,122 @@ async fn find_paged_large() {
     )
     .unwrap();
     assert_eq!(held.entries[0].id, "claude:9799");
+}
+
+#[test]
+fn scoped_ranking_includes_matches_beyond_the_first_page() {
+    let fixture = IndexFixture::new(510);
+    let source = fixture.source();
+    let snapshot = source.snapshot();
+    let query = Query::decode(pb::FindQueryRequest {
+        text: "orchard apples".into(),
+        scope: Some(pb::FindScope {
+            partition: Some(pb::find_scope::Partition::Checkout(
+                fixture.cwd.to_string_lossy().into(),
+            )),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let cancelled = CancellationToken::new();
+    let positions = rank_ids(&snapshot, &source.epoch, &query, &cancelled).unwrap();
+    assert_eq!(positions.len(), 510);
+    assert_eq!(snapshot.rows[*positions.last().unwrap()].id, "claude:0");
+    let batches = ranking::candidates(&snapshot, &query.text, &positions, &cancelled).unwrap();
+    assert_eq!(batches.len(), 3);
+}
+
+#[test]
+fn scoped_ranking_uses_the_newest_duplicate_within_the_checkout() {
+    let fixture = IndexFixture::new(1);
+    for (project, cwd, stamp, title) in [
+        (
+            "duplicate-z",
+            &fixture.cwd,
+            "2025-09-01T00:00:00Z",
+            "orchard apples tied",
+        ),
+        (
+            "duplicate-a",
+            &fixture.cwd,
+            "2025-09-01T00:00:00Z",
+            "orchard apples in scope",
+        ),
+        (
+            "outside",
+            &fixture.other,
+            "2025-10-01T00:00:00Z",
+            "orchard apples outside",
+        ),
+    ] {
+        let folder = fixture.home.join(".claude/projects").join(project);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("0.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "user", "cwd": cwd, "timestamp": stamp,
+                    "message": {"role": "user", "content": title},
+                })
+            ),
+        )
+        .unwrap();
+    }
+    fixture.live.request_refresh();
+    fixture.refresh();
+    let source = fixture.source();
+    let snapshot = source.snapshot();
+    let scope = Some(pb::FindScope {
+        partition: Some(pb::find_scope::Partition::Checkout(
+            fixture.cwd.to_str().unwrap().into(),
+        )),
+    });
+    let query = Query::decode(pb::FindQueryRequest {
+        text: "orchard apples".into(),
+        scope: scope.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(snapshot.partition(&query.scope).len(), 3);
+    let cancelled = CancellationToken::new();
+    let positions = rank_ids(&snapshot, &source.epoch, &query, &cancelled).unwrap();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(
+        snapshot.entries[positions[0]].title,
+        "orchard apples in scope"
+    );
+    let labels = ranking::candidates(&snapshot, &query.text, &positions, &cancelled).unwrap();
+    assert_eq!(labels.len(), 1);
+    assert!(labels[0].contains("orchard apples in scope"));
+    assert!(!labels[0].contains("orchard apples outside"));
+
+    let ids = vec!["claude:0".into(), "claude:0".into()];
+    let explicit = explicit_rank_positions(&snapshot, &ids, &cancelled).unwrap();
+    assert_eq!(explicit.len(), 1);
+    assert_eq!(
+        snapshot.entries[explicit[0]].title,
+        "orchard apples outside"
+    );
+    let rows = page(
+        &snapshot,
+        &source.epoch,
+        Query::decode(pb::FindQueryRequest {
+            scope,
+            ids,
+            ..Default::default()
+        })
+        .unwrap(),
+        &cancelled,
+        |_| {},
+    )
+    .unwrap()
+    .entries;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].chat.as_ref().unwrap().title,
+        "orchard apples in scope"
+    );
 }
 
 #[tokio::test]
@@ -433,7 +670,15 @@ struct Desktop {
 
 impl Desktop {
     async fn new() -> Self {
-        let fixture = fixture_with_document(b"{}", true, |base| {
+        Self::with_rows(0).await
+    }
+
+    async fn with_rows(count: usize) -> Self {
+        Self::with_settings_and_rows(b"{}", count).await
+    }
+
+    async fn with_settings_and_rows(settings: &[u8], count: usize) -> Self {
+        let fixture = fixture_with_document(settings, true, |base| {
             json!({"active_workspace": 0, "workspaces": [workspace(&base.join("desktop"), "fixture", "fixture")]})
         }).await;
         fixture.services.activate(None, true).await.unwrap();
@@ -443,18 +688,51 @@ impl Desktop {
         let task_source = root.parent().unwrap().join("task-desktop");
         std::fs::create_dir(&task_source).unwrap();
         transcript(&home, "fixture", &source, "fixture transcript");
-        transcript(&home, "outside", &home, "outside the catalog");
+        transcript(&home, "outside", &home, "orchard outside the catalog");
+        for id in 0..count {
+            transcript(&home, &id.to_string(), &source, "orchard apples");
+        }
         let service = GitTermAgentService::new("fixture".into())
             .with_workspace_config_root(source.clone())
             .with_local_host(&root, "fixture-owner".into())
             .unwrap()
             .with_stage4_fixture(fixture.services.clone(), None)
+            .with_desktop_identity(fixture.services.identity.clone().unwrap())
             .with_find_fixture(&task_source, &root, home);
         Self {
             fixture,
             service,
             root,
         }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.parent().unwrap().join("home")
+    }
+
+    async fn enrolled(
+        &self,
+    ) -> (
+        gitterm_core::remote::client::RemoteAgentBackend,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        use gitterm_core::{
+            remote::stage4_client::{self, LocalAgent, MemoryVault},
+            stage4,
+        };
+        let (_, server) = self.tls().await;
+        std::fs::write(self.root.join(stage4_client::TOKEN_FILE), "fixture-owner").unwrap();
+        let agent = LocalAgent::read(&self.root).unwrap();
+        let session = stage4_client::open(
+            &agent,
+            &MemoryVault::default(),
+            stage4::CLIENT_STORES,
+            false,
+            "Find fixture",
+        )
+        .await
+        .unwrap();
+        (session.stage7_backend(None), server)
     }
 
     fn request<T>(&self, value: T, owner: bool) -> Request<T> {
@@ -506,6 +784,106 @@ impl Desktop {
             .unwrap();
         (channel, server)
     }
+}
+
+#[tokio::test]
+#[ignore = "isolated Find transport and v6 comparison"]
+async fn find_bench() {
+    let test = Desktop::with_rows(10_000).await;
+    let (channel, server) = test.tls().await;
+    let mut client = FindClient::new(channel);
+    let first = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match client
+                .query(test.request(pb::FindQueryRequest::default(), true))
+                .await
+            {
+                Ok(page) => break page.into_inner(),
+                Err(status) if status.code() == Code::Unavailable => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(status) => panic!("Find benchmark setup: {status}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(first.entries.len(), 200);
+
+    let home = test.root.parent().unwrap().join("home");
+    let index = shared_local_index(&home);
+    let (source, _) = test.service.task_host().unwrap().find_source().unwrap();
+    let old_entries = index.snapshot().entries.clone();
+    assert_eq!(old_entries.len(), 10_002);
+    let mut direct_open = Vec::new();
+    let mut agent_open = Vec::new();
+    let mut direct_typing = Vec::new();
+    let mut agent_typing = Vec::new();
+    for iteration in 0..55 {
+        let start = Instant::now();
+        let mut entries = index.refresh().unwrap().entries.as_ref().clone();
+        gitterm_core::chat_facts::attach_facts(&mut entries, &test.root.join("chat-facts"));
+        std::hint::black_box(
+            entries
+                .iter()
+                .filter(|entry| entry.matches_query(""))
+                .count(),
+        );
+        let direct_open_sample = start.elapsed();
+        let start = Instant::now();
+        let page = client
+            .query(test.request(pb::FindQueryRequest::default(), true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(page.entries.len(), 200);
+        let agent_open_sample = start.elapsed();
+        let start = Instant::now();
+        assert_eq!(
+            old_entries
+                .iter()
+                .filter(|entry| entry.matches_query("substring absent"))
+                .count(),
+            0
+        );
+        let direct_typing_sample = start.elapsed();
+        let start = Instant::now();
+        let matches = client
+            .query(test.request(
+                pb::FindQueryRequest {
+                    text: "substring absent".into(),
+                    count_wider: true,
+                    ..Default::default()
+                },
+                true,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches.entries.is_empty());
+        let agent_typing_sample = start.elapsed();
+        if iteration >= 5 {
+            direct_open.push(direct_open_sample);
+            agent_open.push(agent_open_sample);
+            direct_typing.push(direct_typing_sample);
+            agent_typing.push(agent_typing_sample);
+        }
+    }
+    assert!(source.snapshot().seq > 0);
+    fn percentiles(samples: &mut [Duration]) -> (f64, f64) {
+        samples.sort_unstable();
+        let ms = |index: usize| samples[index].as_secs_f64() * 1_000.0;
+        (ms(24), ms(47))
+    }
+    let direct_open = percentiles(&mut direct_open);
+    let agent_open = percentiles(&mut agent_open);
+    let direct_typing = percentiles(&mut direct_typing);
+    let agent_typing = percentiles(&mut agent_typing);
+    eprintln!("Find fixture p50/p95 ms: open direct {direct_open:.3?}, local TLS {agent_open:.3?}; no-match keystroke direct {direct_typing:.3?}, local TLS {agent_typing:.3?}");
+    assert!(agent_open.1 <= direct_open.1 && agent_open.1 <= 100.0);
+    assert!(agent_typing.1 <= 30.0);
+    server.abort();
+    test.shutdown().await;
 }
 
 fn set(id: &str, key: &str) -> pb::FindSetRankingKeyRequest {
@@ -816,15 +1194,14 @@ async fn find_bench_10000() {
 #[tokio::test]
 async fn find_shared_transport_and_relay_keep_host_scope() {
     let test = Desktop::new().await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    drop(listener);
     let endpoint = format!("http://{address}");
-    let remote = tokio::spawn(crate::agentd::server::serve_address(
+    let remote = tokio::spawn(crate::agentd::server::serve_bound(
         test.service.clone(),
         Arc::new("fixture-shared".into()),
         Arc::new("fixture-owner".into()),
-        address,
+        listener,
     ));
     let (channel, owner) = test.tls().await;
     let connection = test
@@ -889,6 +1266,7 @@ async fn find_shared_transport_and_relay_keep_host_scope() {
     let mut request = test.request(
         pb::FindWatchOverviewRequest {
             session_uids: vec![SESSION.into()],
+            ..Default::default()
         },
         false,
     );
@@ -917,5 +1295,345 @@ async fn find_shared_transport_and_relay_keep_host_scope() {
     drop(overview);
     remote.abort();
     owner.abort();
+    test.shutdown().await;
+}
+
+async fn enrolled_query(
+    backend: &gitterm_core::remote::client::RemoteAgentBackend,
+    request: pb::FindQueryRequest,
+) -> pb::FindQueryResponse {
+    let mut client = backend.find_client().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match client
+                .query(backend.find_request(request.clone()).unwrap())
+                .await
+            {
+                Ok(page) => break page.into_inner(),
+                Err(error) if error.code() == Code::Unavailable => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("Find query over owner TLS: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn terminal_restore_finds_unindexed_transcript() {
+    let test = Desktop::new().await;
+    let (backend, server) = test.enrolled().await;
+    let home = test.home();
+    let path = home.join(".claude/projects/fixture/never-indexed.jsonl");
+    // With no real user prompt the index ignores this file. v6's terminal
+    // decision checks existence, including before the first user message.
+    std::fs::write(&path, "{}\n").unwrap();
+    let exists = gitterm_core::task_host::claude_transcript_exists(
+        &home.join(".claude/projects"),
+        "never-indexed",
+    );
+    assert!(exists);
+    let ids = vec!["claude:never-indexed".into(), "claude:absent".into()];
+    let page = enrolled_query(
+        &backend,
+        pb::FindQueryRequest {
+            ids,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(page.entries.is_empty());
+    assert_eq!(page.present_ids, ["claude:never-indexed"]);
+    assert_eq!(page.checked_ids, ["claude:never-indexed", "claude:absent"]);
+    let startup = gitterm_core::task_host::restored_startup(
+        Some("claude --resume never-indexed".into()),
+        Some("never-indexed".into()),
+        None,
+        None,
+        |_| None,
+        |id| page.present_ids.contains(&format!("claude:{id}")),
+        |command| command,
+    );
+    assert_eq!(
+        startup.startup_command.as_deref(),
+        Some("claude --resume never-indexed")
+    );
+    assert_eq!(startup.chat_session_id.as_deref(), Some("never-indexed"));
+    server.abort();
+    test.shutdown().await;
+}
+
+#[tokio::test]
+async fn wider_scope_hints_match_v6() {
+    let test = Desktop::with_rows(205).await;
+    let (backend, server) = test.enrolled().await;
+    let root = test.root.parent().unwrap().join("desktop");
+    let filter = "orchard";
+    let request = pb::FindQueryRequest {
+        scope: Some(pb::FindScope {
+            partition: Some(pb::find_scope::Partition::WorkspaceUid("fixture".into())),
+        }),
+        text: filter.into(),
+        backends: vec!["claude".into()],
+        page_size: 1,
+        count_wider: true,
+        ..Default::default()
+    };
+    let page = enrolled_query(&backend, request.clone()).await;
+    let snapshot = gitterm_core::find::shared_local_index(&test.home()).snapshot();
+    let count = |root| {
+        gitterm_core::find::filter_chat_entries(
+            &snapshot.entries,
+            root,
+            &[],
+            Some(ChatBackend::Claude),
+            filter,
+        )
+        .len() as u64
+    };
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(
+        page.match_counts,
+        Some(pb::FindMatchCounts {
+            on_host: count(None),
+            in_scope: count(Some(&root)),
+        }),
+    );
+    let counts = page.match_counts.unwrap();
+    assert_eq!((counts.in_scope, counts.on_host), (205, 206));
+    let mut client = backend.find_client().await.unwrap();
+    let error = client
+        .query(
+            backend
+                .find_request(pb::FindQueryRequest {
+                    cursor: page.next_cursor,
+                    ..request
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    server.abort();
+    test.shutdown().await;
+}
+
+#[tokio::test]
+async fn usage_report_matches_v6() {
+    use gitterm_core::usage::{self, Pricing, UsageConfig, UsageSources, UsageWindow};
+    let prices = json!({"pricing": {
+        "claude-sonnet-4-6": {"input": 24.0, "output": 60.0, "cache_read": 6.0, "cache_write": 30.0}
+    }});
+    let settings = serde_json::to_vec(&json!({"usage": prices.clone()})).unwrap();
+    let overrides: UsageConfig = serde_json::from_value(prices).unwrap();
+    let test = Desktop::with_settings_and_rows(&settings, 0).await;
+    let home = test.home();
+    let sources = UsageSources::under(&home);
+    let line = json!({
+        "type": "assistant", "timestamp": chrono::Utc::now().to_rfc3339(),
+        "message": {
+            "id": "fixture-response", "model": "claude-sonnet-4-6",
+            "usage": {"input_tokens": 1100, "output_tokens": 27},
+        }
+    });
+    std::fs::write(
+        sources.claude_projects.join("fixture/usage.jsonl"),
+        format!("{line}\n"),
+    )
+    .unwrap();
+    let (backend, server) = test.enrolled().await;
+    let window = UsageWindow::Days7;
+    let (one, two) = tokio::join!(
+        backend.get_usage_report(window),
+        backend.get_usage_report(window)
+    );
+    let mut actual = one.unwrap();
+    let mut concurrent = two.unwrap();
+    assert_eq!(actual.all.totals.tokens.output, 27);
+    let mut expected = usage::scan_usage_local(
+        &sources,
+        window,
+        &Pricing::with_overrides(&overrides),
+        &mut Default::default(),
+    );
+    actual.stats = Default::default();
+    concurrent.stats = Default::default();
+    expected.stats = Default::default();
+    let default_prices = usage::scan_usage_local(
+        &sources,
+        window,
+        &Pricing::seeded(),
+        &mut Default::default(),
+    );
+    assert_ne!(expected.all.totals.cost, default_prices.all.totals.cost);
+    assert_eq!(concurrent, expected);
+    assert_eq!(actual, expected);
+    // The same real owner listener also routes the two F7 calls.
+    let path = sources.claude_projects.join("fixture/fixture.jsonl");
+    let preview = backend
+        .chat_preview(path.to_string_lossy().into_owned(), ChatBackend::Claude)
+        .await
+        .unwrap();
+    assert_eq!(preview.messages[0].text, "fixture transcript");
+    let history = backend
+        .claude_chat_history("fixture".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!history.is_empty());
+    server.abort();
+    test.shutdown().await;
+}
+
+fn with_running_chats(test: &mut Desktop) -> Arc<crate::agentd::claude_chats::ClaudeChatRegistry> {
+    use crate::agentd::claude_chats::{ChatLimits, ChatProcess, ClaudeChatRegistry};
+    // Keep each process's event stream alive as long as the fixture owns it.
+    struct Process {
+        _events: tokio::sync::mpsc::UnboundedSender<gitterm_core::chat::runtime::RuntimeEvent>,
+    }
+    impl ChatProcess for Process {
+        fn send(&self, _: crate::harness::HarnessCommand) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn send_answer(
+            &self,
+            _: crate::harness::HarnessCommand,
+            _: gitterm_core::chat::runtime::CommandCorrelation,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let tick = std::sync::atomic::AtomicU64::new(0);
+    let chats = ClaudeChatRegistry::with_parts(
+        ChatLimits::default(),
+        Arc::new(|_| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (Box::new(Process { _events: tx }), rx)
+        }),
+        Arc::new(move || {
+            std::time::UNIX_EPOCH + Duration::from_secs(tick.fetch_add(1, Ordering::Relaxed))
+        }),
+    );
+    test.service = test.service.clone().with_find_chats(chats.clone());
+    chats
+}
+
+fn running_chat(
+    chats: &crate::agentd::claude_chats::ClaudeChatRegistry,
+    cwd: PathBuf,
+    id: String,
+) -> crate::agentd::claude_chats::ChatAttachment {
+    chats.start_or_attach(
+        crate::harness::claude::ClaudeSessionConfig {
+            snapshot_facts_dir: None,
+            cwd,
+            model: None,
+            permission_mode: "default".into(),
+            effort: None,
+            resume: Some(id),
+            chrome: false,
+            wire_log_dir: None,
+            guidelines_file: None,
+            guidelines_content: None,
+            mcp_servers: vec![],
+        },
+        None,
+    )
+}
+
+#[tokio::test]
+async fn overview_shows_pending_question() {
+    let mut test = Desktop::new().await;
+    let chats = with_running_chats(&mut test);
+    let chat = running_chat(&chats, test.home(), "uncatalogued-question".into());
+    chat.chat
+        .ingest(&crate::harness::HarnessEvent::RuntimeRequest {
+            request_id: "fixture-question".into(),
+            tool_use_id: "fixture-tool".into(),
+            kind: gitterm_core::chat::types::RuntimeRequestKind::Question {
+                questions: json!([{"question": "Which branch should I use?"}]),
+            },
+        });
+    let (backend, server) = test.enrolled().await;
+    let mut stream = backend
+        .find_client()
+        .await
+        .unwrap()
+        .watch_overview(
+            backend
+                .find_request(pb::FindWatchOverviewRequest {
+                    include_running: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let row = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "awaiting_input");
+    let ask: gitterm_core::chat_summary::WaitingAsk =
+        serde_json::from_str(&row.pending_question_json.unwrap()).unwrap();
+    assert_eq!(
+        ask,
+        gitterm_core::chat_summary::WaitingAsk::Question {
+            questions: vec!["Which branch should I use?".into()],
+        }
+    );
+    server.abort();
+    test.shutdown().await;
+}
+
+#[tokio::test]
+async fn overview_lists_uncatalogued_running_chats() {
+    let mut test = Desktop::new().await;
+    let chats = with_running_chats(&mut test);
+    let _running: Vec<_> = (0..66)
+        .map(|n| running_chat(&chats, test.home(), format!("uncatalogued-{n}")))
+        .collect();
+    let (backend, server) = test.enrolled().await;
+    let mut stream = backend
+        .find_client()
+        .await
+        .unwrap()
+        .watch_overview(
+            backend
+                .find_request(pb::FindWatchOverviewRequest {
+                    include_running: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let mut discover = Vec::new();
+    let omitted = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let row = stream.message().await.unwrap().unwrap();
+            if row.session_uid.is_empty() {
+                break row.omitted_sessions;
+            }
+            assert!(row.running);
+            discover.push(row.running_chat.unwrap().id);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(omitted, 2);
+    assert_eq!(discover.len(), 64);
+    assert_eq!(
+        discover.first().map(String::as_str),
+        Some("uncatalogued-65")
+    );
+    assert_eq!(discover.last().map(String::as_str), Some("uncatalogued-2"));
+    server.abort();
     test.shutdown().await;
 }

@@ -654,6 +654,7 @@ fn bottom_plus_opens_sheet_create_keeps_draft_and_existing_work_selects(cx: &mut
     });
     click(cx, "workspace-sheet-cancel");
     click(cx, "pstrip-new-work");
+    click(cx, "workspace-sheet-switch-mode");
     click(cx, "workspace-sheet-existing-1");
     cx.read(|cx| {
         let s = shell.read(cx);
@@ -664,22 +665,30 @@ fn bottom_plus_opens_sheet_create_keeps_draft_and_existing_work_selects(cx: &mut
 }
 
 #[gpui::test]
-fn a12b_open_workspace_menu_entry_opens_the_bar_plus_sheet(cx: &mut TestAppContext) {
+fn a12b_workspace_menu_entries_open_the_labeled_modes(cx: &mut TestAppContext) {
+    use crate::workspace_sheet::Mode;
     let _test_app = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx) = fixture(cx);
-    click(cx, "pstrip-all-workspaces");
-    click(cx, "pstrip-repo-action-0-0");
-    cx.read(|cx| {
-        let s = shell.read(cx);
-        assert!(s.new_work_sheet.is_some());
-        assert_eq!(s.owner.read(cx).error, None, "no preview notice");
-    });
-    assert!(cx.debug_bounds("workspace-sheet-card").is_some());
-    click(cx, "workspace-sheet-cancel");
-    cx.read(|cx| assert!(shell.read(cx).new_work_sheet.is_none()));
-    // The bar `+` opens the same sheet.
-    click(cx, "pstrip-new-work");
-    assert!(cx.debug_bounds("workspace-sheet-card").is_some());
+    for (selector, expected) in [
+        ("pstrip-repo-action-0-0", Mode::New),
+        ("pstrip-repo-action-0-1", Mode::Open),
+        ("pstrip-new-work", Mode::New),
+    ] {
+        if selector != "pstrip-new-work" {
+            click(cx, "pstrip-all-workspaces");
+        }
+        click(cx, selector);
+        cx.update(|window, cx| {
+            let s = shell.read(cx);
+            let sheet = s.new_work_sheet.as_ref().unwrap().read(cx);
+            assert_eq!(sheet.mode, expected);
+            assert!(gpui::Focusable::focus_handle(sheet, cx).is_focused(window));
+            assert_eq!(s.owner.read(cx).error, None, "no preview notice");
+        });
+        assert!(cx.debug_bounds("workspace-sheet-card").is_some());
+        click(cx, "workspace-sheet-cancel");
+        cx.read(|cx| assert!(shell.read(cx).new_work_sheet.is_none()));
+    }
 }
 
 #[gpui::test]
@@ -692,7 +701,7 @@ fn sheet_folder_picker_returns_selection_and_cancel_without_creating_work(cx: &m
     click(cx, "pstrip-new-work");
     cx.simulate_input("Draft work");
     draw(cx);
-    // Add repo… opens the in-app picker (D24); its macOS dialog is the OS picker.
+    // Other folder… opens the in-app picker (D24); its macOS dialog is the OS picker.
     click(cx, "workspace-sheet-add-repo");
     assert!(cx.debug_bounds("folder-picker").is_some());
     click(cx, "folder-picker-native");
@@ -1314,4 +1323,158 @@ fn tru150_stale_incremental_creation_mounts_from_the_writer(cx: &mut TestAppCont
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     panic!("acknowledged creation never mounted");
+}
+
+fn tru309_open_create_sheet(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    Entity<Shell>,
+    gitterm_core::desktop_store::DesktopStore,
+    &mut VisualTestContext,
+) {
+    let (root, shell, cx) = fixture(cx);
+    let desktop =
+        gitterm_core::desktop_store::DesktopStore::open(&root.path().join("iced")).unwrap();
+    cx.update(|_, cx| cx.set_global(workspace_config::LiveWorkspaces(desktop.clone())));
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_new_work_sheet(window, cx)
+    });
+    (root, shell, desktop, cx)
+}
+
+fn tru309_create(shell: &Entity<Shell>, home: std::path::PathBuf, cx: &mut VisualTestContext) {
+    shell.update_in(cx, |shell, window, cx| {
+        shell.change_live_workspace(
+            workspace_config::LiveWorkspaceAction::Create {
+                name: "Created work".into(),
+                start: Default::default(),
+                home,
+            },
+            sessions::WorkspaceCompletion::Open { created: true },
+            window,
+            cx,
+        );
+    });
+}
+
+#[gpui::test]
+fn tru309_notice_before_create_reply_opens_the_acknowledged_workspace(cx: &mut TestAppContext) {
+    let cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, desktop, cx) = tru309_open_create_sheet(cx);
+    let _cleanup = cleanup;
+    tru309_create(&shell, root.path().join("home"), cx);
+
+    // Let the writer finish while the window is still waiting to handle the reply.
+    let executor = cx.executor();
+    let dispatcher = executor.dispatcher().as_test().unwrap();
+    while dispatcher.tick(true) {}
+    let ack = desktop
+        .try_edit_workspaces(|file| {
+            let row = file
+                .workspaces
+                .iter_mut()
+                .find(|row| row.name == "Created work")
+                .unwrap();
+            row.chats.push("newer-chat-claim".into());
+            Ok(())
+        })
+        .wait_ordered()
+        .unwrap();
+    let created = ack
+        .1
+        .workspaces
+        .iter()
+        .find(|row| row.name == "Created work")
+        .unwrap();
+    let folder = created.dir.clone();
+    shell.update(cx, |shell, cx| {
+        assert!(shell.owner.read(cx).workspace_save_pending);
+        shell.owner.update(cx, |owner, cx| {
+            assert!(owner.apply_desktop_ack(desktop.root(), ack, cx));
+        });
+    });
+    draw(cx);
+    shell.read_with(cx, |shell, cx| {
+        assert!(!shell.owner.read(cx).workspace_save_pending);
+        assert!(
+            shell.new_work_sheet.is_none(),
+            "successful create left the sheet open"
+        );
+        assert_eq!(shell.active(cx).workspace.name, "Created work");
+        let id = shell.active_workspace(cx).unwrap();
+        assert_eq!(
+            shell.owner.read(cx).iced_workspace(id).unwrap().chats,
+            ["newer-chat-claim"]
+        );
+        assert!(
+            shell
+                .owner
+                .read(cx)
+                .iced_catalog()
+                .unwrap()
+                .claims
+                .contains(&id)
+        );
+        assert_eq!(shell.session_working_directory(id, cx), Some(folder.into()));
+    });
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_new_work_sheet(window, cx)
+    });
+    tru309_create(&shell, root.path().join("home"), cx);
+    draw(cx);
+    let saved = desktop.committed_workspaces().wait().unwrap();
+    assert_eq!(
+        saved
+            .workspaces
+            .iter()
+            .filter(|row| row.name == "Created work")
+            .count(),
+        2
+    );
+}
+
+#[gpui::test]
+fn tru309_create_failure_stays_in_the_sheet_and_allows_retry(cx: &mut TestAppContext) {
+    let cleanup = crate::test_app::Cleanup::new(cx);
+    let (root, shell, desktop, cx) = tru309_open_create_sheet(cx);
+    let _cleanup = cleanup;
+    let home = root.path().join("home");
+    std::fs::write(&home, "").unwrap();
+    tru309_create(&shell, home.clone(), cx);
+    draw(cx);
+    shell.read_with(cx, |shell, cx| {
+        let sheet = shell.new_work_sheet.as_ref().unwrap().read(cx);
+        assert!(
+            sheet
+                .draft()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("cannot create a folder")
+        );
+        assert!(!shell.owner.read(cx).workspace_save_pending);
+        assert!(
+            shell.owner.read(cx).error.is_none(),
+            "create error belongs in the sheet"
+        );
+    });
+
+    std::fs::remove_file(&home).unwrap();
+    tru309_create(&shell, home, cx);
+    draw(cx);
+    shell.read_with(cx, |shell, cx| {
+        assert!(shell.new_work_sheet.is_none());
+        assert_eq!(shell.active(cx).workspace.name, "Created work");
+    });
+    assert_eq!(
+        desktop
+            .committed_workspaces()
+            .wait()
+            .unwrap()
+            .workspaces
+            .len(),
+        3
+    );
 }

@@ -35,12 +35,22 @@ pub struct Filter {
     pub workspace_root: Option<PathBuf>,
     pub workspace_chat_ids: Vec<String>,
 }
+impl Filter {
+    fn same_scope(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.machine == other.machine
+            && self.backend == other.backend
+            && self.workspace_root == other.workspace_root
+            && self.workspace_chat_ids == other.workspace_chat_ids
+    }
+}
 #[derive(Debug, Default)]
 pub struct Index {
     pub entries: Vec<ChatIndexEntry>,
     pub loaded_at: Option<Instant>,
     pub error: Option<String>,
     loading: Option<IndexStamp>,
+    result_filter: Option<Filter>,
 }
 #[derive(Debug)]
 pub enum Intent<P = ChatPreview> {
@@ -85,7 +95,9 @@ pub enum Effect {
 pub struct State<P = ChatPreview> {
     filter: Filter,
     indexes: HashMap<Machine, Index>,
+    match_counts: HashMap<Machine, (Filter, (u64, u64))>,
     selections: HashMap<String, Selection<P>>,
+    ranked_local: Option<(Filter, Vec<ChatIndexEntry>)>,
     sources: HashMap<Machine, u64>,
     generation: u64,
 }
@@ -94,7 +106,9 @@ impl<P> Default for State<P> {
         Self {
             filter: Filter::default(),
             indexes: HashMap::new(),
+            match_counts: HashMap::new(),
             selections: HashMap::new(),
+            ranked_local: None,
             sources: HashMap::new(),
             generation: 0,
         }
@@ -105,6 +119,7 @@ impl<P> Default for State<P> {
 #[derive(Debug)]
 struct Selection<P> {
     stamp: PreviewStamp,
+    entry: Option<ChatIndexEntry>,
     loading: bool,
     preview: Option<P>,
     error: Option<String>,
@@ -113,6 +128,22 @@ impl<P> State<P> {
     pub fn filter(&self) -> &Filter {
         &self.filter
     }
+    pub fn agent_match_counts(&self, machine: &Machine) -> Option<(u64, u64)> {
+        let (filter, counts) = self.match_counts.get(machine)?;
+        filter.same_scope(&self.filter).then_some(*counts)
+    }
+
+    pub fn set_agent_match_counts(&mut self, machine: Machine, counts: Option<(u64, u64)>) -> bool {
+        let changed = self.agent_match_counts(&machine) != counts;
+        if let Some(counts) = counts {
+            self.match_counts
+                .insert(machine, (self.filter.clone(), counts));
+        } else {
+            self.match_counts.remove(&machine);
+        }
+        changed
+    }
+
     pub fn index(&self, machine: &Machine) -> Option<&Index> {
         self.indexes.get(machine)
     }
@@ -130,32 +161,85 @@ impl<P> State<P> {
             .get(machine)
             .is_some_and(|i| i.loading.is_some())
     }
+    pub fn ranked_entries(&self) -> Option<&[ChatIndexEntry]> {
+        let (filter, rows) = self.ranked_local.as_ref()?;
+        (*filter == self.filter && !rows.is_empty()).then_some(rows)
+    }
+
+    pub fn set_ranked_entries(&mut self, filter: Filter, rows: Vec<ChatIndexEntry>) {
+        self.ranked_local = Some((filter, rows));
+    }
+
+    pub fn row(&self, id: &ChatRef) -> Option<&ChatIndexEntry> {
+        self.index(&id.remote_id)
+            .and_then(|index| index.entries.iter().find(|row| row.id == id.id))
+            .or_else(|| {
+                if id.remote_id.is_some() {
+                    return None;
+                }
+                self.ranked_entries()?.iter().find(|row| row.id == id.id)
+            })
+    }
+
+    pub fn selected_entry(&self, owner: &str) -> Option<&ChatIndexEntry> {
+        self.selections.get(owner)?.entry.as_ref()
+    }
+
+    pub fn answered(&self, machine: &Machine) -> bool {
+        self.index(machine)
+            .and_then(|index| index.result_filter.as_ref())
+            == Some(&self.filter)
+    }
+
     pub fn filtered_entries(&self) -> Vec<(Machine, &ChatIndexEntry)> {
-        let query = self.filter.query.to_lowercase();
         self.indexes
             .iter()
-            .filter(|(machine, _)| {
-                self.filter.scope == ChatScope::Everywhere || **machine == self.filter.machine
+            .filter(|(machine, index)| {
+                (self.filter.scope == ChatScope::Everywhere || **machine == self.filter.machine)
+                    && index
+                        .result_filter
+                        .as_ref()
+                        .is_some_and(|f| f.same_scope(&self.filter))
             })
-            .flat_map(|(machine, index)| {
-                index
-                    .entries
-                    .iter()
-                    .map(move |entry| (machine.clone(), entry))
-            })
-            .filter(|(_, entry)| {
-                self.filter.scope != ChatScope::Workspace
-                    || self.filter.workspace_root.as_ref().is_some_and(|root| {
-                        entry.in_workspace_or_owned(root, &self.filter.workspace_chat_ids)
-                    })
-            })
-            .filter(|(_, entry)| {
-                self.filter
-                    .backend
-                    .is_none_or(|backend| entry.backend == backend)
-            })
-            .filter(|(_, entry)| entry.matches_query(&query))
+            .flat_map(|(machine, index)| index.entries.iter().map(|entry| (machine.clone(), entry)))
             .collect()
+    }
+
+    /// Apply the pages already filtered by the owning agent. An unavailable
+    /// source keeps its previous rows so the view can label them stale.
+    pub fn set_agent_results(
+        &mut self,
+        machine: Machine,
+        result: Result<(Filter, Vec<ChatIndexEntry>), String>,
+    ) -> bool {
+        let index = self.indexes.entry(machine).or_default();
+        index.loaded_at = Some(Instant::now());
+        match result {
+            Ok((filter, entries)) => {
+                let changed = index.error.take().is_some()
+                    || index.result_filter.as_ref() != Some(&filter)
+                    || index.entries != entries;
+                index.result_filter = Some(filter);
+                index.entries = entries;
+                changed
+            }
+            Err(error) if index.error.as_ref() != Some(&error) => {
+                index.error = Some(error);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn has_agent_results(&self, machine: &Machine) -> bool {
+        self.index(machine)
+            .is_some_and(|index| index.result_filter.is_some())
+    }
+
+    pub fn append_agent_results(&mut self, machine: &Machine, rows: Vec<ChatIndexEntry>) {
+        if let Some(index) = self.indexes.get_mut(machine) {
+            index.entries.extend(rows);
+        }
     }
     pub fn invalidate_local_index(&mut self) {
         if let Some(index) = self.indexes.get_mut(&None) {
@@ -216,6 +300,7 @@ impl<P> State<P> {
                 match result {
                     Ok(entries) => {
                         index.entries = entries;
+                        index.result_filter = Some(self.filter.clone());
                         index.error = None;
                     }
                     Err(error) => {
@@ -246,10 +331,12 @@ impl<P> State<P> {
                     backend,
                     generation: self.generation(),
                 };
+                let entry = self.row(&stamp.chat).cloned();
                 self.selections.insert(
                     owner,
                     Selection {
                         stamp: stamp.clone(),
+                        entry,
                         loading: true,
                         preview: None,
                         error: None,
@@ -281,6 +368,10 @@ impl<P> State<P> {
             }
             Intent::RemoveMachine(machine) | Intent::SourceChanged(machine) => {
                 self.indexes.remove(&machine);
+                self.match_counts.remove(&machine);
+                if machine.is_none() {
+                    self.ranked_local = None;
+                }
                 let generation = self.generation();
                 self.sources.insert(machine.clone(), generation);
                 self.selections

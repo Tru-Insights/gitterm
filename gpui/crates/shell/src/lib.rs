@@ -5,17 +5,8 @@
 //! assert_eq!(ACP_PROTOCOL_VERSION, 1);
 //! ```
 //!
-//! ```compile_fail
-//! use gitterm_core::harness::acp::run_worker_session_harness;
-//! ```
-//!
-//! ```compile_fail
-//! use gitterm_core::harness::acp::run_hosted_session_harness;
-//! ```
-//!
-//! ```compile_fail
-//! use gitterm_core::harness::acp::run_session_harness;
-//! ```
+//! `scripts/check-agent-only-host-apis.sh` checks that the desktop's
+//! production dependency graph excludes the ACP host entry points.
 
 #![cfg(target_os = "macos")]
 extern crate gpui_kit as gpui;
@@ -250,10 +241,10 @@ pub struct Shell {
     usage_page: Entity<usage::UsagePage>,
     usage_input: usage::UsageInput,
     usage_limits_generation: u64,
-    usage_cache: gitterm_core::usage::UsageCache,
     usage_scan_task: Option<gpui::Task<()>>,
-    /// Where usage sources are read from; tests point it at a fixture.
+    #[cfg(test)]
     usage_home: Option<std::path::PathBuf>,
+    #[cfg(test)]
     usage_settings_root: Option<std::path::PathBuf>,
     run_sidebar_subscriptions: HashMap<WorkspaceId, Subscription>,
     workspaces: Vec<WorkspaceDock>,
@@ -303,6 +294,8 @@ pub struct Shell {
     settings_subscription: Option<Subscription>,
     new_work_subscription: Option<Subscription>,
     find_state: Rc<RefCell<find_sidebar::State>>,
+    strip_title_wait: Option<(gpui::Task<()>, HashMap<SessionId, String>)>,
+    find_searches: find_sidebar::search::Searches,
     visible_acp: RefCell<HashMap<gpui::EntityId, gpui::WeakEntity<chat::ChatPane>>>,
     find_views: HashMap<String, find_sidebar::FindViews>,
     find_key: RefCell<Option<find_sidebar::FactsKey>>,
@@ -395,10 +388,9 @@ impl Shell {
     ) -> Result<Self> {
         cx.set_global(terminal_setup::Scrollback(settings.scrollback_lines));
         let client_height = f32::from(window.viewport_size().height);
-        owner.update(cx, |owner, _| {
-            if let Some(notifications) = &mut owner.notifications {
-                notifications.enabled = settings.notifications.needs_you;
-            }
+        owner.update(cx, |owner, cx| {
+            owner.set_notifications_enabled(settings.notifications.needs_you, cx);
+            owner.watch_notification_setting(cx);
         });
         let bottom = cx.new(|_| {
             bottom_panel::BottomPanel::new(bottom_panel::Input::from_settings(
@@ -578,6 +570,41 @@ impl Shell {
         ));
         subscriptions.push(cx.subscribe(
             &owner,
+            |shell, _, changed: &notifications::AttentionChanged, cx| {
+                shell.chrome.invalidate_attention(*changed, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &owner,
+            window,
+            |shell, _, event: &notifications::HostAttentionChanged, window, cx| {
+                shell.mirror_attention_changed(event, window, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &owner,
+            window,
+            |shell, _, event: &remote_workspaces::LocalChatAdopted, window, cx| {
+                shell.mount_local_adoption(event, window, cx);
+            },
+        ));
+        if cx.try_global::<remote_workspaces::ClosedChats>().is_none() {
+            cx.set_global(remote_workspaces::ClosedChats::default());
+        }
+        subscriptions.push(
+            cx.observe_global_in::<remote_workspaces::ClosedChats>(window, |shell, window, cx| {
+                shell.consume_closed_chats(window, cx)
+            }),
+        );
+        subscriptions.push(cx.subscribe_in(
+            &owner,
+            window,
+            |shell, _, _: &owner::WorkspaceSaveFinished, window, cx| {
+                shell.flush_mirror_chat_saves(window, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &owner,
             |shell, _, event: &owner::RepoStatusChanged, cx| {
                 if shell.active_workspace(cx) != Some(event.workspace) {
                     return;
@@ -609,7 +636,8 @@ impl Shell {
         subscriptions.push(cx.subscribe_in(
             &owner,
             window,
-            |shell, _, event: &owner::CatalogPublished, window, cx| {
+            |shell, owner, event: &owner::CatalogPublished, window, cx| {
+                owner.read(cx).notification_catalog_changed(None);
                 for (id, name) in &event.renamed {
                     if let Some(state) = shell
                         .workspaces
@@ -647,6 +675,7 @@ impl Shell {
                 if event.repo_scope_changed {
                     shell.sync_git_visibility(false, cx);
                 }
+                shell.sync_notification_panes(cx);
                 shell.sync_task_panes(cx);
                 cx.notify();
             },
@@ -743,6 +772,7 @@ impl Shell {
         subscriptions.push(
             cx.observe_window_activation(window, move |shell, window, cx| {
                 if window.is_window_active() {
+                    shell.refresh_notification_permission(cx);
                     shell.retry_visible_read_only_acp(cx);
                     let now = Instant::now();
                     if focus_history.focused(now) && !safe_mode::active(cx) {
@@ -824,6 +854,7 @@ impl Shell {
         subscriptions.push(cx.observe_global_in::<local_agent::Access>(
             window,
             |shell, window, cx| {
+                shell.refresh_find_access(window, cx);
                 let offline = task_host::actions_offline(cx);
                 if shell.usage_open {
                     shell
@@ -855,7 +886,21 @@ impl Shell {
                         .is_some_and(|access| access.0.is_some())
                 {
                     shell.load_active_iced_history(window, cx);
+                    if shell.usage_open && shell.usage_input.error.is_some() {
+                        shell.request_usage_scan(cx);
+                    }
                 }
+            },
+        ));
+        subscriptions.push(cx.observe_global_in::<find_sidebar::search::ExactAccess>(
+            window,
+            |shell, window, cx| shell.refresh_find_connections(window, cx),
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &cx.entity(),
+            window,
+            |shell, _, _: &find_sidebar::search::RemoteFindChanged, window, cx| {
+                shell.refresh_remote_find(window, cx);
             },
         ));
         subscriptions.push(cx.observe_global::<local_agent::lifecycle::State>(|_, cx| cx.notify()));
@@ -886,10 +931,11 @@ impl Shell {
             usage_page,
             usage_input,
             usage_limits_generation: 0,
-            usage_cache: gitterm_core::usage::UsageCache::default(),
             usage_scan_task: None,
+            #[cfg(test)]
             usage_home: None,
-            usage_settings_root: cfg!(test).then(|| config_dir.to_path_buf()),
+            #[cfg(test)]
+            usage_settings_root: Some(config_dir.to_path_buf()),
             run_sidebar_subscriptions: HashMap::new(),
             workspaces,
             owner,
@@ -942,6 +988,8 @@ impl Shell {
             settings_subscription: None,
             new_work_subscription: None,
             find_state: Default::default(),
+            strip_title_wait: None,
+            find_searches: Default::default(),
             visible_acp: RefCell::default(),
             find_views: HashMap::new(),
             find_key: RefCell::new(None),
@@ -980,13 +1028,12 @@ impl Shell {
                     .timer(chrome_cache::AGE_INTERVAL)
                     .await;
                 if shell
-                    .update_in(cx, |shell, window, cx| {
+                    .update_in(cx, |shell, _, cx| {
                         if safe_mode::active(cx) {
                             return;
                         }
                         shell.sync_task_worktree_presence(cx);
                         shell.chrome.tick(cx);
-                        shell.poll_chats_overview(window, cx);
                         shell.poll_work_overview(cx);
                     })
                     .is_err()
@@ -1003,6 +1050,11 @@ impl Shell {
         {
             let mut updates = live.connection_changes();
             shell.remote.client = std::sync::Arc::new(remote_client::AgentClient::for_app(cx));
+            shell
+                ._subscriptions
+                .push(cx.observe_global::<stage4_live::Stage4Live>(|shell, cx| {
+                    shell.connect_remotes(cx);
+                }));
             cx.spawn(async move |shell, cx| {
                 while updates.changed().await.is_ok() {
                     if shell
@@ -1011,6 +1063,7 @@ impl Shell {
                             if let Some(picker) = shell.folder_picker().cloned() {
                                 picker.update(cx, |picker, cx| picker.set_remotes(remotes, cx));
                             }
+                            shell.sync_notification_panes(cx);
                             shell.connect_remotes(cx);
                             shell.sync_machine_menus(cx);
                         })
@@ -1023,12 +1076,24 @@ impl Shell {
             .detach();
         }
         shell.reload_remotes(cx);
+        if cx
+            .try_global::<stage4_live::Stage4Live>()
+            .is_some_and(stage4_live::Stage4Live::has_connection_service)
+        {
+            shell.connect_remotes(cx);
+        }
         shell.selected_task = shell
             .active_workspace(cx)
             .and_then(|_| shell.active(cx).active_session)
             .and_then(|id| shell.session_task(id, cx));
         shell.remember_context(shell.selected_task.clone());
         shell.restore_parked(saved_parked, cx);
+        if cx
+            .try_global::<stage4_live::Stage4Live>()
+            .is_some_and(stage4_live::Stage4Live::has_connection_service)
+        {
+            shell.sync_notification_panes(cx);
+        }
         shell.sync_machine_menus(cx);
         shell.sync_repo_snapshot(cx);
         if !safe_mode::active(cx) {
@@ -1068,7 +1133,6 @@ impl Shell {
         shell.load_active_iced_history(window, cx);
         shell.sync_acp_visibility(true, cx);
         shell.watch_chat_background(window, cx);
-        shell.start_mirror_poll(window, cx);
         if let Some(fonts) = shell.workspaces.iter().find_map(|w| w.store.regions.fonts) {
             theme::set_font_sizes(fonts, cx);
         }
@@ -1529,7 +1593,8 @@ impl Shell {
             return;
         };
         let previous = session.has_capability(CAPABILITY);
-        let handshake = runtime.spawn(async move { session.handshake().await });
+        let handshaking = session.clone();
+        let handshake = runtime.spawn(async move { handshaking.handshake().await });
         cx.spawn(async move |shell, cx| {
             if let Ok(Ok(handshake)) = handshake.await {
                 let capable = handshake
@@ -1538,6 +1603,11 @@ impl Shell {
                     .any(|capability| capability == CAPABILITY);
                 _ = shell.update(cx, |shell, cx| {
                     if shell.owner.update(cx, |owner, cx| {
+                        owner.notification_agent_version(
+                            None,
+                            handshake.agent_version,
+                            handshake.capabilities,
+                        );
                         owner.set_repo_capability(capable, previous, cx)
                     }) {
                         shell.sync_git_visibility(false, cx);
@@ -1582,7 +1652,7 @@ impl Shell {
     fn sync_task_panes(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         idle_redraw_tests::TASK_PANE_SYNCS.set(idle_redraw_tests::TASK_PANE_SYNCS.get() + 1);
-        self.sync_notification_panes(cx);
+        self.sync_notification_view(false, cx);
         let Some(host) = cx
             .try_global::<task_host::GpuiTaskHost>()
             .map(|host| host.0.clone())
@@ -2163,7 +2233,7 @@ impl Shell {
             .flatten();
         if !selection {
             self.owner
-                .update(cx, |owner, _| owner.workspace_save_pending = true);
+                .update(cx, |owner, _| owner.begin_workspace_save());
         }
         let saved = cx.background_executor().spawn(async move {
             let file = receipt.wait_ordered();
@@ -3311,6 +3381,19 @@ fn adopt_view(
             });
         });
     });
+    let startup_target = target.clone();
+    pane.update(cx, |_, cx| {
+        cx.subscribe(
+            &view,
+            move |pane, _, startup: &gitterm_core::task_host::RestoredStartup, _| {
+                if pane.session.as_ref() == Some(&startup_target) {
+                    pane.startup_command.clone_from(&startup.startup_command);
+                    pane.chat_session_id.clone_from(&startup.chat_session_id);
+                }
+            },
+        )
+        .detach();
+    });
     // A new pane: its stopped placeholder holds no terminal to close.
     pane.update(cx, |pane, _| {
         pane.session = Some(target);
@@ -3336,6 +3419,7 @@ fn session_pane_id(id: SessionId) -> String {
 }
 /// Whether session `id` of `state` is a launched task terminal needing the
 /// user (Iced's tab attention `HumanInputRequired`).
+#[cfg(test)]
 fn session_needs_input(state: &WorkspaceDock, id: SessionId, cx: &App) -> bool {
     state
         .panes
@@ -3933,7 +4017,7 @@ impl Shell {
                                 |r| r.label(),
                             )
                             .into(),
-                        waiting: facts.waiting,
+                        waiting: self.session_waiting_age(state, session.id, cx, &facts),
                     })
                 })
             })
@@ -4116,6 +4200,7 @@ impl Shell {
                 .map(|w| self.data.status(w.workspace.id, cx).branch)
                 .unwrap_or_default(),
             pulse_bright: self.attention_pulse(cx),
+            attention_status: state.and_then(|state| self.owner.read(cx).attention_status(state.workspace.id)).map(str::to_owned),
             mic: self.dictation_indicator(cx),
             worktree_follow: self.session_worktree_follow(cx),
         }
@@ -4162,7 +4247,6 @@ impl Shell {
                 _ = weak.update(cx, |shell, cx| {
                     use workspace_bar::Outcome as O;
                     match outcome {
-                        O::NewWork => shell.open_recent_work_sheet(window, cx),
                         O::OpenSettings(id) => shell.open_settings_sheet(id, window, cx),
                         O::OpenReady => shell.open_ready_list(window, cx),
                         O::OpenParked => shell.open_parked_list(window, cx),
@@ -5626,6 +5710,9 @@ impl Shell {
             .on_action(Self::background(cx, |this, a: &SetChatWidth, _, cx| {
                 this.set_chat_width(a.width, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenNotificationSettings, _, cx| {
+                settings::open_notifications(this.owner.clone(), cx);
+            }))
             .on_action(Self::background(cx, |this, _: &OpenPlansViewer, w, cx| {
                 this.toggle_plans(w, cx)
             }))
@@ -5957,6 +6044,7 @@ impl Shell {
             .expect("native chat action is registered");
         window.dispatch_action(action, cx);
     }
+    #[cfg(test)]
     fn usage_settings_root(&self) -> Result<std::path::PathBuf> {
         self.usage_settings_root
             .clone()
@@ -5964,51 +6052,48 @@ impl Shell {
     }
 
     fn request_usage_scan(&mut self, cx: &mut Context<Self>) {
-        if self.usage_input.scanning {
+        if !self.usage_open || self.usage_input.scanning {
             return;
         }
-        let Some(home) = self.usage_home.clone().or_else(dirs::home_dir) else {
-            self.usage_input.error = Some("Could not resolve home directory for usage scan".into());
+        let backend = match find_sidebar::search::backend(cx, &None) {
+            Ok(backend) => backend,
+            Err(error) => {
+                self.usage_input.error = Some(error);
+                self.sync_usage(cx);
+                return;
+            }
+        };
+        let Some(executor) = self.owner.read(cx).repo_executor() else {
+            self.usage_input.error = Some("This Mac's agent is unavailable".into());
             self.sync_usage(cx);
             return;
         };
-        let sources = gitterm_core::usage::UsageSources::under(&home);
         let window = self.usage_input.window;
-        let usage_config = self
-            .usage_settings_root()
-            .ok()
-            .and_then(|root| {
-                serde_json::from_value::<gitterm_core::usage::UsageConfig>(
-                    workspace_config::load_iced_settings_from(&root).usage,
-                )
-                .ok()
-            })
-            .unwrap_or_default();
-        let pricing = gitterm_core::usage::Pricing::with_overrides(&usage_config);
-        let mut cache = std::mem::take(&mut self.usage_cache);
         self.usage_input.scanning = true;
         self.usage_input.error = None;
         self.sync_usage(cx);
+        let job = find_sidebar::agent::Job(executor.spawn(async move {
+            backend
+                .get_usage_report(window)
+                .await
+                .map_err(|error| error.to_string())
+        }));
         self.usage_scan_task = Some(cx.spawn(async move |shell, cx| {
-            let (report, cache) = cx
-                .background_executor()
-                .spawn(async move {
-                    let report = gitterm_core::usage::scan_usage_local(
-                        &sources, window, &pricing, &mut cache,
-                    );
-                    (report, cache)
-                })
-                .await;
+            let mut job = job;
+            let result = (&mut job.0)
+                .await
+                .unwrap_or_else(|_| Err("Agent Usage request ended".into()));
             let _ = shell.update(cx, |shell, cx| {
                 shell.usage_scan_task = None;
-                shell.usage_cache = cache;
                 shell.usage_input.scanning = false;
                 if let Some(next) = usage::follow_up_window(window, shell.usage_input.window) {
                     shell.usage_input.window = next;
                     shell.request_usage_scan(cx);
-                } else {
-                    shell.usage_input.report = Some(Box::new(report));
-                    shell.usage_input.error = None;
+                    return;
+                }
+                match result {
+                    Ok(report) => shell.usage_input.report = Some(std::sync::Arc::new(report)),
+                    Err(error) => shell.usage_input.error = Some(error),
                 }
                 shell.sync_usage(cx);
             });
@@ -6115,8 +6200,12 @@ impl Shell {
             self.refresh_usage_limits(cx);
             self.request_usage_scan(cx);
             self.focus.focus(window, cx);
-        } else if let Some(focus) = self.usage_return_focus.take() {
-            focus.focus(window, cx);
+        } else {
+            self.usage_scan_task = None;
+            self.usage_input.scanning = false;
+            if let Some(focus) = self.usage_return_focus.take() {
+                focus.focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -7447,7 +7536,7 @@ impl Shell {
                 let streaming = self.workspaces.iter().flat_map(|w| &w.sessions)
                     .filter(|s| self.session_task(s.id, cx).as_deref() == Some(&task.task_id))
                     .any(|s| self.workspaces.iter().find_map(|w| w.panes.get(&session_pane_id(s.id))).is_some_and(|p| {
-                        matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working())
+                        matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working(cx))
                     }));
                 task_switcher::TaskRow::from_task(task, task_switcher::state_copy(task, &open, streaming))
             }).collect(),
@@ -7643,15 +7732,17 @@ impl Shell {
         let needs = |task: &gitterm_core::tasks::TaskRecord| {
             task.attention.reason.is_some() || task.attention.unread
         };
+        let attention = self.attention_snapshot(cx);
         let found = gitterm_core::workspace::next_attention(
             &self.visible_workspace_indices(cx),
             active,
             tab,
             |w| self.workspaces[w].sessions.len(),
             |w, t| {
-                self.session_attention(&self.workspaces[w], self.workspaces[w].sessions[t].id, cx)
-                    .kind
-                    .is_some()
+                attention
+                    .sessions
+                    .get(&self.workspaces[w].sessions[t].id)
+                    .is_some_and(|facts| facts.kind.is_some())
             },
         );
         if self.usage_open {
@@ -7704,15 +7795,6 @@ impl Shell {
 
     fn recent_repo_candidates(&self, cx: &App) -> Vec<std::path::PathBuf> {
         use gitterm_core::remote::config::WorkspaceLocationConfig;
-        // Every local Work load reads the same machine-wide chat index. Keep
-        // its exact order, including equal-time ties, rather than re-sorting.
-        let recent = self
-            .workspaces
-            .iter()
-            .filter_map(|w| self.work_sidebars.get(&w.workspace.id))
-            .map(|s| s.read(cx).repo_recency())
-            .find(|rows| !rows.is_empty())
-            .unwrap_or_default();
         let saved = self
             .owner
             .read(cx)
@@ -7726,16 +7808,10 @@ impl Shell {
                     Some(WorkspaceLocationConfig::RemoteAgent { .. })
                 )
         };
-        let tasks = self.task_records(cx);
-        recent
+        saved
             .iter()
-            .map(|(p, _)| p.clone())
-            .chain(
-                saved
-                    .iter()
-                    .filter(|w| local(w))
-                    .map(|w| std::path::PathBuf::from(&w.dir)),
-            )
+            .filter(|w| local(w))
+            .map(|w| std::path::PathBuf::from(&w.dir))
             .chain(
                 saved
                     .iter()
@@ -7744,12 +7820,6 @@ impl Shell {
                     .filter(|t| t.task_id.is_none())
                     .map(|t| std::path::PathBuf::from(t.repo_dir.as_deref().unwrap_or(&t.dir))),
             )
-            .filter(|dir| {
-                !tasks
-                    .iter()
-                    .filter_map(|t| t.worktree.path.as_ref())
-                    .any(|tree| dir.starts_with(tree))
-            })
             .collect()
     }
 
@@ -7798,7 +7868,7 @@ impl Shell {
             return WorkerTab::Closed;
         };
         let streaming = self.workspaces.iter().find_map(|w| w.panes.get(&session_pane_id(open.id))).is_some_and(|p| {
-            matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working())
+            matches!(&p.read(cx).content, pane::PaneContent::PreviewChat(v) if v.read(cx).is_working(cx))
         });
         if streaming {
             WorkerTab::Working
@@ -8127,41 +8197,41 @@ impl Shell {
     }
 
     fn roster_topology(&self, cx: &App) -> HashMap<String, RosterPane> {
+        let owner = self.owner.read(cx);
         self.workspaces
             .iter()
             .flat_map(|w| {
-                let local = self
-                    .owner
-                    .read(cx)
-                    .iced_workspace(w.workspace.id)
-                    .is_some_and(|saved| {
-                        !saved.is_legacy_remote()
-                            && !matches!(saved.location,
+                let workspace = owner.iced_workspace(w.workspace.id);
+                let local = workspace.is_some_and(|saved| {
+                    !saved.is_legacy_remote()
+                        && !matches!(saved.location,
                     Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent { .. }))
-                    });
+                });
                 w.panes.iter().map(move |(key, pane)| {
-                    let tab = w
-                        .sessions
-                        .iter()
-                        .find(|s| session_pane_id(s.id) == *key)
-                        .and_then(|s| self.session_tab(s.id, cx));
+                    let pane = pane.read(cx);
+                    let tab = pane
+                        .runtime_session
+                        .and_then(|id| owner.iced_tab(w.workspace.id, id));
+                    let target = pane.session_target_ref(cx);
                     (
                         key.clone(),
                         RosterPane {
                             workspace: w.workspace.id,
-                            directory: self
-                                .owner
-                                .read(cx)
-                                .iced_workspace(w.workspace.id)
-                                .map(|w| w.dir.clone()),
+                            directory: workspace.map(|w| w.dir.clone()),
                             local,
-                            chat: match &pane.read(cx).content {
+                            chat: match &pane.content {
                                 pane::PaneContent::PreviewChat(view) => Some(view.entity_id()),
                                 _ => None,
                             },
-                            session_uid: tab.and_then(|t| t.session_uid.clone()),
-                            task_id: tab.and_then(|t| t.task_id.clone()),
-                            task_session_id: tab.and_then(|t| t.task_session_id.clone()),
+                            session_uid: tab
+                                .and_then(|t| t.session_uid.clone())
+                                .or_else(|| target.map(|t| t.session_uid.clone())),
+                            task_id: tab
+                                .and_then(|t| t.task_id.clone())
+                                .or_else(|| target.and_then(|t| t.task_id.clone())),
+                            task_session_id: tab
+                                .and_then(|t| t.task_session_id.clone())
+                                .or_else(|| target.and_then(|t| t.task_session_id.clone())),
                         },
                     )
                 })
@@ -8185,7 +8255,13 @@ impl Shell {
     fn ensure_rosters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (id, sidebar) in &self.work_sidebars {
             if !self.roster_observers.contains_key(id) {
-                let observer = cx.observe(sidebar, |shell, _, cx| {
+                let mut seen = sidebar.read(cx).shell_inputs();
+                let observer = cx.observe(sidebar, move |shell, sidebar, cx| {
+                    let next = sidebar.read(cx).shell_inputs();
+                    if seen == next {
+                        return;
+                    }
+                    seen = next;
                     if let Some(switcher) = &shell.task_switcher {
                         let inputs = shell.switcher_inputs(cx);
                         switcher.update(cx, |s, cx| s.set_inputs(inputs, cx));
@@ -8225,9 +8301,9 @@ impl Shell {
                         }
                     },
                 );
-                let mut seen = view.read(cx).roster_activity();
+                let mut seen = view.read(cx).roster_activity(cx);
                 let activity = cx.observe(&view, move |shell, view, cx| {
-                    let next = view.read(cx).roster_activity();
+                    let next = view.read(cx).roster_activity(cx);
                     if next != seen {
                         seen = next;
                         shell.sync_rosters(cx);
@@ -8242,6 +8318,7 @@ impl Shell {
         if topology != self.roster_topology_seen {
             self.roster_topology_seen = topology;
             self.sync_rosters(cx);
+            self.sync_notification_panes(cx);
         }
     }
 
@@ -9484,6 +9561,7 @@ impl Shell {
         title_with_machine(title, machine.as_deref())
     }
     fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_remote_view_streams(window, cx);
         self.chrome
             .set_task_rail_visible(self.task_rail_visible(cx), cx);
         #[cfg(test)]

@@ -18,53 +18,29 @@ fn workspace_scope_includes_owned_id_and_root_id_outside_the_folder() {
         facts: None,
         root_id: root_id.map(str::to_string),
     };
-    let mut state = State::<ChatPreview>::default();
-    let now = Instant::now();
-    let Effect::LoadIndex(stamp) = state
-        .reduce(Intent::LoadIndex {
-            machine: None,
-            now,
-            force: false,
-        })
-        .remove(0)
-    else {
-        panic!("index effect")
+    let entries = [
+        make_entry("folder", None, "/w/acme/src"),
+        make_entry("owned", None, "/w"),
+        make_entry("child", Some("owned-root"), "/w"),
+        make_entry("unowned", None, "/w"),
+    ];
+    let ids = |owned: &[String]| {
+        crate::find::filter_chat_entries(
+            &entries,
+            Some(std::path::Path::new("/w/acme")),
+            owned,
+            None,
+            "",
+        )
+        .into_iter()
+        .map(|entry| entry.id.as_str())
+        .collect::<Vec<_>>()
     };
-    state.reduce(Intent::IndexFinished {
-        stamp,
-        result: Ok(vec![
-            make_entry("folder", None, "/w/acme/src"),
-            make_entry("owned", None, "/w"),
-            make_entry("child", Some("owned-root"), "/w"),
-            make_entry("unowned", None, "/w"),
-        ]),
-        now,
-    });
-    state.reduce(Intent::SetFilter(Filter {
-        scope: crate::chats::ChatScope::Workspace,
-        workspace_root: Some(PathBuf::from("/w/acme")),
-        workspace_chat_ids: vec!["owned".into(), "owned-root".into()],
-        ..Filter::default()
-    }));
     assert_eq!(
-        state
-            .filtered_entries()
-            .iter()
-            .map(|(_, entry)| entry.id.as_str())
-            .collect::<Vec<_>>(),
+        ids(&["owned".into(), "owned-root".into()]),
         ["folder", "owned", "child"]
     );
-    let mut filter = state.filter().clone();
-    filter.workspace_chat_ids.clear();
-    state.reduce(Intent::SetFilter(filter));
-    assert_eq!(
-        state
-            .filtered_entries()
-            .iter()
-            .map(|(_, entry)| entry.id.as_str())
-            .collect::<Vec<_>>(),
-        ["folder"]
-    );
+    assert_eq!(ids(&[]), ["folder"]);
 }
 
 #[test]

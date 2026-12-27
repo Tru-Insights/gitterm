@@ -62,12 +62,8 @@ fn picked_repos_clear_errors_and_decisions_and_limit_shortcuts() {
     assert_eq!(sheet.name, "Keep typed name");
     assert_eq!(sheet.error, None);
     assert_eq!(
-        sheet
-            .recent_shortcuts()
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>(),
-        ["/r0", "/r3", "/r4", "/r5", "/r6"].map(PathBuf::from)
+        sheet.recent_shortcuts(),
+        ["/r0", "/r1", "/r2", "/r3", "/r4"].map(PathBuf::from)
     );
     sheet.decisions_repo = Some("/r1".into());
     sheet.remove_repo(Path::new("/r1"));

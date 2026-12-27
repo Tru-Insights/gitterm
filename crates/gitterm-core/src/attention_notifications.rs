@@ -49,7 +49,7 @@ pub struct NeedsYouNotifier<T> {
 impl<T: Clone + Eq + std::hash::Hash> NeedsYouNotifier<T> {
     /// Restored tabs settle (titles, requests, task states) in the first
     /// seconds after launch; nothing then is news.
-    const LAUNCH_GRACE: Duration = Duration::from_secs(5);
+    pub const LAUNCH_GRACE: Duration = Duration::from_secs(5);
     const REPEAT_AFTER: Duration = Duration::from_secs(60);
 
     pub fn new(started: Instant) -> Self {

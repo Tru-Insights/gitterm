@@ -206,6 +206,7 @@ impl Repos {
 }
 
 async fn run(feed: Arc<StatusFeed>, remote: Remote, key: Checkout) -> Result<(), Status> {
+    let mut retry = Retry::new(&remote);
     let mut updates = feed.demand.subscribe();
     let root = PathBuf::from(&key.path);
     let mut status = GitStatusState::new(String::new(), true, Instant::now().into_std());
@@ -254,7 +255,22 @@ async fn run(feed: Arc<StatusFeed>, remote: Remote, key: Checkout) -> Result<(),
         };
         match command {
             Some(StatusCommand::CollectStatus { .. }) => {
-                let row = collect().await?;
+                let row = match collect().await {
+                    Ok(row) => row,
+                    Err(error) => {
+                        let delay = retry.next(&remote, error)?;
+                        tokio::select! {
+                            biased;
+                            () = retry.recovered() => {}
+                            () = time::sleep(delay) => {}
+                        }
+                        let now = Instant::now().into_std();
+                        status.reduce(StatusEvent::ClearLoading, now);
+                        status.reduce(StatusEvent::Wake, now);
+                        continue;
+                    }
+                };
+                retry.reset();
                 remote.verify_if_needed().await;
                 let (next, rows) = tokio::task::spawn_blocking(move || {
                     let file = |file: pb::GitFileStatus| GitFileStatus {

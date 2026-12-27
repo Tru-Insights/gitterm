@@ -70,9 +70,10 @@ pub struct PickerFacts {
     pub start_hint: Option<String>,
 }
 
-const MAX_RECENT_FOLDERS: usize = 8;
+pub(crate) const MAX_RECENT_FOLDERS: usize = 8;
 
 pub struct FolderPicker {
+    recents_error: Option<String>,
     managed_connection: bool,
     purpose: FolderPickerPurpose,
     facts: PickerFacts,
@@ -149,6 +150,7 @@ impl FolderPicker {
             path,
             path_input: String::new(),
             path_error: None,
+            recents_error: None,
             typed_seq: 0,
             awaiting_home: false,
             _subscription: subscription,
@@ -169,9 +171,17 @@ impl FolderPicker {
         self.path_error.as_deref()
     }
 
-    pub fn set_recents(&mut self, recents: HashMap<Machine, Vec<PathBuf>>, cx: &mut Context<Self>) {
-        self.facts.recents = recents;
-        cx.notify();
+    pub(crate) fn set_recents(
+        &mut self,
+        recents: HashMap<Machine, Vec<PathBuf>>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.facts.recents != recents || self.recents_error != error {
+            self.facts.recents = recents;
+            self.recents_error = error;
+            cx.notify();
+        }
     }
 
     /// The connection form closed: list any machine it added.
@@ -575,6 +585,9 @@ impl Render for FolderPicker {
             })
             .unwrap_or_default();
         body = body.child(text("Recent".into(), p.subtext0));
+        if let Some(error) = &self.recents_error {
+            body = body.child(text(error.clone(), muted));
+        }
         if recents.is_empty() {
             body = body.child(text("No recent folders on this machine yet".into(), muted));
         } else {

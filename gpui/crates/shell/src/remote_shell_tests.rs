@@ -5,7 +5,7 @@ use crate::{
     connect_form::CONNECT_UNAVAILABLE, folder_picker::FolderPicker, remote_client::RemoteClient,
 };
 use gitterm_core::{
-    chats::{ChatBackend, ChatIndexEntry, ChatScope},
+    chats::{ChatBackend, ChatScope},
     remote::{
         client::RemoteAgentHandshake,
         config::RemoteAgentConfig,
@@ -92,25 +92,6 @@ impl RemoteClient for FakeRemote {
             entries,
             error: None,
         }
-    }
-    fn list_chats(&self, remote: &RemoteAgentConfig) -> Result<Vec<ChatIndexEntry>, String> {
-        self.record(format!("list_chats {}", remote.id));
-        Ok(vec![ChatIndexEntry {
-            id: "remote-chat".into(),
-            backend: ChatBackend::Claude,
-            path: "/home/fixture/.claude/remote-chat.jsonl".into(),
-            cwd: "/home/fixture/code".into(),
-            repo_root: None,
-            is_worktree: false,
-            branch: None,
-            title: "Remote fixture chat".into(),
-            latest: None,
-            mtime: std::time::SystemTime::now(),
-            size: 1,
-            dead_cwd: false,
-            facts: None,
-            root_id: None,
-        }])
     }
     fn chat_preview(
         &self,
@@ -498,13 +479,43 @@ fn refresh_lists_remote_sessions_through_the_client(cx: &mut TestAppContext) {
 #[gpui::test]
 fn show_machine_chats_scopes_find_to_that_machine(cx: &mut TestAppContext) {
     let _test_app = crate::test_app::Cleanup::new(cx);
-    let (f, cx) = fixture(cx);
+    let (f, cx) = fixture_with(
+        FakeRemote {
+            capabilities: vec![gitterm_core::remote::find::EXACT_CAPABILITY.into()],
+            ..Default::default()
+        },
+        cx,
+    );
+    let home = f.root.path().join("find-home");
+    let project = home.join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("remote-chat.jsonl"), serde_json::json!({
+        "type":"user", "cwd": f.root.path(), "message":{"role":"user", "content":"Remote fixture"},
+    }).to_string()).unwrap();
+    let (_runtime, _find) = crate::find_sidebar::tests::attach_find_fixture(
+        cx,
+        &f.root.path().join("find-agent"),
+        &home,
+        Default::default(),
+        true,
+    );
+    f.shell.update(cx, |shell, cx| {
+        shell.ensure_remote_connection("mini", false, cx)
+    });
     bar(
         &f,
         workspace_bar::Outcome::ShowMachineChats("agent:mini".into()),
         cx,
     );
-    assert!(f.fake.calls().contains(&"list_chats mini".to_string()));
+    crate::find_sidebar::tests::wait_find(cx, |cx| {
+        f.shell.read_with(cx, |shell, _| {
+            shell
+                .find_state
+                .borrow()
+                .index(&Some("mini".into()))
+                .is_some_and(|index| !index.entries.is_empty())
+        })
+    });
     cx.read(|cx| {
         let shell = f.shell.read(cx);
         let regions = &shell.active(cx).store.regions;

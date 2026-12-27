@@ -122,6 +122,7 @@ impl Pane {
         }
         cx.notify();
     }
+    #[cfg(test)]
     pub(crate) fn terminal_attention_reason(
         &self,
     ) -> Option<gitterm_core::attention::AttentionReason> {
@@ -503,14 +504,24 @@ impl Pane {
             }),
         }
     }
+    pub(crate) fn session_target(&self, cx: &App) -> Option<gitterm_core::session::Target> {
+        self.session_target_ref(cx).cloned()
+    }
+
+    pub(crate) fn session_target_ref<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<&'a gitterm_core::session::Target> {
+        match &self.content {
+            PaneContent::PreviewChat(view) => Some(view.read(cx).target_ref()),
+            _ => self.session.as_ref(),
+        }
+    }
     /// The task session this pane holds: a chat's live target, else the
     /// terminal's (a B10b task terminal).
     pub(crate) fn task_session(&self, cx: &App) -> Option<gitterm_core::session::Target> {
-        let target = match &self.content {
-            PaneContent::PreviewChat(view) => view.read(cx).target(),
-            _ => self.session.clone()?,
-        };
-        target.task_id.is_some().then_some(target)
+        self.session_target(cx)
+            .filter(|target| target.task_id.is_some())
     }
     /// Iced's tab attention `HumanInputRequired` on the launched task
     /// terminal this pane holds.

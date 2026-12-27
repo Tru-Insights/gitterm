@@ -18,7 +18,14 @@ fn fixture(
     let mut sheet = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let view = cx.new(|cx| {
-            WorkspaceSheet::new(draft, existing, Some("/fixture/home".into()), window, cx)
+            WorkspaceSheet::new(
+                Mode::New,
+                draft,
+                existing,
+                Some("/fixture/home".into()),
+                window,
+                cx,
+            )
         });
         sheet = Some(view.clone());
         let sink = outcomes.clone();
@@ -140,7 +147,7 @@ fn matches_and_duplicate_label_follow_core_catalog(cx: &mut TestAppContext) {
         action: None,
     })
     .collect();
-    let (view, cx, _) = fixture(cx, NewWorkSheet::default(), work);
+    let (view, cx, outcomes) = fixture(cx, NewWorkSheet::default(), work);
     cx.read(|cx| {
         let sheet = view.read(cx);
         assert_eq!(
@@ -151,7 +158,10 @@ fn matches_and_duplicate_label_follow_core_catalog(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         );
         assert!(sheet.matching_work().iter().all(|item| item.status != Done));
-        assert_eq!(sheet.create_label(), "Create workspace");
+        assert_eq!(
+            sheet.create_label(!sheet.duplicate_work().is_empty()),
+            "Create workspace"
+        );
     });
     name(&view, "cLoUd", cx);
     cx.read(|cx| {
@@ -178,14 +188,24 @@ fn matches_and_duplicate_label_follow_core_catalog(cx: &mut TestAppContext) {
             ]
         );
     });
+    click("workspace-sheet-switch-mode", cx);
     name(&view, " cloud   done ", cx);
     cx.read(|cx| assert!(view.read(cx).matching_work().is_empty()));
     click("workspace-sheet-show-done", cx);
     cx.read(|cx| {
         assert_eq!(view.read(cx).matching_work()[0].status, Done);
-        assert_eq!(view.read(cx).create_label(), "Create another");
+        let sheet = view.read(cx);
+        assert_eq!(
+            sheet.create_label(!sheet.duplicate_work().is_empty()),
+            "Create another"
+        );
     });
+    click("workspace-sheet-switch-mode", cx);
     cx.simulate_keystrokes("enter");
+    assert!(
+        outcomes.borrow().is_empty(),
+        "an unavailable match still prevents duplicate creation"
+    );
 }
 
 #[gpui::test]
@@ -222,6 +242,7 @@ fn emits_each_existing_identity_and_cancel(cx: &mut TestAppContext) {
         },
         work,
     );
+    click("workspace-sheet-switch-mode", cx);
     click("workspace-sheet-show-done", cx);
     for selector in [
         "workspace-sheet-existing-0",
@@ -263,7 +284,7 @@ fn rendered_create_and_repo_controls_emit_outcomes(cx: &mut TestAppContext) {
             std::slice::from_ref(&repo)
         )
     });
-    click("workspace-sheet-remove-0", cx);
+    click("workspace-sheet-recent-0", cx);
     cx.read(|cx| assert!(view.read(cx).sheet.repos.is_empty()));
     click("workspace-sheet-add-repo", cx);
     assert_eq!(
@@ -310,13 +331,17 @@ fn card_keeps_iced_width_padding_and_control_order_in_both_themes(cx: &mut TestA
         // Iced's 520px content with 24px padding, border drawn inside.
         assert_eq!(name.size.width, px(520.));
         assert_eq!(name.left() - card.left(), px(24.));
-        assert!(name.top() < add.top() && add.top() < recent.top() && recent.top() < cancel.top());
+        assert!(
+            name.bottom() < recent.top()
+                && recent.right() < add.left()
+                && add.bottom() < cancel.top()
+        );
         assert!(cancel.right() < create.left());
     }
     view.update_in(cx, |view, window, cx| {
         view.add_repo("/fixture/repo".into(), window, cx)
     });
-    draw(cx);
+    click("workspace-sheet-change-decisions", cx);
     let decisions = cx.debug_bounds("workspace-sheet-decisions").unwrap();
     let create = cx.debug_bounds("workspace-sheet-create").unwrap();
     assert!(decisions.bottom() < create.top());
@@ -386,10 +411,7 @@ fn repo_shortcuts_add_remove_and_decisions_use_core_rules(cx: &mut TestAppContex
         view.add_repo(recent[0].clone(), window, cx);
         view.add_repo(recent[1].clone(), window, cx);
         assert_eq!(view.sheet.repos, recent[..2]);
-        assert_eq!(
-            view.sheet.recent_shortcuts(),
-            recent[2..7].iter().collect::<Vec<_>>()
-        );
+        assert_eq!(view.sheet.recent_shortcuts(), &recent[..5]);
         let choices = decisions_choices(&view.sheet, view.home.as_deref());
         assert_eq!(
             choices
@@ -509,6 +531,7 @@ fn full_list_scrolls_and_done_requires_toggle_even_when_searching(cx: &mut TestA
         },
     ];
     let (view, cx, outcomes) = fixture(cx, NewWorkSheet::default(), existing_work(&open, &closed));
+    click("workspace-sheet-switch-mode", cx);
     cx.read(|cx| {
         let rows = view.read(cx).matching_work();
         assert_eq!(rows.len(), 9);
@@ -527,8 +550,8 @@ fn full_list_scrolls_and_done_requires_toggle_even_when_searching(cx: &mut TestA
     });
     let list = cx.debug_bounds("workspace-sheet-list").unwrap();
     assert!(list.size.height <= px(240.));
-    let create = cx.debug_bounds("workspace-sheet-create").unwrap();
-    assert!(list.bottom() < create.top());
+    let switch = cx.debug_bounds("workspace-sheet-switch-mode").unwrap();
+    assert!(list.bottom() < switch.top());
     cx.simulate_event(gpui::ScrollEvent {
         position: list.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-400.))),
@@ -564,6 +587,7 @@ fn full_list_scrolls_and_done_requires_toggle_even_when_searching(cx: &mut TestA
     );
     name(&view, " Brand new work ", cx);
     cx.read(|cx| assert!(view.read(cx).matching_work().is_empty()));
+    click("workspace-sheet-switch-mode", cx);
     click("workspace-sheet-create", cx);
     assert_eq!(
         outcomes.borrow().last(),
@@ -632,6 +656,7 @@ fn sheet_resume_restores_saved_tabs_through_the_live_parked_action(cx: &mut Test
     });
     draw(cx);
     click("pstrip-new-work", cx);
+    click("workspace-sheet-switch-mode", cx);
     let sheet = cx.read(|cx| shell.read(cx).new_work_sheet.clone().unwrap());
     cx.read(|cx| {
         let rows = sheet.read(cx).matching_work();
@@ -677,4 +702,351 @@ fn sheet_resume_restores_saved_tabs_through_the_live_parked_action(cx: &mut Test
         );
     });
     live.drain().wait().unwrap();
+}
+
+#[gpui::test]
+fn switching_modes_preserves_draft_and_refocuses_input(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let recent = PathBuf::from("/fixture/recent");
+    let other = PathBuf::from("/fixture/other");
+    let (view, cx, outcomes) = fixture(
+        cx,
+        NewWorkSheet {
+            recent: vec![recent.clone()],
+            ..Default::default()
+        },
+        vec![],
+    );
+    cx.simulate_input("Release notes");
+    click("workspace-sheet-recent-0", cx);
+    click("workspace-sheet-add-repo", cx);
+    view.update_in(cx, |view, window, cx| {
+        view.folder_picker_finished(Some(other.clone()), window, cx);
+        view.decisions.update(cx, |_, cx| {
+            cx.emit(SelectEvent::<Vec<DecisionsChoice>>::Confirm(Some(Some(
+                other.clone(),
+            ))));
+        });
+    });
+    assert!(cx.debug_bounds("workspace-sheet-recent-1").is_some());
+    for mode in [Mode::Open, Mode::New] {
+        click("workspace-sheet-switch-mode", cx);
+        cx.update(|window, cx| {
+            let sheet = view.read(cx);
+            assert_eq!(sheet.mode, mode);
+            assert!(sheet.focus_handle(cx).is_focused(window));
+            assert_eq!(sheet.name.read(cx).value(), "Release notes");
+            assert_eq!(sheet.draft().repos, [recent.clone(), other.clone()]);
+            assert_eq!(sheet.draft().decisions_repo, Some(other.clone()));
+        });
+        assert_eq!(
+            cx.debug_bounds("workspace-sheet-recent-1").is_some(),
+            mode == Mode::New
+        );
+    }
+    click("workspace-sheet-recent-1", cx);
+    cx.read(|cx| {
+        let sheet = view.read(cx);
+        assert_eq!(sheet.draft().repos, [recent]);
+        assert_eq!(sheet.draft().decisions_repo, None);
+    });
+    assert_eq!(
+        outcomes.borrow().len(),
+        1,
+        "only the folder picker was requested"
+    );
+}
+
+#[gpui::test]
+fn enter_in_open_does_nothing_and_create_another_is_explicit(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let key = Key {
+        name: "Release notes".into(),
+        dir: "/fixture/folder".into(),
+    };
+    let reopen = ExistingWorkAction::Reopen(key);
+    let (view, cx, outcomes) = fixture(
+        cx,
+        NewWorkSheet {
+            name: " release   NOTES ".into(),
+            ..Default::default()
+        },
+        vec![ExistingWork {
+            machine: "agent:fixture".into(),
+            name: "Release notes".into(),
+            status: ExistingWorkStatus::Done,
+            action: Some(reopen.clone()),
+        }],
+    );
+    view.update(cx, |view, cx| {
+        view.set_remote_groups(
+            vec![RemoteGroup {
+                id: "other".into(),
+                name: "Other machine".into(),
+                status: "connected".into(),
+                rows: vec![RemoteRow {
+                    name: "Release notes".into(),
+                    status: "on Other machine".into(),
+                    action: RemoteRowAction::OpenHost("fixture-key".into()),
+                }],
+                browse: true,
+            }],
+            cx,
+        )
+    });
+    click("workspace-sheet-switch-mode", cx);
+    cx.simulate_keystrokes("enter");
+    assert!(outcomes.borrow().is_empty());
+    assert!(cx.debug_bounds("workspace-sheet-create").is_none());
+    click("workspace-sheet-switch-mode", cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        *outcomes.borrow(),
+        [WorkspaceSheetOutcome::OpenExisting { id: reopen }]
+    );
+    click("workspace-sheet-duplicate-1", cx);
+    assert_eq!(
+        outcomes.borrow().last(),
+        Some(&WorkspaceSheetOutcome::OpenHost {
+            remote_id: "other".into(),
+            name: "fixture-key".into(),
+        })
+    );
+    cx.read(|cx| {
+        let sheet = view.read(cx);
+        assert_eq!(
+            sheet.create_label(!sheet.duplicate_work().is_empty()),
+            "Create another"
+        );
+    });
+    click("workspace-sheet-create", cx);
+    assert_eq!(
+        outcomes.borrow().last(),
+        Some(&WorkspaceSheetOutcome::Create {
+            name: "release NOTES".into(),
+            start: WorkStart::default(),
+        })
+    );
+    assert_eq!(outcomes.borrow().len(), 3);
+}
+
+#[gpui::test]
+fn folder_preview_matches_creation_including_numbered_names(cx: &mut TestAppContext) {
+    use gitterm_core::workspace_config::create_work_folder;
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let home = tempfile::tempdir().unwrap();
+    let base = home.path().join("Work");
+    create_work_folder(&base, "Release notes").unwrap();
+    std::fs::write(base.join("release-notes-2"), "").unwrap();
+    let (view, cx, outcomes) = fixture(cx, NewWorkSheet::default(), vec![]);
+    view.update(cx, |view, cx| {
+        view.home = Some(home.path().to_owned());
+        view.load_work_folders(cx);
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("workspace-sheet-folder").is_none());
+    for (draft, expected) in [
+        ("  Project   planning  ", "project-planning"),
+        ("  Release   notes  ", "release-notes-3"),
+    ] {
+        name(&view, draft, cx);
+        draw(cx);
+        assert!(cx.debug_bounds("workspace-sheet-folder").is_some());
+        let preview = cx.read(|cx| view.read(cx).folder_preview().unwrap());
+        assert_eq!(preview, base.join(expected));
+        cx.simulate_keystrokes("enter");
+        let outcomes = outcomes.borrow();
+        let Some(WorkspaceSheetOutcome::Create { name, .. }) = outcomes.last() else {
+            panic!("expected a create outcome");
+        };
+        assert_eq!(preview, create_work_folder(&base, name).unwrap());
+    }
+}
+
+#[gpui::test]
+fn both_modes_fit_at_font_extremes_and_in_a_small_window(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (view, cx, _) = fixture(
+        cx,
+        NewWorkSheet {
+            name: "Release".into(),
+            recent: vec!["/fixture/client".into(), "/fixture/server".into()],
+            repos: vec!["/fixture/client".into()],
+            ..Default::default()
+        },
+        vec![ExistingWork {
+            machine: gitterm_core::workspace::LOCAL_GROUP.into(),
+            name: "Release".into(),
+            status: ExistingWorkStatus::Open,
+            action: Some(ExistingWorkAction::Switch(1)),
+        }],
+    );
+    view.update(cx, |view, cx| {
+        view.work_folders = Some(WorkFolders {
+            base: "/fixture/home/Work".into(),
+            occupied: HashSet::new(),
+        });
+        view.decisions_expanded = true;
+        view.set_remote_groups(
+            vec![RemoteGroup {
+                id: "remote".into(),
+                name: "Remote".into(),
+                status: "connected".into(),
+                rows: vec![RemoteRow {
+                    name: "Release".into(),
+                    status: "on Remote".into(),
+                    action: RemoteRowAction::OpenHost("release".into()),
+                }],
+                browse: true,
+            }],
+            cx,
+        );
+    });
+    for (width, height) in [(800., 700.), (480., 560.)] {
+        cx.simulate_resize(gpui::size(px(width), px(height)));
+        for font in [11., 22.] {
+            cx.update(|_, cx| {
+                let mut fonts = crate::theme::font_sizes(cx);
+                fonts.ui = font;
+                crate::theme::set_font_sizes(fonts, cx);
+            });
+            view.update(cx, |_, cx| cx.notify());
+            for (viewport, scroll_controls, extra_fixed) in [
+                (
+                    "workspace-sheet-new-form",
+                    &[
+                        "workspace-sheet-folder",
+                        "workspace-sheet-duplicate-0",
+                        "workspace-sheet-duplicate-1",
+                        "workspace-sheet-recent-0",
+                        "workspace-sheet-recent-1",
+                        "workspace-sheet-add-repo",
+                        "workspace-sheet-change-decisions",
+                        "workspace-sheet-decisions",
+                    ][..],
+                    &["workspace-sheet-create"][..],
+                ),
+                (
+                    "workspace-sheet-list",
+                    &[
+                        "workspace-sheet-show-done",
+                        "workspace-sheet-existing-0",
+                        "workspace-sheet-remote-0-row-0",
+                        "workspace-sheet-browse-0",
+                    ][..],
+                    &[][..],
+                ),
+            ] {
+                draw(cx);
+                let card = cx.debug_bounds("workspace-sheet-card").unwrap();
+                let window = gpui::Bounds::new(
+                    gpui::point(px(0.), px(0.)),
+                    gpui::size(px(width), px(height)),
+                );
+                assert_eq!(card.intersect(&window), card, "card at {font}px");
+                let viewport = cx.debug_bounds(viewport).unwrap();
+                assert_eq!(viewport.intersect(&card), viewport, "viewport at {font}px");
+                let mut fully_visible = HashSet::new();
+                for delta in [500., -500.] {
+                    cx.simulate_event(gpui::ScrollEvent {
+                        position: viewport.center(),
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+                        ..Default::default()
+                    });
+                    draw(cx);
+                    let fixed = [
+                        "workspace-sheet-title",
+                        "workspace-sheet-name",
+                        "workspace-sheet-cancel",
+                        "workspace-sheet-switch-mode",
+                    ];
+                    let mut bounds = Vec::new();
+                    for selector in fixed.into_iter().chain(extra_fixed.iter().copied()) {
+                        let rect = cx.debug_bounds(selector).expect(selector);
+                        assert_eq!(rect.intersect(&card), rect, "{selector} at {font}px");
+                        assert!(
+                            !rect.intersects(&viewport),
+                            "{selector} overlaps the scroll area"
+                        );
+                        bounds.push((selector, rect));
+                    }
+                    // Debug bounds include the portions behind the scroll mask.
+                    for &selector in scroll_controls {
+                        let rect = cx.debug_bounds(selector).expect(selector);
+                        assert!(
+                            rect.left() >= viewport.left() && rect.right() <= viewport.right(),
+                            "{selector} {rect:?} escapes {viewport:?} horizontally at {font}px"
+                        );
+                        let visible = rect.intersect(&viewport);
+                        if visible == rect {
+                            fully_visible.insert(selector);
+                        }
+                        if rect.intersects(&viewport) {
+                            bounds.push((selector, visible));
+                        }
+                    }
+                    for (i, (selector, rect)) in bounds.iter().enumerate() {
+                        for (other, other_rect) in &bounds[..i] {
+                            assert!(
+                                !rect.intersects(other_rect),
+                                "{selector} {rect:?} overlaps {other} {other_rect:?} at {font}px"
+                            );
+                        }
+                    }
+                }
+                for selector in scroll_controls {
+                    assert!(
+                        fully_visible.contains(selector),
+                        "{selector} cannot fit in {viewport:?} at {font}px"
+                    );
+                }
+                click("workspace-sheet-switch-mode", cx);
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn short_new_sheet_scrolls_repos_without_moving_actions(cx: &mut TestAppContext) {
+    let _test_app = crate::test_app::Cleanup::new(cx);
+    let (view, cx, outcomes) = fixture(
+        cx,
+        NewWorkSheet {
+            name: "Release".into(),
+            recent: (0..5)
+                .map(|i| format!("/fixture/long-repository-{i}").into())
+                .collect(),
+            ..Default::default()
+        },
+        vec![],
+    );
+    cx.simulate_resize(gpui::size(px(414.), px(340.)));
+    cx.update(|_, cx| {
+        let mut fonts = crate::theme::font_sizes(cx);
+        fonts.ui = 22.;
+        crate::theme::set_font_sizes(fonts, cx);
+    });
+    view.update(cx, |_, cx| cx.notify());
+    draw(cx);
+    let form = cx.debug_bounds("workspace-sheet-new-form").unwrap();
+    let create = cx.debug_bounds("workspace-sheet-create").unwrap();
+    let picker = cx.debug_bounds("workspace-sheet-add-repo").unwrap();
+    assert!(form.bottom() < create.top());
+    assert!(picker.bottom() > form.bottom());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: form.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-500.))),
+        ..Default::default()
+    });
+    draw(cx);
+    let picker = cx.debug_bounds("workspace-sheet-add-repo").unwrap();
+    assert!(form.contains(&picker.origin) && picker.bottom() <= form.bottom());
+    assert_eq!(cx.debug_bounds("workspace-sheet-create"), Some(create));
+    click("workspace-sheet-add-repo", cx);
+    assert_eq!(
+        *outcomes.borrow(),
+        [WorkspaceSheetOutcome::PickFolder {
+            purpose: FolderPickerPurpose::NewWork,
+        }]
+    );
 }

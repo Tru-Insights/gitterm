@@ -1393,6 +1393,14 @@ impl Chat {
             .any(|(id, _)| id == request_id)
     }
 
+    pub fn waiting_ask(&self) -> Option<crate::chat_summary::WaitingAsk> {
+        let json = self.lock().standing.requests.first()?.1.json.clone();
+        let HarnessEvent::RuntimeRequest { kind, .. } = serde_json::from_str(&json).ok()? else {
+            return None;
+        };
+        Some(crate::chat_summary::waiting_ask(&kind))
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, ChatState> {
         self.state.lock().expect("claude chat state poisoned")
     }

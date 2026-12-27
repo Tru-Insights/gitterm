@@ -23,6 +23,46 @@ fn task_id(delegation: &Delegation) -> Option<&str> {
 }
 
 impl TaskInputs {
+    #[cfg(feature = "agent-host")]
+    pub fn repo_join_changed(
+        &self,
+        store: &TaskStore,
+        tasks: &[usize],
+        delegations: &[usize],
+    ) -> bool {
+        fn task_key(task: &TaskRecord) -> (&str, &std::path::Path, Option<&std::path::Path>) {
+            (
+                &task.task_id,
+                &task.repository.common_dir,
+                task.worktree.path.as_deref(),
+            )
+        }
+        fn delegation_key(
+            delegation: &Delegation,
+        ) -> (
+            Option<&str>,
+            Option<&std::path::Path>,
+            &[std::path::PathBuf],
+            Option<&str>,
+        ) {
+            (
+                delegation.parent.chat_session_id.as_deref(),
+                delegation.options.checkout.as_deref(),
+                &delegation.options.add_dirs,
+                task_id(delegation),
+            )
+        }
+        // The commit observer already has the changed slots. Compare just
+        // their join inputs so progress, lifecycle and handoff writes stay cheap.
+        tasks
+            .iter()
+            .any(|&i| self.store.tasks().get(i).map(task_key) != store.tasks().get(i).map(task_key))
+            || delegations.iter().any(|&i| {
+                self.store.delegations().get(i).map(delegation_key)
+                    != store.delegations().get(i).map(delegation_key)
+            })
+    }
+
     pub fn new(store: &TaskStore) -> Self {
         let mut this = Self {
             store: store.shared_committed_view(),

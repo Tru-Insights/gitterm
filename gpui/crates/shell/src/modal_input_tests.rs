@@ -345,6 +345,7 @@ fn paste_is_dropped_behind_iceds_capture_layers(cx: &mut TestAppContext) {
 /// Browser evidence captures raw keys even if a retained terminal regains focus.
 #[gpui::test]
 fn browser_evidence_captures_typed_keys_and_escape_before_the_terminal(cx: &mut TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let (_root, shell, cx) = h6_tests::sample(cx);
     dispatch(TabSelect { index: 1 }, cx);
     let view = terminal(&shell, cx);

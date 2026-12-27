@@ -75,7 +75,7 @@ pub(crate) fn delivery_chats(cx: &App) -> Vec<DeliveryChat> {
                 session_uid: target.session_uid,
                 chat_session_id: pane.chat_session_id(),
                 remote: pane.is_remote(),
-                streaming: pane.is_working(),
+                streaming: pane.is_working(cx),
             }
         })
         .collect()

@@ -607,6 +607,10 @@ async fn forward_request(
         .as_ref()
         .clone()
         .cancelled_owned();
+    let mut attention_source = method
+        .as_ref()
+        .filter(|method| method.is_attention_watch())
+        .map(|_| remote.transport.link.native_attention.subscribe());
     let mut ended: Pin<Box<dyn std::future::Future<Output = Status> + Send>> =
         Box::pin(async move {
             tokio::select! {
@@ -630,6 +634,19 @@ async fn forward_request(
     } else {
         None
     };
+    if let Some(source) = attention_source.as_mut() {
+        if *source.borrow_and_update() != fallback.is_none() {
+            return Err(Status::unavailable("Remote Attention source changed"));
+        }
+    }
+    if let Some(mut source) = attention_source {
+        ended = Box::pin(async move {
+            tokio::select! {
+                status = ended => status,
+                _ = source.changed() => Status::unavailable("Remote Attention source changed"),
+            }
+        });
+    }
     let mut headers = http::HeaderMap::new();
     for (name, value) in &parts.headers {
         if metadata::FORWARD.contains(&name.as_str()) {
@@ -842,6 +859,74 @@ mod tests {
             drop(remote);
             assert!(!relay.has_transport("fixture"));
         }
+    }
+
+    #[test]
+    fn https_relay_uses_system_roots() {
+        const CHILD: &str = "GITTERM_TEST_RELAY_SYSTEM_ROOTS";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let ca = dir.path().join("ca.pem");
+            std::fs::write(
+                &ca,
+                include_bytes!("../../../tests/fixtures/stage7-relay-tls/ca.pem"),
+            )
+            .unwrap();
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test = format!("{module}::https_relay_uses_system_roots");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1")
+                .env("SSL_CERT_FILE", ca)
+                .env_remove("SSL_CERT_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}
+{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+            return;
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let identity = Identity::from_pem(
+                    include_bytes!("../../../tests/fixtures/stage7-relay-tls/server.pem"),
+                    include_bytes!("../../../tests/fixtures/stage7-relay-tls/server-key.pem"),
+                );
+                let _server = serve_tls_fixture(listener, identity);
+                let relay = Relay::default();
+                let target = Target {
+                    endpoint: format!("https://{address}"),
+                    credential: Default::default(),
+                    revision: 1,
+                    credential_failed: false,
+                    changed: Arc::default(),
+                };
+                let bearer = format!("Bearer {REMOTE_TOKEN}");
+                let remote = Remote {
+                    transport: relay.link("fixture", &target, false).await.unwrap(),
+                    bearer: bearer.parse().unwrap(),
+                    header: bearer.parse().unwrap(),
+                    token: REMOTE_TOKEN.into(),
+                };
+                assert!(remote
+                    .transport
+                    .link
+                    .hello(&remote)
+                    .await
+                    .unwrap()
+                    .has("worker_summaries"));
+            });
     }
 
     #[tokio::test]

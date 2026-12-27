@@ -55,7 +55,7 @@ pub struct TodoItem {
 }
 
 /// A prompt waiting on the human, as it asks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WaitingAsk {
     /// A tool call waits for approval: the tool, and the command, file or
     /// what else it would act on.
@@ -230,7 +230,7 @@ fn permission_detail(input: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn waiting_ask(kind: &RuntimeRequestKind) -> WaitingAsk {
+pub(crate) fn waiting_ask(kind: &RuntimeRequestKind) -> WaitingAsk {
     match kind {
         RuntimeRequestKind::Permission {
             tool_name, input, ..

@@ -316,6 +316,7 @@ pub(crate) struct IcedCatalog {
     workspaces: std::sync::Arc<[WorkspaceConfig]>,
     closed: std::sync::Arc<[WorkspaceConfig]>,
     open_ids: Vec<WorkspaceId>,
+    remote_open: HashMap<String, OpenMirrors>,
     closed_ids: Vec<WorkspaceId>,
     rows: HashMap<WorkspaceId, CatalogRow>,
     unresolved: HashSet<WorkspaceId>,
@@ -324,6 +325,13 @@ pub(crate) struct IcedCatalog {
     order: Vec<WorkspaceId>,
     pub active: Option<WorkspaceId>,
     pub repos_on_bar: bool,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct OpenMirrors {
+    pub(crate) workspaces: Vec<WorkspaceId>,
+    pub(crate) by_uid: HashMap<String, Option<WorkspaceId>>,
+    pub(crate) tabs: HashMap<String, Vec<WorkspaceId>>,
 }
 
 #[derive(Clone)]
@@ -786,10 +794,35 @@ impl IcedCatalog {
         let mut ids = previous.map(|old| old.ids.clone()).unwrap_or_default();
         let mut rows = HashMap::new();
         let mut ordered = Vec::new();
+        let mut remote_open = HashMap::<String, OpenMirrors>::new();
         for (index, saved) in workspaces.iter().chain(&closed).enumerate() {
             let id = matches.remove(&index).unwrap_or_else(|| ids.allocate());
             let old = previous.and_then(|old| Some((old.get(id)?, old.rows.get(&id)?)));
             let open = index < open_count;
+            if open
+                && !ambiguous.contains(&index)
+                && crate::remote_workspaces::detaches(saved)
+                && let Some(gitterm_core::remote::config::WorkspaceLocationConfig::RemoteAgent {
+                    remote_id,
+                    workspace_id,
+                    ..
+                }) = &saved.location
+            {
+                let host = remote_open.entry(remote_id.clone()).or_default();
+                host.workspaces.push(id);
+                insert_unique(&mut host.by_uid, workspace_id.clone(), id);
+                if !saved
+                    .extra
+                    .contains_key(crate::local_agent::HOST_WORKSPACE_UID)
+                    && !workspace_id.starts_with("legacy:")
+                    && let Some(name) = crate::remote_workspaces::name(saved)
+                {
+                    insert_unique(&mut host.by_uid, format!("legacy:{name}"), id);
+                }
+                for uid in saved.tabs.iter().filter_map(|tab| tab.session_uid.as_ref()) {
+                    host.tabs.entry(uid.clone()).or_default().push(id);
+                }
+            }
             let tabs = reconcile_tabs(old, saved);
             let tab_indices = tabs
                 .iter()
@@ -839,6 +872,7 @@ impl IcedCatalog {
             workspaces: workspaces.into(),
             closed: closed.into(),
             open_ids: ordered,
+            remote_open,
             closed_ids,
             rows,
             unresolved,
@@ -958,6 +992,15 @@ impl IcedCatalog {
             &self.closed[row.index]
         })
     }
+    pub(crate) fn open_row_index(&self, id: WorkspaceId) -> Option<usize> {
+        let row = self.rows.get(&id)?;
+        row.open.then_some(row.index)
+    }
+
+    pub(crate) fn open_mirrors(&self, host: &str) -> Option<&OpenMirrors> {
+        self.remote_open.get(host)
+    }
+
     pub(crate) fn is_open(&self, id: WorkspaceId) -> bool {
         self.rows.get(&id).is_some_and(|row| row.open)
     }
@@ -966,6 +1009,22 @@ impl IcedCatalog {
     }
     pub(crate) fn open(&self) -> impl Iterator<Item = (WorkspaceId, &WorkspaceConfig)> {
         self.open_ids.iter().copied().zip(self.workspaces.iter())
+    }
+    pub(crate) fn claim_published_creation(
+        &mut self,
+        saved: &WorkspaceConfig,
+    ) -> Option<WorkspaceId> {
+        let key = RowKey::from(saved);
+        let id = {
+            let mut matching = self.open().filter(|(_, row)| RowKey::from(*row) == key);
+            let (id, _) = matching.next()?;
+            if matching.next().is_some() || self.is_ambiguous(id) {
+                return None;
+            }
+            id
+        };
+        self.claims.insert(id);
+        Some(id)
     }
     pub(crate) fn closed_rows(&self) -> impl Iterator<Item = (WorkspaceId, &WorkspaceConfig)> {
         self.closed_ids.iter().copied().zip(self.closed.iter())
@@ -1358,6 +1417,7 @@ impl ChatFactsSource {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub fn attach(
         &self,
         entries: &mut [gitterm_core::chats::ChatIndexEntry],
@@ -2166,8 +2226,10 @@ impl LiveWorkspaceSaved {
         file: &gitterm_core::workspace_config::WorkspacesFile,
         index: usize,
     ) -> Self {
+        let mut workspace = file.workspaces[index].clone();
+        workspace.repair_local_tab_directories();
         Self {
-            workspace: file.workspaces[index].clone(),
+            workspace,
             transition: None,
             order: None,
             repos: file.repos.clone(),
@@ -2176,6 +2238,10 @@ impl LiveWorkspaceSaved {
                 .iter()
                 .filter(|w| !w.active)
                 .cloned()
+                .map(|mut row| {
+                    row.repair_local_tab_directories();
+                    row
+                })
                 .collect(),
         }
     }
@@ -2242,6 +2308,7 @@ pub(crate) fn save_live_workspace_for(
                     .collect::<Result<Vec<_>, _>>()?,
                 decisions_repo: start.decisions_repo.as_deref().map(path).transpose()?,
                 initial_tab: Some(initial_tab),
+                claims_new_chats: true,
             })
             .wait_ordered()?;
         let index = saved
@@ -3400,17 +3467,6 @@ mod live_workspace_tests {
     }
 }
 
-/// Called off the UI thread before newly discovered repo controls are published.
-pub(crate) fn persist_auto_repo_joins(
-    desktop: &gitterm_core::desktop_store::DesktopStore,
-    target: gitterm_core::workspace_config::WorkspaceTarget,
-    dirs: Vec<PathBuf>,
-) -> Result<WorkspaceAcknowledgement, String> {
-    desktop
-        .try_edit_workspaces(move |file| file.join_discovered_repos(&target, dirs))
-        .wait_ordered()
-}
-
 #[cfg(test)]
 mod review_regressions {
     use super::*;
@@ -3652,12 +3708,16 @@ mod review_regressions {
         .unwrap();
         let desktop = DesktopStore::open(root.path()).unwrap();
         let target = WorkspaceTarget::of(&file.workspaces[0]);
-        let (_, joined) = persist_auto_repo_joins(
-            &desktop,
-            target.clone(),
-            vec!["/fixture/joined".into(), "/fixture/removed".into()],
-        )
-        .unwrap();
+        let join_target = target.clone();
+        let (_, joined) = desktop
+            .try_edit_workspaces(move |file| {
+                file.join_discovered_repos(
+                    &join_target,
+                    vec!["/fixture/joined".into(), "/fixture/removed".into()],
+                )
+            })
+            .wait_ordered()
+            .unwrap();
         assert!(
             joined.workspaces[0].repos_added.is_empty(),
             "automatic joins are not manual pins"
@@ -3862,149 +3922,8 @@ mod folder_parity_tests {
     }
 }
 
-pub(crate) fn chat_index_loaded(index: &[gitterm_core::chats::ChatIndexEntry], cx: &mut gpui::App) {
-    let Some(desktop) = cx.try_global::<LiveWorkspaces>().cloned() else {
-        return;
-    };
-    let owner = cx
-        .try_global::<crate::work_sidebar::IcedWorkSource>()
-        .map(|source| source.owner.clone());
-    let tasks = crate::data::TaskSource::resolve(desktop.0.root(), cx);
-    if matches!(tasks, crate::data::TaskSource::Mirror(None)) {
-        return;
-    }
-    let claims = owner
-        .as_ref()
-        .and_then(|owner| owner.upgrade())
-        .and_then(|owner| {
-            let catalog = owner.read(cx).iced_catalog()?;
-            Some(
-                catalog
-                    .claims
-                    .iter()
-                    .filter_map(|id| catalog.get(*id))
-                    .map(SavedWorkspaceTarget::of)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .unwrap_or_default();
-    let index = index.to_vec();
-    cx.spawn(async move |cx| {
-        let read = cx
-            .background_executor()
-            .spawn(async move { sync_index_repos(&desktop.0, &tasks, &index, &claims) })
-            .await;
-        match read {
-            Ok(Some((root, file))) => {
-                if let Some(owner) = owner {
-                    _ = owner.update(cx, |owner, cx| owner.apply_desktop_ack(&root, file, cx));
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("[workspace] sync repos from chat index: {error}");
-            }
-        }
-    })
-    .detach();
-}
-
-pub(crate) fn sync_index_repos(
-    desktop: &gitterm_core::desktop_store::DesktopStore,
-    tasks: &crate::data::TaskSource,
-    index: &[gitterm_core::chats::ChatIndexEntry],
-    claims: &[SavedWorkspaceTarget],
-) -> Result<Option<(PathBuf, WorkspaceAcknowledgement)>, String> {
-    use gitterm_core::{desktop_store::LoadState, work::summary, workspace_repos as repos};
-    let root = desktop.root().to_path_buf();
-    let snapshot = desktop.snapshot().wait()?;
-    let LoadState::Valid(file) = snapshot.workspaces.loaded else {
-        return Err("Workspaces unavailable for repo discovery".into());
-    };
-    let tasks = tasks.load().map_err(|error| error.to_string())?;
-    let task_worktrees = tasks
-        .tasks()
-        .iter()
-        .filter_map(|task| task.worktree.path.clone())
-        .collect::<Vec<_>>();
-    let mut joins = Vec::new();
-    for workspace in file.workspaces.iter().filter(|workspace| {
-        workspace.active
-            && !workspace.is_legacy_remote()
-            && workspace_remote_id(workspace).is_none()
-            && gitterm_core::work::catalog::is_work(
-                &workspace.chats,
-                claims.iter().any(|target| target.matches(workspace)),
-            )
-    }) {
-        let work = if workspace.chats.is_empty() {
-            summary::work_chats(index, Path::new(&workspace.dir))
-        } else {
-            summary::chats_under(index, &workspace.chats)
-        };
-        let workers = work
-            .iter()
-            .filter_map(|entry| entry.facts.as_ref())
-            .flat_map(|facts| &facts.children)
-            .filter(|child| child.kind == gitterm_core::chat_facts::ChildKind::Worker)
-            .filter_map(|child| child.task_id.as_deref())
-            .filter_map(|id| tasks.tasks().iter().find(|task| task.task_id == id))
-            .filter(|task| {
-                task.repository
-                    .common_dir
-                    .file_name()
-                    .is_some_and(|name| name == ".git")
-            })
-            .filter_map(|task| task.repository.common_dir.parent().map(Path::to_path_buf))
-            .collect::<Vec<_>>();
-        let delegated = repos::delegation_targets(&work, tasks.delegations(), tasks.tasks());
-        let dirs =
-            repos::auto_repo_candidates_from_facts(&work, &workers, &task_worktrees, &delegated)
-                .into_iter()
-                .filter(|dir| dir.is_dir())
-                .collect::<Vec<_>>();
-        let canonical = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        let listed = workspace
-            .repos
-            .iter()
-            .map(|dir| canonical(Path::new(dir)))
-            .collect::<Vec<_>>();
-        let removed = workspace
-            .repos_removed
-            .iter()
-            .map(|dir| canonical(Path::new(dir)))
-            .collect::<Vec<_>>();
-        let (_, joined) = repos::derive_repo_list(
-            &canonical(Path::new(&workspace.dir)),
-            &listed,
-            &dirs,
-            &[],
-            &removed,
-        );
-        if !joined.is_empty() {
-            joins.push((
-                gitterm_core::workspace_config::WorkspaceTarget::of(workspace),
-                joined,
-            ));
-        }
-    }
-    if joins.is_empty() {
-        return Ok(None);
-    }
-    let file = desktop
-        .try_edit_workspaces(move |file| {
-            for (target, dirs) in joins {
-                file.join_discovered_repos(&target, dirs)?;
-            }
-            Ok(())
-        })
-        .wait_ordered()?;
-    Ok(Some((root, file)))
-}
-
 #[cfg(test)]
 mod w6b_tests {
-    use super::*;
     #[test]
     fn w6b_bg121_index_load_joins_repos_without_opening_work() {
         use gitterm_core::{
@@ -4067,9 +3986,21 @@ mod w6b_tests {
                 ..Default::default()
             }),
         }];
-        let tasks = crate::data::TaskSource::iced(desktop.root());
-        let (_, (_, saved)) = sync_index_repos(&desktop, &tasks, &index, &[])
-            .unwrap()
+        let tasks = gitterm_core::tasks::TaskStore::empty_read_only();
+        let (_, saved) = desktop
+            .try_edit_workspaces(move |file| {
+                let rows = file
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| (i, row, false));
+                let joins = gitterm_core::workspace_repos::sync_index_repos(rows, &tasks, &index);
+                for (i, dirs) in joins {
+                    file.join_discovered_repos_at(i, dirs)?;
+                }
+                Ok(())
+            })
+            .wait_ordered()
             .unwrap();
         assert!(
             saved.workspaces[0]

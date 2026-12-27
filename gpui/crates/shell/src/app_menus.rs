@@ -26,6 +26,7 @@ actions!(
     [
         About,
         UseV6State,
+        OpenNotificationSettings,
         Hide,
         HideOthers,
         ShowAll,
@@ -216,6 +217,7 @@ fn menus_with_machines(machines: &MachinesMenu) -> Vec<Menu> {
         Menu::new("GitTerm V6").items([
             MenuItem::action("About GitTerm V6", About),
             MenuItem::action("Use V6 state…", UseV6State),
+            MenuItem::action("Notifications…", OpenNotificationSettings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
@@ -681,6 +683,7 @@ shortcuts![
 /// which a modal consumes except for its own keys.
 pub const NATIVE_MENU_ACTIONS: &[&str] = &[
     "About",
+    "OpenNotificationSettings",
     "UseV6State",
     "Hide",
     "HideOthers",
@@ -1003,15 +1006,18 @@ mod tests {
             matches!(&menus[0].items[1], MenuItem::Action { name, action, .. }
             if name.as_ref() == "Use V6 state…" && action.as_any().is::<UseV6State>())
         );
+        assert!(
+            matches!(&menus[0].items[2], MenuItem::Action { name, action, disabled, .. }
+            if name.as_ref() == "Notifications…" && action.as_any().is::<OpenNotificationSettings>() && !disabled)
+        );
         for (menu, expected) in [&menus[0], &menus[1], &menus[3]]
             .into_iter()
             .zip(ICED_MENUS)
         {
-            // The GPUI activation entry is additional; retain exact parity for
-            // every inherited Iced item and its order/separator/enabled state.
+            // Retain the inherited Iced order, separators and enabled states.
             let inherited: Vec<_> = actual_menu(menu)
                 .into_iter()
-                .filter(|name| name != "UseV6state…")
+                .filter(|name| !matches!(name.as_str(), "UseV6state…" | "Notifications…"))
                 .collect();
             assert_eq!(inherited, expected);
         }

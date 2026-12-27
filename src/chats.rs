@@ -37,7 +37,7 @@ pub fn claude_session_path(session_id: &str) -> Option<PathBuf> {
     claude_session_path_under(&claude_home_dir().join("projects"), session_id)
 }
 
-fn claude_session_path_under(projects: &Path, session_id: &str) -> Option<PathBuf> {
+pub(crate) fn claude_session_path_under(projects: &Path, session_id: &str) -> Option<PathBuf> {
     let file_name = format!("{session_id}.jsonl");
     std::fs::read_dir(projects)
         .ok()?

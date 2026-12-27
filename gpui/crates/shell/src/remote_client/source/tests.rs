@@ -146,12 +146,6 @@ impl RemoteClient for FakeSource {
     fn list_dir(&self, _: &RemoteAgentConfig, _: String) -> SourceDirListing {
         panic!("picker request used for workspace")
     }
-    fn list_chats(
-        &self,
-        _: &RemoteAgentConfig,
-    ) -> Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-        panic!("unexpected chats")
-    }
     fn list_sessions(&self, _: &RemoteHostConfig) -> RemoteSessionsSnapshot {
         panic!("unexpected SSH")
     }

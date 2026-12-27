@@ -22,7 +22,9 @@ fi
 gpui_tree=$(awk '{print $1, $2}' <<< "$resolved" | sort -u)
 test "$(echo "$gpui_tree" | grep '^gpui-pre v')" = 'gpui-pre v0.3.14'
 test "$(echo "$gpui_tree" | grep '^gpui-kit v')" = 'gpui-kit v0.11.0'
-gpui_features=$(scripts/cargo.sh tree --manifest-path gpui/Cargo.toml --locked --target aarch64-apple-darwin -e features)
+# The in-process Find fixture uses the agent crate as a dev dependency.
+# Process hosting must remain absent from the desktop's build graph.
+gpui_features=$(scripts/cargo.sh tree --manifest-path gpui/Cargo.toml --locked --target aarch64-apple-darwin -e features,no-dev)
 if grep -Fq 'gitterm-core feature "acp-host"' <<< "$gpui_features"; then
     echo "ACP process hosting leaked into gitterm-gpui" >&2
     exit 1

@@ -946,6 +946,27 @@ impl RemoteAgentBackend {
             .map_err(|error| rpc_failed("get_plan_limits", error))
     }
 
+    pub async fn get_usage_report(
+        &self,
+        window: crate::usage::UsageWindow,
+    ) -> Result<crate::usage::UsageReport, RemoteAgentClientError> {
+        let mut request = Request::new(super::protocol::v6::GetUsageReportRequest {
+            window_days: window.days(),
+        });
+        self.authorize(&mut request)?;
+        let channel = self.channel().await?;
+        let response = GitTermAgentClient::new(channel)
+            .max_decoding_message_size(usize::MAX)
+            .get_usage_report(request)
+            .await
+            .map_err(|error| rpc_failed("get_usage_report", error))?
+            .into_inner();
+        tokio::task::spawn_blocking(move || serde_json::from_str(&response.report_json))
+            .await
+            .map_err(|error| RemoteAgentClientError::new(format!("Usage report worker: {error}")))?
+            .map_err(|error| RemoteAgentClientError::new(format!("Read Usage report: {error}")))
+    }
+
     pub async fn list_chat_facts(
         &self,
         chat_ids: Vec<super::protocol::v6::ChatFactId>,
@@ -1059,7 +1080,7 @@ impl RemoteAgentBackend {
             .watch_worker_summaries(request)
             .await
             .map(tonic::Response::into_inner)
-            .map_err(|error| rpc_failed("watch_worker_summaries", error))
+            .map_err(|error| watch_rpc_failed("watch_worker_summaries", error))
     }
 
     pub async fn list_sessions(
@@ -1717,7 +1738,7 @@ impl RemoteAgentBackend {
 
 /// Decode a wire chat entry. Entries with an unknown backend label
 /// (from a newer agent) are skipped rather than failing the whole list.
-fn chat_entry_from_proto(entry: ChatEntry) -> Option<crate::chats::ChatIndexEntry> {
+pub(super) fn chat_entry_from_proto(entry: ChatEntry) -> Option<crate::chats::ChatIndexEntry> {
     let backend = crate::chats::ChatBackend::from_label(&entry.backend)?;
     Some(crate::chats::ChatIndexEntry {
         id: entry.id,
@@ -1865,6 +1886,22 @@ pub fn rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientEr
     error
 }
 
+pub fn watch_rpc_failed(operation: &str, status: tonic::Status) -> RemoteAgentClientError {
+    // Retry notices must not change when a server sends different response headers.
+    let message = (status.code() != tonic::Code::Unimplemented).then(|| {
+        format!(
+            "{operation} failed: {:?}: {}",
+            status.code(),
+            status.message()
+        )
+    });
+    let mut error = rpc_failed(operation, status);
+    if let Some(message) = message {
+        error.message = message;
+    }
+    error
+}
+
 fn workspace_rpc_failed(
     operation: &str,
     status: tonic::Status,
@@ -1963,6 +2000,21 @@ mod ownership_error_tests {
         let error = workspace_rpc_failed("git_status", status, "Mini");
         assert!(error.is_workspace_required());
         assert_eq!(error.to_string(), "This folder needs a workspace on Mini");
+    }
+
+    #[test]
+    fn watch_failure_is_stable_across_response_headers() {
+        let failure = |date: &'static str| {
+            let mut status = tonic::Status::unavailable("Host is restarting");
+            status
+                .metadata_mut()
+                .insert("date", tonic::metadata::MetadataValue::from_static(date));
+            watch_rpc_failed("watch workspace catalog", status)
+        };
+        let error = failure("first");
+        assert_eq!(error, failure("second"));
+        assert!(error.to_string().contains("Host is restarting"));
+        assert!(error.is_transport_unavailable());
     }
 
     #[test]

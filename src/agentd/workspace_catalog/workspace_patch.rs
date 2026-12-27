@@ -157,6 +157,15 @@ pub(super) fn apply(row: &mut Map<String, Value>, operation: &Mutation) -> Resul
                 next.remove("running_park_id");
                 next.remove("park_wake_reason");
             }
+            if fields
+                .keys()
+                .any(|field| matches!(field.as_str(), "repos" | "repos_added" | "repos_removed"))
+            {
+                retain_auto_repos(
+                    &mut next,
+                    row.get(gitterm_core::workspace_config::REPOS_AUTO_ADDED),
+                );
+            }
             *row = next;
             Ok(true)
         }
@@ -282,4 +291,29 @@ pub(super) fn validate_checkout_edits(
         }
     }
     Ok(())
+}
+
+/// Only discovery may mark an addition as automatic. Owner edits can retain
+/// that provenance for repos that remain listed and have no manual pin.
+pub(super) fn retain_auto_repos(row: &mut Map<String, Value>, prior: Option<&Value>) {
+    let field = gitterm_core::workspace_config::REPOS_AUTO_ADDED;
+    let listed = row.get("repos").and_then(Value::as_array);
+    let pinned = row.get("repos_added").and_then(Value::as_array);
+    let removed = row.get("repos_removed").and_then(Value::as_array);
+    let retained: Vec<_> = prior
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|dir| {
+            listed.is_some_and(|repos| repos.contains(dir))
+                && !pinned.is_some_and(|repos| repos.contains(dir))
+                && !removed.is_some_and(|repos| repos.contains(dir))
+        })
+        .cloned()
+        .collect();
+    if retained.is_empty() {
+        row.remove(field);
+    } else {
+        row.insert(field.into(), Value::Array(retained));
+    }
 }

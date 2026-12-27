@@ -36,7 +36,17 @@ pub(super) async fn run(
         .upgrade()
         .and_then(|local| local.workspace_catalog().cloned());
     #[cfg(target_os = "macos")]
-    let _catalog_watch = tokio::spawn(catalog_changes(live.clone(), catalog, stopped.clone()));
+    let changes = catalog
+        .as_ref()
+        .map(|catalog| catalog.work_inputs().catalog.subscribe());
+    #[cfg(target_os = "macos")]
+    let catalog_watch = catalog_changes(live.clone(), changes, stopped.clone());
+    #[cfg(target_os = "macos")]
+    let join = join_index_repos(live.clone(), catalog, stopped.clone());
+    #[cfg(not(target_os = "macos"))]
+    let join = std::future::ready(());
+    #[cfg(not(target_os = "macos"))]
+    let catalog_watch = std::future::ready(());
     tokio::join!(
         watch(
             live.clone(),
@@ -46,7 +56,9 @@ pub(super) async fn run(
             &settings_root,
             stream,
         ),
-        workers(live.clone(), stopped)
+        workers(live.clone(), stopped),
+        catalog_watch,
+        join,
     );
     finish(live).await
 }
@@ -59,65 +71,206 @@ async fn finish(live: Arc<LivePrs>) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 async fn catalog_changes(
     live: Arc<LivePrs>,
-    catalog: Option<super::workspace_catalog::CatalogWriter>,
+    changes: Option<tokio::sync::watch::Receiver<()>>,
     stopped: tokio_util::sync::CancellationToken,
 ) {
-    use tokio::sync::broadcast::error::RecvError;
-
-    let Some(catalog) = catalog else {
+    let Some(mut changes) = changes else {
         return;
     };
-    let mut changes = catalog.subscribe();
-    let mut prior = catalog.snapshot().ok();
     loop {
-        let event = tokio::select! {
-            _ = stopped.cancelled() => break,
-            event = changes.recv() => event,
-        };
-        let next = catalog.snapshot().ok();
-        let affects_work = match event {
-            Err(RecvError::Closed) => break,
-            Err(RecvError::Lagged(_)) => true,
-            Ok(delta) => catalog_change_affects_work(prior.as_deref(), next.as_deref(), &delta),
-        };
-        prior = next;
-        if affects_work {
-            live.catalog_changed();
+        tokio::select! {
+            _ = stopped.cancelled() => return,
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                live.catalog_changed();
+            }
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn catalog_change_affects_work(
-    prior: Option<&super::workspace_catalog::Snapshot>,
-    next: Option<&super::workspace_catalog::Snapshot>,
-    delta: &super::workspace_catalog::Delta,
-) -> bool {
-    let Some((prior, next)) = prior.zip(next) else {
-        return true;
+pub(super) async fn join_index_repos(
+    live: Arc<LivePrs>,
+    catalog: Option<super::workspace_catalog::CatalogWriter>,
+    stopped: tokio_util::sync::CancellationToken,
+) {
+    let Some(catalog) = catalog else { return };
+    let index = live.find_publication().subscribe_repo_inputs();
+    let tasks = live.subscribe_repo_task_inputs();
+    drive_repo_joins(catalog, index, tasks, stopped, move |work| {
+        let tasks = live
+            .tasks_for_repo_join()
+            .map_err(|error| format!("read tasks for repo discovery: {error}"))?;
+        work.discover(&tasks)
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+use super::workspace_catalog::{repo_join, CatalogError, CatalogWriter, Snapshot};
+#[cfg(target_os = "macos")]
+use gitterm_core::{find::publication::RepoInput, tasks::TaskStore};
+#[cfg(target_os = "macos")]
+use tokio::{
+    sync::{oneshot, watch},
+    time::Instant,
+};
+#[cfg(target_os = "macos")]
+use tokio_util::sync::CancellationToken;
+
+#[cfg(target_os = "macos")]
+pub(super) struct RepoWork {
+    snapshot: Arc<Snapshot>,
+    requests: repo_join::Requests,
+    index: RepoInput,
+    all: bool,
+    recover: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl RepoWork {
+    pub(super) fn discover(self, tasks: &TaskStore) -> Result<repo_join::Discovery, String> {
+        repo_join::Discovery::run(
+            &self.snapshot,
+            self.requests,
+            self.all,
+            &self.index.entries,
+            tasks,
+            self.recover,
+        )
+        .map_err(|error| format!("discover workspace repos: {error:?}"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn drive_repo_joins(
+    catalog: CatalogWriter,
+    mut index: watch::Receiver<Option<RepoInput>>,
+    mut tasks: watch::Receiver<u64>,
+    stopped: CancellationToken,
+    discover: impl Fn(RepoWork) -> Result<repo_join::Discovery, String> + Clone + Send + 'static,
+) {
+    const FIRST_RETRY: Duration = Duration::from_secs(5);
+    const MAX_RETRY: Duration = Duration::from_secs(300);
+    let mut requests = catalog.work_inputs().subscribe();
+    let mut processed = None;
+    let mut recovery = false;
+    let mut retry = None;
+    let mut delay = FIRST_RETRY;
+    let mut last_error = None;
+    loop {
+        if stopped.is_cancelled() {
+            return;
+        }
+        let input = index.borrow_and_update().clone();
+        let task_version = *tasks.borrow_and_update();
+        let pending = requests.borrow_and_update().clone();
+        if let Some(input) = input {
+            let key = (input.version, task_version, pending.version);
+            if processed != Some(key) {
+                let all = processed.is_none_or(|(index, tasks, _)| {
+                    (index, tasks) != (input.version, task_version)
+                });
+                let result = match catalog.snapshot() {
+                    Ok(snapshot) => {
+                        let work = RepoWork {
+                            snapshot,
+                            requests: pending,
+                            index: input,
+                            all,
+                            recover: recovery,
+                        };
+                        let Some(found) =
+                            probe_repos(&catalog, &stopped, work, discover.clone()).await
+                        else {
+                            return;
+                        };
+                        match found {
+                            Ok(found) => tokio::select! {
+                                biased;
+                                _ = stopped.cancelled() => return,
+                                applied = catalog.apply_repo_join(found) => {
+                                    recovery = matches!(applied, Err(CatalogError::Uncertain(_))) || (recovery && applied.is_err());
+                                    applied.map_err(|error| format!("apply workspace repo discovery: {error:?}"))
+                                }
+                            },
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(CatalogError::Inactive) => Ok(true),
+                    Err(error) => Err(format!("read workspace catalog: {error:?}")),
+                };
+                match result {
+                    Ok(true) => {
+                        processed = Some(key);
+                        delay = FIRST_RETRY;
+                        retry = None;
+                        last_error = None;
+                    }
+                    Ok(false) => continue,
+                    Err(error) => {
+                        if last_error.as_ref() != Some(&error) {
+                            eprintln!("[workspace catalog] {error}");
+                            last_error = Some(error);
+                        }
+                        retry = Some(Instant::now() + delay);
+                        delay = (delay * 2).min(MAX_RETRY);
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = stopped.cancelled() => return,
+            changed = index.changed() => if changed.is_err() { return; },
+            changed = tasks.changed() => if changed.is_err() { return; },
+            changed = requests.changed() => if changed.is_err() { return; },
+            _ = async { tokio::time::sleep_until(retry.expect("retry armed")).await }, if retry.is_some() => {},
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_repos(
+    catalog: &CatalogWriter,
+    stopped: &CancellationToken,
+    work: RepoWork,
+    discover: impl FnOnce(RepoWork) -> Result<repo_join::Discovery, String> + Send + 'static,
+) -> Option<Result<repo_join::Discovery, String>> {
+    let guard = tokio::select! {
+        biased;
+        _ = stopped.cancelled() => return None,
+        guard = catalog.work_inputs().discovery.clone().lock_owned() => guard,
     };
-    if prior.catalog_id == next.catalog_id && prior.revision == next.revision {
-        return false;
-    }
-    if prior.catalog_id != delta.catalog_id
-        || prior.revision != delta.from_revision
-        || next.catalog_id != delta.catalog_id
-        || next.revision != delta.revision
-    {
-        return true;
-    }
-    delta.order.is_some()
-        || !delta.removed.is_empty()
-        || delta.rows.iter().any(|change| {
-            let before = prior.workspace_row(&change.workspace_uid);
-            before.is_none_or(|before| {
-                [
-                    "name", "dir", "repos", "home", "active", "parked", "done_at", "chats", "tabs",
-                ]
-                .into_iter()
-                .any(|field| before.get(field) != change.row.get(field))
-            })
+    let (send, mut receive) = oneshot::channel();
+    // A filesystem probe can hang indefinitely. Keep it out of Tokio's
+    // blocking pool so even runtime shutdown can leave it behind.
+    if let Err(error) = std::thread::Builder::new()
+        .name("workspace-repo-discovery".into())
+        .spawn(move || {
+            let found = discover(work);
+            drop(guard);
+            let _ = send.send(found);
         })
+    {
+        return Some(Err(format!("start repo discovery worker: {error}")));
+    }
+    let receive_error = |_| Err("repo discovery worker stopped before replying".into());
+    tokio::select! {
+        biased;
+        _ = stopped.cancelled() => return None,
+        result = &mut receive => return Some(result.unwrap_or_else(receive_error)),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => {
+            eprintln!("[workspace catalog] repo discovery is waiting on a blocking probe");
+        }
+    }
+    tokio::select! {
+        biased;
+        _ = stopped.cancelled() => None,
+        result = receive => Some(result.unwrap_or_else(receive_error)),
+    }
 }
 
 async fn workers(live: Arc<LivePrs>, stopped: tokio_util::sync::CancellationToken) {
@@ -284,64 +437,3 @@ fn pr_recipients(local: &LocalHost) -> HashMap<String, String> {
 #[cfg(test)]
 #[path = "pr_watch_tests.rs"]
 pub(crate) mod tests;
-
-#[cfg(all(test, target_os = "macos"))]
-mod catalog_tests {
-    use super::*;
-    use crate::agentd::workspace_catalog::{Activation, CatalogError, Delta, Snapshot};
-    use gitterm_core::remote::catalog::ChangedRow;
-    use serde_json::json;
-
-    fn snapshot(revision: u64) -> Snapshot {
-        let document =
-            json!({"workspaces": [{"workspace_uid": "w", "name": "Work", "active": true}]});
-        let mut snapshot = Snapshot {
-            catalog_id: "host".into(),
-            revision,
-            activation: Activation {
-                source: "/source".into(),
-                source_identity: None,
-                backup: None,
-                source_file: None,
-                replaces: None,
-            },
-            document: document.as_object().unwrap().clone(),
-            row_positions: Arc::default(),
-            phone_rows: Err(CatalogError::Inactive),
-            task_workspaces: Err(CatalogError::Inactive),
-        };
-        snapshot.index_workspace_rows();
-        snapshot
-    }
-
-    #[test]
-    fn catalog_work_refresh_uses_attribution_changes_and_skips_selection_changes() {
-        let prior = snapshot(1);
-        let next = snapshot(2);
-        let delta = |row| Delta {
-            catalog_id: "host".into(),
-            from_revision: 1,
-            revision: 2,
-            rows: vec![ChangedRow {
-                workspace_uid: "w".into(),
-                row,
-            }],
-            order: None,
-            removed: vec![],
-            active_workspace: Some(0),
-            phone_allow_auto_mode: None,
-            repo: None,
-            owner: None,
-        };
-        assert!(!catalog_change_affects_work(
-            Some(&prior),
-            Some(&next),
-            &delta(json!({"workspace_uid": "w", "name": "Work", "active": true, "active_tab": 1})),
-        ));
-        assert!(catalog_change_affects_work(
-            Some(&prior),
-            Some(&next),
-            &delta(json!({"workspace_uid": "w", "name": "Work", "active": false})),
-        ));
-    }
-}

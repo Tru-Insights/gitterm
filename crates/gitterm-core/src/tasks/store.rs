@@ -189,7 +189,7 @@ impl TaskStore {
 
     /// Share the committed state without copying or reopening tasks.json.
     #[cfg(feature = "runtime")]
-    pub(crate) fn shared_committed_view(&self) -> Arc<Self> {
+    pub fn shared_committed_view(&self) -> Arc<Self> {
         Arc::new(Self {
             path: self.path.clone(),
             document: self.document.clone(),

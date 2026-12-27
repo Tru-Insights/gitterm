@@ -149,6 +149,7 @@ impl crate::remote_client::RemoteClient for Client {
         &self,
         remote: &RemoteAgentConfig,
         id: &str,
+        _: &[(String, String)],
     ) -> Result<gitterm_core::chat::history::HistoryReplay, String> {
         match self.0.history_replay.lock().unwrap().clone() {
             Some(replay) => Ok(replay),
@@ -215,12 +216,6 @@ impl crate::remote_client::RemoteClient for Client {
         _: String,
     ) -> gitterm_core::remote::source::SourceDirListing {
         unreachable!("no filesystem lookup")
-    }
-    fn list_chats(
-        &self,
-        _: &RemoteAgentConfig,
-    ) -> std::result::Result<Vec<gitterm_core::chats::ChatIndexEntry>, String> {
-        Ok(vec![])
     }
     fn list_sessions(
         &self,
@@ -696,6 +691,7 @@ fn golive20b_remote_restore_attaches_without_launch_and_repairs_gap(cx: &mut gpu
 
 #[gpui::test]
 fn golive20b_shell_new_remote_chat_uses_remote_cwd_and_close_stops(cx: &mut gpui::TestAppContext) {
+    let _app = crate::test_app::Cleanup::new(cx);
     picker_new_remote_chat(cx, false);
 }
 
@@ -708,6 +704,7 @@ fn tru150_mirrored_session_picker_new_chat_uses_remote_claude(cx: &mut gpui::Tes
 fn legacy_ssh_claude_opens_through_the_configured_agents_durable_path(
     cx: &mut gpui::TestAppContext,
 ) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let f = Fixture::new(cx, true);
     let host_uid = "39000000-0000-4000-8000-000000000001";
     let agent_id = f.agent.id.clone();
@@ -749,14 +746,14 @@ fn legacy_ssh_claude_opens_through_the_configured_agents_durable_path(
         shell.set_remote_client(Arc::new(Client(f.fake.clone())));
         shell.remote.mirrors.catalogs.insert(
             f.agent.id.clone(),
-            Ok(vec![AgentWorkspace {
+            Ok(Arc::new(vec![AgentWorkspace {
                 name: "fixture".into(),
                 dir: "/remote/project".into(),
                 repos: vec![],
                 color: "blue".into(),
                 agent_enabled: false,
                 workspace_uid: Some(host_uid.into()),
-            }]),
+            }])),
         );
         shell
     });
@@ -1051,6 +1048,7 @@ fn golive20b_review_f2_close_during_history_load_stops(cx: &mut gpui::TestAppCon
 fn golive20b_review_f3_park_preserves_unloaded_remote_bottom_terminals(
     cx: &mut gpui::TestAppContext,
 ) {
+    let _app = crate::test_app::Cleanup::new(cx);
     let f = Fixture::new(cx, true);
     let expected = vec![gitterm_core::workspace_config::BottomTerminalConfig {
         extra: Default::default(),

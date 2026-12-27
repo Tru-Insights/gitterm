@@ -23,7 +23,13 @@ fn rows(snapshot: &Snapshot) -> Result<Vec<WorkspaceConfig<String>>> {
 pub(super) fn task_workspaces(snapshot: &Snapshot) -> Result<WorkspacesFile> {
     let mut file = serde_json::from_value::<WorkspacesFile>(projection_document(snapshot))
         .map_err(|error| CatalogError::Invalid(format!("decode workspace settings: {error}")))?;
-    file.normalize_repos();
+    // The catalog writer publishes paths without resolving them. Legacy
+    // home settings are normalized by the consumers that read those settings.
+    for row in &mut file.workspaces {
+        let home = row.home_dir().to_owned();
+        row.repos.retain(|dir| *dir != home);
+        row.repos.insert(0, home);
+    }
     Ok(file)
 }
 

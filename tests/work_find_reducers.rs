@@ -1,16 +1,16 @@
 //! The new Find reader consumes the same baseline inputs without rewriting
 //! Iced's recorded traces (including Iced's historical late-preview caching).
 use gitterm_core::chats::{ChatBackend, ChatIndexEntry, ChatScope};
-use gitterm_core::find::state::{Effect, Filter, Intent, State};
+use gitterm_core::find::state::{Filter, Intent, State};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 #[test]
-fn find_reducer_preserves_stage45_filter_fixture() {
+fn agent_filtered_pages_preserve_stage45_fixture() {
     let input: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/stage45/work/find.input.json")).unwrap();
-    let entries = input
+    let entries: Vec<_> = input
         .iter()
         .map(|row| ChatIndexEntry {
             id: row["id"].as_str().unwrap().into(),
@@ -32,24 +32,10 @@ fn find_reducer_preserves_stage45_filter_fixture() {
         })
         .collect();
     let mut state = State::<gitterm_core::chats::ChatPreview>::default();
-    let now = Instant::now();
-    let effects = state.reduce(Intent::LoadIndex {
-        machine: None,
-        now,
-        force: false,
-    });
-    let Effect::LoadIndex(stamp) = &effects[0] else {
-        panic!()
-    };
-    state.reduce(Intent::IndexFinished {
-        stamp: stamp.clone(),
-        result: Ok(entries),
-        now,
-    });
     let expected: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/stage45/work/find.trace.json")).unwrap();
     for row in expected.iter().take(4) {
-        state.reduce(Intent::SetFilter(Filter {
+        let filter = Filter {
             query: row["query"].as_str().unwrap().into(),
             scope: match row["scope"].as_str().unwrap() {
                 "Workspace" => ChatScope::Workspace,
@@ -63,7 +49,22 @@ fn find_reducer_preserves_stage45_filter_fixture() {
             machine: None,
             workspace_root: Some(PathBuf::from("/fixture/alpha")),
             workspace_chat_ids: Vec::new(),
-        }));
+        };
+        let scope = (filter.scope == ChatScope::Workspace)
+            .then_some(filter.workspace_root.as_deref())
+            .flatten();
+        let page = gitterm_core::find::filter_chat_entries(
+            &entries,
+            scope,
+            &filter.workspace_chat_ids,
+            filter.backend,
+            &filter.query.to_lowercase(),
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        state.reduce(Intent::SetFilter(filter.clone()));
+        state.set_agent_results(None, Ok((filter, page)));
         let ids: Vec<_> = state
             .filtered_entries()
             .iter()
