@@ -2,7 +2,6 @@
 use anyhow::{Context as _, Result, ensure};
 use gitterm_core::{preview::Preview, state_lock::StateLock};
 use std::{
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -62,14 +61,12 @@ impl Barrier {
 pub(crate) struct Lifetime {
     pub(crate) lock: Arc<StateLock>,
     pub(crate) barrier: Barrier,
-    marker: PathBuf,
-    roots: Option<Arc<Preview>>,
     active: bool,
     _cutover_leases: Vec<StateLock>,
 }
 impl Lifetime {
     pub(crate) fn acquire(roots: &Arc<Preview>) -> Result<Self> {
-        Self::check_startup(roots)?.publish()
+        Ok(Self::check_startup(roots)?.publish())
     }
     pub(crate) fn check_startup(roots: &Arc<Preview>) -> Result<CheckedLifetime> {
         roots.create_private_dir(roots.root())?;
@@ -104,7 +101,7 @@ impl Lifetime {
     }
     fn check(
         lock: Arc<StateLock>,
-        marker: PathBuf,
+        marker: std::path::PathBuf,
         roots: Option<Arc<Preview>>,
     ) -> Result<CheckedLifetime> {
         let recovering = marker.try_exists()?;
@@ -140,9 +137,6 @@ impl Lifetime {
         }
         Ok(CheckedLifetime {
             lock,
-            marker,
-            roots,
-            recovering,
             cutover_leases: Vec::new(),
         })
     }
@@ -153,77 +147,33 @@ impl Lifetime {
         self.finish_inner(timeout)
     }
     fn finish_inner(&mut self, timeout: Duration) -> Result<()> {
-        // Do not retry failed drains in Drop: retain the marker on failure.
+        // The lock drops after the in-memory completion phases. Leave any
+        // legacy recovery marker for the agent's import.
         self.active = false;
-        self.barrier.finish_with_timeout(timeout)?;
-        if let Some(roots) = &self.roots {
-            roots.scoped(&self.marker)?;
-        }
-        std::fs::remove_file(&self.marker)
-            .with_context(|| format!("clear GPUI recovery marker {}", self.marker.display()))?;
-        // The guard drops after all completion phases.
-        Ok(())
+        self.barrier.finish_with_timeout(timeout)
     }
 }
 
 /// Holds only a lock and read-only checks; dropping it never removes a marker.
 pub(crate) struct CheckedLifetime {
     pub(crate) lock: Arc<StateLock>,
-    marker: PathBuf,
-    roots: Option<Arc<Preview>>,
-    recovering: bool,
     cutover_leases: Vec<StateLock>,
 }
 impl CheckedLifetime {
-    pub(crate) fn publish(self) -> Result<Lifetime> {
-        let Self {
-            lock,
-            marker,
-            roots,
-            recovering,
-            cutover_leases,
-        } = self;
-        use std::io::Write as _;
-        if recovering {
-            // Unlink the old name instead of truncating it: a marker hard-linked
-            // to another file must never overwrite that file.
-            std::fs::remove_file(&marker)
-                .with_context(|| format!("replace GPUI recovery marker {}", marker.display()))?;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        options
-            .open(&marker)
-            .and_then(|mut file| {
-                file.write_all(b"GPUI owner active; startup checks recorded launch identities\n")
-            })
-            .with_context(|| format!("record GPUI lifetime {}", marker.display()))?;
-        if recovering {
-            eprintln!(
-                "GitTerm GPUI recovered prior unclean shutdown: {}",
-                lock.root().display()
-            );
-        }
-        Ok(Lifetime {
-            lock,
+    pub(crate) fn publish(self) -> Lifetime {
+        Lifetime {
+            lock: self.lock,
             barrier: Barrier::default(),
-            marker,
-            roots,
             active: true,
-            _cutover_leases: cutover_leases,
-        })
+            _cutover_leases: self.cutover_leases,
+        }
     }
 }
 
 impl Drop for Lifetime {
     fn drop(&mut self) {
-        // Covers early startup errors, but a panic must retain crash evidence
-        // and must not attempt drains while owners may be unwinding/poisoned.
+        // Covers early startup errors. Avoid running drains while other
+        // owners may be unwinding or poisoned.
         if self.active
             && !std::thread::panicking()
             && let Err(error) = self.finish_inner(DRAIN_TIMEOUT)
@@ -317,8 +267,9 @@ pub(crate) fn quit(cx: &mut gpui::App) {
 mod tests {
     use super::*;
     use gitterm_core::preview::ProtectedRoots;
+    use std::path::PathBuf;
     #[gpui::test]
-    fn native_quit_prepares_entities_saves_and_clears_marker(cx: &mut gpui::TestAppContext) {
+    fn native_quit_prepares_entities_and_saves_without_a_marker(cx: &mut gpui::TestAppContext) {
         let _cleanup = crate::test_app::Cleanup::new(cx);
         cx.background_executor.allow_parking();
         let dir = tempfile::tempdir().unwrap();
@@ -346,7 +297,7 @@ mod tests {
             .detach();
             native_quit_callback(cx)
         });
-        assert!(roots.root().join(RECOVERY).exists());
+        assert!(!roots.root().join(RECOVERY).exists());
         assert!(native_quit());
         assert_eq!(
             std::fs::read(expected_save).unwrap(),
@@ -370,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn process_exit_without_orderly_shutdown_keeps_marker() {
+    fn process_exit_without_orderly_shutdown_leaves_no_marker() {
         const ENV: &str = "GITTERM_TRU274_CRASH_FIXTURE";
         if let Some(dir) = std::env::var_os(ENV) {
             let roots = roots(std::path::Path::new(&dir));
@@ -382,18 +333,18 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "lifetime::tests::process_exit_without_orderly_shutdown_keeps_marker",
+                "lifetime::tests::process_exit_without_orderly_shutdown_leaves_no_marker",
             ])
             .env(ENV, dir.path())
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let roots = roots(dir.path());
-        assert!(roots.root().join(RECOVERY).exists());
+        assert!(!roots.root().join(RECOVERY).exists());
         Lifetime::acquire(&roots).unwrap().finish().unwrap();
     }
     #[test]
-    fn panic_keeps_marker_and_does_not_run_orderly_drains() {
+    fn panic_leaves_no_marker_and_does_not_run_orderly_drains() {
         let dir = tempfile::tempdir().unwrap();
         let roots = roots(dir.path());
         let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -410,7 +361,7 @@ mod tests {
         }));
         assert!(result.is_err());
         assert!(!drained.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(roots.root().join(RECOVERY).exists());
+        assert!(!roots.root().join(RECOVERY).exists());
         Lifetime::acquire(&roots).unwrap().finish().unwrap();
     }
     fn roots(dir: &std::path::Path) -> Arc<Preview> {
@@ -482,7 +433,7 @@ mod tests {
         cx.background_executor.allow_parking();
         let roots = roots(&root);
         let lifetime = Lifetime::acquire(&roots).unwrap();
-        let marker = lifetime.marker.clone();
+        let marker = roots.root().join(RECOVERY);
         let drained = root.join("drained");
         lifetime.barrier.register("placeholder", move || {
             std::fs::write(drained, "drained")?;
@@ -653,7 +604,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn recovery_replaces_a_hard_linked_marker_without_writing_through_it() {
+    fn recovery_leaves_a_legacy_marker_for_agent_import() {
         let dir = tempfile::tempdir().unwrap();
         let roots = roots(dir.path());
         std::fs::create_dir_all(roots.root()).unwrap();
@@ -662,10 +613,13 @@ mod tests {
         std::fs::hard_link(&other, roots.root().join(RECOVERY)).unwrap();
         Lifetime::acquire(&roots).unwrap().finish().unwrap();
         assert_eq!(std::fs::read(&other).unwrap(), b"keep me");
-        assert!(!roots.root().join(RECOVERY).exists());
+        assert_eq!(
+            std::fs::read(roots.root().join(RECOVERY)).unwrap(),
+            b"keep me"
+        );
     }
     #[test]
-    fn timeout_is_labelled_retains_marker_and_allows_recovery_without_live_launches() {
+    fn timeout_is_labelled_and_releases_lock_without_leaving_a_marker() {
         let dir = tempfile::tempdir().unwrap();
         let roots = roots(dir.path());
         let lifetime = Lifetime::acquire(&roots).unwrap();
@@ -685,15 +639,15 @@ mod tests {
         );
         assert!(began.elapsed() < Duration::from_secs(5));
         StateLock::acquire(roots.root()).unwrap();
-        assert!(roots.root().join(RECOVERY).exists());
+        assert!(!roots.root().join(RECOVERY).exists());
         release.send(()).unwrap();
         Lifetime::acquire(&roots).unwrap().finish().unwrap();
     }
     #[test]
-    fn crash_refuses_live_identity_recovers_dead_or_reused_pid_and_preserves_stale_profile() {
+    fn legacy_marker_refuses_live_identity_and_accepts_dead_or_reused_pid() {
         let dir = tempfile::tempdir().unwrap();
         let roots = roots(dir.path());
-        // Simulate loss of the app guard, with a recorded child surviving it.
+        // Simulate a legacy marker with a recorded child surviving the app.
         let lifetime = Lifetime::acquire(&roots).unwrap();
         let tasks = roots.root().join("tasks.json");
         let identities = br#"{"schema_version":1,"tasks":[],"delegations":[]}"#;
@@ -741,6 +695,7 @@ mod tests {
         let mut lifetime = lifetime;
         lifetime.active = false; // Simulate process death, bypassing clean Drop.
         drop(lifetime);
+        std::fs::write(roots.root().join(RECOVERY), b"simulated legacy crash").unwrap();
         replacement(dir.path());
         let error = Lifetime::acquire(&roots).map(drop).unwrap_err().to_string();
         assert!(
@@ -787,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_error_releases_marker_and_drains_before_returning() {
+    fn startup_error_drains_without_leaving_a_marker() {
         let dir = tempfile::tempdir().unwrap();
         let roots = roots(dir.path());
         let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -857,7 +812,7 @@ fn live_lifetime_never_takes_the_desktop_lock() {
         .unwrap(),
     );
     let startup = Lifetime::check_startup(&preview).unwrap();
-    let lifetime = startup.publish().unwrap();
+    let lifetime = startup.publish();
     let agent_fence = StateLock::acquire(&source).expect("the app holds no desktop lock");
     lifetime.finish().unwrap();
     drop(agent_fence);

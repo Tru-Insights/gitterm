@@ -23,7 +23,7 @@ The shell acquires the preview root's lifetime lock before opening its writer,
 seeding tasks, binding servers or starting children. Quit (including ⌘Q, menu
 Quit, Dock Quit, logout and the last window closing) runs GPUI's main-thread entity shutdown first,
 then the named writer, chat, host/reaper, status/review and terminal completion
-barrier, releases the marker and lock, and finally requests platform termination.
+barrier, releases the lifetime lock, and finally requests platform termination.
 Startup errors also drain and release ownership, show a native GPUI error prompt
 with the message and preview root, and exit non-zero after dismissal.
 Browser shutdown closes tool admission, drains accepted requests, stops engine
@@ -31,11 +31,11 @@ sessions even if Chrome has already exited, then gracefully closes owned Chrome.
 Each wait is bounded and reports its phase on a timeout; no process signalling
 is added by this ownership barrier.
 
-An interrupted or timed-out shutdown leaves `.gpui-shutdown-pending` in that
-preview root. Replacement startup checks each recorded launch's PID and birth
-time using native process info. It refuses and names any matching live launch;
-when none remain it starts normally and logs one recovery line. Unrecorded
-surviving descendants cannot be ruled out by this policy. Browser profile
+The desktop shutdown barrier is in memory. If a previous version left
+`.gpui-shutdown-pending`, replacement startup checks each recorded launch's PID
+and birth time. A matching live launch blocks startup. The agent still
+checks the legacy marker before importing tasks.
+Browser profile
 ownership refuses startup only when Chrome's `SingletonLock` names a live process
 whose executable is Chrome. Stale or broken singleton artifacts are left intact
 for Chrome to handle; GitTerm never deletes them or kills their named processes.

@@ -13,7 +13,7 @@ fn quit_with_missing_or_non_repository_chat_clears_marker(cx: &mut gpui::TestApp
         let (dir, preview) = super::super::tests::fixture();
         let config = dir.path().join("live");
         std::fs::create_dir(&config).unwrap();
-        let lifetime = Lifetime::check_live(&config).unwrap().publish().unwrap();
+        let lifetime = Lifetime::check_live(&config).unwrap().publish();
         let shutdown = RuntimeShutdown::new();
         let drain = shutdown.clone();
         lifetime
@@ -91,7 +91,7 @@ fn quit_with_missing_or_non_repository_chat_clears_marker(cx: &mut gpui::TestApp
 #[test]
 fn quit_abandons_periodic_wait_but_keeps_required_saves() {
     let dir = tempfile::tempdir().unwrap();
-    let lifetime = Lifetime::check_live(dir.path()).unwrap().publish().unwrap();
+    let lifetime = Lifetime::check_live(dir.path()).unwrap().publish();
     let shutdown = RuntimeShutdown::new();
     let drain = shutdown.clone();
     lifetime

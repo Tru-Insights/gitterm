@@ -7557,7 +7557,7 @@ fn open_shell(
     let (settings, roots, lifetime, live_services, live_desktop, live_workspaces, workspace_notice) =
         if let Some(ready) = live {
             // The connecting window can close while background preparation runs.
-            let lifetime = ready.lifetime.publish()?;
+            let lifetime = ready.lifetime.publish();
             let stage4 = ready.stage4;
             stage4.start();
             let flushing = stage4.clone();
