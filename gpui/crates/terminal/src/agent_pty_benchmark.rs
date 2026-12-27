@@ -245,6 +245,7 @@ fn mount(root: &Path, client: Option<&RemoteAgentBackend>, id: String, active: b
         let client = client.clone();
         return Backend::agent_terminal(
             AgentTerminal {
+                log_placement: None,
                 backend: Box::new(move || Ok(client)),
                 source: AgentTerminalSource::Start {
                     catalog_workspace: false,
@@ -648,6 +649,7 @@ os.write(1,b'LIVE' if first == b'k' else b'STALE')
     let live_client = client.clone();
     let mut pane = Backend::agent_terminal(
         AgentTerminal {
+            log_placement: None,
             backend: Box::new(move || Ok(live_client)),
             source: AgentTerminalSource::Attach {
                 session_id: session_id.clone(),
@@ -685,6 +687,7 @@ os.write(1,b'LIVE' if first == b'k' else b'STALE')
         .unwrap();
     let lost = Backend::agent_terminal(
         AgentTerminal {
+            log_placement: None,
             backend: Box::new(move || Ok(client)),
             source: AgentTerminalSource::Attach {
                 session_id,
@@ -923,6 +926,7 @@ fn positional_reattach_checks_the_launch_and_preserves_the_unrelated_pty() {
         let client = client.clone();
         Backend::agent_terminal(
             AgentTerminal {
+                log_placement: None,
                 backend: Box::new(move || Ok(client)),
                 source: AgentTerminalSource::Start {
                     catalog_workspace: false,

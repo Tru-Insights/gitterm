@@ -185,6 +185,10 @@ impl Input {
             },
             Action::Emit(Outcome::ToggleMirroring),
         ));
+        controls.push(Control::new(
+            "Open terminal logs",
+            Action::Emit(Outcome::OpenTerminalLogs),
+        ));
         controls
     }
 }
@@ -228,6 +232,7 @@ pub enum Outcome {
         repo: Option<RepoKey>,
     },
     ToggleMirroring,
+    OpenTerminalLogs,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -362,7 +367,10 @@ impl BottomPanel {
         }
         let selected = matches!(control.action, Action::Emit(Outcome::SelectTab { id }) if self.input.active == Some(id));
         let tab = matches!(control.action, Action::Emit(Outcome::SelectTab { .. }));
+        let disabled = !self.input.mirroring
+            && matches!(control.action, Action::Emit(Outcome::OpenTerminalLogs));
         let color = match &control.action {
+            Action::Emit(Outcome::OpenTerminalLogs) if disabled => p.muted,
             Action::Emit(Outcome::Run { .. } | Outcome::Focus { .. } | Outcome::Restart { .. }) => {
                 p.green
             }
@@ -396,6 +404,9 @@ impl BottomPanel {
                 gpui::Role::Button
             })
             .aria_label(hint)
+            .when(disabled, |s| {
+                s.aria_description("Turn on Mirror to open terminal logs")
+            })
             .when(tab, |s| s.aria_selected(selected))
             .flex()
             .flex_none()
@@ -419,15 +430,17 @@ impl BottomPanel {
             .text_size(px(if toggle { 10. } else { 12. }))
             .text_color(rgb(color))
             .when(selected, |s| s.bg(rgb(p.overlay)))
-            .when(!selected && !close && !toggle, |s| {
+            .when(!disabled && !selected && !close && !toggle, |s| {
                 s.hover(|s| s.bg(rgb(p.surface)))
             })
             .when(close, |s| s.hover(|s| s.text_color(rgb(p.text))))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.activate(action.clone(), cx);
-            }))
+            .when(!disabled, |s| {
+                s.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.activate(action.clone(), cx);
+                    }))
+            })
             .children(control.glyph.map(|glyph| {
                 div()
                     .text_size(px(10.))

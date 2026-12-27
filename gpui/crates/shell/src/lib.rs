@@ -236,7 +236,6 @@ pub struct Shell {
     rail_worktree_revision: Option<u64>,
     #[cfg(test)]
     rail_worktrees_agent_stream_id: Option<String>,
-    terminal_mirror: Option<gpui::Task<()>>,
     plans_open: bool,
     plans_content: Entity<content::window::ContentWindow>,
     plans_request: Option<plans_viewer::Request>,
@@ -965,7 +964,6 @@ impl Shell {
             rail_worktree_revision: None,
             #[cfg(test)]
             rail_worktrees_agent_stream_id: None,
-            terminal_mirror: None,
             plans_open: false,
             plans_content,
             plans_request: None,
@@ -1192,7 +1190,6 @@ impl Shell {
         {
             theme::set_chat_width(width, cx);
         }
-        shell.sync_log_mirroring(cx);
         if shell.active_chat_pane(cx).is_some() {
             shell.focus_active_chat_composer(window, cx);
         }
@@ -1595,26 +1592,6 @@ impl Shell {
                 )
             })
             .collect();
-        if let Some(log) = cx
-            .try_global::<task_host::GpuiTaskHost>()
-            .and_then(|h| h.0.read(cx).log_state())
-            .cloned()
-        {
-            let roots = self
-                .active_workspace(cx)
-                .and_then(|id| self.owner.read(cx).iced_workspace(id))
-                .map(|workspace| {
-                    gitterm_core::workspace_config::document_roots(std::path::Path::new(
-                        &workspace.dir,
-                    ))
-                });
-            if let Ok(mut dir) = log.plans_dir.write() {
-                *dir = roots.as_ref().map(|roots| roots.0.clone());
-            }
-            if let Ok(mut dir) = log.docs_dir.write() {
-                *dir = roots.map(|roots| roots.1);
-            }
-        }
         let files_workspace = self
             .workspaces
             .iter()
@@ -2614,11 +2591,11 @@ impl Shell {
         match launch {
             Some(PaneStart::Launch(launch)) => {
                 let pane = self.workspace(workspace).panes[&pane_id].clone();
-                self.launch_run_terminal(&pane, launch, None, window, cx);
+                self.launch_run_terminal(&pane, launch, None, placement, window, cx);
             }
             Some(PaneStart::Run(launch)) => {
                 let pane = self.workspace(workspace).panes[&pane_id].clone();
-                self.launch_run_terminal(&pane, launch, Some(id), window, cx);
+                self.launch_run_terminal(&pane, launch, Some(id), placement, window, cx);
             }
             Some(PaneStart::Adopt { view, target, .. }) => {
                 let pane = self.workspace(workspace).panes[&pane_id].clone();
@@ -5107,6 +5084,7 @@ impl Shell {
                 cx,
             ),
             O::ToggleMirroring => self.toggle_log_mirroring(cx),
+            O::OpenTerminalLogs => self.open_terminal_logs(cx),
             O::AddTerminal { repo } => {
                 let cwd = match repo {
                     None => None,
@@ -5314,7 +5292,7 @@ impl Shell {
             let pane = self.active(cx).panes[&id].clone();
             let token = self.bottom.read(cx).input.tabs[index].id as u64;
             let session = self.active(cx).resolve_session_token(token);
-            self.launch_run_terminal(&pane, launch, session, window, cx);
+            self.launch_run_terminal(&pane, launch, session, DockPlacement::Bottom, window, cx);
             id
         } else {
             self.new_terminal_launch(
@@ -5382,6 +5360,7 @@ impl Shell {
         pane: &Entity<Pane>,
         launch: gitterm_terminal::TerminalLaunch,
         run_session: Option<SessionId>,
+        placement: DockPlacement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5529,17 +5508,22 @@ impl Shell {
         let run_pane = weak.clone();
         let run_target = target.clone();
         let shell = cx.weak_entity();
+        let title = pane.read(cx).title.clone();
+        let placement = if placement == DockPlacement::Bottom {
+            terminal_setup::Placement::Bottom
+        } else {
+            terminal_setup::Placement::Main
+        };
         let view = cx.new(|cx| {
             #[cfg(test)]
             let terminal = match fixture {
                 Some(fixture) => {
                     terminal_setup::launch(fixture, terminal_setup::Placement::Main, cx)
                 }
-                None => terminal_setup::launch_agent(source, terminal_setup::Placement::Main, cx),
+                None => terminal_setup::launch_agent(source, placement, &title, cx),
             };
             #[cfg(not(test))]
-            let terminal =
-                terminal_setup::launch_agent(source, terminal_setup::Placement::Main, cx);
+            let terminal = terminal_setup::launch_agent(source, placement, &title, cx);
             let terminal = if let Some(session) = run_session {
                 let shell = shell.clone();
                 terminal.with_run_url_callback(move |_, cx, url| {

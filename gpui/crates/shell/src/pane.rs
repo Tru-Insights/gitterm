@@ -334,10 +334,15 @@ impl Pane {
                             );
                         }
                     };
+                    let placement = if matches!(kind, PaneKind::BottomTerminal(..)) {
+                        Placement::Bottom
+                    } else {
+                        Placement::Main
+                    };
                     PaneContent::Terminal(cx.new(|cx| {
                         match view {
                             PlainTerminalStart::Agent(terminal) => {
-                                terminal_setup::launch_agent(terminal, Placement::Main, cx)
+                                terminal_setup::launch_agent(terminal, placement, &title, cx)
                             }
                             #[cfg(test)]
                             PlainTerminalStart::Desktop(launch) => {

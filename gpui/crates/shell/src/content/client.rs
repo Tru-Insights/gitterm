@@ -149,6 +149,30 @@ impl Agent {
             .map_err(message)
     }
 
+    pub(crate) async fn open_terminal_logs(&self) -> Result<url::Url, String> {
+        if !self.has("logs_v1") {
+            return Err(content::UPDATE_AGENT.into());
+        }
+        let unavailable = "Terminal logs are unavailable.";
+        let value = self.backend.open_terminal_logs().await.map_err(|status| {
+            if status.code() == Code::Unavailable {
+                AGENT_DOWN
+            } else {
+                unavailable
+            }
+        })?;
+        let url = url::Url::parse(&value).map_err(|_| unavailable)?;
+        if url.scheme() != "http"
+            || url.host_str() != Some("127.0.0.1")
+            || url.port().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(unavailable.into());
+        }
+        Ok(url)
+    }
+
     pub(crate) async fn documents(
         &self,
         workspace_uid: String,

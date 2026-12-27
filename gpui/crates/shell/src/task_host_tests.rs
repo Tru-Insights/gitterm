@@ -216,12 +216,7 @@ fn gpui_host_lists_seeded_tasks(cx: &mut TestAppContext) {
         vec![],
     );
     let (owner, _) = fixture.start(cx);
-    // The log server is up on its own OS-assigned port.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while owner.read_with(cx, |owner, _| owner.log_port()).is_none() {
-        assert!(Instant::now() < deadline, "log server did not bind");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(task_ids(&owner, cx), ["first", "second"]);
 }
 
 #[gpui::test]
@@ -252,8 +247,7 @@ fn gpui_host_shutdown_resolves_pending_replies(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let app = cx.new_app();
     let (config, sender) = fixture.config();
-    let owner = app.update(|cx| TaskHostOwner::start(config, cx)).unwrap();
-    let servers = owner.read_with(&app, |owner, _| owner.server_tasks());
+    let _owner = app.update(|cx| TaskHostOwner::start(config, cx)).unwrap();
     // Enqueued, never pumped: the reply is still pending at quit.
     let pending = sender
         .enqueue(
@@ -277,11 +271,6 @@ fn gpui_host_shutdown_resolves_pending_replies(cx: &mut TestAppContext) {
             .enqueue(TaskControlOperation::PlanLimits, None)
             .is_err()
     );
-    // Servers are gone and the lifetime lock is free for the next host.
-    // A released ephemeral port can already belong to another parallel test,
-    // and a concurrent fork can retain a listener fd until exec. Check the
-    // actual server tasks, rather than whether that address accepts TCP.
-    assert!(servers.iter().all(tokio::task::AbortHandle::is_finished));
     HostLock::acquire(fixture.roots.root()).unwrap();
 }
 
@@ -294,15 +283,13 @@ fn shell_lifetime_holds_host_lock_beyond_quit_and_reaper(cx: &mut TestAppContext
     let app = cx.new_app();
     app.update(|cx| cx.set_global(lifetime.barrier.clone()));
     let (config, _) = fixture.config();
-    let owner = app
+    let _owner = app
         .update(|cx| TaskHostOwner::start_locked(config, lifetime.lock.clone(), cx))
         .unwrap();
-    let servers = owner.read_with(&app, |owner, _| owner.server_tasks());
     cx.run_until_parked();
     app.quit();
     assert!(HostLock::acquire(fixture.roots.root()).is_err());
     lifetime.finish().unwrap();
-    assert!(servers.iter().all(tokio::task::AbortHandle::is_finished));
     HostLock::acquire(fixture.roots.root()).unwrap();
 }
 
@@ -917,5 +904,4 @@ mod live_writes {
     include!("live_focus_tests.rs");
     include!("terminal_key_tests.rs");
     include!("busy_queue_tests.rs");
-    include!("w6b_host_tests.rs");
 }

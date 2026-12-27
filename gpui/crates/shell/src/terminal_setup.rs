@@ -33,6 +33,7 @@ pub fn standalone_terminal(mode: crate::launch::LaunchMode) -> Result<AgentTermi
         false,
     )?;
     Ok(AgentTerminal {
+        log_placement: None,
         backend: Box::new(move || {
             let config = configured_terminal_agent(mode)?;
             crate::local_agent::local_backend(config)
@@ -162,16 +163,29 @@ pub(crate) fn launch(
 }
 
 pub(crate) fn launch_agent(
-    source: gitterm_terminal::AgentTerminal,
+    mut source: gitterm_terminal::AgentTerminal,
     placement: Placement,
+    title: &str,
     cx: &mut Context<TerminalView>,
 ) -> TerminalView {
+    use gitterm_core::remote::protocol::v6::{TerminalArea, TerminalPlacement};
+    source.log_placement = Some(TerminalPlacement {
+        area: match placement {
+            Placement::Main => TerminalArea::Main,
+            Placement::Bottom => TerminalArea::Bottom,
+        }
+        .into(),
+        tab_title: title.into(),
+    });
     let config = config(placement, cx);
     let backend = gitterm_terminal::Backend::agent_terminal(source, &config);
     terminal_effects(TerminalView::new(backend, config, cx))
 }
 
 pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal {
+    let live = cx
+        .try_global::<crate::stage4_live::Stage4Live>()
+        .and_then(|live| live.agent_session());
     let bound = cx
         .try_global::<crate::local_agent::Access>()
         .and_then(|access| access.0.as_ref())
@@ -184,7 +198,11 @@ pub(crate) fn local_pty(source: AgentTerminalSource, cx: &App) -> AgentTerminal 
         crate::launch::LaunchMode::Preview
     };
     AgentTerminal {
+        log_placement: None,
         backend: Box::new(move || {
+            if let Some(session) = live {
+                return Ok(session.stage7_backend(None));
+            }
             let config = match bound {
                 Some(config) => config,
                 #[cfg(not(test))]
@@ -204,6 +222,7 @@ pub(crate) fn remote_pty(
     client: std::sync::Arc<dyn crate::remote_client::RemoteClient>,
 ) -> AgentTerminal {
     AgentTerminal {
+        log_placement: None,
         backend: Box::new(move || client.backend(&config)),
         source,
     }

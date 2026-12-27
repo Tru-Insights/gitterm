@@ -8,7 +8,6 @@ use gitterm_core::remote::client::{
 
 #[derive(Default)]
 pub(super) struct Startup {
-    pub ephemeral: bool,
     pub decision: Decision,
     pub agent_task_failure: Option<String>,
     #[cfg(test)]
@@ -52,7 +51,6 @@ impl Startup {
             }
         };
         Self {
-            ephemeral: true,
             decision,
             agent_task_failure,
             load_fixture_snapshot: true,
@@ -546,25 +544,33 @@ impl TaskHostOwner {
         if agent_session_id.is_empty() {
             return Err("Agent worker has no attachable terminal".into());
         }
-        let terminal = crate::terminal_setup::remote_pty(
-            gitterm_terminal::AgentTerminalSource::Attach {
-                session_id: agent_session_id.to_owned(),
-                stop_on_close: false,
-            },
-            self.agent.config()?.clone(),
-            std::sync::Arc::new(crate::remote_client::AgentClient::for_app(cx)),
-        );
-        let cwd = PathBuf::from(&tab.dir);
-        let mut launched = self.open_remote_terminal(tab, cwd, terminal, cx)?;
-        launched.target.task_id = tab.task_id.clone();
-        launched.target.task_session_id = tab.task_session_id.clone();
-        launched.worker_attach = true;
-        launched.title = self
+        let source = gitterm_terminal::AgentTerminalSource::Attach {
+            session_id: agent_session_id.to_owned(),
+            stop_on_close: false,
+        };
+        let terminal = if cx
+            .try_global::<crate::stage4_live::Stage4Live>()
+            .is_some_and(|live| live.agent_session().is_some())
+        {
+            crate::terminal_setup::local_pty(source, cx)
+        } else {
+            crate::terminal_setup::remote_pty(
+                source,
+                self.agent.config()?.clone(),
+                std::sync::Arc::new(crate::remote_client::AgentClient::for_app(cx)),
+            )
+        };
+        let title = self
             .host
             .store()
             .as_ref()
             .and_then(|store| store.get(tab.task_id.as_deref()?))
             .map_or_else(|| "Worker".into(), |task| task.title.clone());
+        let cwd = PathBuf::from(&tab.dir);
+        let mut launched = self.open_attached_terminal(tab, cwd, terminal, title, cx)?;
+        launched.target.task_id = tab.task_id.clone();
+        launched.target.task_session_id = tab.task_session_id.clone();
+        launched.worker_attach = true;
         Ok(launched)
     }
 

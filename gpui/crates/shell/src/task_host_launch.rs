@@ -514,6 +514,17 @@ impl TaskHostOwner {
         source: gitterm_terminal::AgentTerminal,
         cx: &mut Context<Self>,
     ) -> Result<TerminalLaunched, String> {
+        self.open_attached_terminal(tab, cwd, source, "Remote".into(), cx)
+    }
+
+    pub(super) fn open_attached_terminal(
+        &mut self,
+        tab: &gitterm_core::workspace_config::WorkspaceTabConfig,
+        cwd: PathBuf,
+        source: gitterm_terminal::AgentTerminal,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalLaunched, String> {
         self.authorize_remote_session()?;
         let target = session::Target {
             session_uid: tab
@@ -525,7 +536,12 @@ impl TaskHostOwner {
         };
         let session_id = target.session_uid.clone();
         let view = cx.new(|cx| {
-            crate::terminal_setup::launch_agent(source, crate::terminal_setup::Placement::Main, cx)
+            crate::terminal_setup::launch_agent(
+                source,
+                crate::terminal_setup::Placement::Main,
+                &title,
+                cx,
+            )
         });
         self.host.issue_caller(&session_id);
         self.terminals
@@ -534,7 +550,7 @@ impl TaskHostOwner {
             worker_attach: false,
             focus: true,
             session_id,
-            title: "Remote".into(),
+            title,
             cwd,
             startup_command: tab.startup_command.clone(),
             chat_session_id: tab.chat_session_id.clone(),
@@ -787,7 +803,7 @@ impl TaskHostOwner {
                         catalog_workspace,
                         true,
                     )?;
-                    let executor = &self.servers.as_ref().ok_or(SHUT_DOWN)?.runtime;
+                    let executor = self.runtime.as_ref().ok_or(SHUT_DOWN)?;
                     let present_startup = RestoredStartup {
                         startup_command: command.clone(),
                         chat_session_id: chat_session_id.clone(),
@@ -807,6 +823,7 @@ impl TaskHostOwner {
                 crate::terminal_setup::launch_agent(
                     terminal,
                     crate::terminal_setup::Placement::Main,
+                    "Terminal",
                     cx,
                 )
             });
@@ -886,7 +903,7 @@ impl TaskHostOwner {
             .into_iter()
             .map(|(key, value)| (key.into(), value.into()))
             .collect();
-        self.servers.as_ref().ok_or(SHUT_DOWN)?;
+        self.runtime.as_ref().ok_or(SHUT_DOWN)?;
         Ok(env)
     }
 

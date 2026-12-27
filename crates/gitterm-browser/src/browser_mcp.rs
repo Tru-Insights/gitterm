@@ -2186,8 +2186,8 @@ mod tests {
             .unwrap()
     }
 
-    /// A preview host's task MCP, browser MCP and log server all listen on
-    /// OS-assigned 127.0.0.1 ports, none inside a V6 production band.
+    /// Preview task MCP and browser MCP use OS-assigned loopback ports
+    /// outside the V6 production bands.
     #[tokio::test]
     async fn preview_bind_outside_v6_bands() {
         use gitterm_core::loopback::V6_PORT_BANDS;
@@ -2220,30 +2220,9 @@ mod tests {
         assert_eq!(browser_server.token, browser.token);
         assert_ne!(browser.token, services.task_mcp().token());
 
-        let log = gitterm_core::log_server::ServerState::new();
-        let log_task = tokio::spawn(gitterm_core::log_server::start_server_on(
-            log.clone(),
-            ListenerBind::LoopbackEphemeral,
-        ));
-        let log_url = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(url) = log.base_url() {
-                    break url;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("log server never bound");
-        let log_port: u16 = log_url
-            .trim_start_matches("http://localhost:")
-            .parse()
-            .unwrap();
-
         for (name, port) in [
             ("task MCP", endpoint_port(task.endpoint())),
             ("browser MCP", endpoint_port(browser.endpoint())),
-            ("log server", log_port),
         ] {
             assert!(!V6_PORT_BANDS.contains(&port), "{name} bound {port}");
         }
@@ -2251,13 +2230,6 @@ mod tests {
             browser_server.listener.address().ip(),
             std::net::Ipv4Addr::LOCALHOST
         );
-
-        log.shutdown.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), log_task)
-            .await
-            .expect("log server did not shut down")
-            .unwrap()
-            .unwrap();
     }
 
     #[test]

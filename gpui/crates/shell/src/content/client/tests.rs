@@ -571,3 +571,67 @@ fn open_in_editor_sends_line_and_reports_exit() {
         );
     });
 }
+
+#[test]
+fn terminal_logs_open_through_checkout_agent() {
+    use crate::chat::agent_fixture::{AgentFixture, STAGE4_FIXTURE_KEYCHAIN_LIBRARY};
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = root.path();
+    let home = root.join("home");
+    let source = root.join("source");
+    let work = root.join("work");
+    let presentation = root.join("presentation");
+    for directory in [&home, &source, &work, &presentation] {
+        fs::create_dir(directory).unwrap();
+    }
+    fs::write(
+        source.join("settings.json"),
+        r#"{"terminal_log_mirroring_enabled":true}"#,
+    )
+    .unwrap();
+    fs::write(source.join("workspaces.json"), serde_json::json!({
+        "active_workspace":0,
+        "workspaces":[{"workspace_uid":UID,"name":"Logs","abbrev":"L","color":"blue","dir":work,"tabs":[]}]
+    }).to_string()).unwrap();
+    crate::stage4_trace_tests::build_library(
+        root,
+        &root.join(STAGE4_FIXTURE_KEYCHAIN_LIBRARY),
+        "stage4_agent_isolation.c",
+        &[
+            "-Wno-deprecated-declarations",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+    );
+    let fixture = AgentFixture::start_for_stage4_audit(&home, &source, root, &presentation);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let vault = gitterm_core::remote::stage4_client::MemoryVault::default();
+    let live =
+        crate::stage4_live::connect(&fixture.state_dir, &source, &presentation, false, &vault)
+            .unwrap();
+    runtime.block_on(async {
+        let agent = OwnerAgent::live(live.agent_session().unwrap())
+            .connect()
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let url = loop {
+            if let Ok(url) = agent.open_terminal_logs().await {
+                break url;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "agent did not serve logs"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert!(url.port().is_some());
+    });
+}

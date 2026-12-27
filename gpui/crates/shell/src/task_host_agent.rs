@@ -76,7 +76,7 @@ impl TaskHostOwner {
         if !self.is_live() || crate::safe_mode::active(cx) {
             return None;
         }
-        self.servers.as_ref()?;
+        self.runtime.as_ref()?;
         let hello = super::mirror::hello();
         Some(cx.spawn(async move |owner: gpui::WeakEntity<Self>, cx| {
             let mut backoff = Duration::from_secs(1);

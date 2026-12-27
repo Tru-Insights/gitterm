@@ -1192,6 +1192,24 @@ impl RemoteAgentBackend {
         terminal_uid: String,
         use_workspace_uid: bool,
     ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
+        self.start_managed_terminal_placed(
+            workspace_id,
+            launch,
+            terminal_uid,
+            use_workspace_uid,
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_managed_terminal_placed(
+        &self,
+        workspace_id: String,
+        launch: super::launch::AgentSessionLaunch,
+        terminal_uid: String,
+        use_workspace_uid: bool,
+        placement: Option<super::protocol::v6::TerminalPlacement>,
+    ) -> Result<RemoteAgentSession, RemoteAgentClientError> {
         let capabilities = self.handshake().await?.capabilities;
         if !capabilities
             .iter()
@@ -1212,7 +1230,7 @@ impl RemoteAgentBackend {
         }
         self.start_terminal_request(
             StartSessionRequest {
-                placement: None,
+                placement: self.owner_placement(placement),
                 workspace_id,
                 cwd: launch.cwd,
                 kind: launch.kind,
@@ -1305,9 +1323,27 @@ impl RemoteAgentBackend {
         expected_launch: Option<super::protocol::v6::TerminalLaunchIdentity>,
         live_from_start: bool,
     ) -> Result<TerminalAttachment, RemoteAgentClientError> {
+        self.attach_terminal_replay_placed(
+            channels,
+            session_id,
+            expected_launch,
+            live_from_start,
+            None,
+        )
+        .await
+    }
+
+    pub async fn attach_terminal_replay_placed(
+        &self,
+        channels: &TerminalChannels,
+        session_id: String,
+        expected_launch: Option<super::protocol::v6::TerminalLaunchIdentity>,
+        live_from_start: bool,
+        placement: Option<super::protocol::v6::TerminalPlacement>,
+    ) -> Result<TerminalAttachment, RemoteAgentClientError> {
         self.attach_terminal_inner(
             AttachRequest {
-                placement: None,
+                placement: self.owner_placement(placement),
                 session_id,
                 cols: 0,
                 rows: 0,
@@ -1322,6 +1358,36 @@ impl RemoteAgentBackend {
             },
         )
         .await
+    }
+
+    fn owner_placement(
+        &self,
+        placement: Option<super::protocol::v6::TerminalPlacement>,
+    ) -> Option<super::protocol::v6::TerminalPlacement> {
+        match &self.transport {
+            BackendTransport::OwnerRoot(_)
+            | BackendTransport::OwnerChannel(_)
+            | BackendTransport::Enrolled { relay: false, .. } => placement,
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the status from the owner RPC.
+    pub async fn open_terminal_logs(&self) -> Result<String, tonic::Status> {
+        use super::protocol::v6::{
+            terminal_logs_client::TerminalLogsClient, OpenTerminalLogsRequest,
+        };
+        let mut request = Request::new(OpenTerminalLogsRequest {});
+        self.authorize_route(&mut request)
+            .map_err(|_| tonic::Status::unavailable("This Mac’s agent is unavailable."))?;
+        let channel = self
+            .channel()
+            .await
+            .map_err(|_| tonic::Status::unavailable("This Mac’s agent is unavailable."))?;
+        TerminalLogsClient::new(channel)
+            .open_terminal_logs(request)
+            .await
+            .map(|response| response.into_inner().url)
     }
 
     async fn attach_terminal_inner(

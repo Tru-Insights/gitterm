@@ -236,12 +236,6 @@ pub(crate) enum Reseed {
     Failed,
 }
 
-struct Servers {
-    log: gitterm_core::log_server::ServerState,
-    jobs: Vec<tokio::task::JoinHandle<()>>,
-    runtime: tokio::runtime::Runtime,
-}
-
 /// One shell pane holding a task session, as Iced's `task_control_value`
 /// lists a tab of the task (src/main.rs `task_control_value`). The shell
 /// pushes every such pane in Iced's tab order ([`TaskHostOwner::set_panes`]).
@@ -275,7 +269,7 @@ pub(crate) struct TaskHostOwner {
     /// The latest seed problem, shown until a seed succeeds.
     pub(crate) notice: Option<String>,
     pub(super) agent_task_failure: Option<String>,
-    servers: Option<Servers>,
+    runtime: Option<tokio::runtime::Runtime>,
     /// Dropped after the servers and their runtime on quit.
     lock: Option<Arc<HostLock>>,
     reaped: Option<std::sync::mpsc::Receiver<Result<()>>>,
@@ -333,7 +327,6 @@ impl TaskHostOwner {
             None,
             None,
             mirror::Startup {
-                ephemeral: true,
                 seeded_fixture: true,
                 ..Default::default()
             },
@@ -347,7 +340,6 @@ impl TaskHostOwner {
         cx: &mut App,
     ) -> Result<Entity<Self>> {
         let startup = mirror::Startup {
-            ephemeral: true,
             decision: mirror::Decision::ReadOnly("Starting the Preview task agent".into()),
             ..Default::default()
         };
@@ -430,7 +422,6 @@ impl TaskHostOwner {
             Some(lock),
             Some(services),
             mirror::Startup {
-                ephemeral: true,
                 load_fixture_snapshot: true,
                 ..Default::default()
             },
@@ -471,12 +462,12 @@ impl TaskHostOwner {
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut decision = startup.decision;
         let agent_task_failure = startup.agent_task_failure;
-        let ephemeral_listeners = startup.ephemeral;
         let HostConfig {
             roots,
             iced_config,
             ingress,
         } = config;
+        #[cfg(test)]
         let live = live_services.is_some();
         let workspace_catalog = cx
             .try_global::<crate::workspace_config::LiveWorkspaces>()
@@ -551,47 +542,6 @@ impl TaskHostOwner {
                 }
             }
         }
-        let log = gitterm_core::log_server::ServerState::new();
-        // Establish the log listener before publishing the host or starting MCP
-        // dispatch. Production retains its existing V6 port selection.
-        let log_job = runtime.spawn({
-            let log = log.clone();
-            let instance = services.task_mcp().instance_id().to_owned();
-            async move {
-                if live && !ephemeral_listeners {
-                    gitterm_core::log_server::start_server(log, &instance).await;
-                } else if let Err(error) =
-                    gitterm_core::log_server::start_ephemeral_server(log).await
-                {
-                    eprintln!("preview log server: {error}");
-                }
-            }
-        });
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if log
-                        .bound_port
-                        .lock()
-                        .map_err(|error| {
-                            eprintln!("Read GPUI log listener port: {error}");
-                            anyhow::anyhow!("Read GPUI log listener port: {error}")
-                        })?
-                        .is_some()
-                    {
-                        return Ok(());
-                    }
-                    anyhow::ensure!(
-                        !log_job.is_finished(),
-                        "GPUI log listener failed before startup"
-                    );
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .context("bind GPUI log listener timed out")?
-        })?;
-        let jobs = vec![log_job];
         let (reap_reply, reaped) = std::sync::mpsc::channel();
         let barrier = cx.try_global::<crate::lifetime::Barrier>().cloned();
         let reaped = if let Some(barrier) = barrier {
@@ -685,7 +635,7 @@ impl TaskHostOwner {
                 seeded_fixture: startup.seeded_fixture,
                 notice,
                 agent_task_failure,
-                servers: Some(Servers { log, jobs, runtime }),
+                runtime: Some(runtime),
                 lock: Some(lock),
                 reaped,
                 reap_reply: Some(reap_reply),
@@ -725,13 +675,13 @@ impl TaskHostOwner {
 
     /// The chrome uses exactly the MCP host's context, engine and runtime.
     pub(crate) fn browser_host(&self) -> Option<crate::browser::Host> {
-        let servers = self.servers.as_ref()?;
+        let runtime = self.runtime.as_ref()?;
         if let Some(mirror) = &self.mirror {
             return self.agent.linked().then(|| crate::browser::Host::Agent {
                 link: mirror.link.clone(),
                 generation: self.agent.generation,
                 link_generation: mirror.link_generation.clone(),
-                runtime: servers.runtime.handle().clone(),
+                runtime: runtime.handle().clone(),
                 callers: self
                     .terminal_callers
                     .iter()
@@ -755,24 +705,6 @@ impl TaskHostOwner {
     }
     pub(crate) fn host_mut(&mut self) -> &mut TaskHost {
         &mut self.host
-    }
-    pub(crate) fn log_state(&self) -> Option<&gitterm_core::log_server::ServerState> {
-        self.servers.as_ref().map(|servers| &servers.log)
-    }
-    #[cfg(test)]
-    pub(crate) fn server_tasks(&self) -> Vec<tokio::task::AbortHandle> {
-        self.servers
-            .as_ref()
-            .unwrap()
-            .jobs
-            .iter()
-            .map(tokio::task::JoinHandle::abort_handle)
-            .collect()
-    }
-    #[cfg(test)]
-    pub(crate) fn log_port(&self) -> Option<u16> {
-        let servers = self.servers.as_ref()?;
-        *servers.log.bound_port.lock().unwrap()
     }
     #[cfg(test)]
     pub(crate) fn has_browser_listener(&self) -> bool {
@@ -864,32 +796,14 @@ impl TaskHostOwner {
         }
         self.agent = Default::default();
         self.host.shutdown();
-        if let Some(Servers {
-            log, jobs, runtime, ..
-        }) = self.servers.take()
-        {
-            log.shutdown.notify_one();
+        if let Some(runtime) = self.runtime.take() {
             let lock = self.lock.take();
             let reply = self.reap_reply.take();
-            let instance_dir = self.process_root().join(format!(
-                "instance-{}",
-                self.host.services().task_mcp().instance_id()
-            ));
             let reap = move || {
                 // Retain standalone host ownership until every shutdown phase
                 // completes. Production also has the shell's outer lock guard.
                 let retained_lock = lock;
                 let result = (|| -> Result<()> {
-                    runtime.block_on(async {
-                        tokio::time::timeout(SERVER_DRAIN, async {
-                            for job in jobs {
-                                job.await.context("join preview server")?;
-                            }
-                            Ok::<_, anyhow::Error>(())
-                        })
-                        .await
-                        .context("shutdown phase task-host-servers: timeout")?
-                    })?;
                     let closing = terminals
                         .into_iter()
                         .filter_map(|mut terminal| terminal.close_for_shutdown())
@@ -902,15 +816,6 @@ impl TaskHostOwner {
                             )
                             .context("close unpublished terminal before shutdown")?
                             .map_err(anyhow::Error::msg)?;
-                    }
-                    match std::fs::remove_dir_all(&instance_dir) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!("remove instance {}", instance_dir.display())
-                            });
-                        }
                     }
                     Ok(())
                 })();
@@ -942,7 +847,7 @@ impl TaskHostOwner {
 
     /// After stop admission is closed; completion may still be reaping.
     pub(crate) fn is_shut_down(&self) -> bool {
-        self.servers.is_none()
+        self.runtime.is_none()
     }
 }
 

@@ -78,6 +78,7 @@ fn run_url_uses_pty_event_without_scanning_panes(cx: &mut TestAppContext) {
                 ..Default::default()
             },
             Some(session),
+            DockPlacement::Bottom,
             window,
             cx,
         );
