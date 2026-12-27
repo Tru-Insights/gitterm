@@ -138,11 +138,13 @@ pub fn needs_you_notification_script(title: &str, body: &str) -> String {
 
 /// Post a macOS notification off the UI thread. A plain notification:
 /// `osascript` owns it, so clicking it cannot focus GitTerm's tab.
+#[cfg(feature = "agent-host")]
 pub fn post_needs_you_notification(title: &str, body: &str) {
     post_notification_script(needs_you_notification_script(title, body));
 }
 
 /// Deliver an already escaped script using Iced's original mechanism.
+#[cfg(feature = "agent-host")]
 pub fn post_notification_script(script: String) {
     std::thread::spawn(move || {
         match std::process::Command::new("osascript")

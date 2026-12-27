@@ -67,23 +67,23 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 use chrono::Local;
 use chrono::NaiveDate;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::chats::ChatBackend;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 mod scan;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub use scan::{scan_usage_in, UsageCache};
 
 /// Scan local harness transcripts for a window ending today in local time.
 /// This performs blocking file I/O and should run on a background thread.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn scan_usage_local(
     sources: &UsageSources,
     window: UsageWindow,
@@ -159,7 +159,7 @@ impl Tokens {
         self.uncached_input + self.cache_read + self.cache_write
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn add(&mut self, other: &Tokens) {
         self.uncached_input += other.uncached_input;
         self.cache_read += other.cache_read;
@@ -350,7 +350,7 @@ impl Pricing {
     }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 /// One API response's usage.
 #[derive(Debug, Clone, PartialEq)]
 struct UsageRecord {
@@ -394,7 +394,7 @@ pub struct Bucket {
 }
 
 impl Bucket {
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn add(&mut self, tokens: &Tokens, price: Option<ModelPrice>) {
         self.tokens.add(tokens);
         match price {
@@ -546,9 +546,9 @@ impl UsageReport {
 }
 
 struct ViewBuilder {
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     start: NaiveDate,
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     end: NaiveDate,
     totals: Bucket,
     by_harness: [Bucket; 3],
@@ -570,9 +570,9 @@ impl ViewBuilder {
             })
             .collect();
         ViewBuilder {
-            #[cfg(feature = "runtime")]
+            #[cfg(feature = "agent-host")]
             start,
-            #[cfg(feature = "runtime")]
+            #[cfg(feature = "agent-host")]
             end,
             totals: Bucket::default(),
             by_harness: [Bucket::default(); 3],
@@ -583,7 +583,7 @@ impl ViewBuilder {
         }
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn add(
         &mut self,
         backend: ChatBackend,
@@ -600,7 +600,7 @@ impl ViewBuilder {
             .add_flat(backend, date, record, price, repo);
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn add_flat(
         &mut self,
         backend: ChatBackend,
@@ -736,6 +736,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "runtime"))]
+#[cfg(all(test, feature = "agent-host"))]
 #[path = "../../../tests/support/usage_parity.rs"]
 mod parity;

@@ -8,7 +8,7 @@ extern crate self as gitterm_core;
 
 pub mod attention;
 pub mod attention_notifications;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "agent-host"))]
 pub mod backup;
 pub mod chat;
 pub mod harness;
@@ -25,9 +25,9 @@ pub mod workspace;
 
 #[cfg(feature = "runtime")]
 pub mod git_diff;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub mod git_status;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub mod runtime;
 
 pub mod git_facts;
@@ -77,7 +77,7 @@ pub mod workers;
 
 #[cfg(feature = "runtime")]
 pub mod gh_identity;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub mod loopback;
 #[cfg(feature = "runtime")]
 pub mod task_host;
@@ -94,14 +94,14 @@ pub mod folder_picker;
 pub mod work;
 pub mod work_notes;
 // The scanner lives in the root crate, which also hosts its tests.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 #[path = "../../../src/worker_prs.rs"]
 pub mod worker_prs;
 
 // Delegation services and runtime lifecycle authority; hosts execute effects.
 #[cfg(feature = "runtime")]
 pub mod checkout_name;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub mod codex_exec;
 #[cfg(feature = "runtime")]
 pub mod codex_review;
@@ -168,9 +168,9 @@ pub mod worktree_follow;
 
 // Read-only Work services, compiled from the root crate. Their unit tests
 // run in the root crate (they use its agentd); consumers test them here.
-#[cfg(all(feature = "runtime", not(test)))]
+#[cfg(all(feature = "agent-host", not(test)))]
 #[path = "../../../src/workspace_overview.rs"]
 pub mod workspace_overview;
-#[cfg(all(feature = "runtime", not(test)))]
+#[cfg(all(feature = "agent-host", not(test)))]
 #[path = "../../../src/workspace_repos.rs"]
 pub mod workspace_repos;

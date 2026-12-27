@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ pub const NOT_FOUND_RETRY: Duration = Duration::from_secs(24 * 3600);
 
 /// Where `linear` is looked for after `PATH` (an app started from the
 /// Finder gets a short PATH), as for `gh`.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 const EXTRA_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
 // ---------------------------------------------------------------------------
@@ -233,7 +233,7 @@ pub fn parse_issue(json: &str) -> Result<IssueInfo, String> {
 }
 
 /// The raw API envelope printed by `linear api`.
-#[cfg(any(feature = "runtime", test))]
+#[cfg(any(feature = "agent-host", test))]
 fn parse_api_issue(json: &str) -> Result<Option<IssueInfo>, String> {
     let value: Value =
         serde_json::from_str(json).map_err(|error| format!("issue JSON: {error}"))?;
@@ -458,7 +458,7 @@ impl IssueTitlesFile {
     }
 
     /// Blocking: run it off the UI thread.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let encoded = serde_json::to_vec_pretty(self)
             .map_err(|error| format!("cannot encode {}: {error}", path.display()))?;
@@ -537,7 +537,7 @@ pub fn shorten(text: &str, max: usize) -> String {
 
 /// `linear` on `path_var` (a `PATH` value), else in the usual Homebrew
 /// directories.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn find_linear(path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = path_var
         .map(|paths| std::env::split_paths(paths).collect())
@@ -549,7 +549,7 @@ pub fn find_linear(path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
@@ -557,7 +557,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
@@ -588,14 +588,14 @@ pub struct RoundOutcome {
     pub results: Vec<(String, KeyResult)>,
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 enum CallError {
     NotFound,
     Failed(String),
     TimedOut(String),
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 async fn run_linear(binary: &Path, args: &[&str]) -> Result<String, CallError> {
     let what = format!("linear {}", args.join(" "));
     let mut command = tokio::process::Command::new(binary);
@@ -632,7 +632,7 @@ async fn run_linear(binary: &Path, args: &[&str]) -> Result<String, CallError> {
 /// Reads `request.keys` one CLI call at a time. Each key tries the
 /// workspaces in [`try_order`]; a found key stops there. A timeout ends
 /// the round (the rest are `Failed` and wait for the next one).
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn fetch_round(request: RoundRequest) -> RoundOutcome {
     let mut outcome = RoundOutcome::default();
     let fail_all = |keys: &[String], why: &str| -> Vec<(String, KeyResult)> {
@@ -1050,7 +1050,7 @@ globex      Globex Corp Pat Example <pat@example.com>\n";
     }
 
     #[test]
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn cache_file_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = IssueTitlesFile::path_in(dir.path());
@@ -1081,7 +1081,7 @@ globex      Globex Corp Pat Example <pat@example.com>\n";
     }
 
     #[test]
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn find_linear_looks_on_the_given_path() {
         let dir = tempfile::tempdir().unwrap();
         let missing = std::ffi::OsString::from(dir.path());
@@ -1100,7 +1100,7 @@ globex      Globex Corp Pat Example <pat@example.com>\n";
     /// A stand-in `linear`: two workspaces; `ABC-1` lives in `globex`
     /// only, `ABC-2` nowhere. Each `issue view` call is logged.
     #[cfg(unix)]
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn fake_linear(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let binary = dir.join("linear");
@@ -1125,7 +1125,7 @@ exit 1
 
     #[cfg(unix)]
     #[tokio::test]
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     async fn a_round_tries_workspaces_in_order_and_learns_the_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let binary = fake_linear(dir.path());

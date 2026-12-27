@@ -5,26 +5,38 @@ edition = "2021"
 description = "GitTerm's managed browser controller, agent-browser engine and browser MCP server"
 
 [features]
-agent-host = ["gitterm-core/agent-host"]
+agent-host = [
+    "gitterm-core/agent-host",
+    "dep:dirs",
+    "dep:uuid",
+    "dep:futures-util",
+    "dep:hyper",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tokio-tungstenite",
+    "dep:axum",
+    "dep:rmcp",
+    "dep:image",
+]
 
 [dependencies]
 gitterm-core = { path = "../gitterm-core", features = ["runtime"] }
-dirs = "5.0"
+dirs = { version = "5.0", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 schemars = "1.0"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4"], optional = true }
 url = "2.5"
 base64 = "0.22"
-futures-util = "0.3"
-hyper = { version = "0.14", features = ["client", "http1", "tcp"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "process", "io-util", "macros", "net", "time"] }
-tokio-util = "0.7"
-tokio-tungstenite = "0.21"
-axum = "0.8"
-rmcp = { version = "2.2", features = ["server", "transport-streamable-http-server"] }
+futures-util = { version = "0.3", optional = true }
+hyper = { version = "0.14", features = ["client", "http1", "tcp"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "process", "io-util", "macros", "net", "time"], optional = true }
+tokio-util = { version = "0.7", optional = true }
+tokio-tungstenite = { version = "0.21", optional = true }
+axum = { version = "0.8", optional = true }
+rmcp = { version = "2.2", features = ["server", "transport-streamable-http-server"], optional = true }
 # PNG pixel diffs and JPEG screencast dimensions/recording fixtures.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 
 [dev-dependencies]
 gitterm-core = { path = "../gitterm-core", features = ["agent-host"] }

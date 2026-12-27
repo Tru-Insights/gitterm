@@ -38,6 +38,7 @@ pub trait SnapshotRecorder: Send {
     }
 }
 
+#[cfg(feature = "agent-host")]
 impl SnapshotRecorder for crate::turn_snapshots::Recorder {
     fn end(&mut self) -> SnapshotFuture<'_> {
         Box::pin(self.end())

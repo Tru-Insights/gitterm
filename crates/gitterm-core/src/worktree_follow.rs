@@ -32,7 +32,7 @@ pub struct ActiveWorktree {
 pub use crate::chat::tool_input::{
     bash_leading_dir, resolve_for_match, tool_call_candidates, CompletedToolCall, ToolInputTracker,
 };
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub use crate::work::worktrees::list_worktrees;
 pub use crate::work::worktrees::{containing_worktree, parse_worktree_porcelain, WorktreeInfo};
 
@@ -551,7 +551,7 @@ detached
 
     /// `git` with the repo-discovery variables scrubbed, so a test run from
     /// a git hook never touches the hook's repository.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn git(dir: &Path, args: &[&str]) {
         let status = crate::git_status::git_command()
             .args(args)
@@ -562,7 +562,7 @@ detached
     }
 
     #[test]
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn lists_real_worktrees_canonically() {
         let temp = tempfile::tempdir().expect("tempdir");
         let repo = temp.path().join("app");

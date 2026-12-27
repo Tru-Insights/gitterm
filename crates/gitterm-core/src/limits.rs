@@ -241,6 +241,7 @@ impl SaveJob {
         Ok(store.save_plan_limits(self.file))
     }
 
+    #[cfg(feature = "agent-host")]
     pub async fn run(self) -> PlanLimitsEvent {
         let result = tokio::task::spawn_blocking(move || self.file.save(&self.path))
             .await

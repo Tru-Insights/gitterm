@@ -206,6 +206,7 @@ impl TaskStore {
     /// Slots are stable across commits: tasks and delegations are appended,
     /// and existing records are replaced in place.
     #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     pub(crate) fn observe_commits(
         &mut self,
         observer: impl Fn(&TaskStore, &[usize], &[usize]) + Send + Sync + 'static,

@@ -3,12 +3,15 @@
 //! Existing terminal and Git functionality retains its stage 1–3 authority.
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 
 /// Per-operation authority for the shared task host's services.
 pub mod service;
+
+#[cfg(any(feature = "agent-host", test))]
+use std::io::Write;
 
 fn refuse(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message.into())
@@ -232,6 +235,7 @@ impl Preview {
         }
         self.scoped(path).map(|_| ())
     }
+    #[cfg(any(feature = "agent-host", test))]
     fn replace_layout_checked(
         &self,
         path: &Path,
@@ -402,6 +406,7 @@ impl WriterLease {
     }
     /// Blocking disk operation. UI hosts must call this from their ordered save
     /// queue, not from update/render callbacks. A crash releases the OS lock.
+    #[cfg(any(feature = "agent-host", test))]
     pub fn replace_layout(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut guard = self
             .file

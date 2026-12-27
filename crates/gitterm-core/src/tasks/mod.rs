@@ -19,8 +19,8 @@ pub use store::{TaskStore, TaskStoreError, WorkerRecoveryEvidence, WorkerRecover
 mod validation;
 pub use validation::*;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub use crate::task_worktree::validate_branch;
 
-#[cfg(all(feature = "runtime", not(test)))]
+#[cfg(all(feature = "agent-host", not(test)))]
 pub(crate) use crate::atomic_file::replace_file_atomically;

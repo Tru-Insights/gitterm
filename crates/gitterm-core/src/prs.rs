@@ -26,14 +26,14 @@
 //! from the user's click in the confirmation that shows
 //! [`action_command_line`].
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 use std::process::Stdio;
 use std::time::Duration;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -66,7 +66,7 @@ pub const AUTO_TELL_MAX_AGE: Duration = Duration::from_secs(2 * 3600);
 /// it finished.
 pub const DONE_PR_SHOWN_FOR: Duration = Duration::from_secs(24 * 3600);
 /// Items read per list endpoint (one page).
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 const PAGE: &str = "per_page=100";
 
 // ---------------------------------------------------------------------------
@@ -778,7 +778,7 @@ impl WatchFile {
 
     /// The file at `path`; missing is empty, unreadable is logged and empty
     /// (the file is left alone until the next save replaces it).
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     pub fn load(path: &Path) -> Self {
         let loaded = crate::file_read_cache::read(path, || match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
@@ -800,7 +800,7 @@ impl WatchFile {
     }
 
     /// Blocking: run it off the UI thread.
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let encoded = serde_json::to_vec_pretty(self)
             .map_err(|error| format!("cannot encode {}: {error}", path.display()))?;
@@ -896,7 +896,7 @@ pub fn action_command_line(action: PrAction, key: &PrKey, account: Option<&str>)
 
 /// A `gh` command with no token from GitTerm's own environment: `GH_TOKEN`
 /// for `account` when given, else gh's active account.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn gh_async(token: Option<&str>) -> Result<tokio::process::Command, String> {
     poll_checkpoint()?;
     let std_command = crate::gh_identity::gh_command().map_err(|error| error.to_string())?;
@@ -914,13 +914,13 @@ fn gh_async(token: Option<&str>) -> Result<tokio::process::Command, String> {
     Ok(command)
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 tokio::task_local! {
     static POLL_CANCELLED: fn() -> bool;
 }
 
 /// The desktop supplies its shutdown flag; other consumers keep normal polling.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn with_poll_cancellation<T>(
     cancelled: fn() -> bool,
     future: impl std::future::Future<Output = T>,
@@ -928,7 +928,7 @@ pub async fn with_poll_cancellation<T>(
     POLL_CANCELLED.scope(cancelled, future).await
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn poll_checkpoint() -> Result<(), String> {
     if POLL_CANCELLED
         .try_with(|cancelled| cancelled())
@@ -940,7 +940,7 @@ fn poll_checkpoint() -> Result<(), String> {
     }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 async fn output_within(
     mut command: tokio::process::Command,
     what: &str,
@@ -957,7 +957,7 @@ async fn output_within(
 }
 
 /// `gh auth token --user <user>`: the token commands for `user` carry.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn account_token(user: &str) -> Result<String, String> {
     if !valid_login(user) {
         return Err(format!("{user:?} is not a GitHub login"));
@@ -982,7 +982,7 @@ pub async fn account_token(user: &str) -> Result<String, String> {
 /// Runs `action` on `key` as `account` (gh's active account when `None`)
 /// and returns what gh printed. Only ever called from the user's click in
 /// the confirmation.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn run_action(
     action: PrAction,
     key: PrKey,
@@ -997,7 +997,7 @@ pub async fn run_action(
 
 /// Runs with the same credential that was verified by the Live confirmation.
 /// Iced keeps its existing argv; Live supplies the guarded head.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn run_action_with_token(
     action: PrAction,
     key: PrKey,
@@ -1009,7 +1009,7 @@ pub async fn run_action_with_token(
 }
 
 // Keep the real command boundary replaceable without spawning gh in tests.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 trait PrClient {
     async fn read(
         &mut self,
@@ -1025,9 +1025,9 @@ trait PrClient {
     ) -> Result<String, String>;
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 struct GhClient;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 impl PrClient for GhClient {
     async fn read(
         &mut self,
@@ -1059,7 +1059,7 @@ impl PrClient for GhClient {
     }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 async fn run_action_using(
     action: PrAction,
     key: &PrKey,
@@ -1118,7 +1118,7 @@ pub struct BranchPr {
 
 /// PRs on a delegated task's head branch, using the watch's account and
 /// command isolation. An empty answer is successful and may be read again.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn branch_prs(
     repo: &str,
     branch: &str,
@@ -1157,7 +1157,7 @@ pub async fn branch_prs(
     parse_branch_prs(repo, &output.stdout).map_err(|error| format!("{what}: {error}"))
 }
 
-#[cfg(any(feature = "runtime", test))]
+#[cfg(any(feature = "agent-host", test))]
 fn parse_branch_prs(repo: &str, bytes: &[u8]) -> Result<Vec<BranchPr>, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -1240,7 +1240,7 @@ pub fn parse_api_response(output: &str) -> Option<ApiResponse> {
 }
 
 /// GETs `path` with `If-None-Match: etag` when one is known.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 async fn gh_api(
     path: &str,
     etag: Option<&str>,
@@ -1265,20 +1265,20 @@ async fn gh_api(
 }
 
 /// One conditional read in a poll: what came back, new or unchanged.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 enum Read {
     Changed(Value),
     Unchanged,
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 struct Reader<'a> {
     token: Option<&'a str>,
     previous: &'a BTreeMap<String, String>,
     etags: BTreeMap<String, String>,
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 impl Reader<'_> {
     /// Reads `path`; a 304 is `Unchanged` (the previous ETag carries over),
     /// anything but 200 or 304 an error naming the status.
@@ -1308,7 +1308,7 @@ impl Reader<'_> {
     }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn api_message(body: &str) -> String {
     serde_json::from_str::<Value>(body)
         .ok()
@@ -1490,7 +1490,7 @@ pub fn parse_activity(value: &Value, prefix: &str) -> Vec<Activity> {
 
 /// A branch name as one path segment's worth of URL (slashes kept, as the
 /// branches endpoints take them).
-#[cfg(any(feature = "runtime", test))]
+#[cfg(any(feature = "agent-host", test))]
 fn branch_path(branch: &str) -> String {
     branch
         .bytes()
@@ -1511,7 +1511,7 @@ pub struct Fetched {
     pub etags: BTreeMap<String, String>,
 }
 
-#[cfg(any(feature = "runtime", test))]
+#[cfg(any(feature = "agent-host", test))]
 fn etags_for_pull(
     key: &PrKey,
     previous: &PrSnapshot,
@@ -1530,7 +1530,7 @@ fn etags_for_pull(
 
 /// Fetches `key` given its previous snapshot and ETags. Merged or closed,
 /// only the pull is read.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn fetch_pr(
     key: &PrKey,
     previous: &PrSnapshot,
@@ -1542,7 +1542,7 @@ pub async fn fetch_pr(
 
 /// Live confirmation refuses incomplete required-check reads instead of
 /// comparing the opening snapshot with stale fallback data.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn fetch_pr_strict(
     key: &PrKey,
     previous: &PrSnapshot,
@@ -1551,7 +1551,7 @@ pub async fn fetch_pr_strict(
     fetch_pr_using(key, previous, &BTreeMap::new(), token, true, &mut GhClient).await
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 async fn fetch_pr_using(
     key: &PrKey,
     previous: &PrSnapshot,
@@ -1666,7 +1666,7 @@ async fn fetch_pr_using(
 }
 
 /// The login a token (or gh's active account) authenticates as.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn login_of(token: Option<&str>) -> Result<String, String> {
     let response = gh_api("user", None, token).await?;
     if response.status != 200 {
@@ -1723,7 +1723,7 @@ pub struct PollOutcome {
 
 /// Reads every item, account by account, sequentially; never writes. An
 /// account whose token or login cannot be read fails its items.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub async fn poll(request: PollRequest) -> PollOutcome {
     let started = Instant::now();
     let mut outcome = PollOutcome::default();
@@ -1881,7 +1881,7 @@ pub fn pr_live_value(watched: Option<&WatchedPr>) -> Value {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     #[derive(Default)]
     struct FakePrClient {
         head: String,
@@ -1889,7 +1889,7 @@ mod tests {
         reads: Vec<String>,
         writes: Vec<Vec<String>>,
     }
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     impl PrClient for FakePrClient {
         async fn read(
             &mut self,
@@ -1932,7 +1932,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     #[tokio::test]
     async fn live_pr_f1_actions_pin_guarded_commit_and_preserve_iced_argv() {
         let key = PrKey::new("owner/repo", 53);
@@ -2007,7 +2007,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     #[tokio::test]
     async fn live_pr_f2_incomplete_required_checks_fail_closed() {
         let key = PrKey::new("owner/repo", 53);
@@ -2058,7 +2058,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     #[tokio::test]
     async fn stage6_poll_reads_unchanged() {
         let mut client = FakePrClient {
@@ -2826,7 +2826,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     fn watch_files_round_trip_and_old_files_load() {
         let mut file = WatchFile::default();
         let mut pr = WatchedPr::new(PrKey::new("acme/api", 12));
@@ -2862,7 +2862,7 @@ mod tests {
     /// ETags, and prints what it found.
     #[tokio::test]
     #[ignore = "reads a real PR from GitHub; set GITTERM_REAL_PR=owner/repo#n"]
-    #[cfg(feature = "runtime")]
+    #[cfg(feature = "agent-host")]
     async fn real_pr() {
         let Ok(spec) = std::env::var("GITTERM_REAL_PR") else {
             eprintln!("GITTERM_REAL_PR is not set; nothing to read");

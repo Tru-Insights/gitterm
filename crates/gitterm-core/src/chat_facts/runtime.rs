@@ -26,7 +26,9 @@
 //! `containing_worktree`). Reads (Read, Glob, Grep) never count; a Bash
 //! `cd` / `git -C` records the checkout without counting an edit.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(feature = "agent-host")]
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::Value;
 
 use crate::chat::types::HarnessEvent;
+#[cfg(feature = "agent-host")]
 use crate::chats::{ChatBackend, ChatIndexEntry};
 use crate::merge_plan;
 use crate::tasks::{Delegation, DelegationChild, DelegationKind, TaskCreatorKind, TaskRecord};
@@ -286,6 +289,7 @@ impl RawFacts {
 
     /// Remove only with complete, exclusively read-only output evidence across
     /// parent and child files. Confirmed provenance and all other output win.
+    #[cfg(feature = "agent-host")]
     fn reconcile_prs(&self, facts: &mut ChatFacts) -> Vec<PrRef> {
         let created: HashSet<_> = self.prs.iter().map(|pr| pr.key().id()).collect();
         let read_only: HashSet<_> = self.read_only_prs.iter().map(|pr| pr.key().id()).collect();
@@ -302,6 +306,7 @@ impl RawFacts {
         self.append_created_prs(facts)
     }
 
+    #[cfg(feature = "agent-host")]
     fn append_created_prs(&self, facts: &mut ChatFacts) -> Vec<PrRef> {
         let mut added = Vec::new();
         for pr in &self.prs {
@@ -323,6 +328,7 @@ impl RawFacts {
 
     /// An old rule gets one additive upgrade. Incomplete scans remain due;
     /// normal reconciliation retains its existing removal rules after upgrade.
+    #[cfg(feature = "agent-host")]
     fn catch_up_created_prs(&self, facts: &mut ChatFacts) -> Vec<PrRef> {
         if facts.created_prs_version < CREATED_PRS_VERSION {
             let added = self.append_created_prs(facts);
@@ -337,6 +343,7 @@ impl RawFacts {
 
     /// Resolves every touch against git and folds the result into `facts`.
     /// Touches outside any git checkout are dropped.
+    #[cfg(feature = "agent-host")]
     pub fn resolve_into(self, facts: &mut ChatFacts, resolver: &mut GitResolver) {
         for key in &self.issue_keys {
             facts.add_issue_key(key);
@@ -411,12 +418,14 @@ pub fn resolve_against(path: &Path, worktrees: &[WorktreeInfo]) -> Option<Resolv
 /// enclosing checkout per directory, one `git worktree list` per checkout.
 /// Blocking; never on the UI thread.
 #[derive(Debug, Default)]
+#[cfg(feature = "agent-host")]
 pub struct GitResolver {
     listed_repos: Vec<PathBuf>,
     nearest_checkout: HashMap<PathBuf, Option<PathBuf>>,
     worktrees: HashMap<PathBuf, Option<Vec<WorktreeInfo>>>,
 }
 
+#[cfg(feature = "agent-host")]
 impl GitResolver {
     pub fn with_repos(repos: &[PathBuf]) -> Self {
         Self {
@@ -529,11 +538,13 @@ impl GitResolver {
 // Files.
 
 /// Writes `facts` to `path` atomically, creating the directory.
+#[cfg(feature = "agent-host")]
 pub fn write_facts(path: &Path, facts: &ChatFacts) -> Result<(), String> {
     let _write = crate::shutdown::periodic_write("chat facts atomic save")?;
     write_facts_inner(path, facts)
 }
 
+#[cfg(feature = "agent-host")]
 fn write_facts_inner(path: &Path, facts: &ChatFacts) -> Result<(), String> {
     let parent = path
         .parent()
@@ -561,6 +572,7 @@ fn write_facts_inner(path: &Path, facts: &ChatFacts) -> Result<(), String> {
 
 /// Only a fully copied, synced and published directory authorizes migration.
 /// Staging directories (even with a marker) never count as completed backups.
+#[cfg(feature = "agent-host")]
 fn ensure_issue_keys_backup(dir: &Path) -> Result<(), String> {
     static BACKUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _held = BACKUP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -634,6 +646,7 @@ fn ensure_issue_keys_backup(dir: &Path) -> Result<(), String> {
 }
 
 /// Match only the atomic writer's .<filename>.<pid>.<uuid>.tmp files.
+#[cfg(feature = "agent-host")]
 fn facts_write_temporary(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name
         .to_str()
@@ -653,6 +666,7 @@ fn facts_write_temporary(name: &std::ffi::OsStr) -> bool {
         && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(feature = "agent-host")]
 fn copy_facts_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(destination, std::fs::metadata(source)?.permissions())?;
     for entry in std::fs::read_dir(source)? {
@@ -710,6 +724,7 @@ fn copy_facts_directory(source: &Path, destination: &Path) -> std::io::Result<()
 
 /// Replaces only legacy issue keys after a complete scan and the backup gate.
 /// All unrelated facts, including unknown JSON, stay in the loaded object.
+#[cfg(feature = "agent-host")]
 fn recompute_issue_keys(
     facts: &mut ChatFacts,
     path: &Path,
@@ -733,6 +748,7 @@ fn recompute_issue_keys(
 /// the live writer, the PR catch-up and the backfill (each on its own
 /// blocking thread) never drop each other's additions. One per path for the
 /// process; there is one per chat, so the map stays small.
+#[cfg(feature = "agent-host")]
 pub fn facts_write_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<
         std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
@@ -905,6 +921,7 @@ pub struct FactPaths<'a> {
 /// otherwise only PRs are reconciled with the transcript (TRU-252).
 /// Then the observations are added, all in this one read, merge
 /// and write. Returns the PRs the scan added, which the tab did not see live.
+#[cfg(feature = "agent-host")]
 pub fn flush_live(
     dir: &Path,
     backend: ChatBackend,
@@ -941,6 +958,7 @@ pub fn flush_live(
 
 /// Whether a transcript modified at `transcript_mtime` moved on after the
 /// facts file at `path` was written. False when there is no file.
+#[cfg(feature = "agent-host")]
 fn transcript_is_newer(path: &Path, transcript_mtime: SystemTime) -> bool {
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())
@@ -951,6 +969,7 @@ fn transcript_is_newer(path: &Path, transcript_mtime: SystemTime) -> bool {
 /// if any) with the transcript absorbed when the file is missing or older
 /// than the transcript; PRs are always reconciled. Returns the facts and
 /// the PRs the scan added. An unreadable transcript is logged and changes nothing.
+#[cfg(feature = "agent-host")]
 fn catch_up_from_transcript(
     existing: Option<ChatFacts>,
     path: &Path,
@@ -1015,10 +1034,12 @@ fn catch_up_from_transcript(
 
 /// Full parent/direct-child membership and stamps, captured before catch-up.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(feature = "agent-host")]
 pub(crate) struct TranscriptInputs(
     pub(crate) std::collections::BTreeMap<PathBuf, Option<crate::file_read_cache::Stamp>>,
     pub(crate) bool,
 );
+#[cfg(feature = "agent-host")]
 fn outside_input_link(path: &Path, leaf: Option<&Path>) -> Result<bool, String> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -1034,6 +1055,7 @@ fn outside_input_link(path: &Path, leaf: Option<&Path>) -> Result<bool, String> 
         Err(e) => Err(format!("Resolve PR input link {}: {e}", path.display())),
     }
 }
+#[cfg(feature = "agent-host")]
 pub(crate) fn transcript_inputs(transcript: &Path) -> Result<TranscriptInputs, String> {
     let mut inputs = std::collections::BTreeMap::new();
     inputs.insert(
@@ -1077,6 +1099,7 @@ pub(crate) fn transcript_inputs(transcript: &Path) -> Result<TranscriptInputs, S
     }
     Ok(TranscriptInputs(inputs, fallback))
 }
+#[cfg(feature = "agent-host")]
 fn prs_checked() -> &'static std::sync::Mutex<HashMap<PathBuf, TranscriptInputs>> {
     static CHECKED: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, TranscriptInputs>>> =
         std::sync::OnceLock::new();
@@ -1091,6 +1114,7 @@ fn prs_checked() -> &'static std::sync::Mutex<HashMap<PathBuf, TranscriptInputs>
 /// Blocking; run off the UI thread. Returns how many PRs it added. Partial
 /// scans preserve confirmed additions, log per-chat failures and leave their
 /// keys pending while continuing with the other chats.
+#[cfg(feature = "agent-host")]
 pub fn catch_up_workspace_prs(
     entries: &[ChatIndexEntry],
     owned: &HashSet<String>,
@@ -1108,6 +1132,7 @@ pub fn catch_up_workspace_prs(
         scan_claude_transcript,
     )
 }
+#[cfg(feature = "agent-host")]
 pub(crate) fn catch_up_workspace_prs_with_inputs(
     entries: &[ChatIndexEntry],
     owned: &HashSet<String>,
@@ -1126,6 +1151,7 @@ pub(crate) fn catch_up_workspace_prs_with_inputs(
         scan_claude_transcript,
     )
 }
+#[cfg(feature = "agent-host")]
 fn catch_up_workspace_prs_inner(
     entries: &[ChatIndexEntry],
     owned: &HashSet<String>,
@@ -1257,6 +1283,7 @@ pub(crate) use crate::work::pr_created::created_prs;
 /// Add a worker's PRs only to an existing parent's facts, under the same
 /// lock as live/backfill writers. Preserve the full-scan time: adding PRs
 /// must not make a stale transcript's other facts appear current.
+#[cfg(feature = "agent-host")]
 pub fn record_worker_prs(
     dir: &Path,
     parent: &str,
@@ -2096,6 +2123,7 @@ pub fn scan_claude_transcript(path: &Path, home: Option<&Path>) -> std::io::Resu
 }
 
 /// Facts derived from a whole Claude transcript.
+#[cfg(feature = "agent-host")]
 pub fn facts_from_claude_transcript(
     path: &Path,
     home: Option<&Path>,
@@ -2142,6 +2170,7 @@ impl BackfillReport {
 /// first, that have no backfilled facts yet and no hosting tab (`hosted`),
 /// and writes their facts (merged with whatever a tab wrote earlier) into
 /// `dir`. Blocking; run on a blocking thread.
+#[cfg(feature = "agent-host")]
 pub fn backfill_claude(
     mut targets: Vec<BackfillTarget>,
     dir: &Path,
@@ -2364,7 +2393,7 @@ pub fn store_links(
     links
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-host"))]
 mod tests {
     use super::*;
     use crate::chat::types::ItemKind;

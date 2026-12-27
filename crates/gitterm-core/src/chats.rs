@@ -463,6 +463,7 @@ pub fn new_claude_chat_config(
 #[cfg(feature = "runtime")]
 /// Find a worker transcript by its recorded harness id, without reading
 /// unrelated conversations. Blocking; `home` may be a fixture home.
+#[cfg(feature = "agent-host")]
 pub(crate) fn task_conversation_path_under(
     home: &Path,
     conversation: &crate::tasks::HarnessConversationRef,

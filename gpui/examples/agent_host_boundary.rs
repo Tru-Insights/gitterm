@@ -73,3 +73,65 @@ pub fn stage8_host_imports() {
         maintain_projected_cancellable,
     );
 }
+
+#[cfg(gitterm_compile_stage9_host_imports)]
+pub fn stage9_host_imports() {
+    use gitterm_browser::{
+        agent_browser::AgentBrowserEngine,
+        browser_control::{BrowserController, html_preview_runner_in},
+        browser_engine::BrowserEngine,
+        browser_mcp::{BrowserMcpServer, prepare_scoped, prepare_scoped_reserved},
+    };
+    use gitterm_core::{
+        attention_notifications::post_notification_script,
+        codex_exec::{Libproc, Watcher},
+        codex_runner::run_with,
+        find::watch::Inputs,
+        gh_identity::{gh_command, repository_slug_for, resolve},
+        git_facts::{git_text, run_git_records},
+        git_status::git_command,
+        issues::fetch_round,
+        merge_plan::write_atomically,
+        remote::token::resolve_token_ref,
+        review::collect::load_review_source,
+        task_mcp::prepare_on,
+    };
+    let _ = (
+        post_notification_script,
+        gh_command,
+        repository_slug_for,
+        resolve,
+    );
+    let _ = git_text;
+    let _future = run_git_records(
+        std::path::Path::new("."),
+        &[],
+        std::time::Duration::ZERO,
+        b'\n',
+        |_| Ok(false),
+    );
+    let _ = (
+        git_command,
+        fetch_round,
+        write_atomically,
+        resolve_token_ref,
+    );
+    let _ = (load_review_source, prepare_on, run_with, Inputs::new);
+    let _ = (Watcher::default, Libproc, AgentBrowserEngine::new);
+    let _ = (
+        BrowserController::launch,
+        BrowserController::record_start,
+        BrowserEngine::launch,
+    );
+    let _ = (
+        BrowserMcpServer::run,
+        prepare_scoped,
+        prepare_scoped_reserved,
+    );
+    let _ = html_preview_runner_in;
+}
+
+#[cfg(gitterm_compile_stage9_layout_writer)]
+pub fn stage9_layout_writer() {
+    let _ = gitterm_core::preview::WriterLease::replace_layout;
+}

@@ -18,7 +18,7 @@ pub mod pr_created;
 
 pub mod worktrees;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 mod pr_task_inputs;
 
 #[cfg(feature = "runtime")]

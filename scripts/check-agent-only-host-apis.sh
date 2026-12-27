@@ -28,7 +28,7 @@ reject_host_apis gitterm_compile_host_imports \
     'no `prepare_listener` in `task_mcp`'
 # Rust stops before checking inherent methods when another import fails.
 reject_host_apis gitterm_compile_pr_host_import \
-    'error[E0599]' 'named `new` found for struct `LivePrs`'
+    'error[E0433]' 'could not find `LivePrs` in `pr_watch`'
 reject_host_apis gitterm_compile_task_constructor \
     'error[E0599]' 'named `new` found for struct `TaskHost`'
 reject_host_apis gitterm_compile_worker_constructor \
@@ -46,8 +46,24 @@ reject_host_apis gitterm_compile_stage8_host_imports \
     'no `launch_command` in `editor`' 'no `launch_quiet_command` in `editor`' \
     'no `maintain` in `turn_snapshots`' 'no `maintain_cancellable` in `turn_snapshots`' \
     'no `maintain_projected_cancellable` in `turn_snapshots`'
-scripts/cargo.sh rustc "${fixture[@]}" --features gitterm-browser/agent-host,gitterm-core/acp-host,gitterm-core/claude-native-host -- \
+# Rust caps inline labels in a grouped import error. The primary diagnostic
+# still names every unresolved import.
+reject_host_apis gitterm_compile_stage9_host_imports 'error[E0432]' \
+    '`gitterm_browser::agent_browser`' '`gitterm_browser::browser_control::BrowserController`' \
+    '`gitterm_browser::browser_control::html_preview_runner_in`' '`gitterm_browser::browser_engine`' \
+    '`gitterm_browser::browser_mcp::prepare_scoped`' '`gitterm_browser::browser_mcp::prepare_scoped_reserved`' \
+    '`gitterm_browser::browser_mcp::BrowserMcpServer`' \
+    '`gitterm_core::attention_notifications::post_notification_script`' '`gitterm_core::codex_exec`' \
+    '`gitterm_core::codex_runner::run_with`' '`gitterm_core::find::watch`' \
+    '`gitterm_core::gh_identity::gh_command`' '`gitterm_core::gh_identity::repository_slug_for`' '`gitterm_core::gh_identity::resolve`' \
+    '`gitterm_core::git_facts::git_text`' '`gitterm_core::git_facts::run_git_records`' \
+    '`gitterm_core::git_status`' '`gitterm_core::issues::fetch_round`' \
+    '`gitterm_core::merge_plan::write_atomically`' '`gitterm_core::remote::token`' \
+    '`gitterm_core::review::collect`' '`gitterm_core::task_mcp::prepare_on`'
+reject_host_apis gitterm_compile_stage9_layout_writer     'error[E0599]' 'named `replace_layout` found for struct `WriterLease`'
+scripts/cargo.sh rustc "${fixture[@]}" --features gitterm-browser/agent-host,gitterm-core/acp-host,gitterm-core/claude-native-host,gitterm-core/agent-connection-secrets -- \
     --cfg gitterm_compile_host_imports --cfg gitterm_compile_pr_host_import \
     --cfg gitterm_compile_task_constructor --cfg gitterm_compile_worker_constructor \
     --cfg gitterm_compile_writable_store --cfg gitterm_compile_acp_host_imports \
-    --cfg gitterm_compile_stage8_host_imports
+    --cfg gitterm_compile_stage8_host_imports --cfg gitterm_compile_stage9_host_imports \
+    --cfg gitterm_compile_stage9_layout_writer

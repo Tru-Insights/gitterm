@@ -556,7 +556,7 @@ pub(crate) fn read_plan(path: &Path) -> Result<MergePlan, String> {
 
 /// Writes `plan` to its file in `dir` atomically, creating the directory.
 /// Blocking: run it off the UI thread.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn write_plan(dir: &Path, plan: &MergePlan) -> Result<(), String> {
     let path = plan_path(dir, &plan.root_chat_id)?;
     std::fs::create_dir_all(dir)
@@ -568,7 +568,7 @@ pub fn write_plan(dir: &Path, plan: &MergePlan) -> Result<(), String> {
 
 /// Writes `bytes` to `path` through a temporary sibling and an atomic
 /// replace.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub use crate::atomic_file::write_atomically;
 
 // ---------------------------------------------------------------------------

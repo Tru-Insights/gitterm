@@ -3,6 +3,7 @@
 //! its snapshot recorder. The transport also accepts explicit `Launch` inputs
 //! for callers with a separate environment policy (such as fenced previews).
 
+#[cfg(any(feature = "claude-native-host", test))]
 use super::claude::ClaudeMcpServer;
 #[cfg(any(feature = "claude-native-host", test))]
 use super::claude::{ClaudeSessionConfig, Launch, SnapshotRecorder};
@@ -71,6 +72,7 @@ pub fn local_launch(
 }
 
 /// Preserve inherited OS values, then apply SDK policy and MCP overrides.
+#[cfg(any(feature = "claude-native-host", test))]
 pub fn child_environment(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     path: OsString,

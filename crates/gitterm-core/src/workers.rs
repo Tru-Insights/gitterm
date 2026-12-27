@@ -1157,7 +1157,7 @@ impl PromptWatch {
 /// The git common dir of the checkout at `root`, canonical, from
 /// `git rev-parse --git-common-dir` (which prints it relative to `root`
 /// when it is inside it). Blocking.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn git_common_dir(root: &Path) -> Result<PathBuf, String> {
     let output = crate::git_status::git_command()
         .args(["--no-optional-locks", "rev-parse", "--git-common-dir"])
@@ -1182,7 +1182,7 @@ pub fn git_common_dir(root: &Path) -> Result<PathBuf, String> {
 /// a main checkout, a submodule, a worktree of a bare repo and a folder
 /// outside git stay as they are. A worktree git cannot read is logged and
 /// kept. Blocking: runs git only for a linked worktree.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn main_checkout(dir: &Path) -> PathBuf {
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let Some(root) = checkout_root(&dir) else {
@@ -1214,7 +1214,7 @@ pub fn main_checkout(dir: &Path) -> PathBuf {
 
 /// Strict counterpart of [`main_checkout`] for authorization.
 /// No fallback can turn a failed worktree lookup into a trust grant.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn trust_main_repository(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let root =
         checkout_root(dir).ok_or_else(|| format!("{} is not a git checkout", dir.display()))?;
@@ -1256,7 +1256,7 @@ pub fn trust_main_repository(dir: &std::path::Path) -> Result<std::path::PathBuf
         .map_err(|error| format!("resolve trust repository {}: {error}", main.display()))
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn verify_worktree_registration(
     checkout: &std::path::Path,
     main_git_dir: &std::path::Path,
@@ -1461,7 +1461,7 @@ pub fn with_codex_trust(command: &str, value: &str) -> Result<String, String> {
 
 /// Read-only trust decision, recomputed for every process launch. A config
 /// entry explicitly denying this checkout/repository (or an ancestor) wins.
-#[cfg(all(feature = "runtime", any(test, feature = "codex-trust")))]
+#[cfg(all(feature = "agent-host", any(test, feature = "codex-trust")))]
 pub fn codex_task_trust(
     command: &str,
     cwd: &std::path::Path,
@@ -1665,7 +1665,7 @@ pub fn claude_pinned_trust_file(
 /// Persist only the canonical workspace repository's trust bit. False and
 /// missing both mean not yet trusted (TRU-225 decision).
 /// An already trusted file and an outside repository are never rewritten.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 pub fn claude_task_trust(
     cwd: &std::path::Path,
     workspace_repos: &[std::path::PathBuf],
@@ -1674,7 +1674,7 @@ pub fn claude_task_trust(
     claude_task_trust_before_replace(cwd, workspace_repos, config_path, |_, _| Ok(()))
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "agent-host")]
 fn claude_task_trust_before_replace(
     cwd: &std::path::Path,
     workspace_repos: &[std::path::PathBuf],
@@ -1852,7 +1852,7 @@ fn claude_task_trust_before_replace(
     ))
 }
 
-#[cfg(all(test, feature = "runtime"))]
+#[cfg(all(test, feature = "agent-host"))]
 mod reliability_tests {
     use super::*;
     use std::path::{Path, PathBuf};
@@ -2547,7 +2547,7 @@ pub fn claude_preset_session_id(command: &str) -> Result<Option<String>, ()> {
 }
 
 /// Production task trust, evaluated on each launch before guidelines/MCP wrapping.
-#[cfg(all(feature = "runtime", any(test, feature = "codex-trust")))]
+#[cfg(all(feature = "agent-host", any(test, feature = "codex-trust")))]
 pub fn task_trust_command(
     command: &str,
     cwd: &std::path::Path,

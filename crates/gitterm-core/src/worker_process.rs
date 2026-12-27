@@ -546,6 +546,7 @@ impl WorkerProcess {
     /// rename its record, so record_shell's `&&` never starts the harness.
     /// Capture descendants while ancestry is intact; shutdown then uses the
     /// same birth-checked TERM/grace/KILL path as a published worker.
+    #[cfg(feature = "agent-host")]
     pub fn discard_unpublished(
         mut self,
     ) -> Result<Option<std::thread::JoinHandle<Result<(), String>>>, String> {
@@ -611,6 +612,7 @@ pub fn record_process(path: &std::path::Path, pid: u32) -> Result<(), String> {
         .map_err(|e| format!("persist worker launch identity {}: {e}", path.display()))
 }
 
+#[cfg(any(feature = "agent-host", test))]
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_dir_all(&self.dir) {
